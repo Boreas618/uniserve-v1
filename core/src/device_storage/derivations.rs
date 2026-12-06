@@ -152,6 +152,7 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
         lemma_device_usage_le(mid, pre, g);
     };
     lemma_device_kept(pre, mid, None);
+    lemma_outside_unchanged(pre, mid);
 }
 
 /// Proves a `Derive` step's invariant, effects, and `spec_take` from pure spec states.

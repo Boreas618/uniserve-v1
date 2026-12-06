@@ -515,6 +515,21 @@ pub struct Program {
     pub(super) restore: bool,
 }
 
+/// Hold or release the colocated sanitizer on the serving engine of launch `launch` on `host`.
+///
+/// An epoch update holds every moved serving world's sanitizer (`held: true`) before spawning any
+/// target engine, and releases each surviving held sanitizer (`held: false`) on abandon or
+/// rollback. Only [`Updater`] constructs one; its result is [`HoldSanitizer::done`] or
+/// [`HoldSanitizer::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
+pub struct HoldSanitizer {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+    pub(super) launch: u64,
+    pub(super) held: bool,
+}
 /// The effect a [`Done`] reports the end of, as the output it consumed named it.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
@@ -533,6 +548,7 @@ pub enum Effect {
     Revoke { launch: u64 },
     Program { launch: u64, restore: bool },
     Restart { replica: u64 },
+    HoldSanitizer { launch: u64, held: bool },
 }
 
 /// How an effect ended, as the backend that carried it out saw it.
@@ -721,6 +737,7 @@ pub enum Output {
     Revoke(Revoke),
     Program(Program),
     Restart(Restart),
+    HoldSanitizer(HoldSanitizer),
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
     /// Notify that generation switch moved `epoch` to trial.
@@ -777,6 +794,9 @@ pub(super) struct EpochTrial {
     pub(super) target_left: Vec<usize>,
     pub(super) previous_exited: Vec<usize>,
     pub(super) relaunch_due: Vec<usize>,
+    /// Indices into `nodes` of the serving worlds whose sanitizers were held for this epoch
+    /// update (`Updater.tla` `sanHeld`), released on abandon or rollback if still alive.
+    pub(super) held_sanitizers: Vec<usize>,
     pub(super) claimed: bool,
     /// The launches of the targets proven ended: their node reaped them, after a stop or as they
     /// exited by themselves.
@@ -929,6 +949,12 @@ pub(super) enum Continuation {
         now_ns: u64,
         /// The copy in flight.
         ticket: Ticket,
+    },
+    /// The [`HoldSanitizer`] holds (`held: true`) in flight before an epoch update spawns its
+    /// targets, each by its ticket and the head's index into `nodes`.
+    HoldSanitizers {
+        pending: Vec<(Ticket, usize)>,
+        now_ns: u64,
     },
     SpawnTargets {
         next_index: usize,
@@ -1143,6 +1169,7 @@ pub struct ActiveEpochModel {
     pub target_left: BTreeSet<usize>,
     pub previous_exited: BTreeSet<usize>,
     pub relaunch_due: BTreeSet<usize>,
+    pub held_sanitizers: BTreeSet<usize>,
     pub claimed: bool,
     pub share: u32,
     /// The targets lost on trial and not replaced yet, by index.
@@ -1268,6 +1295,7 @@ impl Updater {
                 target_left: t.target_left.iter().copied().collect(),
                 previous_exited: t.previous_exited.iter().copied().collect(),
                 relaunch_due: t.relaunch_due.iter().copied().collect(),
+                held_sanitizers: t.held_sanitizers.iter().copied().collect(),
                 claimed: t.claimed,
                 share: t.plan.share,
                 lost: indices_of(&t.targets, &t.lost),
@@ -1365,6 +1393,16 @@ impl Updater {
                 ticket: *ticket,
                 next: model_index(*next_index),
                 hosts: hosts.clone(),
+                ..empty
+            },
+            Continuation::HoldSanitizers {
+                pending: effects, ..
+            } => ContinuationModel {
+                kind: "sanitizers",
+                pending: effects
+                    .iter()
+                    .map(|(ticket, index)| pending(*ticket, model_index(*index), false, 0))
+                    .collect(),
                 ..empty
             },
             Continuation::SpawnTargets {

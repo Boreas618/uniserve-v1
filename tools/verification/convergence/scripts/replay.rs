@@ -18,9 +18,10 @@ use hlse_core::machine::Machine;
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::updater::{
     ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
-    EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepWeights,
-    Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke, RetentionModel, Scope,
-    Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec, Updater, WHOLE,
+    EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, HoldSanitizer, Input,
+    KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke,
+    RetentionModel, Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec, Updater,
+    WHOLE,
 };
 
 // -------------------------------------------------------------------------------------------
@@ -191,6 +192,7 @@ fn active(m: &ActiveModel) -> JsonValue {
             ("texited", int_set(&ep.targets_exited)),
             ("prevExited", indices(ep.previous_exited.iter().copied())),
             ("relaunchDue", indices(ep.relaunch_due.iter().copied())),
+            ("sanHeld", indices(ep.held_sanitizers.iter().copied())),
             ("claimed", JsonValue::Bool(ep.claimed)),
             ("recompute", JsonValue::Bool(ep.recompute)),
             ("complete", JsonValue::Bool(ep.complete)),
@@ -217,6 +219,7 @@ fn active(m: &ActiveModel) -> JsonValue {
             ("texited", JsonValue::Arr(Vec::new())),
             ("prevExited", JsonValue::Arr(Vec::new())),
             ("relaunchDue", JsonValue::Arr(Vec::new())),
+            ("sanHeld", JsonValue::Arr(Vec::new())),
             ("claimed", JsonValue::Bool(false)),
             ("recompute", JsonValue::Bool(false)),
             ("complete", JsonValue::Bool(false)),
@@ -454,6 +457,7 @@ enum Held {
     Revoke(Revoke),
     Program(Program),
     Restart(Restart),
+    HoldSanitizer(HoldSanitizer),
 }
 
 #[derive(Default)]
@@ -561,6 +565,15 @@ impl Backend {
                     ]));
                     self.held.insert(r.ticket(), Held::Restart(r));
                 }
+                Output::HoldSanitizer(h) => {
+                    out.push(JsonValue::obj(vec![
+                        ("k", s("hold_sanitizer")),
+                        ("ticket", JsonValue::uint(h.ticket())),
+                        ("launch", JsonValue::uint(h.launch())),
+                        ("held", JsonValue::Bool(h.held())),
+                    ]));
+                    self.held.insert(h.ticket(), Held::HoldSanitizer(h));
+                }
                 Output::Retained { kept, .. } => out.push(JsonValue::obj(vec![("k", s("retained")), ("kept", JsonValue::Bool(kept))])),
                 _ => {}
             }
@@ -625,6 +638,8 @@ impl Backend {
             (Held::Program(p), _) => p.failed(reason(), now),
             (Held::Restart(r), "started") => r.started(outcome.get("launch").as_u64(), now),
             (Held::Restart(r), _) => r.failed(reason(), now),
+            (Held::HoldSanitizer(h), "done") => h.done(now),
+            (Held::HoldSanitizer(h), _) => h.failed(reason(), now),
         }
     }
 }

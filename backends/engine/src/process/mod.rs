@@ -49,12 +49,12 @@ pub(crate) mod ranks;
 mod reports;
 mod requests;
 mod router;
-pub(crate) mod shadow;
+pub(crate) mod sanitizer;
 mod shapes;
 pub(crate) mod start;
 mod video;
 
-pub(crate) use self::shadow::run_shadow_worker;
+pub(crate) use self::sanitizer::run_sanitizer_worker;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -101,10 +101,9 @@ pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
 /// Outcome produced by a background job and applied on the control thread.
 enum Completed {
     Started(Box<Result<Engine>>),
-    /// The shadow sandbox the start began holds its baseline, or failed to
-    /// ([`shadow::ShadowSandbox::baseline_ready`]); an epoch update's target's sandbox has also
-    /// compared it with its predecessor's ([`shadow::ShadowSandbox::succeed`]).
-    Shadowed(Result<Option<shadow::Succession>>),
+    /// An epoch update target's sanitizer compared it against its predecessor's published Gen 0
+    /// `GoldenRef` ([`sanitizer::Sanitizer::succeed`]).
+    Sanitized(Result<Option<sanitizer::Succession>>),
     Suspended(std::result::Result<(), crate::worker::Error>),
     /// The start that parks for its promotion was readied before it reports `Parked`
     /// ([`epoch::ready_promotion`]), or failed to be.
@@ -502,6 +501,39 @@ struct Shaped {
     options: proto::config::GraphOptions,
     bounds: shapes::Bounds,
     reshapes: bool,
+}
+
+/// Builds candidate runner options and scheduling bounds for a generation's `stated` graph options
+/// when they differ from `serving`. Runs on the preparation worker thread because
+/// [`shapes::runner_options`] queries `Runner::buckets` and may compile the deployment's wasm
+/// module, which must never block the engine's control loop.
+fn shape_generation(
+    config: &proto::config::EngineConfig,
+    engine_bounds: &shapes::Bounds,
+    serving: &proto::config::GraphOptions,
+    stated: proto::config::GraphOptions,
+) -> Result<(Option<generation::Options>, Shaped)> {
+    // Only the buckets, the candidates, the drafts and the acceptance rule the model opens with
+    // shape the runners: options that differ in their modules alone keep every runner's shape and
+    // graphs, and capture again only the buckets whose launches the generation's model changes.
+    let reshapes = stated.reshapes(serving);
+    let runners = shapes::runner_options(config, &stated)
+        .map_err(|error| anyhow::anyhow!("the generation's graph options: {error:#}"))?;
+    let bounds = engine_bounds.under(config, &runners, stated.max_logprobs);
+    Ok((
+        Some(generation::Options {
+            stated: stated.clone(),
+            runners,
+            reshapes,
+            recapture: false,
+            serving: serving.clone(),
+        }),
+        Shaped {
+            options: stated,
+            bounds,
+            reshapes,
+        },
+    ))
 }
 
 /// What a preparation made ready: the modules the generation's schedulers serve, its built-in
@@ -1225,13 +1257,11 @@ pub(crate) struct MainProcess {
     /// The Storage Server the engine's ranks map their storage from, which its shadow sandbox
     /// maps the serving weights from too.
     storage: Option<crate::memory::client::StorageLaunch>,
-    /// The engine's resident shadow sandbox, which verifies every generation update before the
-    /// engine prepares it (`shadow`); `None` before the engine serves, and for an engine of ranks
-    /// on several hosts.
-    shadow: Option<Arc<shadow::ShadowSandbox>>,
-    /// Whether the leader holds the shadow sandbox ended while an epoch update prepares
-    /// (`HoldShadow`): no sandbox starts until the hold is released.
-    shadow_held: bool,
+    /// The engine's colocated sanitizer, which verifies every generation update before the
+    /// engine prepares it (`sanitizer`); `None` before the engine serves, and for an engine of
+    /// ranks on a peer or media-only deployments. Hold/run/parked invariants are owned by
+    /// [`hlse_core::updater::sanitizer::SanitizerMachine`] inside `Sanitizer`.
+    sanitizer: Option<Arc<sanitizer::Sanitizer>>,
     /// What an epoch update's target could not compare with the epoch it succeeds, with the
     /// reason, which its `Parked` report states (`shadowed`); empty once its sandbox judged it,
     /// and for any other start.
@@ -1411,8 +1441,7 @@ impl MainProcess {
             chat,
             incompatible_predecessor,
             storage: None,
-            shadow: None,
-            shadow_held: false,
+            sanitizer: None,
             succession_uncompared: Vec::new(),
             span_pager: Arc::new(std::sync::Mutex::new(service::span::Pager::new())),
             reclaim_watch: None,
@@ -2494,7 +2523,7 @@ impl MainProcess {
     fn apply_completed(&mut self, completed: Completed) {
         match completed {
             Completed::Started(started) => self.started(*started),
-            Completed::Shadowed(shadowed) => self.shadowed(shadowed),
+            Completed::Sanitized(sanitized) => self.sanitized(sanitized),
             Completed::Suspended(Ok(())) => self.park(),
             Completed::Suspended(Err(error)) => {
                 let reason = format!("suspending the graph storage: {error}");
@@ -2751,9 +2780,8 @@ impl MainProcess {
         }
     }
 
-    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: the shadow sandbox's
-    /// baseline is granted the GPUs while every scheduler of the engine is idle, and held at its
-    /// next probe step otherwise (`shadow::ShadowSandbox::serving_idle`).
+    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: forwards idle state to
+    /// the colocated sanitizer (`sanitizer::Sanitizer::serving_idle`).
     fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
         if let Some(thread) = self
             .engine
@@ -2762,8 +2790,8 @@ impl MainProcess {
         {
             thread.idle = idle;
         }
-        if let Some(sandbox) = &self.shadow {
-            sandbox.serving_idle(self.serving_idle());
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.serving_idle(self.serving_idle());
         }
     }
 
@@ -2911,14 +2939,14 @@ impl MainProcess {
         // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
         // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
         // reaped and its NCCL files removed here, starting or serving.
-        if let Some(sandbox) = self.shadow.take() {
-            sandbox.close();
+        if let Some(sanitizer) = self.sanitizer.take() {
+            sanitizer.close();
         }
-        // A peer's member of the scheduler node's sandbox ends likewise.
+        // A peer's member of the scheduler node's sanitizer ends likewise.
         if let Some(member) = self
             .engine
             .as_ref()
-            .and_then(|engine| engine.shadow_member.as_ref())
+            .and_then(|engine| engine.sanitizer_member.as_ref())
         {
             member.close();
         }
@@ -3090,7 +3118,7 @@ impl MainProcess {
 
     /// The start ended: the engine is installed, and parks or opens admission.
     fn started(&mut self, started: Result<Engine>) {
-        let engine = match started {
+        let mut engine = match started {
             Ok(engine) => engine,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -3128,41 +3156,43 @@ impl MainProcess {
                 }
             }
         }
+        let early_sanitized = engine.early_sanitizer.take();
         self.engine = Some(engine);
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();
         // An engine that failed while it started is left as it is when the control thread ends.
         if self.lifecycle != Lifecycle::Starting {
+            if let Some((sanitizer, _)) = early_sanitized {
+                sanitizer.close();
+            }
             return;
         }
 
-        // The resident shadow sandbox starts now, and the start ends once it holds its
-        // baseline: its setup and its suite run before the engine serves, on GPUs it does not
-        // serve on yet, so the deployment converges to an engine with nothing of the sandbox
-        // left to compute beside its requests. A standby that gives its device memory back while
-        // it parks starts its sandbox once it serves (`opened`).
+        // If `start()` already ran the single-host epoch-update sanitizer overlapped with
+        // `plan_load + open_ranks + warm_up` and joined its orderly teardown before `settle_warm`,
+        // reuse its handle (`published = true`) and handle its verdict immediately without a
+        // second serial sanitizer pass.
+        if let Some((sanitizer, succession)) = early_sanitized {
+            self.sanitizer = Some(sanitizer);
+            return self.sanitized(Ok(Some(succession)));
+        }
+
+        // Create the lightweight on-demand sanitizer handle pinned to Gen 0 `self.options`.
+        // Unlike the legacy resident shadow sandbox, no child process or GPU context is spawned at
+        // startup (zero idle HBM, zero teardown stall). Cold starts open admission immediately;
+        // epoch update targets run on-demand cross-epoch verification against their predecessor's
+        // published `GoldenRef` reference.
         let suspends = self.launch.parked()
             && self.launch.standby_storage == proto::request::StandbyStorage::Suspended;
         if !suspends {
-            self.spawn_shadow();
+            self.spawn_sanitizer();
         }
-        // An epoch update's target compares its baseline with the one its predecessor's sandbox
-        // published, and that comparison is the update's verdict. Its scheduler node judges it,
-        // over every rank; a peer's ranks are its sandbox's members.
         let predecessor = ranks::beside(&self.launch);
-        let config = &self.launch.engine_config;
-        let bounds = (config.worker.shadow, config.worker.compare_timeout);
-        if let Some(sandbox) = self.shadow.clone() {
+        let compile_timeout = self.launch.engine_config.builder.timeout;
+        if let (Some(predecessor), Some(sanitizer)) = (predecessor, self.sanitizer.clone()) {
             return self.serial(Box::new(move || {
-                let succeeded = sandbox
-                    .baseline_ready()
-                    .context("the shadow sandbox holds no baseline")
-                    .and_then(|()| {
-                        predecessor
-                            .map(|predecessor| sandbox.succeed(predecessor, bounds))
-                            .transpose()
-                    });
-                Completed::Shadowed(succeeded)
+                let succeeded = sanitizer.succeed(predecessor, compile_timeout).map(Some);
+                Completed::Sanitized(succeeded)
             }));
         }
         if let Some(predecessor) = predecessor
@@ -3172,26 +3202,23 @@ impl MainProcess {
                 .is_some_and(|engine| engine.upstream.is_none())
         {
             self.succession_uncompared = vec![format!(
-                "epoch {predecessor}: the engine runs no shadow sandbox to compare with it in"
+                "epoch {predecessor}: the engine runs no sanitizer to compare with it in"
             )];
         }
         self.start_ended();
     }
 
-    /// The sandbox the start began holds its baseline, or failed; an epoch update's target's
-    /// compared it with its predecessor's. A target whose sandbox holds no baseline, failed to
-    /// compare, or refused the comparison fails its start: the update is abandoned and its
-    /// predecessor serves on, the failure naming the sandbox's reason. A target whose suite could
-    /// not be compared (another checkpoint, tokenizer or probe suite, or no baseline of its
-    /// predecessor) parks with the reason as its `uncompared`. Any other start serves without a
-    /// baseline when its sandbox holds none, and the next update starts another sandbox
-    /// ([`shadow::ShadowSandbox::verify`]).
-    fn shadowed(&mut self, shadowed: Result<Option<shadow::Succession>>) {
+    /// Handles the outcome of an epoch update target's sanitizer comparison against its
+    /// predecessor (`sanitizer::Sanitizer::succeed`). A target whose sanitizer fails or refuses
+    /// fails its start so the predecessor keeps serving; a target whose predecessor reference does
+    /// not apply parks with the reason in `uncompared`. Any subsequent generation update runs
+    /// [`sanitizer::Sanitizer::verify`] on demand.
+    fn sanitized(&mut self, sanitized: Result<Option<sanitizer::Succession>>) {
         let target = ranks::beside(&self.launch).filter(|_| self.lifecycle == Lifecycle::Starting);
-        match (shadowed, target) {
+        match (sanitized, target) {
             (Err(error), Some(predecessor)) => {
                 let reason = format!(
-                    "the epoch update target's shadow sandbox did not judge it against epoch \
+                    "the epoch update target's sanitizer did not judge it against epoch \
                      {predecessor}: {error:#}"
                 );
                 return self.fail(
@@ -3201,7 +3228,7 @@ impl MainProcess {
             }
             (Err(error), None) => tracing::warn!(
                 error = %format!("{error:#}"),
-                "the shadow sandbox holds no baseline at the engine's start"
+                "the sanitizer did not initialize at the engine's start"
             ),
             (Ok(Some(succession)), Some(predecessor)) => {
                 if let Err(reason) = self.succeeded(predecessor, succession) {
@@ -3214,6 +3241,15 @@ impl MainProcess {
             (Ok(_), _) => {}
         }
         if self.lifecycle == Lifecycle::Starting {
+            if let Some(sanitizer) = &self.sanitizer
+                && let Err(error) = sanitizer.mark_parked()
+            {
+                let reason = format!("{error:#}");
+                return self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                );
+            }
             self.start_ended();
         }
     }
@@ -3228,20 +3264,19 @@ impl MainProcess {
     fn succeeded(
         &mut self,
         predecessor: u64,
-        succession: shadow::Succession,
+        succession: sanitizer::Succession,
     ) -> std::result::Result<(), String> {
         let (metrics, verdict, reordered) = match succession {
-            shadow::Succession::Uncompared(reason) => {
+            sanitizer::Succession::Uncompared(reason) => {
                 tracing::warn!(
                     predecessor,
                     reason,
-                    "the shadow sandbox did not compare the epoch update's target with its \
-                     predecessor"
+                    "the sanitizer did not compare the epoch update's target with its predecessor"
                 );
                 self.succession_uncompared = vec![format!("epoch {predecessor}: {reason}")];
                 return Ok(());
             }
-            shadow::Succession::Judged {
+            sanitizer::Succession::Judged {
                 metrics,
                 verdict,
                 reordered,
@@ -3256,39 +3291,34 @@ impl MainProcess {
         tracing::info!(
             predecessor,
             verdict = ?verdict,
+            d_max = metrics.d_max,
+            d_mean = metrics.d_mean,
+            eps_nat_max = metrics.eps_nat_max,
+            eps_nat_mean = metrics.eps_nat_mean,
+            max_bound = metrics.max_bound,
+            mean_bound = metrics.mean_bound,
+            poison_tampered_bytes = metrics.poison_tampered_bytes,
+            non_finite_rows = metrics.non_finite_rows,
             l_inf = metrics.l_inf,
-            js_mean = metrics.js_mean,
-            js_max = metrics.js_max,
             l1_mean = metrics.l1_mean,
-            top1_dlogp_p50 = metrics.top1_dlogp_p50,
-            top1_dlogp_p95 = metrics.top1_dlogp_p95,
-            top1_dlogp_max = metrics.top1_dlogp_max,
-            near_tie_pass = metrics.near_tie_pass,
             rows = metrics.rows,
             flips = metrics.flips,
             draft_mismatches = metrics.draft_mismatches,
-            diverged_rows = metrics.diverged_rows,
             worst_step,
             step_difference,
             reordered = reordered.as_deref().unwrap_or(""),
-            "the shadow sandbox judged the epoch update's target against its predecessor"
+            "the sanitizer judged the epoch update's target against its predecessor"
         );
         // A refusal across parallel layouts names the order of the reductions beside the bounds
         // it failed, the cause its record states.
-        let layouts = reordered.map_or_else(String::new, |reordered| format!("; {reordered}"));
         match verdict {
-            shadow::Verdict::Refused(reason) => Err(format!(
-                "the shadow sandbox refused the epoch update's target against epoch \
-                 {predecessor}: {reason}; probe step {worst_step} differed most, by \
-                 {step_difference} (l_inf={}, js_max={}, l1_mean={}, top1_dlogp_p95={}, \
-                 near_tie_pass={}){layouts}",
-                metrics.l_inf,
-                metrics.js_max,
-                metrics.l1_mean,
-                metrics.top1_dlogp_p95,
-                metrics.near_tie_pass
+            sanitizer::Verdict::Refused(reason) => Err(format_succession_refusal(
+                predecessor,
+                &metrics,
+                &reason,
+                reordered.as_deref(),
             )),
-            _ => Ok(()),
+            sanitizer::Verdict::Admitted => Ok(()),
         }
     }
 
@@ -3454,16 +3484,15 @@ impl MainProcess {
         // A standby that parked without its device memory starts its sandbox now, beside the
         // requests it serves: its baseline suite waits until no request runs or waits, or
         // until an update needs it.
-        self.spawn_shadow();
+        self.spawn_sanitizer();
     }
 
-    /// Starts the resident shadow sandbox, where every later generation update is verified
-    /// before it reaches the engine (`shadow`), when none is held: for an engine that schedules
-    /// its own token-step ranks, all on this host. Media-only deployments have no causal token
-    /// buckets for the shadow sandbox to probe.
-    fn spawn_shadow(&mut self) {
-        if self.shadow.is_none()
-            && !self.shadow_held
+    /// Creates the lightweight on-demand sanitizer handle, where every later generation update is
+    /// verified before it reaches the engine (`sanitizer`), when none is held: for an engine that
+    /// schedules its own token-step ranks. Media-only deployments have no causal token buckets
+    /// for the sanitizer to replay.
+    fn spawn_sanitizer(&mut self) {
+        if self.sanitizer.is_none()
             && self.engine.as_ref().is_some_and(|engine| {
                 engine.upstream.is_none()
                     && engine
@@ -3471,22 +3500,41 @@ impl MainProcess {
                         .iter()
                         .any(|(_, capacity)| capacity.serves_tokens())
             })
-            && shadow::ShadowSandbox::supported(&self.launch)
+            && sanitizer::Sanitizer::supported(&self.launch)
             && let Some(storage) = self.storage.clone()
         {
-            // An engine whose ranks span hosts starts each sandbox's members through its peers.
+            // An engine whose ranks span hosts starts each sanitizer's members through its peers.
             let members = self
                 .engine
                 .as_ref()
                 .filter(|engine| engine.binding.has_peers())
-                .map(|engine| Arc::clone(&engine.binding) as Arc<dyn shadow::MemberHosts>);
-            self.shadow = Some(shadow::ShadowSandbox::spawn(
-                self.launch.clone(),
-                storage,
-                self.options.clone(),
-                self.serving_idle(),
-                members,
-            ));
+                .map(|engine| Arc::clone(&engine.binding) as Arc<dyn sanitizer::MemberHosts>);
+            let sanitizer =
+                if self.lifecycle == Lifecycle::Starting && ranks::beside(&self.launch).is_some() {
+                    let handle = sanitizer::Sanitizer::for_start(
+                        self.launch.clone(),
+                        storage,
+                        self.options.clone(),
+                        self.serving_idle(),
+                        members,
+                        hlse_core::updater::sanitizer::StartKind::EpochTarget {
+                            early_eligible: false,
+                            comparison_required: self.launch.engine_config.sanitizer.enabled,
+                        },
+                    );
+                    handle.weights_published();
+                    let _ = handle.begin_settle_warm();
+                    handle
+                } else {
+                    sanitizer::Sanitizer::spawn(
+                        self.launch.clone(),
+                        storage,
+                        self.options.clone(),
+                        self.serving_idle(),
+                        members,
+                    )
+                };
+            self.sanitizer = Some(sanitizer);
         }
     }
 
@@ -3631,8 +3679,15 @@ impl MainProcess {
         // The generation update in flight is the prepare's update's from here on.
         self.updating = prepare.update;
         let updating = self.updating;
-        let shaped = match self.shaped(prepare.graphs.clone()) {
-            Ok(shaped) => shaped,
+        let stated_graphs = match prepare
+            .graphs
+            .clone()
+            .map(proto::config::GraphOptions::try_from)
+            .transpose()
+            .map_err(|error| format!("the generation's graph options: {error}"))
+        {
+            Ok(Some(stated)) if stated != self.options => Some(stated),
+            Ok(_) => None,
             Err(reason) => {
                 if let Some(peer_modules) = self
                     .engine
@@ -3652,19 +3707,18 @@ impl MainProcess {
         };
         // The schedulers serve the modules of the generation's packages: the ones its graph
         // options state, or the serving ones.
-        let stated = shaped
-            .as_ref()
-            .map_or(&self.options, |(_, shaped)| &shaped.options);
+        let stated = stated_graphs.as_ref().unwrap_or(&self.options);
         let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
         let (next_drafts, next_drafter) = (stated.num_draft_tokens, stated.drafter.clone());
         let serving_options = self.options.clone();
         let engine_config = self.launch.engine_config.clone();
+        let engine_bounds = engine.bounds();
 
         let workers = engine.workers.clone();
         // The scheduler node's sandbox verifies the generation over every rank, a peer's
         // through the member it holds: a peer verifies nothing itself.
         let sandbox = match engine.upstream {
-            None => Verifier::Here(self.shadow.clone()),
+            None => Verifier::Here(self.sanitizer.clone()),
             Some(_) => Verifier::SchedulerNode,
         };
         // The scheduler node waits, before it states the generation prepared, until every rank
@@ -3701,14 +3755,44 @@ impl MainProcess {
                 .recv()
                 .map_err(|_| anyhow::anyhow!("the engine ended before loading modules"))?
         };
-        // The sandbox's probe forwards of the generation end within the epoch's comparison bound,
-        // or the generation is abandoned.
-        let bound = self.launch.engine_config.worker.compare_timeout;
-        let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
-        let mut shaped = shaped.map(|(_, shaped)| shaped);
+        // The sanitizer's candidate kernel build uses `builder_config.timeout` while its execution
+        // step budget uses `sanitizer_config.timeout` (read from live `Tuning`).
+        let bound = self.launch.engine_config.builder.timeout;
+        let replay_batches: Vec<proto::replay::ReplayBatch> = if prepare.replay_batches.is_empty() {
+            Vec::new()
+        } else {
+            match service::msgpack::decode(&prepare.replay_batches) {
+                Ok(batches) => batches,
+                Err(error) => {
+                    tracing::warn!(%error, "could not decode Prepare.replay_batches");
+                    Vec::new()
+                }
+            }
+        };
         self.work(Box::new(move || {
-            // Resolve package probes on the preparation worker thread rather than the control loop
-            // so building wasm modules never stalls HTTP intake or `/v1/models`.
+            // Build candidate runner options (which may compile the deployment's wasm module) and
+            // resolve package probes on the preparation worker thread rather than the control loop
+            // so building wasm modules never stalls HTTP intake, streaming output, or `/v1/models`.
+            let shaped = match stated_graphs
+                .map(|stated| {
+                    shape_generation(&engine_config, &engine_bounds, &serving_options, stated)
+                })
+                .transpose()
+            {
+                Ok(shaped) => shaped,
+                Err(error) => {
+                    if let Some(peer_modules) = peer_modules.as_ref() {
+                        peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                    }
+                    return Completed::Prepared {
+                        generation,
+                        update: updating,
+                        result: Box::new(Err(error)),
+                    };
+                }
+            };
+            let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
+            let mut shaped = shaped.map(|(_, shaped)| shaped);
             let next_probes = crate::probes::device(&builtins, package.as_ref());
             if let Some(markers) = crate::profiling::markers::Markers::installed() {
                 markers.place(generation, Arc::clone(&next_probes));
@@ -3721,11 +3805,12 @@ impl MainProcess {
                     );
                     options.recapture = next_probes != serving_probes;
                 }
-                // The generation is verified in the shadow sandbox before anything of it
-                // reaches the engine.
+                // The generation is verified in the sanitizer before anything of it reaches the
+                // engine.
                 verify(
                     &sandbox,
                     (generation, options.as_ref()),
+                    replay_batches.clone(),
                     bound,
                     (&serving_options, &engine_config),
                 )
@@ -3829,57 +3914,6 @@ impl MainProcess {
             let _ = reply.send(result);
             Completed::Noop
         }));
-    }
-
-    /// The graph options `stated`, a `Prepare`'s, where they differ from the serving ones: as
-    /// this process's runners take them, and with the bounds they hold the engine to. `None`
-    /// for a generation of the serving options, and for one that states none.
-    ///
-    /// # Errors
-    ///
-    /// Options of a bucket size of zero or one the deployment's bounds refuse
-    /// (`shapes::runner_options`), or an engine that has not started.
-    fn shaped(
-        &self,
-        stated: Option<proto::process::GraphOptions>,
-    ) -> std::result::Result<Option<(Option<generation::Options>, Shaped)>, String> {
-        let Some(stated) = stated else {
-            return Ok(None);
-        };
-        let stated = proto::config::GraphOptions::try_from(stated)
-            .map_err(|error| format!("the generation's graph options: {error}"))?;
-        if stated == self.options {
-            return Ok(None);
-        }
-        // Only the buckets, the candidates, the drafts and the acceptance rule the model opens
-        // with shape the runners: options that differ in their modules alone keep every runner's
-        // shape and graphs, and capture again only the buckets whose launches the generation's
-        // model changes.
-        let reshapes = stated.reshapes(&self.options);
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| format!("{:#}", starting()))?;
-        let config = &self.launch.engine_config;
-        let runners = shapes::runner_options(config, &stated)
-            .map_err(|error| format!("the generation's graph options: {error:#}"))?;
-        let bounds = engine.bounds().under(config, &runners, stated.max_logprobs);
-        // `recapture` requires building wasm modules, so `prepare` populates it on the
-        // preparation worker thread instead of stalling the engine's control loop.
-        Ok(Some((
-            Some(generation::Options {
-                stated: stated.clone(),
-                runners,
-                reshapes,
-                recapture: false,
-                serving: self.options.clone(),
-            }),
-            Shaped {
-                options: stated,
-                bounds,
-                reshapes,
-            },
-        )))
     }
 
     /// Runs the step-boundary schedule swap for an [`proto::reload::Effect::Program`] update on
@@ -4128,8 +4162,8 @@ impl MainProcess {
     /// KV cache back into the room its preparation took and its reclaim gives back.
     fn discard(&mut self, generation: u64) {
         self.prepared = None;
-        if let Some(sandbox) = &self.shadow {
-            sandbox.discard(generation);
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.discard(generation);
         }
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -4288,8 +4322,8 @@ impl MainProcess {
         };
         // The engine serves the generation from here on; the sandbox learns it when the job
         // below ends (`committed`, `rolled_back`), and verifies nothing before.
-        if let Some(sandbox) = &self.shadow {
-            sandbox.committing(generation);
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.committing(generation);
         }
         // A peer's ranks commit on the scheduler node's frame, which switched them before the
         // trial began: the regions the generation replaced on its devices are given back.
@@ -4383,8 +4417,8 @@ impl MainProcess {
         match committed {
             Ok(()) => self.commit_released(generation),
             Err(error) => {
-                if let Some(sandbox) = &self.shadow {
-                    sandbox.settled(generation);
+                if let Some(sanitizer) = &self.sanitizer {
+                    sanitizer.settled(generation);
                 }
                 let reason = format!("the commit of generation {generation} failed: {error:#}");
                 self.fail(
@@ -4406,8 +4440,8 @@ impl MainProcess {
             ops::set_sources(sources);
         }
         // The shadow sandbox's baseline is the generation that serves.
-        if let Some(sandbox) = &self.shadow {
-            sandbox.commit(generation, self.options.clone());
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.commit(generation, self.options.clone());
         }
         self.grow_after_update();
         self.state_ledger(format!("the commit of generation {generation}"));
@@ -4533,8 +4567,8 @@ impl MainProcess {
     /// A switch back to `kept` ended.
     fn rolled_back(&mut self, kept: u64, update: u64, reason: String, rolled: Result<()>) {
         if let Err(error) = rolled {
-            if let Some(sandbox) = &self.shadow {
-                sandbox.settled(self.generation);
+            if let Some(sanitizer) = &self.sanitizer {
+                sanitizer.settled(self.generation);
             }
             let reason = format!("the rollback to generation {kept} failed: {error:#}");
             self.fail(
@@ -4549,8 +4583,8 @@ impl MainProcess {
             self.generation = kept;
         }
         // The shadow sandbox keeps the kept generation as its baseline.
-        if let Some(sandbox) = &self.shadow {
-            sandbox.discard(left);
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.discard(left);
         }
         if let (Some(numerics), Some(engine)) = (self.kept_numerics.take(), self.engine.as_mut()) {
             engine.numerics = numerics;
@@ -4879,7 +4913,7 @@ impl MainProcess {
                 if devices.values().any(|&bytes| bytes > 0)
                     && let Ok((schedulers, head, binding)) = self.segment_parts()
                 {
-                    let wait = self.launch.engine_config.worker.compare_timeout;
+                    let wait = self.launch.engine_config.sanitizer.timeout;
                     let id = start.id;
                     self.serial(Box::new(move || {
                         let result = operations::shrink_for_limits(
@@ -4929,7 +4963,7 @@ impl MainProcess {
                 self.operated(front, id, Ok(None));
             }
             Kind::Tune(tune) => self.tune(front, &tune),
-            Kind::HoldShadow(hold) => self.hold_shadow(front, &hold),
+            Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {
                 self.prepared_experts.clear();
@@ -5013,9 +5047,11 @@ impl MainProcess {
         config.kv_cache.lease = tuning.lease;
         config.worker.watchdog_timeout = tuning.watchdog_timeout;
         config.worker.report_period = tuning.report_period;
-        config.worker.compare_timeout = tuning.compare_timeout;
-        config.worker.shadow = tuning.shadow;
+        config.sanitizer = tuning.sanitizer;
         config.worker.copy_budget = tuning.copy_budget;
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.set_settings(sanitizer::SanitizerSettings::from_config(tuning.sanitizer));
+        }
         config.profiling.nvtx_ranges = tuning.nvtx_ranges;
         config
             .profiling
@@ -5054,6 +5090,7 @@ impl MainProcess {
 fn verify(
     verifier: &Verifier,
     (generation, options): (u64, Option<&generation::Options>),
+    replay_batches: Vec<proto::replay::ReplayBatch>,
     bound: Duration,
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
 ) -> Result<Verification> {
@@ -5064,19 +5101,23 @@ fn verify(
         Verifier::SchedulerNode => return Ok(Verification::default()),
         Verifier::Here(sandbox) => sandbox.as_ref(),
     };
-    let Some(sandbox) = sandbox else {
+    let Some(sanitizer) = sandbox else {
         return Ok(Verification {
             uncompared: vec![format!(
-                "generation {generation}: the engine runs no shadow sandbox to verify it in"
+                "generation {generation}: the engine runs no sanitizer to verify it in"
             )],
             opens: 0,
         });
     };
-    let outcome = sandbox.verify(
-        generation,
-        (options.stated.clone(), options.serving.clone()),
-        (config.worker.shadow, bound),
-    )?;
+    if !config.sanitizer.enabled {
+        return Ok(Verification {
+            uncompared: vec![format!(
+                "generation {generation}: sanitizer disabled (`sanitizer_config.enabled = false`)"
+            )],
+            opens: 0,
+        });
+    }
+    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches, bound)?;
     let metrics = &outcome.metrics;
     let (worst_step, step_difference) = metrics
         .worst_step
@@ -5088,19 +5129,19 @@ fn verify(
     tracing::info!(
         generation,
         verdict = ?outcome.verdict,
-        rechecked = outcome.rechecked,
+        d_max = metrics.d_max,
+        d_mean = metrics.d_mean,
+        eps_nat_max = metrics.eps_nat_max,
+        eps_nat_mean = metrics.eps_nat_mean,
+        max_bound = metrics.max_bound,
+        mean_bound = metrics.mean_bound,
+        poison_tampered_bytes = metrics.poison_tampered_bytes,
+        non_finite_rows = metrics.non_finite_rows,
         l_inf = metrics.l_inf,
-        js_mean = metrics.js_mean,
-        js_max = metrics.js_max,
         l1_mean = metrics.l1_mean,
-        top1_dlogp_p50 = metrics.top1_dlogp_p50,
-        top1_dlogp_p95 = metrics.top1_dlogp_p95,
-        top1_dlogp_max = metrics.top1_dlogp_max,
-        near_tie_pass = metrics.near_tie_pass,
         rows = metrics.rows,
         flips = metrics.flips,
         draft_mismatches = metrics.draft_mismatches,
-        diverged_rows = metrics.diverged_rows,
         worst_step,
         step_difference,
         operator_calls = operator.map(|check| check.calls),
@@ -5108,20 +5149,21 @@ fn verify(
         worst_operator = operator.and_then(|check| check.worst.as_deref()),
         operator_refused = operator.and_then(|check| check.refused.as_deref()),
         forward_ms = outcome.forward_ms,
-        "the shadow sandbox computed the generation's probe steps"
+        "the sanitizer evaluated the candidate generation on real ReplayBuffer traffic"
     );
     agreement(&outcome);
 
-    if let shadow::Verdict::Refused(reason) = &outcome.verdict {
-        sandbox.discard(generation);
+    if let sanitizer::Verdict::Refused(reason) = &outcome.verdict {
+        sanitizer.discard(generation);
         let operator = match operator {
             Some(check) => match (&check.refused, &check.worst) {
                 (Some(refused), _) => format!(
-                    "; the per-operator comparison of {:?} on step {} was refused: {refused}",
+                    "; offline per-operator diagnostic of {:?} on step {} was refused: {refused}",
                     check.changed, check.step
                 ),
                 (None, Some(worst)) => format!(
-                    "; operator {worst} differed most on step {}, by {} over {} calls",
+                    "; offline diagnostic: operator {worst} differed most on step {}, by {} over \
+                     {} calls",
                     check.step, check.largest, check.calls
                 ),
                 (None, None) => String::new(),
@@ -5129,18 +5171,22 @@ fn verify(
             None => String::new(),
         };
         bail!(
-            "the shadow sandbox refused generation {generation}: {reason}; probe step \
-             {worst_step} differed most, by {step_difference} (l_inf={}, js_max={}, l1_mean={}, \
-             top1_dlogp_p95={}, near_tie_pass={}){operator}",
-            metrics.l_inf,
-            metrics.js_max,
-            metrics.l1_mean,
-            metrics.top1_dlogp_p95,
-            metrics.near_tie_pass
+            "the sanitizer refused generation {generation}: {reason}; replay step {worst_step} \
+             differed most, by {step_difference} (d_max={}, max_bound={}, d_mean={}, \
+             mean_bound={}, eps_nat_max={}, eps_nat_mean={}, poison_tampered_bytes={}, \
+             non_finite_rows={}){operator}",
+            metrics.d_max,
+            metrics.max_bound,
+            metrics.d_mean,
+            metrics.mean_bound,
+            metrics.eps_nat_max,
+            metrics.eps_nat_mean,
+            metrics.poison_tampered_bytes,
+            metrics.non_finite_rows
         );
     }
     if let Err(error) = judge(serving, config, &outcome) {
-        sandbox.discard(generation);
+        sanitizer.discard(generation);
         return Err(error);
     }
     Ok(Verification {
@@ -5151,10 +5197,10 @@ fn verify(
 
 /// Where an engine's generations are verified ([`verify`]).
 enum Verifier {
-    /// In the engine's own sandbox: the scheduler node's, which holds every rank of the engine
+    /// In the engine's own sanitizer: the scheduler node's, which holds every rank of the engine
     /// through its members on the peers' hosts; `None` for an engine that runs none
-    /// ([`shadow::ShadowSandbox::supported`]).
-    Here(Option<Arc<shadow::ShadowSandbox>>),
+    /// ([`sanitizer::Sanitizer::supported`]).
+    Here(Option<Arc<sanitizer::Sanitizer>>),
     /// By the scheduler node: this engine is a peer.
     SchedulerNode,
 }
@@ -5165,13 +5211,44 @@ struct Verification {
     /// What of the generation went unverified, each with the reason; empty when the sandbox
     /// verified it, or it had nothing to verify.
     uncompared: Vec<String>,
-    /// How many times the sandbox opened a model to verify the generation
-    /// ([`shadow::VerifyOutcome::opens`]).
+    /// How many times the sanitizer opened a model to verify the generation
+    /// ([`sanitizer::VerifyOutcome::opens`]).
     opens: u64,
 }
 
-/// Judges a generation the shadow sandbox passed by the controllers the serving generation's
-/// packages of `serving` register, asked as the update prepares with the sandbox's metrics of
+/// Formats a cross-epoch sanitizer refusal identically for both overlapped (`start::start`) and
+/// post-start (`MainProcess::succeeded`) epoch update verification paths.
+pub(crate) fn format_succession_refusal(
+    predecessor: u64,
+    metrics: &sanitizer::GateMetrics,
+    reason: &str,
+    reordered: Option<&str>,
+) -> String {
+    let (worst_step, step_difference) = metrics
+        .worst_step
+        .as_ref()
+        .map_or(("", 0.0), |(_, label, difference)| {
+            (label.as_str(), *difference)
+        });
+    let layouts = reordered.map_or_else(String::new, |reordered| format!("; {reordered}"));
+    format!(
+        "the sanitizer refused the epoch update's target against epoch {predecessor}: \
+         {reason}; replay step {worst_step} differed most, by {step_difference} \
+         (d_max={}, max_bound={}, d_mean={}, mean_bound={}, eps_nat_max={}, \
+         eps_nat_mean={}, poison_tampered_bytes={}, non_finite_rows={}){layouts}",
+        metrics.d_max,
+        metrics.max_bound,
+        metrics.d_mean,
+        metrics.mean_bound,
+        metrics.eps_nat_max,
+        metrics.eps_nat_mean,
+        metrics.poison_tampered_bytes,
+        metrics.non_finite_rows
+    )
+}
+
+/// Judges a generation the sanitizer passed by the controllers the serving generation's
+/// packages of `serving` register, asked as the update prepares with the sanitizer's metrics of
 /// `outcome` lent as the series `comparison.*` ([`COMPARISON_SERIES`]): one that answers the
 /// kept side's options abandons the generation.
 ///
@@ -5182,7 +5259,7 @@ struct Verification {
 fn judge(
     serving: &proto::config::GraphOptions,
     config: &proto::config::EngineConfig,
-    outcome: &shadow::VerifyOutcome,
+    outcome: &sanitizer::VerifyOutcome,
 ) -> Result<()> {
     let built = crate::package::module(&serving.builtins)
         .map_err(|error| anyhow::anyhow!("building builtins for controller: {error}"))?;
@@ -5231,29 +5308,29 @@ fn judge(
     Ok(())
 }
 
-/// The series a preparation's controllers read of the shadow sandbox's outcome, by name.
+/// The series a preparation's controllers read of the sanitizer's outcome, by name.
 const COMPARISON_SERIES: [&str; 8] = [
     "comparison.max_relative_diff",
     "comparison.js_mean",
     "comparison.js_max",
     "comparison.l1_mean",
-    "comparison.top1_dlogp_p95",
-    "comparison.near_tie_pass",
+    "comparison.eps_nat_mean",
+    "comparison.eps_nat_max",
     "comparison.max_op_diff",
     "comparison.draft_mismatches",
 ];
 
 /// The readings of [`COMPARISON_SERIES`] in `outcome`, in order; `comparison.max_op_diff` is
-/// zero when no per-operator comparison ran.
-fn comparison_series(outcome: &shadow::VerifyOutcome) -> [(&'static str, f64); 8] {
+/// zero when no post-rejection offline per-operator diagnostic ran.
+fn comparison_series(outcome: &sanitizer::VerifyOutcome) -> [(&'static str, f64); 8] {
     let metrics = &outcome.metrics;
     let values = [
         metrics.l_inf,
-        metrics.js_mean,
-        metrics.js_max,
+        metrics.d_mean,
+        metrics.d_max,
         metrics.l1_mean,
-        metrics.top1_dlogp_p95,
-        metrics.near_tie_pass,
+        metrics.eps_nat_mean,
+        metrics.eps_nat_max,
         outcome.operator.as_ref().map_or(0.0, |check| check.largest),
         metrics.draft_mismatches as f64,
     ];
@@ -5263,7 +5340,7 @@ fn comparison_series(outcome: &shadow::VerifyOutcome) -> [(&'static str, f64); 8
 /// Closes a `Model::forward` probe span of each side of a verified generation, when a probe
 /// attaches to it: the tokens the candidate chose at each probe row, with the reference the
 /// serving generation chose, which the probe compares (`agreement`).
-fn agreement(outcome: &shadow::VerifyOutcome) {
+fn agreement(outcome: &sanitizer::VerifyOutcome) {
     const MODEL_FORWARD: &str = "Model::forward";
     if !crate::probes::attached(MODEL_FORWARD) {
         return;

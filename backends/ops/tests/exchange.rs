@@ -27,7 +27,7 @@ use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 
-use compile::{Build, Cache, Jobs, Key, Target};
+use builder::{Build, Cache, Jobs, Key, Target};
 use ops::abi::MESSAGE;
 use ops::moe::ExchangeTransport;
 use ops::moe::exchange::{
@@ -36,7 +36,7 @@ use ops::moe::exchange::{
 };
 use ops::{Context, Generation, Image, Operand};
 use platform::{DeviceAllocation, DeviceId, Stream};
-use proto::config::{CompileConfig, positive};
+use proto::config::{BuilderConfig, positive};
 use tensor::{DType, Device, Tensor};
 
 /// The ranks, one per device, and the exchange's extents: the hidden width, the routes per
@@ -116,10 +116,10 @@ fn jobs() -> Option<(Jobs, Arc<Build>)> {
     let cache = Cache::new(Vec::new(), scratch.join("modules")).unwrap();
     let jobs = Jobs::new(
         cache,
-        compile::Environment::of(Some(&tree)),
-        &CompileConfig {
+        builder::Environment::of(Some(&tree)),
+        &BuilderConfig {
             max_jobs: positive(8),
-            ..CompileConfig::default()
+            ..BuilderConfig::default()
         },
         scratch.join("slots"),
         scratch.join("pins"),

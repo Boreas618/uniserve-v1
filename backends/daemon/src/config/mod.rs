@@ -116,8 +116,9 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         device_config: Every,
         moe_config: Of(Kind::Chat),
         cuda_graph_config: Every,
-        compile_config: Every,
+        builder_config: Every,
         worker_config: Every,
+        sanitizer_config: Every,
         profiling_config: Every,
         kv_events_config: Of(Kind::Chat),
         logging_config: Every,
@@ -363,13 +364,16 @@ pub struct Config {
     pub moe_config: MoeConfig,
     #[reload(generation)]
     pub cuda_graph_config: CudaGraphConfig,
-    /// The compile cache every engine process compiles and finds its kernels' modules through
-    /// (`compile_config`): its read-only roots, its writable root and the bounds of its compile
-    /// jobs. An engine reads it once, at its start.
+    /// The kernel and module builder every engine process compiles and finds its kernels' modules
+    /// through (`builder_config`): its read-only roots, its writable root and the bounds of its
+    /// build jobs. An engine reads it once, at its start.
     #[reload(epoch)]
-    pub compile_config: proto::config::CompileConfig,
+    pub builder_config: proto::config::BuilderConfig,
     #[reload(fields)]
     pub worker_config: WorkerConfig,
+    /// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
+    #[reload(fields)]
+    pub sanitizer_config: proto::config::SanitizerConfig,
     #[reload(fields)]
     pub profiling_config: ProfilingConfig,
     /// The KV events the schedulers publish in SGLang's ZMQ format (`kv_events_config`).
@@ -444,8 +448,9 @@ impl Default for Config {
             device_config: DeviceConfig::default(),
             moe_config: MoeConfig::default(),
             cuda_graph_config: CudaGraphConfig::default(),
-            compile_config: proto::config::CompileConfig::default(),
+            builder_config: proto::config::BuilderConfig::default(),
             worker_config: WorkerConfig::default(),
+            sanitizer_config: proto::config::SanitizerConfig::default(),
             profiling_config: ProfilingConfig::default(),
             kv_events_config: proto::config::KvEventsConfig::default(),
             logging_config: LoggingConfig::default(),
@@ -632,7 +637,7 @@ fn chat(config: &ChatConfig) -> anyhow::Result<hlse::processor::ChatOptions> {
 /// The configuration this deployment's epoch engines are built from.
 ///
 /// The engines' build is the one this daemon's image starts with this daemon's sysroot
-/// ([`compile::sysroot::engine_build`]): a daemon starts every engine from its own image, in its
+/// ([`builder::sysroot::engine_build`]): a daemon starts every engine from its own image, in its
 /// own environment. An epoch a daemon of another image or sysroot started states the build its
 /// engines reported, so a configuration of this build differs from it (`epoch::change`).
 pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
@@ -660,7 +665,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         )?,
     };
     let engine = proto::config::EngineConfig {
-        executable: compile::sysroot::engine_build(),
+        executable: builder::sysroot::engine_build(),
         model: proto::config::ModelConfig {
             // The stated sources; the leader resolves each to the directory its engines
             // open when it resolves the checkpoint (`leader::prepare::prepare_engine`).
@@ -699,8 +704,9 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         kv_cache: config.kv_cache_config.clone(),
         moe: config.moe_config.clone(),
         cuda_graph: config.cuda_graph_config.clone(),
-        compile: config.compile_config.clone(),
+        builder: config.builder_config.clone(),
         worker: config.worker_config.clone(),
+        sanitizer: config.sanitizer_config,
         speculative: config.speculative_config.clone(),
         video: config.video_config.clone(),
         processor_options: config.mm_processor_kwargs.clone(),

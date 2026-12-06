@@ -32,7 +32,7 @@ MOE_DIR = ROOT / "packages" / "kernels" / "builtin-kernels" / "kernels" / "moe"
 ABI_INC = (
     ROOT
     / "backends"
-    / "compile"
+    / "builder"
     / "python"
     / "kernels"
     / "src"

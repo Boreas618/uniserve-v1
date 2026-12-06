@@ -84,6 +84,9 @@ struct Configuration {
     toggles_claims: bool,
     /// Whether the nodes' failure to reap a stopped process in time changes between inputs.
     toggles_stops: bool,
+    /// Whether `HoldSanitizer` (`held == true`) is driven as explicit alphabet inputs (`true`)
+    /// rather than settled automatically with the nodes' synchronous effects (`false`).
+    manual_sanitizer_hold: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,6 +130,9 @@ enum Input {
     /// take becomes whole.
     Steer,
     Relaunched(u64, u64),
+    /// The leader reports that the serving engine of `launch` held (`true`) or failed to hold
+    /// (`false`) its colocated sanitizer.
+    SanitizerHeld(u64, bool),
     /// The leader reports how the engine of the launch took the program asked of it.
     Program(u64, ProgramEnd),
     /// The leader started the engine of the replica at the launch.
@@ -163,6 +169,7 @@ fn configurations() -> Vec<Configuration> {
         depth: 9,
         toggles_claims: false,
         toggles_stops: false,
+        manual_sanitizer_hold: false,
     };
     let replicas = vec![engine(HOST, 4, 0, SERVING), engine(OTHER, 5, 1, SERVING)];
     vec![
@@ -180,6 +187,7 @@ fn configurations() -> Vec<Configuration> {
             depth: 9,
             toggles_claims: false,
             toggles_stops: false,
+            manual_sanitizer_hold: false,
         },
         Configuration {
             relaunch: Some((4, 20)),
@@ -240,6 +248,11 @@ fn configurations() -> Vec<Configuration> {
             ..epoch("epoch-refused-spawn")
         },
         Configuration {
+            manual_sanitizer_hold: true,
+            depth: 5,
+            ..epoch("epoch-sanitizer-hold")
+        },
+        Configuration {
             form: Form::Program,
             serving: replicas.clone(),
             targets: Vec::new(),
@@ -271,6 +284,8 @@ struct Deployment {
     trace: Arc<Trace>,
     /// The recovery's starts taken that no input reported yet.
     restarts: Vec<hlse_core::updater::Restart>,
+    /// The sanitizer holds (`held == true`) taken that no input reported yet.
+    sanitizer_holds: Vec<hlse_core::updater::HoldSanitizer>,
 }
 
 fn scopes(rank: u32) -> Vec<process::Scope> {
@@ -445,6 +460,7 @@ impl Deployment {
             engines,
             trace,
             restarts: Vec::new(),
+            sanitizer_holds: Vec::new(),
         };
         deployment.updater.trace_to(Arc::clone(&deployment.trace));
         if let Some(update) = update {
@@ -452,8 +468,35 @@ impl Deployment {
                 .updater
                 .apply(update)
                 .expect("no update is in flight");
+            // Settle initial `HoldSanitizer` (leaving the resulting target spawns pending, as
+            // before `HoldSanitizer` existed) unless this configuration drives holds manually.
+            if !configuration.manual_sanitizer_hold {
+                for (hold, _) in deployment.updater.hold_sanitizers() {
+                    deployment.updater.done(|now_ns| hold.done(now_ns));
+                }
+            }
         }
         deployment
+    }
+
+    /// Settles node replies and (unless `manual_sanitizer_hold` is true for `held == true`)
+    /// sanitizer hold/release effects until nothing remains queued.
+    fn settle_effects(&mut self, manual_sanitizer_hold: bool) {
+        loop {
+            self.engines.settle(&self.updater);
+            let mut settled_hold = false;
+            for (hold, _) in self.updater.hold_sanitizers() {
+                if hold.held() && manual_sanitizer_hold {
+                    self.sanitizer_holds.push(hold);
+                } else {
+                    self.updater.done(|now_ns| hold.done(now_ns));
+                    settled_hold = true;
+                }
+            }
+            if !settled_hold {
+                break;
+            }
+        }
     }
 
     /// Acts on `input` as the engines, the nodes or the operator would.
@@ -547,6 +590,31 @@ impl Deployment {
                     ..configuration.refusals.clone()
                 });
             }
+            Input::SanitizerHeld(launch, ok) => {
+                for (hold, _) in self.updater.hold_sanitizers() {
+                    if hold.held() {
+                        self.sanitizer_holds.push(hold);
+                    } else {
+                        self.updater.done(|now_ns| hold.done(now_ns));
+                    }
+                }
+                let (answered, waiting) = std::mem::take(&mut self.sanitizer_holds)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|hold| hold.launch() == *launch);
+                self.sanitizer_holds = waiting;
+                for hold in answered {
+                    if *ok {
+                        self.updater.done(|now_ns| hold.done(now_ns));
+                    } else {
+                        self.updater.done(|now_ns| {
+                            hold.failed(
+                                "the serving engine did not hold its sanitizer".to_owned(),
+                                now_ns,
+                            )
+                        });
+                    }
+                }
+            }
             Input::Program(launch, end) => {
                 // The leader has the engine of `launch` take each program asked of it; the
                 // others wait for their own input.
@@ -595,8 +663,9 @@ impl Deployment {
                 ));
             }
         }
-        // The nodes reply to what the input made the updater ask of them before the next input.
-        self.engines.settle(&self.updater);
+        // The nodes reply to what the input made the updater ask of them before the next input;
+        // sanitizer holds/releases settle alongside them unless driven manually in the alphabet.
+        self.settle_effects(configuration.manual_sanitizer_hold);
     }
 }
 
@@ -675,6 +744,10 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
             }
             Form::Recovery | Form::Retention => {}
             Form::Epoch => {
+                if configuration.manual_sanitizer_hold && engine.launch == engine.head {
+                    inputs.push(Input::SanitizerHeld(launch, true));
+                    inputs.push(Input::SanitizerHeld(launch, false));
+                }
                 for kind in [
                     Kind::Drained(process::Drained {
                         epoch: engine.epoch,
@@ -853,19 +926,19 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
     let alphabet = alphabet(configuration);
     let start = Deployment::new(configuration);
     let records = start.trace.records();
-    let initial = records
-        .iter()
-        .rev()
-        .find_map(daemon_of)
-        .expect("the apply is recorded");
-    // The transition of the apply itself, from the state the trace opened with.
-    let opened = daemon_of(&records[0]).expect("the trace opens with the updater's state");
-    let last = &records[records.len() - 1];
+    // Every transition recorded during `Deployment::new` (the apply itself plus any settled
+    // sanitizer-hold / spawn / claim replies), chained from the state the trace opened with.
+    let mut pre = daemon_of(&records[0]).expect("the trace opens with the updater's state");
     let mut transitions = 0usize;
-    if records.len() > 1 {
+    for record in records.iter().skip(1) {
+        let post = daemon_of(record).expect("an updater's record states its state");
         write(&serde_json::json!({
-            "pre": opened, "input": last["input"], "out": last["out"], "post": initial,
+            "pre": pre,
+            "input": record["input"],
+            "out": record["out"],
+            "post": post,
         }));
+        pre = post;
         transitions += 1;
     }
 
@@ -1026,6 +1099,11 @@ fn epoch_claims() {
 #[test]
 fn epoch_refused_spawn() {
     enumerate_named("epoch-refused-spawn");
+}
+
+#[test]
+fn epoch_sanitizer_hold() {
+    enumerate_named("epoch-sanitizer-hold");
 }
 
 #[test]

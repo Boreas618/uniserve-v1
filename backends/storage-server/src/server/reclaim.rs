@@ -23,7 +23,7 @@ use hlse_core::device_storage::{
 use hlse_core::machine::Machine as _;
 
 use super::ledger::{Answer, GPUS, Input, refused};
-use super::tensors::Reserver;
+use super::tensors::{ReserveError, Reserver};
 use super::{ClientId, Handling, Server};
 use crate::control::{invalid, resource};
 use crate::timer::Timer;
@@ -206,6 +206,7 @@ pub(super) struct QuotaWaiter {
     pub(super) location: LocationId,
     pub(super) total: u64,
     pub(super) limit: Option<u64>,
+    pub(super) outside_limit: Option<u64>,
     pub(super) tags: Vec<(StorageTag, u64)>,
 }
 
@@ -245,7 +246,7 @@ impl Waiter for QuotaWaiter {
             client,
             self.reserver.clone(),
             self.gpu,
-            (self.total, self.limit),
+            (self.total, self.limit, self.outside_limit),
             &self.tags,
         ) {
             Ok(Handling::Response(reply, attachments)) => {
@@ -253,10 +254,13 @@ impl Waiter for QuotaWaiter {
                 server.respond(client, request_id, reply, &attachments);
                 WaiterOutcome::Replied(client)
             }
-            Err((ErrorKind::Quota, _)) => WaiterOutcome::RetryLater {
+            Err(ReserveError::Reclaimable((ErrorKind::Quota, _))) => WaiterOutcome::RetryLater {
                 quota_refused: true,
             },
-            Err((kind, message)) => {
+            Err(
+                ReserveError::Reclaimable((kind, message))
+                | ReserveError::Immediate((kind, message)),
+            ) => {
                 server.clear_client_held(client);
                 server.respond(client, request_id, Response::Error { kind, message }, &[]);
                 WaiterOutcome::Replied(client)

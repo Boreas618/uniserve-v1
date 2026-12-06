@@ -38,6 +38,7 @@ impl Phases {
         match &self.continuation {
             None => SpecContinuation::None,
             Some(Continuation::CopySources { .. }) => SpecContinuation::CopySources,
+            Some(Continuation::HoldSanitizers { .. }) => SpecContinuation::HoldSanitizers,
             Some(Continuation::SpawnTargets { .. }) => SpecContinuation::SpawnTargets,
             Some(Continuation::ClaimSeq { finish, .. }) => match finish {
                 ClaimFinish::Prepare { .. } => SpecContinuation::ClaimPrepare,
@@ -193,6 +194,7 @@ impl Phases {
         &&& match &self.continuation {
             None => true,
             Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
+            Some(Continuation::HoldSanitizers { pending, .. }) => pending@.len() > 0,
             Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
             Some(Continuation::ClaimSeq { steps, cursor, ticket, awaiting, .. }) => match ticket {
                 Some(_) => *cursor < steps@.len(),
@@ -235,10 +237,17 @@ impl Phases {
                         &&& idx_set_wf(t.drained@, u.nodes@.len())
                         &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
                         &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
                         &&& records_dom(self.records@).contains(t.plan.epoch)
                         &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
                         &&& match &self.continuation {
                             None => true,
+                            Some(Continuation::HoldSanitizers { pending, .. }) => {
+                                &&& !u.back
+                                &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
+                                &&& t.targets@.len() == 0
+                                &&& forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < u.nodes@.len()
+                            }
                             Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
                                 &&& !u.back
                                 &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
@@ -915,6 +924,7 @@ impl Phases {
             match &old(self).continuation {
                 None => true,
                 Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
+                Some(Continuation::HoldSanitizers { pending, .. }) => pending@.len() > 0,
                 Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
                 Some(Continuation::ClaimSeq { steps, cursor, ticket, awaiting, .. }) => match ticket {
                 Some(_) => *cursor < steps@.len(),
@@ -956,10 +966,17 @@ impl Phases {
                             &&& idx_set_wf(t.drained@, u.nodes@.len())
                             &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
                             &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                            &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
                             &&& records_dom(old(self).records@).contains(t.plan.epoch)
                             &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
                             &&& match &old(self).continuation {
                                 None => true,
+                                Some(Continuation::HoldSanitizers { pending, .. }) => {
+                                    &&& !u.back
+                                    &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
+                                    &&& t.targets@.len() == 0
+                                    &&& forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < u.nodes@.len()
+                                }
                                 Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
                                     &&& !u.back
                                     &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
@@ -1358,6 +1375,7 @@ pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
         Output::Revoke(e) => Some(e.ticket),
         Output::Program(e) => Some(e.ticket),
         Output::Restart(e) => Some(e.ticket),
+        Output::HoldSanitizer(e) => Some(e.ticket),
         _ => None,
     }
 }

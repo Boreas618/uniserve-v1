@@ -399,10 +399,10 @@ mod tests {
     #[test]
     fn engines_of_another_build_than_the_daemons_are_an_epoch_change() {
         let next = Epoch::of(Config::default()).expect("the configuration resolves");
-        let sysroot = compile::sysroot::locate().expect("a development build locates its sysroot");
+        let sysroot = builder::sysroot::locate().expect("a development build locates its sysroot");
         assert_eq!(
             next.engine.executable,
-            compile::sysroot::build_in(sysroot.path())
+            builder::sysroot::build_in(sysroot.path())
         );
         assert_eq!(change(&next, &next), Change::None);
 
@@ -622,20 +622,21 @@ mod tests {
             ("worker_config.join_timeout", |config: &mut Config| {
                 config.worker_config.join_timeout = std::time::Duration::from_secs(60)
             }),
-            ("worker_config.compare_timeout", |config: &mut Config| {
-                config.worker_config.compare_timeout = std::time::Duration::from_secs(60)
+            ("sanitizer_config.enabled", |config: &mut Config| {
+                config.sanitizer_config.enabled = false
             }),
-            (
-                "worker_config.shadow.strict_tolerance",
-                |config: &mut Config| config.worker_config.shadow.strict_tolerance = 0.01,
-            ),
-            ("worker_config.shadow.js_max", |config: &mut Config| {
-                config.worker_config.shadow.js_max = 0.004
+            ("sanitizer_config.timeout", |config: &mut Config| {
+                config.sanitizer_config.timeout = std::time::Duration::from_secs(60)
             }),
-            (
-                "worker_config.shadow.operator_tolerance",
-                |config: &mut Config| config.worker_config.shadow.operator_tolerance = 0.03,
-            ),
+            ("sanitizer_config.memory_limit", |config: &mut Config| {
+                config.sanitizer_config.memory_limit = 1 << 30
+            }),
+            ("sanitizer_config.replay_tokens", |config: &mut Config| {
+                config.sanitizer_config.replay_tokens = proto::config::positive(4096)
+            }),
+            ("sanitizer_config.tolerance", |config: &mut Config| {
+                config.sanitizer_config.tolerance = 3.0
+            }),
             ("worker_config.report_period", |config: &mut Config| {
                 config.worker_config.report_period = std::time::Duration::from_millis(250)
             }),

@@ -1372,9 +1372,14 @@ impl Engines {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let seen = self.answered.count();
+            let mut held_any = false;
+            for (hold, _) in updater.hold_sanitizers() {
+                updater.done(|now_ns| hold.done(now_ns));
+                held_any = true;
+            }
             updater.advance();
             let started = self.start_spawned(build);
-            if !(self.deliver() || started) {
+            if !(self.deliver() || started || held_any) {
                 if !updater.awaits_replies() || std::time::Instant::now() >= deadline {
                     return;
                 }

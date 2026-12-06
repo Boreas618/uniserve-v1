@@ -191,28 +191,30 @@ mod tests {
         assert_eq!(config.max_running_requests.get(), 128);
     }
 
-    /// The compile cache's options reach every engine as the package states them, each unstated
+    /// The builder's options reach every engine as the package states them, each unstated
     /// one at its default, and a change of any of them starts the engines again.
     #[test]
-    fn compile_options_reach_the_engines_and_take_an_epoch() {
+    fn builder_options_reach_the_engines_and_take_an_epoch() {
         let (config, engine) = lowered(&package(
-            "[compile_config]\nread_only_roots = [\"/opt/release/modules\", \"/srv/shared\"]\n\
-             max_jobs = 2\nhost_reserve = \"16GiB\"\npeak_memory = { cute_dsl = \"12GiB\" }\n",
+            "[builder_config]\nread_only_roots = [\"/opt/release/modules\", \"/srv/shared\"]\n\
+             max_jobs = 2\nhost_reserve = \"16GiB\"\npeak_memory = { cute_dsl = \"12GiB\" }\n\
+             timeout = \"10m\"\n",
         ))
         .unwrap();
-        let compile = &engine.compile;
+        let builder = &engine.builder;
         assert_eq!(
-            compile.read_only_roots,
+            builder.read_only_roots,
             [
                 std::path::PathBuf::from("/opt/release/modules"),
                 "/srv/shared".into()
             ]
         );
-        assert_eq!(compile.writable_root, None);
-        assert_eq!(compile.max_jobs.get(), 2);
-        assert_eq!(compile.host_reserve, 16 << 30);
+        assert_eq!(builder.writable_root, None);
+        assert_eq!(builder.max_jobs.get(), 2);
+        assert_eq!(builder.host_reserve, 16 << 30);
+        assert_eq!(builder.timeout, std::time::Duration::from_secs(600));
         assert_eq!(
-            compile.peak_memory,
+            builder.peak_memory,
             proto::config::PeakMemory {
                 cute_dsl: 12 << 30,
                 ..proto::config::PeakMemory::default()
@@ -220,14 +222,21 @@ mod tests {
         );
 
         let mut next = config.clone();
-        next.compile_config.writable_root = Some("/srv/hlse/modules".into());
+        next.builder_config.writable_root = Some("/srv/hlse/modules".into());
         let changes = proto::reload::changes(Some(&config), &next);
         assert_eq!(
             changes,
             [proto::reload::Change::new(
-                "compile_config".to_owned(),
+                "builder_config".to_owned(),
                 proto::reload::Effect::Epoch
             )]
+        );
+
+        let error = lowered(&package("[builder_config]\ntimeout = \"0s\"\n"))
+            .expect_err("zero builder_config.timeout must be rejected");
+        assert!(
+            error.to_string().contains("builder_config.timeout"),
+            "unexpected error: {error:#}"
         );
     }
 
@@ -315,24 +324,49 @@ mod tests {
         );
     }
 
-    /// The shadow sandbox's bounds are finite numbers zero or more, the strict bound within the
-    /// ceiling: a package that states otherwise is refused, naming the bound.
+    /// The sanitizer configuration validates positive timeout, memory_limit, replay_tokens, and
+    /// finite positive tolerance, rejecting invalid bounds and unknown fields.
     #[test]
-    fn shadow_bounds_that_bound_nothing_are_refused() {
+    fn sanitizer_config_validates_bounds_and_takes_a_step() {
         for (text, named) in [
-            ("[worker_config.shadow]\njs_max = -0.1\n", "js_max"),
-            ("[worker_config.shadow]\nl1_mean = nan\n", "l1_mean"),
+            ("[sanitizer_config]\ntolerance = -0.1\n", "tolerance"),
+            ("[sanitizer_config]\ntolerance = 0.0\n", "tolerance"),
+            ("[sanitizer_config]\ntolerance = nan\n", "tolerance"),
+            ("[sanitizer_config]\ntimeout = \"0s\"\n", "timeout"),
+            ("[sanitizer_config]\nmemory_limit = \"0\"\n", "memory_limit"),
+            ("[sanitizer_config]\nreplay_tokens = 0\n", "replay_tokens"),
             (
-                "[worker_config.shadow]\nstrict_tolerance = 0.3\nlogit_ceiling = 0.2\n",
-                "strict_tolerance",
+                "[sanitizer_config]\nunknown_field = true\n",
+                "unknown_field",
             ),
         ] {
             let error = parse(&package(text)).unwrap_err();
             assert!(format!("{error:#}").contains(named), "{text}: {error:#}");
         }
-        let (config, _) = parse(&package("[worker_config.shadow]\nlogit_ceiling = 0.3\n")).unwrap();
-        assert_eq!(config.worker_config.shadow.logit_ceiling, 0.3);
-        assert_eq!(config.worker_config.shadow.strict_tolerance, 1.6e-2);
+        let (config, engine) = lowered(&package(
+            "[sanitizer_config]\nenabled = false\ntimeout = \"2m\"\nmemory_limit = \"3GiB\"\n\
+             replay_tokens = 4096\ntolerance = 2.5\n",
+        ))
+        .unwrap();
+        assert!(!engine.sanitizer.enabled);
+        assert_eq!(
+            engine.sanitizer.timeout,
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(engine.sanitizer.memory_limit, 3 << 30);
+        assert_eq!(engine.sanitizer.replay_tokens.get(), 4096);
+        assert_eq!(engine.sanitizer.tolerance, 2.5);
+
+        let mut next = config.clone();
+        next.sanitizer_config.tolerance = 3.0;
+        let changes = proto::reload::changes(Some(&config), &next);
+        assert_eq!(
+            changes,
+            [proto::reload::Change::new(
+                "sanitizer_config.tolerance".to_owned(),
+                proto::reload::Effect::Step
+            )]
+        );
     }
 
     /// The stated paths are what the file named, tables and options alike, and nothing it left

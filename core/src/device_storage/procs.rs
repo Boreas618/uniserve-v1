@@ -81,7 +81,7 @@ impl DeviceStorage {
                     && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0;
                 let cur = map_slot_bytes(slot_map_view(init_lost@), slot);
                 let old_b = map_slot_bytes(slot_map_view(old_res@), slot);
-                if !another && old_b > cur { old_b } else { cur }
+                if !item_outside(slot.1) && !another && old_b > cur { old_b } else { cur }
             },
     {
         let ghost pre_lost_view = slot_map_view(init_lost@);
@@ -107,7 +107,7 @@ impl DeviceStorage {
                     let cur = map_slot_bytes(pre_lost_view, slot);
                     if exists|m: int| 0 <= m < ri && (#[trigger] old_res@[m]).0 == slot {
                         let old_b = map_slot_bytes(slot_map_view(old_res@), slot);
-                        if !another && old_b > cur { old_b } else { cur }
+                        if !item_outside(slot.1) && !another && old_b > cur { old_b } else { cur }
                     } else {
                         cur
                     }
@@ -182,7 +182,7 @@ impl DeviceStorage {
                 assert(map_slot_bytes(slot_map_view(old_res@), slot) == bytes as nat);
             }
             let ghost pre_map_view = slot_map_view(new_lost_map@);
-            if !another_holds {
+            if !item_outside_exec(slot.1) && !another_holds {
                 let cur = slot_map_get(&new_lost_map, slot);
                 if bytes > cur {
                     slot_map_set(&mut new_lost_map, slot, bytes);
@@ -199,7 +199,7 @@ impl DeviceStorage {
                     let cur = map_slot_bytes(pre_lost_view, sl);
                     if exists|m: int| 0 <= m < ri + 1 && (#[trigger] old_res@[m]).0 == sl {
                         let old_b = map_slot_bytes(slot_map_view(old_res@), sl);
-                        if !another && old_b > cur { old_b } else { cur }
+                        if !item_outside(sl.1) && !another && old_b > cur { old_b } else { cur }
                     } else {
                         cur
                     }
@@ -224,7 +224,7 @@ impl DeviceStorage {
                     && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0;
                 let cur = map_slot_bytes(pre_lost_view, slot);
                 let old_b = map_slot_bytes(slot_map_view(old_res@), slot);
-                if !another && old_b > cur { old_b } else { cur }
+                if !item_outside(slot.1) && !another && old_b > cur { old_b } else { cur }
             } by {
                 if !(exists|m: int| 0 <= m < old_res@.len() && (#[trigger] old_res@[m]).0 == slot) {
                     assert(!slot_map_view(old_res@).contains_key(slot));
@@ -934,7 +934,9 @@ impl DeviceStorage {
             cand_spec.storages == pre_s.storages,
             cand_spec.ts == pre_s.ts,
             cand_spec.device_room == pre_s.device_room,
+            cand_spec.outside_limits == pre_s.outside_limits,
             cand_spec.fits(d, gpu),
+            cand_spec.outside_fits(d, gpu),
             cand_spec.device_fits(gpu),
             post_s == (DeviceStorageSpec {
                 limits: cand_spec.limits,
@@ -975,7 +977,8 @@ impl DeviceStorage {
     {
         assert(post_s.proc_inv());
         assert(post_s.dep_and_quota_inv());
-        assert(post_s.usage(d, gpu) == cand_spec.usage(d, gpu)) by {
+        assert(post_s.usage(d, gpu) == cand_spec.usage(d, gpu)
+            && post_s.worker_outside_bytes(d, gpu) <= cand_spec.worker_outside_bytes(d, gpu)) by {
             assert(post_s.storages_of(d, gpu) =~= cand_spec.storages_of(d, gpu));
             assert forall|sc: ScopeId, e0: EpochId, it: ItemId|
                 post_s.worker_res_values(d, gpu, sc, e0, it) =~= cand_spec.worker_res_values(d, gpu, sc, e0, it)
@@ -983,6 +986,8 @@ impl DeviceStorage {
             lemma_same_usage_if_same_res_and_sto(cand_spec, post_s, d, gpu);
         };
         assert(post_s.fits(d, gpu));
+        assert(post_s.outside_limits == cand_spec.outside_limits);
+        assert(post_s.outside_fits(d, gpu));
         lemma_same_device_usage(cand_spec, post_s, gpu);
         assert(post_s.device_fits(gpu));
         assert(spec_reserve(pre_s, post_s, proc_id, gpu, g_lim, g_items));
@@ -1018,12 +1023,18 @@ impl DeviceStorage {
             cand_spec@.proc_inv(),
             cand_spec@.dep_and_quota_inv(),
         ensures
-            res is None ==> cand_spec@.fits(d, gpu) && cand_spec@.device_fits(gpu),
+            res is None ==> cand_spec@.fits(d, gpu) && cand_spec@.outside_fits(d, gpu) && cand_spec@.device_fits(gpu),
     {
         if let Some(lim) = Self::limit_in(limits1, d, gpu) {
             match self.usage_checked_with(d, gpu, procs1, lost1, &self.ts_reservations, cand_spec) {
                 Some(u1) if u1 <= lim => {}
                 _ => return Some(Refusal::QuotaExceeded),
+            }
+        }
+        if let Some(out_lim) = self.outside_limit_of(d, gpu) {
+            match Self::worker_outside_bytes_checked(procs1, lost1, cand_spec, d, gpu) {
+                Some(out1) if out1 <= out_lim => {}
+                _ => return Some(Refusal::OutsideExceeded),
             }
         }
         if let Some(room) = self.room_of(gpu) {
@@ -1447,6 +1458,70 @@ impl DeviceStorage {
             lemma_step_calibrate_preserves(pre_s, post_s, gpu, bytes as nat);
         }
         self.respond(Done::Calibrated);
+        proof {
+            let post_s = self.spec_view();
+            lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    pub(crate) fn do_set_outside_limit(&mut self, deployment: DeploymentId, gpu: LocationId, bytes: u64)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::SetOutsideLimit { deployment, gpu, bytes }),
+    {
+        if !set_u32_contains(&self.gpu_locations, gpu) {
+            self.refuse(Refusal::NotAllocated);
+            return;
+        }
+        let ghost pre_s = self.spec_view();
+        if bytes > 0 {
+            match Self::worker_outside_bytes_checked(&self.procs, &self.lost, Ghost(pre_s), deployment, gpu) {
+                Some(u) if u <= bytes => {}
+                _ => {
+                    self.refuse(Refusal::OutsideExceeded);
+                    return;
+                }
+            }
+            let ghost pre_ol = self.outside_limits;
+            proof {
+                reveal(outside_limits_wf);
+            }
+            self.outside_limits.insert((deployment, gpu), bytes);
+            proof {
+                pre_ol.lemma_wf_facts();
+                self.outside_limits.lemma_wf_facts();
+                assert(outside_limits_view(self.outside_limits)
+                    =~= pre_s.outside_limits.insert((deployment, gpu), bytes as nat));
+            }
+        } else {
+            let ghost pre_ol = self.outside_limits;
+            proof {
+                reveal(outside_limits_wf);
+            }
+            let _ = self.outside_limits.remove(&(deployment, gpu));
+            proof {
+                pre_ol.lemma_wf_facts();
+                self.outside_limits.lemma_wf_facts();
+                assert(outside_limits_view(self.outside_limits)
+                    =~= pre_s.outside_limits.remove((deployment, gpu)));
+            }
+        }
+        proof {
+            let post_s = self.spec_view();
+            assert(post_s =~~= DeviceStorageSpec {
+                outside_limits: if bytes == 0 {
+                    pre_s.outside_limits.remove((deployment, gpu))
+                } else {
+                    pre_s.outside_limits.insert((deployment, gpu), bytes as nat)
+                },
+                ..pre_s
+            });
+            assert(spec_set_outside_limit(pre_s, post_s, deployment, gpu, bytes as nat));
+            lemma_step_set_outside_limit_preserves(pre_s, post_s, deployment, gpu, bytes as nat);
+        }
+        self.respond(Done::OutsideLimitSet);
         proof {
             let post_s = self.spec_view();
             lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));

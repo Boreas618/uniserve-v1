@@ -17,11 +17,13 @@ LEMMA DesignOff ==
   /\ ~NoAdmission /\ ~UnfencedWriter /\ ~PriorityBlind /\ ~TrialVisible /\ ~BusyHandover
   /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish /\ ~DiscardedReuse /\ ~NoDeviceAdmission
   /\ ~NoBatchAdmission /\ ~BatchStatedAdmission /\ ~NoBatchDeviceAdmission /\ ~PartialBatchGrant
+  /\ ~LostOutside /\ ~NoOutsideLimitAdmission
   BY Assumptions DEF Design, H, EarlyEnd, ShrinkingLimit, UnadmittedReplace, StaleAccess,
                      ForeignRead, KeptChildReservation, UnheldEpoch, BlindPromote,
                      NoAdmission, UnfencedWriter, PriorityBlind, TrialVisible, BusyHandover,
                      StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish, DiscardedReuse, NoDeviceAdmission,
-                     NoBatchAdmission, BatchStatedAdmission, NoBatchDeviceAdmission, PartialBatchGrant
+                     NoBatchAdmission, BatchStatedAdmission, NoBatchDeviceAdmission, PartialBatchGrant,
+                     LostOutside, NoOutsideLimitAdmission
 
 LEMMA HeldIffHolds == \A p \in Procs : Held(p) <=> Holds(p)
   BY DesignOff DEF Held, Holds
@@ -106,11 +108,14 @@ LEMMA ProductFinite ==
 
 LEMMA QuotaFiniteness ==
   /\ IsFiniteSet(Scopes \X Epochs \X InsideItems)
+  /\ IsFiniteSet(Scopes \X Epochs \X OutsideItems)
   /\ IsFiniteSet(Scopes \X Epochs \X Items)
   /\ \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g))
-  <1>1. IsFiniteSet(Scopes \X Epochs \X InsideItems) /\ IsFiniteSet(Scopes \X Epochs \X Items)
-    <2>1. InsideItems \in SUBSET Items /\ Items \in SUBSET Items
-      BY DEF InsideItems
+  <1>1. IsFiniteSet(Scopes \X Epochs \X InsideItems)
+        /\ IsFiniteSet(Scopes \X Epochs \X OutsideItems)
+        /\ IsFiniteSet(Scopes \X Epochs \X Items)
+    <2>1. InsideItems \in SUBSET Items /\ OutsideItems \in SUBSET Items /\ Items \in SUBSET Items
+      BY Assumptions DEF WellFormed, InsideItems
     <2> QED
       BY <2>1, ProductFinite
   <1>2. \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g))
@@ -361,6 +366,7 @@ LEMMA UsageEq ==
             WorkerRes(d, s, e, <<g, i>>, res, lost)' = WorkerRes(d, s, e, <<g, i>>, res, lost),
          \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
   PROVE  Usage(d, g)' = Usage(d, g) /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
+         /\ OutsideUsage(d, g)' = OutsideUsage(d, g)
   <1> DEFINE fSto == [s \in Storages |-> sto[s].size]
              fStoP == [s \in Storages |-> sto'[s].size]
              fW == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
@@ -369,6 +375,8 @@ LEMMA UsageEq ==
              fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
              fA == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
              fAP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fO == [y \in Scopes \X Epochs \X OutsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fOP == [y \in Scopes \X Epochs \X OutsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
   <1>1. SumOf(StoragesOf(d, g)', fStoP) = SumOf(StoragesOf(d, g), fSto)
     <2>1. \A s \in StoragesOf(d, g) : fStoP[s] \in Nat /\ fStoP[s] = fSto[s]
       BY DEF TypeInv, StoType, StoRec, StoragesOf
@@ -403,8 +411,20 @@ LEMMA UsageEq ==
         BY <3>1, <3>2
     <2> QED
       BY <2>1, QuotaFiniteness, SumOfEq
+  <1>5. SumOf(Scopes \X Epochs \X OutsideItems, fOP) = SumOf(Scopes \X Epochs \X OutsideItems, fO)
+    <2>1. \A y \in Scopes \X Epochs \X OutsideItems : fOP[y] \in Nat /\ fOP[y] = fO[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X OutsideItems PROVE fOP[y] \in Nat /\ fOP[y] = fO[y]
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
+        BY Assumptions DEF WellFormed, Slots
+      <3>2. fOP[y] \in Nat
+        BY <3>1, WorkerResSetPropsP DEF TypeInv
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfEq
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4 DEF Usage, UsageOf, DeviceShare
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF Usage, UsageOf, DeviceShare, OutsideUsage, OutsideUsageOf
 
 (* Usage monotonicity across a step; the deployment's share of the GPU     *)
 (* does not grow either.                                                    *)
@@ -416,6 +436,7 @@ LEMMA UsageLe ==
             WorkerRes(d, s, e, <<g, i>>, res, lost)' <= WorkerRes(d, s, e, <<g, i>>, res, lost),
          \A i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
   PROVE  Usage(d, g)' <= Usage(d, g) /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost)
+         /\ OutsideUsage(d, g)' <= OutsideUsage(d, g)
   <1> DEFINE fSto == [s \in Storages |-> sto[s].size]
              fStoP == [s \in Storages |-> sto'[s].size]
              fW == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
@@ -424,6 +445,8 @@ LEMMA UsageLe ==
              fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
              fA == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
              fAP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fO == [y \in Scopes \X Epochs \X OutsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fOP == [y \in Scopes \X Epochs \X OutsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
   <1>1. SumOf(StoragesOf(d, g)', fStoP) <= SumOf(StoragesOf(d, g), fSto)
     <2>1. IsFiniteSet(StoragesOf(d, g)) /\ IsFiniteSet(StoragesOf(d, g)')
       BY QuotaFiniteness, QuotaFinitenessP
@@ -476,8 +499,21 @@ LEMMA UsageLe ==
         BY <3>1, <3>2
     <2> QED
       BY <2>1, QuotaFiniteness, SumOfLe, SumOfNat
+  <1>6. SumOf(Scopes \X Epochs \X OutsideItems, fOP) <= SumOf(Scopes \X Epochs \X OutsideItems, fO)
+    <2>1. \A y \in Scopes \X Epochs \X OutsideItems : fOP[y] \in Nat /\ fO[y] \in Nat /\ fOP[y] <= fO[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X OutsideItems
+                   PROVE  fOP[y] \in Nat /\ fO[y] \in Nat /\ fOP[y] <= fO[y]
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
+        BY Assumptions DEF WellFormed, Slots
+      <3>2. fO[y] \in Nat /\ fOP[y] \in Nat
+        BY <3>1, WorkerResSetProps, WorkerResSetPropsP DEF TypeInv, ResType, LostType
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfLe
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF Usage, UsageOf, DeviceShare
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Usage, UsageOf, DeviceShare, OutsideUsage, OutsideUsageOf
 
 LEMMA QuotaMonotone ==
   ASSUME TypeInv, TypeInv', QuotaBound,
@@ -1101,6 +1137,64 @@ LEMMA DeviceKept ==
   BY DEF DeviceInv, RoomType, DeviceBound, DeviceFits, DeviceUsage, DeviceUsageOf, DeviceShare,
          StoragesOf, WorkerRes, Connected
 
+LEMMA OutsideKept ==
+  ASSUME OutsideInv, UNCHANGED <<proc, res, lost, outsideLimits>>
+  PROVE  OutsideInv'
+  BY DEF OutsideInv, OutsideLimitsType, OutsideBound, OutsideFits, OutsideUsage, OutsideUsageOf,
+         NoLostOutside, WorkerRes, Connected
+
+LEMMA OutsideNat ==
+  ASSUME TypeInv, NEW d \in Deployments, NEW g \in Gpus
+  PROVE  OutsideUsage(d, g) \in Nat
+  <1>1. OutsideItems \in SUBSET Items
+    BY Assumptions DEF WellFormed
+  <1> QED
+    BY <1>1, WorkerSumNat DEF TypeInv, ResType, LostType, OutsideUsage, OutsideUsageOf
+
+LEMMA OutsideNatP ==
+  ASSUME TypeInv', NEW d \in Deployments, NEW g \in Gpus
+  PROVE  OutsideUsage(d, g)' \in Nat
+  <1>1. OutsideItems \in SUBSET Items
+    BY Assumptions DEF WellFormed
+  <1> QED
+    BY <1>1, WorkerSumNatP DEF TypeInv, OutsideUsage, OutsideUsageOf
+
+LEMMA OutsideMonotone ==
+  ASSUME TypeInv, TypeInv', OutsideInv, UNCHANGED outsideLimits, NoLostOutside',
+         \A d \in Deployments, g \in Gpus : OutsideUsage(d, g)' <= OutsideUsage(d, g)
+  PROVE  OutsideInv'
+  <1>1. OutsideLimitsType'
+    BY DEF OutsideInv, OutsideLimitsType
+  <1>2. OutsideBound'
+    <2> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus, outsideLimits'[<<d, g>>] > 0
+                 PROVE  OutsideUsage(d, g)' <= outsideLimits'[<<d, g>>]
+      BY DEF OutsideBound, OutsideFits
+    <2>1. OutsideUsage(d, g) <= outsideLimits[<<d, g>>] /\ outsideLimits[<<d, g>>] \in Nat
+      BY DEF OutsideInv, OutsideLimitsType, OutsideBound, OutsideFits
+    <2>2. OutsideUsage(d, g) \in Nat /\ OutsideUsage(d, g)' \in Nat
+      BY OutsideNat, OutsideNatP
+    <2> QED
+      BY <2>1, <2>2
+  <1> QED
+    BY <1>1, <1>2 DEF OutsideInv
+
+LEMMA OutsideSame ==
+  ASSUME TypeInv, TypeInv', OutsideInv, UNCHANGED <<lost, outsideLimits>>,
+         \A d \in Deployments, g \in Gpus : OutsideUsage(d, g)' = OutsideUsage(d, g)
+  PROVE  OutsideInv'
+  <1>1. NoLostOutside'
+    BY DEF OutsideInv, NoLostOutside
+  <1>2. \A d \in Deployments, g \in Gpus : OutsideUsage(d, g)' <= OutsideUsage(d, g)
+    <2> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
+                 PROVE  OutsideUsage(d, g)' <= OutsideUsage(d, g)
+      OBVIOUS
+    <2>1. OutsideUsage(d, g) \in Nat
+      BY OutsideNat
+    <2> QED
+      BY <2>1
+  <1> QED
+    BY <1>1, <1>2, OutsideMonotone
+
 (* A step that keeps the rooms keeps their bounds when every calibrated     *)
 (* room holds what the server counts on its GPU after the step.            *)
 LEMMA DeviceEach ==
@@ -1235,8 +1329,23 @@ THEOREM InitInv == Init => IndInv
     BY DEF DepInv
   <1>9. DeviceInv
     BY DEF DeviceInv, RoomType, DeviceBound, DeviceFits
+  <1>10. OutsideInv
+    <2>1. OutsideLimitsType
+      BY DEF OutsideLimitsType
+    <2>2. OutsideBound
+      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
+                   PROVE  OutsideFits(d, g)
+        BY DEF OutsideBound
+      <3>1. outsideLimits[<<d, g>>] = 0
+        OBVIOUS
+      <3> QED
+        BY <3>1 DEF OutsideFits
+    <2>3. NoLostOutside
+      BY DEF NoLostOutside, Slots
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF OutsideInv
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 (* Safety from IndInv: TypeOK and the invariants of S1 to S4 and S8 to S10 *)
@@ -1262,8 +1371,8 @@ THEOREM InvSafe == IndInv => TypeOK /\ Safety
       BY DEF IndInv, CoreInv, TypeInv, TaskType, TaskRec
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF TypeOK
-  <1>2. QuotaBound /\ ReservedLive /\ DeviceBound
-    BY DEF IndInv, CoreInv, DeviceInv
+  <1>2. QuotaBound /\ ReservedLive /\ DeviceBound /\ OutsideBound /\ NoLostOutside
+    BY DEF IndInv, CoreInv, DeviceInv, OutsideInv
   <1>3. TaskEnd
     BY DEF IndInv, CoreInv, TaskInv, TaskEnd
   <1>4. OneWriter

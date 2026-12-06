@@ -56,11 +56,10 @@ pub enum EngineOp {
     /// began makes of the update (`Controller::target_lost`); an engine of a version before
     /// `TARGET_LOST` is not asked and answers `Rollback`.
     ReadTargetLost,
-    /// Holds the engine's shadow sandbox ended while an epoch update prepares (`held`), answered
-    /// once every process of the sandbox exited, or releases the hold, which starts the sandbox
-    /// again (`wire::HoldShadow`). An engine of a version before `SHADOW_HOLDS` is not asked and
-    /// answers at once: its sandbox stays resident.
-    HoldShadow { held: bool },
+    /// Holds the engine's sanitizer ended while an epoch update prepares (`held`), answered once
+    /// every process of the sanitizer exited, or releases the hold (`wire::HoldSanitizer`). An
+    /// engine of a version before `SANITIZER_HOLDS` is not asked and answers at once.
+    HoldSanitizer { held: bool, replay_batches: Vec<u8> },
     /// Gives back or restores the KV cache device storage.
     ResizeCache(wire::CacheChange),
     /// Sets every rank's GPU share to `deployment` and per-group shares.

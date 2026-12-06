@@ -352,7 +352,7 @@ fn three_layer_architecture_dependency_boundaries_hold() {
         "tensor",
         "ops",
         "nn",
-        "compile",
+        "builder",
         "media",
         "download",
     ]

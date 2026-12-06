@@ -42,7 +42,7 @@ pub(crate) fn built_in() -> (registry::Module, Option<registry::Module>, Numeric
 /// What the kernels of the tests' schedulers compute with: the numerics of the built-in packages
 /// of no device slice and no kernel source, compiled for no device.
 pub(crate) fn numerics() -> Numerics {
-    let build = compile::Build::new("meta", "meta", "meta");
+    let build = builder::Build::new("meta", "meta", "meta");
     Numerics::of(&build, ("", &proto::config::Kernels::new()), None)
 }
 
@@ -61,8 +61,7 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         report_period: proto::config::DEFAULT_REPORT_PERIOD,
         watchdog_timeout: proto::config::DEFAULT_WATCHDOG_TIMEOUT,
-        compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
-        shadow: proto::config::ShadowBounds::default(),
+        sanitizer: proto::config::SanitizerConfig::default(),
         nvtx_ranges: false,
         kernel_records: None,
         kv_events: Default::default(),

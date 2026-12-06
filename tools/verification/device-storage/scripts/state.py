@@ -155,9 +155,9 @@ def numbered(names: Any, first: int = 1) -> dict[Any, int]:
     return {n: i for i, n in enumerate(sorted(names), start=first)}
 
 
-# The machine's item outside its deployment's quota, on the device alone: the shadow
-# sandbox's (`SHADOW_ITEM` of `core/src/device_storage`).
-SHADOW_ITEM = 4
+# The machine's item outside its deployment's quota, on the device alone: the
+# sanitizer's (`SANITIZER_ITEM` of `core/src/device_storage`).
+SANITIZER_ITEM = 4
 
 
 def item_numbers(items: Any, outside: Any) -> dict[Any, int]:
@@ -171,8 +171,8 @@ def item_numbers(items: Any, outside: Any) -> dict[Any, int]:
         raise ValueError(
             f"more than one item outside the quota: {sorted(outside)}"
         )
-    numbers = dict.fromkeys(outside, SHADOW_ITEM)
-    free = (n for n in range(1, len(items) + 2) if n != SHADOW_ITEM)
+    numbers = dict.fromkeys(outside, SANITIZER_ITEM)
+    free = (n for n in range(1, len(items) + 2) if n != SANITIZER_ITEM)
     for i in sorted(set(items) - outside):
         numbers[i] = next(free)
     return numbers
@@ -284,6 +284,7 @@ class Tla:
     res: dict[Any, Any]
     lost: dict[Any, Any]
     limits: dict[Any, Any]
+    outside_limits: dict[Any, Any]
     sess: dict[Any, Any]
     ts: Any
     task: dict[Any, Any]
@@ -304,6 +305,7 @@ class Tla:
             res=fn(st["res"]),
             lost=fn(st["lost"]),
             limits=fn(st["limits"]),
+            outside_limits=fn(st["outsideLimits"]),
             sess={k: v for k, v in fn(st["sess"]).items() if v["on"]},
             ts=st["ts"],
             task=fn(st["task"]),
@@ -525,6 +527,11 @@ class Tla:
             for (d, g, e), v in self.limits.items()
             if v > 0
         }
+        view["outside_limits"] = {
+            (self.sym.dep[d], self.sym.loc[g]): v
+            for (d, g), v in self.outside_limits.items()
+            if v > 0
+        }
         view["lost"] = {
             (
                 self.sym.dep[d],
@@ -657,6 +664,7 @@ def machine_view(img: dict[str, Any]) -> dict[str, Any]:
         for s, sv in img["storages"]
     }
     view["limits"] = dict(img["limits"])
+    view["outside_limits"] = dict(img["outside_limits"])
     view["lost"] = {
         (d, s, e, g, i): b
         for (d, s, e), slots in img["lost"]
@@ -836,6 +844,32 @@ def check_state(img: dict[str, Any], ts_conn: bool, ctx: str) -> None:
         raise DivergenceError(
             f"{ctx}: ReservedLive: the Transfer Server reserves while not connected"
         )
+    for (d, s, e), slots in img["lost"]:
+        for (g, i), b in slots:
+            if i == SANITIZER_ITEM and b > 0:
+                raise DivergenceError(
+                    f"{ctx}: NoLostOutside: lost slot {(d, s, e, g, i)} holds {b}"
+                )
+    for (d, g), cap in img["outside_limits"]:
+        best_out: dict[tuple[int, int, int], int] = {}
+        for pv in procs.values():
+            if (
+                pv["lifecycle"] == "Connected"
+                and pv["identity"]["deployment"] == d
+            ):
+                for (gg, i), b in pv["reservations"]:
+                    if gg == g and i == SANITIZER_ITEM and b > 0:
+                        k = (pv["identity"]["scope"], pv["epoch"], i)
+                        best_out[k] = max(best_out.get(k, 0), b)
+        for (dd, s, e), slots in img["lost"]:
+            if dd == d:
+                for (gg, i), b in slots:
+                    if gg == g and i == SANITIZER_ITEM and b > 0:
+                        best_out[(s, e, i)] = max(best_out.get((s, e, i), 0), b)
+        if sum(best_out.values()) > cap:
+            raise DivergenceError(
+                f"{ctx}: OutsideBound: deployment {d} on GPU {g} holds {sum(best_out.values())} > {cap}"
+            )
     for i, tv in tensors.items():
         if sum(1 for q in tv["wrote"] if procs[q]["alive"]) > 1:
             raise DivergenceError(

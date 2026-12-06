@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use compile::Key;
-pub use compile::{Constant, File, Source, Value};
+use builder::Key;
+pub use builder::{Constant, File, Source, Value};
 use platform::{CaptureStatus, Stream};
 
 use crate::base::{BREAK, HostWork, Profiler};
@@ -89,14 +89,14 @@ pub enum StagedModule {
 
 /// Reads the module published in `directory` into host memory without touching CUDA, once its
 /// files are verified to be the ones the compile cache sealed when it published them
-/// (`compile::Cache::verify`): a library is opened and a cubin read only as compiled.
+/// (`builder::Cache::verify`): a library is opened and a cubin read only as compiled.
 ///
 /// # Errors
 ///
 /// [`Error::Metadata`] for a module whose files are not its seal's, an unreadable file or
 /// invalid `metadata.json`.
 pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
-    compile::Cache::verify(directory)
+    builder::Cache::verify(directory)
         .map_err(|error| Error::Metadata(format!("{}: {error}", directory.display())))?;
     let library = directory.join("module.so");
     if library.is_file() {
@@ -321,7 +321,7 @@ pub fn device() -> Result<Option<platform::DeviceId>> {
 ///
 /// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context's
 /// generation states no build.
-pub fn target() -> Result<Option<compile::Target>> {
+pub fn target() -> Result<Option<builder::Target>> {
     let context = context::current("a module's target")?;
     let generation = context.state().kernels.clone().ok_or_else(|| {
         Error::Compile(
@@ -1151,7 +1151,7 @@ pub(crate) mod dispatch_tests {
 
     #[test]
     fn forget_requests_reclaims_evicted_compile_keys() {
-        let build = compile::Build::new("tc", "sm_100a", "NVIDIA GB200");
+        let build = builder::Build::new("tc", "sm_100a", "NVIDIA GB200");
         let context = Context::meta(None);
         context.set_kernels(Arc::new(Generation::new(1).with_build(Arc::new(build))));
         let _guard = context.enter();
@@ -1447,7 +1447,7 @@ mod breaks_tests {
 
 #[cfg(test)]
 mod started_tests {
-    use compile::{Build, File, Key, Source};
+    use builder::{Build, File, Key, Source};
 
     use super::{Arg, Module, finish, start};
     use crate::kernel::{LaunchGrid, Operand};

@@ -32,7 +32,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
 
 use anyhow::Context as _;
-use compile::sysroot::Named;
+use builder::sysroot::Named;
 use serde::{Deserialize, Serialize};
 use service::Connection;
 use tracing::{info, warn};
@@ -143,10 +143,10 @@ impl Successor {
             .arg(theirs.as_raw_fd().to_string());
         match sysroot {
             Some(Named::Path(path)) => {
-                command.env(compile::sysroot::VARIABLE, path.as_os_str());
+                command.env(builder::sysroot::VARIABLE, path.as_os_str());
             }
             Some(Named::Unset) => {
-                command.env_remove(compile::sysroot::VARIABLE);
+                command.env_remove(builder::sysroot::VARIABLE);
             }
             None => {}
         }

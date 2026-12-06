@@ -1647,23 +1647,23 @@ impl WeightBinding {
     }
 }
 
-/// The scheduler node's binding starts and ends its shadow sandbox's members by relaying each to
-/// every peer, whose engine starts or ends its own (`crate::process::shadow::ShadowMember`).
-impl crate::process::shadow::MemberHosts for WeightBinding {
-    fn start_members(&self, start: &crate::process::shadow::MemberStart) -> anyhow::Result<()> {
+/// The scheduler node's binding starts and ends its sanitizer's members by relaying each to
+/// every peer, whose engine starts or ends its own (`crate::process::sanitizer::SanitizerMember`).
+impl crate::process::sanitizer::MemberHosts for WeightBinding {
+    fn start_members(&self, start: &crate::process::sanitizer::MemberStart) -> anyhow::Result<()> {
         let responses = self.ask_peers(None, || {
-            DataOperation::StartShadowMember(Box::new(start.clone()))
+            DataOperation::StartSanitizerMember(Box::new(start.clone()))
         })?;
         Ok(expect_unit(responses)?)
     }
 
     fn end_members(&self, instance: u64) {
         let ended = self
-            .ask_peers(None, || DataOperation::EndShadowMember { instance })
+            .ask_peers(None, || DataOperation::EndSanitizerMember { instance })
             .and_then(expect_unit);
         // A peer whose link is lost ends with the epoch, and its member with it (its lifeline).
         if let Err(error) = ended {
-            tracing::warn!(instance, %error, "a peer did not end its shadow sandbox member");
+            tracing::warn!(instance, %error, "a peer did not end its sanitizer member");
         }
     }
 }

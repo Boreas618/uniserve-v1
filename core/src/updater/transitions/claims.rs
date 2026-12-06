@@ -157,6 +157,7 @@ impl Phases {
                         &&& idx_set_wf(t.drained@, u.nodes@.len())
                         &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
                         &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
                         &&& records_dom(self.records@).contains(t.plan.epoch)
                         &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
                         &&& match finish {
@@ -203,6 +204,7 @@ impl Phases {
                         &&& idx_set_wf(t.drained@, u.nodes@.len())
                         &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
                         &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
                         &&& records_dom(self.records@).contains(t.plan.epoch)
                         &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
                         &&& !u.back && u.stage == Stage::Abandoned
@@ -895,6 +897,7 @@ impl Phases {
                         self.active = Some(u);
                     }
                 }
+                self.release_held_sanitizers();
                 self.finish_if_ended(now_ns);
             }
             ClaimFinish::Commit {
@@ -914,6 +917,7 @@ impl Phases {
                     None => Vec::new(),
                 };
                 self.emit_grow_on(released_hosts.as_slice(), nodes.as_slice());
+                self.release_held_sanitizers();
                 self.set_stage_and_emit(Stage::RolledBack);
                 self.finish_if_ended(now_ns);
             }
@@ -1034,6 +1038,7 @@ impl Phases {
                         self.active = Some(u);
                     }
                 }
+                self.release_held_sanitizers();
                 self.finish_if_ended(now_ns);
                 proof { self.lemma_wf_implies_spec_inv(); }
             }
@@ -1063,10 +1068,171 @@ impl Phases {
                     self.active = Some(u);
                 }
                 self.emit_grow_on(released_hosts.as_slice(), nodes.as_slice());
+                self.release_held_sanitizers();
                 self.set_stage_and_emit(Stage::RolledBack);
                 self.finish_if_ended(now_ns);
                 proof { self.lemma_wf_implies_spec_inv(); }
             }
+        }
+    }
+
+    /// Releases every surviving serving world's held sanitizer (`Updater.tla`
+    /// `ReleaseHeldSanitizers`) right before an epoch update ends in `Abandoned` or `RolledBack`.
+    pub(super) fn release_held_sanitizers(&mut self)
+        requires
+            old(self).queue_wf(),
+            old(self).active.is_some(),
+            match &old(self).active.unwrap().form {
+                ActiveForm::Epoch(t) => idx_set_wf(t.held_sanitizers@, old(self).active.unwrap().nodes@.len()),
+                _ => true,
+            },
+        ensures
+            final(self).queue_wf(),
+            final(self).records == old(self).records,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+            final(self).spec_view() == old(self).spec_view(),
+            final(self).active.is_some(),
+            final(self).active.unwrap().number == old(self).active.unwrap().number,
+            final(self).active.unwrap().digest == old(self).active.unwrap().digest,
+            final(self).active.unwrap().serving_epoch == old(self).active.unwrap().serving_epoch,
+            final(self).active.unwrap().group == old(self).active.unwrap().group,
+            final(self).active.unwrap().target_modules == old(self).active.unwrap().target_modules,
+            final(self).active.unwrap().has_package_source == old(self).active.unwrap().has_package_source,
+            final(self).active.unwrap().stage == old(self).active.unwrap().stage,
+            final(self).active.unwrap().nodes == old(self).active.unwrap().nodes,
+            final(self).active.unwrap().acknowledged == old(self).active.unwrap().acknowledged,
+            final(self).active.unwrap().back == old(self).active.unwrap().back,
+            final(self).active.unwrap().failure == old(self).active.unwrap().failure,
+            final(self).active.unwrap().commit_asked == old(self).active.unwrap().commit_asked,
+            final(self).active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked,
+            final(self).active.unwrap().trial_ns == old(self).active.unwrap().trial_ns,
+            final(self).active.unwrap().switch_began_ns == old(self).active.unwrap().switch_began_ns,
+            final(self).active.unwrap().switched_in_ns == old(self).active.unwrap().switched_in_ns,
+            final(self).active.unwrap().trial_began_ns == old(self).active.unwrap().trial_began_ns,
+            final(self).active.unwrap().uncompared == old(self).active.unwrap().uncompared,
+            final(self).active.unwrap().claim_failed == old(self).active.unwrap().claim_failed,
+            final(self).active.unwrap().program == old(self).active.unwrap().program,
+            match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
+                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => {
+                    &&& t2.plan == t1.plan
+                    &&& t2.retire == t1.retire
+                    &&& t2.targets == t1.targets
+                    &&& t2.build == t1.build
+                    &&& t2.generation == t1.generation
+                    &&& t2.parked == t1.parked
+                    &&& t2.serving == t1.serving
+                    &&& t2.draining == t1.draining
+                    &&& t2.drained == t1.drained
+                    &&& t2.targets_draining == t1.targets_draining
+                    &&& t2.target_left == t1.target_left
+                    &&& t2.previous_exited == t1.previous_exited
+                    &&& t2.relaunch_due == t1.relaunch_due
+                    &&& t2.held_sanitizers@.len() == 0
+                    &&& t2.claimed == t1.claimed
+                    &&& t2.targets_exited == t1.targets_exited
+                    &&& t2.relaunching == t1.relaunching
+                    &&& t2.lost == t1.lost
+                    &&& t2.staying == t1.staying
+                }
+                (ActiveForm::Generation, ActiveForm::Generation) => true,
+                (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r1 == r2,
+                _ => false,
+            },
+    {
+        let mut to_release: Vec<(String, u64)> = Vec::new();
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                let mut i: usize = 0;
+                while i < t.held_sanitizers.len()
+                    invariant
+                        0 <= i <= t.held_sanitizers@.len(),
+                        idx_set_wf(t.held_sanitizers@, u.nodes@.len()),
+                    decreases t.held_sanitizers@.len() - i,
+                {
+                    let idx = t.held_sanitizers[i];
+                    if idx < u.nodes.len() && !idx_set_contains(&t.previous_exited, idx) {
+                        to_release.push((clone_string(&u.nodes[idx].host), u.nodes[idx].launch));
+                    }
+                    i = i + 1;
+                }
+                t.held_sanitizers.clear();
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        let mut ri: usize = 0;
+        while ri < to_release.len()
+            invariant
+                0 <= ri <= to_release@.len(),
+                self.queue_wf(),
+                self.records == old(self).records,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+                self.spec_view() == old(self).spec_view(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().digest == old(self).active.unwrap().digest,
+                self.active.unwrap().serving_epoch == old(self).active.unwrap().serving_epoch,
+                self.active.unwrap().group == old(self).active.unwrap().group,
+                self.active.unwrap().target_modules == old(self).active.unwrap().target_modules,
+                self.active.unwrap().has_package_source == old(self).active.unwrap().has_package_source,
+                self.active.unwrap().stage == old(self).active.unwrap().stage,
+                self.active.unwrap().nodes == old(self).active.unwrap().nodes,
+                self.active.unwrap().acknowledged == old(self).active.unwrap().acknowledged,
+                self.active.unwrap().back == old(self).active.unwrap().back,
+                self.active.unwrap().failure == old(self).active.unwrap().failure,
+                self.active.unwrap().commit_asked == old(self).active.unwrap().commit_asked,
+                self.active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked,
+                self.active.unwrap().trial_ns == old(self).active.unwrap().trial_ns,
+                self.active.unwrap().switch_began_ns == old(self).active.unwrap().switch_began_ns,
+                self.active.unwrap().switched_in_ns == old(self).active.unwrap().switched_in_ns,
+                self.active.unwrap().trial_began_ns == old(self).active.unwrap().trial_began_ns,
+                self.active.unwrap().uncompared == old(self).active.unwrap().uncompared,
+                self.active.unwrap().claim_failed == old(self).active.unwrap().claim_failed,
+                self.active.unwrap().program == old(self).active.unwrap().program,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => {
+                        &&& t2.plan == t1.plan
+                        &&& t2.retire == t1.retire
+                        &&& t2.targets == t1.targets
+                        &&& t2.build == t1.build
+                        &&& t2.generation == t1.generation
+                        &&& t2.parked == t1.parked
+                        &&& t2.serving == t1.serving
+                        &&& t2.draining == t1.draining
+                        &&& t2.drained == t1.drained
+                        &&& t2.targets_draining == t1.targets_draining
+                        &&& t2.target_left == t1.target_left
+                        &&& t2.previous_exited == t1.previous_exited
+                        &&& t2.relaunch_due == t1.relaunch_due
+                        &&& t2.held_sanitizers@.len() == 0
+                        &&& t2.claimed == t1.claimed
+                        &&& t2.targets_exited == t1.targets_exited
+                        &&& t2.relaunching == t1.relaunching
+                        &&& t2.lost == t1.lost
+                        &&& t2.staying == t1.staying
+                    }
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r1 == r2,
+                    _ => false,
+                },
+            decreases to_release@.len() - ri,
+        {
+            let ticket = self.issue();
+            self.emit(Output::HoldSanitizer(HoldSanitizer {
+                ticket,
+                host: clone_string(&to_release[ri].0),
+                launch: to_release[ri].1,
+                held: false,
+            }));
+            ri = ri + 1;
         }
     }
 

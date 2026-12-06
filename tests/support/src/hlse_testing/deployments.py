@@ -99,14 +99,14 @@ _COMPILE_ROOTS: dict[Path, dict[str, Any]] = {}
 
 
 def compile_roots(cache: Path) -> dict[str, Any]:
-    """The ``compile_config`` of a deployment of this session under the
+    """The ``builder_config`` of a deployment of this session under the
     run's shared compile cache `cache` (``--compile-cache``): a writable root
     of the session's own there, named by this host and process, and every
     other session's root there read-only.
 
     The roots are read once per session and cache: a deployment the session
     states again (a restart of the same package, a rollback to it) states the
-    same ``compile_config``, so its package is the one its revision records
+    same ``builder_config``, so its package is the one its revision records
     and the daemon serves that revision again instead of a new one. A root
     another session creates later is therefore not read by this session, which
     compiles what it lacks into its own root.
@@ -114,7 +114,7 @@ def compile_roots(cache: Path) -> dict[str, Any]:
     A writable root's modules are sealed under the key of the cache directory
     whose engines publish them, and a module that key does not verify is
     compiled again and replaced (``docs/configuration.md``,
-    ``compile_config``). Every session has a cache directory of its own
+    ``builder_config``). Every session has a cache directory of its own
     (``XDG_CACHE_HOME``), so sessions that published into one root would
     replace each other's modules, and each engine's start would compile what
     the others replaced. A read-only root is read by its modules' content
@@ -280,8 +280,8 @@ class Deployments:
         del name
         stated = merged(config, self.run_config())
         cache = self.settings.compile_cache
-        if cache is not None and "compile_config" not in stated:
-            stated["compile_config"] = compile_roots(cache)
+        if cache is not None and "builder_config" not in stated:
+            stated["builder_config"] = compile_roots(cache)
         return stated
 
     def package(

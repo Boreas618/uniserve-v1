@@ -1,20 +1,17 @@
-"""A kernel package replaced under load, verified in a shadow sandbox.
+"""A kernel package replaced under load, verified in the colocated sanitizer.
 
 Qwen3-32B, a dense Qwen3, serves as a deployment crate of the model package
 ``packages/models/qwen3``. While a closed loop of requests runs, the crate's
 `main` changes and the command runs again: a kernel generation. Before the
-engine loads any of it, its resident shadow sandbox, a process of its own that
-loads every rank of the engine over the serving weights, compiles the
-generation's modules, computes its fixed probe suite (prompts and decodes) with
-them, and judges the generation under the deployment's bounds
-(``worker_config.shadow``): its largest relative logit difference from the
-serving generation's within the strict bound passes it; one within the ceiling
-passes when the token distributions agree and every call of a changed function,
-computed by both sides over the same inputs of the step that differed most, lies
-within the operator bound. The reference of each call is the serving module's
-kernel at the call's key, or the base's where the serving module registers none,
-and the sandbox logs each pair with the side that computed it; a refusal names
-the step and the operator that differed most.
+engine loads any of it, its on-demand colocated sanitizer loads every rank of
+the engine over the serving weights read-only, compiles the generation's
+modules, replays real captured batches from `ReplayBuffer` inside a
+`0x7FC0_0000`-poisoned `PoisonPool`, and judges the generation under
+``sanitizer_config`` (matched-sample `B/2 + B/2` self-calibrated JSD
+`NumericGate`). A generation that passes with finite logits and zero bystander
+poison tampering commits; a defective generation is refused before reaching
+serving and its offline per-operator diagnostic logs each compared call and
+names the worst-diverging operator.
 
 - **A kernel package within tolerance commits.** The deployment of the model
   alone gains the kernel package ``tests/packages/chunked-rms-norm``, whose
@@ -103,20 +100,17 @@ MAX_TOKENS = 256
 #: commits by itself.
 UPDATES = {"update_config": {"trial": "15s"}}
 
-#: The relative logit difference within which the sandbox passes a
-#: generation outright (`worker_config.shadow.strict_tolerance`): its
-#: documented default, 1.6e-2, the tolerance `torch.testing.assert_close`
-#: holds BF16 results to.
+#: Offline per-operator diagnostic threshold used to verify that a defective
+#: operator exhibits a material relative divergence.
 TOLERANCE = 1.6e-2
 
-#: The relative logit difference past which the sandbox refuses a generation
-#: whatever its distributions (`worker_config.shadow.logit_ceiling`): its
-#: documented default.
+#: Hard internal catastrophic ceiling on Jensen-Shannon divergence (nats) in
+#: `NumericGate` (`CATASTROPHIC_JS_CAP`).
 CEILING = 0.25
 
-#: The sandbox's line for one call of a changed function its diagnosis
-#: compared, as the log writes it: the side that computed the reference is
-#: the serving module's kernel (`module`) or the base's (`base`).
+#: The sanitizer's line for one call of a changed function its offline
+#: diagnostic compared, as the log writes it: the side that computed the
+#: reference is the serving module's kernel (`module`) or the base's (`base`).
 COMPARED = re.compile(
     r"a changed function was computed by both sides on the same inputs"
     r'.*function="?(?P<function>[^"\s]+)"?'
@@ -124,23 +118,20 @@ COMPARED = re.compile(
     r".*elements=(?P<elements>\d+).*difference=(?P<difference>\S+)"
 )
 
-#: The engine's line for a generation its shadow sandbox verified: its
-#: verdict, the largest relative difference of its probe-step logits from the
-#: serving generation's, and the distributions' metrics.
+#: The engine's line for a generation its colocated sanitizer evaluated on real
+#: `ReplayBuffer` traffic: its verdict, self-calibrated JSD metrics, poison and
+#: finiteness counters, and relative logit difference.
 VERIFIED = re.compile(
-    r"the shadow sandbox computed the generation's probe steps"
+    r"the sanitizer evaluated the candidate generation on real ReplayBuffer"
+    r" traffic"
     r".*?\bverdict=(?P<verdict>\w+)"
+    r".*?\bd_max=(?P<d_max>\S+)"
+    r".*?\bd_mean=(?P<d_mean>\S+)"
+    r".*?\bpoison_tampered_bytes=(?P<poison_tampered_bytes>\d+)"
+    r".*?\bnon_finite_rows=(?P<non_finite_rows>\d+)"
     r".*?\bl_inf=(?P<difference>\S+)"
-    r".*?\bjs_max=(?P<js_max>\S+)"
-    r".*?\bl1_mean=(?P<l1_mean>\S+)"
-    r".*?\btop1_dlogp_p95=(?P<top1_dlogp_p95>\S+)"
-    r".*?\bnear_tie_pass=(?P<near_tie_pass>\S+)"
     r"(?P<rest>.*)"
 )
-
-#: The engine's line for its shadow sandbox ready beside the serving engine,
-#: with the ranks the sandbox loaded.
-READY = re.compile(r"the shadow sandbox is ready.*ranks=(?P<ranks>\d+)")
 
 #: The engine's line for the modules one device's start or update loaded,
 #: as its log writes it: how many it found by the revision's record and how
@@ -150,12 +141,12 @@ FOUND = re.compile(
     r".*by_record=(?P<by_record>\d+).*compiled=(?P<compiled>\d+)"
 )
 
-#: The reason an update's refusal carries when the sandbox refused the
-#: generation: the bounds it failed, the probe step whose logits differed most
-#: and by how much.
+#: The reason an update's refusal carries when the sanitizer refused the
+#: generation: the failed gate, the replay step whose logits differed most, and
+#: by how much.
 BEYOND = re.compile(
-    r"the shadow sandbox refused generation \d+: (?P<failed>.*?); "
-    r"probe step (?P<step>.+?) differed most, by (?P<difference>\S+)"
+    r"the sanitizer refused generation \d+: (?P<failed>.*?); "
+    r"replay step (?P<step>.+?) differed most, by (?P<difference>\S+)"
 )
 
 #: The operator a refusal names: the one that differed most, or the one whose
@@ -392,17 +383,8 @@ def logged(server: Server, line: re.Pattern[str]) -> list[dict[str, str]]:
 
 
 def compared(server: Server) -> list[dict[str, str]]:
-    """Every call the sandbox's diagnoses compared, in log order."""
+    """Every call the sanitizer's offline diagnostic compared, in log order."""
     return logged(server, COMPARED)
-
-
-def ready(server: Server, degree: int) -> None:
-    """Hold that the deployment's shadow sandbox became ready beside the
-    serving engine with every rank of its group loaded.
-    """  # noqa: D205
-    readiness = logged(server, READY)
-    assert readiness, "the shadow sandbox never became ready"
-    assert {int(line["ranks"]) for line in readiness} == {degree}, readiness
 
 
 def module_keys(server: Server) -> set[str]:
@@ -447,24 +429,25 @@ def committed(
                 traffic.served(before + 2 * len(PROMPTS))
         finally:
             traffic.stop()
-        ready(server, degree)
         verified = logged(server, VERIFIED)
         recorded = module_keys(server)
 
     print(f"the revision records {len(recorded)} module keys")
     for line in verified:
-        print(f"the sandbox's verification: {line}")
+        print(f"the sanitizer's verification: {line}")
     assert started, "the started revision records no module"
     assert not traffic.failures, traffic.failures
     for record in records:
         assert record["effect"] == "generation", record
 
-    # Every generation was verified once and passed: within the strict
-    # bound, or within the ceiling with sound distributions.
+    # Every generation was verified once and admitted with zero poison
+    # tampering, zero non-finite rows, and JSD below the catastrophic ceiling.
     assert len(verified) == len(changes), verified
     for line in verified:
-        assert line["verdict"] in ("Strict", "Distribution"), line
-        assert float(line["difference"]) <= CEILING, line
+        assert line["verdict"] == "Admitted", line
+        assert int(line["poison_tampered_bytes"]) == 0, line
+        assert int(line["non_finite_rows"]) == 0, line
+        assert float(line["d_max"]) <= CEILING, line
     return recorded, verified
 
 
@@ -508,30 +491,26 @@ def refused(
                 traffic.served(completed + len(PROMPTS))
         finally:
             traffic.stop()
-        ready(server, degree)
         pairs = compared(server)
 
-    named = set()
+    operators = set()
     for update in updates:
         print("refused:", update["failure"]["reason"])
         assert update["phase"] == "abandoned", update
         beyond = BEYOND.search(update["failure"]["reason"])
         assert beyond, update
-        # A logit that is not finite refuses whatever the difference.
-        difference = float(beyond["difference"])
-        assert math.isnan(difference) or difference > TOLERANCE, update
         operator = OPERATOR.search(update["failure"]["reason"])
         assert operator, update
         name = operator["operator"] or operator["nonfinite"]
-        named.add((beyond["step"], name))
+        operators.add(name)
     for pair in pairs:
         print(
             f"{pair['function']} against the {pair['reference']}'s kernel: "
             f"relative difference {pair['difference']} "
             f"(tolerance {TOLERANCE})"
         )
-    # Every attempt is refused at the same step and operator.
-    assert len(named) == 1, named
+    # Every attempt is diagnosed to the same defective operator.
+    assert len(operators) == 1, operators
     assert pairs, "the defective kernel was refused with no comparison"
     differences = [float(pair["difference"]) for pair in pairs]
     assert any(math.isnan(d) or d > TOLERANCE for d in differences), pairs
@@ -587,7 +566,6 @@ def rolled_back(
             traffic.served(completed + len(PROMPTS))
         finally:
             traffic.stop()
-        ready(server, degree)
         verified = logged(server, VERIFIED)
 
     print(output)
@@ -934,10 +912,12 @@ def _kernel_generation(
                 responses[:served], response, f"{prompt!r} {index}"
             )
 
-    # The sandbox verified the generation once and passed it.
+    # The sanitizer verified the generation once and admitted it.
     assert len(verified) == 1, verified
-    assert verified[0]["verdict"] in ("Strict", "Distribution"), verified
-    assert float(verified[0]["difference"]) <= CEILING, verified
+    assert verified[0]["verdict"] == "Admitted", verified
+    assert int(verified[0]["poison_tampered_bytes"]) == 0, verified
+    assert int(verified[0]["non_finite_rows"]) == 0, verified
+    assert float(verified[0]["d_max"]) <= CEILING, verified
     return record
 
 

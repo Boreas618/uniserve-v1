@@ -59,7 +59,7 @@ KERNELS = ROOT / "packages" / "kernels" / "fused-layers" / "kernels" / "qsa"
 ABI = (
     ROOT
     / "backends"
-    / "compile"
+    / "builder"
     / "python"
     / "kernels"
     / "src"
@@ -70,7 +70,7 @@ ABI = (
 COMPILE_ENVIRONMENT = Path(
     os.environ.get(
         "HLSE_COMPILE_ENVIRONMENT",
-        ROOT / "backends" / "compile" / "python" / ".venv",
+        ROOT / "backends" / "builder" / "python" / ".venv",
     )
 )
 

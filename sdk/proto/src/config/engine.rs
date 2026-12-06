@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::device::{
-    CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
-    MoeConfig, Package, ShadowBounds, WorkerConfig,
+    BuilderConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
+    MoeConfig, Package, SanitizerConfig, WorkerConfig,
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
@@ -442,7 +442,7 @@ pub struct ParallelConfig {
 pub struct EngineConfig {
     /// The build the epoch's engines run: the engine build of the daemon image that started them
     /// ([`crate::ENGINE_BUILD`]) with the lock of the compile environment its sysroot holds
-    /// (`compile::sysroot::engine_build`), which every engine reports at its hello. Where the
+    /// (`builder::sysroot::engine_build`), which every engine reports at its hello. Where the
     /// sysroot lies is no part of it. A daemon that moved to an image of another build, or to a
     /// sysroot that locks another compile environment, serves the epoch on, and its next update
     /// is an epoch, whose engines it starts from its own image (`docs/admin.md`, Updates).
@@ -486,13 +486,17 @@ pub struct EngineConfig {
     pub moe: MoeConfig,
     #[reload(generation)]
     pub cuda_graph: CudaGraphConfig,
-    /// The compile cache each engine process compiles and finds its modules through, read at
-    /// the process's start.
+    /// The builder cache and job bounds each engine process builds and finds its modules through,
+    /// read at the process's start.
     #[serde(default)]
     #[reload(epoch)]
-    pub compile: CompileConfig,
+    pub builder: BuilderConfig,
     #[reload(fields)]
     pub worker: WorkerConfig,
+    /// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
+    #[serde(default)]
+    #[reload(fields)]
+    pub sanitizer: SanitizerConfig,
     #[reload(fields)]
     pub speculative: SpeculativeConfig,
     #[reload(epoch)]
@@ -592,8 +596,9 @@ impl EngineConfig {
             kv_cache,
             moe,
             cuda_graph: _,
-            compile,
+            builder,
             worker,
+            sanitizer: _,
             speculative,
             video,
             processor_options,
@@ -613,8 +618,6 @@ impl EngineConfig {
         let WorkerConfig {
             watchdog_timeout: _,
             join_timeout: _,
-            compare_timeout: _,
-            shadow: _,
             standby,
             standby_storage,
             report_period: _,
@@ -684,7 +687,7 @@ impl EngineConfig {
                 mooncake: mooncake.as_ref(),
                 write_protection: *write_protection,
             },
-            compile,
+            builder,
             expert_parallel: *expert_parallel,
             beside_rows: *beside_rows,
             standby: *standby,
@@ -778,8 +781,8 @@ pub struct BuildPart<'a> {
     pub mem_fraction_static: f64,
     pub load: &'a LoadConfig,
     pub kv_cache: KvCacheBuildPart<'a>,
-    /// The compile cache's roots and job bounds, which an engine process reads at its start.
-    pub compile: &'a CompileConfig,
+    /// The builder cache's roots and job bounds, which an engine process reads at its start.
+    pub builder: &'a BuilderConfig,
     pub expert_parallel: bool,
     /// The expert union's middle capture class, which the captured graphs are shaped for.
     pub beside_rows: NonZeroU32,
@@ -1136,12 +1139,8 @@ pub struct Tuning {
     /// How long a job may stay in flight before it is reported stalled
     /// (`worker_config.watchdog_timeout`).
     pub watchdog_timeout: Duration,
-    /// How long the resident shadow sandbox's probe steps of a generation, and a peer's wait for
-    /// the generation's staged modules, may take (`worker_config.compare_timeout`).
-    pub compare_timeout: Duration,
-    /// The bounds the resident shadow sandbox judges a kernel generation by
-    /// (`worker_config.shadow`).
-    pub shadow: ShadowBounds,
+    /// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
+    pub sanitizer: SanitizerConfig,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,
     /// Where the processes write the kernels' CUPTI records, while set
@@ -1192,8 +1191,7 @@ impl Tuning {
             copy_budget: config.worker.copy_budget,
             report_period: config.worker.report_period,
             watchdog_timeout: config.worker.watchdog_timeout,
-            compare_timeout: config.worker.compare_timeout,
-            shadow: config.worker.shadow,
+            sanitizer: config.sanitizer,
             nvtx_ranges: config.profiling.nvtx_ranges,
             kernel_records: config.profiling.kernel_records.clone(),
             kv_events: config.kv_events.clone(),
@@ -1229,15 +1227,12 @@ impl Tuning {
             copy_budget: self.copy_budget,
             report_period_ms: millis(self.report_period),
             watchdog_timeout_ms: millis(self.watchdog_timeout),
-            compare_timeout_ms: millis(self.compare_timeout),
-            shadow: Some(crate::request::wire::ShadowBounds {
-                strict_tolerance: self.shadow.strict_tolerance,
-                logit_ceiling: self.shadow.logit_ceiling,
-                js_max: self.shadow.js_max,
-                l1_mean: self.shadow.l1_mean,
-                top1_dlogp_p95: self.shadow.top1_dlogp_p95,
-                near_tie: self.shadow.near_tie,
-                operator_tolerance: self.shadow.operator_tolerance,
+            sanitizer: Some(crate::request::wire::SanitizerConfig {
+                enabled: self.sanitizer.enabled,
+                timeout_ms: millis(self.sanitizer.timeout),
+                memory_limit: self.sanitizer.memory_limit,
+                replay_tokens: count(self.sanitizer.replay_tokens),
+                tolerance: self.sanitizer.tolerance,
             }),
             nvtx_ranges: self.nvtx_ranges,
             kernel_records: self
@@ -1292,19 +1287,16 @@ impl Tuning {
             copy_budget: command.copy_budget,
             report_period: Duration::from_millis(command.report_period_ms),
             watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
-            compare_timeout: Duration::from_millis(command.compare_timeout_ms),
-            shadow: command
-                .shadow
-                .as_ref()
-                .map_or_else(ShadowBounds::default, |bounds| ShadowBounds {
-                    strict_tolerance: bounds.strict_tolerance,
-                    logit_ceiling: bounds.logit_ceiling,
-                    js_max: bounds.js_max,
-                    l1_mean: bounds.l1_mean,
-                    top1_dlogp_p95: bounds.top1_dlogp_p95,
-                    near_tie: bounds.near_tie,
-                    operator_tolerance: bounds.operator_tolerance,
-                }),
+            sanitizer: match command.sanitizer.as_ref() {
+                Some(sanitizer) => SanitizerConfig {
+                    enabled: sanitizer.enabled,
+                    timeout: Duration::from_millis(sanitizer.timeout_ms),
+                    memory_limit: sanitizer.memory_limit,
+                    replay_tokens: count(sanitizer.replay_tokens)?,
+                    tolerance: sanitizer.tolerance,
+                },
+                None => SanitizerConfig::default(),
+            },
             nvtx_ranges: command.nvtx_ranges,
             kernel_records: command
                 .kernel_records
@@ -1376,8 +1368,9 @@ mod tests {
             kv_cache: KvCacheConfig::default(),
             moe: MoeConfig::default(),
             cuda_graph: CudaGraphConfig::default(),
-            compile: CompileConfig::default(),
+            builder: BuilderConfig::default(),
             worker: WorkerConfig::default(),
+            sanitizer: SanitizerConfig::default(),
             speculative: SpeculativeConfig::default(),
             video: VideoConfig::default(),
             processor_options: serde_json::Map::new(),

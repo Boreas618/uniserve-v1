@@ -183,6 +183,9 @@ pub(crate) struct Updater {
     restart: tokio::sync::Notify,
     /// Woken whenever a rollback asks the leader to revoke a target ([`Self::revocations`]).
     revocation: tokio::sync::Notify,
+    /// Woken whenever an epoch update asks a serving world to hold or release its sanitizer
+    /// ([`Self::hold_sanitizers`]).
+    hold_sanitizer: tokio::sync::Notify,
     trace: OnceLock<Arc<trace::Trace>>,
 }
 
@@ -210,6 +213,9 @@ struct State {
     /// The targets whose stop ended without proof that a rollback asked to revoke, which the
     /// leader revokes once no replica routes to their epoch, and reports.
     revocations: Vec<core::Revoke>,
+    /// The serving engines whose sanitizers an epoch update asked to hold or release, which the
+    /// leader executes via `EngineOp::HoldSanitizer` and reports.
+    hold_sanitizers: Vec<core::HoldSanitizer>,
     /// The version of the engine interface each engine a recovery started agreed on, by launch,
     /// which the engine's row in the process table states once the machine adopts it.
     interfaces: BTreeMap<u64, Option<u32>>,
@@ -301,6 +307,7 @@ struct Driven {
     program: bool,
     restart: bool,
     revocation: bool,
+    hold_sanitizer: bool,
 }
 
 impl State {
@@ -378,6 +385,7 @@ impl Updater {
                 programs: Vec::new(),
                 restarts: Vec::new(),
                 revocations: Vec::new(),
+                hold_sanitizers: Vec::new(),
                 interfaces: BTreeMap::new(),
                 retained: None,
                 opens: (0, 0),
@@ -390,6 +398,7 @@ impl Updater {
             program: tokio::sync::Notify::new(),
             restart: tokio::sync::Notify::new(),
             revocation: tokio::sync::Notify::new(),
+            hold_sanitizer: tokio::sync::Notify::new(),
             trace: OnceLock::new(),
         }
     }
@@ -526,7 +535,11 @@ impl Updater {
             }
             core::Output::Command(command) => {
                 let target = state.payload.as_ref().map(|p| &p.target);
-                let kind = command_from_core(command.command().clone(), target);
+                let replay_batches = state
+                    .payload
+                    .as_ref()
+                    .map_or(&[][..], |p| p.replay_batches.as_slice());
+                let kind = command_from_core(command.command().clone(), target, replay_batches);
                 return match state.processes.command(&command, kind) {
                     Ok(()) => {
                         // An engine a generation update's commit reached releases what the update
@@ -587,6 +600,11 @@ impl Updater {
             core::Output::Revoke(revoke) => {
                 state.revocations.push(revoke);
                 driven.revocation = true;
+                return None;
+            }
+            core::Output::HoldSanitizer(hold) => {
+                state.hold_sanitizers.push(hold);
+                driven.hold_sanitizer = true;
                 return None;
             }
             other => {
@@ -826,6 +844,9 @@ impl Updater {
         if driven.revocation {
             self.revocation.notify_one();
         }
+        if driven.hold_sanitizer {
+            self.hold_sanitizer.notify_one();
+        }
         if let Some((number, report)) = driven.ended {
             for (_, phase) in driven.entered {
                 let _ = self.transitions.send(Transition {
@@ -1008,6 +1029,32 @@ impl Updater {
     /// Resolves once the machine asks for another revocation.
     pub(crate) async fn revocation_wanted(&self) {
         self.revocation.notified().await;
+    }
+
+    /// The serving engines whose sanitizers an epoch update asks to hold or release, paired with
+    /// the update's captured real `ReplayBuffer` batches when `held == true` (empty on release).
+    pub(crate) fn hold_sanitizers(&self) -> Vec<(core::HoldSanitizer, Vec<u8>)> {
+        let mut state = self.lock();
+        let replay = state
+            .payload
+            .as_ref()
+            .map_or_else(Vec::new, |payload| payload.replay_batches.clone());
+        std::mem::take(&mut state.hold_sanitizers)
+            .into_iter()
+            .map(|hold| {
+                let batches = if hold.held() {
+                    replay.clone()
+                } else {
+                    Vec::new()
+                };
+                (hold, batches)
+            })
+            .collect()
+    }
+
+    /// Resolves once the machine asks to hold or release another serving engine's sanitizer.
+    pub(crate) async fn hold_sanitizer_wanted(&self) {
+        self.hold_sanitizer.notified().await;
     }
 
     /// The programs the machine asks engines `takes` selects to take, each of which the leader

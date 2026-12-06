@@ -620,6 +620,10 @@ LEMMA SpawnAskS ==
   PROVE  WorldS(SpawnAsk(w, launch)) /\ U(SpawnAsk(w, launch)) = U(w)
   BY AskS DEF SpawnAsk
 
+LEMMA HoldSanitizerAskS ==
+  ASSUME NEW w, WorldS(w), NEW launch, NEW held
+  PROVE  WorldS(HoldSanitizerAsk(w, launch, held)) /\ U(HoldSanitizerAsk(w, launch, held)) = U(w)
+  BY AskS DEF HoldSanitizerAsk
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
 

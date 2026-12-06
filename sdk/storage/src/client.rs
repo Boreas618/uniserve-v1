@@ -652,10 +652,25 @@ impl Client {
         limit: Option<u64>,
         reservations: Vec<(StorageTag, u64)>,
     ) -> Result<Vec<Quota>> {
+        self.reserve_with_outside_limit(gpu, total, limit, None, reservations)
+    }
+
+    /// Like [`Self::reserve`], additionally declaring a per-deployment, per-GPU cap on
+    /// outside-quota reservations ([`StorageTag::Sanitizer`], enforced authoritatively by
+    /// `DeviceStorage`).
+    pub fn reserve_with_outside_limit(
+        &mut self,
+        gpu: [u8; 16],
+        total: u64,
+        limit: Option<u64>,
+        outside_limit: Option<u64>,
+        reservations: Vec<(StorageTag, u64)>,
+    ) -> Result<Vec<Quota>> {
         let request = Request::Quota {
             gpu,
             total,
             limit,
+            outside_limit,
             reservations,
         };
         match self.request(&request, &[])?.0 {

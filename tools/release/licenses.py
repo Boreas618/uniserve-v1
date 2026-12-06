@@ -190,14 +190,14 @@ ENVIRONMENTS = (
         name="python-compile",
         title="Compile environment",
         description=(
-            "The compile environment (`backends/compile/python`), which an "
+            "The compile environment (`backends/builder/python`), which an "
             "engine creates with `uv sync --locked` from the installed "
             "sysroot the first time it compiles a kernel: the compilers and "
             "the libraries kernel sources import, installed from the package "
             "index on the host that compiles. HLSE does not redistribute "
             "them."
         ),
-        project="backends/compile/python",
+        project="backends/builder/python",
     ),
 )
 

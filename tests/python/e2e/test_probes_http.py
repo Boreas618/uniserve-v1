@@ -22,7 +22,7 @@ of greedy requests. One run shows the probes' whole life:
    the MLP's), which the rank's probed copy of the module brackets with the
    same stamps: ``forward_seconds`` by function.
 3. **Judged.** The crate gains the kernel package ``chunked-rms-norm``: the
-   engine's shadow sandbox computes its probe steps whole with both sides, and
+   engine's colocated sanitizer replays real traffic with both sides, and
    ``agreement`` counts the positions compared and those chosen otherwise.
 4. **Detached.** The crate drops ``latency``: the update captures the graphs
    with no stamp, and ``kernel_seconds`` grows no more.

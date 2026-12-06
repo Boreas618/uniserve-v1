@@ -248,6 +248,8 @@ pub struct Image {
     /// The room of each calibrated GPU; absent from images taken before GPUs were calibrated.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub device_room: Vec<(LocationId, u64)>,
+    /// Per-deployment, per-GPU caps on outside-quota reservations (`Item::Sanitizer`).
+    pub outside_limits: Vec<((DeploymentId, LocationId), u64)>,
     pub locations: Vec<LocationId>,
     pub sessions: Vec<(SessionId, (HeadId, bool))>,
     pub next_storage: u64,
@@ -430,6 +432,14 @@ pub enum Input {
     /// Set the room of GPU `gpu` to `bytes`, the bytes the server found free there at its start;
     /// accepted once per GPU while what the ledger counts there fits.
     Calibrate {
+        gpu: LocationId,
+        bytes: u64,
+    },
+    /// Set deployment `deployment`'s outside-quota reservation limit (`Item::Sanitizer`) on GPU
+    /// `gpu` to `bytes` (`0` clears the cap; a positive cap is accepted while current outside
+    /// reservations for `(deployment, gpu)` fit).
+    SetOutsideLimit {
+        deployment: DeploymentId,
         gpu: LocationId,
         bytes: u64,
     },
@@ -877,6 +887,8 @@ pub enum Done {
     },
     /// A GPU's room was calibrated.
     Calibrated,
+    /// A deployment's outside-quota reservation cap on a GPU was updated.
+    OutsideLimitSet,
 }
 
 /// Outputs emitted by [`DeviceStorage`].
@@ -920,6 +932,8 @@ pub enum Refusal {
     /// stays theirs.
     HiddenCopy,
     QuotaExceeded,
+    /// A deployment's outside-quota reservations on a GPU would exceed its declared cap.
+    OutsideExceeded,
     /// What the ledger counts on a calibrated GPU would exceed its room.
     DeviceExceeded,
     NotStandby,
@@ -968,6 +982,9 @@ pub struct DeviceStorage {
     /// The bytes each calibrated GPU holds for what the ledger counts on it
     /// ([`Input::Calibrate`]): the room the Storage Server found free there at its start.
     pub(crate) device_room: Vec<(LocationId, u64)>,
+    /// Per-deployment, per-GPU caps on outside-quota reservations (`Item::Sanitizer`), set by
+    /// [`Input::SetOutsideLimit`]. Absent means uncapped (still subject to calibrated GPU room).
+    pub(crate) outside_limits: DenseMap<(DeploymentId, LocationId), u64>,
     /// Every location a storage was asked for at (and every GPU): the copies of a key lie at
     /// these.
     pub(crate) locations: Vec<LocationId>,
@@ -1041,7 +1058,7 @@ impl StorageTag {
             Self::Process => Some(1),
             Self::Staging => Some(2),
             Self::TransferContext => Some(3),
-            Self::Sanitizer => Some(super::spec::SHADOW_ITEM),
+            Self::Sanitizer => Some(super::spec::SANITIZER_ITEM),
             Self::Private => Some(5),
             Self::Weights | Self::CacheSegment | Self::Exclusive => None,
         }

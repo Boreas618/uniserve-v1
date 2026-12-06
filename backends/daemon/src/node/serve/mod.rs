@@ -191,9 +191,9 @@ struct Submission {
 ///
 /// The command's environment names a directory that is no sysroot, which its executable refuses
 /// too, or this daemon locates none.
-fn other_sysroot(named: &compile::sysroot::Named) -> Result<bool, String> {
+fn other_sysroot(named: &builder::sysroot::Named) -> Result<bool, String> {
     let stated = named.locate().map_err(|error| format!("{error:#}"))?;
-    let own = compile::sysroot::locate().map_err(|error| format!("{error:#}"))?;
+    let own = builder::sysroot::locate().map_err(|error| format!("{error:#}"))?;
     let canonical =
         |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Ok(canonical(stated.path()) != canonical(own.path()))
@@ -537,7 +537,7 @@ impl CommandService for Node {
         &self,
         address: String,
         image: PathBuf,
-        sysroot: Option<compile::sysroot::Named>,
+        sysroot: Option<builder::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> BoxFuture<'_, Result<Record, String>> {
@@ -635,7 +635,7 @@ impl Node {
         &self,
         address: String,
         image: PathBuf,
-        sysroot: Option<compile::sysroot::Named>,
+        sysroot: Option<builder::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> Result<Record, String> {
@@ -644,7 +644,7 @@ impl Node {
             None => false,
         };
         if other_image(&image) || moves {
-            let next = sysroot.map_or_else(compile::sysroot::Named::of_process, Ok);
+            let next = sysroot.map_or_else(builder::sysroot::Named::of_process, Ok);
             return Err(match next {
                 Ok(next) => self.hand_submission(address, image, next, connection).await,
                 Err(error) => format!("{error:#}"),
@@ -1050,6 +1050,7 @@ impl Node {
         }
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &status_stop);
+        leader.spawn_sanitizer_holder(&token);
         // The last lifecycle event the controllers were lent. They are lent the events after
         // `from`, the last one recorded before the deployment serves, so the `serving` event
         // recorded below reaches them however late their loop's task first runs.

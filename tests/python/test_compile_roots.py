@@ -26,7 +26,7 @@ def test_a_session_publishes_into_its_own_root_and_reads_the_others(
     other.mkdir(parents=True)
 
     config = _deployments(tmp_path, cache).config("server", {"model": "m"})
-    roots = config["compile_config"]
+    roots = config["builder_config"]
 
     # The session's root is a directory of the cache that no other session
     # publishes into, and every other session's root is read alone.
@@ -38,7 +38,7 @@ def test_a_session_publishes_into_its_own_root_and_reads_the_others(
 
     # A later deployment of the session publishes into the same root.
     again = _deployments(tmp_path, cache).config("other", {})
-    assert again["compile_config"]["writable_root"] == str(own)
+    assert again["builder_config"]["writable_root"] == str(own)
 
 
 def test_a_deployment_stated_again_states_the_same_roots(tmp_path: Path):
@@ -57,12 +57,12 @@ def test_a_deployment_stated_again_states_the_same_roots(tmp_path: Path):
 
 
 def test_compile_roots_a_case_states_are_its_own(tmp_path: Path):
-    stated = {"compile_config": {"writable_root": str(tmp_path / "shipped")}}
+    stated = {"builder_config": {"writable_root": str(tmp_path / "shipped")}}
 
     deployments = _deployments(tmp_path, tmp_path / "modules")
     config = deployments.config("server", stated)
 
-    assert config["compile_config"] == stated["compile_config"]
+    assert config["builder_config"] == stated["builder_config"]
 
 
 def test_a_run_without_a_shared_cache_leaves_each_deployment_its_own(
@@ -70,4 +70,4 @@ def test_a_run_without_a_shared_cache_leaves_each_deployment_its_own(
 ):
     config = _deployments(tmp_path, None).config("server", {"model": "m"})
 
-    assert "compile_config" not in config
+    assert "builder_config" not in config

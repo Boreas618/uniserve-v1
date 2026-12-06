@@ -89,6 +89,7 @@ impl Phases {
                     target_left: Vec::new(),
                     previous_exited: Vec::new(),
                     relaunch_due: Vec::new(),
+                    held_sanitizers: Vec::new(),
                     claimed: false,
                     targets_exited: Vec::new(),
                     relaunching: Vec::new(),
@@ -335,6 +336,28 @@ impl Phases {
         }
     }
 
+    /// Indices into `nodes` of the serving worlds' scheduler engines (`launch == head`), in
+    /// order.
+    fn head_indices(nodes: &[Node]) -> (out: Vec<usize>)
+        ensures
+            forall|k: int| 0 <= k < out@.len() ==> out@[k] < nodes@.len(),
+    {
+        let mut out: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        while i < nodes.len()
+            invariant
+                0 <= i <= nodes@.len(),
+                forall|k: int| 0 <= k < out@.len() ==> out@[k] < nodes@.len(),
+            decreases nodes@.len() - i,
+        {
+            if nodes[i].launch == nodes[i].head {
+                out.push(i);
+            }
+            i = i + 1;
+        }
+        out
+    }
+
     pub(super) fn prepare_epoch(&mut self, now_ns: u64)
         requires
             old(self).wf(),
@@ -348,7 +371,7 @@ impl Phases {
             },
         ensures
             final(self).wf(),
-            // A plan with target launches starts spawning them.
+            // A plan with target launches holds serving sanitizers (if any) then starts spawning.
             Self::spec_plans_launches(old(self).active.unwrap()) ==> {
                 &&& final(self).active.is_some()
                 &&& final(self).active.unwrap().number == old(self).active.unwrap().number
@@ -364,6 +387,100 @@ impl Phases {
             },
             // One with none has no engine to serve its epoch: it is abandoned at preparation
             // (`Updater.tla` `PrepareEpoch`), so no route names an epoch nothing started.
+            !Self::spec_plans_launches(old(self).active.unwrap())
+                ==> spec_updater_abandon(old(self).spec_view(), final(self).spec_view()),
+    {
+        let (has_launches, heads, nodes) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => (
+                    !t.plan.launches.is_empty(),
+                    Self::head_indices(u.nodes.as_slice()),
+                    clone_nodes(u.nodes.as_slice()),
+                ),
+                ActiveForm::Generation | ActiveForm::Recovery(_) => return,
+            },
+            None => return,
+        };
+        if !has_launches {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            self.abandon(
+                Failure::new(
+                    FailureKind::PrepareFailed,
+                    "the epoch update has no target launch: no engine would serve its epoch"
+                        .to_owned(),
+                ),
+                now_ns,
+            );
+            return;
+        }
+        if heads.is_empty() {
+            self.start_spawn_targets(now_ns);
+            return;
+        }
+        let mut pending: Vec<(Ticket, usize)> = Vec::new();
+        let mut hi: usize = 0;
+        while hi < heads.len()
+            invariant
+                0 <= hi <= heads@.len(),
+                heads@.len() > 0,
+                nodes@.len() == old(self).active.unwrap().nodes@.len(),
+                forall|k: int| 0 <= k < heads@.len() ==> heads@[k] < nodes@.len(),
+                pending@.len() == hi,
+                forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < nodes@.len(),
+                self.queue_wf(),
+                records_wf(self.records@),
+                unavail_wf(self.unavailable@),
+                self.records == old(self).records,
+                self.active == old(self).active,
+                self.continuation.is_none(),
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+            decreases heads@.len() - hi,
+        {
+            let idx = heads[hi];
+            let host = clone_string(&nodes[idx].host);
+            let launch = nodes[idx].launch;
+            let ticket = self.issue();
+            pending.push((ticket, idx));
+            self.emit(Output::HoldSanitizer(HoldSanitizer {
+                ticket,
+                host,
+                launch,
+                held: true,
+            }));
+            hi = hi + 1;
+        }
+        self.continuation = Some(Continuation::HoldSanitizers { pending, now_ns });
+    }
+
+    pub(super) fn start_spawn_targets(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form {
+                ActiveForm::Epoch(t) => t.targets@.len() == 0,
+                _ => false,
+            },
+        ensures
+            final(self).wf(),
+            Self::spec_plans_launches(old(self).active.unwrap()) ==> {
+                &&& final(self).active.is_some()
+                &&& final(self).active.unwrap().number == old(self).active.unwrap().number
+                &&& final(self).active.unwrap().stage == Stage::Preparing
+                &&& !final(self).active.unwrap().back
+                &&& match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                }
+                &&& final(self).records == old(self).records
+                &&& final(self).ended == old(self).ended
+                &&& final(self).trial_observing == old(self).trial_observing
+            },
             !Self::spec_plans_launches(old(self).active.unwrap())
                 ==> spec_updater_abandon(old(self).spec_view(), final(self).spec_view()),
     {
@@ -407,6 +524,114 @@ impl Phases {
                 now_ns,
             );
         }
+    }
+
+    /// Handles the end of a [`HoldSanitizer`] (`held: true`) effect in flight before an epoch
+    /// update spawns its targets (`Updater.tla` `SanitizerHeldDone`).
+    pub(super) fn sanitizer_held_done(&mut self, ticket: Ticket, outcome: Outcome, orig_now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let cont = self.continuation.take();
+        let (pending, now_ns) = match cont {
+            Some(Continuation::HoldSanitizers { pending, now_ns }) => (pending, now_ns),
+            other => {
+                self.continuation = other;
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+                return;
+            }
+        };
+        let ghost nlen: nat = match &self.active {
+            Some(u) => u.nodes@.len(),
+            None => 0,
+        };
+        if self.active.is_none() {
+            self.continuation = Some(Continuation::HoldSanitizers { pending, now_ns });
+            proof {
+                self.lemma_wf_implies_spec_inv();
+                lemma_same_or_settled_refl(self.spec_view());
+            }
+            return;
+        }
+        let mut matched: Option<usize> = None;
+        let mut rest: Vec<(Ticket, usize)> = Vec::new();
+        let mut i: usize = 0;
+        while i < pending.len()
+            invariant
+                0 <= i <= pending@.len(),
+                nlen == self.active.unwrap().nodes@.len(),
+                forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < nlen,
+                forall|k: int| 0 <= k < rest@.len() ==> rest@[k].1 < nlen,
+                match matched {
+                    Some(idx) => idx < nlen,
+                    None => rest@.len() == i,
+                },
+            decreases pending@.len() - i,
+        {
+            let (t, idx) = pending[i];
+            if matched.is_none() && t == ticket {
+                matched = Some(idx);
+            } else {
+                rest.push((t, idx));
+            }
+            i = i + 1;
+        }
+        let idx = match matched {
+            Some(idx) => idx,
+            None => {
+                self.continuation = Some(Continuation::HoldSanitizers { pending: rest, now_ns });
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+                return;
+            }
+        };
+        let ok = match &outcome {
+            Outcome::Done => true,
+            _ => false,
+        };
+        let reason = outcome_reason(outcome);
+        if ok {
+            if let Some(mut u) = self.active.take() {
+                let ghost node_len = u.nodes@.len();
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    let _ = idx_set_insert(&mut t.held_sanitizers, idx, Ghost(node_len));
+                    u.form = ActiveForm::Epoch(t);
+                }
+                self.active = Some(u);
+            }
+        }
+        if !rest.is_empty() {
+            self.continuation = Some(Continuation::HoldSanitizers { pending: rest, now_ns });
+            if !ok && !self.active_is_ended() {
+                self.abandon(Failure::new(FailureKind::PrepareFailed, reason), orig_now_ns);
+            } else {
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+            }
+            return;
+        }
+        if self.active_is_ended() {
+            self.abandon_claims(orig_now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        if !ok {
+            self.abandon(Failure::new(FailureKind::PrepareFailed, reason), orig_now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        self.start_spawn_targets(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
     }
 
     /// Whether `u`, an epoch update, plans a target launch.
@@ -592,6 +817,7 @@ impl Phases {
                     &&& idx_set_wf(t.drained@, old(self).active.unwrap().nodes@.len())
                     &&& idx_set_wf(t.previous_exited@, old(self).active.unwrap().nodes@.len())
                     &&& idx_set_wf(t.relaunch_due@, old(self).active.unwrap().nodes@.len())
+                    &&& idx_set_wf(t.held_sanitizers@, old(self).active.unwrap().nodes@.len())
                     &&& records_dom(old(self).records@).contains(t.plan.epoch)
                 }
                 ActiveForm::Generation => false,

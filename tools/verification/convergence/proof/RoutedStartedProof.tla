@@ -318,8 +318,14 @@ LEMMA EndsOfStarted ==
           BY <3>8 DEF EndsOf
         <4> QED
           BY <1>0, <4>1 DEF End, Outcome
+      <3>9. CASE m.k = "hold_sanitizer"
+        <4>1. e \in IfEnd(TRUE, "done", env)
+                    \cup IfEnd(m.held /\ [k |-> "hold_sanitizer", launch |-> m.launch] \in Refusals, "failed", env)
+          BY <3>9 DEF EndsOf
+        <4> QED
+          BY <1>0, <4>1
       <3> QED
-        BY <1>3, <3>1, <3>2, <3>4, <3>5, <3>6, <3>7, <3>8 DEF EffectKinds
+        BY <1>3, <3>1, <3>2, <3>4, <3>5, <3>6, <3>7, <3>8, <3>9 DEF EffectKinds
     <2> QED
       BY <2>3
   <1> QED
@@ -1009,8 +1015,39 @@ LEMMA RoutedStep ==
   <1>9. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
                \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
-    BY <1>9 DEF Receive, PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, Run, Install,
-                blockVars
+    <2>1. PICK l \in Launches :
+            \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
+            \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+      BY ONLY <1>9
+    <2>2. CASE Receive(l)
+      <3>1. UNCHANGED <<daemonVars, hellos, exits, faults, effectVars, pos, installed, ran,
+                        misrun, rolledAt, rolledGens, req, route, served, role, misread, late,
+                        rolled>>
+        BY ONLY <2>2, Zenon DEF Receive
+      <3> QED
+        BY ONLY <3>1
+    <2>3. CASE PrepareEnds(l)
+      BY ONLY <2>3 DEF PrepareEnds, blockVars
+    <2>4. CASE Fault(l)
+      BY ONLY <2>4 DEF Fault, blockVars
+    <2>5. CASE Lose(l)
+      BY ONLY <2>5 DEF Lose, blockVars
+    <2>6. CASE Greet(l)
+      BY ONLY <2>6 DEF Greet, blockVars
+    <2>7. CASE Park(l)
+      BY ONLY <2>7 DEF Park, blockVars
+    <2>8. CASE Undeliver(l)
+      BY ONLY <2>8 DEF Undeliver, blockVars
+    <2>9. CASE GiveBack(l)
+      BY ONLY <2>9 DEF GiveBack, blockVars
+    <2>10. CASE Drained(l)
+      BY ONLY <2>10 DEF Drained, blockVars
+    <2>11. CASE Run(l)
+      BY ONLY <2>11 DEF Run, blockVars
+    <2>12. CASE \E b \in Buckets : Install(l, b)
+      BY ONLY <2>12 DEF Install, blockVars
+    <2> QED
+      BY ONLY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12
   <1>10. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
                                 \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     BY <1>10 DEF SwitchWhole, SwitchEnds, GoesBack, SwitchBucket, Batch, blockVars

@@ -275,7 +275,7 @@ THEOREM StepAllocate ==
         /\ DeviceAdmits(l, b, 0)
         /\ sto' = [sto EXCEPT ![s] = [on |-> TRUE, size |-> b, loc |-> l, dep |-> d, st |-> "allocating",
                                       holder |-> p, origin |-> None]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Allocate
   <1>2. d \in Deployments /\ b \in Nat
     BY ProcOfTypes
@@ -330,8 +330,8 @@ THEOREM StepAllocate ==
       BY <1>1, <1>2, <1>3 DEF DeviceAdmits
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
-  <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>8. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
@@ -345,7 +345,7 @@ THEOREM StepAllocated ==
         /\ Admits(sto[s].dep, sto[s].loc, b, sto[s].size)
         /\ DeviceAdmits(sto[s].loc, b, sto[s].size)
         /\ sto' = [sto EXCEPT ![s].st = "allocated", ![s].size = b]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Allocated
   <1>2. sto[s] \in StoRec /\ b \in Nat /\ sto[s].dep \in Deployments /\ sto[s].loc \in Locs
     BY <1>0, <1>1, Assumptions DEF TypeInv, StoType, TensorInv, WellFormed
@@ -400,8 +400,8 @@ THEOREM StepAllocated ==
       BY <1>1, <1>2, <1>3 DEF DeviceAdmits
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
-  <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>8. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
@@ -413,7 +413,7 @@ THEOREM StepUnallocate ==
     BY DEF IndInv, CoreInv
   <1>1. /\ sto[s].on /\ Pending(s)
         /\ sto' = [sto EXCEPT ![s] = NoStorage]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Unallocate
   <1>3. /\ \A t \in Storages \ {s} : sto'[t] = sto[t]
         /\ sto'[s] = NoStorage /\ ~sto'[s].on
@@ -444,8 +444,8 @@ THEOREM StepUnallocate ==
       BY <1>3
     <2> QED
       BY <1>0, <1>1, <1>3, <1>5, <2>1, DeviceStorages DEF IndInv, CoreInv
-  <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>8. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
@@ -694,7 +694,7 @@ THEOREM StepAllocateBatch ==
                     THEN [on |-> TRUE, size |-> B[s], loc |-> l, dep |-> d, st |-> "allocating",
                           holder |-> p, origin |-> None]
                     ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF AllocateBatch
   <1>2. d \in Deployments /\ IsFiniteSet(S)
     BY ProcOfTypes, FS_Subset
@@ -766,8 +766,8 @@ THEOREM StepAllocateBatch ==
       BY <1>1, <1>7 DEF DeviceAdmits
     <2> QED
       BY <1>0, <1>1, <1>2, <1>5, <2>1, <2>2, <2>3, DeviceStoragesBatch
-  <1>10. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>10. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>5, <1>6, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
@@ -795,7 +795,7 @@ THEOREM StepAllocatedBatch ==
         /\ DeviceAdmits(l, obs, asked)
         /\ sto' = [s \in Storages |->
                     IF s \in S THEN [sto[s] EXCEPT !.st = "allocated", !.size = B[s]] ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF AllocatedBatch
   <1>2. s0 \in S /\ IsFiniteSet(S) /\ d \in Deployments /\ l \in Locs
     <2>1. s0 \in S
@@ -875,8 +875,8 @@ THEOREM StepAllocatedBatch ==
       BY <1>1, <1>7 DEF DeviceAdmits
     <2> QED
       BY <1>0, <1>1, <1>2, <1>5, <2>1, <2>2, <2>3, DeviceStoragesBatch
-  <1>10. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>10. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>5, <1>6, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
@@ -889,7 +889,7 @@ THEOREM StepUnallocateBatch ==
   <1>1. /\ S # {}
         /\ \A s \in S : sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs
         /\ sto' = [s \in Storages |-> IF s \in S THEN NoStorage ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF UnallocateBatch
   <1>2. /\ \A t \in Storages \ S : sto'[t] = sto[t]
         /\ \A s \in S : sto'[s] = NoStorage /\ ~sto'[s].on
@@ -1001,8 +1001,8 @@ THEOREM StepUnallocateBatch ==
     <2> HIDE DEF F, FP, T
     <2> QED
       BY <2>2, <2>3, <2>4
-  <1>9. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>9. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>4, <1>5, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
@@ -1016,7 +1016,7 @@ THEOREM StepFenced ==
         /\ proc' = [proc EXCEPT ![p].alive = FALSE]
         /\ shot' = [shot EXCEPT ![p] = "done"]
         /\ ten' = Out(p)
-        /\ UNCHANGED <<sess, dep, hconn, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Fenced
   <1>2. proc[p] \in ProcRec /\ proc[p].st # "idle"
     BY <1>0, <1>1 DEF TypeInv, ProcType, ProcInv
@@ -1059,8 +1059,18 @@ THEOREM StepFenced ==
       BY <1>1
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, DeviceSame DEF IndInv, CoreInv
-  <1>9. TaskInv'
-    BY <1>1, TaskKept DEF IndInv, CoreInv
+  <1>9. TaskInv' /\ OutsideInv'
+    <2>1. \A d \in Deployments, g \in Gpus : OutsideUsage(d, g)' = OutsideUsage(d, g)
+      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
+                   PROVE  OutsideUsage(d, g)' = OutsideUsage(d, g)
+        OBVIOUS
+      <3>1. \A s \in Scopes, e0 \in Epochs, i \in Items :
+              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
+        BY <1>1, <1>3 DEF WorkerRes, Connected
+      <3> QED
+        BY <1>0, <1>1, <1>5, <3>1, UsageEq DEF StoragesOf
+    <2> QED
+      BY <1>0, <1>1, <1>5, <2>1, TaskKept, OutsideSame DEF IndInv, CoreInv
   <1> QED
     BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
@@ -1072,15 +1082,15 @@ THEOREM StepShootFail ==
     BY DEF IndInv, CoreInv
   <1>1. /\ shot[p] = "killing"
         /\ shot' = [shot EXCEPT ![p] = "failed"]
-        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF ShootFail
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. ProcInv'
     BY <1>0, <1>1 DEF ProcInv, TypeInv, ShotType
-  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -1102,7 +1112,7 @@ THEOREM StepMoveBegin ==
                          [on |-> TRUE, size |-> sto[y[2]].size, loc |-> y[3], dep |-> d, st |-> "allocating",
                           holder |-> "move", origin |-> y[4]]
                     ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF MoveBegin
   <1>2. d \in Deployments /\ sto[src] \in StoRec /\ sto[src].size \in Nat
     <2>1. d \in Deployments
@@ -1164,8 +1174,8 @@ THEOREM StepMoveBegin ==
     BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>6, QuotaStorages
   <1>10. DeviceInv'
     BY <1>0, <1>1, <1>2, <1>3, <1>14, <1>6, DeviceStorages DEF IndInv, CoreInv
-  <1>9. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>9. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
@@ -1201,7 +1211,7 @@ THEOREM StepRelocate ==
                          THEN IF kept THEN [sto[tgt] EXCEPT !.size = b, !.st = "retained", !.holder = None]
                               ELSE NoStorage
                     ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Relocate
   <1>2. /\ sto[src] \in StoRec /\ sto[tgt] \in StoRec /\ b \in Nat
         /\ d \in Deployments /\ l \in Locs /\ from \in Locs /\ sto[src].dep = d
@@ -1452,8 +1462,8 @@ THEOREM StepRelocate ==
         BY <1>1, <1>2, <1>10, <3>1 DEF DeviceAdmits
     <2> QED
       BY <1>0, <1>1, <1>2, <1>9, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
-  <1>13. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>13. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>1, <1>9, <1>11, <1>12, <1>13, <1>14 DEF IndInv, CoreInv
 
@@ -1467,7 +1477,7 @@ THEOREM StepSessions ==
   <1>0. TypeInv
     BY DEF IndInv, CoreInv
   <1>1. /\ SessType'
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     <2>1. CASE \E h \in Heads, e \in Epochs, g \in Gens, c \in Nat : OpenSession(h, e, g, c)
       <3>1. PICK h \in Heads, e \in Epochs, g \in Gens, c \in Nat : OpenSession(h, e, g, c)
         BY <2>1
@@ -1489,8 +1499,8 @@ THEOREM StepSessions ==
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
-  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3 DEF IndInv, CoreInv
 
@@ -1502,7 +1512,7 @@ THEOREM StepPrune ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ForgettableProc(p)
         /\ proc' = [q \in Procs |-> IF q \in {p} THEN [proc[q] EXCEPT !.st = "gone"] ELSE proc[q]]
-        /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Prune
   <1>2. proc[p] \in ProcRec /\ proc[p].st = "closed"
     BY <1>0, <1>1 DEF TypeInv, ProcType, ForgettableProc
@@ -1580,8 +1590,18 @@ THEOREM StepPrune ==
       BY <1>1
     <2> QED
       BY <1>0, <1>1, <1>4, <2>1, <2>2, DeviceSame DEF IndInv, CoreInv
-  <1>9. TaskInv'
-    BY <1>1, TaskKept DEF IndInv, CoreInv
+  <1>9. TaskInv' /\ OutsideInv'
+    <2>1. \A d \in Deployments, g \in Gpus : OutsideUsage(d, g)' = OutsideUsage(d, g)
+      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
+                   PROVE  OutsideUsage(d, g)' = OutsideUsage(d, g)
+        OBVIOUS
+      <3>1. \A s \in Scopes, e0 \in Epochs, i \in Items :
+              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
+        BY <1>1, <1>3 DEF WorkerRes
+      <3> QED
+        BY <1>0, <1>1, <1>4, <3>1, UsageEq DEF StoragesOf
+    <2> QED
+      BY <1>0, <1>1, <1>4, <2>1, TaskKept, OutsideSame DEF IndInv, CoreInv
   <1> QED
     BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 -----------------------------------------------------------------------------
@@ -1594,10 +1614,10 @@ THEOREM StepCalibrate ==
     BY DEF IndInv, CoreInv
   <1>1. /\ DeviceUsage(g) <= b
         /\ room' = [room EXCEPT ![g] = [on |-> TRUE, bytes |-> b]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
+        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, outsideLimits, res, lost, wonly, sess, ts, task, rs>>
     BY DEF Calibrate
-  <1>2. TypeInv' /\ ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>2. TypeInv' /\ ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ OutsideInv'
+    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, OutsideKept DEF IndInv, CoreInv
   <1>3. RoomType'
     BY <1>0, <1>1 DEF DeviceInv, RoomType
   <1>4. ASSUME NEW g0 \in Gpus, room'[g0].on PROVE DeviceUsage(g0)' <= room'[g0].bytes
@@ -1614,4 +1634,41 @@ THEOREM StepCalibrate ==
       BY <2>2, <2>3
   <1> QED
     BY <1>2, <1>3, <1>4 DEF CoreInv, DeviceInv, DeviceBound, DeviceFits
+
+-----------------------------------------------------------------------------
+(* Setting a deployment's outside-quota cap on a GPU checks that the cap    *)
+(* holds current worker outside-quota usage when positive, and changes      *)
+(* nothing else.                                                            *)
+THEOREM StepSetOutsideLimit ==
+  ASSUME IndInv, NEW d \in Deployments, NEW g \in Gpus, NEW b \in Bytes \cup {0},
+         SetOutsideLimit(d, g, b)
+  PROVE  CoreInv'
+  <1>0. TypeInv /\ OutsideInv
+    BY DEF IndInv, CoreInv
+  <1>1. /\ (b > 0 => OutsideUsage(d, g) <= b)
+        /\ outsideLimits' = [outsideLimits EXCEPT ![<<d, g>>] = b]
+        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs, room>>
+    BY DEF SetOutsideLimit
+  <1>2. TypeInv' /\ ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>3. OutsideLimitsType' /\ NoLostOutside'
+    <2>1. b \in Nat
+      BY Assumptions DEF WellFormed
+    <2> QED
+      BY <1>0, <1>1, <2>1 DEF OutsideInv, OutsideLimitsType, NoLostOutside
+  <1>4. ASSUME NEW d0 \in Deployments, NEW g0 \in Gpus, outsideLimits'[<<d0, g0>>] > 0
+        PROVE  OutsideUsage(d0, g0)' <= outsideLimits'[<<d0, g0>>]
+    <2>1. OutsideUsage(d0, g0)' = OutsideUsage(d0, g0)
+      BY <1>1 DEF OutsideUsage, OutsideUsageOf, WorkerRes, Connected
+    <2>2. CASE d0 = d /\ g0 = g
+      BY <1>0, <1>1, <1>4, <2>1, <2>2 DEF OutsideInv, OutsideLimitsType
+    <2>3. CASE d0 # d \/ g0 # g
+      <3>1. outsideLimits'[<<d0, g0>>] = outsideLimits[<<d0, g0>>]
+        BY <1>0, <1>1, <2>3 DEF OutsideInv, OutsideLimitsType
+      <3> QED
+        BY <1>0, <1>4, <2>1, <3>1 DEF OutsideInv, OutsideBound, OutsideFits
+    <2> QED
+      BY <2>2, <2>3
+  <1> QED
+    BY <1>2, <1>3, <1>4 DEF CoreInv, OutsideInv, OutsideBound, OutsideFits
 =============================================================================

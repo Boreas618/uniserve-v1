@@ -32,7 +32,7 @@ THEOREM StepDerive ==
         /\ DeviceAdmits(l, b, 0)
         /\ task' = [task EXCEPT ![t] = trec]
         /\ sto' = [sto EXCEPT ![s] = rec]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, outsideLimits, res, lost, wonly, ts, rs, room>>
     BY DesignOff DEF Derive
   <1>2. d \in Deployments /\ b \in Nat /\ prio \in Nat /\ Chunks \in Nat
     BY ProcOfTypes
@@ -96,8 +96,8 @@ THEOREM StepDerive ==
       BY <1>3
     <2> QED
       BY <1>0, <1>1, <1>3, <2>1 DEF TaskInv
-  <1>8. ProcInv' /\ ReservedLive'
-    BY <1>1, ProcKept, ReservedKept DEF IndInv, CoreInv
+  <1>8. ProcInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1>9. DeriveInv'
     <2>1. task[t].dst # "copying"
       BY <1>0, <1>1 DEF DeriveInv
@@ -180,7 +180,7 @@ THEOREM StepDeriveEnd ==
         /\ ten' = IF ok THEN [ten EXCEPT ![id] = trec] ELSE ten
         /\ sto' = IF ok THEN [sto EXCEPT ![s] = srec] ELSE [sto EXCEPT ![s] = NoStorage]
         /\ task' = [task EXCEPT ![t].dst = IF ok THEN "published" ELSE "failed", ![t].dsto = 0]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, outsideLimits, res, lost, wonly, ts, rs, room>>
     BY DEF DeriveEnd
   <1>2. /\ s \in Storages /\ sto[s].on /\ sto[s].holder = "derive" /\ sto[s].st = "allocating"
         /\ p \in Procs /\ sto[s].dep = Dep(p) /\ task[t].dkey \in Keys
@@ -206,8 +206,8 @@ THEOREM StepDeriveEnd ==
       BY <1>0, <1>1, <2>1, <2>2, <2>3 DEF TypeInv, TaskType, TaskRec
   <1>6. TaskInv'
     BY <1>0, <1>1, <1>5 DEF TaskInv
-  <1>7. ProcInv' /\ ReservedLive'
-    BY <1>1, ProcKept, ReservedKept DEF IndInv, CoreInv
+  <1>7. ProcInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   (* The storages other than s keep their records. *)
   <1>8. \A u \in Storages \ {s} : sto'[u] = sto[u]
     BY <1>0, <1>1 DEF TypeInv, StoType
@@ -419,13 +419,14 @@ LEMMA DeriveUnchanged ==
          \/ \E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>})
          \/ BeginRestart \/ Agree \/ GiveUp
          \/ \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
+         \/ OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b)
          \/ UNCHANGED vars
   PROVE  DeriveInv' /\ DstKept
   <1>1. UNCHANGED <<task, sto>>
     BY DEF HeadConnect, ClaimWait, Publish, OpenSession, CloseSession, Launch, Connect, Die,
            ShootDone, Kill, Fenced, ShootFail, Prune, GetWait, Get, PromoteWait, Promote,
            ReleaseWrite, Reserve, SessionEnd, TsStart, TsReserve, BeginRestart, Agree, GiveUp,
-           Calibrate, vars
+           Calibrate, SetOutsideLimit, vars
   <1> QED
     BY <1>1, DeriveKept DEF IndInv, DstKept
 
@@ -965,6 +966,8 @@ THEOREM DeriveInvStep ==
     BY <1>11, DeriveUnchanged
   <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
     BY <1>12, DeriveUnchanged
+  <1>13. CASE OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b)
+    BY <1>13, DeriveUnchanged
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
 =============================================================================

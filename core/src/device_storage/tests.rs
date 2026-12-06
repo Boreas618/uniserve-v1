@@ -1345,7 +1345,7 @@ fn a_restore_that_meets_a_held_epochs_unpublished_copy_merges_nothing() {
 
 /// Calibrating a GPU sets its whole-device room once, refuses a non-GPU, a second calibration,
 /// or a room below current usage, and enforces the room across all deployments, outside-quota
-/// items (`SHADOW_ITEM`), and Transfer Server reservations while preserving deployment-quota
+/// items (`SANITIZER_ITEM`), and Transfer Server reservations while preserving deployment-quota
 /// precedence (`QuotaExceeded` before `DeviceExceeded`).
 #[test]
 fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
@@ -1368,7 +1368,7 @@ fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
         proc_id: 10,
         gpu: 0,
         limit: Some(100),
-        items: vec![(1, 50), (SHADOW_ITEM, 40)],
+        items: vec![(1, 50), (SANITIZER_ITEM, 40)],
     });
     assert_eq!(
         outputs(&mut m),
@@ -1410,7 +1410,7 @@ fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
         proc_id: 10,
         gpu: 0,
         limit: Some(100),
-        items: vec![(1, 100), (SHADOW_ITEM, 40)],
+        items: vec![(1, 100), (SANITIZER_ITEM, 40)],
     });
     assert_eq!(
         outputs(&mut m),
@@ -1488,7 +1488,7 @@ fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
         proc_id: 10,
         gpu: 0,
         limit: Some(100),
-        items: vec![(1, 50), (SHADOW_ITEM, 90)],
+        items: vec![(1, 50), (SANITIZER_ITEM, 90)],
     });
     outputs(&mut m);
     m.take(Input::TransferServerReserve {
@@ -1547,7 +1547,7 @@ fn restore_and_image_preserve_calibrated_device_room() {
         proc_id: 10,
         gpu: 0,
         limit: None,
-        items: vec![(SHADOW_ITEM, 20)],
+        items: vec![(SANITIZER_ITEM, 20)],
     });
     outputs(&mut m);
     m.take(Input::Restore {
@@ -1568,7 +1568,7 @@ fn restore_and_image_preserve_calibrated_device_room() {
         proc_id: 10,
         gpu: 0,
         limit: None,
-        items: vec![(SHADOW_ITEM, 10)],
+        items: vec![(SANITIZER_ITEM, 10)],
     });
     outputs(&mut m);
     m.take(Input::Restore {
@@ -1635,7 +1635,7 @@ fn gpu_epoch_holders_and_shortfall_report_live_lost_and_exact_deficit() {
     assert_eq!(m.shortfall(Some(1), 0, 35, true), 15);
     // Asking for 55 bytes inside quota: 60 + 55 = 115 -> max(115 - 80 = 35, 115 - 100 = 15) = 35.
     assert_eq!(m.shortfall(Some(1), 0, 55, true), 35);
-    // Asking for 55 bytes outside quota (Item::Shadow): only device room 100 binds -> 115 - 100 = 15.
+    // Asking for 55 bytes outside quota (Item::Sanitizer): only device room 100 binds -> 115 - 100 = 15.
     assert_eq!(m.shortfall(Some(1), 0, 55, false), 15);
     // Transfer Server (deployment = None) checks both device room and deployment 1's quota limit 80.
     assert_eq!(m.shortfall(None, 0, 35, true), 15);
@@ -1741,13 +1741,14 @@ fn atomic_batch_allocation_enforces_quota_device_room_and_rollback() {
     );
     assert_eq!(m.quota(1, 0).usage(), Some(10));
 
-    // Shadow bytes outside quota fill device room up to 10 + 90 = 100; combined batch 15 + 15 = 30
-    // fits quota (10 + 30 <= 100) yet exceeds calibrated device room 120 -> DeviceExceeded.
+    // Sanitizer bytes outside quota fill device room up to 10 + 90 = 100; combined batch
+    // 15 + 15 = 30 fits quota (10 + 30 <= 100) yet exceeds calibrated device room 120 ->
+    // DeviceExceeded.
     m.take(Input::Reserve {
         proc_id: 10,
         gpu: 0,
         limit: Some(100),
-        items: vec![(0, 10), (SHADOW_ITEM, 90)],
+        items: vec![(0, 10), (SANITIZER_ITEM, 90)],
     });
     outputs(&mut m);
     m.take(Input::AllocateBatch {
@@ -1763,13 +1764,13 @@ fn atomic_batch_allocation_enforces_quota_device_room_and_rollback() {
         }]
     );
 
-    // Lower shadow to 50 (device usage 60 <= 120): batch [20, 25] succeeds with observed [24, 28],
-    // updates quota (10 + 52 = 62) and device usage (60 + 52 = 112), and supports `Put`.
+    // Lower sanitizer to 50 (device usage 60 <= 120): batch [20, 25] succeeds with observed
+    // [24, 28], updates quota (10 + 52 = 62) and device usage (60 + 52 = 112), and supports `Put`.
     m.take(Input::Reserve {
         proc_id: 10,
         gpu: 0,
         limit: Some(100),
-        items: vec![(0, 10), (SHADOW_ITEM, 50)],
+        items: vec![(0, 10), (SANITIZER_ITEM, 50)],
     });
     outputs(&mut m);
     m.take(Input::AllocateBatch {
@@ -1816,4 +1817,151 @@ fn atomic_batch_allocation_enforces_quota_device_room_and_rollback() {
         ],
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+}
+
+#[test]
+fn outside_limit_bounds_sanitizer_reservations_and_survives_image_round_trip() {
+    let mut m = claimed();
+
+    // Non-GPU location is refused.
+    m.take(Input::SetOutsideLimit {
+        deployment: 1,
+        gpu: HOST,
+        bytes: 100,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::NotAllocated
+        }]
+    );
+
+    // Set a 30-byte sanitizer cap on GPU 0 and verify admission and refusal.
+    m.take(Input::SetOutsideLimit {
+        deployment: 1,
+        gpu: 0,
+        bytes: 30,
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::OutsideLimitSet)]);
+    assert_eq!(m.outside_limit(1, 0), Some(30));
+
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(20),
+        items: vec![(0, 15), (SANITIZER_ITEM, 30)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(1)
+        })]
+    );
+    assert_eq!(m.outside_usage(1, 0), Some(30));
+
+    // Growing past the outside limit is refused with `OutsideExceeded`.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SANITIZER_ITEM, 31)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::OutsideExceeded
+        }]
+    );
+    assert_eq!(m.outside_usage(1, 0), Some(30));
+
+    // Shrinking the cap below current usage is refused.
+    m.take(Input::SetOutsideLimit {
+        deployment: 1,
+        gpu: 0,
+        bytes: 29,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::OutsideExceeded
+        }]
+    );
+
+    // Image round-trip preserves `outside_limits` and rejects tampered images.
+    let img = m.image();
+    assert_eq!(img.outside_limits, vec![((1, 0), 30)]);
+    let restored = DeviceStorage::restore(img).expect("valid outside_limits image");
+    assert_eq!(restored.outside_limit(1, 0), Some(30));
+    assert_eq!(restored.outside_usage(1, 0), Some(30));
+
+    let mut non_gpu = m.image();
+    non_gpu.outside_limits.push(((1, HOST), 50));
+    assert!(DeviceStorage::restore(non_gpu).is_none());
+
+    let mut zero_cap = m.image();
+    zero_cap.outside_limits.push(((2, 0), 0));
+    assert!(DeviceStorage::restore(zero_cap).is_none());
+
+    let mut dup_cap = m.image();
+    dup_cap.outside_limits.push(((1, 0), 30));
+    assert!(DeviceStorage::restore(dup_cap).is_none());
+
+    let mut too_small = m.image();
+    too_small.outside_limits = vec![((1, 0), 20)];
+    assert!(DeviceStorage::restore(too_small).is_none());
+
+    // Clearing the cap with `0` removes the outside bound.
+    m.take(Input::SetOutsideLimit {
+        deployment: 1,
+        gpu: 0,
+        bytes: 0,
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::OutsideLimitSet)]);
+    assert_eq!(m.outside_limit(1, 0), None);
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SANITIZER_ITEM, 50)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(1)
+        })]
+    );
+    assert_eq!(m.outside_usage(1, 0), Some(50));
+}
+
+#[test]
+fn disconnect_drops_outside_reservations_without_entering_lost() {
+    let mut m = claimed();
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(0, 40), (SANITIZER_ITEM, 25)],
+    });
+    outputs(&mut m);
+    assert_eq!(m.outside_usage(1, 0), Some(25));
+    assert_eq!(m.device(0).usage(), Some(65));
+
+    // Disconnecting moves the inside-quota item to `lost`, never the sanitizer item (`NoLostOutside`).
+    m.take(Input::DisconnectProc { proc_id: 10 });
+    outputs(&mut m);
+    assert_eq!(m.quota(1, 0).reservations, Some(40));
+    assert_eq!(m.outside_usage(1, 0), Some(0));
+    assert_eq!(m.device(0).usage(), Some(40));
+
+    let img = m.image();
+    for (_, slots) in &img.lost {
+        assert!(slots.iter().all(|((_, item), _)| *item != SANITIZER_ITEM));
+    }
+
+    // Tampering a `lost` entry to hold `SANITIZER_ITEM` is rejected by `restore`.
+    let mut tampered = img;
+    tampered.lost[0].1.push(((0, SANITIZER_ITEM), 10));
+    assert!(DeviceStorage::restore(tampered).is_none());
 }

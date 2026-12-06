@@ -186,3 +186,36 @@ status = "proved"
 assumes = ["Design", "WellFormed"]
 proof = "proof/StorageStep.tla"
 configurations = ["MC_Device"]
+
+[[property]]
+id = "S11"
+file = "StorageSafety.tla"
+name = "Outside bound"
+kind = "safety"
+statement = """Per deployment and GPU, worker reservations of items outside the deployment's quota \
+(the sanitizer's) never exceed the deployment's stated outside-quota cap on that GPU once set \
+(`SetOutsideLimit`), and clearing the cap (0) lifts the bound; a restart in place hands the caps \
+over."""
+formulas = ["OutsideBound"]
+violated_by = ["NoOutsideLimitAdmission"]
+guarantee_to = []
+status = "proved"
+assumes = ["Design", "WellFormed"]
+proof = "proof/StorageStep.tla"
+configurations = ["MC_Device", "MC_Outside"]
+
+[[property]]
+id = "S12"
+file = "StorageSafety.tla"
+name = "No lost outside"
+kind = "safety"
+statement = """A disconnected process's outside-quota reservations (the sanitizer's) never enter \
+`lost`: outside-quota bytes belong only to live connected processes and are reclaimed immediately \
+when the process disconnects."""
+formulas = ["NoLostOutside"]
+violated_by = ["LostOutside"]
+guarantee_to = []
+status = "proved"
+assumes = ["Design", "WellFormed"]
+proof = "proof/StorageStep.tla"
+configurations = ["MC_Device", "MC_Outside"]

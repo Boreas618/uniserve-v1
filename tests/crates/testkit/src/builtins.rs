@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 
 /// The built-in packages of the source tree, as a test's `EngineConfig::builtins` names them: read
-/// as a deployment's daemon reads them (`compile::package::builtins`), so they are named by the
+/// as a deployment's daemon reads them (`builder::package::builtins`), so they are named by the
 /// digest of their source, with the copy of that source and every kernel source they hold kept on
 /// the host by its digest, where an engine reads them.
 ///
@@ -26,7 +26,7 @@ pub fn package() -> proto::config::Package {
     static PACKAGE: OnceLock<proto::config::Package> = OnceLock::new();
     PACKAGE
         .get_or_init(|| {
-            let package = compile::package::builtins(std::path::Path::new(proto::WORKSPACE))
+            let package = builder::package::builtins(std::path::Path::new(proto::WORKSPACE))
                 .expect("the built-in packages read");
             engine::modules::slice(Some(&package)).expect("the built-in packages build");
             package

@@ -1282,6 +1282,6 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
         let words: Vec<&str> = compilation.split(' ').collect();
         assert_eq!(words[0], "add_rms_norm", "{compilation}");
         assert_eq!(words.len(), 2, "one module per call: {compilation}");
-        compile::Key::parse(words[1]).unwrap_or_else(|_| panic!("a module key: {compilation}"));
+        builder::Key::parse(words[1]).unwrap_or_else(|_| panic!("a module key: {compilation}"));
     }
 }

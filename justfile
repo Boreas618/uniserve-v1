@@ -88,8 +88,8 @@ test-python-fast *pytest:
 [doc("The built-in kernel package's device checks (GPU)")]
 test-python-kernels:
     {{ uv_run }} pytest -m "unit and gpu"
-    UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/backends/compile/python/.venv-test" uv run --locked \
-        --project backends/compile/python --group test pytest -m gpu backends/compile/python/tests
+    UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/backends/builder/python/.venv-test" uv run --locked \
+        --project backends/builder/python --group test pytest -m gpu backends/builder/python/tests
 
 # One pytest-xdist worker per GPU the run may lease, each case on the GPUs it
 # leases (tests/python/e2e/conftest.py). pytest makes its temporary directory, but not the

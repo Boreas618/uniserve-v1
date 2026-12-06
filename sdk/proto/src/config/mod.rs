@@ -18,10 +18,12 @@ pub use block::{
     SequenceParallel,
 };
 pub use device::{
-    CompileConfig, CudaGraphConfig, DEFAULT_BESIDE_ROWS, DEFAULT_COMPARE_TIMEOUT,
+    BuilderConfig, CudaGraphConfig, DEFAULT_BESIDE_ROWS, DEFAULT_BUILDER_TIMEOUT,
     DEFAULT_COPY_BUDGET, DEFAULT_HOST_QUEUE_DEPTH, DEFAULT_JOIN_TIMEOUT, DEFAULT_QUEUE_DEPTH,
-    DEFAULT_REPORT_PERIOD, DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig, DeviceKind, GraphOptions,
-    Kernels, MoeConfig, Package, PeakMemory, RankDevice, ShadowBounds, WorkerConfig,
+    DEFAULT_REPORT_PERIOD, DEFAULT_SANITIZER_MEMORY_LIMIT, DEFAULT_SANITIZER_REPLAY_TOKENS,
+    DEFAULT_SANITIZER_TIMEOUT, DEFAULT_SANITIZER_TOLERANCE, DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig,
+    DeviceKind, GraphOptions, Kernels, MoeConfig, Package, PeakMemory, RankDevice, SanitizerConfig,
+    WorkerConfig,
 };
 pub use engine::{
     BuildPart, DEFAULT_MAX_BATCH, DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS,

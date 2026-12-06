@@ -112,6 +112,9 @@ pub(crate) struct ActivePayload {
     /// epoch write in the epoch table.
     pub(crate) target_epoch: Option<u64>,
     pub(crate) epoch_record: Option<EpochRecord>,
+    /// MessagePack-encoded `Vec<proto::replay::ReplayBatch>` captured from the leader's
+    /// real-traffic `ReplayBuffer` for pre-switch `Sanitizer` verification.
+    pub(crate) replay_batches: Vec<u8>,
 }
 
 /// One update request prepared by the leader and handed to [`super::Updater::apply`].
@@ -132,6 +135,8 @@ pub(crate) struct Update {
     standbys: Vec<(String, u64)>,
     /// The recovery the update is ([`core::UpdateForm::Recovery`]), if it is one.
     recovery: Option<Box<Recovery>>,
+    /// Encoded real `ReplayBuffer` batches to pass on `Prepare` commands.
+    replay_batches: Vec<u8>,
 }
 
 impl Update {
@@ -156,7 +161,15 @@ impl Update {
             program: false,
             standbys: Vec::new(),
             recovery: None,
+            replay_batches: Vec::new(),
         }
+    }
+
+    /// Attaches MessagePack-encoded real `ReplayBatch` snapshots from `Leader::replay_buffer()`
+    /// to carry on `Prepare` commands for pre-switch `Sanitizer` verification.
+    pub(crate) fn with_replay_batches(mut self, replay_batches: Vec<u8>) -> Self {
+        self.replay_batches = replay_batches;
+        self
     }
 
     /// A program update: a generation update whose target's modules differ from the serving
@@ -184,6 +197,7 @@ impl Update {
             program: true,
             standbys,
             recovery: None,
+            replay_batches: Vec::new(),
         }
     }
 
@@ -208,6 +222,7 @@ impl Update {
             program: false,
             standbys: Vec::new(),
             recovery: Some(Box::new(recovery)),
+            replay_batches: Vec::new(),
         }
     }
 
@@ -233,6 +248,7 @@ impl Update {
             program: false,
             standbys: Vec::new(),
             recovery: None,
+            replay_batches: Vec::new(),
         }
     }
 
@@ -342,6 +358,7 @@ impl Update {
             launches,
             target_epoch,
             epoch_record,
+            replay_batches: self.replay_batches,
         };
         (spec, payload, apply_json)
     }
@@ -509,6 +526,7 @@ fn report_to_core(report: &Report) -> Option<core::EngineReport> {
 pub(crate) fn command_from_core(
     cmd: core::EngineCommand,
     target: Option<&Epoch>,
+    replay_batches: &[u8],
 ) -> process::Command {
     let kind = match cmd {
         core::EngineCommand::Prepare { update, generation } => {
@@ -516,6 +534,7 @@ pub(crate) fn command_from_core(
                 graphs: target.map(|t| (&t.engine.graph_options()).into()),
                 update,
                 generation,
+                replay_batches: replay_batches.to_vec(),
             })
         }
         core::EngineCommand::Switch { generation, update } => {
@@ -809,7 +828,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
     let unset = json!({
         "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
         "draining": false, "drained": [], "tdraining": false, "tleft": [], "texited": [],
-        "prevExited": [], "relaunchDue": [],
+        "prevExited": [], "relaunchDue": [], "sanHeld": [],
         "claimed": false, "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false, "tlost": [], "trelaunchDue": [],
         "tstaying": [], "tlayouts": [], "retire": [], "bystanders": [],
@@ -867,6 +886,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("texited", json!(sorted(&ep.targets_exited))),
             ("prevExited", json!(indices_json(&ep.previous_exited))),
             ("relaunchDue", json!(indices_json(&ep.relaunch_due))),
+            ("sanHeld", json!(indices_json(&ep.held_sanitizers))),
             ("claimed", json!(ep.claimed)),
             ("recompute", json!(ep.recompute)),
             ("complete", json!(ep.complete)),
@@ -1043,6 +1063,10 @@ pub(crate) fn output_json(output: &core::Output) -> Option<Value> {
             "k": "restart", "ticket": restart.ticket(), "replica": restart.replica(),
             "epoch": restart.epoch(),
         }),
+        core::Output::HoldSanitizer(hold) => json!({
+            "k": "hold_sanitizer", "ticket": hold.ticket(), "launch": hold.launch(),
+            "held": hold.held(),
+        }),
         core::Output::Retained { kept, .. } => json!({"k": "retained", "kept": kept}),
         _ => return None,
     };
@@ -1081,6 +1105,9 @@ pub(crate) fn done_json(input: &core::Input) -> Value {
             json!({"k": "program", "launch": launch, "restore": restore})
         }
         core::Effect::Restart { replica } => json!({"k": "restart", "replica": replica}),
+        core::Effect::HoldSanitizer { launch, held } => {
+            json!({"k": "hold_sanitizer", "launch": launch, "held": held})
+        }
     };
     // Every outcome names a launch, the one an engine started at or 0, and the targets that
     // still serve the replica of an engine that did not start again, or none, so that the

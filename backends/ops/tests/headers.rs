@@ -13,12 +13,12 @@ use expect_test::{ExpectFile, expect_file};
 use ops::abi::Layout;
 use ops::{kernel, moe, plan, selection};
 
-/// The committed header `$name` inside `backends/compile/python/kernels/src/hlse_kernels/include/`.
+/// The committed header `$name` inside `backends/builder/python/kernels/src/hlse_kernels/include/`.
 macro_rules! committed {
     ($name:literal) => {
         expect_file![concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../compile/python/kernels/src/hlse_kernels/include/",
+            "/../builder/python/kernels/src/hlse_kernels/include/",
             $name
         )]
     };

@@ -110,7 +110,7 @@ NoUpdate ==
      switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", source |-> FALSE, te |-> 0,
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
-     prevExited |-> {}, relaunchDue |-> {},
+     prevExited |-> {}, relaunchDue |-> {}, sanHeld |-> {},
      claimed |-> FALSE, recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
      share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {}, tstaying |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
@@ -317,6 +317,19 @@ Enter(w, phase) == [w EXCEPT !.d.u.phase = phase, !.d.u.acked = {}]
 
 StopAll(w, engines) == Fold(engines, w, LAMBDA x, e : Stop(x, e.launch))
 
+HoldSanitizerAsk(w, launch, held) ==
+    Ask(w, [k |-> "hold_sanitizer", ticket |-> Ticket(w), launch |-> launch, held |-> held])
+
+\* `release_held_sanitizers`: releases every surviving serving world's held sanitizer (`held = FALSE`)
+\* in ascending `nodes` index order right before an epoch update settles `abandoned` or `rolled_back`.
+ReleaseHeldSanitizers(w) ==
+    LET u == U(w)
+        w0 == SetU(w, "sanHeld", {})
+    IN FoldRange(Len(u.nodes), w0, LAMBDA x, i :
+                 IF i \in u.sanHeld /\ i \notin u.prevExited
+                 THEN HoldSanitizerAsk(x, u.nodes[i].launch, FALSE)
+                 ELSE x)
+
 (***************************************************************************)
 (* The claims of an abandoned epoch update (`abandon_claims` and the      *)
 (* abandon's end of `complete_claim_seq`): its target epoch, once claimed, *)
@@ -327,10 +340,11 @@ StopAll(w, engines) == Fold(engines, w, LAMBDA x, e : Stop(x, e.launch))
 (* claim sent.                                                            *)
 (***************************************************************************)
 AbandonEnd(w, f, stopped, err, reply) ==
-    IF (reply /\ ~err) \/ (~reply /\ f.claimed)
-    THEN Settle(GrowOn(w, f.growHosts, U(w).nodes))
-    ELSE LET proven == Unproven(U(w), stopped) = {}
-         IN Settle(IF proven THEN SetU(w, "retire", U(w).retire \cup {f.epoch}) ELSE w)
+    LET w1 == IF (reply /\ ~err) \/ (~reply /\ f.claimed)
+              THEN GrowOn(w, f.growHosts, U(w).nodes)
+              ELSE LET proven == Unproven(U(w), stopped) = {}
+                   IN IF proven THEN SetU(w, "retire", U(w).retire \cup {f.epoch}) ELSE w
+    IN Settle(ReleaseHeldSanitizers(w1))
 
 AbandonClaims(w) ==
     LET u == U(w)
@@ -370,7 +384,8 @@ ClaimsEnd(w, f, stopped, err, reply) ==
             ELSE PrepareClaimed(w, f)
       [] f.k = "abandon" -> AbandonEnd(w, f, stopped, err, reply)
       [] f.k = "commit" -> Settle(GrowOn(w, f.growHosts, f.engines))
-      [] f.k = "rollback" -> Settle(Enter(GrowOn(w, f.growHosts, U(w).nodes), "rolled_back"))
+      [] f.k = "rollback" ->
+            Settle(Enter(ReleaseHeldSanitizers(GrowOn(w, f.growHosts, U(w).nodes)), "rolled_back"))
 
 BeginClaims(w, steps, finish, stopped) == BeginWith(w, steps, finish, stopped, ClaimsEnd)
 StartClaims(w, steps, finish, stopped) == StartWith(w, steps, finish, stopped, ClaimsEnd)
@@ -958,13 +973,48 @@ ClaimPrepared(w) ==
 
 SpawnAsk(w, launch) == Ask(w, [k |-> "spawn", ticket |-> Ticket(w), launch |-> launch])
 
-\* An epoch update with no target launches has no engine to serve its epoch: it is refused at
-\* preparation (abandoned at once), so no route ever names an epoch nothing started.
-PrepareEpoch(w) ==
+HeadIndices(nodes) ==
+    FoldRange(Len(nodes), << >>, LAMBDA acc, i :
+        IF nodes[i].launch = nodes[i].head THEN Append(acc, i) ELSE acc)
+
+StartSpawnTargets(w) ==
     LET u == U(w)
     IN IF u.launches # << >>
        THEN SpawnAsk(SetCont(w, [NoCont EXCEPT !.k = "spawns", !.next = 1, !.ticket = Ticket(w)]), u.launches[1].launch)
        ELSE Abandon(w)
+
+\* An epoch update with no target launches has no engine to serve its epoch: it is refused at
+\* preparation (abandoned at once), so no route ever names an epoch nothing started. Otherwise it
+\* holds every moved serving world's sanitizer (`hold_sanitizer`, `held = TRUE`) before spawning
+\* any target engine.
+PrepareEpoch(w) ==
+    LET u == U(w)
+        heads == HeadIndices(u.nodes)
+    IN IF u.launches = << >> THEN Abandon(w)
+       ELSE IF heads = << >> THEN StartSpawnTargets(w)
+       ELSE LET st == Fold(heads, [w |-> w, p |-> << >>], LAMBDA s, idx :
+                        [w |-> HoldSanitizerAsk(s.w, u.nodes[idx].launch, TRUE),
+                         p |-> Append(s.p, Pending(Ticket(s.w), idx, FALSE, 0))])
+            IN SetCont(st.w, [NoCont EXCEPT !.k = "sanitizers", !.pending = st.p])
+
+\* `sanitizer_held_done`: the end of a `hold_sanitizer` (`held = TRUE`) effect in flight before an
+\* epoch update spawns its targets.
+SanitizerHeldDone(w, ticket, outcome) ==
+    LET c == w.d.cont
+        at == FirstIndex(c.pending, LAMBDA p : p.ticket = ticket)
+        u == U(w)
+    IN IF c.k # "sanitizers" \/ at = 0 \/ ~w.d.active THEN w
+       ELSE LET entry == c.pending[at]
+                rest == [j \in 1..(Len(c.pending) - 1) |-> IF j < at THEN c.pending[j] ELSE c.pending[j + 1]]
+                ok == outcome.k = "done"
+                w1 == IF ok THEN SetU(w, "sanHeld", u.sanHeld \cup {entry.index}) ELSE w
+            IN IF rest # << >>
+               THEN LET w2 == SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest])
+                    IN IF ~ok /\ ~Ended(U(w2).phase) THEN Abandon(w2) ELSE w2
+               ELSE LET w2 == SetCont(w1, NoCont)
+                    IN IF Ended(U(w2).phase) THEN AbandonClaims(w2)
+                       ELSE IF ~ok THEN Abandon(w2)
+                       ELSE StartSpawnTargets(w2)
 
 \* The update `input` describes, as the apply constructed it, at its first phase.
 NewUpdate(input, d) ==
@@ -1237,6 +1287,7 @@ HandleDone(w, input) ==
               [] e.k = "relaunch" -> Relaunched(w0, e.launch, o)
               [] e.k = "revoke" -> Settle(Progress(RevocationDone(w0, e.launch, o)))
               [] e.k = "program" -> ProgramDone(w0, t, o)
+              [] e.k = "hold_sanitizer" -> IF e.held THEN SanitizerHeldDone(w0, t, o) ELSE w0
               [] e.k \in {"publish", "restart"} -> w0
 
 \* An end of nothing awaited: counted, and nothing else changes.

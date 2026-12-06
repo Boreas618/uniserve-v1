@@ -1143,49 +1143,121 @@ pub(crate) fn capacities(
     Ok(stated)
 }
 
-/// What a rank of the resident shadow sandbox computes in beside its runner
-/// ([`open_shadow_ranks`]): the memory its eager forwards allocate in, and the stream they run on.
-pub(crate) struct ShadowRankMemory {
-    /// The device memory the runner's region lies in, kept for as long as the runner addresses
-    /// it.
+/// What a rank of the colocated sanitizer computes in beside its runner
+/// ([`open_sanitizer_ranks`]): the activation memory its eager forwards allocate in, its arena
+/// byte size, and the stream they run on.
+///
+/// Offline per-operator diagnostic regions are NOT pre-allocated here; they are allocated on
+/// demand only after a `NumericGate` refusal (exact bytes, zero headroom or floor).
+pub(crate) struct SanitizerRankMemory {
+    /// The device memory the runner's activation region lies in, kept for as long as the runner
+    /// addresses it.
     pub(crate) region: Arc<crate::memory::allocation::Storage>,
-    /// The bytes of `region`.
+    /// Exact bytes of `region`.
     pub(crate) region_bytes: usize,
-    /// The memory a per-operator comparison carves its compared calls' shadow outputs from
-    /// ([`shadow_comparison`]).
-    pub(crate) comparison: Arc<crate::memory::allocation::Storage>,
     /// The stream the runner computes on.
     pub(crate) stream: Stream,
 }
 
-/// The bytes of one unit of a shadow rank's arena: the largest alignment a page lies at, so its
-/// region holds the probe blocks in whole units.
-const SHADOW_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
+/// Hardware VMM granularity for sanitizer device allocations (2 MiB).
+const SANITIZER_VMM_GRANULARITY: usize = 2 * 1024 * 1024;
 
-/// Opens every rank loaded onto [`super::Backing::Shadow`], each on a thread of its own: an arena
-/// in this process's own memory (no segment of the Storage Server, no share of the GPU's quota)
-/// that holds the blocks of the probe slots, slot `s` taking `probe[s - 1]` pages
-/// (`crate::process::shadow::probe_placement`), its runner over that arena in a region of its
-/// own, and a comparison region the per-operator comparisons of the probe steps of `buckets` carve
-/// from ([`shadow_comparison`]),
-/// with its rank's communicators, expert union and content context, which takes the launch
-/// tables of its profile pass. Its forwards run eagerly: nothing is captured.
+/// One unit of a sanitizer rank's `PoisonPool` arena: the largest page alignment, so every class's
+/// blocks align cleanly without excess padding.
+const SANITIZER_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
+
+/// Exact attention workspace bytes lent to the sanitizer's bounded replay batches (`32 MiB`,
+/// replacing the serving engine's `512 MiB` workspace sized for 128 concurrent 131K-token
+/// requests; `trtllm-gen` adapts dynamically to `workspace_bytes - counter`).
+pub(crate) const SANITIZER_ATTENTION_WORKSPACE_BYTES: u64 = 32 << 20;
+
+/// Exact [`crate::memory::pool::KvCacheConfig`] for a sanitizer rank with `units` arena units and
+/// `slots` request slots: uses [`SANITIZER_ATTENTION_WORKSPACE_BYTES`] when the layout holds
+/// appended KV classes and `queue_depth = 1` (sanitizer steps execute synchronously one at a time).
+pub(crate) fn sanitizer_cache_config(
+    model_runner: &ModelRunner,
+    layout: Arc<crate::memory::pool::CacheLayout>,
+    (units, unit_bytes): (u32, u64),
+    step: crate::memory::pool::StepCounts,
+) -> crate::memory::pool::KvCacheConfig {
+    let mut config = model_runner.cache_config(layout, (units, unit_bytes), None, step);
+    if config.workspace_bytes > 0 {
+        config.workspace_bytes = SANITIZER_ATTENTION_WORKSPACE_BYTES;
+    }
+    config.queue_depth = 1;
+    // The sanitizer runs isolated replays in a local single-arena PoisonPool.
+    config.write_protection = proto::config::WriteProtection::Off;
+    config
+}
+
+/// Exact fixed GPU bytes (`StepPages` + `TableRing` + `per_page` + sanitizer attention workspace +
+/// `Slots` buffers) required by [`open_sanitizer_ranks`] on `rank` for `selected_slots` request
+/// slots, beyond the `PoisonPool` arena units and activation region. Zero estimation.
+pub(crate) fn sanitizer_fixed_bytes(rank: &LoadedRank, selected_slots: u32) -> Result<u64> {
+    let Loaded::Text(text) = &rank.loaded;
+    let runner = rank.model_runner.with_slots(selected_slots);
+    let layout = Arc::clone(service::lock(&text.cache).layout());
+    let config = runner.causal_config(text.model.as_ref())?;
+    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let cache_config = sanitizer_cache_config(&runner, layout, (1, SANITIZER_UNIT), step);
+    let slots = StepRunner::slot_bytes(&config, text.model.as_ref())?;
+    Ok(cache_config.fixed_bytes().saturating_add(slots))
+}
+
+/// Exact VMM-rounded device activation region bytes required by [`open_sanitizer_ranks`] on `rank`
+/// for `selected_slots` and `selected_buckets` (excluding unselected `ReplayBuffer` batches).
+/// Zero estimation or headroom.
+pub(crate) fn sanitizer_region_bytes(
+    rank: &LoadedRank,
+    selected_slots: u32,
+    selected_buckets: &[crate::runner::buckets::Bucket],
+) -> Result<u64> {
+    let Loaded::Text(text) = &rank.loaded;
+    let runner = rank.model_runner.with_slots(selected_slots);
+    let config = runner.causal_config(text.model.as_ref())?;
+    let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
+    let peak = text.profiles.region_bytes_for(inputs, selected_buckets);
+    Ok((peak as usize)
+        .max(1)
+        .next_multiple_of(SANITIZER_VMM_GRANULARITY) as u64)
+}
+
+/// Opens every rank loaded onto [`super::Backing::Sanitizer`], each on a thread of its own: a
+/// `PoisonPool` arena of exact `arena_placed_bytes` (active + bystander poison blocks, zero
+/// headroom), an activation region of exact profiled peak for `selected_buckets` rounded only to
+/// hardware VMM granularity, and its runner over that arena with its
+/// rank's communicators, expert union and content context. Its forwards run eagerly: nothing is
+/// captured. Every allocation is verified and booked through `ledger` against
+/// `sanitizer_config.memory_limit` BEFORE allocating on CUDA.
 ///
 /// # Errors
 ///
-/// What allocating the arena, the regions or the runner fails with.
-pub(crate) fn open_shadow_ranks(
+/// What booking memory, allocating the arena or region, or opening the runner fails with.
+pub(crate) fn open_sanitizer_ranks(
     ranks: &mut [LoadedRank],
-    probe: &[u32],
-    buckets: &[Bucket],
-) -> Result<Vec<ShadowRankMemory>> {
+    selected_slots: u32,
+    arena_placed_bytes: u64,
+    selected_buckets: &[crate::runner::buckets::Bucket],
+    baselines: &[u64],
+    memory_limit: u64,
+) -> Result<Vec<SanitizerRankMemory>> {
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, rank) in ranks.iter_mut().enumerate() {
+            let baseline = baselines.get(index).copied().unwrap_or(0);
             let handle = std::thread::Builder::new()
-                .name(format!("shadow-open-{index}"))
-                .spawn_scoped(scope, move || open_shadow_rank(rank, probe, buckets))
-                .context("starting a shadow rank's opening")?;
+                .name(format!("sanitizer-open-{index}"))
+                .spawn_scoped(scope, move || {
+                    open_sanitizer_rank(
+                        rank,
+                        selected_slots,
+                        arena_placed_bytes,
+                        selected_buckets,
+                        baseline,
+                        memory_limit,
+                    )
+                })
+                .context("starting a sanitizer rank's opening")?;
             handles.push(handle);
         }
         handles
@@ -1193,75 +1265,114 @@ pub(crate) fn open_shadow_ranks(
             .map(|handle| {
                 handle
                     .join()
-                    .map_err(|_| anyhow::anyhow!("a shadow rank's opening panicked"))?
+                    .map_err(|_| anyhow::anyhow!("a sanitizer rank's opening panicked"))?
             })
             .collect::<Result<Vec<_>>>()
     })
 }
 
-/// One rank of [`open_shadow_ranks`].
-fn open_shadow_rank(
+/// One rank of [`open_sanitizer_ranks`].
+fn open_sanitizer_rank(
     rank: &mut LoadedRank,
-    probe: &[u32],
-    buckets: &[Bucket],
-) -> Result<ShadowRankMemory> {
+    selected_slots: u32,
+    arena_placed_bytes: u64,
+    selected_buckets: &[crate::runner::buckets::Bucket],
+    baseline: u64,
+    memory_limit: u64,
+) -> Result<SanitizerRankMemory> {
     let device = rank.device()?;
+    rank.model_runner = rank.model_runner.with_slots(selected_slots);
     let LoadedRank {
         model_runner,
+        client,
         kernels,
         loaded,
         ..
     } = rank;
+    let client = client.as_deref();
     let Loaded::Text(text) = loaded;
     let layout = Arc::clone(service::lock(&text.cache).layout());
-    let stream = Stream::new(device)
-        .with_context(|| format!("creating the shadow rank's stream on device {}", device.0))?;
+    let stream = Stream::new(device).with_context(|| {
+        format!(
+            "creating the sanitizer rank's stream on device {}",
+            device.0
+        )
+    })?;
 
-    // The arena holds the probe slots' blocks, in whole units, at least the fewest a rank serves
-    // with; its step pages are the runner's, as a serving rank's are.
+    // Exact `PoisonPool` arena + fixed KV structures (`StepPages` + `TableRing` + `per_page` +
+    // sanitizer attention workspace), booked directly in Storage Server `DeviceStorage`
+    // (`Item::Sanitizer`, enforced against `OutsideBound` + `DeviceBound`; zero headroom).
     let config = model_runner.causal_config(text.model.as_ref())?;
-    let (_, placed) = super::probe_placement(&layout, probe);
-    let units = u32::try_from(placed.div_ceil(SHADOW_UNIT))
-        .context("a shadow rank's probe blocks exceed an arena's units")?
-        .max(super::memory::fewest_units(&layout, SHADOW_UNIT));
+    let units = u32::try_from(arena_placed_bytes.div_ceil(SANITIZER_UNIT))
+        .context("a sanitizer rank's PoisonPool blocks exceed an arena's units")?
+        .max(super::memory::fewest_units(&layout, SANITIZER_UNIT));
+    let arena_bytes = u64::from(units).saturating_mul(SANITIZER_UNIT);
+
     let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
-    let mut cache_config =
-        model_runner.cache_config(Arc::clone(&layout), (units, SHADOW_UNIT), None, step);
-    // The resident shadow sandbox runs isolated probes in a small local scratch arena.
-    cache_config.write_protection = proto::config::WriteProtection::Off;
+    let cache_config = sanitizer_cache_config(
+        model_runner,
+        Arc::clone(&layout),
+        (units, SANITIZER_UNIT),
+        step,
+    );
+    let kv_fixed_bytes = cache_config.fixed_bytes();
+    let kv_total_bytes = arena_bytes.saturating_add(kv_fixed_bytes);
+    tracing::info!(
+        device = device.0,
+        slots = selected_slots,
+        units,
+        arena_bytes,
+        kv_fixed_bytes,
+        workspace_bytes = cache_config.workspace_bytes,
+        step_pages = step.pages,
+        queue_depth = cache_config.queue_depth,
+        "booking sanitizer PoisonPool arena and exact KV structures"
+    );
+    let mut booked = baseline.saturating_add(kv_total_bytes);
+    crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
     let mut cache = KvCacheMemory::open(
         cache_config,
-        (device, &[], super::SHADOW_ENGINE_ID),
+        (device, &[], super::SANITIZER_ENGINE_ID),
         &crate::memory::exclusive::LocalStorage,
         &stream,
     )
-    .context("opening the shadow rank's arena")?;
-    // The arena's pages are numbered region 0 by the sandbox's own tables, and no class has a
-    // host copy.
+    .context("opening the sanitizer rank's PoisonPool arena")?;
     cache.set_regions(CacheRegions {
         arena: 0,
         arena_ro: None,
         host: vec![None; layout.classes.len()],
     })?;
     let cache = Arc::new(Mutex::new(cache));
+    if let Some(nvml) =
+        crate::process::sanitizer::worker::measure_nvml(device, "open_poison_pool_arena")?
+    {
+        booked = booked.max(nvml);
+        crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
+    }
     text.units = units;
-    text.unit = SHADOW_UNIT;
+    text.unit = SANITIZER_UNIT;
 
+    // Exact profiled activation peak for `selected_buckets` only, rounded to hardware VMM
+    // granularity (zero headroom and no inflation from unselected ReplayBuffer batches).
     let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
-    let region_bytes = (text.peaks.graph as usize).max(1);
+    let graph_peak = text.profiles.region_bytes_for(inputs, selected_buckets);
+    let region_bytes = (graph_peak as usize)
+        .max(1)
+        .next_multiple_of(SANITIZER_VMM_GRANULARITY);
+    let slot_bytes = StepRunner::slot_bytes(&config, text.model.as_ref())?;
+    booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
+    crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
     let region = crate::memory::allocation::Storage::linear(device, region_bytes)
-        .context("allocating the shadow rank's region")?;
+        .context("allocating the sanitizer rank's activation region")?;
     let graphs = Graphs::new(
         stream.clone(),
         Arc::clone(kernels),
         region.lease(),
         inputs,
-        text.peaks.inputs.max(1024 * 1024),
+        text.profiles.input_peak_for(selected_buckets).max(1),
         2,
     )?;
 
-    // Every rank of the sandbox computes each probe step on a thread of its own at once, so a
-    // member of an expert union joins its peers' steps without a worker queue.
     let member = match &text.union {
         Some((group, _, _, multiprocessors)) => model_runner.union_member(
             (device, *multiprocessors),
@@ -1286,48 +1397,70 @@ fn open_shadow_rank(
     }
     runner.set_partitionings(model_runner.partitionings(&text.block_axes));
     crate::runner::Forward::graphs(&runner).adopt_profiles(&text.profiles);
-    let (comparison, comparison_bytes) =
-        shadow_comparison(device, crate::runner::Forward::graphs(&runner), buckets)?;
+
+    // Refresh exact measured process GPU memory after runner/stream/allocator setup.
+    if let Some(nvml) =
+        crate::process::sanitizer::worker::measure_nvml(device, "open_sanitizer_rank")?
+    {
+        booked = booked.max(nvml);
+        crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
+    }
     tracing::info!(
         device = device.0,
+        arena_bytes,
         region_bytes,
-        comparison_bytes,
-        "the shadow rank holds its region and its comparison region"
+        accounted_bytes = booked,
+        memory_limit,
+        "sanitizer rank opened with exact PoisonPool arena and activation region"
     );
 
     text.config = config;
     text.cache = cache;
     text.runner = Some(runner);
-    Ok(ShadowRankMemory {
+    Ok(SanitizerRankMemory {
         region,
         region_bytes,
-        comparison,
         stream,
     })
 }
 
-/// The comparison region of a shadow rank whose runner computes with `graphs`, and its bytes: the
-/// most one compared call of the profiled probe step of any of `buckets` carves
-/// ([`Graphs::shadow_peak`]), allocated when the rank opens (or its runner is replaced), outside
-/// the GPU's quota as the rank's region is, so a per-operator comparison computes in memory the
-/// sandbox already holds rather than allocating at comparison time.
+/// Allocates an exact-sized offline diagnostic comparison region for post-rejection
+/// `compare_operators` on `device` (zero floor, zero headroom), booked directly through Storage
+/// Server `DeviceStorage` against `sanitizer_config.memory_limit`. Returns `Ok(None)` when
+/// `graphs.shadow_peak(buckets) == 0`; otherwise returns `(storage, bytes, prior_outside_bytes)`
+/// so the caller restores `prior_outside_bytes` after releasing the region.
 ///
 /// # Errors
 ///
-/// What allocating the region fails with: a sandbox that cannot hold its comparison region fails
-/// as it opens.
-pub(crate) fn shadow_comparison(
+/// Refused by Storage Server `DeviceStorage` if the exact region exceeds
+/// `sanitizer_config.memory_limit` or whole-GPU room, or if CUDA allocation fails.
+pub(crate) fn sanitizer_comparison(
     device: DeviceId,
+    client: Option<&crate::memory::client::StorageClient>,
     graphs: &Graphs,
     buckets: &[Bucket],
-) -> Result<(Arc<crate::memory::allocation::Storage>, usize)> {
-    let bytes = usize::try_from(graphs.shadow_peak(buckets))
-        .context("a shadow rank's comparison region exceeds the address space")?
-        .max(1);
+    memory_limit: u64,
+) -> Result<Option<(Arc<crate::memory::allocation::Storage>, usize, u64)>> {
+    let peak = usize::try_from(graphs.shadow_peak(buckets))
+        .context("a sanitizer rank's diagnostic comparison region exceeds the address space")?;
+    if peak == 0 {
+        return Ok(None);
+    }
+    let bytes = peak.next_multiple_of(SANITIZER_VMM_GRANULARITY);
+    let base = match client {
+        Some(client) => client.sanitizer_usage(device)?,
+        None => 0,
+    };
+    let next = base
+        .checked_add(bytes as u64)
+        .ok_or_else(|| anyhow::anyhow!("sanitizer diagnostic reservation overflow on {device}"))?;
+    crate::process::sanitizer::worker::reserve_outside(client, device, next, memory_limit)?;
     let region = crate::memory::allocation::Storage::linear(device, bytes).with_context(|| {
-        format!("allocating the shadow rank's comparison region of {bytes} bytes")
+        let _ =
+            crate::process::sanitizer::worker::reserve_outside(client, device, base, memory_limit);
+        format!("allocating the sanitizer rank's offline diagnostic region of {bytes} bytes")
     })?;
-    Ok((region, bytes))
+    Ok(Some((region, bytes, base)))
 }
 
 /// Joins what another rank of a group states into `group`, the group's statement: the group

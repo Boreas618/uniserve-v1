@@ -1,7 +1,7 @@
 //! A judge of an update: how often the code on trial chooses another token than the code it
 //! replaces, on the same inputs.
 //!
-//! While a generation update prepares, the engine's resident shadow sandbox computes its probe
+//! While a generation update prepares, the engine's colocated sanitizer replays real traffic
 //! steps with both sides on the same inputs, and the span of `Model::forward` of the generation
 //! being judged refers to the serving generation's (`span.reference()`). This probe attaches to
 //! the model's `forward` and writes three counters: the positions the two sides computed, those

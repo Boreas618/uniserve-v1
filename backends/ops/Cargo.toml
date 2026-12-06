@@ -12,7 +12,7 @@ publish = false
 # carries: it loads and launches the modules it is passed and knows no model and no layer.
 [dependencies]
 # The compile cache: a kernel's source, its constants and the key a module is stored under.
-compile.workspace = true
+builder.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 platform.workspace = true

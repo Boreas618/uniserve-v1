@@ -51,20 +51,20 @@ impl Converter {
         sources: &ops::compute::Sources,
         device: DeviceId,
     ) -> Result<Self> {
-        let file = |path: &'static str| -> Result<compile::File<std::borrow::Cow<'static, str>>> {
+        let file = |path: &'static str| -> Result<builder::File<std::borrow::Cow<'static, str>>> {
             let text = sources
                 .file(PACKAGE, &format!("sequence/gather_runs/{path}"))
                 .map_err(|error| Error::Invalid(format!("the gather of runs' sources: {error}")))?;
-            Ok(compile::File {
+            Ok(builder::File {
                 path: path.into(),
                 text: text.text.to_string().into(),
             })
         };
-        let source = compile::Source::Cuda {
+        let source = builder::Source::Cuda {
             files: vec![file("build.py")?, file("gather_runs.cu")?],
             module: "build".into(),
         };
-        let requests: Vec<(compile::OwnedSource, Vec<compile::OwnedConstant>)> = UNITS
+        let requests: Vec<(builder::OwnedSource, Vec<builder::OwnedConstant>)> = UNITS
             .iter()
             .map(|(_, function)| {
                 (

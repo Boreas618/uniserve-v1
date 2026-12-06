@@ -213,7 +213,7 @@ Init ==
 (***************************************************************************)
 CommandKinds == {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow"}
 EffectKinds == {"copy", "spawn", "stop", "claim", "publish", "keep", "relaunch", "program", "restart",
-                "revoke"}
+                "revoke", "hold_sanitizer"}
 
 \* The leader's service routes every request that names a host to that host's node, which acts on
 \* them one at a time in the order they arrive (`supervision/service.rs`: the updater's requests
@@ -473,6 +473,9 @@ EndsOf(m, env) ==
          [] m.k = "revoke" ->
               IF \A r \in DOMAIN env.route : env.route[r] # m.epoch
               THEN {End(Outcome("done"), Revoke(env, m.launch))} ELSE {}
+         [] m.k = "hold_sanitizer" ->
+              IfEnd(TRUE, "done", env)
+              \cup IfEnd(m.held /\ [k |-> "hold_sanitizer", launch |-> m.launch] \in Refusals, "failed", env)
 
 \* The effect an end names, as the output it consumed named it.
 EffectOf(m) ==
@@ -486,6 +489,7 @@ EffectOf(m) ==
       [] m.k = "program" -> [k |-> "program", launch |-> m.launch, restore |-> m.restore]
       [] m.k = "restart" -> [k |-> "restart", replica |-> m.replica]
       [] m.k = "revoke" -> [k |-> "revoke", launch |-> m.launch]
+      [] m.k = "hold_sanitizer" -> [k |-> "hold_sanitizer", launch |-> m.launch, held |-> m.held]
 
 Perform(x) ==
     /\ asks[x] # << >> /\ Len(replies) < MaxReplies

@@ -17,6 +17,7 @@ LOG="$LOGS/verus-updater.log"
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-module updater::types \
     --verify-module updater::helpers \
+    --verify-module updater::sanitizer \
     --verify-module updater::spec \
     --verify-module updater::spec::actions \
     --verify-module updater::spec::proofs \

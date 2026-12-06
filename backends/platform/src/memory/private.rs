@@ -293,6 +293,11 @@ where
     Ok(Some(AccountingGuard { device, token }))
 }
 
+/// Returns whether `device` has a registered [`StorageAccounting`] backend in this process.
+pub fn is_registered(device: DeviceId) -> bool {
+    lock(&entry_for(device).accounting).backend.is_some()
+}
+
 /// Requests reclaiming at least `bytes` on `device` via its registered [`StorageAccounting`]
 /// backend.
 ///
@@ -788,6 +793,15 @@ impl MeasuredWindow {
         };
         self.finish_local();
         result
+    }
+
+    /// Flushes deferred releases, samples current driver-attributed bytes on `self.device`,
+    /// settles that exact total into `self.tag`, and exits the window cleanly.
+    pub fn settle_current(self) -> Result<u64> {
+        let _ = crate::reclaim::flush();
+        let current = sample_driver_bytes(self.device)?.unwrap_or(0);
+        self.settle_total(current)?;
+        Ok(current)
     }
 
     fn finish_local(&self) {

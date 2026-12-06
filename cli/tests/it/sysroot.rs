@@ -1,5 +1,5 @@
 //! `hlse sysroot`: the directory of the sources the executable serves with, which
-//! `HLSE_SYSROOT` names over the executable's own (`compile::sysroot`).
+//! `HLSE_SYSROOT` names over the executable's own (`builder::sysroot`).
 
 use std::path::Path;
 use std::process::{Command, Output};

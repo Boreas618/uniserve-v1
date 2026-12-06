@@ -187,6 +187,34 @@ impl Profiles {
     pub fn region_bytes(&self, inputs: u64) -> u64 {
         inputs.next_multiple_of(ALIGNMENT) + self.peak
     }
+
+    /// Furthest byte of the allocator's region reached by any profiled bucket in `buckets`,
+    /// falling back to the overall profiled peak if none matched.
+    pub fn peak_for(&self, buckets: &[Bucket]) -> u64 {
+        buckets
+            .iter()
+            .filter_map(|bucket| self.peaks.get(bucket))
+            .copied()
+            .max()
+            .unwrap_or(self.peak)
+    }
+
+    /// Furthest byte of the host input buffer reached by any profiled bucket in `buckets`,
+    /// falling back to the overall profiled input peak if none matched.
+    pub fn input_peak_for(&self, buckets: &[Bucket]) -> u64 {
+        buckets
+            .iter()
+            .filter_map(|bucket| self.inputs.get(bucket))
+            .copied()
+            .max()
+            .unwrap_or(self.input_peak)
+    }
+
+    /// Exact device activation region bytes needed for `inputs` and `buckets` (matching
+    /// [`Graphs::peak`], zero headroom).
+    pub fn region_bytes_for(&self, inputs: u64, buckets: &[Bucket]) -> u64 {
+        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + self.peak_for(buckets)
+    }
 }
 
 /// The device's native kernels whose first use a planning walk planned ([`Graphs::plan`]), keyed
@@ -1108,14 +1136,6 @@ impl Graphs {
             peak: peak.max(self.profile.peak()),
             input_peak: input_peak.max(self.profile.input_peak()),
         }
-    }
-
-    /// Makes `kernels` the generation these graphs serve, for graphs that capture nothing and
-    /// keep no generation beside it: the shadow sandbox's, whose eager probe steps state their
-    /// generation each, once a candidate committed. The generation they served before is no
-    /// longer referenced by them, so its modules can be unloaded.
-    pub(crate) fn serve_eagerly(&self, kernels: Arc<Generation>) {
-        self.state.borrow_mut().serving = kernels;
     }
 
     /// Takes `profiles`, the result of a profile run of the same runner over graphs that hold no

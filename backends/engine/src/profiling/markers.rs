@@ -129,15 +129,15 @@ const PACKAGE: &str = "builtin-kernels";
 /// # Errors
 ///
 /// Sources that hold no range markers.
-pub(crate) fn source(sources: &ops::compute::Sources) -> ops::Result<compile::OwnedSource> {
-    let file = |path: &'static str| -> ops::Result<compile::File<std::borrow::Cow<'static, str>>> {
+pub(crate) fn source(sources: &ops::compute::Sources) -> ops::Result<builder::OwnedSource> {
+    let file = |path: &'static str| -> ops::Result<builder::File<std::borrow::Cow<'static, str>>> {
         let text = sources.file(PACKAGE, &format!("sequence/range_marker/{path}"))?;
-        Ok(compile::File {
+        Ok(builder::File {
             path: path.into(),
             text: text.text.to_string().into(),
         })
     };
-    Ok(compile::Source::Cuda {
+    Ok(builder::Source::Cuda {
         files: vec![file("build.py")?, file("range_marker.cu")?],
         module: "build".into(),
     })
@@ -145,7 +145,7 @@ pub(crate) fn source(sources: &ops::compute::Sources) -> ops::Result<compile::Ow
 
 /// The constants of the range markers' module of `function`: `stamp`, the stamp of the device's
 /// timer, or `clock`, the read of its clock for a calibration.
-pub(crate) fn constants(function: &'static str) -> Vec<compile::OwnedConstant> {
+pub(crate) fn constants(function: &'static str) -> Vec<builder::OwnedConstant> {
     vec![("function".into(), function.into())]
 }
 

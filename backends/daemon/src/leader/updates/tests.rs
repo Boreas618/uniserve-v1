@@ -1187,7 +1187,6 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         epoch: 2,
         keep: false,
         raised_fractions: Vec::new(),
-        held_shadows: Vec::new(),
     };
     let (registry, first, follower, update_options) = (
         Arc::clone(&leader.replicas),
@@ -1298,7 +1297,7 @@ fn a_targets_predecessor_names_the_modules_its_engines_serve() {
     let engine = crate::config::engine_config(&config).unwrap();
     let deployment = engine.package.as_ref().expect("the deployment's package");
 
-    let own_build = compile::sysroot::engine_build();
+    let own_build = builder::sysroot::engine_build();
     let predecessor = predecessor_serving(4, &config, Some(&own_build), None);
     assert_eq!(predecessor.epoch, 4);
     assert_eq!(predecessor.abi_identity, hlse::abi::IDENTITY);

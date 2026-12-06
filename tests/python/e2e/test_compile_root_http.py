@@ -1,12 +1,12 @@
 """A module root populated by ``hlse serve``, reused read-only by a next.
 
 A first ``hlse serve`` starts the dense Qwen3 deployment on the case's GPU
-with ``compile_config.read_only_roots`` empty and
-``compile_config.writable_root`` set to ``shipped``, then shuts down cleanly
+with ``builder_config.read_only_roots`` empty and
+``builder_config.writable_root`` set to ``shipped``, then shuts down cleanly
 once serving: ``shipped`` holds every module the deployment's start loads, each
 a committed directory named by its key, and the ``toolchain`` record. A second
 ``hlse serve`` of the same options mounts ``shipped`` in
-``compile_config.read_only_roots`` with a fresh writable root of its own; it
+``builder_config.read_only_roots`` with a fresh writable root of its own; it
 starts with ``compiled=0`` (finding every module in the read-only root), serves
 a request, and leaves its own writable root empty with no compile job logs.
 """
@@ -33,7 +33,7 @@ pytestmark = [
 NAME = "qwen3-dense"
 
 #: The record that makes a module directory a committed module
-#: (``compile::COMMITTED``).
+#: (``builder::COMMITTED``).
 COMMITTED = ".committed"
 
 #: A bound on the first start, in seconds (scaled): a start that compiles every
@@ -52,8 +52,8 @@ FOUND = re.compile(
 ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
 
 
-def options(compile_config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The options of the dense Qwen3 deployment, with `compile_config`."""
+def options(builder_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The options of the dense Qwen3 deployment, with `builder_config`."""
     stated: dict[str, Any] = {
         "model": CHECKPOINTS["qwen3-dense"].model,
         "served_model_name": NAME,
@@ -61,8 +61,8 @@ def options(compile_config: dict[str, Any] | None = None) -> dict[str, Any]:
         "max_running_requests": 16,
         "kv_cache_config": {"host_gib": 8},
     }
-    if compile_config is not None:
-        stated["compile_config"] = compile_config
+    if builder_config is not None:
+        stated["builder_config"] = builder_config
     return stated
 
 

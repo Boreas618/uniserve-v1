@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
@@ -236,14 +237,14 @@ pub(crate) enum Backing<'a> {
         storage: &'a crate::memory::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
-    /// The engine's resident shadow sandbox (`process::shadow`) over the node's Storage Server:
+    /// The engine's colocated sanitizer (`process::sanitizer`) over the node's Storage Server:
     /// each rank forms its communicators, profiles, resolves its kernels and opens its model as
     /// a serving rank does, but maps the weights the serving epoch retains read-only
     /// (`WeightStore::new_readonly`), holds no share of the GPU's quota and divides nothing:
-    /// its cache is the few units the probe steps of its buckets take
-    /// ([`super::open_shadow_ranks`]). Each rank profiles its buckets as probe steps
+    /// its cache is the `PoisonPool` units the replayed steps take
+    /// ([`super::open_sanitizer_ranks`]). Each rank profiles its buckets as probe steps
     /// (`StepRunner::shadow_forward`), whose logits projection the generation resolves too.
-    Shadow {
+    Sanitizer {
         storage: &'a crate::memory::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
@@ -271,7 +272,7 @@ impl Backing<'_> {
     /// The driver's or the statement's failure to state the count.
     fn multiprocessors(&self, device: DeviceId) -> Result<u32> {
         let count = match self {
-            Self::Serving { .. } | Self::Shadow { .. } => device.multiprocessors(),
+            Self::Serving { .. } | Self::Sanitizer { .. } => device.multiprocessors(),
             Self::Meta { multiprocessors } => multiprocessors(device),
         };
         count.with_context(|| {
@@ -492,13 +493,60 @@ pub(crate) enum Meeting {
 /// # Errors
 ///
 /// The first rank's failure, or a meeting the process's ranks do not fit.
+/// One-shot barrier callback fired by the last local rank that completes `store.finish()` on a
+/// token-computing deployment, before `plan_load` begins.
+struct WeightsLoadedHook {
+    remaining: AtomicUsize,
+    all_compute_tokens: AtomicBool,
+    callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl WeightsLoadedHook {
+    fn new(count: usize, callback: Box<dyn FnOnce() + Send>) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicUsize::new(count),
+            all_compute_tokens: AtomicBool::new(true),
+            callback: Mutex::new(Some(callback)),
+        })
+    }
+
+    fn arrive(&self, computes_tokens: bool) {
+        if !computes_tokens {
+            self.all_compute_tokens.store(false, Ordering::Release);
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.all_compute_tokens.load(Ordering::Acquire)
+            && let Some(callback) = service::lock(&self.callback).take()
+        {
+            callback();
+        }
+    }
+}
+
 pub(crate) fn load_ranks(
     model_runners: Vec<ModelRunner>,
     backing: Backing<'_>,
     launch: &EngineArgs,
     meeting: Meeting,
 ) -> Result<Vec<LoadedRank>> {
+    load_ranks_with_hook(model_runners, backing, launch, meeting, None)
+}
+
+/// [`load_ranks`] with an optional one-shot `on_weights_loaded` hook invoked once every local
+/// rank has finished `store.finish()` (all target epoch weights published on Storage Server) and
+/// before `plan_load` begins, allowing single-host epoch updates to overlap on-demand sanitizer
+/// verification with `plan_load + open_ranks + warm_up`.
+pub(crate) fn load_ranks_with_hook(
+    model_runners: Vec<ModelRunner>,
+    backing: Backing<'_>,
+    launch: &EngineArgs,
+    meeting: Meeting,
+    on_weights_loaded: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<LoadedRank>> {
     let count = model_runners.len();
+    let weights_loaded = on_weights_loaded
+        .filter(|_| count > 0)
+        .map(|callback| WeightsLoadedHook::new(count, callback));
     // Each rank's member of the host group: by its index in this process when the process holds
     // every member, and by its rank number in the deployment when other hosts hold some.
     let mut hosts: Vec<Option<HostGroup>> = match meeting {
@@ -550,7 +598,7 @@ pub(crate) fn load_ranks(
     // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
     // A shadow rank profiles its few probe buckets alone.
     let profilers = match (model_runners.first(), backing) {
-        (_, Backing::Shadow { .. }) | (None, _) => 1,
+        (_, Backing::Sanitizer { .. }) | (None, _) => 1,
         (Some(first), _) if symmetric_tp => first.host_threads()?.get().clamp(1, 24),
         (Some(first), _) => (first.host_threads()?.get() / count.max(1)).max(1),
     };
@@ -592,6 +640,7 @@ pub(crate) fn load_ranks(
             let host_share = host_shares
                 .next()
                 .context("a rank of this process has no share of the host's manifest")?;
+            let weights_loaded = weights_loaded.clone();
             let rank = model_runner.rank();
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
@@ -603,6 +652,7 @@ pub(crate) fn load_ranks(
                         (meets, step_barrier),
                         (backing, profilers, profile_role),
                         (index, host_share),
+                        weights_loaded,
                     )
                 })
                 .context("starting a rank's load")?;
@@ -897,7 +947,7 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
     bail!(
         "the group's ranks are held by several processes, which agree their kernel selections \
          only through one writable selection root every one of them reads at one path; set \
-         `compile_config.writable_root` to a directory on storage every host mounts at that \
+         `builder_config.writable_root` to a directory on storage every host mounts at that \
          path: {}",
         members.join("; ")
     )
@@ -914,6 +964,7 @@ fn load_rank(
     (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::memory::derive::host::HostShare),
+    weights_loaded: Option<Arc<WeightsLoadedHook>>,
 ) -> Result<LoadedRank> {
     let device = model_runner
         .device()
@@ -970,25 +1021,26 @@ fn load_rank(
             };
             (Some(client), private, context, replaces_local)
         }
-        // A shadow rank reads what the serving epoch retains and books all its device storage
-        // under `Item::Shadow` (outside the deployment quota, bounded by whole-GPU room).
-        Backing::Shadow { storage, .. } => {
+        // A sanitizer rank reads what the serving epoch retains and books all its device storage
+        // under `StorageTag::Sanitizer` (outside the deployment quota, bounded by outside cap and
+        // whole-GPU room).
+        Backing::Sanitizer { storage, .. } => {
             let client = StorageClient::connect_rank(
                 storage,
                 model_runner.group(),
                 model_runner.rank(),
-                super::SHADOW_ENGINE_ID,
+                super::SANITIZER_ENGINE_ID,
             )
-            .context("connecting the shadow rank to the Storage Server")?;
+            .context("connecting the sanitizer rank to the Storage Server")?;
             let private = client
                 .register_private_device(device, ::storage::StorageTag::Sanitizer)
-                .context("registering the shadow rank's private VMM and window hooks")?
+                .context("registering the sanitizer rank's private VMM and window hooks")?
                 .map(Arc::new);
             platform::private::settle_initial_driver_bytes(
                 device,
                 platform::private::StorageTag::Sanitizer,
             )
-            .context("settling initial shadow driver bytes on device")?;
+            .context("settling initial sanitizer driver bytes on device")?;
             (Some(client), private, None, false)
         }
         Backing::Meta { .. } => (None, None, None, false),
@@ -1181,7 +1233,7 @@ fn load_rank(
         let profiles = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
             // logits beside the step (`StepRunner::shadow_forward`).
-            Backing::Shadow { .. } => {
+            Backing::Sanitizer { .. } => {
                 let graphs = crate::runner::Forward::graphs(&profiled);
                 let buckets: Vec<_> = crate::runner::Forward::buckets(&profiled)
                     .into_iter()
@@ -1236,7 +1288,7 @@ fn load_rank(
         // generation of other buckets computes in it rather than in a region of its own beside
         // serving. A shadow rank computes its own probe steps alone.
         let widest = match backing {
-            Backing::Shadow { .. } => None,
+            Backing::Sanitizer { .. } => None,
             Backing::Serving { .. } | Backing::Meta { .. } => {
                 let member = match &union {
                     Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -1275,7 +1327,7 @@ fn load_rank(
             None => serving,
         };
 
-        if has_content {
+        if has_content && !matches!(backing, Backing::Sanitizer { .. }) {
             let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
             keys.extend(encode_keys);
         }
@@ -1302,39 +1354,38 @@ fn load_rank(
 
     let (storage, compiler) = match backing {
         Backing::Serving { storage, compiler } => (storage, compiler),
-        Backing::Shadow { compiler, .. } => {
-            let client = client.context("a shadow rank holds its Storage Server client")?;
+        Backing::Sanitizer { compiler, .. } => {
+            let client = client.context("a sanitizer rank holds its Storage Server client")?;
             let module_keys = crate::modules::kernels::module_keys(&keys)?;
-            // Compile and stage any missing shadow kernels on the host before entering the per-GPU
-            // measurement window so only CUDA driver module loading holds `MeasuredWindow`.
+            // Compile and stage any missing sanitizer kernels on the host before entering the
+            // per-GPU measurement window so only CUDA driver module loading holds `MeasuredWindow`.
             let prepared = match (compiler, !module_keys.is_empty()) {
                 (Some(compiler), true) => Some(
                     compiler
                         .prepare_load(device, &module_keys)
-                        .context("staging the shadow rank's kernels")?,
+                        .context("staging the sanitizer rank's kernels")?,
                 ),
                 _ => None,
             };
             let modules = match (compiler, prepared) {
                 (Some(compiler), Some(prepared)) if prepared.needs_load() => {
-                    let prior = platform::private::process_bytes(device);
                     let window = platform::private::MeasuredWindow::enter(
                         device,
-                        platform::private::StorageTag::Process,
-                        prior,
+                        platform::private::StorageTag::Sanitizer,
+                        0,
                     )
-                    .context("entering measurement window for shadow rank kernel load")?;
+                    .context("entering measurement window for sanitizer rank kernel load")?;
                     let modules = compiler
                         .finish_load(prepared)
-                        .context("loading the shadow rank's kernels")?;
+                        .context("loading the sanitizer rank's kernels")?;
                     let _ = window
-                        .settle()
-                        .context("settling shadow rank kernel module bytes")?;
+                        .settle_current()
+                        .context("settling sanitizer rank kernel module bytes")?;
                     modules
                 }
                 (Some(compiler), Some(prepared)) => compiler
                     .finish_load(prepared)
-                    .context("reusing the shadow rank's cached kernels")?,
+                    .context("reusing the sanitizer rank's cached kernels")?,
                 _ => Vec::new(),
             };
             let kernels = Arc::new(
@@ -1346,14 +1397,14 @@ fn load_rank(
             let store = Arc::new(WeightStore::new_readonly(Arc::clone(&client), device)?);
             let (model, _) =
                 load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
-            // The order is what the sandbox gives back once a candidate of another model replaces
-            // this one (`process::shadow`).
+            // The order is what the sanitizer gives back once a candidate of another model replaces
+            // this one (`process::sanitizer`).
             let weights = store
                 .finish()
-                .context("recording the shadow rank's own weights")?;
+                .context("recording the sanitizer rank's own weights")?;
 
-            // The arena is sized when the rank opens, from the probe suite it computes
-            // (`open_shadow_ranks`): until then it states the fewest units of the meta device.
+            // The arena is sized when the rank opens, from the replay plan it computes
+            // (`open_sanitizer_ranks`): until then it states the fewest units of the meta device.
             let units = least;
             return Ok(LoadedRank {
                 model_runner,
@@ -1625,6 +1676,10 @@ fn load_rank(
     let weights = store.finish().context(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;
+    let computes_tokens = super::model::computes_tokens(model.as_ref());
+    if let Some(hook) = weights_loaded {
+        hook.arrive(computes_tokens);
+    }
 
     // Step 10a: the planning pass. Every bucket the serving runner captures is walked once on
     // the device (`Graphs::plan`), before the division and with no capture of the process open:
@@ -1636,7 +1691,6 @@ fn load_rank(
     // sizes the serving pools of the division alone, not an update's room.
     let mut profiles = profiles;
     let mut peaks = peaks;
-    let computes_tokens = super::model::computes_tokens(model.as_ref());
     // How the rank partitions each function's forwards over its block groups, which the
     // planning runners take as the serving runner does.
     let partitionings = model_runner.partitionings(&block_axes);

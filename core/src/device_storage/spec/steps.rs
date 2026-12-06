@@ -59,6 +59,7 @@ pub(crate) proof fn lemma_step_allocate_preserves(
         }
     };
     lemma_device_kept(pre, post, Some(location));
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_allocated_preserves(
@@ -114,6 +115,7 @@ pub(crate) proof fn lemma_step_allocated_preserves(
         }
     };
     lemma_device_kept(pre, post, Some(loc));
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_unallocate_preserves(
@@ -152,6 +154,7 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
         assert(pre.fits(dd, g));
     };
     lemma_device_kept(pre, post, None);
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_allocate_batch_preserves(
@@ -206,6 +209,7 @@ pub(crate) proof fn lemma_step_allocate_batch_preserves(
         }
     };
     lemma_device_kept(pre, post, Some(location));
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_allocated_batch_preserves(
@@ -282,6 +286,7 @@ pub(crate) proof fn lemma_step_allocated_batch_preserves(
         }
     };
     lemma_device_kept(pre, post, Some(loc));
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_unallocate_batch_preserves(
@@ -325,6 +330,7 @@ pub(crate) proof fn lemma_step_unallocate_batch_preserves(
         assert(pre.fits(dd, g));
     };
     lemma_device_kept(pre, post, None);
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_derive_preserves(
@@ -375,6 +381,7 @@ pub(crate) proof fn lemma_step_derive_preserves(
         }
     };
     lemma_device_kept(pre, post, Some(location));
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_derived_preserves(
@@ -426,6 +433,7 @@ pub(crate) proof fn lemma_step_derived_preserves(
             assert(pre.fits(dd, g));
         };
         lemma_device_kept(pre, post, None);
+        lemma_outside_unchanged(pre, post);
     } else {
         // The derivation publishes: its key lies, read-only, in its storage, retained at the
         // observed size; every other copy and storage keeps its record.
@@ -486,6 +494,7 @@ pub(crate) proof fn lemma_step_derived_preserves(
             }
         };
         lemma_device_kept(pre, post, Some(st.location));
+        lemma_outside_unchanged(pre, post);
         // The one retainer the step grants is the worker's, which reads what its epoch published.
         assert(pre.procs.contains_key(p));
         assert(spec_grant_ok(pre, p, t));
@@ -596,6 +605,7 @@ pub(crate) proof fn lemma_step_retain_preserves(
         assert(pre.fits(dd, g));
     };
     lemma_device_kept(pre, post, None);
+    lemma_outside_unchanged(pre, post);
 
     // The only retainer the step adds is `proc_id`'s, on a copy it sees; writers and standbys
     // stay.
@@ -688,6 +698,10 @@ pub(crate) proof fn lemma_step_shoot_failed_preserves(
         assert(pre.fits(dd, g));
     };
     lemma_device_kept(pre, post, None);
+    lemma_outside_shrunk(pre, post);
+    assert(post.no_lost_outside()) by {
+        reveal(DeviceStorageSpec::no_lost_outside);
+    };
 }
 
 pub(crate) proof fn lemma_step_move_begin_preserves(
@@ -740,6 +754,7 @@ pub(crate) proof fn lemma_step_move_begin_preserves(
         }
     };
     assert(post.device_bound());
+    lemma_outside_unchanged(pre, post);
 }
 
 pub(crate) proof fn lemma_step_relocate_preserves(
@@ -924,6 +939,7 @@ pub(crate) proof fn lemma_step_relocate_preserves(
         }
     };
     lemma_device_kept(pre, post, Some(loc));
+    lemma_outside_unchanged(pre, post);
 
     // A retainer a copy gains is carried from the copy of its key the move took away.
     assert(spec_scoped_step(pre, post)) by {
@@ -976,6 +992,7 @@ pub(crate) proof fn lemma_step_sessions_preserves(
         assert(pre.fits(dd, g));
     };
     lemma_device_kept(pre, post, None);
+    lemma_outside_unchanged(pre, post);
     if exists|h: HeadId, e: EpochId, g: u64, c: nat| spec_open_session(pre, post, h, e, g, c) {
         let (h, e, generation, c) = choose|h: HeadId, e: EpochId, g: u64, c: nat|
             spec_open_session(pre, post, h, e, g, c);
@@ -1044,6 +1061,10 @@ pub(crate) proof fn lemma_step_prune_preserves(
         assert(pre.fits(dd, g));
     };
     lemma_device_kept(pre, post, None);
+    lemma_outside_shrunk(pre, post);
+    assert(post.no_lost_outside()) by {
+        reveal(DeviceStorageSpec::no_lost_outside);
+    };
 }
 
 } // verus!

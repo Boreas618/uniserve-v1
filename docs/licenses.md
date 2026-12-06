@@ -16,12 +16,12 @@ What a host installs or fetches at run time is not part of any distribution: HLS
 | Obtained at run time | By | License |
 |---|---|---|
 | The crates.io crates the sysroot's packages build into a deployment's module | Cargo, when a deployment's package is built ([rust-packages](licenses/rust-packages.md)) | Each crate's own, held to the base policy below |
-| The compile environment's Python distributions | `uv sync --locked` of `backends/compile/python`, when an engine first compiles a kernel ([python-compile](licenses/python-compile.md)) | Each distribution's own; NVIDIA's CUDA, cuDNN, NCCL, NVSHMEM, cuSPARSELt and CUTLASS DSL wheels are under NVIDIA's proprietary license terms, which the host accepts by installing them |
-| The compile environment's pinned sources (`backends/compile/python/src/hlse_compile/pins/`) | The compile environment's fetcher, when a module that builds against them is compiled | DeepEP at `deepseek-ai/DeepEP` b306af06afd4: MIT; FastVideo at `hao-ai-lab/FastVideo` d4ed61cc7c81: Apache-2.0; NCCL 2.30.4 from the `nvidia-nccl-cu13` wheels: NVIDIA's license; the trtllm-gen kernel libraries the locked FlashInfer names: their publisher's terms |
+| The compile environment's Python distributions | `uv sync --locked` of `backends/builder/python`, when an engine first compiles a kernel ([python-compile](licenses/python-compile.md)) | Each distribution's own; NVIDIA's CUDA, cuDNN, NCCL, NVSHMEM, cuSPARSELt and CUTLASS DSL wheels are under NVIDIA's proprietary license terms, which the host accepts by installing them |
+| The compile environment's pinned sources (`backends/builder/python/src/hlse_compile/pins/`) | The compile environment's fetcher, when a module that builds against them is compiled | DeepEP at `deepseek-ai/DeepEP` b306af06afd4: MIT; FastVideo at `hao-ai-lab/FastVideo` d4ed61cc7c81: Apache-2.0; NCCL 2.30.4 from the `nvidia-nccl-cu13` wheels: NVIDIA's license; the trtllm-gen kernel libraries the locked FlashInfer names: their publisher's terms |
 | Mooncake (`libmooncake_store.so`, `libtransfer_engine.so`) | The Storage Server, which opens them with `dlopen` when a deployment uses Mooncake; the `mooncake_store` crate is built with its `dlopen` feature and links no Mooncake code | Apache-2.0 |
 | The CUDA driver, CUPTI, NCCL and NIXL (`libnixl_capi.so`) | `backends/platform` and the Storage Server, which open the host's libraries at run time | Their publishers' |
 
-A compile cache root holds modules compiled from the pinned sources, FlashInfer's and CUTLASS's sources and the trtllm-gen cubins, and linked against NCCL. Copying a populated root to another party (`compile_config.read_only_roots`) distributes those works in object form, under each one's license.
+A compile cache root holds modules compiled from the pinned sources, FlashInfer's and CUTLASS's sources and the trtllm-gen cubins, and linked against NCCL. Copying a populated root to another party (`builder_config.read_only_roots`) distributes those works in object form, under each one's license.
 
 ## Third-party source
 

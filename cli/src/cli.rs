@@ -11,7 +11,7 @@
 //! of a package, a crate whose `Cargo.toml` states the deployment's options in
 //! `[package.metadata.hlse]` (`daemon::package::Package`); no option comes
 //! from the command line. `sysroot` prints the directory of the sources the
-//! executable serves with (`compile::sysroot`).
+//! executable serves with (`builder::sysroot`).
 
 use clap::{Args, Parser, Subcommand};
 use service::logging;

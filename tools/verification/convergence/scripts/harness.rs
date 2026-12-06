@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 
 use hlse_core::machine::Machine;
 use hlse_core::replay::violate as fail;
+use hlse_core::updater::sanitizer::{
+    EarlyStatus, ReplayTallySummary, RunKind, RuntimeState, SanitizerInput, SanitizerMachine,
+    SanitizerOutput, StartKind, StartupPhase, may_skip_calibration,
+};
 use hlse_core::updater::{
     EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure,
     FailureKind, Input, Node, Output, Scope, Stage, TargetLaunch, UpdateForm, UpdateSpec, Updater,
@@ -40,6 +44,7 @@ fn drive(u: &mut Updater, input: Input) -> Vec<Seen> {
     while let Some(o) = u.next() {
         match o {
             Output::CopySource(copy) => u.take(copy.copied(0)),
+            Output::HoldSanitizer(hold) => u.take(hold.done(0)),
             Output::Spawn(spawn) => {
                 out.push(Seen::Spawn {
                     launch: spawn.launch(),
@@ -1646,6 +1651,7 @@ impl Ends {
     fn end(&mut self, o: Output) -> Option<Input> {
         match o {
             Output::CopySource(copy) => Some(copy.copied(0)),
+            Output::HoldSanitizer(hold) => Some(hold.done(0)),
             Output::Spawn(spawn) => Some(spawn.started(0)),
             Output::Claim(claim) => {
                 for epoch in claim.retire() {
@@ -1867,6 +1873,208 @@ fn check_unproven_scenarios() {
     }
 }
 
+// =============================================================================
+// 5. Sanitizer lifecycle & lazy calibration skip (`Sanitizer.tla`, 7 hazards)
+// =============================================================================
+
+fn drain_sanitizer(m: &mut SanitizerMachine) -> Vec<SanitizerOutput> {
+    let mut out = Vec::new();
+    while let Some(item) = m.next() {
+        out.push(item);
+    }
+    out
+}
+
+fn check_sanitizer_scenarios() {
+    // 1. ColdStartSpawnsSanitizer -> NoColdStartEarlySanitizer
+    {
+        let mut m = SanitizerMachine::new(StartKind::ColdStart);
+        m.take(SanitizerInput::WeightsPublished);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::BeginEarlySanitizer);
+        let outs = drain_sanitizer(&mut m);
+        if m.early_status() != EarlyStatus::None
+            || m.child_live()
+            || outs.contains(&SanitizerOutput::EarlyStarted)
+        {
+            fail(
+                "NoColdStartEarlySanitizer",
+                "cold start spawned an early sanitizer",
+            );
+        }
+    }
+
+    // 2. EarlySanitizerUnpublishedWeights -> EarlySanitizerNeedsPublishedWeights
+    {
+        let mut m = SanitizerMachine::new(StartKind::EpochTarget {
+            early_eligible: true,
+            comparison_required: true,
+        });
+        m.take(SanitizerInput::BeginEarlySanitizer);
+        let outs = drain_sanitizer(&mut m);
+        if m.early_status() != EarlyStatus::None
+            || m.child_live()
+            || outs.contains(&SanitizerOutput::EarlyStarted)
+        {
+            fail(
+                "EarlySanitizerNeedsPublishedWeights",
+                "early sanitizer started before weights were published",
+            );
+        }
+    }
+
+    // 3. EarlySanitizerPastSettle -> NoEarlySanitizerPastSettle
+    {
+        let mut m = SanitizerMachine::new(StartKind::EpochTarget {
+            early_eligible: true,
+            comparison_required: true,
+        });
+        m.take(SanitizerInput::WeightsPublished);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::BeginEarlySanitizer);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::BeginSettleWarm);
+        let outs = drain_sanitizer(&mut m);
+        if m.startup_phase() == StartupPhase::SettledWarm
+            || outs.contains(&SanitizerOutput::SettleWarmAllowed)
+        {
+            fail(
+                "NoEarlySanitizerPastSettle",
+                "settle_warm began while early sanitizer child was still running",
+            );
+        }
+    }
+
+    // 4. PromoteUnsanitizedTarget -> NoUnsanitizedTargetParked
+    {
+        let mut m = SanitizerMachine::new(StartKind::EpochTarget {
+            early_eligible: true,
+            comparison_required: true,
+        });
+        m.take(SanitizerInput::WeightsPublished);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::BeginEarlySanitizer);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::FinishEarlySanitizer {
+            passed: false,
+            published: false,
+        });
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::BeginSettleWarm);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::MarkParked);
+        let outs = drain_sanitizer(&mut m);
+        if m.startup_phase() == StartupPhase::Parked
+            || outs.contains(&SanitizerOutput::ParkedAllowed)
+        {
+            fail(
+                "NoUnsanitizedTargetParked",
+                "unsanitized epoch target was allowed to enter Parked",
+            );
+        }
+    }
+
+    // 5. ConcurrentSanitizerRuns -> AtMostOneSanitizerRun
+    {
+        let mut m = SanitizerMachine::new_serving();
+        let mut active_children = 0usize;
+        m.take(SanitizerInput::BeginRun {
+            kind: RunKind::Verify,
+            generation: 1,
+        });
+        if drain_sanitizer(&mut m).contains(&SanitizerOutput::RunStarted {
+            kind: RunKind::Verify,
+            generation: 1,
+        }) {
+            active_children += 1;
+        }
+        m.take(SanitizerInput::BeginRun {
+            kind: RunKind::Verify,
+            generation: 2,
+        });
+        if drain_sanitizer(&mut m).contains(&SanitizerOutput::RunStarted {
+            kind: RunKind::Verify,
+            generation: 2,
+        }) {
+            active_children += 1;
+        }
+        if active_children > 1 {
+            fail(
+                "AtMostOneSanitizerRun",
+                "second sanitizer child started while first was still active",
+            );
+        }
+    }
+
+    // 6. SanitizerWhileHeld -> NoSanitizerWhileHeld
+    {
+        let mut m = SanitizerMachine::new_serving();
+        m.take(SanitizerInput::RequestHold);
+        let _ = drain_sanitizer(&mut m);
+        m.take(SanitizerInput::BeginRun {
+            kind: RunKind::Verify,
+            generation: 1,
+        });
+        let outs = drain_sanitizer(&mut m);
+        if m.runtime() != RuntimeState::Held
+            || m.child_live()
+            || outs.contains(&SanitizerOutput::RunStarted {
+                kind: RunKind::Verify,
+                generation: 1,
+            })
+        {
+            fail(
+                "NoSanitizerWhileHeld",
+                "sanitizer child started while HoldSanitizer hold was active",
+            );
+        }
+    }
+
+    // 7. LazySkipOnNonZeroDiff -> SoundLazyCalibrationSkip
+    {
+        let non_zero = ReplayTallySummary {
+            rows: 4,
+            d_max_zero: false,
+            d_mean_zero: false,
+            flips: 0,
+            poison_tampered_bytes: 0,
+            non_finite_rows: 0,
+            suite_mismatch: false,
+            reordered: false,
+        };
+        if may_skip_calibration(&non_zero) {
+            fail(
+                "SoundLazyCalibrationSkip",
+                "may_skip_calibration skipped B/2 self-calibration on non-zero JSD diff",
+            );
+        }
+        let reordered = ReplayTallySummary {
+            d_max_zero: true,
+            d_mean_zero: true,
+            reordered: true,
+            ..non_zero
+        };
+        if may_skip_calibration(&reordered) {
+            fail(
+                "SoundLazyCalibrationSkip",
+                "may_skip_calibration skipped B/2 self-calibration on reordered layout",
+            );
+        }
+        let exact_zero = ReplayTallySummary {
+            d_max_zero: true,
+            d_mean_zero: true,
+            reordered: false,
+            ..non_zero
+        };
+        if !may_skip_calibration(&exact_zero) {
+            fail(
+                "SoundLazyCalibrationSkip",
+                "may_skip_calibration refused exact zero match with all hard gates passed",
+            );
+        }
+    }
+}
+
 fn main() {
     let work_dir = PathBuf::from(std::env::args().nth(1).expect("work_dir"));
     let filter = std::env::args().nth(2).unwrap_or_else(|| "all".to_owned());
@@ -1875,11 +2083,13 @@ fn main() {
         "MC_Epoch" | "MC_Replicas" => check_epoch_and_replicas_scenarios(),
         "MC_Revisions" => check_revisions_scenarios(&work_dir),
         "MC_Unproven" | "MC_Recovery" => check_unproven_scenarios(),
+        "MC_Sanitizer" => check_sanitizer_scenarios(),
         _ => {
             check_generation_scenarios();
             check_epoch_and_replicas_scenarios();
             check_revisions_scenarios(&work_dir);
             check_unproven_scenarios();
+            check_sanitizer_scenarios();
         }
     }
 }

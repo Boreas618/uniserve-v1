@@ -1,0 +1,874 @@
+//! Matched-sample `B/2 + B/2` self-calibrated `NumericGate` for the colocated sanitizer.
+//!
+//! ## Gate Contract
+//! 1. **Hard gates** (zero tolerance):
+//!    - 0 crashes, 0 timeouts, 0 hardware GPU faults;
+//!    - 100% finite logits across every scored step and rank;
+//!    - 0 tampered bytes across every `PoisonPool` bystander/guard block (`0x7FC0_0000`).
+//! 2. **Self-calibrated numeric gate**:
+//!    - Measure natural FP / 256-expert MoE Top-8 routing JSD baseline `eps_nat_max` and
+//!      `eps_nat_mean` (in nats) by re-running the exact same `B` rows split as `B/2 + B/2`
+//!      (or `T/2 + T/2` real prefill split when `B == 1`) on pinned Gen 0 `GoldenRef`.
+//!    - Admit candidate iff:
+//!      - `d_max <= alpha * max(eps_nat_max, 1e-4)` AND `d_max <= 0.25`
+//!      - `d_mean <= alpha * max(eps_nat_mean, 1e-4)` AND `d_mean <= 0.25`
+//!        where `alpha = sanitizer_config.tolerance` (default `2.0`, never relaxed on failure).
+//! 3. **Offline diagnostics**:
+//!    - Per-operator `compare_operators` is NEVER a gating condition (so cross-operator fusions
+//!      such as Qwen3.6 `route_lin` pass naturally). It runs only offline AFTER a rejection to
+//!      identify the worst-diverging operator for debugging.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::poison::PoisonTampering;
+use super::replay::{ReplayPlan, SuiteOutputs};
+
+/// Minimum natural noise floor (`1e-4` nats) below which `eps_nat` is clamped before multiplying
+/// by `sanitizer_config.tolerance`. Internal invariant (never exposed in TOML).
+pub(crate) const EPS_MIN_NATS: f64 = 1e-4;
+
+/// Hard internal catastrophic ceiling on Jensen–Shannon divergence (`0.25` nats; note JSD <= ln 2
+/// ≈ 0.693 nats). Internal invariant (never exposed in TOML).
+pub(crate) const CATASTROPHIC_JS_CAP: f64 = 0.25;
+
+/// Default tolerance multiplier `alpha` (`sanitizer_config.tolerance`). Never relaxed on failure.
+pub(crate) const DEFAULT_TOLERANCE: f64 = 2.0;
+
+/// Default sanitizer wall-clock timeout (`5m`).
+pub(crate) const DEFAULT_SANITIZER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default sanitizer GPU memory limit (`2 GiB`) enforced through the exact outside-quota ledger.
+pub(crate) const DEFAULT_MEMORY_LIMIT: u64 = 2 << 30;
+
+/// Default maximum total tokens replayed from `ReplayBuffer` (`8192`).
+pub(crate) const DEFAULT_REPLAY_TOKENS: usize = 8192;
+
+/// Number of top-probability tokens recorded per row for `Model::forward` agreement probes.
+const AGREEMENT_TOP: usize = 5;
+
+/// Five-field sanitizer configuration (`sanitizer_config` in Stage 2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SanitizerSettings {
+    /// Whether pre-switch sanitization runs before preparing/promoting updates (`true`).
+    pub(crate) enabled: bool,
+    /// Wall-clock timeout covering replay wait, setup, replay, and judgement (`5m`).
+    pub(crate) timeout: Duration,
+    /// Hard byte cap enforced per GPU via the exact outside-quota ledger (`2 GiB`).
+    pub(crate) memory_limit: u64,
+    /// Maximum total tokens selected from `ReplayBuffer` (`8192`).
+    pub(crate) replay_tokens: usize,
+    /// Multiplier `alpha` applied to `max(eps_nat, 1e-4)` (`2.0`, never relaxed on failure).
+    pub(crate) tolerance: f64,
+}
+
+impl Default for SanitizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout: DEFAULT_SANITIZER_TIMEOUT,
+            memory_limit: DEFAULT_MEMORY_LIMIT,
+            replay_tokens: DEFAULT_REPLAY_TOKENS,
+            tolerance: DEFAULT_TOLERANCE,
+        }
+    }
+}
+
+impl SanitizerSettings {
+    /// Converts the deployment's five-field [`proto::config::SanitizerConfig`] into runtime
+    /// sanitizer settings.
+    pub(crate) fn from_config(config: proto::config::SanitizerConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            timeout: config.timeout,
+            memory_limit: config.memory_limit,
+            replay_tokens: config.replay_tokens.get(),
+            tolerance: config.tolerance,
+        }
+    }
+
+    /// Validates every field of the sanitizer configuration.
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
+            return Err(format!(
+                "`sanitizer_config.tolerance` of {}: must be finite and strictly positive",
+                self.tolerance
+            ));
+        }
+        if self.memory_limit == 0 {
+            return Err("`sanitizer_config.memory_limit` must be positive".to_owned());
+        }
+        if self.replay_tokens == 0 {
+            return Err("`sanitizer_config.replay_tokens` must be positive".to_owned());
+        }
+        if self.timeout.is_zero() {
+            return Err("`sanitizer_config.timeout` must be positive".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Natural FP / MoE-routing JSD noise baseline measured on pinned Gen 0 `GoldenRef` via
+/// matched-sample `B/2 + B/2` splitting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CalibrationBaseline {
+    pub(crate) eps_nat_max: f64,
+    pub(crate) eps_nat_mean: f64,
+    pub(crate) rows: usize,
+    pub(crate) non_finite_rows: usize,
+}
+
+/// Full metrics emitted by `NumericGate` across every scored step and logit-computing rank.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GateMetrics {
+    /// Largest per-row Jensen–Shannon divergence between candidate and Gen 0 `GoldenRef` (nats).
+    pub(crate) d_max: f64,
+    /// Mean per-row Jensen–Shannon divergence between candidate and Gen 0 `GoldenRef` (nats).
+    pub(crate) d_mean: f64,
+    /// Self-calibrated natural maximum JSD baseline measured on Gen 0 `GoldenRef` (nats).
+    pub(crate) eps_nat_max: f64,
+    /// Self-calibrated natural mean JSD baseline measured on Gen 0 `GoldenRef` (nats).
+    pub(crate) eps_nat_mean: f64,
+    /// Effective upper bound applied to `d_max`: `min(alpha * max(eps_nat_max, 1e-4), 0.25)`.
+    pub(crate) max_bound: f64,
+    /// Effective upper bound applied to `d_mean`: `min(alpha * max(eps_nat_mean, 1e-4), 0.25)`.
+    pub(crate) mean_bound: f64,
+    /// Largest relative logit difference (telemetry only, not a fixed threshold gate).
+    pub(crate) l_inf: f64,
+    /// Mean L1 probability distance (telemetry only).
+    pub(crate) l1_mean: f64,
+    /// Total scored logits rows compared.
+    pub(crate) rows: usize,
+    /// Scored rows whose greedy argmax differed from `GoldenRef`.
+    pub(crate) flips: usize,
+    /// Draft token mismatches on speculative deployments.
+    pub(crate) draft_mismatches: usize,
+    /// Scored rows skipped after speculative verification committed a different length.
+    pub(crate) diverged_rows: usize,
+    /// Number of rows with any non-finite logit (must be 0).
+    pub(crate) non_finite_rows: usize,
+    /// Number of bystander `PoisonPool` bytes tampered with (must be 0).
+    pub(crate) poison_tampered_bytes: usize,
+    /// First bystander poison tampering detail, if any.
+    pub(crate) poison_tampering: Option<PoisonTampering>,
+    /// Scored step with the largest JSD: `(step_index, label, step_max_jsd)`.
+    pub(crate) worst_step: Option<(usize, String, f64)>,
+}
+
+/// Per-row comparison between two logit vectors of equal vocabulary width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowComparison {
+    pub(crate) js: f64,
+    pub(crate) l1: f64,
+    pub(crate) flipped: bool,
+}
+
+/// Reusable per-thread buffers for [`eval_row`] so evaluating many vocabulary-wide logits rows
+/// allocates no heap memory per row and computes only one `exp()` per element per side instead of
+/// two.
+#[derive(Default)]
+struct RowScratch {
+    exp_kept: Vec<f64>,
+    exp_next: Vec<f64>,
+}
+
+/// Evaluates one logits row pair `(reference, candidate)` with reusable `scratch`, returning the
+/// row's relative difference (`f64::NAN` on non-finite or mismatched lengths) and distribution
+/// comparison (`None` on empty, mismatched lengths, or any non-finite logit).
+fn eval_row(
+    reference: &[f32],
+    candidate: &[f32],
+    scratch: &mut RowScratch,
+) -> (f64, Option<RowComparison>) {
+    if reference.is_empty() || reference.len() != candidate.len() {
+        return (f64::NAN, None);
+    }
+
+    // Pass 1: verify finiteness, find per-side maxima/argmax, compute relative-difference
+    // aggregates, and detect exact equality in a single scan.
+    let mut largest_k = f64::NEG_INFINITY;
+    let mut largest_n = f64::NEG_INFINITY;
+    let mut chose = 0_usize;
+    let mut chooses = 0_usize;
+    let mut most = 0.0_f64;
+    let mut scale = 0.0_f64;
+    let mut all_equal = true;
+
+    for (index, (&k_raw, &n_raw)) in reference.iter().zip(candidate).enumerate() {
+        if !k_raw.is_finite() || !n_raw.is_finite() {
+            return (f64::NAN, None);
+        }
+        let k = f64::from(k_raw);
+        let n = f64::from(n_raw);
+        if k > largest_k {
+            largest_k = k;
+            chose = index;
+        }
+        if n > largest_n {
+            largest_n = n;
+            chooses = index;
+        }
+        if k_raw != n_raw {
+            all_equal = false;
+            most = most.max((n - k).abs());
+        }
+        scale = scale.max(k.abs());
+    }
+
+    let rel = if scale > 0.0 { most / scale } else { most };
+
+    // Identical finite rows have identical softmax distributions, zero divergence, and zero flips.
+    if all_equal {
+        return (
+            0.0,
+            Some(RowComparison {
+                js: 0.0,
+                l1: 0.0,
+                flipped: false,
+            }),
+        );
+    }
+
+    // Pass 2: compute unnormalized probabilities once per element into reusable scratch buffers.
+    let len = reference.len();
+    scratch.exp_kept.clear();
+    scratch
+        .exp_kept
+        .reserve(len.saturating_sub(scratch.exp_kept.capacity()));
+    scratch.exp_next.clear();
+    scratch
+        .exp_next
+        .reserve(len.saturating_sub(scratch.exp_next.capacity()));
+
+    let mut sum_k = 0.0_f64;
+    let mut sum_n = 0.0_f64;
+    for (&k_raw, &n_raw) in reference.iter().zip(candidate) {
+        let ek = (f64::from(k_raw) - largest_k).exp();
+        let en = (f64::from(n_raw) - largest_n).exp();
+        sum_k += ek;
+        sum_n += en;
+        scratch.exp_kept.push(ek);
+        scratch.exp_next.push(en);
+    }
+    if !sum_k.is_finite() || sum_k <= 0.0 || !sum_n.is_finite() || sum_n <= 0.0 {
+        return (f64::NAN, None);
+    }
+
+    let offset_k = largest_k + sum_k.ln();
+    let offset_n = largest_n + sum_n.ln();
+    let inv_sum_k = 1.0 / sum_k;
+    let inv_sum_n = 1.0 / sum_n;
+
+    // Pass 3: accumulate Jensen–Shannon divergence and L1 distance without recomputing `exp()`.
+    let mut js = 0.0_f64;
+    let mut l1 = 0.0_f64;
+    for (((&k_raw, &n_raw), &ek), &en) in reference
+        .iter()
+        .zip(candidate)
+        .zip(&scratch.exp_kept)
+        .zip(&scratch.exp_next)
+    {
+        let p = ek * inv_sum_k;
+        let q = en * inv_sum_n;
+        let m = 0.5 * (p + q);
+        if m > 0.0 {
+            let lm = m.ln();
+            if p > 0.0 {
+                let a = f64::from(k_raw) - offset_k;
+                js += 0.5 * p * (a - lm);
+            }
+            if q > 0.0 {
+                let b = f64::from(n_raw) - offset_n;
+                js += 0.5 * q * (b - lm);
+            }
+        }
+        l1 += (p - q).abs();
+    }
+
+    (
+        rel,
+        Some(RowComparison {
+            js: js.max(0.0),
+            l1,
+            flipped: chose != chooses,
+        }),
+    )
+}
+
+/// Computes the Jensen–Shannon divergence (in nats), L1 distance, and argmax flip flag between
+/// `reference` and `candidate` logit rows.
+///
+/// Returns `None` if lengths differ, either row is empty, or ANY logit on either side is non-finite
+/// (`NaN`, `+inf`, `-inf`).
+#[cfg(test)]
+pub(crate) fn row_jsd(reference: &[f32], candidate: &[f32]) -> Option<RowComparison> {
+    let mut scratch = RowScratch::default();
+    eval_row(reference, candidate, &mut scratch).1
+}
+
+/// Per-host tally of scored logits comparisons merged across hosts in rank order via
+/// `Peers::agree`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GateTally {
+    pub(crate) l_inf: f64,
+    pub(crate) worst_step: Option<(usize, String, f64)>,
+    pub(crate) js: Vec<f64>,
+    pub(crate) l1: Vec<f64>,
+    pub(crate) flips: usize,
+    pub(crate) draft_mismatches: usize,
+    pub(crate) diverged_rows: usize,
+    pub(crate) non_finite_rows: usize,
+    pub(crate) suite_mismatch: bool,
+    pub(crate) poison_tampered_bytes: usize,
+    pub(crate) poison_tampering: Option<PoisonTampering>,
+}
+
+impl GateTally {
+    /// Tallies every scored step of `candidate` against `reference` across local ranks.
+    pub(crate) fn of(
+        plan: &ReplayPlan,
+        references: &[Option<&SuiteOutputs>],
+        candidates: &[Option<SuiteOutputs>],
+    ) -> Self {
+        let candidate_refs: Vec<Option<&SuiteOutputs>> =
+            candidates.iter().map(Option::as_ref).collect();
+        Self::of_refs(plan, references, &candidate_refs)
+    }
+
+    /// Borrowed counterpart of [`Self::of`] evaluating every scored logits row in parallel across
+    /// bounded host threads while preserving exact `(rank, step, row)` reduction order.
+    pub(crate) fn of_refs(
+        plan: &ReplayPlan,
+        references: &[Option<&SuiteOutputs>],
+        candidates: &[Option<&SuiteOutputs>],
+    ) -> Self {
+        struct StepWork {
+            index: usize,
+            label: String,
+            kind: StepKind,
+        }
+
+        enum StepKind {
+            Malformed,
+            Rows { start: usize, len: usize },
+        }
+
+        let mut tally = Self::default();
+        let mut step_works: Vec<StepWork> = Vec::new();
+        let mut row_tasks: Vec<(&[f32], &[f32])> = Vec::new();
+
+        for (reference, candidate) in references.iter().zip(candidates) {
+            let (Some(reference), Some(candidate)) = (reference, candidate) else {
+                continue;
+            };
+            if reference.steps.len() != candidate.steps.len() {
+                step_works.push(StepWork {
+                    index: 0,
+                    label: "suite length mismatch".into(),
+                    kind: StepKind::Malformed,
+                });
+                continue;
+            }
+            let mut diverged = BTreeSet::new();
+            for (index, (kept, next)) in reference.steps.iter().zip(&candidate.steps).enumerate() {
+                let Some(step) = plan.steps.get(index) else {
+                    continue;
+                };
+                if !step.scored {
+                    continue;
+                }
+                if next.logits.len() != kept.logits.len() || next.rows != kept.rows {
+                    step_works.push(StepWork {
+                        index,
+                        label: step.label.clone(),
+                        kind: StepKind::Malformed,
+                    });
+                    continue;
+                }
+                let width = kept.logits.len() / kept.rows.max(1);
+                if width == 0 {
+                    continue;
+                }
+
+                let slots = step.logits_slots(&plan.buckets[step.bucket]);
+                let compared =
+                    |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
+                let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
+                tally.diverged_rows += kept.rows - rows.len();
+
+                let start = row_tasks.len();
+                for &row_idx in &rows {
+                    let lo = row_idx * width;
+                    let hi = (row_idx + 1) * width;
+                    row_tasks.push((&kept.logits[lo..hi], &next.logits[lo..hi]));
+                }
+                step_works.push(StepWork {
+                    index,
+                    label: step.label.clone(),
+                    kind: StepKind::Rows {
+                        start,
+                        len: rows.len(),
+                    },
+                });
+
+                // Count draft mismatches on speculative deployments when compared rows agree.
+                let step_slots = &step.columns.slots[..];
+                let alike = rows
+                    .iter()
+                    .all(|&row| kept.chosen.get(row) == next.chosen.get(row));
+                if alike {
+                    tally.draft_mismatches += step_slots
+                        .iter()
+                        .zip(kept.futures.iter().zip(&next.futures))
+                        .filter(|(slot, _)| !diverged.contains(&(**slot as u32)))
+                        .map(|(_, (kept, next))| {
+                            kept.iter()
+                                .zip(next)
+                                .skip(1)
+                                .filter(|(a, b)| a != b)
+                                .count()
+                        })
+                        .sum::<usize>();
+                }
+                for (slot, (kept_len, next_len)) in step_slots
+                    .iter()
+                    .zip(kept.lengths.iter().zip(&next.lengths))
+                {
+                    if kept_len != next_len {
+                        diverged.insert(*slot as u32);
+                    }
+                }
+            }
+        }
+
+        // Evaluate all compared logits rows in parallel across bounded host threads.
+        let total_rows = row_tasks.len();
+        let row_results: Vec<(f64, Option<RowComparison>)> = if total_rows == 0 {
+            Vec::new()
+        } else {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, 16);
+            let total_elements: usize = row_tasks.iter().map(|(kept, _)| kept.len()).sum();
+            let threads = if total_elements < 65_536 {
+                1
+            } else {
+                max_threads.min(total_rows)
+            };
+            if threads <= 1 {
+                let mut scratch = RowScratch::default();
+                row_tasks
+                    .iter()
+                    .map(|&(kept, next)| eval_row(kept, next, &mut scratch))
+                    .collect()
+            } else {
+                let chunk_size = total_rows.div_ceil(threads);
+                let chunks: Vec<Vec<(f64, Option<RowComparison>)>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = row_tasks
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut scratch = RowScratch::default();
+                                chunk
+                                    .iter()
+                                    .map(|&(kept, next)| eval_row(kept, next, &mut scratch))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                panic!("sanitizer tally worker thread panicked")
+                            })
+                        })
+                        .collect()
+                });
+                let mut flat = Vec::with_capacity(total_rows);
+                for part in chunks {
+                    flat.extend(part);
+                }
+                flat
+            }
+        };
+
+        // Reduce per-row results in exact `(rank, step, row)` order so `l_inf`, `worst_step`,
+        // and the metric vectors match sequential evaluation identically.
+        tally.js.reserve(total_rows);
+        tally.l1.reserve(total_rows);
+        for step in step_works {
+            match step.kind {
+                StepKind::Malformed => {
+                    tally.suite_mismatch = true;
+                    tally.l_inf = f64::NAN;
+                    tally.note_step((step.index, step.label, f64::NAN));
+                }
+                StepKind::Rows { start, len } => {
+                    let mut step_max_js = 0.0_f64;
+                    let mut step_non_finite = false;
+                    for &(rel, row) in &row_results[start..start + len] {
+                        tally.l_inf = combine(tally.l_inf, rel);
+                        match row {
+                            Some(row) => {
+                                tally.js.push(row.js);
+                                tally.l1.push(row.l1);
+                                tally.flips += usize::from(row.flipped);
+                                step_max_js = step_max_js.max(row.js);
+                            }
+                            None => {
+                                tally.non_finite_rows += 1;
+                                tally.l_inf = f64::NAN;
+                                step_non_finite = true;
+                            }
+                        }
+                    }
+                    let step_score = if step_non_finite {
+                        f64::NAN
+                    } else {
+                        step_max_js
+                    };
+                    tally.note_step((step.index, step.label, step_score));
+                }
+            }
+        }
+
+        tally
+    }
+
+    /// Records bystander poison tampering findings from this host's ranks.
+    pub(crate) fn record_poison(&mut self, tampering: Option<PoisonTampering>) {
+        if let Some(found) = tampering {
+            self.poison_tampered_bytes += found.tampered_bytes;
+            if self.poison_tampering.is_none() {
+                self.poison_tampering = Some(found);
+            }
+        }
+    }
+
+    fn note_step(&mut self, step: (usize, String, f64)) {
+        let worse = match &self.worst_step {
+            None => true,
+            Some((_, _, held)) if held.is_nan() => false,
+            Some((_, _, held)) => step.2.is_nan() || step.2 > *held,
+        };
+        if worse {
+            self.worst_step = Some(step);
+        }
+    }
+
+    /// Merges another host's tally in rank order.
+    pub(crate) fn merge(&mut self, later: Self) {
+        self.l_inf = combine(self.l_inf, later.l_inf);
+        if let Some(step) = later.worst_step {
+            self.note_step(step);
+        }
+        self.js.extend(later.js);
+        self.l1.extend(later.l1);
+        self.flips += later.flips;
+        self.draft_mismatches += later.draft_mismatches;
+        self.diverged_rows += later.diverged_rows;
+        self.non_finite_rows += later.non_finite_rows;
+        self.suite_mismatch |= later.suite_mismatch;
+        self.poison_tampered_bytes += later.poison_tampered_bytes;
+        if self.poison_tampering.is_none() {
+            self.poison_tampering = later.poison_tampering;
+        }
+    }
+
+    /// Returns `true` iff every hard gate passed (`non_finite_rows == 0`, `!suite_mismatch`,
+    /// `poison_tampered_bytes == 0`, `!js.is_empty()`), layout was not reordered, AND every scored
+    /// row matched with exact zero divergence (`d_max == 0.0`, `d_mean == 0.0`, `flips == 0`).
+    ///
+    /// Delegates to the Verus-verified predicate [`hlse_core::updater::sanitizer::may_skip_calibration`]
+    /// so `LazySkipOnNonZeroDiff` is enforced by `hlse-core`.
+    pub(crate) fn is_exact_zero_match(&self, reordered: bool) -> bool {
+        let all_zero = self.js.iter().all(|&js| js == 0.0);
+        let summary = hlse_core::updater::sanitizer::ReplayTallySummary {
+            rows: self.js.len() as u64,
+            d_max_zero: all_zero,
+            d_mean_zero: all_zero,
+            flips: self.flips as u64,
+            poison_tampered_bytes: self.poison_tampered_bytes as u64,
+            non_finite_rows: self.non_finite_rows as u64,
+            suite_mismatch: self.suite_mismatch,
+            reordered,
+        };
+        hlse_core::updater::sanitizer::may_skip_calibration(&summary)
+    }
+
+    /// Reduces a `GoldenRef` full-vs-half tally into a [`CalibrationBaseline`].
+    pub(crate) fn into_calibration(self) -> CalibrationBaseline {
+        let rows = self.js.len();
+        let eps_nat_max = if self.non_finite_rows > 0 || self.suite_mismatch {
+            f64::NAN
+        } else {
+            self.js.iter().copied().fold(0.0, f64::max)
+        };
+        let eps_nat_mean = if self.non_finite_rows > 0 || self.suite_mismatch {
+            f64::NAN
+        } else if rows == 0 {
+            0.0
+        } else {
+            self.js.iter().sum::<f64>() / rows as f64
+        };
+        CalibrationBaseline {
+            eps_nat_max,
+            eps_nat_mean,
+            rows,
+            non_finite_rows: self.non_finite_rows,
+        }
+    }
+
+    /// Reduces a candidate-vs-`GoldenRef` tally into [`GateMetrics`] under `calibration` and
+    /// `tolerance` (`alpha`).
+    pub(crate) fn into_metrics(
+        self,
+        calibration: CalibrationBaseline,
+        tolerance: f64,
+    ) -> GateMetrics {
+        let rows = self.js.len();
+        let (d_max, d_mean, l1_mean) = if self.non_finite_rows > 0 || self.suite_mismatch {
+            (f64::NAN, f64::NAN, f64::NAN)
+        } else if rows == 0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let count = rows as f64;
+            (
+                self.js.iter().copied().fold(0.0, f64::max),
+                self.js.iter().sum::<f64>() / count,
+                self.l1.iter().sum::<f64>() / count,
+            )
+        };
+        let max_bound =
+            (tolerance * calibration.eps_nat_max.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP);
+        let mean_bound =
+            (tolerance * calibration.eps_nat_mean.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP);
+
+        GateMetrics {
+            d_max,
+            d_mean,
+            eps_nat_max: calibration.eps_nat_max,
+            eps_nat_mean: calibration.eps_nat_mean,
+            max_bound,
+            mean_bound,
+            l_inf: self.l_inf,
+            l1_mean,
+            rows,
+            flips: self.flips,
+            draft_mismatches: self.draft_mismatches,
+            diverged_rows: self.diverged_rows,
+            non_finite_rows: self.non_finite_rows,
+            poison_tampered_bytes: self.poison_tampered_bytes,
+            poison_tampering: self.poison_tampering,
+            worst_step: self.worst_step,
+        }
+    }
+}
+
+/// Offline post-rejection per-operator diagnostic summary (never gates admission).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OperatorCheck {
+    pub(crate) step: String,
+    pub(crate) changed: Vec<String>,
+    pub(crate) calls: usize,
+    pub(crate) largest: f64,
+    pub(crate) worst: Option<String>,
+    pub(crate) refused: Option<String>,
+}
+
+/// The sanitizer's admission verdict.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Verdict {
+    /// Passed all hard gates (finite logits, 0 bystander poison tampering) and matched-sample
+    /// `B/2` self-calibrated `NumericGate`.
+    Admitted,
+    /// Rejected, naming the exact hard or calibrated numeric gate(s) that failed.
+    Refused(String),
+}
+
+/// Evaluates [`GateMetrics`] under the hard gates and matched-sample `B/2` self-calibrated
+/// `NumericGate`.
+///
+/// Admission requires ALL of:
+/// 1. `tolerance` finite and `> 0.0` (never relaxed on failure);
+/// 2. `poison_tampered_bytes == 0` (byte-exact bystander `PoisonPool` integrity);
+/// 3. `non_finite_rows == 0`, `rows > 0`, and all `d_max` / `d_mean` / `eps_nat` finite;
+/// 4. `d_max <= alpha * max(eps_nat_max, 1e-4)` AND `d_max <= 0.25`;
+/// 5. `d_mean <= alpha * max(eps_nat_mean, 1e-4)` AND `d_mean <= 0.25`.
+///
+/// Per-operator comparison is strictly excluded from this gate and runs only offline after a
+/// refusal.
+pub(crate) fn evaluate_gate(metrics: &GateMetrics, tolerance: f64) -> Verdict {
+    let mut failed = Vec::new();
+
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        failed.push(format!("invalid sanitizer tolerance {tolerance}"));
+    }
+    if metrics.poison_tampered_bytes > 0 {
+        let detail = match &metrics.poison_tampering {
+            Some(tampering) => tampering.to_string(),
+            None => format!(
+                "poison pool bystander tampering: {} bytes modified",
+                metrics.poison_tampered_bytes
+            ),
+        };
+        failed.push(detail);
+    }
+    if metrics.non_finite_rows > 0 || !metrics.d_max.is_finite() || !metrics.d_mean.is_finite() {
+        failed.push(format!(
+            "non-finite logits or mismatched replay steps ({} non-finite rows)",
+            metrics.non_finite_rows
+        ));
+    }
+    if !metrics.eps_nat_max.is_finite() || !metrics.eps_nat_mean.is_finite() {
+        failed.push("GoldenRef B/2 self-calibration produced non-finite logits".to_owned());
+    }
+    if metrics.rows == 0 {
+        failed.push("no scored logits rows were produced".to_owned());
+    }
+    if !failed.is_empty() {
+        return Verdict::Refused(failed.join("; "));
+    }
+
+    let calibrated_max = tolerance * metrics.eps_nat_max.max(EPS_MIN_NATS);
+    let calibrated_mean = tolerance * metrics.eps_nat_mean.max(EPS_MIN_NATS);
+
+    if metrics.d_max > CATASTROPHIC_JS_CAP {
+        failed.push(format!(
+            "d_max {:.6} nats exceeds catastrophic cap {CATASTROPHIC_JS_CAP}",
+            metrics.d_max
+        ));
+    } else if metrics.d_max > calibrated_max {
+        failed.push(format!(
+            "d_max {:.6} nats exceeds calibrated bound {:.6} (alpha={} * max(eps_nat_max={:.6}, \
+             {EPS_MIN_NATS}))",
+            metrics.d_max, calibrated_max, tolerance, metrics.eps_nat_max
+        ));
+    }
+
+    if metrics.d_mean > CATASTROPHIC_JS_CAP {
+        failed.push(format!(
+            "d_mean {:.6} nats exceeds catastrophic cap {CATASTROPHIC_JS_CAP}",
+            metrics.d_mean
+        ));
+    } else if metrics.d_mean > calibrated_mean {
+        failed.push(format!(
+            "d_mean {:.6} nats exceeds calibrated bound {:.6} (alpha={} * max(eps_nat_mean={:.6}, \
+             {EPS_MIN_NATS}))",
+            metrics.d_mean, calibrated_mean, tolerance, metrics.eps_nat_mean
+        ));
+    }
+
+    match failed.is_empty() {
+        true => Verdict::Admitted,
+        false => Verdict::Refused(failed.join("; ")),
+    }
+}
+
+/// Largest absolute difference of `candidate` from `reference` relative to the largest magnitude
+/// of `reference`. Used only for telemetry and diagnostics.
+#[cfg(test)]
+pub(crate) fn relative_diff(reference: &[f32], candidate: &[f32]) -> f64 {
+    if reference.len() != candidate.len() {
+        return f64::NAN;
+    }
+    let (mut most, mut scale) = (0.0_f64, 0.0_f64);
+    for (&kept, &next) in reference.iter().zip(candidate) {
+        if !kept.is_finite() || !next.is_finite() {
+            return f64::NAN;
+        }
+        most = most.max((f64::from(next) - f64::from(kept)).abs());
+        scale = scale.max(f64::from(kept).abs());
+    }
+    if scale > 0.0 { most / scale } else { most }
+}
+
+/// Larger of two differences, propagating `NaN`.
+pub(crate) fn combine(one: f64, other: f64) -> f64 {
+    if one.is_nan() || other.is_nan() {
+        f64::NAN
+    } else {
+        one.max(other)
+    }
+}
+
+/// The `k` tokens with the largest finite logits, descending.
+pub(crate) fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
+    let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    for (token, &logit) in logits.iter().enumerate() {
+        if !logit.is_finite() {
+            continue;
+        }
+        if best.len() < k || best.last().is_some_and(|(least, _)| logit > *least) {
+            best.push((logit, token as u32));
+            best.sort_by(|one, other| other.0.total_cmp(&one.0));
+            best.truncate(k);
+        }
+    }
+    best.into_iter().map(|(_, token)| token).collect()
+}
+
+/// Collects the argmax token and top-[`AGREEMENT_TOP`] tokens of every scored step of the first
+/// logit-computing suite, for `Model::forward` agreement probes.
+pub(crate) fn agreement<'a>(
+    mut suites: impl Iterator<Item = &'a SuiteOutputs>,
+) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let Some(suite) = suites.next() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut chosen = Vec::new();
+    let mut rows: Vec<&[f32]> = Vec::new();
+    for step in suite.steps.iter().filter(|step| step.scored) {
+        chosen.extend_from_slice(&step.chosen);
+        let width = step.logits.len() / step.rows.max(1);
+        if width > 0 {
+            rows.extend(step.logits.chunks_exact(width));
+        }
+    }
+    let total_elements: usize = rows.iter().map(|row| row.len()).sum();
+    let threads = if total_elements < 65_536 || rows.len() <= 1 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 16)
+            .min(rows.len())
+    };
+    let candidates = if threads <= 1 {
+        rows.iter()
+            .map(|row| top_tokens(row, AGREEMENT_TOP))
+            .collect()
+    } else {
+        let chunk_size = rows.len().div_ceil(threads);
+        let chunks: Vec<Vec<Vec<u32>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|row| top_tokens(row, AGREEMENT_TOP))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| panic!("sanitizer agreement worker thread panicked"))
+                })
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(rows.len());
+        for part in chunks {
+            flat.extend(part);
+        }
+        flat
+    };
+    (chosen, candidates)
+}

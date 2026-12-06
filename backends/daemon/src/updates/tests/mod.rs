@@ -327,9 +327,20 @@ impl Deployment {
     }
 
     /// Lets the nodes reply to every request the update sent, as they do at once, and nothing
-    /// more: no engine starts and no command is delivered.
+    /// more: no engine starts and no command is delivered. Also completes any pending sanitizer
+    /// holds/releases so the update advances to spawning or settling.
     fn settle(&mut self) {
-        self.engines.settle(&self.updater);
+        loop {
+            let mut held_any = false;
+            for (hold, _) in self.updater.hold_sanitizers() {
+                self.updater.done(|now_ns| hold.done(now_ns));
+                held_any = true;
+            }
+            self.engines.settle(&self.updater);
+            if !held_any {
+                break;
+            }
+        }
     }
 
     /// Plays the owner of the previous epoch's replicas: it starts again the engine of launch

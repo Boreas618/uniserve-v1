@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
-use compile::sysroot::Named;
+use builder::sysroot::Named;
 use serde::{Deserialize, Serialize};
 use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
@@ -362,7 +362,7 @@ struct MemberHandoff {
     previous: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sysroot: Option<Named>,
-    /// The `compile::sysroot::engine_build()` identity of the `previous` executable, carried so
+    /// The `builder::sysroot::engine_build()` identity of the `previous` executable, carried so
     /// the resumed member supervisor matches adopted old-epoch relaunches to that image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_build: Option<String>,
@@ -413,7 +413,7 @@ struct Handoff {
     /// that image again restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sysroot: Option<Named>,
-    /// The `compile::sysroot::engine_build()` identity of the `previous` executable, carried so
+    /// The `builder::sysroot::engine_build()` identity of the `previous` executable, carried so
     /// the resumed leader supervisor matches adopted old-epoch relaunches to that image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_build: Option<String>,
@@ -1783,7 +1783,7 @@ async fn restore(
     // An older daemon image that predates `previous_build` still records each replica's engine
     // build in `served.engine_config.executable`; infer the previous build from adopted replicas
     // when omitted so the supervisor strictly matches old-epoch restarts to the previous image.
-    let current_build = compile::sysroot::engine_build();
+    let current_build = builder::sysroot::engine_build();
     let previous_build =
         previous_build.or_else(|| inferred_previous_build(&replicas, &current_build));
     // The image whose daemon passed the deployment on is held while a change it was passed on

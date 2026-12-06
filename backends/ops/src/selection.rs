@@ -18,7 +18,7 @@
 //! names its sources, constants, toolchain, GPU target and device model) and the module's own
 //! bytes of the problem, and kept in this process's table and, once the engine's start set the
 //! roots ([`set_roots`]), in a file of the compile cache's selection directory
-//! (`compile::Cache::selection_roots`): `<root>/<module key>/<problem in hexadecimal>`, holding
+//! (`builder::Cache::selection_roots`): `<root>/<module key>/<problem in hexadecimal>`, holding
 //! the choice's bytes. A file is published by linking a complete one into place, which fails when
 //! another process linked first, so the first file published is the one every process reads.
 //! Every process of the host, and every later epoch of the deployment, reads the same choice, and
@@ -115,7 +115,7 @@ static CHOSEN: Mutex<Option<Chosen>> = Mutex::new(None);
 /// life, so a module may hold the pointer across every load of its library.
 static TABLES: Mutex<Option<HashMap<String, &'static Table>>> = Mutex::new(None);
 
-/// Sets the roots choices are read from and recorded in, `compile::Cache::selection_roots`: the
+/// Sets the roots choices are read from and recorded in, `builder::Cache::selection_roots`: the
 /// engine's start sets them before it loads a module. A process sets them once; a later call
 /// keeps the first.
 ///
@@ -187,7 +187,7 @@ pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
     let Ok(entry) = (unsafe { image.native_symbol::<Entry>(SELECTION_ENTRY) }) else {
         return Ok(());
     };
-    // A module is published in the directory its key names (`compile::Cache`).
+    // A module is published in the directory its key names (`builder::Cache`).
     let module = directory
         .file_name()
         .and_then(|name| name.to_str())

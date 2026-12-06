@@ -36,7 +36,7 @@ tensor_parallel_size = 4
 
 `hlse serve <address>` takes one thing, the address of the package: a local directory, or a git address (`https://`, `ssh://`, `git@host:path`, `file://`, with `#<reference>` naming a branch, tag or commit), which is cloned into the user's cache and checked out at the commit the reference names. A package whose dependencies reach the interface crate `hlse` (`sdk/hlse`), directly or through another package, has a module: the engines build it with cargo for `wasm32-unknown-unknown`, offline, and its `main` registers the packages it composes (schedules, runners, controllers, handlers, processors, models, kernels, probes) by calling each one's `register`. A package whose dependencies do not reach it serves what is built in. Only the root package's options are read; a package's own parameters are the arguments of its `register`. The registry crates a module builds with must lie in Cargo's cache beforehand: `cargo fetch --manifest-path "$(hlse sysroot)/Cargo.toml"` fetches what every package of the sysroot builds with.
 
-A package's kernel sources are the files of its `kernels` directory, beside `src`: data the base reads and compiles through the compile cache ([`compile_config`](#compile_config)), never part of the module, so an edit of one changes the kernels compiled from it, not the module.
+A package's kernel sources are the files of its `kernels` directory, beside `src`: data the base reads and compiles through the compile cache ([`builder_config`](#builder_config)), never part of the module, so an edit of one changes the kernels compiled from it, not the module.
 
 The first run of a package's name on a node starts serving it, in the foreground; ending the command (`SIGINT` or `SIGTERM`) stops serving. **Running the command again while that name serves is the deployment's update** ([admin](admin.md#updates)): the command finds the daemon that serves the name, submits the address, and the daemon reads the package, compares it with the current revision and decides how each difference takes effect ([Effects](#effects)). The command prints the update's phases and ends with status 0 once the change converged, or status 1 with the reason; while it runs the change is on trial, and interrupting it rolls the change back. `hlse stats <address>` prints the time series of the deployment the package's name serves.
 
@@ -53,7 +53,7 @@ Some options configure one kind of model: `max_num_batched_tokens`, `scheduler_c
 
 ### Sysroot
 
-An `hlse` executable serves with sources it reads as it serves, which lie in its sysroot, a directory laid out as the repository lays them out: the built-in packages (`packages/builtins`), the packages a deployment composes by path (under `packages/`, the interface crate under `sdk/hlse`), the workspace manifest, lockfile and pinned toolchain, and the compile environment's project (`backends/compile/python`). A checkout of the repository is a sysroot. `hlse sysroot` prints the executable's, which it finds by the first of:
+An `hlse` executable serves with sources it reads as it serves, which lie in its sysroot, a directory laid out as the repository lays them out: the built-in packages (`packages/builtins`), the packages a deployment composes by path (under `packages/`, the interface crate under `sdk/hlse`), the workspace manifest, lockfile and pinned toolchain, and the compile environment's project (`backends/builder/python`). A checkout of the repository is a sysroot. `hlse sysroot` prints the executable's, which it finds by the first of:
 
 1. `HLSE_SYSROOT`, a directory named explicitly.
 2. The live source of a development build: the checkout the executable was compiled in (a Cargo build of `hlse` or the editable install of the development environment).
@@ -178,7 +178,7 @@ The controller packages under `packages/controllers/`:
 
 #### The trial controller
 
-The built-in packages register the trial controller (`packages/controllers/trial`) under `trial` with `trial::Thresholds::default()`, which states no threshold and rolls an epoch update back when it loses a target. A deployment states its thresholds by registering `trial` again in its `main`, which covers the built-in registration; a deployment whose thresholds state no readable bound does not load. A kernel generation's preparation is judged before its trial by the engine's shadow sandbox under [`worker_config.shadow`](#worker_config) ([admin](admin.md#the-shadow-sandbox)).
+The built-in packages register the trial controller (`packages/controllers/trial`) under `trial` with `trial::Thresholds::default()`, which states no threshold and rolls an epoch update back when it loses a target. A deployment states its thresholds by registering `trial` again in its `main`, which covers the built-in registration; a deployment whose thresholds state no readable bound does not load. A kernel generation's preparation is judged before its trial by the engine's colocated sanitizer under [`sanitizer_config`](#sanitizer_config) ([admin](admin.md#the-sanitizer)).
 
 ```rust
 // The deployment's main: roll a trial back once a tenth of its requests failed, or once its
@@ -257,7 +257,7 @@ An update on trial (`generation` or `epoch`) commits by itself once it served fo
 
 ### A deployment's servers
 
-Each node of a deployment runs the daemon (`hlse serve`), the node's state-holding process, and the engine processes it starts from its own image. The daemon serves the deployment's storage on the node itself, the Storage Server ([The Storage Server](architecture.md#the-storage-server)), configured by [`storage_config`](#storage_config); copies between the storage it holds run in its Transfer Server, a child process that holds the CUDA contexts the copies need. Kernels compile in compile jobs ([`compile_config`](#compile_config)), and every engine process builds the deployment's module itself (the daemon executes no package code). No server is shared between deployments, and each GPU belongs to one deployment: before an engine starts, the daemon claims its GPUs in the node's GPU registration file (`hlse-gpus` in the system's temporary directory), and a GPU another deployment holds refuses the start, naming the holder. GPUs are named by their CUDA ordinal on the node, through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows its devices. `hlse storage-server status` and `hlse storage-server list` print the running Storage Server's readiness record and what it holds.
+Each node of a deployment runs the daemon (`hlse serve`), the node's state-holding process, and the engine processes it starts from its own image. The daemon serves the deployment's storage on the node itself, the Storage Server ([The Storage Server](architecture.md#the-storage-server)), configured by [`storage_config`](#storage_config); copies between the storage it holds run in its Transfer Server, a child process that holds the CUDA contexts the copies need. Kernels compile in compile jobs ([`builder_config`](#builder_config)), and every engine process builds the deployment's module itself (the daemon executes no package code). No server is shared between deployments, and each GPU belongs to one deployment: before an engine starts, the daemon claims its GPUs in the node's GPU registration file (`hlse-gpus` in the system's temporary directory), and a GPU another deployment holds refuses the start, naming the holder. GPUs are named by their CUDA ordinal on the node, through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows its devices. `hlse storage-server status` and `hlse storage-server list` print the running Storage Server's readiness record and what it holds.
 
 ### Media component
 
@@ -371,7 +371,7 @@ Effect: `epoch`.
 
 ### `kv_cache_config`
 
-Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`) and `boundary_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Beside the KV cache, every rank of a text model reserves a standing update room from its start, the device memory a kernel generation takes beside the serving graphs (the planning region the rank's load grew to the planning walks of the buckets the runner captures, the runner's region itself being sized for the widest step the deployment's options allow, and room for a second instantiation of every graph) and reserves beside its process the device memory its start's kernel modules, its runners' serving shapes and the constants its deployment package copied from the host took, which a generation of other kernels, graph options or package allocates again beside the serving ones (a generation's storages are lent that room out of the process's reservation until the update ends), so a generation update gives back no KV segment; a generation that needs more than that room and the quota's room beside it is refused before it captures, naming each GPU with the bytes it takes and the bytes its room holds, and the deployment serves on as it was.
+Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`) and `boundary_interval`, `checkpoint_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Beside the KV cache, every rank of a text model reserves a standing update room from its start, the device memory a kernel generation takes beside the serving graphs (the planning region the rank's load grew to the planning walks of the buckets the runner captures, the runner's region itself being sized for the widest step the deployment's options allow, and room for a second instantiation of every graph) and reserves beside its process the device memory its start's kernel modules, its runners' serving shapes and the constants its deployment package copied from the host took, which a generation of other kernels, graph options or package allocates again beside the serving ones (a generation's storages are lent that room out of the process's reservation until the update ends), so a generation update gives back no KV segment; a generation that needs more than that room and the quota's room beside it is refused before it captures, naming each GPU with the bytes it takes and the bytes its room holds, and the deployment serves on as it was.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -388,6 +388,9 @@ Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`) a
 | `prefetch_timeout_base` | `"1s"` | Time a copy of cached blocks may take whatever its size before the scheduler gives it up and computes those tokens (SGLang's `prefetch_timeout_base`) |
 | `prefetch_timeout_per_ki_token` | `"250ms"` | Time such a copy may take beyond the base for every 1024 tokens |
 | `lease` | `"30s"` | How long a prefill replica keeps a handed-off request's KV for the decode replica's import, at most ([Replicas](#replicas)) |
+| `write_protection` | `"always"` | Hardware KV write-protection mode (`epoch`): `"always"` (dual `ImmutableArena`/`MutableArena` with `TableRing` and `Publisher`), `"trial"` (single writable arena in steady state, read-only freeze during update trials), or `"off"` (no KV dual-mapping protection) |
+| `mutable_fraction` | `0.15` | Fraction of device arena virtual space reserved for `MutableArena` under `write_protection = "always"` (`epoch`) |
+| `checkpoint_interval` | `64` | Recurrent-state checkpoint interval in tokens (`step`) |
 
 ### `scheduler_config`
 
@@ -469,20 +472,12 @@ Effect: `generation`: the serving engines capture the new buckets beside the ser
 
 ### `worker_config`
 
-Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process start), `compare_timeout`, `shadow`, `report_period` and `copy_budget`; `epoch` for `standby`, `standby_storage`, `host_threads`, `host_queue_depth` and `device_check`.
+Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process start), `report_period` and `copy_budget`; `epoch` for `standby`, `standby_storage`, `host_threads`, `host_queue_depth` and `device_check`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `watchdog_timeout` | `"150s"` | Time a job may stay in flight on a worker before it is reported stalled, which fails the epoch (an update on trial rolls back); positive |
 | `join_timeout` | `"5m"` | How long the main processes of an epoch spanning several hosts wait for one another as they start |
-| `compare_timeout` | `"5m"` | Time the shadow sandbox is given to compute a generation's probe steps ([admin](admin.md#the-shadow-sandbox)), at least ten seconds; a sandbox that misses it abandons the update |
-| `shadow.strict_tolerance` | `1.6e-2` | Largest relative logit difference from the serving generation within which the sandbox passes a generation outright |
-| `shadow.logit_ceiling` | `0.25` | Largest relative logit difference a generation may show at all; between the two, every bound below must hold |
-| `shadow.js_max` | `8e-3` | Largest Jensen–Shannon divergence, in nats, between the two generations' token distributions at any probe row |
-| `shadow.l1_mean` | `8e-2` | Largest mean L1 distance between the two generations' token distributions over the probe rows |
-| `shadow.top1_dlogp_p95` | `0.25` | Largest 95th percentile change of the log-probability of the serving generation's most likely token |
-| `shadow.near_tie` | `0.5` | Largest log-probability gap, in nats, for a differing choice to count as a near tie (each token among the other side's five most likely, as vLLM's `check_logprobs_close`) |
-| `shadow.operator_tolerance` | `2e-2` | Largest relative difference of any call of a changed function on the same inputs |
 | `report_period` | `"1s"` | How often each main process reports metrics and each scheduler its statistics; positive |
 | `copy_budget` | `"512MiB"` | Bytes, summed over a worker group's ranks, the copies started with one batch may move beside its forward; a larger copy starts alone |
 | `host_threads` | Half the CPUs the process may run on | Threads of a main process's host work: its media pool and condition media conversion |
@@ -491,9 +486,21 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 | `device_check` | `false` | Check every device operation of the epoch's engine processes, from each process's first one on, against the verified device model, and report what was checked and refused ([admin](admin.md#checking-the-device-interface)); a refused operation is counted and serving goes on. Off, the processes run no checker |
 | `standby_storage` | `"auto"` | How a parked standby keeps its graph pools, scratch, expert all-to-all workspaces and NCCL communicators: `resident`; `suspended`, released and restored at promotion; `auto`, resident while every device keeps a tenth of its storage free beside it |
 
-### `compile_config`
+### `sanitizer_config`
 
-The compile cache the engines find and compile their kernels' modules in ([The compile cache](architecture.md#the-compile-cache)). Engines compile while they prepare, before their first serving step, with the compile environment of the executable's [sysroot](#sysroot) ([its README](../backends/compile/python/README.md)), which the engine creates with uv; a host that cannot create it compiles nothing and serves what the roots hold. Effect: `epoch`.
+Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). Runs on demand in an independent non-MPS child process (`hlse engine --sanitizer`), replaying real captured batches from `ReplayBuffer` against pinned Gen 0 `GoldenRef` inside a `0x7FC0_0000`-poisoned `PoisonPool` with matched-sample `B/2 + B/2` self-calibrated Jensen–Shannon gating (`NumericGate`). Effect: `step`.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Whether pre-switch sanitizer verification runs before preparing generations and promoting successor epochs |
+| `timeout` | `"5m"` | Wall-clock deadline for one sanitizer verification pass (waiting for `ReplayBuffer` traffic, replay, and judgement); positive |
+| `memory_limit` | `"2GiB"` | Hard per-GPU device memory limit booked under `Item::Sanitizer` outside the serving quota; positive |
+| `replay_tokens` | `8192` | Maximum total prompt and decode tokens selected from `ReplayBuffer` per sanitizer pass; positive |
+| `tolerance` | `2.0` | Self-calibrated JSD gate multiplier (`d_max <= tolerance * max(eps_nat_max, 1e-4)` and `d_mean <= tolerance * max(eps_nat_mean, 1e-4)`); finite and positive |
+
+### `builder_config`
+
+The compile cache the engines find and compile their kernels' modules in ([The compile cache](architecture.md#the-compile-cache)). Engines compile while they prepare, before their first serving step, with the compile environment of the executable's [sysroot](#sysroot) ([its README](../backends/builder/python/README.md)), which the engine creates with uv; a host that cannot create it compiles nothing and serves what the roots hold. Effect: `epoch`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -502,13 +509,14 @@ The compile cache the engines find and compile their kernels' modules in ([The c
 | `max_jobs` | `4` | Compile jobs the host runs at once, and the compiler processes each job runs |
 | `host_reserve` | `"8GiB"` | Host memory compile jobs leave free: a job starts only when available memory less this holds its toolchain's `peak_memory` |
 | `peak_memory` | `{ triton = "8GiB", cute_dsl = "10GiB", cuda = "8GiB" }` | Host memory one job of each toolchain reserves, and the most its processes may hold before it is killed |
+| `timeout` | `"5m"` | Wall-clock deadline enforced on each build job and on module compilation during sanitizer verification |
 
 To ship precompiled kernels for hosts of the same GPU model, start the deployment once on a host with the target GPU and compile environment, distribute its `writable_root` (with its `toolchain` record, and without its `.keys` directory: a read-only root is verified by its content), and name it in `read_only_roots`:
 
 ```toml
 [package.metadata.hlse]
 model = "Qwen/Qwen3-8B"
-compile_config = { read_only_roots = ["/opt/hlse/modules"] }
+builder_config = { read_only_roots = ["/opt/hlse/modules"] }
 ```
 
 ### `profiling_config`

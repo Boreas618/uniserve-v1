@@ -741,7 +741,7 @@ fn named_source(args: &ExchangeArgs) -> (crate::dispatch::Named, Vec<(String, co
     match Kind::of(args.attention) {
         Kind::Alltoall => (
             crate::dispatch::Named {
-                kind: compile::Kind::Nvcc,
+                kind: builder::Kind::Nvcc,
                 module: "build".to_owned(),
                 kernel: None,
                 files: vec![
@@ -761,7 +761,7 @@ fn named_source(args: &ExchangeArgs) -> (crate::dispatch::Named, Vec<(String, co
         ),
         Kind::DeepEp => (
             crate::dispatch::Named {
-                kind: compile::Kind::Nvcc,
+                kind: builder::Kind::Nvcc,
                 module: "build".to_owned(),
                 kernel: None,
                 files: vec![

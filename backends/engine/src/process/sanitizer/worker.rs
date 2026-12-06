@@ -1,0 +1,3898 @@
+//! The colocated sanitizer worker process (`hlse engine --sanitizer`, converged to
+//! `--sanitizer` in Stage 2).
+//!
+//! Key architectural invariants:
+//! - Independent non-MPS child process with zero-copy read-only shared `WeightStore`.
+//! - Every GPU allocation and measured NVML footprint is booked authoritatively in Storage
+//!   Server's `DeviceStorage` (`Item::Sanitizer`, enforced against `OutsideBound` via
+//!   `sanitizer_config.memory_limit` and whole-GPU `DeviceBound`; zero headroom, zero floor,
+//!   zero estimation).
+//! - Consumes ONLY real captured traffic batches from `ReplayBuffer` (`ReplayBatch` ->
+//!   [`CalibratedPlan`]: prefix reconstruction, captured step, `D = 4` teacher-forced follow-up
+//!   decode, and matched-sample `B/2 + B/2` half-batch self-calibration).
+//! - Keeps Gen 0 [`GoldenRef`] permanently pinned for the life of the epoch (never overwritten on
+//!   intermediate generation commits; intermediate candidate modules are released via
+//!   `release_unused()`; weight/format epoch changes rebuild `GoldenRef`).
+//! - Fills `PoisonPool` with `0x7FC0_0000` NaN before every replay (never zero-fill) and checks
+//!   all bystander guard blocks byte-for-byte after every candidate replay.
+//! - Evaluates matched-sample `B/2` self-calibrated [`evaluate_gate`]; demotes per-operator
+//!   `compare_operators` strictly to post-rejection offline diagnostics.
+//! - Performs orderly userspace teardown on `Shutdown` (stream sync -> drop runners/caches ->
+//!   parallel `member.release()` + `ncclCommDestroy` -> drop `WeightStore` -> `reclaim::flush()`
+//!   -> release outside-quota ledger -> `PrimaryContext::reset_all()` -> clean `Ok(())` exit;
+//!   never calls `libc::_exit(0)` on normal shutdown).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{Scope, ScopedJoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use half::{bf16, f16};
+use platform::{DeviceId, PinnedBuffer, Stream};
+use proto::config::GraphOptions;
+use serde::{Deserialize, Serialize};
+use tensor::{DType, Tensor};
+
+use crate::memory::allocation::Storage;
+use crate::memory::client::StorageClient;
+use crate::memory::pool::KvCacheMemory;
+use crate::memory::tables::BlockTables;
+use crate::memory::weights::WeightStore;
+use crate::package::PackageModel;
+use crate::parallel::Rendezvous;
+use crate::process::binding::Target;
+use crate::process::generation::same_modules;
+use crate::process::ranks::{
+    Backing, Keys, Loaded, Meeting, ModelRunner, load_model_weights, load_ranks,
+    open_sanitizer_ranks, sanitizer_fixed_bytes, sanitizer_region_bytes,
+};
+use crate::runner::buckets::{Bucket, Buckets};
+use crate::runner::step::StepRunner;
+use crate::runner::{Forward, Runner as _};
+
+use super::group::{Leader, Lost, Member, Peers};
+use super::numeric_gate::{
+    CalibrationBaseline, GateMetrics, GateTally, OperatorCheck, Verdict, agreement, evaluate_gate,
+};
+use super::poison::{
+    POISON_WORD, PoisonLayout, PoisonTampering, build_poison_layout, poison_tables,
+    verify_poison_slice,
+};
+use super::progress::{Progress, Watch};
+use super::published::{Identity, Publisher};
+use super::replay::{
+    CalibratedPlan, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs, batch_digest,
+    candidate_buckets, select_fitting_batch,
+};
+use super::{
+    Role, SanitizerFrame, SanitizerRequest, SanitizerSpec, Succession, VerifyOutcome, read_frame,
+    write_frame,
+};
+
+/// Hardware VMM granularity for sanitizer device allocations (2 MiB).
+const SANITIZER_VMM_GRANULARITY: usize = 2 * 1024 * 1024;
+
+type CublasLtCreateFn = unsafe extern "C" fn(*mut *mut std::ffi::c_void) -> i32;
+type CublasLtDestroyFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+
+/// Queries this process's exact GPU storage on `device` via NVML.
+pub(crate) fn measure_nvml(device: DeviceId, phase: &str) -> Result<Option<u64>> {
+    let nvml = match platform::Nvml::init() {
+        Ok(nvml) => nvml,
+        Err(_) => return Ok(None),
+    };
+    match nvml.process_storage(device) {
+        Ok(measured) => Ok(Some(measured)),
+        Err(platform::Error::ProcessNotFound { .. }) => Ok(None),
+        Err(error) => Err(anyhow!(
+            "measuring sanitizer GPU storage on {device} after `{phase}`: {error}"
+        )),
+    }
+}
+
+/// Authoritatively reserves `bytes` of outside-quota `Item::Sanitizer` storage on `device` in
+/// Storage Server's `DeviceStorage` (enforcing `sanitizer_config.memory_limit` via `OutsideBound`
+/// and whole-GPU room via `DeviceBound`).
+pub(crate) fn reserve_outside(
+    client: Option<&StorageClient>,
+    device: DeviceId,
+    bytes: u64,
+    limit: u64,
+) -> Result<()> {
+    if let Some(client) = client {
+        client.reserve_sanitizer(device, bytes, limit)?;
+    }
+    Ok(())
+}
+
+/// Measures exact NVML process storage on `device` (if NVML reports this process) and settles it
+/// into Storage Server's `DeviceStorage` (`Item::Sanitizer`).
+pub(crate) fn settle_nvml_outside(
+    client: Option<&StorageClient>,
+    device: DeviceId,
+    phase: &str,
+    limit: u64,
+) -> Result<Option<u64>> {
+    let Some(measured) = measure_nvml(device, phase)? else {
+        return Ok(None);
+    };
+    reserve_outside(client, device, measured, limit)?;
+    Ok(Some(measured))
+}
+
+/// Keeps per-device cuBLASLt handles initialized before `PoisonPool` sizing so
+/// `settle_nvml_outside` observes the exact post-cuBLASLt NVML baseline (eliminating first-run
+/// `PoisonPool` overshoot and reclaim-and-retry) and native GEMM kernels hit an already-loaded
+/// cuBLASLt context on step 1.
+struct CublasLtWarmup {
+    lib: usize,
+    destroy: Option<CublasLtDestroyFn>,
+    handles: Vec<(DeviceId, usize)>,
+}
+
+impl CublasLtWarmup {
+    /// Dynamically opens `libcublasLt` and creates one handle per `device` in parallel across
+    /// threads (overlapping with `load_ranks`). Non-fatal if `libcublasLt` is absent (CPU-only
+    /// tests) or if a device fails to initialize (the hard-limit reclaim-and-retry loop remains
+    /// active as safety net).
+    fn spawn(devices: Vec<DeviceId>) -> Option<std::thread::JoinHandle<Option<Self>>> {
+        if devices.is_empty() {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("sanitizer-cublaslt-warmup".to_owned())
+            .spawn(move || Self::init(&devices))
+            .ok()
+    }
+
+    fn init(devices: &[DeviceId]) -> Option<Self> {
+        let began = Instant::now();
+        let mut lib: *mut std::ffi::c_void = std::ptr::null_mut();
+        for soname in [
+            c"libcublasLt.so.13",
+            c"libcublasLt.so.12",
+            c"libcublasLt.so",
+        ] {
+            // SAFETY: `soname` is a static NUL-terminated C string; `RTLD_LAZY | RTLD_LOCAL`
+            // opens the vendor shared library without polluting global symbol resolution.
+            lib = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            if !lib.is_null() {
+                break;
+            }
+        }
+        if lib.is_null() {
+            return None;
+        }
+        // SAFETY: `lib` is a valid `dlopen` handle and the symbol name is a static C string.
+        let create_ptr = unsafe { libc::dlsym(lib, c"cublasLtCreate".as_ptr()) };
+        // SAFETY: `lib` is a valid `dlopen` handle and the symbol name is a static C string.
+        let destroy_ptr = unsafe { libc::dlsym(lib, c"cublasLtDestroy".as_ptr()) };
+        if create_ptr.is_null() {
+            // SAFETY: `lib` was returned by `dlopen` above and no handles were created.
+            unsafe { libc::dlclose(lib) };
+            return None;
+        }
+        // SAFETY: `cublasLtCreate` has C signature `int (*)(void**)`.
+        let create =
+            unsafe { std::mem::transmute::<*mut std::ffi::c_void, CublasLtCreateFn>(create_ptr) };
+        let destroy = (!destroy_ptr.is_null()).then(|| {
+            // SAFETY: `cublasLtDestroy` has C signature `int (*)(void*)`.
+            unsafe { std::mem::transmute::<*mut std::ffi::c_void, CublasLtDestroyFn>(destroy_ptr) }
+        });
+
+        let handles: Vec<(DeviceId, usize)> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = devices
+                .iter()
+                .map(|&device| {
+                    std::thread::Builder::new()
+                        .name(format!("sanitizer-cublaslt-{}", device.0))
+                        .spawn_scoped(scope, move || -> Option<(DeviceId, usize)> {
+                            let _guard = platform::DeviceGuard::new(device).ok()?;
+                            let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+                            // SAFETY: `_guard` binds `device`'s primary CUDA context on this
+                            // thread; `cublasLtCreate` writes the created handle to `handle`.
+                            let status = unsafe { create(&mut handle) };
+                            if status == 0 && !handle.is_null() {
+                                Some((device, handle as usize))
+                            } else {
+                                tracing::info!(
+                                    device = device.0,
+                                    status,
+                                    "sanitizer cuBLASLt pre-init returned non-zero status; \
+                                     deferring to first forward"
+                                );
+                                None
+                            }
+                        })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                if let Ok(handle) = job
+                    && let Ok(Some(pair)) = handle.join()
+                {
+                    out.push(pair);
+                }
+            }
+            out
+        });
+
+        tracing::info!(
+            devices = handles.len(),
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "sanitizer pre-initialized cuBLASLt handles in parallel across devices"
+        );
+        Some(Self {
+            lib: lib as usize,
+            destroy,
+            handles,
+        })
+    }
+
+    /// Destroys all pre-initialized cuBLASLt handles in userspace before `PrimaryContext::reset_all`.
+    fn shutdown(mut self, poisoned: bool) {
+        if !poisoned && let Some(destroy) = self.destroy {
+            for (device, raw) in self.handles.drain(..) {
+                if let Ok(_guard) = platform::DeviceGuard::new(device) {
+                    // SAFETY: `raw` is a live `cublasLtHandle_t` created on `device` while its
+                    // primary context is still active.
+                    let _ = unsafe { destroy(raw as *mut std::ffi::c_void) };
+                }
+            }
+        } else {
+            self.handles.clear();
+        }
+        if !poisoned && self.lib != 0 {
+            // SAFETY: `self.lib` was opened by `dlopen` in `Self::init` and all handles from it
+            // have been destroyed above.
+            unsafe { libc::dlclose(self.lib as *mut std::ffi::c_void) };
+            self.lib = 0;
+        }
+    }
+}
+
+/// Reusable page-locked host readback buffer for one sanitizer rank so every replay step issues a
+/// single async DMA batch (`chosen`, `logits`, `future`, `lengths`) behind its forward without
+/// pageable-memory staging stalls or per-step heap page faults.
+struct PinnedReadback {
+    device: DeviceId,
+    buffer: Option<Arc<PinnedBuffer>>,
+}
+
+impl PinnedReadback {
+    fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            buffer: None,
+        }
+    }
+
+    /// Returns a page-locked buffer holding at least `bytes`, growing geometrically on demand.
+    fn ensure(&mut self, bytes: usize) -> crate::error::Result<Arc<PinnedBuffer>> {
+        let needed = bytes.max(4096);
+        if let Some(buffer) = &self.buffer
+            && buffer.len() >= needed
+        {
+            return Ok(Arc::clone(buffer));
+        }
+        let alloc = needed.next_power_of_two();
+        let buffer = Arc::new(PinnedBuffer::new(self.device, alloc)?);
+        self.buffer = Some(Arc::clone(&buffer));
+        Ok(buffer)
+    }
+}
+
+/// One rank of pinned Gen 0 `GoldenRef` inside the sanitizer worker.
+///
+/// `GoldenRank` holds the epoch's initial trusted Gen 0 model, runner, kernels, keys, and
+/// `PoisonPool` arena. Intermediate generation commits NEVER overwrite `GoldenRank`.
+struct GoldenRank {
+    model_runner: ModelRunner,
+    device: DeviceId,
+    stream: Stream,
+    client: Option<Arc<StorageClient>>,
+    store: Arc<WeightStore>,
+    cache: Arc<Mutex<KvCacheMemory>>,
+    tables: BlockTables,
+    poison_layout: PoisonLayout,
+    /// Exact-sized activation region for `GoldenRef`'s runner (zero headroom).
+    region: Arc<Storage>,
+    region_bytes: usize,
+    /// Pinned Gen 0 model, runner, kernels, launch keys, and weight load order.
+    model: Arc<PackageModel>,
+    runner: StepRunner,
+    kernels: Arc<ops::Generation>,
+    keys: Keys,
+    golden_weights: Vec<(nn::WeightKey, bool)>,
+    /// Whether the offline diagnostic difference kernels have been compiled for this rank.
+    differences: bool,
+    watch: Arc<Watch>,
+    /// Reusable page-locked host staging for batched async replay step readback.
+    readback: PinnedReadback,
+    /// Cached `GoldenRef` full-batch outputs on the active `CalibratedPlan`; `None` on ranks that
+    /// compute no logits (non-final pipeline stages or dedicated expert ranks).
+    golden_outputs: Option<SuiteOutputs>,
+    /// Bystander `PoisonPool` verification result from the winning `golden_full` pass, preserved
+    /// so cross-epoch succession can reuse `golden_outputs` without dropping poison checks.
+    golden_poison: Option<PoisonTampering>,
+}
+
+/// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
+/// failed with a poisoned context even when an earlier rank failed cleanly.
+pub(super) fn collect_rank_results<T>(
+    results: Vec<std::result::Result<T, Failure>>,
+) -> std::result::Result<Vec<T>, Failure> {
+    let mut values = Vec::with_capacity(results.len());
+    let mut first_failure: Option<Failure> = None;
+    for outcome in results {
+        match outcome {
+            Ok(value) => values.push(value),
+            Err(failure) => match &mut first_failure {
+                None => first_failure = Some(failure),
+                Some(existing) if !existing.poisoned && failure.poisoned => {
+                    *existing = failure;
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    match first_failure {
+        Some(failure) => Err(failure),
+        None => Ok(values),
+    }
+}
+
+/// Opens, profiles, compiles, and loads a candidate of another model on one rank against pinned
+/// Gen 0 `GoldenRef`, booking exact activation memory in Storage Server `DeviceStorage`
+/// (`Item::Sanitizer`, zero headroom, zero pre-allocated diagnostic comparison region).
+fn remodel_rank(
+    compiler: &crate::modules::kernels::Compiler,
+    buckets: &[Bucket],
+    (rank, index): (&GoldenRank, usize),
+    generation: u64,
+    (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    memory_limit: u64,
+) -> std::result::Result<Candidate, Failure> {
+    let began = Instant::now();
+    let target = target(&rank.model_runner, stated);
+    let aimed = rank
+        .model_runner
+        .aimed(&target)
+        .map_err(|error| Failure::clean(format!("aiming the sanitizer rank: {error:#}")))?;
+    let experts = aimed.experts();
+
+    rank.watch.phase("opening candidate model");
+    let opened = open_candidate(compiler, rank, (&aimed, &experts), generation, sources)?;
+    let order = rank
+        .store
+        .finish()
+        .map_err(|error| Failure::poisoned(format!("recording candidate weights: {error}")))?;
+    let opened_at = began.elapsed();
+
+    let unserved =
+        Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
+    let width = stated.num_draft_tokens.saturating_add(1);
+    rank.watch.phase("profiling candidate model");
+    let profile = rank
+        .runner
+        .profile_shadow_model(&opened.model, &unserved, buckets, width)
+        .map_err(|error| Failure::clean(format!("profiling candidate model: {error}")))?;
+    let mut keys = profile.keys.clone();
+    keys.extend(opened.keys);
+    let profiled_at = began.elapsed();
+
+    let wanted = crate::modules::kernels::module_keys(&keys)
+        .map_err(|error| Failure::clean(format!("reading candidate keys: {error:#}")))?;
+    let missing: BTreeSet<builder::Key> = wanted
+        .iter()
+        .filter(|key| rank.kernels.module(key).is_none())
+        .filter(|key| !opened.modules.iter().any(|(loaded, _)| loaded == *key))
+        .cloned()
+        .collect();
+    rank.watch.phase("compiling and loading candidate modules");
+    let mut loaded = compile_and_load(compiler, rank.device, &missing)?;
+    loaded.extend(opened.modules);
+    let compiled_at = began.elapsed();
+
+    let unreached: Vec<builder::Key> = rank
+        .kernels
+        .module_keys()
+        .filter(|key| !wanted.contains(*key))
+        .cloned()
+        .collect();
+    let kernels = Arc::new(
+        rank.kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources))
+            .without_modules(&unreached)
+            .with_modules(loaded),
+    );
+
+    // Exact activation region allocation (zero headroom): reuse `GoldenRank`'s region when the
+    // candidate's profiled peak fits; otherwise book exact VMM-rounded peak in `DeviceStorage`.
+    let peak = (profile.peak as usize).max(1);
+    let client = rank.client.as_deref();
+    let mut prior_outside: Option<u64> = None;
+    let (range, region) = match peak <= rank.region_bytes {
+        true => (None, None),
+        false => {
+            let bytes = peak.next_multiple_of(SANITIZER_VMM_GRANULARITY);
+            let base = match client {
+                Some(client) => client
+                    .sanitizer_usage(rank.device)
+                    .map_err(|error| Failure::clean(format!("{error:#}")))?,
+                None => 0,
+            };
+            let next = base
+                .checked_add(bytes as u64)
+                .ok_or_else(|| Failure::clean("sanitizer activation reservation overflow"))?;
+            reserve_outside(client, rank.device, next, memory_limit)
+                .map_err(|error| Failure::clean(format!("{error:#}")))?;
+            prior_outside = Some(base);
+            let region = Storage::linear(rank.device, bytes).map_err(|error| {
+                let _ = reserve_outside(client, rank.device, base, memory_limit);
+                Failure::poisoned(format!("allocating candidate activation region: {error}"))
+            })?;
+            (Some(region.lease()), Some((region, bytes)))
+        }
+    };
+    rank.watch.phase("opening candidate runner");
+    let runner = rank
+        .runner
+        .remodel_shadow(
+            &opened.model,
+            Arc::clone(&kernels),
+            (range, profile.inputs.max(1)),
+            &profile.profiles,
+            width,
+        )
+        .map_err(|error| {
+            if let Some(base) = prior_outside {
+                let _ = reserve_outside(client, rank.device, base, memory_limit);
+            }
+            Failure::poisoned(format!("opening candidate runner: {error}"))
+        })?;
+    let _ = settle_nvml_outside(client, rank.device, "remodel_candidate", memory_limit)
+        .map_err(|error| Failure::clean(format!("{error:#}")))?;
+
+    tracing::info!(
+        generation,
+        rank = index,
+        opens = opened.opens,
+        profiled_buckets = buckets.len(),
+        open_ms = opened_at.as_millis() as u64,
+        profile_ms = (profiled_at - opened_at).as_millis() as u64,
+        compile_ms = (compiled_at - profiled_at).as_millis() as u64,
+        runner_ms = (began.elapsed() - compiled_at).as_millis() as u64,
+        "sanitizer rank opened, profiled, and compiled candidate"
+    );
+
+    let changed = changed_paths(&rank.keys, &keys);
+    Ok(Candidate {
+        kernels,
+        changed,
+        replacement: Some((opened.model, *runner, region, order)),
+        opens: opened.opens,
+    })
+}
+
+struct Opened {
+    model: Arc<PackageModel>,
+    keys: Keys,
+    modules: Vec<(builder::Key, Arc<ops::Image>)>,
+    opens: u64,
+}
+
+fn open_candidate(
+    compiler: &crate::modules::kernels::Compiler,
+    rank: &GoldenRank,
+    (aimed, experts): (&ModelRunner, &nn::family::ExpertOrder),
+    generation: u64,
+    sources: &Arc<ops::compute::Sources>,
+) -> std::result::Result<Opened, Failure> {
+    let keyed = Arc::new(
+        rank.kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources)),
+    );
+    let opened = load_model_weights(aimed, rank.store.as_ref(), experts, (rank.device, &keyed));
+    let error = match opened {
+        Ok((model, keys)) => {
+            return Ok(Opened {
+                model,
+                keys,
+                modules: Vec::new(),
+                opens: 1,
+            });
+        }
+        Err(error) if crate::modules::kernels::missing_module(&error) => error,
+        Err(error) => {
+            return Err(Failure::poisoned(format!(
+                "opening candidate model: {error:#}"
+            )));
+        }
+    };
+    tracing::info!(
+        generation,
+        %error,
+        "candidate open launches a kernel absent from GoldenRef: reading keys over meta weights"
+    );
+    rank.store.abandon();
+
+    let opening = ops::Context::meta(None);
+    opening.set_kernels(Arc::new(
+        crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)),
+    ));
+    opening.record_launches();
+    {
+        let _guard = opening.enter();
+        aimed.load_text(&nn::MetaWeights::new(), experts)
+    }
+    .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
+    let open_keys: Keys = opening
+        .take_launches()
+        .into_iter()
+        .map(|(operator, key, ..)| (operator, key))
+        .collect();
+    let missing: BTreeSet<builder::Key> = crate::modules::kernels::module_keys(&open_keys)
+        .map_err(|error| Failure::clean(format!("reading candidate open keys: {error:#}")))?
+        .into_iter()
+        .filter(|key| keyed.module(key).is_none())
+        .collect();
+    let modules = compile_and_load(compiler, rank.device, &missing)?;
+    let keyed = Arc::new(keyed.next(generation).with_modules(modules.clone()));
+    let (model, keys) =
+        load_model_weights(aimed, rank.store.as_ref(), experts, (rank.device, &keyed))
+            .map_err(|error| Failure::poisoned(format!("opening candidate model: {error:#}")))?;
+    Ok(Opened {
+        model,
+        keys: keys.into_iter().chain(open_keys).collect(),
+        modules,
+        opens: 3,
+    })
+}
+
+type Replacement = (
+    Arc<PackageModel>,
+    StepRunner,
+    Option<(Arc<Storage>, usize)>,
+    Vec<(nn::WeightKey, bool)>,
+);
+
+struct Candidate {
+    kernels: Arc<ops::Generation>,
+    changed: Vec<String>,
+    replacement: Option<Replacement>,
+    opens: u64,
+}
+
+struct Staged {
+    generation: u64,
+    candidates: Vec<Candidate>,
+    outputs: Vec<Option<SuiteOutputs>>,
+    worst: Option<(usize, f64)>,
+}
+
+struct Build {
+    candidates: Vec<Candidate>,
+}
+
+type RankCompared = std::result::Result<(usize, f64, Option<String>), String>;
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Built {
+    failure: Option<Stated>,
+    changed: bool,
+    opens: u64,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Decided {
+    changed: bool,
+    opens: u64,
+}
+
+impl Built {
+    fn decide(parts: Vec<Self>) -> std::result::Result<Decided, Stated> {
+        if let Some(failure) = first_failure(parts.iter().map(|part| part.failure.clone())) {
+            return Err(failure);
+        }
+        Ok(Decided {
+            changed: parts.iter().any(|part| part.changed),
+            opens: parts.iter().map(|part| part.opens).sum(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub(super) reason: String,
+    pub(super) poisoned: bool,
+    pub(super) agreed: bool,
+}
+
+impl Failure {
+    pub(super) fn clean(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            poisoned: false,
+            agreed: false,
+        }
+    }
+
+    pub(super) fn poisoned(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            poisoned: true,
+            agreed: false,
+        }
+    }
+}
+
+type Stated = (String, bool);
+
+fn first_failure(parts: impl IntoIterator<Item = Option<Stated>>) -> Option<Stated> {
+    parts
+        .into_iter()
+        .flatten()
+        .reduce(|first, next| match (first.1, next.1) {
+            (false, true) => next,
+            _ => first,
+        })
+}
+
+/// Entry point of the independent non-MPS sanitizer child process.
+///
+/// Loads pinned Gen 0 `GoldenRef` over zero-copy read-only shared weights, runs the selected real
+/// `ReplayBatch` (plus matched-sample `B/2 + B/2` self-calibration), serves `Verify` / `Commit` /
+/// `Discard` / `Succeed` requests, and performs orderly userspace teardown on `Shutdown` (zero
+/// `libc::_exit(0)` stalls).
+pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
+    // SAFETY: the parent engine created the sealed memfd exclusively for this process.
+    let mut spec_file = unsafe { std::fs::File::from_raw_fd(spec) };
+    let mut encoded = Vec::new();
+    spec_file
+        .read_to_end(&mut encoded)
+        .context("reading the sanitizer specification")?;
+    drop(spec_file);
+    let spec: SanitizerSpec =
+        service::msgpack::decode(&encoded).context("decoding the sanitizer specification")?;
+
+    let began = Instant::now();
+    let progress = Arc::new(Progress::default());
+    let join = spec.launch.engine_config.worker.join_timeout;
+    let (engine, peers) = match (&spec.role, ipc) {
+        (
+            Role::Member {
+                instance,
+                link,
+                first_rank,
+                ..
+            },
+            None,
+        ) => {
+            let lost: Lost = Arc::new(move |reason: String| {
+                tracing::error!(reason, "sanitizer member lost its leader link unexpectedly");
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            });
+            let (member, requests) = Member::connect(
+                link,
+                (*instance, *first_rank, &spec.launch.host),
+                Instant::now() + join,
+                &progress,
+                &lost,
+            )?;
+            let engine = Engine {
+                frames: None,
+                requests,
+            };
+            (engine, Peers::Member(member))
+        }
+        (Role::Member { .. }, Some(_)) => bail!("a sanitizer member speaks with its leader alone"),
+        (_, None) => bail!("the sanitizer leader requires its engine IPC socket"),
+        (role, Some(ipc)) => {
+            // SAFETY: sets FD_CLOEXEC on this process's own IPC descriptor.
+            unsafe { libc::fcntl(ipc, libc::F_SETFD, libc::FD_CLOEXEC) };
+            // SAFETY: the parent engine created the socketpair exclusively for this process.
+            let frames = Frames::new(unsafe { UnixStream::from_raw_fd(ipc) });
+            let leader: Arc<OnceLock<Arc<Leader>>> = Arc::default();
+            let requests = listen(&frames, &progress, &leader)?;
+            let peers = match role {
+                Role::Leader {
+                    instance,
+                    members,
+                    link,
+                    ..
+                } => {
+                    let lost: Lost = {
+                        let frames = frames.clone();
+                        Arc::new(move |reason: String| {
+                            let _ = frames.send(&SanitizerFrame::Failed {
+                                reason,
+                                poisoned: true,
+                            });
+                            let _ = std::io::stderr().flush();
+                            std::process::exit(1);
+                        })
+                    };
+                    // SAFETY: listener fd inherited exclusively by this leader process.
+                    let listener = unsafe { TcpListener::from_raw_fd(*link) };
+                    let accepted = Leader::accept(
+                        &listener,
+                        (*members, *instance),
+                        Instant::now() + join,
+                        &lost,
+                    );
+                    let accepted = match accepted {
+                        Ok(accepted) => Arc::new(accepted),
+                        Err(error) => {
+                            let _ = frames.send(&SanitizerFrame::Failed {
+                                reason: format!("{error:#}"),
+                                poisoned: true,
+                            });
+                            return Err(error);
+                        }
+                    };
+                    let _ = leader.set(Arc::clone(&accepted));
+                    Peers::Leader(accepted)
+                }
+                _ => Peers::Alone,
+            };
+            let engine = Engine {
+                frames: Some(frames),
+                requests,
+            };
+            (engine, peers)
+        }
+    };
+
+    let mut session = match Session::load(&spec, &progress, &peers) {
+        Ok(session) => session,
+        Err(error) => {
+            engine.fail(&peers, &format!("{error:#}"));
+            return Err(error);
+        }
+    };
+    crate::process::state_shared_memory();
+    let ranks = peers
+        .agree(session.ranks.len(), |parts| {
+            parts.into_iter().sum::<usize>()
+        })
+        .map_err(|failure| anyhow!(failure.reason))?;
+    engine.send(&SanitizerFrame::Loaded {
+        init_ms: began.elapsed().as_millis() as u64,
+        ranks,
+    })?;
+
+    // `Session::load` already executed pinned Gen 0 `golden_full` with `PoisonPool` verification
+    // and exact NVML enforcement; matched-sample `B/2 + B/2` self-calibration runs lazily only
+    // when a candidate or cross-epoch comparison observes non-zero divergence or a layout change.
+    peers
+        .agree((), drop)
+        .map_err(|failure| anyhow!(failure.reason))?;
+    engine.send(&SanitizerFrame::Ready {
+        suite_ms: session.golden_full_elapsed.as_millis() as u64,
+    })?;
+
+    loop {
+        let Ok(request) = engine.requests.recv() else {
+            // Engine closed its end cleanly: perform orderly userspace teardown before exit.
+            if let Peers::Leader(leader) = &peers {
+                let _ = leader.relay(SanitizerRequest::Shutdown);
+            }
+            session.teardown(false);
+            let _ = std::io::stderr().flush();
+            return Ok(());
+        };
+        // Relay every collective request (including Shutdown!) to cross-host members in order.
+        if let Peers::Leader(leader) = &peers
+            && matches!(
+                request,
+                SanitizerRequest::Verify { .. }
+                    | SanitizerRequest::Commit { .. }
+                    | SanitizerRequest::Discard { .. }
+                    | SanitizerRequest::Succeed { .. }
+                    | SanitizerRequest::PublishReference
+                    | SanitizerRequest::Shutdown
+            )
+            && let Err(error) = leader.relay(request.clone())
+        {
+            if matches!(request, SanitizerRequest::Shutdown) {
+                session.teardown(false);
+                let _ = std::io::stderr().flush();
+                return Ok(());
+            }
+            engine.fail(
+                &peers,
+                &format!("relaying a request to the sanitizer's members: {error:#}"),
+            );
+            session.teardown(true);
+            return Err(error);
+        }
+
+        let outcome = match request {
+            SanitizerRequest::Diagnose => continue,
+            SanitizerRequest::Verify {
+                generation,
+                stated,
+                golden,
+                tolerance,
+                inter_step_pause_ms,
+            } => session
+                .verify(
+                    generation,
+                    (&stated, &golden),
+                    tolerance,
+                    Duration::from_millis(inter_step_pause_ms),
+                    (&peers, &engine),
+                )
+                .map(|outcome| SanitizerFrame::Verified(Box::new(outcome))),
+            SanitizerRequest::Commit { generation } => session
+                .commit(generation, &peers)
+                .map(|()| SanitizerFrame::Ack),
+            SanitizerRequest::Succeed {
+                predecessor,
+                tolerance,
+            } => session
+                .succeed(predecessor, tolerance, &peers)
+                .map(|succession| SanitizerFrame::Succeeded(Box::new(succession))),
+            SanitizerRequest::PublishReference => {
+                session.publish();
+                peers.agree((), drop).map(|()| SanitizerFrame::Ack)
+            }
+            SanitizerRequest::Discard { generation } => session
+                .discard(generation, &peers)
+                .map(|()| SanitizerFrame::Ack),
+            SanitizerRequest::Shutdown => {
+                // Orderly userspace teardown: destroys runners, caches, NCCL/NVLS communicators,
+                // flushes deferred VMM unmaps, releases outside-quota ledger, and resets primary
+                // contexts cleanly in userspace so live serving suffers zero `_exit(0)` stall.
+                session.teardown(false);
+                let _ = engine.send(&SanitizerFrame::Ack);
+                let _ = std::io::stderr().flush();
+                return Ok(());
+            }
+        };
+        match outcome {
+            Ok(frame) => {
+                engine.send(&frame)?;
+            }
+            Err(failure) if failure.agreed && !peers.speaks() => {}
+            Err(failure) => {
+                let poisoned = failure.poisoned || (peers.spans_hosts() && !failure.agreed);
+                match peers.speaks() {
+                    true => {
+                        let _ = engine.send(&SanitizerFrame::Failed {
+                            reason: failure.reason,
+                            poisoned,
+                        });
+                    }
+                    false => engine.fail(&peers, &failure.reason),
+                }
+                if poisoned {
+                    session.teardown(true);
+                    let _ = std::io::stderr().flush();
+                    return Err(anyhow!("sanitizer exited after a poisoned failure"));
+                }
+            }
+        }
+    }
+}
+
+struct Engine {
+    frames: Option<Frames>,
+    requests: std::sync::mpsc::Receiver<SanitizerRequest>,
+}
+
+impl Engine {
+    fn send(&self, frame: &SanitizerFrame) -> Result<()> {
+        match &self.frames {
+            Some(frames) => frames.send(frame),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&self, peers: &Peers, reason: &str) {
+        match peers {
+            Peers::Member(member) => member.failed(reason),
+            Peers::Alone | Peers::Leader(_) => {
+                let _ = self.send(&SanitizerFrame::Failed {
+                    reason: reason.to_owned(),
+                    poisoned: true,
+                });
+            }
+        }
+    }
+}
+
+fn listen(
+    frames: &Frames,
+    progress: &Arc<Progress>,
+    leader: &Arc<OnceLock<Arc<Leader>>>,
+) -> Result<std::sync::mpsc::Receiver<SanitizerRequest>> {
+    let mut reader = frames.reader()?;
+    let (frames, progress, leader) = (frames.clone(), Arc::clone(progress), Arc::clone(leader));
+    let (sender, requests) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("sanitizer-requests".to_owned())
+        .spawn(move || {
+            loop {
+                match read_frame::<SanitizerRequest>(&mut reader) {
+                    Ok(SanitizerRequest::Diagnose) => {
+                        let mut standings = progress.report();
+                        let silent = match leader.get() {
+                            Some(leader) => {
+                                let (members, silent) = leader.diagnose();
+                                standings.extend(members);
+                                silent
+                            }
+                            None => Vec::new(),
+                        };
+                        let report = SanitizerFrame::Diagnosis { standings, silent };
+                        if frames.send(&report).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(request) => {
+                        let shutting_down = matches!(request, SanitizerRequest::Shutdown);
+                        if sender.send(request).is_err() || shutting_down {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .context("starting the sanitizer's request reader")?;
+    Ok(requests)
+}
+
+#[derive(Clone)]
+struct Frames(Arc<Mutex<UnixStream>>);
+
+impl Frames {
+    fn new(ipc: UnixStream) -> Self {
+        Self(Arc::new(Mutex::new(ipc)))
+    }
+
+    fn send(&self, frame: &SanitizerFrame) -> Result<()> {
+        write_frame(&mut *service::lock(&self.0), frame)
+    }
+
+    fn reader(&self) -> Result<UnixStream> {
+        service::lock(&self.0)
+            .try_clone()
+            .context("sharing the sanitizer's socket with its reader")
+    }
+}
+
+fn spawn_rank<'scope, T: Send + 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    index: usize,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new()
+        .name(format!("sanitizer-rank-{index}"))
+        .spawn_scoped(scope, work)
+        .unwrap_or_else(|error| panic!("starting sanitizer rank {index}'s thread: {error}"))
+}
+
+fn meeting(spec: &SanitizerSpec) -> Result<Meeting> {
+    let world = || {
+        spec.launch
+            .world
+            .as_ref()
+            .context("a multi-host sanitizer serves an engine of no world")
+    };
+    let rendezvous = |listener, endpoint: &str, instance| -> Result<Meeting> {
+        Ok(Meeting::World(Rendezvous {
+            listener,
+            endpoint: endpoint.to_owned(),
+            epoch: world()?.scheduler,
+            formation: instance,
+            timeout: spec.launch.engine_config.worker.join_timeout,
+        }))
+    };
+    match &spec.role {
+        Role::Alone => Ok(Meeting::Local),
+        Role::Leader {
+            instance,
+            ranks,
+            rendezvous: endpoint,
+            ..
+        } => {
+            // SAFETY: listener fd inherited exclusively by this leader process.
+            let listener = unsafe { TcpListener::from_raw_fd(*ranks) };
+            rendezvous(Some(listener), endpoint, *instance)
+        }
+        Role::Member {
+            instance,
+            rendezvous: endpoint,
+            ..
+        } => rendezvous(None, endpoint, *instance),
+    }
+}
+
+/// Sanitizer worker session holding pinned Gen 0 `GoldenRef`, the active real [`CalibratedPlan`],
+/// the matched-sample `B/2 + B/2` [`CalibrationBaseline`], and the configured `memory_limit`
+/// enforced authoritatively by Storage Server `DeviceStorage` (`OutsideBound` + `DeviceBound`).
+pub(super) struct Session {
+    compiler: Arc<crate::modules::kernels::Compiler>,
+    memory_limit: u64,
+    ranks: Vec<GoldenRank>,
+    plan: CalibratedPlan,
+    calibration: CalibrationBaseline,
+    calibrated: bool,
+    staged: Option<Staged>,
+    identity: Identity,
+    publisher: Publisher,
+    inter_step_pause: Duration,
+    golden_full_elapsed: Duration,
+    cublaslt: Option<CublasLtWarmup>,
+}
+
+impl Session {
+    /// Loads pinned Gen 0 `GoldenRef` over zero-copy RO shared weights and builds the real
+    /// [`CalibratedPlan`] + `PoisonPool` arena within `spec.memory_limit`.
+    fn load(spec: &SanitizerSpec, progress: &Progress, peers: &Peers) -> Result<Self> {
+        if spec.batches.is_empty() {
+            bail!(
+                "sanitizer started with zero real ReplayBuffer batches (synthetic fallback is \
+                 prohibited)"
+            );
+        }
+
+        let golden = judged(&spec.golden);
+        let mut launch = spec.launch.clone();
+        let config = &mut launch.engine_config;
+        config.cuda_graph.clone_from(&golden.cuda_graph);
+        config.max_logprobs = golden.max_logprobs;
+        config.speculative.num_draft_tokens = golden.num_draft_tokens;
+        config.speculative.rejection_sample_method = golden.rejection_sample_method;
+        config.speculative.draft_sample_method = golden.draft_sample_method;
+        config.speculative.synthetic_acceptance_length = golden.synthetic_acceptance_length;
+        config.speculative.model = None;
+        config.speculative.model_dir = golden.drafter.as_ref().map(PathBuf::from);
+        config.package.clone_from(&golden.package);
+        config.builtins.clone_from(&golden.builtins);
+        let launch = &launch;
+
+        crate::modules::kernels::serve(launch)?;
+
+        // Overlap CUDA primary context retention, builder environment/toolchain resolution (skipped
+        // when the parent engine handed down its pre-resolved `(Environment, Toolchain)`), and Wasm
+        // runner module loading across host threads.
+        let ctx_preload: Vec<_> = launch
+            .devices
+            .iter()
+            .filter_map(|&ordinal| i32::try_from(ordinal).ok())
+            .map(|ordinal| {
+                let device = DeviceId(ordinal);
+                std::thread::Builder::new()
+                    .name(format!("sanitizer-ctx-preload-{ordinal}"))
+                    .spawn(move || (device, platform::PrimaryContext::retain(device)))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .context("spawning sanitizer CUDA primary context preload threads")?;
+        let pre_resolved_env = spec.pre_resolved_env.clone();
+        let environment = if pre_resolved_env.is_some() {
+            None
+        } else {
+            Some(
+                crate::modules::kernels::Syncing::spawn()
+                    .context("spawning the sanitizer builder environment's sync")?,
+            )
+        };
+
+        let model_runner = ModelRunner::of(launch, None)?;
+
+        let mut _preloaded_contexts = Vec::with_capacity(ctx_preload.len());
+        let mut preloaded_devices = Vec::with_capacity(ctx_preload.len());
+        for handle in ctx_preload {
+            match handle
+                .join()
+                .map_err(|_| anyhow!("sanitizer CUDA primary context preload panicked"))?
+            {
+                (device, Ok(ctx)) => {
+                    _preloaded_contexts.push(ctx);
+                    preloaded_devices.push(device);
+                }
+                (_, Err(err)) if err.is_out_of_memory() => {
+                    tracing::info!(
+                        %err,
+                        "sanitizer CUDA primary context preload hit OOM before registration; \
+                         deferring to rank load"
+                    );
+                }
+                (_, Err(err)) => {
+                    return Err(err).context("preloading sanitizer CUDA primary context");
+                }
+            }
+        }
+        // Pre-initialize cuBLASLt in parallel across all preloaded GPUs overlapped with
+        // `load_ranks` so driver/cuBLASLt memory is already resident and measured accurately
+        // before `PoisonPool` sizing (eliminating first-run overshoot + reclaim-and-retry) and
+        // `golden_full` step 1 hits an already-warm cuBLASLt context.
+        let cublaslt_warmup = CublasLtWarmup::spawn(preloaded_devices);
+        let compiler = crate::modules::kernels::start(launch, false, || match pre_resolved_env {
+            Some((env, mut toolchain)) => {
+                toolchain.rebuild_identities();
+                Ok((env, toolchain))
+            }
+            None => match environment {
+                Some(syncing) => syncing.wait(),
+                None => crate::modules::kernels::environment(),
+            },
+        })?
+        .context("the sanitizer computes on devices and compiles their modules")?;
+        let function = |decode: bool| -> Cow<'static, str> {
+            model_runner
+                .buckets()
+                .iter()
+                .find(|bucket| bucket.is_decode() == decode && !bucket.is_expert_join())
+                .map_or(
+                    Cow::Borrowed(if decode { "decode" } else { "prefill" }),
+                    |bucket| bucket.function.clone(),
+                )
+        };
+        let shape_draft = ReplayShape {
+            max_model_len: launch.engine_config.model.max_model_len,
+            prefill: function(false),
+            decode: function(true),
+            decode_rows: model_runner
+                .buckets()
+                .iter()
+                .filter(|bucket| bucket.is_decode() && !bucket.is_expert_join())
+                .map(|bucket| bucket.rows)
+                .max()
+                .unwrap_or(1),
+            drafts: launch.engine_config.speculative.num_draft_tokens,
+            max_prefill_chunk: launch
+                .engine_config
+                .scheduler
+                .chunked_prefill_size
+                .map_or(512, |size| size.get() as u32),
+            vocabulary: 0,
+        };
+        let page = model_runner.page_tokens();
+
+        // Pre-profile the exact union of buckets for every candidate real batch (and its halved
+        // shrink sizes) so any batch chosen by `select_fitting_batch` under `agreed_avail` is
+        // guaranteed to have profiled graphs on every rank.
+        let (mut buckets, slots) = candidate_buckets(&spec.batches, &shape_draft, page)?;
+        buckets.extend(
+            model_runner
+                .buckets()
+                .iter()
+                .filter(|bucket| bucket.is_expert_join())
+                .cloned(),
+        );
+        let served = Buckets::new(buckets);
+
+        let model_runners: Vec<ModelRunner> = model_runner
+            .ranks()?
+            .into_iter()
+            .map(|rank| rank.with_slots(slots + 1).with_buckets(served.clone()))
+            .collect();
+        if model_runners.is_empty() {
+            bail!("the sanitizer's launch places no rank on this host");
+        }
+
+        let mut loaded = load_ranks(
+            model_runners,
+            Backing::Sanitizer {
+                storage: &spec.storage,
+                compiler: Some(&compiler),
+            },
+            launch,
+            meeting(spec)?,
+        )?;
+
+        let cublaslt = match cublaslt_warmup {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                tracing::warn!(
+                    "sanitizer cuBLASLt warmup thread panicked; continuing with lazy init"
+                );
+                None
+            }),
+            None => None,
+        };
+        let loaded_devices: Vec<DeviceId> = loaded
+            .iter()
+            .filter_map(|rank| rank.model_runner.device())
+            .collect();
+        settle_sanitizer_devices(&loaded_devices);
+
+        let memory_limit = spec.memory_limit;
+        let mut baselines: Vec<u64> = Vec::with_capacity(loaded.len());
+        for rank in &loaded {
+            let device = rank
+                .model_runner
+                .device()
+                .context("a sanitizer rank serves no device")?;
+            let measured = settle_nvml_outside(
+                rank.client.as_deref(),
+                device,
+                "load_golden_ref",
+                memory_limit,
+            )?;
+            let baseline = measured.unwrap_or(0);
+            baselines.push(baseline);
+            tracing::info!(
+                device = device.0,
+                post_warmup_nvml = ?measured,
+                available = memory_limit.saturating_sub(baseline),
+                limit = memory_limit,
+                "sanitizer measured exact post-warmup GPU baseline before PoisonPool sizing"
+            );
+        }
+
+        // Now that `layout` and `vocabulary` are known and base process bytes are measured,
+        // select a real `ReplayBatch` whose exact `PoisonPool` + fixed KV structures + per-bucket
+        // activation region fit strictly within `memory_limit`. Run `golden_full` to observe any
+        // first-forward CUDA/cuBLASLt lazy runtime initialization via NVML; if it exceeds
+        // `memory_limit`, reclaim the oversized `PoisonPool`/runner, re-measure the exact
+        // post-init NVML baseline, and retry with strictly fewer rows (zero estimation).
+        let vocabulary = loaded[0].text()?.model.vocabulary();
+        let layout = Arc::clone(service::lock(&loaded[0].text()?.cache).layout());
+        let shape = ReplayShape {
+            vocabulary,
+            ..shape_draft
+        };
+        let meta_caches: Vec<Arc<Mutex<crate::memory::pool::KvCacheMemory>>> = loaded
+            .iter()
+            .map(|rank| Ok(Arc::clone(&rank.text()?.cache)))
+            .collect::<Result<Vec<_>>>()?;
+        let base_model_runners: Vec<ModelRunner> = loaded
+            .iter()
+            .map(|rank| rank.model_runner.clone())
+            .collect();
+        let first_rank = loaded
+            .iter()
+            .map(|rank| rank.model_runner.rank())
+            .min()
+            .unwrap_or_default();
+        let publisher = Publisher::new(spec.storage.clone(), first_rank);
+        let inter_step_pause = Duration::from_millis(spec.inter_step_pause_ms);
+
+        let mut max_rows_cap: Option<usize> = None;
+        let mut prev_attempt: Option<(usize, u64)> = None;
+        let (ranks, plan, golden_full_elapsed) = loop {
+            let min_avail_bytes = baselines
+                .iter()
+                .map(|&baseline| memory_limit.saturating_sub(baseline))
+                .min()
+                .unwrap_or(0);
+            let agreed_avail = peers
+                .agree(min_avail_bytes, |parts| {
+                    parts.into_iter().min().unwrap_or(0)
+                })
+                .map_err(|failure| anyhow!(failure.reason))?;
+            let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
+                loaded
+                    .iter()
+                    .map(|rank| {
+                        let fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(u64::MAX);
+                        let region = sanitizer_region_bytes(rank, selected_slots, selected_buckets)
+                            .unwrap_or(u64::MAX);
+                        fixed.saturating_add(region)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
+            let selected_batch = select_fitting_batch(
+                &spec.batches,
+                &layout,
+                &shape,
+                spec.replay_tokens,
+                max_rows_cap,
+                agreed_avail,
+                non_arena_for_plan,
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "no real ReplayBuffer batch fits within sanitizer_config.memory_limit \
+                     ({} bytes; available budget {agreed_avail} bytes, max_rows_cap={max_rows_cap:?}) \
+                     and replay_tokens ({})",
+                    spec.memory_limit,
+                    spec.replay_tokens
+                )
+            })?;
+            let plan = CalibratedPlan::build(&selected_batch, &shape, page)?;
+            let selected_slots = plan.full.slots + 1;
+            let selected_non_arena = non_arena_for_plan(selected_slots, &plan.all_buckets);
+            let arena_budget = agreed_avail.saturating_sub(selected_non_arena);
+            let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
+            let memories = open_sanitizer_ranks(
+                &mut loaded,
+                selected_slots,
+                poison_layout.total_bytes,
+                &plan.all_buckets,
+                &baselines,
+                memory_limit,
+            )?;
+
+            tracing::info!(
+                batch_seq = plan.batch.seq,
+                rows = plan.batch.rows.len(),
+                total_tokens = plan.batch.total_tokens(),
+                full_steps = plan.full.steps.len(),
+                scored_steps = plan.full.scored_step_count(),
+                halves = plan.halves.len(),
+                poison_total_bytes = poison_layout.total_bytes,
+                bystander_guards = poison_layout.bystander_ranges.len(),
+                "sanitizer configured CalibratedPlan and PoisonPool from real ReplayBuffer batch"
+            );
+
+            let watches: Vec<Arc<Watch>> = loaded
+                .iter()
+                .map(|rank| progress.watch(rank.model_runner.rank() as usize))
+                .collect();
+            let pages = &plan.full.pages;
+            let mut ranks: Vec<GoldenRank> =
+                std::thread::scope(|scope| -> Result<Vec<GoldenRank>> {
+                    let handles: Vec<_> = loaded
+                        .iter_mut()
+                        .zip(memories)
+                        .zip(watches)
+                        .enumerate()
+                        .map(|(index, ((rank, memory), watch))| {
+                            spawn_rank(scope, index, move || -> Result<GoldenRank> {
+                                let device = rank
+                                    .model_runner
+                                    .device()
+                                    .context("a sanitizer rank serves no device")?;
+                                let store = rank
+                                    .store
+                                    .as_ref()
+                                    .map(Arc::clone)
+                                    .context("a sanitizer rank holds no weight store")?;
+                                let Loaded::Text(text) = &mut rank.loaded;
+                                let runner = text
+                                    .runner
+                                    .take()
+                                    .context("a sanitizer rank was not opened")?;
+                                let rank_layout = Arc::clone(service::lock(&text.cache).layout());
+                                let rank_poison =
+                                    build_poison_layout(&rank_layout, pages, Some(arena_budget));
+                                let tables = poison_tables(&rank_layout, pages, &rank_poison)?;
+                                service::lock(&text.cache)
+                                    .apply(&tables.changes(), Some(&memory.stream))?;
+                                memory.stream.synchronize()?;
+
+                                Ok(GoldenRank {
+                                    model_runner: rank.model_runner.clone(),
+                                    device,
+                                    stream: memory.stream,
+                                    client: rank.client.clone(),
+                                    store,
+                                    cache: Arc::clone(&text.cache),
+                                    tables,
+                                    poison_layout: rank_poison,
+                                    region: memory.region,
+                                    region_bytes: memory.region_bytes,
+                                    model: Arc::clone(&text.model),
+                                    runner,
+                                    kernels: Arc::clone(&rank.kernels),
+                                    keys: rank.keys.clone(),
+                                    golden_weights: rank.weights.clone(),
+                                    differences: false,
+                                    watch,
+                                    readback: PinnedReadback::new(device),
+                                    golden_outputs: None,
+                                    golden_poison: None,
+                                })
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().map_err(|_| {
+                                anyhow!(
+                                    "initializing a sanitizer rank's PoisonPool tables panicked"
+                                )
+                            })?
+                        })
+                        .collect()
+                })?;
+
+            // Execute `golden_full` to warm all first-launch CUDA/cuBLASLt runtime handles,
+            // check bystander `PoisonPool` integrity on the Gen 0 baseline, and verify exact
+            // post-forward NVML storage stays strictly within `memory_limit`.
+            let full_began = Instant::now();
+            let full_outputs = run_replay_suites(
+                &mut ranks,
+                None,
+                &plan.full,
+                None,
+                "golden_full",
+                inter_step_pause,
+                true,
+            )?;
+            let full_elapsed = full_began.elapsed();
+
+            let mut local_measured: Vec<(DeviceId, Option<u64>)> = Vec::with_capacity(ranks.len());
+            let mut local_over: Option<u64> = None;
+            for rank in &ranks {
+                let measured = measure_nvml(rank.device, "after_golden_full")?;
+                if let Some(bytes) = measured
+                    && bytes > memory_limit
+                {
+                    local_over = Some(local_over.map_or(bytes, |prev| prev.max(bytes)));
+                }
+                local_measured.push((rank.device, measured));
+            }
+            let any_over = peers
+                .agree(local_over, |parts| parts.into_iter().flatten().max())
+                .map_err(|failure| anyhow!(failure.reason))?;
+
+            if let Some(peak_nvml) = any_over {
+                let prev_rows = plan.batch.rows.len();
+                let prev_arena = poison_layout.total_bytes;
+                let already_retried_rows = prev_attempt.is_some_and(|(rows, _)| rows == prev_rows);
+                if prev_rows > 1 || !already_retried_rows {
+                    tracing::info!(
+                        prev_rows,
+                        prev_arena,
+                        peak_nvml,
+                        limit = memory_limit,
+                        "first-forward driver/cuBLASLt initialization exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
+                    );
+                    // Reclaim every byte of the oversized `PoisonPool`, `StepPages`, `Slots`, and
+                    // activation region while keeping CUDA context, NCCL communicators, modules, RO
+                    // weights, and newly warmed cuBLASLt handles intact.
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = ranks
+                            .into_iter()
+                            .zip(loaded.iter_mut())
+                            .zip(meta_caches.iter().zip(base_model_runners.iter()))
+                            .enumerate()
+                            .map(
+                                |(index, ((mut rank, loaded_rank), (meta_cache, base_mr)))| {
+                                    spawn_rank(scope, index, move || {
+                                        let _ = rank.stream.synchronize();
+                                        let member = rank.runner.leave_union();
+                                        drop(rank.runner);
+                                        drop(rank.cache);
+                                        drop(rank.region);
+                                        drop(rank.readback);
+                                        let Loaded::Text(text) = &mut loaded_rank.loaded;
+                                        text.cache = Arc::clone(meta_cache);
+                                        loaded_rank.model_runner = base_mr.clone();
+                                        if let Some(member) = member {
+                                            let _ = member.release();
+                                        }
+                                        drop(rank.stream);
+                                    })
+                                },
+                            )
+                            .collect();
+                        for handle in handles {
+                            let _ = handle.join();
+                        }
+                    });
+                    platform::reclaim::flush()
+                        .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
+                    for (rank, baseline_slot) in loaded.iter().zip(baselines.iter_mut()) {
+                        let device = rank
+                            .model_runner
+                            .device()
+                            .context("a sanitizer rank serves no device")?;
+                        settle_sanitizer_device(device);
+                        let post_reclaim = settle_nvml_outside(
+                            rank.client.as_deref(),
+                            device,
+                            "after_reclaim_driver_warmup",
+                            memory_limit,
+                        )?;
+                        *baseline_slot = post_reclaim.unwrap_or(0);
+                        tracing::info!(
+                            device = device.0,
+                            post_reclaim_nvml = ?post_reclaim,
+                            available = memory_limit.saturating_sub(*baseline_slot),
+                            limit = memory_limit,
+                            "sanitizer reclaimed oversized PoisonPool/runner and measured exact post-driver-init baseline"
+                        );
+                    }
+                    // Before narrowing row count (which changes `batch_digest` during cross-epoch
+                    // comparison), check if the same `prev_rows` now fits with a strictly smaller
+                    // compact `PoisonPool` layout under the exact post-driver-init budget.
+                    let next_min_avail = baselines
+                        .iter()
+                        .map(|&baseline| memory_limit.saturating_sub(baseline))
+                        .min()
+                        .unwrap_or(0);
+                    let next_agreed_avail = peers
+                        .agree(next_min_avail, |parts| parts.into_iter().min().unwrap_or(0))
+                        .map_err(|failure| anyhow!(failure.reason))?;
+                    let local_compact_fits = !already_retried_rows
+                        && next_agreed_avail
+                            .checked_sub(selected_non_arena)
+                            .is_some_and(|budget| {
+                                let compact =
+                                    build_poison_layout(&layout, &plan.full.pages, Some(budget));
+                                let unit = crate::memory::pool::layout::MAX_ALIGN;
+                                let aligned =
+                                    compact.total_bytes.div_ceil(unit).saturating_mul(unit);
+                                compact.total_bytes < prev_arena && aligned <= budget
+                            });
+                    let compact_fits = peers
+                        .agree(local_compact_fits, |parts| parts.into_iter().all(|ok| ok))
+                        .map_err(|failure| anyhow!(failure.reason))?;
+                    let next_cap = if compact_fits {
+                        prev_rows
+                    } else {
+                        prev_rows.saturating_sub(1)
+                    };
+                    if next_cap >= 1 {
+                        prev_attempt = Some((prev_rows, prev_arena));
+                        max_rows_cap = Some(next_cap);
+                        continue;
+                    }
+                    // No smaller layout or row count remains: report exact measured failure cleanly.
+                    for (rank, &(_, measured)) in loaded.iter().zip(&local_measured) {
+                        if let Some(bytes) = measured {
+                            let device = rank
+                                .model_runner
+                                .device()
+                                .context("a sanitizer rank serves no device")?;
+                            reserve_outside(rank.client.as_deref(), device, bytes, memory_limit)?;
+                        }
+                    }
+                    bail!(
+                        "sanitizer exceeded sanitizer_config.memory_limit ({memory_limit} bytes; \
+                         peak {peak_nvml}) even at minimum row count and compact PoisonPool guards"
+                    );
+                }
+            }
+
+            // Settle driver-attributed bytes into `Item::Sanitizer` in parallel across devices
+            // and record exact post-forward NVML into `DeviceStorage` (enforcing `OutsideBound`).
+            let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
+            settle_sanitizer_devices(&devices);
+            for (rank, (_, measured)) in ranks.iter().zip(local_measured) {
+                if let Some(bytes) = measured {
+                    reserve_outside(rank.client.as_deref(), rank.device, bytes, memory_limit)?;
+                }
+            }
+            for (rank, (outputs, poison)) in ranks.iter_mut().zip(full_outputs) {
+                rank.golden_outputs = outputs;
+                rank.golden_poison = poison;
+            }
+            break (ranks, plan, full_elapsed);
+        };
+
+        let identity = Identity {
+            checkpoint: loaded[0].model_runner.checkpoint().display().to_string(),
+            format: format!(
+                "{}:{:?}",
+                launch.engine_config.load.format, launch.engine_config.model.dtype
+            ),
+            batch_digest: batch_digest(&plan.batch),
+            layout: super::published::layout(&launch.engine_config.parallel),
+        };
+
+        Ok(Self {
+            compiler,
+            memory_limit,
+            ranks,
+            plan,
+            calibration: CalibrationBaseline::default(),
+            calibrated: false,
+            staged: None,
+            identity,
+            publisher,
+            inter_step_pause,
+            golden_full_elapsed,
+            cublaslt,
+        })
+    }
+
+    /// Re-measures and settles each sanitizer rank's exact driver-owned NVML bytes (e.g. cuBLASLt
+    /// handles/workspaces lazily created on a forward) into `Item::Sanitizer` in parallel across
+    /// devices.
+    fn settle_sanitizer_memory(&self) {
+        let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
+        settle_sanitizer_devices(&devices);
+    }
+
+    /// Publishes pinned Gen 0 `GoldenRef` outputs and `B/2 + B/2` self-calibration baseline on
+    /// this host's Storage Server for cross-epoch comparison.
+    fn publish(&mut self) {
+        let Some(outputs) = self
+            .ranks
+            .iter()
+            .find_map(|rank| rank.golden_outputs.as_ref())
+        else {
+            return;
+        };
+        if let Err(error) =
+            self.publisher
+                .publish(&self.identity, &self.plan.batch, outputs, &self.calibration)
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "sanitizer did not publish its Gen 0 GoldenRef reference on the host"
+            );
+        }
+    }
+
+    /// Lazily runs matched-sample `B/2 + B/2` self-calibration (`eps_nat_max`, `eps_nat_mean`) on
+    /// pinned Gen 0 `GoldenRef` against the `golden_full` outputs computed during [`Session::load`].
+    /// No-op when this session has already calibrated.
+    fn ensure_calibrated(&mut self, peers: &Peers) -> std::result::Result<Duration, Failure> {
+        if self.calibrated {
+            return Ok(Duration::ZERO);
+        }
+        let began = Instant::now();
+        let pause = self.inter_step_pause;
+
+        // Matched-sample `B/2 + B/2` half-batches (or `T/2 + T/2` split for `B == 1`) on pinned
+        // Gen 0 `GoldenRef`, teacher-forced onto `golden_outputs` so `eps_nat` measures
+        // single-step FP / MoE-routing variance at identical token prefixes.
+        let mut per_rank_halves: Vec<Vec<Option<SuiteOutputs>>> =
+            vec![Vec::with_capacity(self.plan.halves.len()); self.ranks.len()];
+        for (half_idx, half_plan) in self.plan.halves.iter().enumerate() {
+            let phase = if half_idx == 0 {
+                "golden_half_0"
+            } else {
+                "golden_half_1"
+            };
+            let half_forced: Vec<Option<SuiteOutputs>> = self
+                .ranks
+                .iter()
+                .map(|rank| {
+                    rank.golden_outputs
+                        .as_ref()
+                        .map(|full| project_forced_for_half(&self.plan.full, half_plan, full))
+                })
+                .collect();
+            let results = run_replay_suites_with_forced(
+                &mut self.ranks,
+                None,
+                half_plan,
+                &half_forced,
+                phase,
+                pause,
+                false,
+            )
+            .map_err(|error| Failure::poisoned(format!("{error:#}")))?;
+            for (rank_halves, (outputs, _)) in per_rank_halves.iter_mut().zip(results) {
+                rank_halves.push(outputs);
+            }
+        }
+        for rank in &self.ranks {
+            let _ = settle_nvml_outside(
+                rank.client.as_deref(),
+                rank.device,
+                "after_golden_calibration",
+                self.memory_limit,
+            )
+            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+        }
+
+        let assembled_halves: Vec<Option<SuiteOutputs>> = per_rank_halves
+            .iter()
+            .map(|halves| self.plan.reassemble_halves(halves))
+            .collect();
+        let refs: Vec<Option<&SuiteOutputs>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.golden_outputs.as_ref())
+            .collect();
+        let tally = GateTally::of(&self.plan.full, &refs, &assembled_halves);
+        let calibration = peers.agree(tally, |parts| {
+            let mut iter = parts.into_iter();
+            let mut merged = iter.next().unwrap_or_default();
+            for later in iter {
+                merged.merge(later);
+            }
+            merged.into_calibration()
+        })?;
+        if calibration.non_finite_rows > 0
+            || !calibration.eps_nat_max.is_finite()
+            || !calibration.eps_nat_mean.is_finite()
+        {
+            return Err(Failure::poisoned(format!(
+                "GoldenRef B/2 self-calibration produced non-finite logits ({} non-finite rows)",
+                calibration.non_finite_rows
+            )));
+        }
+        self.calibration = calibration;
+        self.calibrated = true;
+        let elapsed = began.elapsed();
+        tracing::info!(
+            eps_nat_max = calibration.eps_nat_max,
+            eps_nat_mean = calibration.eps_nat_mean,
+            rows = calibration.rows,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "sanitizer completed pinned Gen 0 GoldenRef B/2 self-calibration"
+        );
+        Ok(elapsed)
+    }
+
+    /// Verifies candidate generation `generation` (`stated`) directly against pinned Gen 0
+    /// `GoldenRef` (`golden`) using `PoisonPool` (`0x7FC0_0000`) and matched-sample `B/2`
+    /// self-calibrated [`evaluate_gate`].
+    ///
+    /// Per-operator `compare_operators` runs ONLY offline after a `NumericGate` refusal.
+    fn verify(
+        &mut self,
+        generation: u64,
+        (stated, golden): (&GraphOptions, &GraphOptions),
+        tolerance: f64,
+        inter_step_pause: Duration,
+        (peers, engine): (&Peers, &Engine),
+    ) -> std::result::Result<VerifyOutcome, Failure> {
+        let verify_began = Instant::now();
+        let (stated, golden) = (&judged(stated), &judged(golden));
+        let built = self.build(generation, (stated, golden));
+        let build_ms = verify_began.elapsed().as_millis() as u64;
+
+        let local = match &built {
+            Ok(build) => Built {
+                failure: None,
+                changed: build
+                    .candidates
+                    .iter()
+                    .any(|candidate| !candidate.changed.is_empty()),
+                opens: build
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.opens)
+                    .sum(),
+            },
+            Err(failure) => Built {
+                failure: Some((failure.reason.clone(), failure.poisoned)),
+                ..Built::default()
+            },
+        };
+        let decided = peers.agree(local, Built::decide)?;
+        let (build, decided) = match (built, decided) {
+            (Ok(build), Ok(decided)) => (build, decided),
+            (built, Err((reason, poisoned))) => {
+                if let Ok(build) = built {
+                    self.give_back(build.candidates)?;
+                }
+                return Err(Failure {
+                    reason,
+                    poisoned,
+                    agreed: true,
+                });
+            }
+            (Err(failure), Ok(_)) => return Err(failure),
+        };
+
+        engine
+            .send(&SanitizerFrame::Executing)
+            .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
+        let began = Instant::now();
+        self.staged = Some(Staged {
+            generation,
+            candidates: build.candidates,
+            outputs: Vec::new(),
+            worst: None,
+        });
+
+        let pause = self.inter_step_pause.max(inter_step_pause);
+        let metrics = self.compare_staged(tolerance, pause, peers)?;
+        let verdict = evaluate_gate(&metrics, tolerance);
+
+        // Demoted per-operator diagnostic: runs ONLY offline after a NumericGate refusal (and
+        // never when admitted, so cross-operator fusions like Qwen3.6 `route_lin` pass naturally).
+        let operator_began = Instant::now();
+        let operator = if matches!(verdict, Verdict::Refused(_))
+            && metrics.poison_tampered_bytes == 0
+            && decided.changed
+        {
+            if let Some(mut staged) = self.staged.take() {
+                let diag = self.compare_operators_offline(&mut staged, peers);
+                self.staged = Some(staged);
+                diag?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let operator_ms = operator_began.elapsed().as_millis() as u64;
+        let forward_ms = began.elapsed().as_millis() as u64;
+        self.settle_sanitizer_memory();
+        self.publish();
+
+        let agreement_began = Instant::now();
+        let staged = self
+            .staged
+            .as_ref()
+            .map_or(&[][..], |staged| &staged.outputs[..]);
+        let local = (
+            staged
+                .iter()
+                .flatten()
+                .next()
+                .map(|suite| agreement(std::iter::once(suite))),
+            self.ranks
+                .iter()
+                .find_map(|rank| rank.golden_outputs.as_ref())
+                .map(|suite| agreement(std::iter::once(suite))),
+        );
+        let ((chosen, candidates_top), (baseline_chosen, baseline_candidates)) =
+            peers.agree(local, |parts| {
+                let (candidate, baseline): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+                (
+                    candidate.into_iter().flatten().next().unwrap_or_default(),
+                    baseline.into_iter().flatten().next().unwrap_or_default(),
+                )
+            })?;
+        tracing::info!(
+            generation,
+            build_ms,
+            forward_ms,
+            operator_ms,
+            agreement_ms = agreement_began.elapsed().as_millis() as u64,
+            "sanitizer finished verifying a candidate generation"
+        );
+        Ok(VerifyOutcome {
+            metrics,
+            operator,
+            verdict,
+            chosen,
+            candidates: candidates_top,
+            baseline_chosen,
+            baseline_candidates,
+            forward_ms,
+            opens: decided.opens,
+        })
+    }
+
+    fn build(
+        &mut self,
+        generation: u64,
+        (stated, golden): (&GraphOptions, &GraphOptions),
+    ) -> std::result::Result<Build, Failure> {
+        self.discard_staged()?;
+        let sources = Arc::new(
+            crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
+                .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
+        );
+        let kernels_only = same_model_options(stated, golden)
+            && same_modules(stated, golden)
+                .map_err(|error| Failure::clean(format!("comparing modules: {error:#}")))?;
+
+        let candidates = match kernels_only {
+            true => self.replaced(generation, &sources)?,
+            false => self.remodeled(generation, (&sources, stated))?,
+        };
+        Ok(Build { candidates })
+    }
+
+    fn give_back(&self, candidates: Vec<Candidate>) -> std::result::Result<(), Failure> {
+        let mut released_devices = Vec::new();
+        for (rank, candidate) in self.ranks.iter().zip(candidates) {
+            let had_region = candidate
+                .replacement
+                .as_ref()
+                .is_some_and(|(_, _, region, _)| region.is_some());
+            if let Some((.., order)) = candidate.replacement {
+                forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
+            }
+            if had_region {
+                released_devices.push((rank.client.as_deref(), rank.device));
+            }
+            rank.store.abandon();
+            rank.store.release_tables();
+        }
+        self.release_unused();
+        for (client, device) in released_devices {
+            let _ = settle_nvml_outside(
+                client,
+                device,
+                "release_candidate_activation_region",
+                self.memory_limit,
+            );
+        }
+        Ok(())
+    }
+
+    fn compare_staged(
+        &mut self,
+        tolerance: f64,
+        pause: Duration,
+        peers: &Peers,
+    ) -> std::result::Result<GateMetrics, Failure> {
+        let Some(mut staged) = self.staged.take() else {
+            return Err(Failure::clean("no candidate is staged"));
+        };
+        let suite_began = Instant::now();
+        let results = run_replay_suites(
+            &mut self.ranks,
+            Some(&mut staged.candidates),
+            &self.plan.full,
+            None,
+            "candidate_full",
+            pause,
+            true,
+        )
+        .map_err(|error| Failure::poisoned(format!("{error:#}")));
+        let suite_ms = suite_began.elapsed().as_millis() as u64;
+        let results = match results {
+            Ok(results) => results,
+            Err(failure) => {
+                self.staged = Some(staged);
+                return Err(failure);
+            }
+        };
+
+        let mut outputs = Vec::with_capacity(results.len());
+        let mut local_poison: Vec<Option<PoisonTampering>> = Vec::with_capacity(results.len());
+        for (suite, tampering) in results {
+            outputs.push(suite);
+            local_poison.push(tampering);
+        }
+
+        let tally_began = Instant::now();
+        let references: Vec<Option<&SuiteOutputs>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.golden_outputs.as_ref())
+            .collect();
+        let mut tally = GateTally::of(&self.plan.full, &references, &outputs);
+        for tampering in local_poison {
+            tally.record_poison(tampering);
+        }
+
+        let agreed_tally = match peers.agree(tally, |parts| {
+            let mut iter = parts.into_iter();
+            let mut merged = iter.next().unwrap_or_default();
+            for later in iter {
+                merged.merge(later);
+            }
+            merged
+        }) {
+            Ok(merged) => merged,
+            Err(failure) => {
+                self.staged = Some(staged);
+                return Err(failure);
+            }
+        };
+        let tally_ms = tally_began.elapsed().as_millis() as u64;
+
+        // Mathematically equivalent lazy `B/2` self-calibration: when every hard gate passed and
+        // every scored row matched with exact zero divergence (`d_max == 0.0`, `d_mean == 0.0`,
+        // `flips == 0`), `0.0 <= tolerance * max(eps_nat, 1e-4)` holds for every `eps_nat >= 0`.
+        // Whenever any divergence or gate fault exists, run full `B/2` self-calibration on pinned
+        // Gen 0 `GoldenRef` and apply exact `tolerance`.
+        let exact_zero = agreed_tally.is_exact_zero_match(false);
+        let calibration_ms = if exact_zero {
+            0
+        } else {
+            match self.ensure_calibrated(peers) {
+                Ok(elapsed) => elapsed.as_millis() as u64,
+                Err(failure) => {
+                    self.staged = Some(staged);
+                    return Err(failure);
+                }
+            }
+        };
+        let metrics = agreed_tally.into_metrics(self.calibration, tolerance);
+        tracing::info!(
+            generation = staged.generation,
+            suite_ms,
+            tally_ms,
+            calibration_ms,
+            calibration_skipped = exact_zero,
+            rows = metrics.rows,
+            d_max = metrics.d_max,
+            eps_nat_max = metrics.eps_nat_max,
+            "sanitizer compared candidate replay against pinned Gen 0 GoldenRef"
+        );
+        staged.outputs = outputs;
+        staged.worst = metrics
+            .worst_step
+            .as_ref()
+            .map(|(index, _, js)| (*index, *js));
+        self.staged = Some(staged);
+        Ok(metrics)
+    }
+
+    fn replaced(
+        &mut self,
+        generation: u64,
+        sources: &Arc<ops::compute::Sources>,
+    ) -> std::result::Result<Vec<Candidate>, Failure> {
+        let compiler = Arc::clone(&self.compiler);
+        let memory_limit = self.memory_limit;
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(index, rank)| {
+                    let compiler = Arc::clone(&compiler);
+                    let sources = Arc::clone(sources);
+                    spawn_rank(
+                        scope,
+                        index,
+                        move || -> std::result::Result<Candidate, Failure> {
+                            rank.watch.phase("compiling and loading replaced modules");
+                            let golden_keys = crate::modules::kernels::module_keys(&rank.keys)
+                                .map_err(|error| {
+                                    Failure::clean(format!("reading GoldenRef keys: {error:#}"))
+                                })?;
+                            let next = rank.kernels.next(generation).with_sources(sources);
+                            let replaced = next.replaced(&golden_keys).map_err(|error| {
+                                Failure::clean(format!("keying candidate modules: {error}"))
+                            })?;
+                            let missing: BTreeSet<builder::Key> = replaced
+                                .values()
+                                .filter(|key| rank.kernels.module(key).is_none())
+                                .cloned()
+                                .collect();
+                            let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                            let _ = settle_nvml_outside(
+                                rank.client.as_deref(),
+                                rank.device,
+                                "load_replaced_modules",
+                                memory_limit,
+                            )
+                            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+                            let launched = crate::process::generation::sourced_modules(
+                                &golden_keys,
+                                &replaced,
+                            );
+                            let superseded: Vec<&builder::Key> =
+                                golden_keys.difference(&launched).collect();
+                            Ok(Candidate {
+                                kernels: Arc::new(
+                                    next.without_modules(superseded.iter().copied())
+                                        .with_modules(loaded),
+                                ),
+                                changed: replaced_paths(&rank.keys, &replaced),
+                                replacement: None,
+                                opens: 0,
+                            })
+                        },
+                    )
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "replacing kernels on sanitizer rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        collect_rank_results(outcomes)
+    }
+
+    fn remodeled(
+        &mut self,
+        generation: u64,
+        (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    ) -> std::result::Result<Vec<Candidate>, Failure> {
+        let given_back = |ranks: &[GoldenRank]| {
+            for rank in ranks {
+                rank.store.abandon();
+                rank.store.release_tables();
+            }
+        };
+        let compiler = Arc::clone(&self.compiler);
+        let memory_limit = self.memory_limit;
+        let buckets = &self.plan.full.buckets;
+
+        let outcomes: Vec<std::result::Result<Candidate, Failure>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(index, rank)| {
+                    let compiler = Arc::clone(&compiler);
+                    spawn_rank(scope, index, move || {
+                        remodel_rank(
+                            &compiler,
+                            buckets,
+                            (&*rank, index),
+                            generation,
+                            (sources, stated),
+                            memory_limit,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "remodeling sanitizer rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        if outcomes.iter().any(Result::is_err) {
+            let mut released_devices = Vec::new();
+            for (rank, outcome) in self.ranks.iter().zip(&outcomes) {
+                if let Ok(Candidate {
+                    replacement: Some((_, _, region, order)),
+                    ..
+                }) = outcome
+                {
+                    if region.is_some() {
+                        released_devices.push((rank.client.as_deref(), rank.device));
+                    }
+                    forget_weights(rank, weights_beside(order, &rank.golden_weights))?;
+                }
+            }
+            let failure = collect_rank_results(outcomes)
+                .err()
+                .unwrap_or_else(|| Failure::clean("remodeling failed"));
+            let _ = platform::reclaim::flush();
+            for (client, device) in released_devices {
+                let _ = settle_nvml_outside(
+                    client,
+                    device,
+                    "abort_remodel_activation_region",
+                    memory_limit,
+                );
+            }
+            given_back(&self.ranks);
+            return Err(failure);
+        }
+        match collect_rank_results(outcomes) {
+            Ok(candidates) => Ok(candidates),
+            Err(failure) => {
+                given_back(&self.ranks);
+                Err(failure)
+            }
+        }
+    }
+
+    /// Post-rejection offline per-operator diagnostic: called ONLY after `evaluate_gate` returned
+    /// `Verdict::Refused`. Allocates exact diagnostic memory through `ledger` on demand and
+    /// releases it immediately after the diagnostic finishes.
+    fn compare_operators_offline(
+        &mut self,
+        staged: &mut Staged,
+        peers: &Peers,
+    ) -> std::result::Result<Option<OperatorCheck>, Failure> {
+        let Some((step, _)) = staged.worst else {
+            return Ok(None);
+        };
+        let changed: BTreeSet<String> = staged
+            .candidates
+            .iter()
+            .flat_map(|candidate| candidate.changed.iter().cloned())
+            .collect();
+        let changed = peers.agree(changed, |parts| {
+            parts.into_iter().flatten().collect::<BTreeSet<String>>()
+        })?;
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let mut check = OperatorCheck {
+            step: self
+                .plan
+                .full
+                .steps
+                .get(step)
+                .map_or_else(String::new, |step| step.label.clone()),
+            changed: changed.into_iter().collect(),
+            ..OperatorCheck::default()
+        };
+
+        let compiler = Arc::clone(&self.compiler);
+        let load_outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(index, rank)| {
+                    let compiler = Arc::clone(&compiler);
+                    spawn_rank(scope, index, move || -> std::result::Result<(), Failure> {
+                        if rank.differences {
+                            return Ok(());
+                        }
+                        rank.watch.phase("loading offline diagnostic kernels");
+                        let layouts = Forward::graphs(&rank.runner).written_layouts();
+                        let keys: Keys = ops::comparison::profile_difference(
+                            Arc::clone(&rank.kernels),
+                            rank.model.packages(),
+                            &layouts,
+                        )
+                        .into_iter()
+                        .collect();
+                        let wanted = crate::modules::kernels::module_keys(&keys)
+                            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+                        let missing: BTreeSet<builder::Key> = wanted
+                            .into_iter()
+                            .filter(|key| rank.kernels.module(key).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                            rank.kernels = Arc::new(
+                                rank.kernels
+                                    .next(rank.kernels.number())
+                                    .with_modules(loaded),
+                            );
+                        }
+                        rank.differences = true;
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "loading offline diagnostic kernels on rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        let loaded = collect_rank_results(load_outcomes)
+            .err()
+            .map(|failure| failure.reason);
+        let refused = peers.agree(loaded, |parts| parts.into_iter().flatten().next())?;
+        if let Some(reason) = refused {
+            check.refused = Some(reason);
+            return Ok(Some(check));
+        }
+
+        let plan = &self.plan.full;
+        let slots = &plan.active_slots;
+        let memory_limit = self.memory_limit;
+        let results: Vec<Result<ops::Compared>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .zip(staged.candidates.iter_mut())
+                .enumerate()
+                .map(|(index, (rank, candidate))| {
+                    let slots = &slots;
+                    spawn_rank(scope, index, move || {
+                        compare_rank_offline(rank, candidate, plan, (step, slots), memory_limit)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("offline operator diagnostic panicked")))
+                })
+                .collect()
+        });
+        let local: Vec<RankCompared> = results
+            .into_iter()
+            .map(|result| {
+                result
+                    .map(|compared| (compared.calls, f64::from(compared.largest), compared.worst))
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .collect();
+        let (calls, largest, worst, refused) = peers.agree(local, |parts| {
+            let mut merged = OperatorCheck::default();
+            for result in parts.into_iter().flatten() {
+                match result {
+                    Ok((calls, largest, worst)) => {
+                        merged.calls += calls;
+                        let worse =
+                            largest.is_nan() || largest > merged.largest || merged.worst.is_none();
+                        if !merged.largest.is_nan() && worse && worst.is_some() {
+                            merged.largest = largest;
+                            merged.worst = worst;
+                        }
+                    }
+                    Err(reason) => {
+                        merged.refused = Some(reason);
+                        break;
+                    }
+                }
+            }
+            (merged.calls, merged.largest, merged.worst, merged.refused)
+        })?;
+        check.calls = calls;
+        check.largest = largest;
+        check.worst = worst;
+        check.refused = refused;
+        Ok(Some(check))
+    }
+
+    /// Commits a verified generation while keeping Gen 0 `GoldenRef` permanently pinned.
+    ///
+    /// Unlike the legacy shadow sandbox, committing generation `k` NEVER overwrites `GoldenRef`:
+    /// intermediate generation `k`'s staged candidate modules/runner are dropped and reclaimed via
+    /// [`Self::release_unused`], so generation `k + 1` is still judged against Gen 0 `GoldenRef`
+    /// (eliminating multi-generation cumulative drift).
+    fn commit(&mut self, generation: u64, peers: &Peers) -> std::result::Result<(), Failure> {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.generation == generation)
+        {
+            self.discard_staged()?;
+        }
+        tracing::info!(
+            generation,
+            "sanitizer released committed intermediate generation; Gen 0 GoldenRef remains pinned"
+        );
+        peers.agree((), drop)
+    }
+
+    /// Compares this epoch against its predecessor epoch's published `GoldenRef` reference on the
+    /// exact same real `ReplayBatch` using matched-sample `B/2` self-calibrated [`evaluate_gate`].
+    ///
+    /// When the checkpoint or weight format changed, reports `Succession::Uncompared` so the new
+    /// epoch rebuilds its own Gen 0 `GoldenRef`.
+    fn succeed(
+        &mut self,
+        predecessor: u64,
+        tolerance: f64,
+        peers: &Peers,
+    ) -> std::result::Result<Succession, Failure> {
+        #[derive(Clone, Serialize, Deserialize)]
+        enum LocalReference {
+            /// This host holds a compatible published `GoldenRef` for `predecessor`; carries only
+            /// the tiny teacher-forcing skeleton (`chosen`/`futures`/`lengths`, empty `logits`)
+            /// to broadcast to newly-joined peer hosts (e.g., `r1` during `TP4(r0) -> TP8(r0+r1)`).
+            Found(SuiteOutputs),
+            /// This host read a published reference whose checkpoint, format, or replay batch
+            /// changed (or failed to read storage), requiring a fresh `GoldenRef`.
+            Incompatible(String),
+            /// Predecessor published no reference on this host (expected on newly-joined hosts in
+            /// cross-host expansion; only causes `Uncompared` if NO participating host has one).
+            Missing(String),
+            /// No rank on this host computes logits.
+            NoLogits,
+        }
+
+        let read_began = Instant::now();
+        let computes_logits = self.ranks.iter().any(|rank| rank.golden_outputs.is_some());
+        let mut published = None;
+        let local_ref = if !computes_logits {
+            LocalReference::NoLogits
+        } else {
+            match self.publisher.read(predecessor) {
+                Ok(Some(read_pub)) => {
+                    match self.identity.uncompared(&read_pub.identity, predecessor) {
+                        Some(reason) => LocalReference::Incompatible(reason),
+                        None => {
+                            let skeleton = SuiteOutputs {
+                                steps: read_pub
+                                    .outputs
+                                    .steps
+                                    .iter()
+                                    .map(|step| StepOutputs {
+                                        chosen: step.chosen.clone(),
+                                        logits: Vec::new(),
+                                        rows: step.rows,
+                                        scored: step.scored,
+                                        futures: step.futures.clone(),
+                                        lengths: step.lengths.clone(),
+                                    })
+                                    .collect(),
+                            };
+                            published = Some(read_pub);
+                            LocalReference::Found(skeleton)
+                        }
+                    }
+                }
+                Ok(None) => LocalReference::Missing(format!(
+                    "epoch {predecessor} published no sanitizer reference on the host of rank {}",
+                    self.ranks[0].model_runner.rank()
+                )),
+                Err(error) => LocalReference::Incompatible(format!(
+                    "epoch {predecessor}'s sanitizer reference on the host of rank {} could not \
+                     be read: {error:#}",
+                    self.ranks[0].model_runner.rank()
+                )),
+            }
+        };
+
+        let agreed_forced: std::result::Result<SuiteOutputs, String> =
+            peers.agree(local_ref, |parts| {
+                let mut found = None;
+                let mut first_missing = None;
+                for part in parts {
+                    match part {
+                        LocalReference::Incompatible(reason) => return Err(reason),
+                        LocalReference::Found(skeleton) if found.is_none() => {
+                            found = Some(skeleton);
+                        }
+                        LocalReference::Found(_) => {}
+                        LocalReference::Missing(reason) if first_missing.is_none() => {
+                            first_missing = Some(reason);
+                        }
+                        LocalReference::Missing(_) | LocalReference::NoLogits => {}
+                    }
+                }
+                if let Some(skeleton) = found {
+                    Ok(skeleton)
+                } else if let Some(reason) = first_missing {
+                    Err(reason)
+                } else {
+                    Err("no rank of the sanitizer computes logits".to_owned())
+                }
+            })?;
+        let forced_skeleton = match agreed_forced {
+            Ok(skeleton) => skeleton,
+            Err(reason) => {
+                self.publish();
+                return Ok(Succession::Uncompared(reason));
+            }
+        };
+
+        let read_ms = read_began.elapsed().as_millis() as u64;
+        let baseline_outputs = published.as_ref().map(|published| &published.outputs);
+        let pred_calibration = published.as_ref().map(|published| published.calibration);
+
+        // If every rank's already-computed free-running `golden_full` chose the exact same next
+        // inputs as the predecessor on every feeding scored step, a forced re-run would feed the
+        // identical inputs at every step and can be skipped without altering any comparison or
+        // losing bystander `PoisonPool` verification (already checked on `golden_full`).
+        let local_needs_rerun = self.ranks.iter().any(|rank| {
+            rank.golden_outputs
+                .as_ref()
+                .is_some_and(|own| needs_forced_rerun(&self.plan.full, &forced_skeleton, own))
+        });
+        let rerun = peers.agree(local_needs_rerun, |parts| {
+            parts.into_iter().any(|needed| needed)
+        })?;
+
+        let suite_began = Instant::now();
+        let forced_results = if rerun {
+            let pause = self.inter_step_pause;
+            Some(
+                run_replay_suites(
+                    &mut self.ranks,
+                    None,
+                    &self.plan.full,
+                    Some(&forced_skeleton),
+                    "succeed_cross_epoch",
+                    pause,
+                    true,
+                )
+                .map_err(|error| {
+                    Failure::poisoned(format!(
+                        "running cross-epoch sanitizer replay against epoch {predecessor}: \
+                         {error:#}"
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
+        let suite_ms = suite_began.elapsed().as_millis() as u64;
+
+        let tally_began = Instant::now();
+        let baselines: Vec<Option<&SuiteOutputs>> = self
+            .ranks
+            .iter()
+            .map(|rank| baseline_outputs.filter(|_| rank.golden_outputs.is_some()))
+            .collect();
+        let tally = match forced_results {
+            Some(results) => {
+                let mut outputs = Vec::with_capacity(results.len());
+                let mut local_poison = Vec::with_capacity(results.len());
+                for (suite, tampering) in results {
+                    outputs.push(suite);
+                    local_poison.push(tampering);
+                }
+                let mut tally = GateTally::of(&self.plan.full, &baselines, &outputs);
+                for tampering in local_poison {
+                    tally.record_poison(tampering);
+                }
+                tally
+            }
+            None => {
+                let own: Vec<Option<&SuiteOutputs>> = self
+                    .ranks
+                    .iter()
+                    .map(|rank| rank.golden_outputs.as_ref())
+                    .collect();
+                let mut tally = GateTally::of_refs(&self.plan.full, &baselines, &own);
+                for rank in &self.ranks {
+                    tally.record_poison(rank.golden_poison.clone());
+                }
+                tally
+            }
+        };
+        let reordered = published
+            .as_ref()
+            .and_then(|published| self.identity.reordered(&published.identity, predecessor));
+        let local_pred_cal = pred_calibration.unwrap_or_default();
+
+        let (merged_tally, reordered, pred_cal) =
+            peers.agree((tally, reordered, local_pred_cal), |parts| {
+                let mut tallies = Vec::with_capacity(parts.len());
+                let mut reordered_note = None;
+                let mut cal = CalibrationBaseline::default();
+                for (t, r, c) in parts {
+                    tallies.push(t);
+                    if reordered_note.is_none() {
+                        reordered_note = r;
+                    }
+                    cal.eps_nat_max = cal.eps_nat_max.max(c.eps_nat_max);
+                    cal.eps_nat_mean = cal.eps_nat_mean.max(c.eps_nat_mean);
+                    cal.rows = cal.rows.max(c.rows);
+                    cal.non_finite_rows += c.non_finite_rows;
+                }
+                let mut iter = tallies.into_iter();
+                let mut merged = iter.next().unwrap_or_default();
+                for later in iter {
+                    merged.merge(later);
+                }
+                (merged, reordered_note, cal)
+            })?;
+        let tally_ms = tally_began.elapsed().as_millis() as u64;
+
+        // Mathematically equivalent lazy `B/2` self-calibration: on a same-layout successor whose
+        // logits match predecessor with exact zero divergence (`d_max == 0.0`, `d_mean == 0.0`,
+        // `flips == 0`) and all hard gates green, skip the redundant 10-step `B/2` pass and inherit
+        // `pred_cal` when publishing this epoch's `HSB1` reference (preserving the baseline for any
+        // subsequent cross-layout epoch). Whenever any divergence or layout change exists, run full
+        // `B/2` self-calibration on the target and merge `max(prev, target)` without relaxing
+        // `tolerance`.
+        let exact_zero = merged_tally.is_exact_zero_match(reordered.is_some());
+        let (calibration_ms, effective_cal) = if exact_zero {
+            if pred_cal.rows > 0 {
+                self.calibration = pred_cal;
+            }
+            (0_u64, self.calibration)
+        } else {
+            let cal_elapsed = self.ensure_calibrated(peers)?;
+            let target_cal = self.calibration;
+            let merged_cal = CalibrationBaseline {
+                eps_nat_max: pred_cal.eps_nat_max.max(target_cal.eps_nat_max),
+                eps_nat_mean: pred_cal.eps_nat_mean.max(target_cal.eps_nat_mean),
+                rows: pred_cal.rows.max(target_cal.rows),
+                non_finite_rows: pred_cal.non_finite_rows + target_cal.non_finite_rows,
+            };
+            (cal_elapsed.as_millis() as u64, merged_cal)
+        };
+        let metrics = merged_tally.into_metrics(effective_cal, tolerance);
+        self.publish();
+        tracing::info!(
+            predecessor,
+            read_ms,
+            suite_ms,
+            tally_ms,
+            calibration_ms,
+            calibration_skipped = exact_zero,
+            reused_baseline = !rerun,
+            rows = metrics.rows,
+            d_max = metrics.d_max,
+            eps_nat_max = metrics.eps_nat_max,
+            "sanitizer compared its Gen 0 GoldenRef against its predecessor"
+        );
+        let verdict = evaluate_gate(&metrics, tolerance);
+        Ok(Succession::Judged {
+            metrics: Box::new(metrics),
+            verdict,
+            reordered,
+        })
+    }
+
+    fn discard(&mut self, generation: u64, peers: &Peers) -> std::result::Result<(), Failure> {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.generation == generation)
+        {
+            self.discard_staged()?;
+        }
+        peers.agree((), drop)
+    }
+
+    fn discard_staged(&mut self) -> std::result::Result<(), Failure> {
+        if let Some(staged) = self.staged.take() {
+            let mut released_devices = Vec::new();
+            for (rank, candidate) in self.ranks.iter().zip(staged.candidates) {
+                let had_region = candidate
+                    .replacement
+                    .as_ref()
+                    .is_some_and(|(_, _, region, _)| region.is_some());
+                if let Some((.., order)) = candidate.replacement {
+                    forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
+                }
+                if had_region {
+                    released_devices.push((rank.client.as_deref(), rank.device));
+                }
+                rank.store.release_tables();
+            }
+            self.release_unused();
+            for (client, device) in released_devices {
+                let _ = settle_nvml_outside(
+                    client,
+                    device,
+                    "discard_staged_activation_region",
+                    self.memory_limit,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn release_unused(&self) {
+        let unloaded = self.compiler.release_unused_images();
+        let released_modules = crate::modules::release_unused_modules();
+        if let Err(error) = platform::reclaim::flush() {
+            tracing::warn!(%error, "sanitizer released modules were not reclaimed");
+        }
+        tracing::info!(
+            unloaded,
+            released_modules,
+            "sanitizer released unused intermediate modules"
+        );
+    }
+
+    /// Performs orderly userspace teardown of every rank's GPU resources so the NVIDIA driver
+    /// does not perform a blocking bulk process-exit teardown of CUDA contexts, NVLS
+    /// communicators, and imported VMM mappings while live serving runs (root cause of the
+    /// `live-dev-r0` 413.6 ms `HoldSanitizer` stall).
+    ///
+    /// When `poisoned` is true (a rank suffered a sticky hardware GPU fault), skips collective
+    /// `ncclCommDestroy` so teardown cannot hang on a faulted context, while still releasing
+    /// outside-quota ledger reservations cleanly.
+    fn teardown(mut self, poisoned: bool) {
+        let began = Instant::now();
+        let _ = self.discard_staged();
+        let ranks = std::mem::take(&mut self.ranks);
+        let memory_limit = self.memory_limit;
+
+        // Tear down all ranks in parallel because `UnionMember::release` and `ops::Group::destroy`
+        // (`ncclCommDestroy`) are collective across ranks.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranks
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut rank)| {
+                    spawn_rank(scope, index, move || {
+                        let device = rank.device;
+                        if !poisoned {
+                            let _ = rank.stream.synchronize();
+                        }
+                        let member = rank.runner.leave_union();
+                        let groups = rank.runner.groups();
+
+                        // Drop runner, model, cache, and activation region before destroying
+                        // communicators so every tensor/graph lease is gone first.
+                        drop(rank.runner);
+                        drop(rank.model);
+                        drop(rank.cache);
+                        drop(rank.region);
+                        drop(rank.readback);
+                        drop(rank.store);
+
+                        if !poisoned {
+                            if let Some(member) = member
+                                && let Err(error) = member.release()
+                            {
+                                tracing::warn!(
+                                    device = device.0,
+                                    %error,
+                                    "sanitizer expert transport was not released cleanly"
+                                );
+                            }
+                            for group in groups {
+                                if let Some(group) = Arc::into_inner(group)
+                                    && let Err(error) = group.destroy()
+                                {
+                                    tracing::warn!(
+                                        device = device.0,
+                                        %error,
+                                        "sanitizer communicator destroy failed"
+                                    );
+                                }
+                            }
+                        } else {
+                            drop(member);
+                            drop(groups);
+                        }
+                        drop(rank.stream);
+                        let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
+                        drop(rank.client);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+
+        let _ = self.compiler.release_unused_images();
+        let _ = crate::modules::release_unused_modules();
+        if let Some(cublaslt) = self.cublaslt.take() {
+            cublaslt.shutdown(poisoned);
+        }
+        if !poisoned {
+            // Execute all queued VMM unmaps cleanly in userspace BEFORE primary context reset.
+            if let Err(error) = platform::reclaim::flush() {
+                tracing::warn!(%error, "sanitizer reclaim flush failed during orderly teardown");
+            }
+        }
+        if !poisoned {
+            platform::reclaim::begin_discard();
+            // SAFETY: all rank threads have joined, all streams synchronized, all runners/stores/
+            // communicators dropped, and all deferred unmaps flushed.
+            if let Err(error) = unsafe { platform::PrimaryContext::reset_all() } {
+                tracing::warn!(%error, "sanitizer primary context reset failed during teardown");
+            }
+        }
+        tracing::info!(
+            poisoned,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "sanitizer completed orderly userspace teardown"
+        );
+    }
+}
+
+fn weights_beside(
+    order: &[(nn::WeightKey, bool)],
+    kept: &[(nn::WeightKey, bool)],
+) -> Vec<nn::WeightKey> {
+    let mut seen: HashSet<&nn::WeightKey> = kept
+        .iter()
+        .filter(|(_, writable)| !*writable)
+        .map(|(key, _)| key)
+        .collect();
+    order
+        .iter()
+        .filter(|(key, writable)| !*writable && seen.insert(key))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+fn forget_weights(
+    rank: &GoldenRank,
+    weights: Vec<nn::WeightKey>,
+) -> std::result::Result<(), Failure> {
+    if weights.is_empty() {
+        return Ok(());
+    }
+    let count = weights.len();
+    rank.store.forget(&weights).map_err(|error| {
+        Failure::poisoned(format!(
+            "giving back {count} weights on {}: {error}",
+            rank.device
+        ))
+    })?;
+    Ok(())
+}
+
+fn compile_and_load(
+    compiler: &crate::modules::kernels::Compiler,
+    device: DeviceId,
+    missing: &BTreeSet<builder::Key>,
+) -> std::result::Result<Vec<(builder::Key, Arc<ops::Image>)>, Failure> {
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prepared = compiler
+        .prepare_load(device, missing)
+        .map_err(|error| Failure::clean(format!("compiling candidate kernels: {error:#}")))?;
+    compiler
+        .finish_load(prepared)
+        .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))
+}
+
+/// Offline post-rejection per-operator diagnostic on one rank. Allocates an exact-sized comparison
+/// region through Storage Server `DeviceStorage` only for the duration of this diagnostic and
+/// restores the outside-quota reservation immediately afterward.
+fn compare_rank_offline(
+    rank: &mut GoldenRank,
+    candidate: &mut Candidate,
+    plan: &ReplayPlan,
+    (step, slots): (usize, &[u32]),
+    memory_limit: u64,
+) -> Result<ops::Compared> {
+    let target_graphs = match candidate.replacement.as_ref() {
+        Some((_, runner, _, _)) => Forward::graphs(runner),
+        None => Forward::graphs(&rank.runner),
+    };
+    let Some((comparison_storage, _, prior_outside)) = crate::process::ranks::sanitizer_comparison(
+        rank.device,
+        rank.client.as_deref(),
+        target_graphs,
+        &plan.buckets,
+        memory_limit,
+    )?
+    else {
+        return Ok(ops::Compared {
+            calls: 0,
+            largest: 0.0,
+            worst: None,
+        });
+    };
+
+    let outcome = (|| -> Result<ops::Compared> {
+        let comparison = Arc::new(Mutex::new(ops::Comparison::new(comparison_storage.lease())));
+        rank.watch.phase("offline per-operator diagnostic");
+        let active_runs: Vec<(u64, u64)> = rank
+            .poison_layout
+            .active_ranges
+            .iter()
+            .map(|r| (r.offset, r.bytes))
+            .collect();
+        service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
+        reset_region(&rank.region, &rank.stream)?;
+        rank.runner
+            .start_probe_slots(&plan.steps[0].columns, slots)?;
+        for (index, earlier) in plan.steps[..step].iter().enumerate() {
+            if !earlier.force_before.is_empty() {
+                let updates: Vec<(u32, &[u32])> = earlier
+                    .force_before
+                    .iter()
+                    .map(|(slot, futures)| (*slot, futures.as_slice()))
+                    .collect();
+                rank.runner.set_probe_futures_batch(&updates)?;
+            }
+            rank.watch.step(format!(
+                "diagnostic prefix step {index} ({})",
+                earlier.label
+            ));
+            let bucket = &plan.buckets[earlier.bucket];
+            let graphs = Forward::graphs(&rank.runner);
+            graphs.run_shadow_eager(
+                &rank.runner,
+                bucket,
+                (Arc::clone(&rank.kernels), Arc::clone(&rank.watch) as _),
+                |block| {
+                    rank.runner
+                        .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
+                },
+                |_| rank.runner.shadow_forward(bucket).map(drop),
+            )?;
+        }
+
+        let runner = match candidate.replacement.as_mut() {
+            Some((model, runner, region, _)) => {
+                if let Some((region, _)) = region {
+                    reset_region(region, &rank.stream)?;
+                }
+                model.replaces(&rank.model);
+                runner
+            }
+            None => &mut rank.runner,
+        };
+        let target = &plan.steps[step];
+        if !target.force_before.is_empty() {
+            let updates: Vec<(u32, &[u32])> = target
+                .force_before
+                .iter()
+                .map(|(slot, futures)| (*slot, futures.as_slice()))
+                .collect();
+            runner.set_probe_futures_batch(&updates)?;
+        }
+        let bucket = &plan.buckets[target.bucket];
+        rank.watch
+            .step(format!("diagnostic step {step} ({})", target.label));
+        let graphs = Forward::graphs(runner);
+        Ok(graphs.run_shadow_diagnostic(
+            runner,
+            bucket,
+            (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
+            rank.model.packages(),
+            &candidate.changed,
+            &comparison,
+            |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+        )?)
+    })();
+
+    // Release temporary diagnostic comparison storage immediately and restore outside-quota bytes.
+    drop(comparison_storage);
+    let _ = platform::reclaim::flush();
+    let _ = reserve_outside(
+        rank.client.as_deref(),
+        rank.device,
+        prior_outside,
+        memory_limit,
+    );
+    outcome
+}
+
+/// Projects `full`'s teacher-forcing outputs onto `half_plan`'s steps so `GoldenRef`'s `B/2 + B/2`
+/// self-calibration follows the exact same token prefixes as `full`.
+pub(super) fn project_forced_for_half(
+    full_plan: &ReplayPlan,
+    half_plan: &ReplayPlan,
+    full_outputs: &SuiteOutputs,
+) -> SuiteOutputs {
+    // Map each `(scored_ordinal, full_row)` in `full` to its chosen token & futures.
+    type ForcedRowInputs = (Vec<u32>, Vec<u32>);
+    let mut prefill_chosen: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut prefill_futures: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    let mut decode_steps: Vec<BTreeMap<usize, ForcedRowInputs>> = Vec::new();
+
+    for (step, out) in full_plan.steps.iter().zip(&full_outputs.steps) {
+        if !step.scored {
+            continue;
+        }
+        let is_decode = full_plan.buckets[step.bucket].is_decode();
+        if is_decode {
+            let mut per_row: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+            for (idx, &full_row) in step.logical_rows.iter().enumerate() {
+                if let Some(&tok) = out.chosen.get(idx) {
+                    per_row.entry(full_row).or_default().0.push(tok);
+                }
+            }
+            for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
+                if let Some(&full_row) = full_plan
+                    .slot_to_full_row
+                    .get((slot as usize).saturating_sub(1))
+                    && let Some(fut) = out.futures.get(slot_pos)
+                {
+                    per_row.entry(full_row).or_default().1 = fut.clone();
+                }
+            }
+            decode_steps.push(per_row);
+        } else {
+            for (idx, &full_row) in step.logical_rows.iter().enumerate() {
+                if let Some(&tok) = out.chosen.get(idx) {
+                    prefill_chosen.insert(full_row, tok);
+                }
+            }
+            for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
+                if let Some(&full_row) = full_plan
+                    .slot_to_full_row
+                    .get((slot as usize).saturating_sub(1))
+                    && let Some(fut) = out.futures.get(slot_pos)
+                {
+                    prefill_futures.insert(full_row, fut.clone());
+                }
+            }
+        }
+    }
+
+    let mut steps = Vec::with_capacity(half_plan.steps.len());
+    let mut decode_ordinal = 0_usize;
+    for step in &half_plan.steps {
+        if !step.scored {
+            steps.push(StepOutputs::default());
+            continue;
+        }
+        let is_decode = half_plan.buckets[step.bucket].is_decode();
+        if is_decode {
+            let mut chosen = Vec::with_capacity(step.logical_rows.len());
+            let mut futures = Vec::with_capacity(step.columns.slots.len());
+            if let Some(map) = decode_steps.get(decode_ordinal) {
+                let mut cursors: BTreeMap<usize, usize> = BTreeMap::new();
+                for &full_row in &step.logical_rows {
+                    let cursor = cursors.entry(full_row).or_default();
+                    let tok = map
+                        .get(&full_row)
+                        .and_then(|(toks, _)| toks.get(*cursor).copied())
+                        .unwrap_or(0);
+                    *cursor += 1;
+                    chosen.push(tok);
+                }
+                for &slot in &step.columns.slots {
+                    let full_row = half_plan
+                        .slot_to_full_row
+                        .get((slot as usize).saturating_sub(1))
+                        .copied()
+                        .unwrap_or(0);
+                    let fut = map
+                        .get(&full_row)
+                        .map(|(_, f)| f.clone())
+                        .unwrap_or_default();
+                    futures.push(fut);
+                }
+            }
+            decode_ordinal += 1;
+            steps.push(StepOutputs {
+                rows: chosen.len(),
+                chosen,
+                logits: Vec::new(),
+                futures,
+                lengths: Vec::new(),
+                scored: true,
+            });
+        } else {
+            let chosen: Vec<u32> = step
+                .logical_rows
+                .iter()
+                .map(|r| prefill_chosen.get(r).copied().unwrap_or(0))
+                .collect();
+            let futures: Vec<Vec<u32>> = step
+                .columns
+                .slots
+                .iter()
+                .map(|&slot| {
+                    let full_row = half_plan
+                        .slot_to_full_row
+                        .get((slot as usize).saturating_sub(1))
+                        .copied()
+                        .unwrap_or(0);
+                    prefill_futures.get(&full_row).cloned().unwrap_or_default()
+                })
+                .collect();
+            steps.push(StepOutputs {
+                rows: chosen.len(),
+                chosen,
+                logits: Vec::new(),
+                futures,
+                lengths: Vec::new(),
+                scored: true,
+            });
+        }
+    }
+    SuiteOutputs { steps }
+}
+
+/// Settles driver-attributed NVML bytes for `device` into `StorageTag::Sanitizer` when an
+/// accounting backend is registered on this device.
+fn settle_sanitizer_device(device: DeviceId) {
+    if !platform::private::is_registered(device) {
+        return;
+    }
+    let result = platform::private::MeasuredWindow::enter(
+        device,
+        platform::private::StorageTag::Sanitizer,
+        0,
+    )
+    .and_then(|window| window.settle_current());
+    if let Err(error) = result {
+        tracing::debug!(
+            device = %device,
+            %error,
+            "settling sanitizer process NVML bytes after replay forward failed"
+        );
+    }
+}
+
+/// Settles per-GPU driver-attributed NVML bytes into `Item::Sanitizer` in parallel across devices
+/// so per-GPU measurement windows do not serialize across ranks.
+fn settle_sanitizer_devices(devices: &[DeviceId]) {
+    if devices.len() <= 1 {
+        for &device in devices {
+            settle_sanitizer_device(device);
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        for &device in devices {
+            let _ = std::thread::Builder::new()
+                .name(format!("sanitizer-settle-{}", device.0))
+                .spawn_scoped(scope, move || settle_sanitizer_device(device));
+        }
+    });
+}
+
+type RankSuiteResult = (Option<SuiteOutputs>, Option<PoisonTampering>);
+
+fn run_replay_suites(
+    ranks: &mut [GoldenRank],
+    candidates: Option<&mut [Candidate]>,
+    plan: &ReplayPlan,
+    forced: Option<&SuiteOutputs>,
+    phase: &'static str,
+    pause: Duration,
+    verify_poison: bool,
+) -> Result<Vec<RankSuiteResult>> {
+    let forced_per_rank: Vec<Option<SuiteOutputs>> = ranks
+        .iter()
+        .map(|rank| {
+            if candidates.is_some() {
+                rank.golden_outputs.clone()
+            } else {
+                forced.filter(|_| rank.golden_outputs.is_some()).cloned()
+            }
+        })
+        .collect();
+    run_replay_suites_with_forced(
+        ranks,
+        candidates,
+        plan,
+        &forced_per_rank,
+        phase,
+        pause,
+        verify_poison,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_replay_suites_with_forced(
+    ranks: &mut [GoldenRank],
+    candidates: Option<&mut [Candidate]>,
+    plan: &ReplayPlan,
+    forced_per_rank: &[Option<SuiteOutputs>],
+    phase: &'static str,
+    pause: Duration,
+    verify_poison: bool,
+) -> Result<Vec<RankSuiteResult>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = match candidates {
+            Some(candidates) => ranks
+                .iter_mut()
+                .zip(candidates.iter_mut())
+                .zip(forced_per_rank.iter())
+                .enumerate()
+                .map(|(index, ((rank, candidate), forced))| {
+                    let kernels = Arc::clone(&candidate.kernels);
+                    spawn_rank(scope, index, move || {
+                        let (runner, region) = match candidate.replacement.as_mut() {
+                            Some((_, runner, region, _)) => (
+                                runner,
+                                region.as_ref().map_or(&rank.region, |(region, _)| region),
+                            ),
+                            None => (&mut rank.runner, &rank.region),
+                        };
+                        reported(
+                            index,
+                            run_replay_suite(
+                                runner,
+                                (
+                                    &rank.cache,
+                                    &rank.poison_layout,
+                                    region,
+                                    &rank.tables,
+                                    &rank.stream,
+                                    &mut rank.readback,
+                                ),
+                                (kernels, &rank.watch),
+                                plan,
+                                forced.as_ref(),
+                                (index, phase, pause, verify_poison),
+                            ),
+                        )
+                    })
+                })
+                .collect(),
+            None => ranks
+                .iter_mut()
+                .zip(forced_per_rank.iter())
+                .enumerate()
+                .map(|(index, (rank, forced))| {
+                    let kernels = Arc::clone(&rank.kernels);
+                    spawn_rank(scope, index, move || {
+                        reported(
+                            index,
+                            run_replay_suite(
+                                &mut rank.runner,
+                                (
+                                    &rank.cache,
+                                    &rank.poison_layout,
+                                    &rank.region,
+                                    &rank.tables,
+                                    &rank.stream,
+                                    &mut rank.readback,
+                                ),
+                                (kernels, &rank.watch),
+                                plan,
+                                forced.as_ref(),
+                                (index, phase, pause, verify_poison),
+                            ),
+                        )
+                    })
+                })
+                .collect(),
+        };
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a sanitizer rank's replay panicked"))?
+            })
+            .collect()
+    })
+}
+
+fn reported<T>(rank: usize, result: Result<T>) -> Result<T> {
+    if let Err(error) = &result {
+        tracing::error!(rank, error = %format!("{error:#}"), "a sanitizer rank's replay failed");
+    }
+    result
+}
+
+fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
+    platform::fill_u8(&region.lease(), 0, stream)
+        .context("clearing the sanitizer rank's activation region")?
+        .wait()
+        .context("waiting for the sanitizer rank's activation region clear")?;
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+fn run_replay_suite(
+    runner: &mut StepRunner,
+    (cache, poison_layout, region, tables, stream, readback): (
+        &Mutex<KvCacheMemory>,
+        &PoisonLayout,
+        &Arc<Storage>,
+        &BlockTables,
+        &Stream,
+        &mut PinnedReadback,
+    ),
+    (kernels, watch): (Arc<ops::Generation>, &Arc<Watch>),
+    plan: &ReplayPlan,
+    forced: Option<&SuiteOutputs>,
+    (rank_index, phase, pause, verify_poison): (usize, &'static str, Duration, bool),
+) -> Result<RankSuiteResult> {
+    let mut side = RankSide {
+        runner,
+        cache,
+        poison_layout,
+        region,
+        tables,
+        stream,
+        readback,
+        kernels,
+        watch,
+        rank_index,
+        phase,
+        pause,
+    };
+    let outputs = run_replay_steps(&mut side, plan, forced)?;
+    let tampering = if verify_poison {
+        side.verify_poison()?
+    } else {
+        None
+    };
+    Ok((outputs, tampering))
+}
+
+/// Device-or-host replay execution side used by [`run_replay_steps`] and unit/behavioral tests.
+pub(crate) trait ReplaySide {
+    /// Poisons `PoisonPool` with `0x7FC0_0000`, resets active slots, and prepares `plan`.
+    fn start(&mut self, plan: &ReplayPlan) -> Result<()>;
+
+    /// Executes step `index` of `plan` and returns its host outputs (`None` on non-logit ranks).
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>>;
+
+    /// Forces `slot`'s next inputs (`[token, draft_1, ...]`) on the device before the next step.
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()>;
+
+    /// Batched counterpart of [`Self::force`]: defaults to sequential `force` calls and is
+    /// overridden by GPU ranks to sync once across all forced slots of a step.
+    fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+        for &(slot, futures) in updates {
+            self.force(slot, futures)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies byte-for-byte that every bystander/guard range of `PoisonPool` still holds
+    /// `0x7FC0_0000`. Returns `Ok(None)` iff zero bystander bytes were modified.
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>>;
+}
+
+impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
+    fn start(&mut self, plan: &ReplayPlan) -> Result<()> {
+        (**self).start(plan)
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        (**self).step(plan, index)
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        (**self).force(slot, futures)
+    }
+
+    fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+        (**self).force_batch(updates)
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        (**self).verify_poison()
+    }
+}
+
+struct RankSide<'a> {
+    runner: &'a mut StepRunner,
+    cache: &'a Mutex<KvCacheMemory>,
+    poison_layout: &'a PoisonLayout,
+    region: &'a Arc<Storage>,
+    tables: &'a BlockTables,
+    stream: &'a Stream,
+    readback: &'a mut PinnedReadback,
+    kernels: Arc<ops::Generation>,
+    watch: &'a Arc<Watch>,
+    rank_index: usize,
+    phase: &'static str,
+    pause: Duration,
+}
+
+/// Metadata for a single replay step's async DMA copies queued into a rank's reusable
+/// [`PinnedBuffer`] before [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single stream
+/// synchronization.
+struct StagedReadback {
+    pinned: Arc<PinnedBuffer>,
+    issued: platform::Issued,
+    chosen_len: usize,
+    logits: Option<(usize, usize, DType)>,
+    state: Option<(usize, usize, usize, usize, usize)>,
+}
+
+impl ReplaySide for RankSide<'_> {
+    fn start(&mut self, plan: &ReplayPlan) -> Result<()> {
+        self.watch.phase(self.phase);
+        let active_runs: Vec<(u64, u64)> = self
+            .poison_layout
+            .active_ranges
+            .iter()
+            .map(|r| (r.offset, r.bytes))
+            .collect();
+        service::lock(self.cache).poison_arena(self.stream, POISON_WORD, &active_runs)?;
+        reset_region(self.region, self.stream)?;
+        self.runner
+            .start_probe_slots(&plan.steps[0].columns, &plan.active_slots)?;
+        Ok(())
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        let total = plan.steps.len();
+        self.watch
+            .step(format!("step {}/{total} ({})", index + 1, step.label));
+        let began = Instant::now();
+        let bucket = &plan.buckets[step.bucket];
+        let rows = bucket.logits() as usize;
+        let scored = step.scored;
+        let speculates = plan.speculates();
+        let runner = &*self.runner;
+        let tables = self.tables;
+        let readback = &mut *self.readback;
+        let staged = Forward::graphs(runner).run_shadow_eager(
+            runner,
+            bucket,
+            (Arc::clone(&self.kernels), Arc::clone(self.watch) as _),
+            |block| runner.probe_inputs(bucket, &step.columns, tables, block),
+            |stream| {
+                let Some((chosen, logits)) = runner.shadow_forward(bucket)? else {
+                    return Ok(None);
+                };
+                let staged = queue_probe_readback(
+                    runner,
+                    stream,
+                    readback,
+                    (&chosen, &logits),
+                    scored,
+                    speculates,
+                )?;
+                Ok(Some(staged))
+            },
+        )?;
+        let Some(staged) = staged else {
+            return Ok(None);
+        };
+        let outputs = decode_probe_readback(runner, staged, rows, scored, &step.columns.slots)?;
+        if self.rank_index == 0 {
+            tracing::info!(
+                phase = self.phase,
+                step = index + 1,
+                total_steps = total,
+                label = step.label,
+                scored = step.scored,
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "sanitizer replay step completed"
+            );
+        }
+        // Inter-step pacing yield when colocated non-MPS jitter was detected.
+        if !self.pause.is_zero() {
+            std::thread::sleep(self.pause);
+        }
+        Ok(Some(outputs))
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        Ok(self.runner.set_probe_futures(slot, futures)?)
+    }
+
+    fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+        Ok(self.runner.set_probe_futures_batch(updates)?)
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        self.watch.phase("verifying PoisonPool bystander integrity");
+        let cache = service::lock(self.cache);
+        let held = cache.arena_held_bytes();
+        let verified = self.poison_layout.verified_ranges(held);
+        let raw_ranges: Vec<(u64, u64)> = verified
+            .iter()
+            .map(|(_, range)| (range.offset, range.bytes))
+            .collect();
+        let buffers = cache.read_arena_ranges(&raw_ranges, self.stream)?;
+        drop(cache);
+
+        let mut total_tampered = 0_usize;
+        let mut first: Option<PoisonTampering> = None;
+        for ((label, range), host_bytes) in verified.iter().zip(&buffers) {
+            if let Some(found) = verify_poison_slice(range.offset, host_bytes, label) {
+                total_tampered += found.tampered_bytes;
+                if first.is_none() {
+                    first = Some(found);
+                }
+            }
+        }
+        if let Some(mut first) = first {
+            first.tampered_bytes = total_tampered;
+            return Ok(Some(first));
+        }
+        Ok(None)
+    }
+}
+
+/// Runs every step of `plan` on `side`, injecting explicit `force_before` inputs (captured real
+/// tokens / observed follow-ups) and teacher-forcing onto `reference` outputs when provided.
+pub(crate) fn run_replay_steps(
+    side: &mut impl ReplaySide,
+    plan: &ReplayPlan,
+    reference: Option<&SuiteOutputs>,
+) -> Result<Option<SuiteOutputs>> {
+    side.start(plan)?;
+
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    for index in 0..plan.steps.len() {
+        let step = &plan.steps[index];
+        if !step.force_before.is_empty() {
+            let updates: Vec<(u32, &[u32])> = step
+                .force_before
+                .iter()
+                .map(|(slot, futures)| (*slot, futures.as_slice()))
+                .collect();
+            side.force_batch(&updates)?;
+        }
+        let Some(outputs) = side
+            .step(plan, index)
+            .with_context(|| format!("replay step {index} ({})", step.label))?
+        else {
+            return Ok(None);
+        };
+
+        // Teacher-force subsequent steps onto `reference`'s next inputs whenever present.
+        if let Some(kept) = reference.and_then(|ref_suite| ref_suite.steps.get(index))
+            && step.scored
+        {
+            let bucket = &plan.buckets[step.bucket];
+            if plan.speculates() && !kept.futures.is_empty() {
+                let mut updates = Vec::new();
+                let futures = step.columns.slots.iter().zip(&outputs.futures);
+                for ((&slot, next), kept) in futures.zip(&kept.futures) {
+                    let width = next.len().min(kept.len());
+                    if width > 0 && next[..width] != kept[..width] {
+                        let slot = u32::try_from(slot).context("a replay slot past u32")?;
+                        updates.push((slot, &kept[..width]));
+                    }
+                }
+                if !updates.is_empty() {
+                    side.force_batch(&updates)?;
+                }
+            } else {
+                let forced_tokens: Vec<(u32, [u32; 1])> =
+                    last_choices((step, bucket), &outputs, kept)
+                        .into_iter()
+                        .filter(|&(_, chose, kept_tok)| chose != kept_tok)
+                        .map(|(slot, _, kept_tok)| (slot, [kept_tok]))
+                        .collect();
+                if !forced_tokens.is_empty() {
+                    let updates: Vec<(u32, &[u32])> = forced_tokens
+                        .iter()
+                        .map(|(slot, tok)| (*slot, tok.as_slice()))
+                        .collect();
+                    side.force_batch(&updates)?;
+                }
+            }
+        }
+        steps.push(outputs);
+    }
+    Ok((!steps.is_empty()).then_some(SuiteOutputs { steps }))
+}
+
+/// Whether `own`, a rank's already-computed free-running `golden_full` suite, differed from
+/// `predecessor` at any feeding scored step in a way that [`run_replay_steps`] would teacher-force
+/// into a subsequent step. Returns `false` when every next input read by later steps already
+/// matches `predecessor`, so [`Session::succeed`] can compare `own` directly without a redundant
+/// second GPU pass.
+pub(super) fn needs_forced_rerun(
+    plan: &ReplayPlan,
+    predecessor: &SuiteOutputs,
+    own: &SuiteOutputs,
+) -> bool {
+    if predecessor.steps.len() != own.steps.len() || predecessor.steps.len() != plan.steps.len() {
+        return true;
+    }
+    let Some(last_scored) = plan.steps.iter().rposition(|step| step.scored) else {
+        return false;
+    };
+    for index in 0..last_scored {
+        let step = &plan.steps[index];
+        if !step.scored {
+            continue;
+        }
+        let kept = &predecessor.steps[index];
+        let next = &own.steps[index];
+        let bucket = &plan.buckets[step.bucket];
+        if plan.speculates() && !kept.futures.is_empty() {
+            if next.futures.len() != kept.futures.len() || next.lengths != kept.lengths {
+                return true;
+            }
+            for (next_row, kept_row) in next.futures.iter().zip(&kept.futures) {
+                let width = next_row.len().min(kept_row.len());
+                if width > 0 && next_row[..width] != kept_row[..width] {
+                    return true;
+                }
+            }
+        } else {
+            for (_, chose, kept_tok) in last_choices((step, bucket), next, kept) {
+                if chose != kept_tok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// High-level pure-pipeline helper used by behavioral tests to exercise the exact sanitizer flow
+/// (pinned Gen 0 `GoldenRef` full -> Candidate full + `PoisonPool` bystander verification ->
+/// mathematically equivalent lazy `B/2 + B/2` self-calibration only on non-zero divergence or hard
+/// gate failure -> [`evaluate_gate`]) over any [`ReplaySide`] pair.
+#[cfg(test)]
+pub(crate) fn run_calibrated_verification<G: ReplaySide, C: ReplaySide>(
+    golden: &mut G,
+    candidate: &mut C,
+    plan: &CalibratedPlan,
+    tolerance: f64,
+) -> Result<(GateMetrics, Verdict)> {
+    let (metrics, verdict, _) =
+        run_lazy_calibrated_verification(golden, candidate, plan, tolerance)?;
+    Ok((metrics, verdict))
+}
+
+/// Companion to [`run_calibrated_verification`] returning `(metrics, verdict, calibration_ran)` so
+/// tests can verify both the exact-zero skip path and the non-zero `B/2` self-calibration trigger.
+#[cfg(test)]
+pub(crate) fn run_lazy_calibrated_verification<G: ReplaySide, C: ReplaySide>(
+    golden: &mut G,
+    candidate: &mut C,
+    plan: &CalibratedPlan,
+    tolerance: f64,
+) -> Result<(GateMetrics, Verdict, bool)> {
+    let golden_full = run_replay_steps(golden, &plan.full, None)?;
+    let cand_full = run_replay_steps(candidate, &plan.full, golden_full.as_ref())?;
+    let tampering = candidate.verify_poison()?;
+    let mut cand_tally = GateTally::of(&plan.full, &[golden_full.as_ref()], &[cand_full]);
+    cand_tally.record_poison(tampering);
+
+    let (calibration, calibration_ran) = if cand_tally.is_exact_zero_match(false) {
+        (CalibrationBaseline::default(), false)
+    } else {
+        let mut half_outputs = Vec::with_capacity(plan.halves.len());
+        for half_plan in &plan.halves {
+            let forced = golden_full
+                .as_ref()
+                .map(|full| project_forced_for_half(&plan.full, half_plan, full));
+            half_outputs.push(run_replay_steps(golden, half_plan, forced.as_ref())?);
+        }
+        let assembled = plan.reassemble_halves(&half_outputs);
+        let cal_tally = GateTally::of(&plan.full, &[golden_full.as_ref()], &[assembled]);
+        (cal_tally.into_calibration(), true)
+    };
+    let metrics = cand_tally.into_metrics(calibration, tolerance);
+    let verdict = evaluate_gate(&metrics, tolerance);
+    Ok((metrics, verdict, calibration_ran))
+}
+
+fn last_choices(
+    (step, bucket): (&ReplayStep, &Bucket),
+    outputs: &StepOutputs,
+    kept: &StepOutputs,
+) -> Vec<(u32, u32, u32)> {
+    let rows = &step.columns.rows;
+    rows.calls
+        .iter()
+        .filter_map(|call| {
+            let last_row = call.rows.end.checked_sub(1)? as usize;
+            let logits_row = match bucket.is_decode() {
+                true => usize::try_from(*rows.query_offsets.get(last_row + 1)? - 1).ok()?,
+                false => last_row,
+            };
+            Some((
+                call.slot,
+                *outputs.chosen.get(logits_row)?,
+                *kept.chosen.get(logits_row)?,
+            ))
+        })
+        .collect()
+}
+
+/// Queues async DtoH copies of `chosen`, `logits` (when `scored`), and (when `speculates`) the
+/// whole `future` and `lengths` tables into `readback`'s reusable page-locked host buffer on
+/// `stream`, behind the step's forward and ahead of
+/// [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single synchronization.
+fn queue_probe_readback(
+    runner: &StepRunner,
+    stream: &Stream,
+    readback: &mut PinnedReadback,
+    (chosen, logits): (&Tensor, &Tensor),
+    scored: bool,
+    speculates: bool,
+) -> crate::error::Result<StagedReadback> {
+    let tensor_lease = |tensor: &Tensor| -> crate::error::Result<(platform::Lease, usize)> {
+        if !tensor.is_contiguous() {
+            return Err(crate::error::Error::Invariant(
+                "a sanitizer step's outputs are not contiguous".into(),
+            ));
+        }
+        let bytes = tensor
+            .dtype()
+            .storage_bytes(tensor.elem_count())
+            .ok_or_else(|| {
+                crate::error::Error::Invariant("a sanitizer output's size overflows".into())
+            })?;
+        let lease = crate::runner::span(tensor, bytes as u64)?;
+        Ok((lease, bytes))
+    };
+
+    let (chosen_src, chosen_len) = tensor_lease(chosen)?;
+    let mut total = chosen_len;
+
+    let logits_lease = if scored {
+        let (src, len) = tensor_lease(logits)?;
+        let offset = total.next_multiple_of(16);
+        total = offset + len;
+        Some((src, (offset, len, logits.dtype())))
+    } else {
+        None
+    };
+
+    let state_leases = if speculates {
+        let (future_src, future_stride, future_width, lengths_src) = runner.probe_state_leases()?;
+        let future_offset = total.next_multiple_of(16);
+        let future_len = future_src.bytes() as usize;
+        let lengths_offset = (future_offset + future_len).next_multiple_of(16);
+        let lengths_len = lengths_src.bytes() as usize;
+        total = lengths_offset + lengths_len;
+        Some((
+            future_src,
+            lengths_src,
+            (
+                future_offset,
+                future_stride,
+                future_width,
+                lengths_offset,
+                lengths_len,
+            ),
+        ))
+    } else {
+        None
+    };
+
+    let pinned = readback.ensure(total)?;
+    let dst = pinned.lease();
+    let mut batch = platform::CopyBatch::new();
+    batch.push(dst.slice(0, chosen_len as u64)?, chosen_src)?;
+    let logits_meta = if let Some((logits_src, meta)) = logits_lease {
+        let (offset, len, _) = meta;
+        batch.push(dst.slice(offset as u64, len as u64)?, logits_src)?;
+        Some(meta)
+    } else {
+        None
+    };
+    let state = if let Some((future_src, lengths_src, meta)) = state_leases {
+        let (future_offset, _, _, lengths_offset, lengths_len) = meta;
+        batch.push(
+            dst.slice(future_offset as u64, future_src.bytes())?,
+            future_src,
+        )?;
+        batch.push(
+            dst.slice(lengths_offset as u64, lengths_len as u64)?,
+            lengths_src,
+        )?;
+        Some(meta)
+    } else {
+        None
+    };
+    let issued = batch.submit(stream)?;
+    Ok(StagedReadback {
+        pinned,
+        issued,
+        chosen_len,
+        logits: logits_meta,
+        state,
+    })
+}
+
+/// Decodes a synchronized [`StagedReadback`] from its page-locked host buffer into
+/// [`StepOutputs`], converting large BF16/F16 logits buffers in parallel across bounded threads.
+fn decode_probe_readback(
+    runner: &StepRunner,
+    staged: StagedReadback,
+    rows: usize,
+    scored: bool,
+    step_slots: &[i32],
+) -> Result<StepOutputs> {
+    // `run_shadow_eager` already synchronized the stream, so releasing `issued` completes at once
+    // and returns every copy lease before reading the pinned buffer.
+    staged.issued.wait()?;
+    // SAFETY: the stream synchronized before `staged.issued.wait()` returned, so no device DMA
+    // writes `staged.pinned` while we read it.
+    let raw = unsafe { staged.pinned.as_slice() };
+    let chosen_bytes = &raw[..staged.chosen_len];
+
+    let chosen: Vec<u32> = chosen_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(rows)
+        .map(|word| u32::from_ne_bytes(*word))
+        .collect();
+    let logits = match staged.logits {
+        None => Vec::new(),
+        Some((offset, len, dtype)) => {
+            let logits_bytes = &raw[offset..offset + len];
+            match dtype {
+                DType::F32 => {
+                    let count = logits_bytes.len() / 4;
+                    let mut out = vec![0.0_f32; count];
+                    #[cfg(target_endian = "little")]
+                    bytemuck::cast_slice_mut::<f32, u8>(&mut out)
+                        .copy_from_slice(&logits_bytes[..count * 4]);
+                    #[cfg(not(target_endian = "little"))]
+                    for (dst, word) in out.iter_mut().zip(logits_bytes.as_chunks::<4>().0) {
+                        *dst = f32::from_ne_bytes(*word);
+                    }
+                    out
+                }
+                DType::BF16 => {
+                    decode_half_logits(logits_bytes, |bits| bf16::from_bits(bits).to_f32())
+                }
+                DType::F16 => {
+                    decode_half_logits(logits_bytes, |bits| f16::from_bits(bits).to_f32())
+                }
+                other => {
+                    return Err(crate::error::Error::Invariant(format!(
+                        "a sanitizer step's logits have unsupported dtype {other:?}"
+                    ))
+                    .into());
+                }
+            }
+        }
+    };
+
+    let mut futures = Vec::new();
+    let mut lengths = Vec::new();
+    if let Some((future_offset, future_stride, future_width, lengths_offset, lengths_len)) =
+        staged.state
+    {
+        let future_bytes = &raw[future_offset..lengths_offset];
+        let lengths_bytes = &raw[lengths_offset..lengths_offset + lengths_len];
+        let future_words: &[u32] = bytemuck::cast_slice(future_bytes);
+        let length_words: &[i32] = bytemuck::cast_slice(lengths_bytes);
+        futures.reserve(step_slots.len());
+        lengths.reserve(step_slots.len());
+        for &slot in step_slots {
+            let slot = u32::try_from(slot).context("a replay slot past u32")?;
+            let row = runner.probe_slot_row(slot)?;
+            let start = row * future_stride;
+            let row_slice = future_words
+                .get(start..start + future_width)
+                .with_context(|| format!("replay future row {row} out of bounds"))?;
+            futures.push(row_slice.to_vec());
+            let len_i32 = *length_words
+                .get(row)
+                .with_context(|| format!("replay length row {row} out of bounds"))?;
+            let len = u32::try_from(len_i32).map_err(|_| {
+                crate::error::Error::Invariant(format!("slot {slot} holds a length of {len_i32}"))
+            })?;
+            lengths.push(len);
+        }
+    }
+
+    Ok(StepOutputs {
+        rows,
+        chosen,
+        logits,
+        futures,
+        lengths,
+        scored,
+    })
+}
+
+/// Converts a contiguous slice of 16-bit floating-point logits into `Vec<f32>`, fanning out across
+/// bounded host threads for multi-row replay steps (e.g. 4 × 248K elements).
+fn decode_half_logits(bytes: &[u8], convert: impl Fn(u16) -> f32 + Sync) -> Vec<f32> {
+    let pairs = bytes.as_chunks::<2>().0;
+    let count = pairs.len();
+    let mut out = vec![0.0_f32; count];
+    if count < 524_288 {
+        for (dst, half) in out.iter_mut().zip(pairs) {
+            *dst = convert(u16::from_ne_bytes(*half));
+        }
+        return out;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    let chunk = count.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (dst_chunk, src_chunk) in out.chunks_mut(chunk).zip(pairs.chunks(chunk)) {
+            let convert = &convert;
+            scope.spawn(move || {
+                for (dst, half) in dst_chunk.iter_mut().zip(src_chunk) {
+                    *dst = convert(u16::from_ne_bytes(*half));
+                }
+            });
+        }
+    });
+    out
+}
+
+fn replaced_paths(keys: &Keys, replaced: &BTreeMap<builder::Key, builder::Key>) -> Vec<String> {
+    keys.iter()
+        .filter(|(_, entry)| {
+            entry
+                .split(' ')
+                .skip(2)
+                .any(|word| builder::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key)))
+        })
+        .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(super) fn changed_paths(golden: &Keys, candidate: &Keys) -> Vec<String> {
+    let served: BTreeSet<&str> = golden.iter().map(|(_, entry)| entry.as_str()).collect();
+    candidate
+        .iter()
+        .filter(|(_, entry)| !served.contains(entry.as_str()))
+        .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(super) fn judged(options: &GraphOptions) -> GraphOptions {
+    let mut judged = options.clone();
+    if judged.rejection_sample_method == proto::config::RejectionSampleMethod::Synthetic {
+        judged.rejection_sample_method = proto::config::RejectionSampleMethod::Standard;
+        judged.synthetic_acceptance_length = None;
+    }
+    judged
+}
+
+pub(super) fn same_model_options(stated: &GraphOptions, golden: &GraphOptions) -> bool {
+    stated.num_draft_tokens == golden.num_draft_tokens
+        && stated.rejection_sample_method == golden.rejection_sample_method
+        && stated.draft_sample_method == golden.draft_sample_method
+        && stated.synthetic_acceptance_length == golden.synthetic_acceptance_length
+        && stated.drafter == golden.drafter
+}
+
+fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
+    let mut target = Target::of(model_runner.engine_config(), model_runner.experts());
+    target.drafts = options.num_draft_tokens;
+    target.rejection_sampling = (
+        options.rejection_sample_method,
+        options.draft_sample_method,
+        options.synthetic_acceptance_length,
+    );
+    target.drafter = options.drafter.as_ref().map(PathBuf::from);
+    target.package.clone_from(&options.package);
+    target.builtins.clone_from(&options.builtins);
+    target
+}

@@ -149,13 +149,18 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="HeldGraphs",
         shipped_guards=(
             VerbatimGuard(
+                rel_path="core/src/graph_lease/lifecycle.rs",
+                snippet="""                    if self.examined.contains_key(&b) && self.pending.contains_key(&b) {
+                        return Err(LifecycleError::BucketPending);
+                    }""",
+            ),
+            VerbatimGuard(
                 rel_path="backends/engine/src/runner/graphs/update.rs",
-                snippet="""            if pending.contains(bucket) {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket} switches to generation {number} before its capture was \\
-                     installed"
-                )));
-            }""",
+                snippet="""        match state.lifecycle.switch_buckets(number, &bids) {
+            Ok(()) => Ok(()),
+            Err(LifecycleError::BucketPending) => Err(Error::Invariant(format!(
+                "a bucket switches to generation {number} before its capture was installed"
+            ))),""",
             ),
         ),
         mutations=(
@@ -174,13 +179,23 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="ReleasedAfterCommit|HeldGraphs",
         shipped_guards=(
             VerbatimGuard(
+                rel_path="core/src/graph_lease/lifecycle.rs",
+                snippet="""        let kept = self.serving;
+        self.serving = number;
+        self.phase = Phase::Trial;
+        self.next_gen = None;
+        self.kept_gen = Some(kept);
+        self.examined.clear();
+        self.switched.clear();
+        self.held = next_held;""",
+            ),
+            VerbatimGuard(
                 rel_path="backends/engine/src/runner/graphs/update.rs",
-                snippet="""        let kept = std::mem::replace(&mut state.serving, next);
-        state.update = Update::Trial {
-            kept,
-            held,
-            pending,
-        };""",
+                snippet="""        state.lifecycle.switch(number).map_err(|_| {
+            Error::Invariant(format!(
+                "generation {number} was not prepared: generation {serving} serves"
+            ))
+        })?;""",
             ),
         ),
         mutations=(
@@ -616,6 +631,248 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 target="core:updater/transitions/recovery.rs",
                 old="                    r.started.len() > 0,",
                 new="                    true,",
+            ),
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # Direct `core/src/updater/sanitizer.rs` hazards (7 rows, MC_Sanitizer)
+    # ------------------------------------------------------------------
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="ColdStartSpawnsSanitizer",
+        expected_prop="NoColdStartEarlySanitizer",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""            StartKind::ColdStart => {
+                self.emit(SanitizerOutput::Refused(
+                    SanitizerRefusal::ColdStartCannotSpawnEarly,
+                ));
+            }""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/sanitizer/mod.rs",
+                snippet="        let outputs = self.step(SanitizerInput::BeginEarlySanitizer);",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""            StartKind::ColdStart => {
+                self.emit(SanitizerOutput::Refused(
+                    SanitizerRefusal::ColdStartCannotSpawnEarly,
+                ));
+            }""",
+                new="""            StartKind::ColdStart => {
+                self.early_status = EarlyStatus::Running;
+                self.runtime = RuntimeState::Running {
+                    kind: RunKind::Succeed,
+                    generation: 0,
+                };
+                self.emit(SanitizerOutput::EarlyStarted);
+            }""",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="EarlySanitizerUnpublishedWeights",
+        expected_prop="EarlySanitizerNeedsPublishedWeights",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""                if matches!(self.startup_phase, StartupPhase::LoadingWeights) {
+                    self.emit(SanitizerOutput::Refused(
+                        SanitizerRefusal::WeightsNotPublished,
+                    ));
+                } else if !matches!(self.startup_phase, StartupPhase::WeightsPublished) {""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/start/mod.rs",
+                snippet="""        sanitizer.weights_published();
+        sanitizer.begin_early()?;""",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""                if matches!(self.startup_phase, StartupPhase::LoadingWeights) {
+                    self.emit(SanitizerOutput::Refused(
+                        SanitizerRefusal::WeightsNotPublished,
+                    ));
+                } else if !matches!(self.startup_phase, StartupPhase::WeightsPublished) {""",
+                new="""                if !matches!(
+                    self.startup_phase,
+                    StartupPhase::LoadingWeights | StartupPhase::WeightsPublished
+                ) {""",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="EarlySanitizerPastSettle",
+        expected_prop="NoEarlySanitizerPastSettle",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""        } else if matches!(self.early_status, EarlyStatus::Running) || self.child_live() {
+            self.emit(SanitizerOutput::Refused(
+                SanitizerRefusal::EarlyStillRunning,
+            ));""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/sanitizer/mod.rs",
+                snippet="        let outputs = self.step(SanitizerInput::BeginSettleWarm);",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""        } else if matches!(self.early_status, EarlyStatus::Running) || self.child_live() {""",
+                new="""        } else if false && (matches!(self.early_status, EarlyStatus::Running) || self.child_live()) {""",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="PromoteUnsanitizedTarget",
+        expected_prop="NoUnsanitizedTargetParked",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""        if requires_sanitized && !self.target_sanitized {
+            self.emit(SanitizerOutput::Refused(
+                SanitizerRefusal::UnsanitizedTarget,
+            ));
+            return;
+        }""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/sanitizer/mod.rs",
+                snippet="        let outputs = self.step(SanitizerInput::MarkParked);",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""        if requires_sanitized && !self.target_sanitized {""",
+                new="""        if false && requires_sanitized && !self.target_sanitized {""",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="ConcurrentSanitizerRuns",
+        expected_prop="AtMostOneSanitizerRun",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""            RuntimeState::Idle => {
+                self.runtime = RuntimeState::Running { kind, generation };
+                self.emit(SanitizerOutput::RunStarted { kind, generation });
+            }
+            RuntimeState::Running { .. } => {
+                self.emit(SanitizerOutput::Refused(
+                    SanitizerRefusal::ConcurrentRunActive,
+                ));
+            }""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/sanitizer/mod.rs",
+                snippet="        let outputs = self.step(SanitizerInput::BeginRun { kind, generation });",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""            RuntimeState::Idle => {
+                self.runtime = RuntimeState::Running { kind, generation };
+                self.emit(SanitizerOutput::RunStarted { kind, generation });
+            }
+            RuntimeState::Running { .. } => {
+                self.emit(SanitizerOutput::Refused(
+                    SanitizerRefusal::ConcurrentRunActive,
+                ));
+            }""",
+                new="""            RuntimeState::Idle | RuntimeState::Running { .. } => {
+                self.runtime = RuntimeState::Running { kind, generation };
+                self.emit(SanitizerOutput::RunStarted { kind, generation });
+            }""",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="SanitizerWhileHeld",
+        expected_prop="NoSanitizerWhileHeld",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""            RuntimeState::Holding { .. } | RuntimeState::Held => {
+                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld));
+            }
+            RuntimeState::Closed => {
+                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));
+            }
+        }
+    }""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/sanitizer/mod.rs",
+                snippet="        state.machine.take(SanitizerInput::RequestHold);",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""            RuntimeState::Holding { .. } | RuntimeState::Held => {
+                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld));
+            }
+            RuntimeState::Closed => {
+                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));
+            }
+        }
+    }""",
+                new="""            RuntimeState::Holding { .. } | RuntimeState::Held => {
+                self.runtime = RuntimeState::Running { kind, generation };
+                self.emit(SanitizerOutput::RunStarted { kind, generation });
+            }
+            RuntimeState::Closed => {
+                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));
+            }
+        }
+    }""",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Sanitizer",
+        name="LazySkipOnNonZeroDiff",
+        expected_prop="SoundLazyCalibrationSkip",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/sanitizer.rs",
+                snippet="""    !t.reordered
+        && t.d_max_zero
+        && t.d_mean_zero
+        && t.flips == 0""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/engine/src/process/sanitizer/numeric_gate.rs",
+                snippet="        hlse_core::updater::sanitizer::may_skip_calibration(&summary)",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/sanitizer.rs",
+                old="""    !t.reordered
+        && t.d_max_zero
+        && t.d_mean_zero
+        && t.flips == 0""",
+                new="""    !t.reordered
+        && true
+        && true
+        && t.flips == 0""",
             ),
         ),
     ),

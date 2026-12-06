@@ -6,7 +6,7 @@
 //! backend, and each call's entry of the launch table names the keys of the modules it reached
 //! ([`module_keys`]). The engine compiles those keys the cache's roots lack in compile jobs, which
 //! are processes of the compile environment bounded by the host's job slots and memory
-//! ([`compile::Jobs`]), loads every module into the device's context
+//! ([`builder::Jobs`]), loads every module into the device's context
 //! ([`Compiler::prepare_load`], [`Compiler::finish_load`]), and serves a generation that holds
 //! them. Nothing compiles while it serves: a module a launching context lacks is an error.
 //!
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, Result, bail};
-use compile::{Build, Cache, Jobs, Key, Target};
+use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
 use ops::Image;
 use ops::compute::StagedModule;
@@ -348,12 +348,12 @@ impl PreparedModules {
     }
 }
 
-/// The executable's sysroot (`compile::sysroot`), when it holds a compile environment: what
+/// The executable's sysroot (`builder::sysroot`), when it holds a compile environment: what
 /// compiles a source the cache's roots lack. A process without one serves what the roots hold,
 /// and states why it compiles nothing.
 fn sysroot() -> Option<&'static Path> {
-    let located = compile::sysroot::locate().and_then(|sysroot| {
-        let project = sysroot.path().join(compile::PROJECT);
+    let located = builder::sysroot::locate().and_then(|sysroot| {
+        let project = sysroot.path().join(builder::PROJECT);
         anyhow::ensure!(
             project.is_dir(),
             "the sysroot {} (named by {}) holds no compile environment at {}",
@@ -373,7 +373,7 @@ fn sysroot() -> Option<&'static Path> {
 }
 
 /// The compile environment of the executable's sysroot ([`sysroot`]) brought to its lock, with
-/// its toolchain ([`compile::Environment::of`]): what a start's compile jobs compile with
+/// its toolchain ([`builder::Environment::of`]): what a start's compile jobs compile with
 /// ([`start`]). A sysroot the host has not served before is synced here (`uv sync`, seconds), so a
 /// start runs this beside the work that does not need it.
 ///
@@ -381,12 +381,12 @@ fn sysroot() -> Option<&'static Path> {
 ///
 /// Why the host holds no environment: no sysroot, or one whose environment does not sync or
 /// describe itself.
-pub(crate) fn environment() -> compile::Result<(compile::Environment, compile::Toolchain)> {
-    compile::Environment::of(sysroot())
+pub(crate) fn environment() -> builder::Result<(builder::Environment, builder::Toolchain)> {
+    builder::Environment::of(sysroot())
 }
 
 /// What the compile environment's sync ([`environment`]) gives.
-type Synced = compile::Result<(compile::Environment, compile::Toolchain)>;
+type Synced = builder::Result<(builder::Environment, builder::Toolchain)>;
 
 /// The compile environment's sync ([`environment`]) running on a thread of its own beside the
 /// start's other work, which the start waits for on every path it takes: for the environment
@@ -420,7 +420,7 @@ impl Syncing {
     ///
     /// As [`environment`], and when the sync panicked.
     pub(crate) fn wait(mut self) -> Synced {
-        let panicked = || compile::Error::Toolchain {
+        let panicked = || builder::Error::Toolchain {
             kind: None,
             message: "the compile environment's sync panicked".to_owned(),
         };
@@ -547,7 +547,7 @@ pub fn generation(number: u64) -> ops::Generation {
 /// devices; `None` for a start onto the meta device, which compiles nothing.
 ///
 /// The devices' architecture and model key every module, so a start's devices are of one model.
-/// The cache's roots and its jobs' bounds are the deployment's `compile_config`: its read-only
+/// The cache's roots and its jobs' bounds are the deployment's `builder_config`: its read-only
 /// roots are searched first, in order, then its writable root, the deployment's in the user's
 /// cache directory (`deployments/<name>/modules`) unless the options state one. The pinned
 /// third-party sources lie in the deployment's cache directory (`pins`).
@@ -564,7 +564,7 @@ pub fn generation(number: u64) -> ops::Generation {
 pub(crate) fn start(
     launch: &EngineArgs,
     meta: bool,
-    environment: impl FnOnce() -> compile::Result<(compile::Environment, compile::Toolchain)>,
+    environment: impl FnOnce() -> builder::Result<(builder::Environment, builder::Toolchain)>,
 ) -> Result<Option<Arc<Compiler>>> {
     serve(launch)?;
     if meta || launch.devices.is_empty() {
@@ -593,7 +593,7 @@ pub(crate) fn start(
         ),
     };
 
-    let options = &launch.engine_config.compile;
+    let options = &launch.engine_config.builder;
     let directory = service::deployment(&service::cache_directory()?, &launch.deployment)?;
     let writable = options
         .writable_root
@@ -623,7 +623,7 @@ pub(crate) fn start(
         .module_keys
         .iter()
         .map(|key| Key::parse(key))
-        .collect::<compile::Result<BTreeSet<Key>>>()
+        .collect::<builder::Result<BTreeSet<Key>>>()
         .context("the module keys the revision records")?;
     tracing::info!(
         recorded = recorded.len(),
@@ -684,6 +684,16 @@ pub(crate) fn properties() -> std::result::Result<Properties, String> {
 /// The compiler of the process's devices: `None` before a start of devices made one.
 pub(crate) fn compiler() -> Option<&'static Compiler> {
     COMPILER.get().map(Arc::as_ref)
+}
+
+/// The already-resolved compile environment and toolchain description of this process's compiler,
+/// allowing child processes (such as the colocated sanitizer) to skip re-running
+/// `hlse-compile toolchain --json` on every spawn.
+pub(crate) fn resolved_environment() -> Option<(builder::Environment, builder::Toolchain)> {
+    compiler()?
+        .jobs
+        .environment()
+        .map(|(environment, toolchain)| (environment.clone(), toolchain.clone()))
 }
 
 /// What the process's modules are compiled for: its compiler's toolchain, target and device, or
@@ -906,12 +916,12 @@ impl Compiler {
     pub(crate) fn images(
         &self,
         device: DeviceId,
-        sources: &[(compile::OwnedSource, Vec<compile::OwnedConstant>)],
+        sources: &[(builder::OwnedSource, Vec<builder::OwnedConstant>)],
     ) -> Result<Vec<Arc<Image>>> {
         let requests = sources
             .iter()
             .map(|(source, constants)| {
-                Ok(compile::Request::new(
+                Ok(builder::Request::new(
                     self.jobs.key(source, constants)?,
                     source,
                     constants,
@@ -946,7 +956,7 @@ impl Compiler {
         &self,
         device: DeviceId,
         keys: &[Key],
-        request: impl Fn(&Key) -> Result<compile::Request> + Sync,
+        request: impl Fn(&Key) -> Result<builder::Request> + Sync,
     ) -> Result<Vec<Arc<StagedEntry>>> {
         let entries = self.staged.resolve_batch(keys, |owned| {
             let directories = self.directories(device, owned, &request)?;
@@ -976,7 +986,7 @@ impl Compiler {
         &self,
         device: DeviceId,
         keys: &[Key],
-        request: impl Fn(&Key) -> Result<compile::Request>,
+        request: impl Fn(&Key) -> Result<builder::Request>,
     ) -> Result<Vec<PathBuf>> {
         let cache = self.jobs.cache();
         // Verify every key against the cache roots once in parallel across host threads rather
@@ -1007,7 +1017,7 @@ impl Compiler {
                 // A committed module at the key's place that `find` refused does not verify
                 // under the key the writable root holds: its files, or its seal, were altered.
                 let place = cache.writable().join(key.as_str());
-                if place.join(compile::COMMITTED).is_file() {
+                if place.join(builder::COMMITTED).is_file() {
                     tracing::warn!(
                         device = device.0,
                         %key,
@@ -1067,7 +1077,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
-    use compile::Key;
+    use builder::Key;
     use platform::DeviceId;
 
     use super::{MAX_UNUSED_IMAGES, StageCache, Syncing, prune_unused_entries};
@@ -1328,7 +1338,7 @@ mod tests {
             Syncing::of(move || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 ended.store(true, std::sync::atomic::Ordering::SeqCst);
-                Err(compile::Error::Toolchain {
+                Err(builder::Error::Toolchain {
                     kind: None,
                     message: "stand-in sync".to_owned(),
                 })

@@ -191,9 +191,9 @@ async fn member_loop(
                 let mut state = incoming.state;
                 let target_sysroot = req.has_sysroot.then(|| {
                     if req.sysroot.is_empty() {
-                        compile::sysroot::Named::Unset
+                        builder::sysroot::Named::Unset
                     } else {
-                        compile::sysroot::Named::Path(PathBuf::from(&req.sysroot))
+                        builder::sysroot::Named::Path(PathBuf::from(&req.sysroot))
                     }
                 });
                 let same_image =
@@ -250,7 +250,7 @@ async fn member_loop(
                                 req.digest
                             );
                         }
-                        if let Some(named @ compile::sysroot::Named::Path(_)) = &target_sysroot {
+                        if let Some(named @ builder::sysroot::Named::Path(_)) = &target_sysroot {
                             named.locate().with_context(|| {
                                 format!("locating target sysroot on host {}", identity.host)
                             })?;

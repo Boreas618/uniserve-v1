@@ -319,11 +319,11 @@ pub(crate) fn modules(
     keys: &std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)>,
     operator: Option<&str>,
     kernel: &Arc<Image>,
-) -> Vec<(compile::Key, Arc<Image>)> {
+) -> Vec<(builder::Key, Arc<Image>)> {
     keys.iter()
         .filter(|(launched, _)| operator.is_none_or(|operator| launched.as_ref() == operator))
         .flat_map(|(_, entry)| entry.split(' ').skip(2))
-        .map(|word| (compile::Key::parse(word).unwrap(), Arc::clone(kernel)))
+        .map(|word| (builder::Key::parse(word).unwrap(), Arc::clone(kernel)))
         .collect()
 }
 
@@ -822,7 +822,7 @@ fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
     let (runner, serving) = captured();
 
     // Another module that no call of the runner reaches.
-    let unlaunched = compile::Key::parse(&"0".repeat(64)).unwrap();
+    let unlaunched = builder::Key::parse(&"0".repeat(64)).unwrap();
     let next = Arc::new(
         serving
             .next(2)

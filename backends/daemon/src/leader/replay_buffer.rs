@@ -181,10 +181,11 @@ impl ReplayBuffer {
 
     /// Returns a snapshot of recent real batches matching `filter`.
     ///
-    /// Strictly prefers multi-row batches (`rows.len() >= 2`) when present so `Sanitizer`'s
-    /// matched-sample `B/2 + B/2` self-calibration receives real multi-row batches, falling back
-    /// to single-row batches when only concurrency-1 or warmup traffic exists. Returns empty when
-    /// no real batches match (never synthesizes inputs).
+    /// Prioritizes real batches with `rows.len() >= 4` (so `Sanitizer`'s matched-sample
+    /// `B/2 + B/2` self-calibration exercises multi-row GEMM/MoE tiling in BOTH halves) ahead of
+    /// `2..=3`-row batches, falling back to single-row batches only when no multi-row batch exists
+    /// (such as concurrency-1 or single-request warmup traffic). Returns empty when no real
+    /// batches match (never synthesizes inputs).
     pub fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
@@ -192,8 +193,11 @@ impl ReplayBuffer {
         let mut state = self.lock();
         self.flush_locked(&mut state);
 
-        // Build filtered candidates newest-first without mutating stored batches.
-        let mut multi_row = Vec::new();
+        // Scan newest-first without mutating stored batches; stop as soon as `max_batches`
+        // `rows >= 4` batches fit within `max_total_tokens`.
+        let mut quad_plus = Vec::new();
+        let mut quad_tokens = 0usize;
+        let mut pair_or_triple = Vec::new();
         let mut single_row = Vec::new();
         for batch in state.batches.iter().rev() {
             let rows: Vec<ReplayRow> = batch
@@ -219,30 +223,44 @@ impl ReplayBuffer {
                 seq: batch.seq,
                 rows,
             };
-            if filtered.rows.len() >= 2 {
-                multi_row.push(filtered);
-            } else {
+            let batch_tokens = filtered.total_tokens();
+            if batch_tokens == 0 || batch_tokens > filter.max_total_tokens {
+                continue;
+            }
+            if filtered.rows.len() >= 4 {
+                if quad_tokens.saturating_add(batch_tokens) <= filter.max_total_tokens {
+                    quad_tokens = quad_tokens.saturating_add(batch_tokens);
+                    quad_plus.push(filtered);
+                    if quad_plus.len() >= filter.max_batches {
+                        break;
+                    }
+                }
+            } else if filtered.rows.len() >= 2 {
+                if pair_or_triple.len() < filter.max_batches {
+                    pair_or_triple.push(filtered);
+                }
+            } else if quad_plus.is_empty()
+                && pair_or_triple.is_empty()
+                && single_row.len() < filter.max_batches
+            {
                 single_row.push(filtered);
             }
         }
 
-        // Prefer multi-row batches when present; fall back to single-row only if none fit.
-        let primary = if !multi_row.is_empty() {
-            multi_row
+        // Prefer `rows >= 4`, then `2..=3` rows, falling back to single-row only when no
+        // multi-row batch exists.
+        let mut selected = Vec::with_capacity(filter.max_batches);
+        let mut tokens_used = 0usize;
+        let candidates: Vec<ReplayBatch> = if !quad_plus.is_empty() || !pair_or_triple.is_empty() {
+            quad_plus.into_iter().chain(pair_or_triple).collect()
         } else {
             single_row
         };
-
-        let mut selected = Vec::new();
-        let mut tokens_used = 0usize;
-        for batch in primary {
+        for batch in candidates {
             if selected.len() >= filter.max_batches {
                 break;
             }
             let batch_tokens = batch.total_tokens();
-            if batch_tokens == 0 {
-                continue;
-            }
             if tokens_used.saturating_add(batch_tokens) > filter.max_total_tokens {
                 continue;
             }
@@ -250,7 +268,7 @@ impl ReplayBuffer {
             selected.push(batch);
         }
         // Return in chronological order (oldest selected first).
-        selected.reverse();
+        selected.sort_by_key(|batch| batch.seq);
         selected
     }
 
@@ -374,6 +392,34 @@ mod tests {
         assert_eq!(multi[0].rows.len(), 2);
         assert_eq!(multi[0].rows[0].request_id, 2);
         assert_eq!(multi[0].rows[1].request_id, 3);
+
+        // When a `rows >= 4` batch sits behind newer 2-row tail batches, snapshot prioritizes the
+        // `rows >= 4` batch so `B/2 + B/2` self-calibration keeps >= 2 rows per half.
+        let quad_seq = buf
+            .record_batch(vec![
+                row(10, &[1, 2], &[3], ReplayKind::Decode),
+                row(11, &[4, 5], &[6], ReplayKind::Decode),
+                row(12, &[7, 8], &[9], ReplayKind::Decode),
+                row(13, &[10, 11], &[12], ReplayKind::Decode),
+            ])
+            .unwrap();
+        for tail in 0..4_u64 {
+            buf.record_batch(vec![
+                row(20 + tail * 2, &[1, 2], &[3], ReplayKind::Decode),
+                row(21 + tail * 2, &[4, 5], &[6], ReplayKind::Decode),
+            ]);
+        }
+        let prioritized = buf.snapshot(&ReplayFilter {
+            max_batches: 2,
+            ..ReplayFilter::default()
+        });
+        assert_eq!(prioritized.len(), 2);
+        assert!(
+            prioritized
+                .iter()
+                .any(|b| b.seq == quad_seq && b.rows.len() == 4),
+            "4-row batch must not be crowded out by newer 2-row tail batches"
+        );
     }
 
     #[test]

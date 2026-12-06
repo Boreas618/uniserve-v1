@@ -42,7 +42,7 @@ members = [
     "backends/ops",
     "backends/ops/derive",
     "backends/nn",
-    "backends/compile",
+    "backends/builder",
 
     # Layer 3: WebAssembly packages
     "packages/layers",
@@ -140,7 +140,7 @@ tensor = { path = "backends/tensor" }
 ops = { path = "backends/ops" }
 ops-derive = { path = "backends/ops/derive" }
 nn = { path = "backends/nn" }
-compile = { path = "backends/compile" }
+builder = { path = "backends/builder" }
 
 # ---- Layer 3: WebAssembly packages ----
 layers = { path = "packages/layers" }
@@ -354,7 +354,7 @@ interface = ["hlse", "hlse-macros", "hlse-identity", "proto", "proto-derive"]
 # (`registry`), the Storage Server and its client's transfers (`storage-server`, `storage`), the
 # descriptors, sockets, signals, memory files and mappings every process uses (`service`), and
 # the work each runs in a child process of its own: codecs (`media`), kernel and module builds
-# (`compile`) and checkpoint downloads (`download`).
+# (`builder`) and checkpoint downloads (`download`).
 backend = [
     "platform",
     "registry",
@@ -362,7 +362,7 @@ backend = [
     "storage",
     "service",
     "media",
-    "compile",
+    "builder",
     "download",
 ]
 # Tensors, operators and layers: computation over storage a backend owns, through its safe API.

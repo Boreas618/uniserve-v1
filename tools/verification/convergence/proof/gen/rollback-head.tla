@@ -56,7 +56,7 @@ LastEnd(x) == x.ended[Len(x.ended)]
 RolledUpdate(x) == x.active /\ x.u.phase = "rolled_back"
 (* The continuation of a preparation: its copies, its spawns, or the claims *)
 (* of the target epoch.                                                     *)
-Preparing(x) == x.cont.k \in {"spawns", "copies"} \/ (x.cont.k = "claims" /\ x.cont.finish.k = "prepare")
+Preparing(x) == x.cont.k \in {"spawns", "copies", "sanitizers"} \/ (x.cont.k = "claims" /\ x.cont.finish.k = "prepare")
 
 
 (* The facts of one daemon state `x` with the outputs `out` sent so far     *)
@@ -103,7 +103,7 @@ DueOK(due, targets, texited, form, phase) ==
 PhaseOK(epoch, form, on, phase, back, ck, cfk, cnext, launches, tdraining) ==
     /\ phase = "preparing" => ~back
     /\ back => phase # "committed"
-    /\ (ck \in {"spawns", "copies"} \/ (ck = "claims" /\ cfk = "prepare")) => phase \in {"preparing", "abandoned"}
+    /\ (ck \in {"spawns", "copies", "sanitizers"} \/ (ck = "claims" /\ cfk = "prepare")) => phase \in {"preparing", "abandoned"}
     /\ phase = "trial" => ck = "none" /\ ~back
     /\ ck = "restarts" => phase \notin {"committed", "switching", "trial"} /\ ~back
     /\ on => form = "generation"
@@ -474,7 +474,7 @@ LEMMA SetRetentionR ==
 LEMMA SetContR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW c, ContOK(c),
          c.k # "none" => w.d.active,
-         c.k \in {"spawns", "copies"} => U(w).phase \in {"preparing", "abandoned"},
+         c.k \in {"spawns", "copies", "sanitizers"} => U(w).phase \in {"preparing", "abandoned"},
          c.k = "claims" /\ c.finish.k = "prepare" => U(w).phase \in {"preparing", "abandoned"},
          U(w).phase = "trial" => c.k = "none",
          c.k = "spawns" => c.next \in DOMAIN U(w).launches,
@@ -769,6 +769,12 @@ LEMMA SpawnAskR ==
   PROVE  WorldR(SpawnAsk(w, launch), b) /\ U(SpawnAsk(w, launch)) = U(w) /\ SpawnAsk(w, launch).d.active = w.d.active
   BY AskR DEF SpawnAsk, GenCmd
 
+LEMMA HoldSanitizerAskR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, NEW held
+  PROVE  WorldR(HoldSanitizerAsk(w, launch, held), b) /\ U(HoldSanitizerAsk(w, launch, held)) = U(w)
+         /\ HoldSanitizerAsk(w, launch, held).d.active = w.d.active
+         /\ HoldSanitizerAsk(w, launch, held).d.cont = w.d.cont
+  BY AskR DEF HoldSanitizerAsk, GenCmd
 
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
