@@ -4,7 +4,7 @@ use std::process::exit;
 use hlse_core::device_storage::{
     Allocate, AllocateBatch, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image,
     Input, ItemId, Kill, LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put,
-    ReclaimInput, ReclaimOutput, ReclaimQueue, ReclaimRefusal, Retainer, SHADOW_ITEM, ScopeId,
+    ReclaimInput, ReclaimOutput, ReclaimQueue, ReclaimRefusal, Retainer, SANITIZER_ITEM, ScopeId,
     SessionId, ShootState, StorageHolder, StorageId, StorageState, TensorAccess, TensorRecord,
     WindowOwner,
 };
@@ -213,6 +213,48 @@ impl Rig {
             }
         }
         self.check_device(img);
+        for ((d, s, e), slots) in &img.lost {
+            for ((g, i), b) in slots {
+                if *i == SANITIZER_ITEM && *b > 0 {
+                    violated(
+                        "NoLostOutside",
+                        format!("lost slot ({d}, {s}, {e}) on GPU {g} holds {b} outside bytes"),
+                    );
+                }
+            }
+        }
+        for ((d, g), cap) in &img.outside_limits {
+            let mut outside: BTreeMap<(ScopeId, EpochId, ItemId), u64> = BTreeMap::new();
+            for (_, st) in &img.procs {
+                if st.lifecycle != ProcLifecycle::Connected || st.identity.deployment != *d {
+                    continue;
+                }
+                for ((gg, i), b) in &st.reservations {
+                    if gg == g && *i == SANITIZER_ITEM {
+                        let slot = outside.entry((st.identity.scope, st.epoch, *i)).or_default();
+                        *slot = (*slot).max(*b);
+                    }
+                }
+            }
+            for ((dd, s, e), slots) in &img.lost {
+                if dd != d {
+                    continue;
+                }
+                for ((gg, i), b) in slots {
+                    if gg == g && *i == SANITIZER_ITEM {
+                        let slot = outside.entry((*s, *e, *i)).or_default();
+                        *slot = (*slot).max(*b);
+                    }
+                }
+            }
+            let used: u64 = outside.values().sum();
+            if used > *cap {
+                violated(
+                    "OutsideBound",
+                    format!("deployment {d} on GPU {g} holds {used} outside bytes past its cap {cap}"),
+                );
+            }
+        }
         for (p, st) in &img.procs {
             if !st.reservations.is_empty() && st.lifecycle != ProcLifecycle::Connected {
                 violated("ReservedLive", format!("process {p} reserves while {:?}", st.lifecycle));
@@ -684,7 +726,7 @@ fn no_device_admission() {
     r.claim(1, 1, vec![], 11);
     r.launch(1, 1, 1, 1, Some(11));
     r.take(Input::Calibrate { gpu: GPU, bytes: 2 });
-    r.reserve(1, None, vec![(SHADOW_ITEM, 1)]);
+    r.reserve(1, None, vec![(SANITIZER_ITEM, 1)]);
     premise(r.m.device(GPU).room == Some(2), "a room of two bytes stands");
     premise(r.m.device(GPU).usage() == Some(1), "one outside-quota byte is held");
     r.allocate(1, GPU, 2);
@@ -939,8 +981,32 @@ fn partial_batch_grant() {
     r.made_batch(first.unwrap(), vec![1, 2]);
 }
 
+/// A worker reserves `SANITIZER_ITEM` and disconnects while its epoch is claimed:
+/// `NoLostOutside` forbids outside-quota reservations from entering `lost`.
+fn lost_outside() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.reserve(1, None, vec![(SANITIZER_ITEM, 10)]);
+    premise(r.m.outside_usage(1, GPU) == Some(10), "sanitizer bytes reserved");
+    r.take(Input::DisconnectProc { proc_id: 1 });
+}
+
+/// A worker reserves `SANITIZER_ITEM` past the deployment's outside-quota cap on GPU:
+/// refused in the design with `OutsideExceeded`.
+fn no_outside_limit_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.take(Input::SetOutsideLimit { deployment: 1, gpu: GPU, bytes: 1 });
+    premise(r.m.outside_limit(1, GPU) == Some(1), "an outside limit of one byte stands");
+    r.reserve(1, None, vec![(SANITIZER_ITEM, 2)]);
+}
+
 fn main() {
-    let scenarios: [(&str, fn()); 25] = [
+    let scenarios: [(&str, fn()); 27] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
@@ -966,6 +1032,8 @@ fn main() {
         ("BatchStatedAdmission", batch_stated_admission),
         ("NoBatchDeviceAdmission", no_batch_device_admission),
         ("PartialBatchGrant", partial_batch_grant),
+        ("LostOutside", lost_outside),
+        ("NoOutsideLimitAdmission", no_outside_limit_admission),
     ];
     let only = std::env::args().nth(1);
     for (name, run) in scenarios {

@@ -19,7 +19,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use compile::Value;
+use builder::Value;
 use nn::weights::Provenance;
 use nn::{WeightKey, WeightLoader};
 use ops::LaunchGrid;

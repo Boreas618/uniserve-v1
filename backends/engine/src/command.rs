@@ -16,12 +16,12 @@
 //! `hlse engine --describe`, its input on standard input and its result on standard output
 //! (`crate::describe`).
 //!
-//! An engine starts its resident shadow sandbox from the same image, as
-//! `hlse engine --shadow-worker FD [--shadow-ipc FD] --lifeline FD` (`crate::process::shadow`):
-//! the spec descriptor holds the sandbox's launch, the IPC descriptor is its end of a socket pair
-//! with the engine, and the lifeline the read end of a pipe whose write end the engine holds. A
-//! peer engine starts its member of a sandbox whose ranks span hosts the same way, with no IPC
-//! descriptor: the member speaks with its leader alone.
+//! An engine starts its colocated sanitizer from the same image, as
+//! `hlse engine --sanitizer FD [--sanitizer-ipc FD] --lifeline FD` (`crate::process::sanitizer`):
+//! the spec descriptor holds the sanitizer's launch, the IPC descriptor is its end of a socket
+//! pair with the engine, and the lifeline the read end of a pipe whose write end the engine holds.
+//! A peer engine starts its member of a sanitizer whose ranks span hosts the same way, with no
+//! IPC descriptor: the member speaks with its leader alone.
 
 use anyhow::{Context as _, Result};
 use service::{exit_reason, logging};
@@ -34,29 +34,29 @@ pub struct Args {
     #[arg(
         long,
         value_name = "FD",
-        required_unless_present_any = ["shadow_worker", "describe"]
+        required_unless_present_any = ["sanitizer", "describe"]
     )]
     pub launch: Option<i32>,
     /// Describe an epoch update's target on this host instead of serving it: read the
     /// description's input (`proto::config::Describing`, JSON) on standard input, write what
     /// placing the host's ranks on its GPUs costs (`proto::config::Description`, JSON) on
     /// standard output, and end (`process::Describe`).
-    #[arg(long, hide = true, conflicts_with_all = ["launch", "shadow_worker"])]
+    #[arg(long, hide = true, conflicts_with_all = ["launch", "sanitizer"])]
     pub describe: bool,
     /// The descriptor of the lifeline the supervising daemon passed (`proto::LIFELINE_OPTION`):
     /// the read end of a pipe whose write end the daemon holds. The process ends once the pipe
     /// does.
     #[arg(long, value_name = "FD")]
     pub lifeline: Option<i32>,
-    /// The descriptor of the specification of a resident shadow sandbox the engine starts
-    /// (`crate::process::shadow`): a sealed file holding the sandbox's launch. The process is
-    /// then the sandbox, not an engine.
+    /// The descriptor of the specification of a colocated sanitizer the engine starts
+    /// (`crate::process::sanitizer`): a sealed file holding the sanitizer's launch. The process
+    /// is then the sanitizer, not an engine.
     #[arg(long, value_name = "FD", hide = true)]
-    pub shadow_worker: Option<i32>,
-    /// The descriptor of the sandbox's end of its socket pair with the engine that started it;
-    /// none for the member of a sandbox across hosts, which speaks with its leader alone.
-    #[arg(long, value_name = "FD", hide = true, requires = "shadow_worker")]
-    pub shadow_ipc: Option<i32>,
+    pub sanitizer: Option<i32>,
+    /// The descriptor of the sanitizer's end of its socket pair with the engine that started it;
+    /// none for the member of a sanitizer across hosts, which speaks with its leader alone.
+    #[arg(long, value_name = "FD", hide = true, requires = "sanitizer")]
+    pub sanitizer_ipc: Option<i32>,
 }
 
 /// Serves the engine process `args` describes, logging at `levels`, until its daemon commands it
@@ -79,12 +79,12 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
         // SAFETY: `command::run` is the first call in the process, before any threads are spawned.
         unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
     }
-    // A shadow sandbox is the engine's child, not its daemon's: the exit reason is the engine's
-    // to state, and the sandbox states its NCCL files in the section of the engine's shared
-    // memory file the engine lent it.
-    if let Some(spec) = args.shadow_worker {
+    // A sanitizer is the engine's child, not its daemon's: the exit reason is the engine's to
+    // state, and the sanitizer states its NCCL files in the section of the engine's shared memory
+    // file the engine lent it.
+    if let Some(spec) = args.sanitizer {
         service::shared_memory::take();
-        return shadow(spec, args.shadow_ipc, args.lifeline, levels);
+        return sanitizer(spec, args.sanitizer_ipc, args.lifeline, levels);
     }
     if args.describe {
         return describe(levels);
@@ -136,17 +136,14 @@ fn describe(levels: &logging::Levels) -> Result<()> {
     Ok(())
 }
 
-/// The resident shadow sandbox an engine started (`crate::process::shadow`), over the
+/// The colocated sanitizer an engine started (`crate::process::sanitizer`), over the
 /// specification at `spec` and its end of the socket pair at `ipc` (none for a member of a
-/// sandbox across hosts), until the engine shuts it down or is gone. It ends at once without
-/// destroying its communicators: their NCCL files, which it stated, are removed by the engine
-/// once it reaped the sandbox, or by the engine's daemon once the engine's session is gone
-/// (`crate::process::shadow`).
+/// sanitizer across hosts), until its verification completes or the engine shuts it down.
 ///
 /// # Errors
 ///
-/// When the specification cannot be read or the sandbox cannot start.
-fn shadow(
+/// When the specification cannot be read or the sanitizer cannot start.
+fn sanitizer(
     spec: i32,
     ipc: Option<i32>,
     lifeline: Option<i32>,
@@ -155,10 +152,10 @@ fn shadow(
     let lifeline = lifeline.map(take_lifeline).transpose()?;
     follow_lifeline(lifeline);
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
-    logging::init("Shadow", levels, logging::Output::Stderr);
+    logging::init("Sanitizer", levels, logging::Output::Stderr);
     exit_reason::report_panics();
     crate::heap::start();
-    crate::process::run_shadow_worker(spec, ipc)
+    crate::process::run_sanitizer_worker(spec, ipc)
 }
 
 /// The launch the daemon passed at the inherited descriptor `descriptor`, read whole; the
@@ -190,7 +187,7 @@ fn take_lifeline(descriptor: i32) -> Result<std::os::fd::OwnedFd> {
 
 /// Ends this process once its supervisor is gone: the end of the lifeline's pipe
 /// arrives once the daemon, and every successor a hot restart passed its processes to, ended,
-/// however they ended; for a shadow sandbox, once its engine ended.
+/// however they ended; for a sanitizer, once its engine ended.
 fn follow_lifeline(lifeline: Option<std::os::fd::OwnedFd>) {
     let Some(lifeline) = lifeline else {
         return;

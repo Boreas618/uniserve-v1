@@ -31,81 +31,20 @@ impl Phases {
             Input::Commit { now_ns } => self.handle_commit(now_ns),
             Input::Rollback { failure, now_ns } => self.handle_rollback(failure, now_ns),
             Input::Done { done, now_ns } => self.handle_done(done, now_ns),
-            Input::BeginTrial => {
-                let in_trial = match &self.active {
-                    Some(u) => stage_eq(u.stage, Stage::Trial),
-                    None => false,
-                };
-                if in_trial {
-                    self.trial_observing = true;
-                }
-            }
+            Input::BeginTrial => self.handle_begin_trial(),
             Input::ThresholdFailed {
                 update,
                 failure,
                 now_ns,
-            } => {
-                let should_rollback = self.trial_observing && match &self.active {
-                    Some(u) => u.number == update && stage_eq(u.stage, Stage::Trial),
-                    None => false,
-                };
-                if should_rollback {
-                    self.roll_back(failure, None, now_ns);
-                    self.finish_if_ended(now_ns);
-                }
-                proof { self.lemma_wf_implies_spec_inv(); }
-            }
-            Input::Tick { now_ns } => {
-                let expired = match &self.active {
-                    Some(u) => {
-                        stage_eq(u.stage, Stage::Trial)
-                            && match u.trial_began_ns {
-                                Some(began) => sat_add(began, u.trial_ns) <= now_ns,
-                                None => false,
-                            }
-                    }
-                    None => false,
-                };
-                if expired {
-                    self.handle_commit(now_ns);
-                }
-            }
+            } => self.handle_threshold_failed(update, failure, now_ns),
+            Input::Tick { now_ns } => self.handle_tick(now_ns),
             Input::PromoteStandby {
                 host,
                 group,
                 rank,
                 launch,
                 program,
-            } => {
-                let program_host = clone_string(&host);
-                self.emit(Output::Adopt {
-                    host: clone_string(&host),
-                    group,
-                    rank,
-                    launch,
-                    epoch: None,
-                });
-                self.emit(Output::Command(Command {
-                    host,
-                    launch,
-                    command: EngineCommand::Promote {
-                        recompute: false,
-                        grow: false,
-                    },
-                }));
-                if program {
-                    // The promoted engine executes the serving program from its next step; its
-                    // end is an input, which no update awaits.
-                    let ticket = self.issue();
-                    self.emit(Output::Program(Program {
-                        ticket,
-                        host: program_host,
-                        launch,
-                        build: false,
-                        restore: true,
-                    }));
-                }
-            }
+            } => self.handle_promote_standby(host, group, rank, launch, program),
             Input::Steer {
                 recompute,
                 share,
@@ -117,6 +56,102 @@ impl Phases {
                 epochs,
                 hosts,
             } => self.retain(engines, ended, epochs, hosts),
+        }
+    }
+
+    fn handle_begin_trial(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_recovering(old(self).spec_view()) ==> final(self).spec_view() == old(self).spec_view(),
+            !spec_updater_recovering(old(self).spec_view()) ==> spec_updater_begin_trial(old(self).spec_view(), final(self).spec_view()),
+    {
+        let in_trial = match &self.active {
+            Some(u) => stage_eq(u.stage, Stage::Trial),
+            None => false,
+        };
+        if in_trial {
+            self.trial_observing = true;
+        }
+    }
+
+    fn handle_threshold_failed(&mut self, update: u64, failure: Failure, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_recovering(old(self).spec_view()) ==> final(self).spec_view() == old(self).spec_view(),
+            !spec_updater_recovering(old(self).spec_view()) ==> spec_updater_threshold(old(self).spec_view(), final(self).spec_view(), update),
+    {
+        let should_rollback = self.trial_observing && match &self.active {
+            Some(u) => u.number == update && stage_eq(u.stage, Stage::Trial),
+            None => false,
+        };
+        if should_rollback {
+            self.roll_back(failure, None, now_ns);
+            self.finish_if_ended(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    fn handle_tick(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_recovering(old(self).spec_view()) ==> final(self).spec_view() == old(self).spec_view(),
+            !spec_updater_recovering(old(self).spec_view()) ==> spec_updater_tick(old(self).spec_view(), final(self).spec_view()),
+    {
+        let expired = match &self.active {
+            Some(u) => {
+                stage_eq(u.stage, Stage::Trial)
+                    && match u.trial_began_ns {
+                        Some(began) => sat_add(began, u.trial_ns) <= now_ns,
+                        None => false,
+                    }
+            }
+            None => false,
+        };
+        if expired {
+            self.handle_commit(now_ns);
+        }
+    }
+
+    fn handle_promote_standby(&mut self, host: String, group: String, rank: u32, launch: u64, program: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let program_host = clone_string(&host);
+        self.emit(Output::Adopt {
+            host: clone_string(&host),
+            group,
+            rank,
+            launch,
+            epoch: None,
+        });
+        self.emit(Output::Command(Command {
+            host,
+            launch,
+            command: EngineCommand::Promote {
+                recompute: false,
+                grow: false,
+            },
+        }));
+        if program {
+            // The promoted engine executes the serving program from its next step; its
+            // end is an input, which no update awaits.
+            let ticket = self.issue();
+            self.emit(Output::Program(Program {
+                ticket,
+                host: program_host,
+                launch,
+                build: false,
+                restore: true,
+            }));
         }
     }
 
@@ -213,6 +248,17 @@ impl Phases {
                 other => self.handle_relaunched(launch, Err(outcome_reason(other)), Vec::new(), now_ns),
             },
             Effect::Program { .. } => self.program_done(ticket, outcome, now_ns),
+            Effect::HoldSanitizer { held: true, .. } => {
+                self.sanitizer_held_done(ticket, outcome, now_ns)
+            }
+            Effect::HoldSanitizer { held: false, .. } => {
+                // Releasing a held sanitizer is fire-and-forget cleanup after an abandon or
+                // rollback; its end changes no updater state.
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+            }
             Effect::Restart { .. } => {
                 // A start every one of which a recovery awaits before it settles: none ends
                 // outside one.

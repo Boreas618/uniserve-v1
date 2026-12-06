@@ -115,7 +115,7 @@ enum Plan {
     /// mapped to the generation's). Nothing is loaded, profiled or measured: the replaced keys
     /// are compiled and loaded, and each graph that launches them is copied with its kernel
     /// nodes launching the new modules ([`Change::Sources`]).
-    Sources(Arc<BTreeMap<compile::Key, compile::Key>>),
+    Sources(Arc<BTreeMap<builder::Key, builder::Key>>),
 }
 
 /// Makes generation `generation` of kernels ready beside the serving one on every worker
@@ -367,7 +367,7 @@ pub(crate) fn kernels(
 struct Staged {
     held: Vec<Arc<ops::Generation>>,
     /// Each device's [`superseded`] modules, in the workers' order.
-    superseded: Vec<BTreeSet<compile::Key>>,
+    superseded: Vec<BTreeSet<builder::Key>>,
     plan: Plan,
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
     /// The kernel sources of the generation's packages, for a generation of other graph options.
@@ -665,7 +665,7 @@ fn stage_modules(
 
     // Every call of a registered kernel names the modules it reached: those of the launch tables
     // a device's serving generation lacks are compiled and loaded on it.
-    let mut wanted: BTreeSet<compile::Key> = BTreeSet::new();
+    let mut wanted: BTreeSet<builder::Key> = BTreeSet::new();
     for (operator, entries) in &keys {
         for entry in entries {
             // A registered kernel's call names the path it resolved to, its identity and the
@@ -677,7 +677,7 @@ fn stage_modules(
                 );
             }
             for word in entry.split(' ').skip(2) {
-                wanted.insert(compile::Key::parse(word)?);
+                wanted.insert(builder::Key::parse(word)?);
             }
         }
     }
@@ -706,7 +706,7 @@ fn stage_modules(
             .map(|(worker, kernels)| {
                 let wanted = &wanted;
                 scope.spawn(move || {
-                    let lacking: BTreeSet<compile::Key> = wanted
+                    let lacking: BTreeSet<builder::Key> = wanted
                         .iter()
                         .filter(|key| kernels.module(key).is_none())
                         .cloned()
@@ -781,7 +781,7 @@ pub(crate) fn profile(
 }
 
 /// One device's loaded module images, keyed by compile key.
-type DeviceModules = Vec<(compile::Key, Arc<ops::Image>)>;
+type DeviceModules = Vec<(builder::Key, Arc<ops::Image>)>;
 
 /// Finishes CUDA loading for every device's [`PreparedModules`] in parallel across devices
 /// (no-op for entries whose modules were already in the process cache).
@@ -1056,7 +1056,7 @@ fn by_operator(launched: &[Vec<Keys>]) -> BTreeMap<String, BTreeSet<String>> {
 /// # Errors
 ///
 /// A launch entry whose module key does not read.
-fn superseded(launched: &[Vec<Keys>], plan: &Plan) -> Result<Vec<BTreeSet<compile::Key>>> {
+fn superseded(launched: &[Vec<Keys>], plan: &Plan) -> Result<Vec<BTreeSet<builder::Key>>> {
     launched
         .iter()
         .enumerate()
@@ -1089,9 +1089,9 @@ fn superseded(launched: &[Vec<Keys>], plan: &Plan) -> Result<Vec<BTreeSet<compil
 /// of other kernel sources: each key `replaced` maps is launched under the key it maps to, and
 /// every other as it serves (`Plan::Sources`).
 pub(crate) fn sourced_modules(
-    serving: &BTreeSet<compile::Key>,
-    replaced: &BTreeMap<compile::Key, compile::Key>,
-) -> BTreeSet<compile::Key> {
+    serving: &BTreeSet<builder::Key>,
+    replaced: &BTreeMap<builder::Key, builder::Key>,
+) -> BTreeSet<builder::Key> {
     serving
         .iter()
         .map(|key| replaced.get(key).unwrap_or(key).clone())
@@ -1107,10 +1107,10 @@ pub(crate) fn sourced_modules(
 ///
 /// A launch entry whose module key does not read.
 fn relaunched<T>(
-    serving: &[BTreeSet<compile::Key>],
+    serving: &[BTreeSet<builder::Key>],
     runners: Option<&Vec<Option<T>>>,
     keys: impl Fn(&T) -> &Keys,
-) -> Result<Vec<BTreeSet<compile::Key>>> {
+) -> Result<Vec<BTreeSet<builder::Key>>> {
     serving
         .iter()
         .enumerate()
@@ -1128,10 +1128,10 @@ fn relaunched<T>(
 
 /// The modules some runner's launches reach in `serving` and no runner's in `next`.
 fn unreached(
-    serving: &[BTreeSet<compile::Key>],
-    next: &[BTreeSet<compile::Key>],
-) -> BTreeSet<compile::Key> {
-    let reached: BTreeSet<&compile::Key> = next.iter().flatten().collect();
+    serving: &[BTreeSet<builder::Key>],
+    next: &[BTreeSet<builder::Key>],
+) -> BTreeSet<builder::Key> {
+    let reached: BTreeSet<&builder::Key> = next.iter().flatten().collect();
     serving
         .iter()
         .flatten()

@@ -303,12 +303,12 @@ pub enum DataOperation {
     SetFractions {
         fractions: std::collections::BTreeMap<u32, f64>,
     },
-    /// Starts the member of the scheduler node's shadow sandbox `0.instance` on the peer's host,
-    /// after ending the one it held (`crate::process::shadow::ShadowMember::start`).
-    StartShadowMember(Box<crate::process::shadow::MemberStart>),
-    /// Ends the member of the scheduler node's shadow sandbox `instance` on the peer's host, when
-    /// the peer holds it (`crate::process::shadow::ShadowMember::end`).
-    EndShadowMember { instance: u64 },
+    /// Starts the member of the scheduler node's sanitizer `0.instance` on the peer's host,
+    /// after ending the one it held (`crate::process::sanitizer::SanitizerMember::start`).
+    StartSanitizerMember(Box<crate::process::sanitizer::MemberStart>),
+    /// Ends the member of the scheduler node's sanitizer `instance` on the peer's host, when
+    /// the peer holds it (`crate::process::sanitizer::SanitizerMember::end`).
+    EndSanitizerMember { instance: u64 },
     /// Attaches temporary switch-time host regions on a peer's Storage Server and maps each local
     /// rank's parts (`WeightBinding::attach_temporary_host_parts`).
     AttachHost {
@@ -419,7 +419,7 @@ pub(crate) struct AdapterReport {
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
     /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`,
-    /// `StartShadowMember`, `EndShadowMember`).
+    /// `StartSanitizerMember`, `EndSanitizerMember`, `AttachHost`, `DetachHost`).
     Unit,
     /// Boolean reply (`AwaitModules`).
     Bool(bool),

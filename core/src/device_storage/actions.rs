@@ -509,6 +509,8 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
             && spec_close_session(pre, post, head, (pre.heads[head].0, epoch, generation)),
         Input::Session(e) => spec_session_end(pre, post, e.session),
         Input::Calibrate { gpu, bytes } => spec_calibrate(pre, post, gpu, bytes as nat),
+        Input::SetOutsideLimit { deployment, gpu, bytes } =>
+            spec_set_outside_limit(pre, post, deployment, gpu, bytes as nat),
         Input::Prune => exists|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs),
     }
 }
@@ -633,6 +635,7 @@ impl DeviceStorage {
             ts_reservations: Vec::new(),
             gpu_locations: gpus,
             device_room: Vec::new(),
+            outside_limits: DenseMap::new(),
             locations,
             sessions: Vec::new(),
             next_storage: 0,
@@ -641,6 +644,7 @@ impl DeviceStorage {
             changed: Vec::new(),
         };
         proof {
+            reveal(outside_limits_wf);
             res.lemma_abstract_state();
             let sv = res.spec_view();
             assert(res.heads@ =~= Seq::<(HeadId, (DeploymentId, bool))>::empty());
@@ -661,6 +665,7 @@ impl DeviceStorage {
             assert(sv.weights_only =~= Set::empty());
             assert(sv.ts.res =~= Map::empty());
             assert(sv.device_room =~= Map::empty());
+            assert(sv.outside_limits =~= Map::empty());
             assert(sv.sessions =~= Map::empty());
             assert(index_view(res.retained) =~= Map::empty());
             assert(index_view(res.refs) =~= Map::empty());
@@ -733,6 +738,8 @@ impl Machine for DeviceStorage {
             Input::CloseSession { head, epoch, generation } => self.do_close_session(head, epoch, generation),
             Input::Session(e) => self.do_session_end(e),
             Input::Calibrate { gpu, bytes } => self.do_calibrate(gpu, bytes),
+            Input::SetOutsideLimit { deployment, gpu, bytes } =>
+                self.do_set_outside_limit(deployment, gpu, bytes),
             Input::Prune => self.do_prune(),
         }
     }

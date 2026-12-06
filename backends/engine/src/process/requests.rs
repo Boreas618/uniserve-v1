@@ -897,13 +897,14 @@ mod tests {
             remotes: Vec::new(),
             upstream: None,
             peer_modules: None,
-            shadow_member: None,
+            sanitizer_member: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
             shares_regions: None,
             relist_predecessor: Arc::new(Mutex::new(None)),
             transfers: Arc::new(Mutex::new(None)),
+            early_sanitizer: None,
         });
         (main, mailbox, output)
     }

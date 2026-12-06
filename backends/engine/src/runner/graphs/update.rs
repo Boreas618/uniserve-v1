@@ -408,7 +408,7 @@ impl Graph {
     fn plan_retarget(
         &self,
         next: &Arc<Generation>,
-        replaced: &BTreeMap<compile::Key, compile::Key>,
+        replaced: &BTreeMap<builder::Key, builder::Key>,
         pairs: Vec<(Arc<ops::Image>, Arc<ops::Image>)>,
         device: Option<platform::DeviceId>,
         pre_instantiate: bool,
@@ -420,7 +420,7 @@ impl Graph {
                 let entry = entry
                     .split(' ')
                     .map(|word| {
-                        compile::Key::parse(word)
+                        builder::Key::parse(word)
                             .ok()
                             .and_then(|key| replaced.get(&key))
                             .map_or_else(|| word.to_owned(), |key| key.as_str().to_owned())
@@ -465,7 +465,7 @@ fn retargeted_pairs(
     bucket: &Bucket,
     graph: &Graph,
     next: &Generation,
-    replaced: &BTreeMap<compile::Key, compile::Key>,
+    replaced: &BTreeMap<builder::Key, builder::Key>,
 ) -> Result<Option<ImagePairs>> {
     let mut pairs: ImagePairs = Vec::new();
     for (operator, entry, _) in &graph.table {
@@ -473,7 +473,7 @@ fn retargeted_pairs(
             continue;
         }
         for word in entry.split(' ').skip(2) {
-            let Some((key, next_key)) = compile::Key::parse(word)
+            let Some((key, next_key)) = builder::Key::parse(word)
                 .ok()
                 .and_then(|key| replaced.get(&key).map(|next_key| (key, next_key)))
             else {
@@ -783,7 +783,7 @@ impl Graphs {
         &self,
         bucket: &Bucket,
         next: &Generation,
-        replaced: &BTreeMap<compile::Key, compile::Key>,
+        replaced: &BTreeMap<builder::Key, builder::Key>,
     ) -> Result<Retargeted> {
         let state = self.state.borrow();
         let Some((_, graph)) = state.served(bucket) else {
@@ -809,7 +809,7 @@ impl Graphs {
         &self,
         number: u64,
         bucket: &Bucket,
-        replaced: &BTreeMap<compile::Key, compile::Key>,
+        replaced: &BTreeMap<builder::Key, builder::Key>,
     ) -> Result<RetargetPlan> {
         let state = self.state.borrow();
         let next = if state.lifecycle.phase == Phase::Preparing

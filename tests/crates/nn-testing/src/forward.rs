@@ -110,7 +110,7 @@ impl ops::Packages for MetaPackages {
 /// Sets the meta device build when no build is set: what a meta forward's calls key modules by.
 pub fn install_kernels() {
     if !ops::has_build() {
-        ops::set_build(std::sync::Arc::new(compile::Build::new(
+        ops::set_build(std::sync::Arc::new(builder::Build::new(
             "meta", "meta", "meta",
         )));
     }

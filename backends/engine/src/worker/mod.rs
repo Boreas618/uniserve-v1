@@ -282,7 +282,7 @@ pub(crate) enum Change {
 /// the key of each serving module compiled from a changed source, mapped to the key the
 /// generation compiles it under (`ops::Generation::replaced`).
 pub(crate) struct Sources {
-    pub(crate) replaced: BTreeMap<compile::Key, compile::Key>,
+    pub(crate) replaced: BTreeMap<builder::Key, builder::Key>,
 }
 
 /// What a kernel generation of other modules prepares of a worker's runners ([`Change::Model`]):
@@ -330,7 +330,7 @@ pub(crate) struct Profiled {
     /// whose fingerprints (`prints`), input copies (`copies`), and launch structure are identical
     /// to the serving graph, enabling zero-recapture `Graph::with_functions` retargeting when all
     /// replaced cubins preserve ABI.
-    pub(crate) retarget_maps: BTreeMap<Bucket, BTreeMap<compile::Key, compile::Key>>,
+    pub(crate) retarget_maps: BTreeMap<Bucket, BTreeMap<builder::Key, builder::Key>>,
     /// Every launch-table entry the model's forwards of every bucket, eager ones included,
     /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
@@ -1532,15 +1532,15 @@ fn profiled(
 fn extract_retarget_map(
     kept: &Launches,
     next: &Launches,
-) -> Option<BTreeMap<compile::Key, compile::Key>> {
+) -> Option<BTreeMap<builder::Key, builder::Key>> {
     if kept.prints != next.prints
         || kept.copies != next.copies
         || kept.table.len() != next.table.len()
     {
         return None;
     }
-    let mut replaced: BTreeMap<compile::Key, compile::Key> = BTreeMap::new();
-    let mut unchanged: BTreeSet<compile::Key> = BTreeSet::new();
+    let mut replaced: BTreeMap<builder::Key, builder::Key> = BTreeMap::new();
+    let mut unchanged: BTreeSet<builder::Key> = BTreeSet::new();
     for ((op_a, entry_a, _), (op_b, entry_b, _)) in kept.table.iter().zip(&next.table) {
         if op_a != op_b {
             return None;
@@ -1556,8 +1556,8 @@ fn extract_retarget_map(
             return None;
         }
         for (wa, wb) in words_a[prefix..].iter().zip(&words_b[prefix..]) {
-            let ka = compile::Key::parse(wa).ok()?;
-            let kb = compile::Key::parse(wb).ok()?;
+            let ka = builder::Key::parse(wa).ok()?;
+            let kb = builder::Key::parse(wb).ok()?;
             if ka == kb {
                 unchanged.insert(ka);
             } else if let Some(prev) = replaced.insert(ka.clone(), kb.clone())

@@ -47,7 +47,7 @@ CHUNK = int(os.environ.get("STEPS_CHUNK", "1500"))
 # The fields whose lists are sets in the model; every other list is a sequence.
 SETS = {
     "acked", "parked", "tserving", "drained", "tleft", "texited", "prevExited",
-    "relaunchDue", "tlayouts", "retire", "scopes", "unavailable", "release", "asked", "stopped",
+    "relaunchDue", "sanHeld", "tlayouts", "retire", "scopes", "unavailable", "release", "asked", "stopped",
     "awaiting", "growHosts", "started", "reaped", "tlost", "trelaunchDue", "tstaying", "beside",
 }
 # The fields whose lists name hosts.

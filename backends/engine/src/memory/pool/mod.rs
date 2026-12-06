@@ -1319,33 +1319,96 @@ impl KvCacheMemory {
         self.tables.apply(&scratch.held, stream)
     }
 
-    /// Resets the arena on `stream`: every byte of the region's units it holds to zero (via
-    /// `write_fill_u8` for `ImmutableArena` and `fill_u8` for `MutableArena` / single-arena), and
-    /// every page's per-page state as a page placed anew holds it.
-    pub(crate) fn reset_arena(&self, stream: &Stream) -> Result<()> {
+    /// Poisons the entire held arena on `stream` with the canonical quiet-NaN word `poison_word`
+    /// (`0x7FC0_0000`, never zero-filling the whole arena), zeroes only the explicitly allocated
+    /// active byte ranges `active_zero_runs`, and resets every page's per-page state (written
+    /// flags cleared, scales one).
+    ///
+    /// Every unallocated block, bystander guard block, alignment gap, and trailing byte remains
+    /// filled with `poison_word` so any out-of-bounds read produces NaN and any out-of-bounds
+    /// write is caught by [`Self::read_arena_ranges`].
+    ///
+    /// # Errors
+    ///
+    /// An arena that holds no device, an out-of-range active slice, or the driver's refusal.
+    pub(crate) fn poison_arena(
+        &self,
+        stream: &Stream,
+        poison_word: u32,
+        active_zero_runs: &[(u64, u64)],
+    ) -> Result<()> {
+        let bytes = self.arena.held_bytes();
+        let aligned_bytes = bytes & !3_u64;
         let mut filled = Issued::new(stream);
-        if self.arena.is_dual() {
-            let ro_bytes = self.arena.immutable_held_bytes();
-            if ro_bytes > 0 {
-                let write = self.arena.write_lease_at(0, ro_bytes)?;
-                filled.join(platform::write_fill_u8(&write, 0, stream)?)?;
+        if aligned_bytes > 0 {
+            filled.join(platform::fill_u32(
+                &self.arena.range(0, aligned_bytes)?,
+                poison_word,
+                stream,
+            )?)?;
+        }
+        // Only active batch slots' own allocated blocks are zero-initialized (matching serving
+        // `KvCacheMemory::apply` semantics for masked attention tails and initial recurrent
+        // states); every bystander guard block and unallocated byte stays poisoned.
+        for &(offset, len) in active_zero_runs {
+            if len == 0 {
+                continue;
             }
-            let rw_bytes = self.arena.mutable_held_bytes();
-            if rw_bytes > 0 {
-                let range = self.arena.range(self.arena.mut_va_start(), rw_bytes)?;
-                filled.join(platform::fill_u8(&range, 0, stream)?)?;
+            if offset.saturating_add(len) > bytes {
+                return Err(Error::Invalid(format!(
+                    "active zero range [{offset}..{}) exceeds held arena ({bytes} bytes)",
+                    offset.saturating_add(len)
+                )));
             }
-        } else {
-            let bytes = self.arena.held_bytes();
-            if bytes > 0 {
-                filled.join(platform::fill_u8(&self.arena.range(0, bytes)?, 0, stream)?)?;
-            }
+            filled.join(platform::fill_u8(
+                &self.arena.range(offset, len)?,
+                0,
+                stream,
+            )?)?;
         }
         for per_page in &self.per_page {
             filled.join(per_page.reset_all(stream)?)?;
         }
         drop(filled);
         Ok(())
+    }
+
+    /// Exact bytes currently held in the device arena region.
+    pub(crate) fn arena_held_bytes(&self) -> u64 {
+        self.arena.held_bytes()
+    }
+
+    /// Reads the exact byte contents of every `(offset, len)` range from the device arena onto
+    /// the host behind `stream` (one synchronization for the full batch of ranges).
+    ///
+    /// # Errors
+    ///
+    /// A range past the held arena, or the driver's refusal of a copy or synchronize.
+    pub(crate) fn read_arena_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+        stream: &Stream,
+    ) -> Result<Vec<Vec<u8>>> {
+        let held = self.arena.held_bytes();
+        let mut buffers = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            if len == 0 {
+                buffers.push(Vec::new());
+                continue;
+            }
+            if offset.saturating_add(len) > held {
+                return Err(Error::Invalid(format!(
+                    "arena read range [{offset}..{}) exceeds held arena ({held} bytes)",
+                    offset.saturating_add(len)
+                )));
+            }
+            let mut host = vec![0_u8; len as usize];
+            let lease = self.arena.range(offset, len)?;
+            platform::copy_to_host(&mut host, &lease, stream)?;
+            buffers.push(host);
+        }
+        stream.synchronize()?;
+        Ok(buffers)
     }
 
     /// Pushes matching appended-class per-page `written`/`scales` copies for an intra-arena block
@@ -2427,11 +2490,11 @@ mod tests {
         .unwrap();
         assert_eq!(flags, [1, 1, 1, 1, 1, 1, 1, 1]);
 
-        // Rotate TableRing with a Behind read lease and reset_arena.
+        // Rotate TableRing with a Behind read lease and poison_arena.
         cache.tables_mut().record_read(0, &stream).unwrap();
         let next = cache.tables_mut().advance_slot(&[], &stream).unwrap();
         assert_eq!(next, 1);
-        cache.reset_arena(&stream).unwrap();
+        cache.poison_arena(&stream, 0x7FC0_0000, &[]).unwrap();
         stream.synchronize().unwrap();
         platform::copy_to_host(
             &mut flags,

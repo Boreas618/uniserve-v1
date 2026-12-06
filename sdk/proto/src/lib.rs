@@ -87,7 +87,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, SHADOW_HOLDS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, SANITIZER_HOLDS);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -286,13 +286,13 @@ pub const LEADER_EXEC: u32 = 41;
 pub const STEP_EVENTS: u32 = 42;
 
 /// The version of the engine interface in which the leader daemon holds a serving engine's shadow
-/// sandbox ended while an epoch update prepares (`request::wire::HoldShadow`): before any target
+/// sanitizer ended while an epoch update prepares (`request::wire::HoldSanitizer`): before any target
 /// of the update starts, every serving engine ends its sandbox and answers once its processes
 /// exited, so the target's sandbox and start take device memory the predecessor's sandbox no
 /// longer holds; an update that ends with the serving engines serving on (abandoned or rolled
 /// back) releases the hold, and each engine starts its sandbox again. An engine whose link agreed
 /// on an earlier version is not asked, and its sandbox stays resident through the update.
-pub const SHADOW_HOLDS: u32 = 43;
+pub const SANITIZER_HOLDS: u32 = 43;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
@@ -566,7 +566,7 @@ pub const LAUNCH_OPTION: &str = "--launch";
 /// first rank the epoch places on the host. A claim of the epoch names it beside its ranks'
 /// scopes, so the baseline is retained as long as the epoch is on the host. A `.` keeps it apart
 /// from every worker group's identity (`config::WorkerGroupId`).
-pub const SHADOW_BASELINE_GROUP: &str = "shadow.baseline";
+pub const SANITIZER_BASELINE_GROUP: &str = "sanitizer.baseline";
 
 /// The build this crate is compiled in: the package version, then `+` and a
 /// digest of the workspace sources every artifact of the build is compiled
@@ -585,5 +585,5 @@ pub const ENGINE_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("HLS
 /// build's digest covers. Tests that read files another package of the
 /// workspace owns, such as the deployment files under `configs/`, join their
 /// paths to it, and a development build serves it as its sysroot's live source
-/// (`compile::sysroot`); an installed executable never reads it.
+/// (`builder::sysroot`); an installed executable never reads it.
 pub const WORKSPACE: &str = env!("HLSE_WORKSPACE");

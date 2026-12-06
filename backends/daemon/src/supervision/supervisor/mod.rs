@@ -8,7 +8,7 @@
 //! never the daemon, and every process the engine starts stays in the engine's session, but for
 //! the toolchain children it runs (compile jobs, cargo): each of those is held by a reaper that
 //! leads a session of its own and ends every process of the child once the engine ends
-//! (`compile::child`), so ending the engine's session never ends the reaper before the processes
+//! (`builder::child`), so ending the engine's session never ends the reaper before the processes
 //! it holds. The daemon reports each exit to the asker of its launch. A process writes its own
 //! log, to the standard error it inherits from the daemon; how it
 //! ended travels as its exit status, a failure it observed as its report on the process interface,
@@ -260,19 +260,19 @@ struct Reservation {
 /// matching binary instead of this daemon's own image.
 #[derive(Debug)]
 pub(crate) struct PreviousImage {
-    /// The `compile::sysroot::engine_build()` identity of `image`, stated by the handoff or
+    /// The `builder::sysroot::engine_build()` identity of `image`, stated by the handoff or
     /// inferred from adopted launches; `None` only when a pre-fix member daemon handed over its
     /// image without recording a build tag.
     pub(crate) build: Option<String>,
     pub(crate) image: OwnedFd,
-    pub(crate) sysroot: Option<compile::sysroot::Named>,
+    pub(crate) sysroot: Option<builder::sysroot::Named>,
 }
 
 impl PreviousImage {
-    /// Wraps `image` for this daemon's own build (`compile::sysroot::engine_build()`).
+    /// Wraps `image` for this daemon's own build (`builder::sysroot::engine_build()`).
     pub(crate) fn current(image: OwnedFd) -> Self {
         Self {
-            build: Some(compile::sysroot::engine_build()),
+            build: Some(builder::sysroot::engine_build()),
             image,
             sysroot: None,
         }
@@ -298,7 +298,7 @@ pub(crate) struct Supervisor {
     /// The executable image engines of this build run as their `engine` command: the running
     /// `hlse`'s own ([`super::RUNNING_IMAGE`]) in a daemon.
     image: PathBuf,
-    /// The engine build identity of [`Self::image`] (`compile::sysroot::engine_build()`).
+    /// The engine build identity of [`Self::image`] (`builder::sysroot::engine_build()`).
     build: String,
     /// The previous daemon's executable image and sysroot held while an uncommitted cross-build
     /// exec may still need to restart an adopted old-epoch engine; cleared once the update commits.
@@ -360,7 +360,7 @@ impl Supervisor {
             host,
             gpus,
             image,
-            build: compile::sysroot::engine_build(),
+            build: builder::sysroot::engine_build(),
             previous: None,
             children: HashMap::new(),
             ending: Vec::new(),
@@ -573,7 +573,7 @@ impl Supervisor {
         let (image_file, program, sysroot): (
             Option<std::fs::File>,
             PathBuf,
-            Option<compile::sysroot::Named>,
+            Option<builder::sysroot::Named>,
         ) = if use_previous {
             let previous = self
                 .previous
@@ -601,11 +601,11 @@ impl Supervisor {
         command.arg(proto::ENGINE_COMMAND);
         command.envs(proto::ENGINE_RUNTIME_ENV);
         match sysroot {
-            Some(compile::sysroot::Named::Path(path)) => {
-                command.env(compile::sysroot::VARIABLE, path);
+            Some(builder::sysroot::Named::Path(path)) => {
+                command.env(builder::sysroot::VARIABLE, path);
             }
-            Some(compile::sysroot::Named::Unset) => {
-                command.env_remove(compile::sysroot::VARIABLE);
+            Some(builder::sysroot::Named::Unset) => {
+                command.env_remove(builder::sysroot::VARIABLE);
             }
             None => {}
         }
@@ -618,7 +618,7 @@ impl Supervisor {
         // starts: the Storage Server shoots down a previous writer by its group, which ends the
         // children that may have inherited its device descriptors, and never the daemon; and the
         // daemon ends the worker as its session, and the toolchain children the worker runs end
-        // with it through their reapers' lifelines (`compile::child`).
+        // with it through their reapers' lifelines (`builder::child`).
         command.session();
         for reservation in &spawn.inherit {
             if let Some(held) = self.reservations.remove(reservation) {

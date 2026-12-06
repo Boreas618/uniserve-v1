@@ -25,6 +25,7 @@ pub open spec fn same_carried(pre: DeviceStorageSpec, post: DeviceStorageSpec) -
     &&& post.weights_only == pre.weights_only
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -43,6 +44,7 @@ pub open spec fn spec_init(s: DeviceStorageSpec) -> bool {
     &&& s.tasks == Map::<u64, SpecTask>::empty()
     &&& s.sessions == Map::<SessionId, (HeadId, bool)>::empty()
     &&& s.device_room == Map::<LocationId, nat>::empty()
+    &&& s.outside_limits == Map::<(DeploymentId, LocationId), nat>::empty()
 }
 
 /// `Calibrate(g, b)` in `DeviceStorage.tla`: GPU `gpu`, not calibrated yet, takes `bytes` as its
@@ -58,6 +60,28 @@ pub open spec fn spec_calibrate(
     &&& !pre.device_room.contains_key(gpu)
     &&& pre.device_usage(gpu) <= bytes
     &&& post == DeviceStorageSpec { device_room: pre.device_room.insert(gpu, bytes), ..pre }
+}
+
+/// `SetOutsideLimit(d, g, b)` in `DeviceStorage.tla`: sets deployment `d`'s outside-quota cap on
+/// GPU `gpu` to `bytes` (`0` clears it; a positive cap is admitted while current outside-quota
+/// usage for `(d, gpu)` fits). Nothing else changes.
+pub open spec fn spec_set_outside_limit(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    deployment: DeploymentId,
+    gpu: LocationId,
+    bytes: nat,
+) -> bool {
+    &&& pre.gpu_locations.contains(gpu)
+    &&& (bytes > 0 ==> pre.worker_outside_bytes(deployment, gpu) <= bytes)
+    &&& post == DeviceStorageSpec {
+        outside_limits: if bytes == 0 {
+            pre.outside_limits.remove((deployment, gpu))
+        } else {
+            pre.outside_limits.insert((deployment, gpu), bytes)
+        },
+        ..pre
+    }
 }
 
 /// `Settle(tens)` in `DeviceStorage.tla`: drop the retained storages no tensor lies in; a pending
@@ -115,6 +139,7 @@ pub open spec fn spec_head_connect(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -164,6 +189,7 @@ pub open spec fn spec_head_disconnect(
             })
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == spec_sessions_follow(pre.sessions, head)
     }
 }
@@ -205,6 +231,7 @@ pub open spec fn spec_claim_wait(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -315,6 +342,7 @@ pub open spec fn spec_claim(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -356,6 +384,7 @@ pub open spec fn spec_unclaim(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -391,6 +420,7 @@ pub open spec fn spec_publish(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -424,6 +454,7 @@ pub open spec fn spec_keep_weights(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -467,6 +498,7 @@ pub open spec fn spec_launch_proc(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -494,6 +526,7 @@ pub open spec fn spec_connect_proc(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -516,7 +549,7 @@ pub open spec fn spec_disconnect_lost_slot(
         && pre.procs[q].lifecycle == ProcLifecycle::Connected
         && pre.retainer_of(q) == ret
         && map_slot_bytes(pre.procs[q].reservations, slot) > 0;
-    if keep && !another && old_b > cur { old_b } else { cur }
+    if keep && !item_outside(slot.1) && !another && old_b > cur { old_b } else { cur }
 }
 
 /// Lost-reservation map entry for `proc_id`'s retainer after `spec_disconnect_proc`.
@@ -594,6 +627,7 @@ pub open spec fn spec_close_proc(
         &&& post.ts == pre.ts
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -630,6 +664,7 @@ pub open spec fn spec_proc_died(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -665,6 +700,7 @@ pub open spec fn spec_shoot_done(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -792,6 +828,7 @@ pub open spec fn spec_put(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -840,6 +877,7 @@ pub open spec fn spec_get_wait(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -907,6 +945,7 @@ pub open spec fn spec_get(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
     }
 }
@@ -968,6 +1007,7 @@ pub open spec fn spec_promote_wait(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1006,6 +1046,7 @@ pub open spec fn spec_promote(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1043,6 +1084,7 @@ pub open spec fn spec_release_write(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1127,8 +1169,10 @@ pub open spec fn spec_reserve(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
         &&& post.fits(d, gpu)
+        &&& post.outside_fits(d, gpu)
         &&& post.device_fits(gpu)
     }
 }
@@ -1158,6 +1202,7 @@ pub open spec fn spec_ts_reserve(
         &&& post.tasks == pre.tasks
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
+        &&& post.outside_limits == pre.outside_limits
         &&& post.sessions == pre.sessions
         &&& forall|d: DeploymentId| post.fits(d, gpu)
         &&& post.device_fits(gpu)
@@ -1204,6 +1249,7 @@ pub open spec fn spec_only_storages(pre: DeviceStorageSpec, post: DeviceStorageS
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1446,6 +1492,7 @@ pub open spec fn spec_retain(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1481,6 +1528,7 @@ pub open spec fn spec_shoot_failed(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1611,6 +1659,7 @@ pub open spec fn spec_relocate(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -1750,6 +1799,7 @@ pub open spec fn spec_only_sessions(pre: DeviceStorageSpec, post: DeviceStorageS
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
 }
 
 /// `OpenSession(h, e, gen, c)` in `DeviceStorage.tla`: an engine's main process opens its
@@ -1841,6 +1891,7 @@ pub open spec fn spec_prune(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
@@ -2009,6 +2060,7 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
     ||| exists|k: SessionId| spec_session_end(pre, post, k)
     ||| exists|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs)
     ||| exists|g: LocationId, b: nat| spec_calibrate(pre, post, g, b)
+    ||| exists|d: DeploymentId, g: LocationId, b: nat| spec_set_outside_limit(pre, post, d, g, b)
 }
 
 } // verus!

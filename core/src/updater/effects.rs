@@ -517,6 +517,39 @@ impl Program {
     }
 }
 
+impl HoldSanitizer {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The launch of the serving world's scheduler engine whose sanitizer is held or released.
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    /// Whether the updater asks to hold (`true`) or release (`false`) the sanitizer.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    fn finish(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::HoldSanitizer {
+            launch: self.launch,
+            held: self.held,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The serving engine completed the hold or release of its sanitizer.
+    pub fn done(self, now_ns: u64) -> Input {
+        self.finish(Outcome::Done, now_ns)
+    }
+
+    /// The serving engine did not hold or release its sanitizer, for `reason`.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        self.finish(Outcome::Failed(reason), now_ns)
+    }
+}
 /// Why a relaunch stated started at the launch it replaces is no start.
 fn fmt_restated_launch(launch: u64) -> String {
     format!(
@@ -599,6 +632,12 @@ impl Restart {
 }
 
 impl Program {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl HoldSanitizer {
     pub fn ticket(&self) -> Ticket {
         self.ticket
     }

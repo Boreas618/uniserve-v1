@@ -209,6 +209,7 @@ THEOREM StepPriority ==
              \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
              \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+             \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
     <2>1. CASE TsDie \/ TsClose \/ TsReap \/ TsSettle \/ Handover
       <3>1. \A t \in Tasks : task'[t].inflight => task[t].inflight
         <4> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight => task[t].inflight
@@ -221,7 +222,7 @@ THEOREM StepPriority ==
         BY <1>1, <3>1
     <2>2. CASE ~(TsDie \/ TsClose \/ TsReap \/ TsSettle \/ Handover)
       <3>1. UNCHANGED task
-        BY <1>7, <2>2 DEF TsStart, TsReserve, BeginRestart, Agree, GiveUp, Calibrate
+        BY <1>7, <2>2 DEF TsStart, TsReserve, BeginRestart, Agree, GiveUp, Calibrate, SetOutsideLimit
       <3> QED
         BY <1>1, <3>1
     <2> QED
@@ -482,9 +483,10 @@ THEOREM StepRetired ==
              \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
              \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+             \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
     <2>1. UNCHANGED dep
       BY <1>6 DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
-                  StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, Calibrate, carried
+                  StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, Calibrate, SetOutsideLimit, carried
     <2> QED
       BY <1>1, <2>1
   <1>7. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
@@ -699,9 +701,10 @@ THEOREM StepSessionScoped ==
              \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
              \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+             \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
     <2>1. UNCHANGED sess
       BY <1>7 DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
-                  StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, Calibrate, carried
+                  StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, Calibrate, SetOutsideLimit, carried
     <2> QED
       BY <1>1, <2>1
   <1>8. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
@@ -922,12 +925,13 @@ LEMMA ScopedTsRestart ==
          \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
          \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
          \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+         \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
   PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
     BY DEF IndInv, CoreInv
   <1>1. UNCHANGED <<ten, res>>
     BY DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
-           StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, Calibrate, carried
+           StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, Calibrate, SetOutsideLimit, carried
   <1>2. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
     BY <1>0, <1>1 DEF TypeInv, ResType
   <1>3. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
@@ -935,7 +939,8 @@ LEMMA ScopedTsRestart ==
       OBVIOUS
     <2>1. CASE TsStart \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
                \/ BeginRestart \/ Agree \/ GiveUp \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
-      BY <2>1 DEF TsStart, TsReserve, BeginRestart, Agree, GiveUp, Calibrate
+               \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
+      BY <2>1 DEF TsStart, TsReserve, BeginRestart, Agree, GiveUp, Calibrate, SetOutsideLimit
     <2>2. CASE TsDie \/ TsClose \/ TsReap \/ TsSettle \/ Handover
       <3>1. task[t] \in TaskRec
         BY <1>0 DEF TypeInv, TaskType
@@ -978,6 +983,7 @@ THEOREM StepScoped ==
              \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
              \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+             \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
     BY <1>3, ScopedTsRestart
   <1>4. CASE \/ \E s \in Storages :
                   \/ "unallocate" \in Env /\ Unallocate(s)
@@ -1845,10 +1851,11 @@ THEOREM StepBatchAtomicity ==
              \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
              \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
              \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+             \/ (OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
     <2>1. UNCHANGED sto
       BY <1>8 DEF SessionEnd, TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
-                  StartChunk, EndChunk, TsReport, Expire, Calibrate, BeginRestart, Agree, GiveUp, Handover, carried
+                  StartChunk, EndChunk, TsReport, Expire, Calibrate, SetOutsideLimit, BeginRestart, Agree, GiveUp, Handover, carried
     <2> QED
       BY <1>1, <2>1
   <1> QED

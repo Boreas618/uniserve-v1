@@ -301,17 +301,21 @@ pub ghost struct DeviceStorageSpec {
     /// `room` in `DeviceStorage.tla`: the bytes each GPU had free as the server started, the
     /// only device figure the ledger reads; a GPU it holds none for is not calibrated.
     pub device_room: Map<LocationId, nat>,
+    /// `outsideLimits` in `DeviceStorage.tla`: per-deployment, per-GPU caps on outside-quota
+    /// reservations (`Item::Sanitizer`); absent means uncapped.
+    pub outside_limits: Map<(DeploymentId, LocationId), nat>,
 }
 
-/// The reservation slot id of [`QuotaClass::DeviceRoomOnly`] (colocated shadow/sanitizer sandbox):
-/// counted against the GPU's calibrated whole-device room, never against its deployment's quota.
-pub const SHADOW_ITEM: ItemId = 4;
+/// The reservation slot id of [`QuotaClass::DeviceRoomOnly`] ([`StorageTag::Sanitizer`]):
+/// counted against the GPU's calibrated whole-device room and its deployment's outside-quota cap,
+/// never against its deployment's quota.
+pub const SANITIZER_ITEM: ItemId = 4;
 
 /// `OutsideItems` in `DeviceStorage.tla`: whether an item lies outside its deployment's quota on
 /// the device (`QuotaClass::DeviceRoomOnly`). A quota counts the items inside it; the device
 /// counts both.
 pub open spec fn item_outside(item: ItemId) -> bool {
-    item == SHADOW_ITEM
+    item == SANITIZER_ITEM
 }
 
 /// Projects a process reservation slot id onto its 3-class [`QuotaClass`].
@@ -323,7 +327,7 @@ pub fn item_quota_class_exec(item: ItemId) -> (res: QuotaClass)
         (res == QuotaClass::DeviceRoomOnly) == item_outside(item),
         res != QuotaClass::ServerRetained,
 {
-    if item == SHADOW_ITEM {
+    if item == SANITIZER_ITEM {
         QuotaClass::DeviceRoomOnly
     } else {
         QuotaClass::ProcessQuota
@@ -635,10 +639,21 @@ impl DeviceStorageSpec {
         self.worker_keys(d, g).filter(|k: (ScopeId, EpochId, ItemId)| !item_outside(k.2))
     }
 
+    /// The keys of `worker_keys(d, g)` whose item lies outside the quota (`Item::Sanitizer`).
+    pub open spec fn outside_keys(self, d: DeploymentId, g: LocationId) -> Set<(ScopeId, EpochId, ItemId)> {
+        self.worker_keys(d, g).filter(|k: (ScopeId, EpochId, ItemId)| item_outside(k.2))
+    }
+
     /// Total worker + lost reservation bytes for `(d, g)` that its quota counts: the items
     /// inside it.
     pub open spec fn worker_bytes(self, d: DeploymentId, g: LocationId) -> nat {
         set_sum(self.inside_keys(d, g), |k: (ScopeId, EpochId, ItemId)|
+            self.worker_res(d, g, k.0, k.1, k.2))
+    }
+
+    /// Total worker + lost outside-quota reservation bytes for `(d, g)` (`Item::Sanitizer`).
+    pub open spec fn worker_outside_bytes(self, d: DeploymentId, g: LocationId) -> nat {
+        set_sum(self.outside_keys(d, g), |k: (ScopeId, EpochId, ItemId)|
             self.worker_res(d, g, k.0, k.1, k.2))
     }
 
@@ -695,6 +710,13 @@ impl DeviceStorageSpec {
         self.device_room.contains_key(g) ==> self.device_usage(g) <= self.device_room[g]
     }
 
+    /// `OutsideFits(d, g)` in `DeviceStorage.tla`: when an outside-quota cap is set for `(d, g)`,
+    /// deployment `d`'s outside-quota reservations on `g` stay within it.
+    pub open spec fn outside_fits(self, d: DeploymentId, g: LocationId) -> bool {
+        self.outside_limits.contains_key((d, g)) ==>
+            self.worker_outside_bytes(d, g) <= self.outside_limits[(d, g)]
+    }
+
     /// `Fits(d, g)` in `DeviceStorage.tla`: usage <= every positive stated limit for `(d, g)`.
     pub open spec fn fits(self, d: DeploymentId, g: LocationId) -> bool {
         forall|e: EpochId|
@@ -730,11 +752,40 @@ impl DeviceStorageSpec {
         forall|g: LocationId| #[trigger] self.device_fits(g)
     }
 
+    /// Outside-quota cap (`OutsideBound` in `StorageSafety.tla`): no deployment's outside-quota
+    /// reservations on a GPU exceed its declared cap.
+    #[verifier::opaque]
+    pub open spec fn outside_bound(self) -> bool {
+        forall|d: DeploymentId, g: LocationId| #[trigger] self.outside_fits(d, g)
+    }
+
+    /// No disconnected outside-quota leak (`NoLostOutside` in `StorageSafety.tla`): no lost
+    /// reservation ever carries an outside-quota item (`Item::Sanitizer`).
+    #[verifier::opaque]
+    pub open spec fn no_lost_outside(self) -> bool {
+        forall|r: Retainer, slot: (LocationId, ItemId)|
+            #[trigger] self.lost.contains_key(r)
+            && #[trigger] self.lost[r].contains_key(slot)
+                ==> !item_outside(slot.1)
+    }
+
+/// Well-formedness of declared outside-quota caps (`outside_limits`): positive and on GPUs.
+#[verifier::opaque]
+pub open spec fn outside_limits_map_inv(
+    outside_limits: Map<(DeploymentId, LocationId), nat>,
+    gpu_locations: Set<LocationId>,
+) -> bool {
+    &&& outside_limits.dom().finite()
+    &&& forall|k: (DeploymentId, LocationId)| #[trigger] outside_limits.contains_key(k) ==>
+        outside_limits[k] > 0 && gpu_locations.contains(k.1)
+}
+
     /// Whether, from `pre` to `self`, what `d` holds on `g` and the Transfer Server's
     /// reservations there did not grow: a step that keeps this at every deployment and GPU,
-    /// and its room, keeps `device_bound`.
+    /// and its room, keeps `device_bound` and `outside_bound`.
     pub open spec fn shrinks_at(self, pre: DeviceStorageSpec, d: DeploymentId, g: LocationId) -> bool {
         &&& self.device_part(d, g) <= pre.device_part(d, g)
+        &&& self.worker_outside_bytes(d, g) <= pre.worker_outside_bytes(d, g)
         &&& self.ts_bytes(g) <= pre.ts_bytes(g)
     }
 
@@ -850,6 +901,7 @@ impl DeviceStorageSpec {
         &&& forall|slot: (LocationId, ItemId)| #[trigger] self.ts.res.contains_key(slot) ==>
             self.ts.res[slot] > 0
         &&& forall|g: LocationId| #[trigger] self.device_room.contains_key(g) ==> self.gpu_locations.contains(g)
+        &&& Self::outside_limits_map_inv(self.outside_limits, self.gpu_locations)
     }
 
     /// Full inductive invariant matching `IndInv` in `StorageInductive.tla`.
@@ -861,6 +913,8 @@ impl DeviceStorageSpec {
         &&& self.reserved_live()
         &&& self.quota_bound()
         &&& self.device_bound()
+        &&& self.outside_bound()
+        &&& self.no_lost_outside()
     }
 }
 

@@ -777,7 +777,7 @@ fn a_generation_changing_only_the_drafter_keys_draft_cache_blocks_apart() {
     use crossbeam_channel::bounded;
     use engine::batch::Numerics;
 
-    let build = compile::Build::new("meta", "meta", "meta");
+    let build = builder::Build::new("meta", "meta", "meta");
     let kernels = proto::config::Kernels::new();
     let drafter_a = Key([0x11; 32]);
     let drafter_b = Key([0x22; 32]);

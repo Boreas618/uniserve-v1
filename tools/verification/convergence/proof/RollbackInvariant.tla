@@ -56,7 +56,7 @@ LastEnd(x) == x.ended[Len(x.ended)]
 RolledUpdate(x) == x.active /\ x.u.phase = "rolled_back"
 (* The continuation of a preparation: its copies, its spawns, or the claims *)
 (* of the target epoch.                                                     *)
-Preparing(x) == x.cont.k \in {"spawns", "copies"} \/ (x.cont.k = "claims" /\ x.cont.finish.k = "prepare")
+Preparing(x) == x.cont.k \in {"spawns", "copies", "sanitizers"} \/ (x.cont.k = "claims" /\ x.cont.finish.k = "prepare")
 
 
 (* The facts of one daemon state `x` with the outputs `out` sent so far     *)
@@ -103,7 +103,7 @@ DueOK(due, targets, texited, form, phase) ==
 PhaseOK(epoch, form, on, phase, back, ck, cfk, cnext, launches, tdraining) ==
     /\ phase = "preparing" => ~back
     /\ back => phase # "committed"
-    /\ (ck \in {"spawns", "copies"} \/ (ck = "claims" /\ cfk = "prepare")) => phase \in {"preparing", "abandoned"}
+    /\ (ck \in {"spawns", "copies", "sanitizers"} \/ (ck = "claims" /\ cfk = "prepare")) => phase \in {"preparing", "abandoned"}
     /\ phase = "trial" => ck = "none" /\ ~back
     /\ ck = "restarts" => phase \notin {"committed", "switching", "trial"} /\ ~back
     /\ on => form = "generation"
@@ -474,7 +474,7 @@ LEMMA SetRetentionR ==
 LEMMA SetContR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW c, ContOK(c),
          c.k # "none" => w.d.active,
-         c.k \in {"spawns", "copies"} => U(w).phase \in {"preparing", "abandoned"},
+         c.k \in {"spawns", "copies", "sanitizers"} => U(w).phase \in {"preparing", "abandoned"},
          c.k = "claims" /\ c.finish.k = "prepare" => U(w).phase \in {"preparing", "abandoned"},
          U(w).phase = "trial" => c.k = "none",
          c.k = "spawns" => c.next \in DOMAIN U(w).launches,
@@ -769,6 +769,12 @@ LEMMA SpawnAskR ==
   PROVE  WorldR(SpawnAsk(w, launch), b) /\ U(SpawnAsk(w, launch)) = U(w) /\ SpawnAsk(w, launch).d.active = w.d.active
   BY AskR DEF SpawnAsk, GenCmd
 
+LEMMA HoldSanitizerAskR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, NEW held
+  PROVE  WorldR(HoldSanitizerAsk(w, launch, held), b) /\ U(HoldSanitizerAsk(w, launch, held)) = U(w)
+         /\ HoldSanitizerAsk(w, launch, held).d.active = w.d.active
+         /\ HoldSanitizerAsk(w, launch, held).d.cont = w.d.cont
+  BY AskR DEF HoldSanitizerAsk, GenCmd
 
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
@@ -2139,6 +2145,33 @@ LEMMA StopAllR ==
   <1> QED
     BY <1>2 DEF StopAll, FoldP
 
+LEMMA ReleaseHeldSanitizersR ==
+  ASSUME NEW b, NEW w, WorldR(w, b)
+  PROVE  /\ WorldR(ReleaseHeldSanitizers(w), b)
+         /\ ReleaseHeldSanitizers(w).d.active = w.d.active
+         /\ ReleaseHeldSanitizers(w).d.cont = w.d.cont
+         /\ \A g \in UFields \ {"sanHeld"} : U(ReleaseHeldSanitizers(w))[g] = U(w)[g]
+  <1> DEFINE u == U(w)
+             w0 == SetU(w, "sanHeld", {})
+             Op(x, i) == IF i \in u.sanHeld /\ i \notin u.prevExited
+                         THEN HoldSanitizerAsk(x, u.nodes[i].launch, FALSE)
+                         ELSE x
+             FoldP(x) == WorldR(x, b) /\ x.d.active = w.d.active /\ x.d.cont = w.d.cont /\ U(x) = U(w0)
+  <1>0. "sanHeld" \in UFields \ (SeqUFields \cup TrackedU)
+    BY DEF UFields, SeqUFields, TrackedU
+  <1>1. FoldP(w0) /\ \A g \in UFields \ {"sanHeld"} : U(w0)[g] = u[g]
+    BY <1>0, SetUR DEF FoldP
+  <1>2. Len(u.nodes) \in Nat
+    BY WorldFactsR, IsSeqLen
+  <1>3. \A acc : \A i \in 1..Len(u.nodes) : FoldP(acc) => FoldP(Op(acc, i))
+    BY HoldSanitizerAskR DEF FoldP
+  <1>4. FoldP(FoldRange(Len(u.nodes), w0, Op))
+    <2> HIDE DEF Op, FoldP, w0, u
+    <2> QED
+      BY ONLY <1>1, <1>2, <1>3, FoldRangeInv, IsaM("blast")
+  <1> QED
+    BY <1>1, <1>4 DEF ReleaseHeldSanitizers, FoldP
+
 LEMMA AbandonEndR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, NEW f, NEW stopped, NEW err, NEW reply
   PROVE  WorldR(AbandonEnd(w, f, stopped, err, reply), b)
@@ -2149,7 +2182,7 @@ LEMMA AbandonEndR ==
   <1>2. WorldR(SetU(w, "retire", U(w).retire \cup {f.epoch}), b)
     BY <1>0, SetUR
   <1> QED
-    BY <1>1, <1>2, GrowOnR, SettleR DEF AbandonEnd
+    BY <1>1, <1>2, GrowOnR, ReleaseHeldSanitizersR, SettleR DEF AbandonEnd
 
 LEMMA BeginAbandonR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW steps, NEW f, FinishOK(f), f.k = "abandon", NEW stopped,
@@ -2275,18 +2308,27 @@ LEMMA ClaimsEndR ==
     BY <1>1, <1>4, GrowOnR, SettleR DEF ClaimsEnd
   <1>5. CASE f.k = "rollback"
     <2> DEFINE w1 == GrowOn(w, f.growHosts, U(w).nodes)
+               w2 == ReleaseHeldSanitizers(w1)
     <2>1. WorldR(w1, b) /\ w1.d = w.d
       BY <1>1, GrowOnR
-    <2>2. WorldR(Enter(w1, "rolled_back"), b)
+    <2>1a. /\ WorldR(w2, b) /\ w2.d.active = w1.d.active /\ w2.d.cont = w1.d.cont
+           /\ \A g \in UFields \ {"sanHeld"} : U(w2)[g] = U(w1)[g]
+      BY <2>1, ReleaseHeldSanitizersR
+    <2>1b. /\ U(w2).phase = U(w).phase /\ U(w2).form = U(w).form /\ U(w2).program = U(w).program
+           /\ U(w2).targets = U(w).targets /\ U(w2).texited = U(w).texited
+           /\ U(w2).trelaunchDue = U(w).trelaunchDue /\ U(w2).tstaying = U(w).tstaying
+           /\ U(w2).back = U(w).back
+      BY <2>1, <2>1a DEF U, UFields
+    <2>2. WorldR(Enter(w2, "rolled_back"), b)
       \* An update going back never commits (`PhaseOK`).
       <3>0. U(w).phase # "committed"
         BY <1>5 DEF WorldR, RollD, PhaseOK, U
-      <3>1. /\ ~Preparing(w1.d) /\ ~GenOn(w1.d) /\ Leaving(U(w1)) \subseteq U(w1).texited /\ U(w1).trelaunchDue = {}
-            /\ U(w1).tstaying \subseteq b.u.tstaying \cup U(w1).texited
-            /\ U(w1).phase # "committed"
-        BY <1>5, <2>1, <3>0 DEF U, EpochOn, GenOn, GenForm
+      <3>1. /\ ~Preparing(w2.d) /\ ~GenOn(w2.d) /\ Leaving(U(w2)) \subseteq U(w2).texited /\ U(w2).trelaunchDue = {}
+            /\ U(w2).tstaying \subseteq b.u.tstaying \cup U(w2).texited
+            /\ U(w2).phase # "committed"
+        BY <1>5, <2>1, <2>1a, <2>1b, <3>0 DEF U, EpochOn, GenOn, GenForm, Preparing, TL
       <3> QED
-        BY <2>1, <3>1, EnterR
+        BY <2>1a, <3>1, EnterR
     <2> QED
       BY <1>5, <2>2, SettleR DEF ClaimsEnd
   <1> QED
@@ -4147,9 +4189,9 @@ LEMMA ClaimPreparedR ==
   <1> QED
     BY <1>2, <1>3, StartClaimsR DEF ClaimPrepared, f, FinishKinds
 
-LEMMA PrepareEpochR ==
+LEMMA StartSpawnTargetsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase = "preparing"
-  PROVE  WorldR(PrepareEpoch(w), b)
+  PROVE  WorldR(StartSpawnTargets(w), b)
   <1> DEFINE u == U(w)
              c == [NoCont EXCEPT !.k = "spawns", !.next = 1, !.ticket = Ticket(w)]
   <1>1. u.launches # << >> => 1 \in DOMAIN u.launches
@@ -4171,7 +4213,109 @@ LEMMA PrepareEpochR ==
       BY <1>0, <1>1, <2>1, SetContR
   <1> HIDE DEF c
   <1> QED
-    BY <1>2, SpawnAskR, AbandonR DEF PrepareEpoch, c
+    BY <1>2, SpawnAskR, AbandonR DEF StartSpawnTargets, c
+
+LEMMA PrepareEpochR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase = "preparing"
+  PROVE  WorldR(PrepareEpoch(w), b)
+  <1> DEFINE u == U(w)
+             heads == HeadIndices(u.nodes)
+             Op(s, idx) == [w |-> HoldSanitizerAsk(s.w, u.nodes[idx].launch, TRUE),
+                            p |-> Append(s.p, Pending(Ticket(s.w), idx, FALSE, 0))]
+             FoldP(s) == WorldR(s.w, b) /\ IsSeq(s.p) /\ s.w.d.active /\ U(s.w).phase = "preparing"
+             st == Fold(heads, [w |-> w, p |-> << >>], Op)
+  \* A preparing update is active (`BaseOK`).
+  <1>0. w.d.active
+    BY DEF WorldR, RollD, BaseOK, U
+  <1>1. IsSeq(heads)
+    BY WorldFactsR, HeadIndicesSeq
+  <1>2. FoldP([w |-> w, p |-> << >>])
+    BY <1>0, IsSeqEmpty DEF FoldP
+  <1>3. \A acc : \A j \in 1..Len(heads) : FoldP(acc) => FoldP(Op(acc, heads[j]))
+    BY HoldSanitizerAskR, IsSeqAppend DEF FoldP
+  <1>4. FoldP(st)
+    <2> HIDE DEF Op, FoldP, heads, u
+    <2> QED
+      BY ONLY <1>1, <1>2, <1>3, FoldInv, IsaM("blast")
+  <1>5. WorldR(SetCont(st.w, [NoCont EXCEPT !.k = "sanitizers", !.pending = st.p]), b)
+    <2> DEFINE c == [NoCont EXCEPT !.k = "sanitizers", !.pending = st.p]
+    <2>1. ContOK(c) /\ c.k = "sanitizers"
+      BY <1>4, PendingContOK, ContKinds DEF FoldP
+    <2>2. WorldR(SetCont(st.w, c), b)
+      <3> HIDE DEF c
+      <3> QED
+        BY <1>4, <2>1, SetContR DEF FoldP
+    <2> QED
+      BY <2>2 DEF c
+  <1> HIDE DEF st, heads, Op, FoldP
+  <1> QED
+    BY <1>5, AbandonR, StartSpawnTargetsR DEF PrepareEpoch, st, heads, Op
+
+LEMMA SanitizerHeldDoneR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW ticket, NEW outcome
+  PROVE  WorldR(SanitizerHeldDone(w, ticket, outcome), b)
+  <1> DEFINE c == w.d.cont
+             at == FirstIndex(c.pending, LAMBDA p : p.ticket = ticket)
+             u == U(w)
+             entry == c.pending[at]
+             rest == [j \in 1..(Len(c.pending) - 1) |-> IF j < at THEN c.pending[j] ELSE c.pending[j + 1]]
+             ok == outcome.k = "done"
+             w1 == IF ok THEN SetU(w, "sanHeld", u.sanHeld \cup {entry.index}) ELSE w
+  <1>0. c.k = "sanitizers" => u.phase \in {"preparing", "abandoned"}
+    BY DEF WorldR, RollD, PhaseOK, U
+  <1>1. IsSeq(rest)
+    <2>1. Len(c.pending) - 1 \in Int
+      BY WorldFactsR, IsSeqLen
+    <2> QED
+      BY <2>1, IsSeqFn
+  <1>2. WorldR(w1, b) /\ w1.d.active = w.d.active /\ U(w1).phase = u.phase
+    <2>1. "sanHeld" \in UFields \ (SeqUFields \cup TrackedU)
+      BY DEF UFields, SeqUFields, TrackedU
+    <2> QED
+      BY <2>1, SetUR
+  <1>3. c.k = "sanitizers" /\ w.d.active =>
+          /\ WorldR(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest]), b)
+          /\ U(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest])).phase = u.phase
+    <2> SUFFICES ASSUME c.k = "sanitizers", w.d.active
+                 PROVE  /\ WorldR(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest]), b)
+                        /\ U(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest])).phase = u.phase
+      OBVIOUS
+    <2> DEFINE c2 == [NoCont EXCEPT !.k = "sanitizers", !.pending = rest]
+    <2>1. ContOK(c2) /\ c2.k = "sanitizers"
+      BY <1>1, PendingContOK, ContKinds
+    <2>2. WorldR(SetCont(w1, c2), b) /\ U(SetCont(w1, c2)).phase = u.phase
+      <3> HIDE DEF c2
+      <3> QED
+        BY <1>0, <1>2, <2>1, SetContR
+    <2> QED
+      BY <2>2 DEF c2
+  <1>4. WorldR(SetCont(w1, NoCont), b) /\ U(SetCont(w1, NoCont)).phase = u.phase
+    BY <1>2, SetContR, ContKinds, NoContOK
+  <1>5. c.k = "sanitizers" /\ w.d.active /\ ~Ended(u.phase) =>
+          /\ WorldR(Abandon(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest])), b)
+          /\ WorldR(Abandon(SetCont(w1, NoCont)), b)
+          /\ WorldR(StartSpawnTargets(SetCont(w1, NoCont)), b)
+    <2> SUFFICES ASSUME c.k = "sanitizers", w.d.active, ~Ended(u.phase)
+                 PROVE  /\ WorldR(Abandon(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest])), b)
+                        /\ WorldR(Abandon(SetCont(w1, NoCont)), b)
+                        /\ WorldR(StartSpawnTargets(SetCont(w1, NoCont)), b)
+      OBVIOUS
+    <2>1. u.phase = "preparing"
+      BY <1>0 DEF Ended
+    <2> QED
+      BY <1>3, <1>4, <2>1, AbandonR, StartSpawnTargetsR
+  <1>6. c.k = "sanitizers" /\ w.d.active /\ Ended(u.phase) =>
+          WorldR(AbandonClaims(SetCont(w1, NoCont)), b)
+    <2> SUFFICES ASSUME c.k = "sanitizers", w.d.active, Ended(u.phase)
+                 PROVE  WorldR(AbandonClaims(SetCont(w1, NoCont)), b)
+      OBVIOUS
+    <2>1. u.phase = "abandoned"
+      BY <1>0 DEF Ended
+    <2> QED
+      BY <1>4, <2>1, AbandonClaimsR
+  <1> HIDE DEF w1, rest, entry, ok
+  <1> QED
+    BY <1>3, <1>4, <1>5, <1>6 DEF SanitizerHeldDone, w1, rest, entry, ok
 
 LEMMA RecoverySettleR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, w.d.cont.k = "none", U(w).form = "recovery",
@@ -5031,7 +5175,7 @@ LEMMA HandleDoneR ==
     BY <1>1, ReplyR
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, RecoveryRestartDoneR, RecoveryPublishedR,
-       RetentionKeptR, RetentionStoppedR, ProgramDoneR
+       RetentionKeptR, RetentionStoppedR, ProgramDoneR, SanitizerHeldDoneR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==

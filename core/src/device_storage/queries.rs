@@ -421,6 +421,49 @@ impl DeviceStorage {
         &self.device_room
     }
 
+    /// The declared outside-quota reservation cap (`Item::Sanitizer`) for `(deployment, gpu)`,
+    /// if any.
+    pub fn outside_limit(&self, deployment: DeploymentId, gpu: LocationId) -> (res: Option<u64>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(lim) => self.abstract_state().outside_limits.contains_key((deployment, gpu))
+                    && self.abstract_state().outside_limits[(deployment, gpu)] == lim as nat,
+                None => !self.abstract_state().outside_limits.contains_key((deployment, gpu)),
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        self.outside_limit_of(deployment, gpu)
+    }
+
+    /// The total outside-quota reservations (`Item::Sanitizer`) currently accounted for
+    /// `(deployment, gpu)`, or `None` if the sum exceeds `u64::MAX`.
+    pub fn outside_usage(&self, deployment: DeploymentId, gpu: LocationId) -> (res: Option<u64>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(b) => b as nat == self.abstract_state().worker_outside_bytes(deployment, gpu),
+                None => self.abstract_state().worker_outside_bytes(deployment, gpu) > u64::MAX as nat,
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        Self::worker_outside_bytes_checked(
+            &self.procs,
+            &self.lost,
+            Ghost(self.spec_view()),
+            deployment,
+            gpu,
+        )
+    }
+
     /// The bytes of the storages each deployment owns at each location, for each pair that owns
     /// any.
     pub fn storage_bytes(&self) -> (res: Vec<((DeploymentId, LocationId), u64)>)

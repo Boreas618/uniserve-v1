@@ -30,6 +30,14 @@ enum PendingAlloc {
     Batch(AllocateBatch),
 }
 
+/// Refusal classification for [`Server::try_reserve_immediate`].
+pub(super) enum ReserveError {
+    /// Quota or whole-GPU room exceeded; reclaiming other epochs' space may admit the request.
+    Reclaimable((ErrorKind, String)),
+    /// Non-reclaimable refusal (including [`Refusal::OutsideExceeded`] or invalid request).
+    Immediate((ErrorKind, String)),
+}
+
 /// A worker's device storage allocation (single or atomic batch) that the Transfer Server makes
 /// for the ledger, until it reports it ([`Server::worker_allocated`] /
 /// [`Server::worker_allocated_batch`]).
@@ -257,7 +265,7 @@ impl Server {
         (id, request_id): (ClientId, u64),
         reserver: Reserver,
         gpu: [u8; 16],
-        (total, limit): (u64, Option<u64>),
+        (total, limit, outside_limit): (u64, Option<u64>, Option<u64>),
         items: &[(StorageTag, u64)],
     ) -> Result<Handling, (ErrorKind, String)> {
         let allowed = |tag: &StorageTag| match &reserver {
@@ -315,6 +323,7 @@ impl Server {
                     location,
                     total,
                     limit,
+                    outside_limit,
                     tags: items.to_vec(),
                 }),
             ) {
@@ -334,14 +343,20 @@ impl Server {
             }
         }
         let prev_usage = self.device_total_usage(location);
-        match self.try_reserve_immediate(id, reserver.clone(), gpu, (total, limit), items) {
+        match self.try_reserve_immediate(
+            id,
+            reserver.clone(),
+            gpu,
+            (total, limit, outside_limit),
+            items,
+        ) {
             Ok(handling) => {
                 if self.device_total_usage(location) < prev_usage {
                     self.reclaim.note_freed_gpu(location);
                 }
                 Ok(handling)
             }
-            Err((ErrorKind::Quota, msg)) if raises_bytes > 0 => {
+            Err(ReserveError::Reclaimable((ErrorKind::Quota, msg))) if raises_bytes > 0 => {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request_id),
                     owner,
@@ -354,6 +369,7 @@ impl Server {
                         location,
                         total,
                         limit,
+                        outside_limit,
                         tags: items.to_vec(),
                     }),
                 ) {
@@ -362,7 +378,7 @@ impl Server {
                     Err((ErrorKind::Quota, msg))
                 }
             }
-            Err(err) => Err(err),
+            Err(ReserveError::Reclaimable(err) | ReserveError::Immediate(err)) => Err(err),
         }
     }
 
@@ -416,15 +432,35 @@ impl Server {
         id: ClientId,
         reserver: Reserver,
         gpu: [u8; 16],
-        (total, limit): (u64, Option<u64>),
+        (total, limit, outside_limit): (u64, Option<u64>, Option<u64>),
         items: &[(StorageTag, u64)],
-    ) -> Result<Handling, (ErrorKind, String)> {
+    ) -> Result<Handling, ReserveError> {
         let numbered: Vec<_> = items
             .iter()
             .filter_map(|(tag, bytes)| Some((tag.slot_id()?, *bytes)))
             .collect();
-        let location = self.names.location_id(Location::Device { gpu })?;
+        let location = self
+            .names
+            .location_id(Location::Device { gpu })
+            .map_err(ReserveError::Immediate)?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
+        if let (Reserver::Worker { deployment }, Some(cap)) = (&reserver, outside_limit) {
+            let dep_id = self.names.deployment_id(deployment);
+            let desired = (cap > 0).then_some(cap);
+            if self.ledger.outside_limit(dep_id, location) != desired {
+                match self.take(Input::SetOutsideLimit {
+                    deployment: dep_id,
+                    gpu: location,
+                    bytes: cap,
+                }) {
+                    Answer::Done(Done::OutsideLimitSet) => {}
+                    Answer::Refused(reason) => {
+                        return Err(ReserveError::Immediate(refused(reason, &what)));
+                    }
+                    _ => return Err(ReserveError::Immediate(unanswered(&what))),
+                }
+            }
+        }
         let owner = match reserver {
             Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
             Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
@@ -461,7 +497,10 @@ impl Server {
                 Ok(Handling::Response(
                     Response::Usage(Usage {
                         quotas: self.quotas_for(Some(id), &[gpu], deployment.as_deref()),
-                        host: self.host_storage().map_err(resource)?,
+                        host: self
+                            .host_storage()
+                            .map_err(resource)
+                            .map_err(ReserveError::Immediate)?,
                         tasks: Vec::new(),
                     }),
                     Vec::new(),
@@ -480,11 +519,17 @@ impl Server {
                 for deployment in deployments {
                     refusal = self.quota_refusal(&deployment, location, &what);
                 }
-                Err(refusal)
+                Err(ReserveError::Reclaimable(refusal))
             }
-            Answer::Refused(Refusal::DeviceExceeded) => Err(self.device_refusal(location, &what)),
-            Answer::Refused(reason) => Err(refused(reason, &what)),
-            _ => Err(unanswered(&what)),
+            Answer::Refused(Refusal::OutsideExceeded) => Err(ReserveError::Immediate(refused(
+                Refusal::OutsideExceeded,
+                &what,
+            ))),
+            Answer::Refused(Refusal::DeviceExceeded) => Err(ReserveError::Reclaimable(
+                self.device_refusal(location, &what),
+            )),
+            Answer::Refused(reason) => Err(ReserveError::Immediate(refused(reason, &what))),
+            _ => Err(ReserveError::Immediate(unanswered(&what))),
         }
     }
 

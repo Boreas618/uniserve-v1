@@ -770,6 +770,7 @@ impl TransferServer {
                     gpu,
                     total,
                     limit: None,
+                    outside_limit: None,
                     reservations: vec![(item, bytes)],
                 },
                 response,

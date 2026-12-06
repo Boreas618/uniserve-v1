@@ -13,6 +13,7 @@ use super::actions::*;
 #[cfg(verus_keep_ghost)]
 use super::ledger::*;
 use super::ops::*;
+use super::spec::item_outside_exec;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
@@ -54,6 +55,11 @@ pub(crate) open spec fn by_claimant_view(v: Vec<(ClaimantId, Vec<ScopeId>)>) -> 
     Map::new(cm.dom(), |cl: ClaimantId| cm[cl]@.to_set())
 }
 
+/// The outside-quota caps an image's list states.
+pub(crate) open spec fn outside_list_view(v: Seq<((DeploymentId, LocationId), u64)>) -> Map<(DeploymentId, LocationId), nat> {
+    Map::new(kv_map(v).dom(), |k: (DeploymentId, LocationId)| kv_map(v)[k] as nat)
+}
+
 /// The state of `DeviceStorage.tla` an image states: the machine's state over the image's lists.
 pub closed spec fn image_state(image: Image) -> DeviceStorageSpec {
     let dm = kv_map(image.deployments@);
@@ -79,6 +85,7 @@ pub closed spec fn image_state(image: Image) -> DeviceStorageSpec {
         tasks: Map::empty(),
         gpu_locations: image.gpu_locations@.to_set(),
         device_room: room_view(image.device_room@),
+        outside_limits: outside_list_view(image.outside_limits@),
         sessions: kv_map(image.sessions@),
     }
 }
@@ -839,11 +846,33 @@ impl DeviceStorage {
             }
             r += 1;
         }
+        let mut ol: usize = 0;
+        proof {
+            reveal(outside_limits_wf);
+            self.outside_limits.lemma_wf_facts();
+        }
+        while ol < self.outside_limits.len()
+            invariant
+                self.wf_struct(),
+                self.outside_limits.wf(),
+                sv == self.spec_view(),
+                0 <= ol <= self.outside_limits.keys_spec().len(),
+                forall|j: int| 0 <= j < ol ==> sv.gpu_locations.contains((#[trigger] self.outside_limits.keys_spec()[j]).1),
+            decreases self.outside_limits.keys_spec().len() - ol,
+        {
+            let key = *self.outside_limits.key_at(ol);
+            if !set_u32_contains(&self.gpu_locations, key.1) {
+                return false;
+            }
+            ol += 1;
+        }
         proof {
             lemma_kv_dom_finite(self.deployments@);
             lemma_kv_dom_finite(self.limits@);
             lemma_kv_dom_finite(self.lost@);
             lemma_kv_dom_finite(self.device_room@);
+            self.outside_limits.lemma_wf_facts();
+            assert(self.outside_limits.dom_spec().finite());
             assert forall|d: DeploymentId| #[trigger] sv.deployments.contains_key(d) implies {
                 &&& sv.deployments[d].published.subset_of(sv.deployments[d].epochs)
                 &&& sv.deployments[d].epochs.disjoint(sv.deployments[d].discarded)
@@ -876,6 +905,15 @@ impl DeviceStorage {
                 let m = lemma_kv_index(self.device_room@, g);
                 assert(sv.gpu_locations.contains(self.device_room@[m].0));
             };
+            assert forall|k: (DeploymentId, LocationId)| #[trigger] sv.outside_limits.contains_key(k) implies
+                sv.outside_limits[k] > 0 && sv.gpu_locations.contains(k.1) by {
+                assert(self.outside_limits.keys_spec().contains(k));
+                let m = choose|m: int| 0 <= m < self.outside_limits.keys_spec().len()
+                    && self.outside_limits.keys_spec()[m] == k;
+                assert(sv.gpu_locations.contains(self.outside_limits.keys_spec()[m].1));
+            };
+            reveal(DeviceStorageSpec::outside_limits_map_inv);
+            assert(DeviceStorageSpec::outside_limits_map_inv(sv.outside_limits, sv.gpu_locations));
         }
         true
     }
@@ -1044,6 +1082,144 @@ impl DeviceStorage {
         true
     }
 
+    /// Whether every declared outside-quota cap holds its usage (`outside_bound`) and no lost
+    /// reservation carries an outside-quota item (`no_lost_outside`).
+    pub(crate) fn outside_ok(&self) -> (res: bool)
+        requires
+            self.wf_struct(),
+            self.spec_view().tensor_inv(),
+            self.spec_view().proc_inv(),
+            self.spec_view().dep_and_quota_inv(),
+        ensures
+            res ==> self.spec_view().outside_bound(),
+            res ==> self.spec_view().no_lost_outside(),
+    {
+        let ghost sv = self.spec_view();
+        let mut l: usize = 0;
+        while l < self.lost.len()
+            invariant
+                self.wf_struct(),
+                sv == self.spec_view(),
+                0 <= l <= self.lost@.len(),
+                forall|j: int, m: int|
+                    0 <= j < l && 0 <= m < (#[trigger] self.lost@[j]).1@.len()
+                        ==> !item_outside((#[trigger] self.lost@[j].1@[m]).0.1),
+            decreases self.lost@.len() - l,
+        {
+            let slots = &self.lost[l].1;
+            let mut s: usize = 0;
+            while s < slots.len()
+                invariant
+                    self.wf_struct(),
+                    sv == self.spec_view(),
+                    0 <= l < self.lost@.len(),
+                    slots@ == self.lost@[l as int].1@,
+                    0 <= s <= slots@.len(),
+                    forall|m: int| 0 <= m < s ==> !item_outside((#[trigger] slots@[m]).0.1),
+                decreases slots@.len() - s,
+            {
+                if item_outside_exec(slots[s].0.1) {
+                    return false;
+                }
+                s += 1;
+            }
+            l += 1;
+        }
+        proof {
+            reveal(outside_limits_wf);
+            self.outside_limits.lemma_wf_facts();
+        }
+        let mut i: usize = 0;
+        while i < self.outside_limits.len()
+            invariant
+                self.wf_struct(),
+                self.outside_limits.wf(),
+                sv == self.spec_view(),
+                sv.tensor_inv(),
+                sv.proc_inv(),
+                sv.dep_and_quota_inv(),
+                0 <= i <= self.outside_limits.keys_spec().len(),
+                forall|j: int| 0 <= j < i ==> {
+                    let k = #[trigger] self.outside_limits.keys_spec()[j];
+                    sv.worker_outside_bytes(k.0, k.1) <= self.outside_limits.vals_spec()[j] as nat
+                },
+            decreases self.outside_limits.keys_spec().len() - i,
+        {
+            let (d, gpu) = *self.outside_limits.key_at(i);
+            let lim = *self.outside_limits.val_at(i);
+            match Self::worker_outside_bytes_checked(&self.procs, &self.lost, Ghost(sv), d, gpu) {
+                Some(u) => {
+                    if u > lim {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+            i += 1;
+        }
+        proof {
+            reveal(DeviceStorageSpec::no_lost_outside);
+            reveal(DeviceStorageSpec::outside_bound);
+            lemma_kv_dom_finite(self.lost@);
+            assert forall|r: Retainer, slot: (LocationId, ItemId)|
+                #[trigger] sv.lost.contains_key(r) && #[trigger] sv.lost[r].contains_key(slot)
+            implies !item_outside(slot.1) by {
+                let j = lemma_kv_index(self.lost@, r);
+                let v = self.lost@[j].1@;
+                lemma_kv_dom_finite(v);
+                let m = lemma_kv_index(v, slot);
+                assert(self.lost@[j].1@[m].0 == slot);
+            };
+            self.outside_limits.lemma_wf_facts();
+            assert forall|d: DeploymentId, g: LocationId| #[trigger] sv.outside_fits(d, g) by {
+                if sv.outside_limits.contains_key((d, g)) {
+                    assert(self.outside_limits.keys_spec().contains((d, g)));
+                    let j = choose|j: int| 0 <= j < self.outside_limits.keys_spec().len()
+                        && self.outside_limits.keys_spec()[j] == (d, g);
+                    self.outside_limits.lemma_map_view_at(j);
+                    assert(sv.worker_outside_bytes(d, g) <= self.outside_limits.vals_spec()[j] as nat);
+                }
+            };
+        }
+        true
+    }
+
+    /// Copies `self.outside_limits` into a plain key-value list preserving `outside_list_view`.
+    fn copy_outside_limits(&self) -> (res: Vec<((DeploymentId, LocationId), u64)>)
+        requires
+            self.wf_struct(),
+        ensures
+            outside_list_view(res@) == outside_limits_view(self.outside_limits),
+    {
+        let mut out: Vec<((DeploymentId, LocationId), u64)> = Vec::new();
+        let mut ol: usize = 0;
+        proof {
+            reveal(outside_limits_wf);
+            self.outside_limits.lemma_wf_facts();
+        }
+        while ol < self.outside_limits.len()
+            invariant
+                self.wf_struct(),
+                self.outside_limits.wf(),
+                0 <= ol <= self.outside_limits.keys_spec().len(),
+                out@.len() == ol,
+                forall|j: int| 0 <= j < ol ==> #[trigger] out@[j].0 == self.outside_limits.keys_spec()[j]
+                    && out@[j].1 == self.outside_limits.vals_spec()[j],
+            decreases self.outside_limits.keys_spec().len() - ol,
+        {
+            let k = *self.outside_limits.key_at(ol);
+            let v = *self.outside_limits.val_at(ol);
+            out.push((k, v));
+            ol += 1;
+        }
+        proof {
+            let fnat = |v: u64| v as nat;
+            lemma_dense_list(self.outside_limits, out@, fnat, fnat);
+            assert(outside_list_view(out@) =~= outside_limits_view(self.outside_limits));
+        }
+        out
+    }
+
     /// The machine as plain data: everything it holds but the outputs not taken yet.
     pub fn image(&self) -> (res: Image)
         requires
@@ -1144,6 +1320,7 @@ impl DeviceStorage {
             }));
             s += 1;
         }
+        let outside_limits = self.copy_outside_limits();
         let res = Image {
             heads: copy_vec(&self.heads),
             deployments,
@@ -1156,6 +1333,7 @@ impl DeviceStorage {
             ts_reservations: clone_slot_map(&self.ts_reservations),
             gpu_locations: clone_vec_u32(&self.gpu_locations),
             device_room: copy_vec(&self.device_room),
+            outside_limits,
             locations: clone_vec_u32(&self.locations),
             sessions: copy_vec(&self.sessions),
             next_storage: self.next_storage,
@@ -1188,6 +1366,7 @@ impl DeviceStorage {
             let fi = |v: StorageImage| v.spec_view();
             lemma_dense_list(self.storages, res.storages@, fs, fi);
             assert(is.storages =~= sv.storages);
+            assert(is.outside_limits =~= sv.outside_limits);
             assert(is.ts =~~= sv.ts);
             assert(is =~~= sv);
         }
@@ -1215,14 +1394,15 @@ impl DeviceStorage {
         let ts_reservations = image.ts_reservations;
         let gpu_locations = image.gpu_locations;
         let device_room = image.device_room;
+        let outside_limits_list = image.outside_limits;
         let locations = image.locations;
         let sessions = image.sessions;
         let next_storage = image.next_storage;
         // The small maps are well formed (`wf_small`).
         if !keys_unique(&heads) || !keys_unique(&deployments) || !keys_unique(&procs) || !keys_unique(&limits)
             || !keys_unique(&lost) || !items_unique(&weights_only) || !slot_map_ok(&ts_reservations)
-            || !items_unique(&gpu_locations) || !keys_unique(&device_room) || !items_unique(&locations)
-            || !keys_unique(&sessions) {
+            || !items_unique(&gpu_locations) || !keys_unique(&device_room) || !keys_unique(&outside_limits_list)
+            || !items_unique(&locations) || !keys_unique(&sessions) {
             return None;
         }
         let mut i: usize = 0;
@@ -1290,6 +1470,53 @@ impl DeviceStorage {
                 let j = choose|j: int| 0 <= j < gpu_locations@.len() && gpu_locations@[j] == x;
             };
         }
+        let mut outside_limits: DenseMap<(DeploymentId, LocationId), u64> = DenseMap::new();
+        let ghost ol0 = outside_limits_list@;
+        let mut ol: usize = 0;
+        proof {
+            assert(ol0.subrange(0, 0) =~= Seq::<((DeploymentId, LocationId), u64)>::empty());
+            assert(kv_map(ol0.subrange(0, 0)) =~= Map::empty());
+            assert(outside_list_view(ol0.subrange(0, 0)) =~= Map::empty());
+        }
+        while ol < outside_limits_list.len()
+            invariant
+                ol0 == outside_limits_list@,
+                kv_unique(ol0),
+                0 <= ol <= ol0.len(),
+                outside_limits.wf(),
+                forall|k: (DeploymentId, LocationId)|
+                    #[trigger] outside_limits.dom_spec().contains(k) ==> outside_limits.map_view()[k] > 0,
+                outside_limits_view(outside_limits) == outside_list_view(ol0.subrange(0, ol as int)),
+            decreases ol0.len() - ol,
+        {
+            let (key, cap) = outside_limits_list[ol];
+            if cap == 0 {
+                return None;
+            }
+            let ghost pre_ol = outside_limits_view(outside_limits);
+            outside_limits.insert(key, cap);
+            proof {
+                let pre_l = ol0.subrange(0, ol as int);
+                let post_l = ol0.subrange(0, ol + 1);
+                assert(post_l =~= pre_l.push(ol0[ol as int]));
+                lemma_kv_dom_finite(pre_l);
+                assert(!kv_dom(pre_l).contains(key)) by {
+                    if kv_dom(pre_l).contains(key) {
+                        let m = lemma_kv_index(pre_l, key);
+                        assert(ol0[m].0 == ol0[ol as int].0);
+                    }
+                };
+                lemma_kv_push_fresh(pre_l, key, cap);
+                lemma_kv_dom_finite(post_l);
+                assert(outside_list_view(post_l) =~= outside_list_view(pre_l).insert(key, cap as nat));
+                assert(outside_limits_view(outside_limits) =~= pre_ol.insert(key, cap as nat));
+            }
+            ol += 1;
+        }
+        proof {
+            assert(ol0.subrange(0, ol0.len() as int) =~= ol0);
+            assert(outside_limits_view(outside_limits) == outside_list_view(given.outside_limits@));
+        }
         let mut m = DeviceStorage {
             heads,
             deployments,
@@ -1306,6 +1533,7 @@ impl DeviceStorage {
             ts_reservations,
             gpu_locations,
             device_room,
+            outside_limits,
             locations,
             sessions,
             next_storage,
@@ -1316,6 +1544,7 @@ impl DeviceStorage {
             changed: Vec::new(),
         };
         proof {
+            reveal(outside_limits_wf);
             assert(index_view(m.retained) =~= Map::empty());
             assert(index_view(m.refs) =~= Map::empty());
             assert(members_view(m.storages) =~= Map::empty());
@@ -1352,6 +1581,7 @@ impl DeviceStorage {
                 m.ts_reservations@ == given.ts_reservations@,
                 m.gpu_locations@ == given.gpu_locations@,
                 m.device_room@ == given.device_room@,
+                outside_limits_view(m.outside_limits) == outside_list_view(given.outside_limits@),
                 m.locations@ == given.locations@,
                 m.sessions@ == given.sessions@,
                 m.next_storage == given.next_storage,
@@ -1428,6 +1658,7 @@ impl DeviceStorage {
                 m.ts_reservations@ == given.ts_reservations@,
                 m.gpu_locations@ == given.gpu_locations@,
                 m.device_room@ == given.device_room@,
+                outside_limits_view(m.outside_limits) == outside_list_view(given.outside_limits@),
                 m.locations@ == given.locations@,
                 m.sessions@ == given.sessions@,
                 m.queued().len() == 0,
@@ -1482,7 +1713,7 @@ impl DeviceStorage {
         if !m.deps_ok() || !m.procs_ok() || !m.tensors_ok() {
             return None;
         }
-        if !m.quotas_ok() || !m.devices_ok() {
+        if !m.quotas_ok() || !m.devices_ok() || !m.outside_ok() {
             return None;
         }
         proof {

@@ -4,25 +4,25 @@
 //! A deployment of several nodes serves one package, which the command names on the leader's host.
 //! The leader keeps a copy of what the package's module is built from (the root package, the path
 //! packages it depends on, their workspaces' manifests, the lockfile, and the toolchain and cargo
-//! configuration of its directory: `compile::package::source`) under its digest
-//! ([`compile::seal::source_copy`]), and sends it to every other node before an engine there builds
+//! configuration of its directory: `builder::package::source`) under its digest
+//! ([`builder::seal::source_copy`]), and sends it to every other node before an engine there builds
 //! the module: before each engine's launch on a node, and before each generation's preparation or
 //! program swap (`proto::process::CopySource`, which the updater asks of every host of the update's
 //! engines first). Every process of a node builds the module of a digest from that node's copy
-//! ([`compile::package::copy::read`]), so a node builds what the leader read whatever its own copy
+//! ([`builder::package::copy::read`]), so a node builds what the leader read whatever its own copy
 //! of the package holds, an update that changes the module's code reaches every node, and a
 //! rollback or a relaunch builds the source its launch names however the leader's directory changed
 //! since.
 //!
 //! The copy itself, written whole and sealed, is this host's store of module sources
-//! (`compile::package::copy`), which the built-in packages' copy is kept in too: the daemon
+//! (`builder::package::copy`), which the built-in packages' copy is kept in too: the daemon
 //! carries it between nodes, and every engine of a node builds from it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
-use compile::package::copy::{held, read, write};
+use builder::package::copy::{held, read, write};
 use sha2::Digest as _;
 
 use super::Package;
@@ -37,12 +37,12 @@ use super::Package;
 pub(super) fn keep_source(
     digest: &str,
     directory: &Path,
-    files: BTreeMap<PathBuf, compile::package::Content>,
+    files: BTreeMap<PathBuf, builder::package::Content>,
 ) -> anyhow::Result<()> {
     if held(digest, directory)? {
         return Ok(());
     }
-    compile::package::copy::keep(digest, files)
+    builder::package::copy::keep(digest, files)
 }
 
 /// Keeps the leader's copy of the source `package`'s module is built from, when the package
@@ -59,9 +59,9 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
     if held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
-    let compile::package::Read { digest, files, .. } = compile::package::source(
+    let builder::package::Read { digest, files, .. } = builder::package::source(
         &package.source.directory,
-        compile::sysroot::locate()?.path(),
+        builder::sysroot::locate()?.path(),
     )
     .with_context(|| {
         format!(
@@ -154,7 +154,7 @@ pub(crate) fn keep_copy(copy: &proto::process::CopySource) -> anyhow::Result<()>
             read == *digest,
             "a kernel source named {digest} holds bytes of digest {read}"
         );
-        compile::package::keep_kernel(digest, bytes)?;
+        builder::package::keep_kernel(digest, bytes)?;
     }
     Ok(())
 }

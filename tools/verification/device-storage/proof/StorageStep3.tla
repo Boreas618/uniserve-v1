@@ -22,7 +22,7 @@ THEOREM StepRetain ==
                         ELSE [ten[id] EXCEPT !.ret = @ \ {r}]]
   <1>1. /\ Connected(p) /\ Held(p)
         /\ Settle(tens)
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Retain
   <1>2. r \in Deployments \X Scopes \X Epochs /\ r[1] = Dep(p)
     BY <1>0, <1>1, RetainerType DEF Connected
@@ -116,8 +116,8 @@ THEOREM StepRetain ==
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
     <2> QED
       BY <1>0, <1>4, <2>1, <2>20, <1>1, BoundsMonotone DEF IndInv, CoreInv
-  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 
@@ -129,7 +129,7 @@ THEOREM StepGetWait ==
     BY DEF IndInv, CoreInv
   <1> DEFINE found == Visible(p, K)
   <1>1. /\ shot' = [q \in Procs |-> IF q \in WriteVictims(p, found) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF GetWait
   <1>2. TypeInv'
     <2>1. ShotType'
@@ -149,8 +149,8 @@ THEOREM StepGetWait ==
       BY <1>1
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF ProcInv
-  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -174,7 +174,7 @@ THEOREM StepGet ==
                             !.standby = IF mode = "standby" /\ ten[id].acc = "x" /\ ten[id].writer # p
                                         THEN @ \cup {p}
                                         ELSE IF mode = "write" /\ ten[id].acc = "x" THEN @ \ {p} ELSE @]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff, HeldIffHolds, TensorAdmittedIff DEF Get
   <1>2. proc[p].st # "idle" /\ r \in Deployments \X Scopes \X Epochs /\ r[1] = Dep(p)
     BY <1>0, <1>1, RetainerType DEF Connected
@@ -265,8 +265,8 @@ THEOREM StepGet ==
         BY <1>0, <1>1, <1>2, <3>1, <3>2, <3>3 DEF TensorInv
     <2> QED
       BY <2>1, <2>2
-  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>3, <1>4, <1>6 DEF IndInv, CoreInv
 
@@ -319,7 +319,7 @@ THEOREM StepPut ==
                     ELSE IF ~named(s) /\ sto[s].on /\ (sto[s].st # "retained" \/ lies(s))
                     THEN sto[s]
                     ELSE NoStorage]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff, HeldIffHolds DEF Put
   <1>2. /\ proc[p].st # "idle" /\ proc[p].e \in Epochs
         /\ r \in Deployments \X Scopes \X Epochs /\ r[1] = d /\ d \in Deployments
@@ -672,8 +672,8 @@ THEOREM StepPut ==
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
     <2> QED
       BY <1>0, <1>10, <2>2, <2>20, <1>1, BoundsMonotone DEF IndInv, CoreInv
-  <1>13. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1>13. ProcInv' /\ TaskInv' /\ ReservedLive' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>1, <1>10, <1>11, <1>12, <1>13 DEF IndInv, CoreInv
 
@@ -685,7 +685,7 @@ THEOREM StepPromoteWait ==
     BY DEF IndInv, CoreInv
   <1>1. /\ \A id \in I : Exists(id)
         /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, I) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF PromoteWait, Promotable
   <1>2. TypeInv'
     <2>1. ShotType'
@@ -705,8 +705,8 @@ THEOREM StepPromoteWait ==
       BY <1>1
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF ProcInv
-  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -720,7 +720,7 @@ THEOREM StepPromote ==
         /\ ten' = [id \in Ids |-> IF id \in I
                                   THEN [ten[id] EXCEPT !.writer = p, !.standby = @ \ {p}, !.wrote = @ \cup {p}]
                                   ELSE ten[id]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Promote, Promotable
   <1>2. proc[p].st # "idle"
     BY <1>1 DEF Connected
@@ -801,8 +801,8 @@ THEOREM StepPromote ==
         BY <1>0, <1>1, <1>2, <2>2, <3>1, <3>2 DEF TensorInv, Exists
     <2> QED
       BY <2>1, <2>2
-  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>3, <1>4, <1>6 DEF IndInv, CoreInv
 
@@ -814,7 +814,7 @@ THEOREM StepReleaseWrite ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ten' = [id \in Ids |-> IF id[1] \in C /\ Exists(id) /\ ten[id].writer = p
                                   THEN [ten[id] EXCEPT !.writer = None, !.wrote = @ \ {p}] ELSE ten[id]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF ReleaseWrite
   <1>5. \A id \in Ids :
           /\ ten'[id].on = ten[id].on
@@ -878,8 +878,8 @@ THEOREM StepReleaseWrite ==
       BY <1>0, <1>1, <2>2 DEF TensorInv
     <2> QED
       BY <2>1, <2>2
-  <1>4. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
-    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -900,9 +900,10 @@ THEOREM StepReserve ==
   <1>1. /\ Connected(p) /\ Current(p)
         /\ stated1 # {} => ~(UsageOf(d, g, res1, lost1, ts.res) > Min(stated1))
         /\ DeviceHolds(g, res1, lost1, ts.res)
+        /\ OutsideHolds(d, g, res1, lost1)
         /\ limits' = limits1 /\ res' = res1 /\ lost' = lost1
         /\ wonly' = IF \E y \in R : y[2] > 0 THEN wonly \ {<<d, proc[p].e>>} ELSE wonly
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, ts, task, rs, room>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, outsideLimits, ts, task, rs, room>>
     BY AdmittedIff, OverrunIff, DesignOff DEF Reserve
   <1>2. d \in Deployments /\ proc[p].e \in Epochs /\ key \in Deployments \X Scopes \X Epochs
         /\ lim \in Nat /\ b \in Nat
@@ -1007,8 +1008,35 @@ THEOREM StepReserve ==
         BY <1>1, <3>2 DEF IndInv, CoreInv, DeviceInv, DeviceBound, DeviceFits
     <2> QED
       BY <2>1, <2>2
+  <1>9. OutsideInv'
+    <2>1. OutsideLimitsType'
+      BY <1>1 DEF IndInv, CoreInv, OutsideInv, OutsideLimitsType
+    <2>2. NoLostOutside'
+      BY <1>0, <1>1, <1>2 DEF IndInv, CoreInv, OutsideInv, NoLostOutside, TypeInv, LostType, Slots
+    <2>3. OutsideBound'
+      <3> SUFFICES ASSUME NEW d0 \in Deployments, NEW g0 \in Gpus, outsideLimits'[<<d0, g0>>] > 0
+                   PROVE  OutsideUsage(d0, g0)' <= outsideLimits'[<<d0, g0>>]
+        BY DEF OutsideBound, OutsideFits
+      <3>1. CASE d0 = d /\ g0 = g
+        <4>1. OutsideUsage(d, g)' = OutsideUsageOf(d, g, res1, lost1)
+          BY <1>1 DEF OutsideUsage, OutsideUsageOf, WorkerRes, Connected
+        <4> QED
+          BY <1>1, <3>1, <4>1 DEF OutsideHolds
+      <3>2. CASE d0 # d \/ g0 # g
+        <4>1. StoragesOf(d0, g0)' = StoragesOf(d0, g0) /\ \A s \in StoragesOf(d0, g0) : sto'[s].size = sto[s].size
+          BY <1>1 DEF StoragesOf
+        <4>2. \A j \in Items : ts'.res[<<g0, j>>] = ts.res[<<g0, j>>]
+          BY <1>1
+        <4>3. OutsideUsage(d0, g0)' = OutsideUsage(d0, g0)
+          BY <1>0, <1>3, <1>7, <3>2, <4>1, <4>2, UsageEq
+        <4> QED
+          BY <1>1, <4>3 DEF IndInv, CoreInv, OutsideInv, OutsideBound, OutsideFits
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF OutsideInv
   <1>6. ProcInv' /\ TensorInv' /\ TaskInv'
     BY <1>1, ProcKept, TensorKept, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6, <1>8 DEF IndInv, CoreInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>8, <1>9 DEF IndInv, CoreInv
 =============================================================================

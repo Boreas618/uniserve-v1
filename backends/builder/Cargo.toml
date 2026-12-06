@@ -1,0 +1,60 @@
+[package]
+name = "builder"
+description = "The compile cache: kernel sources and their constants, the key a module is stored under, the cache's roots and compile jobs; the toolchain children every package-code process of the base runs as, and the seals of the artifacts the base writes; and the source a package's module is built from, the digest it is kept under and this host's copy of it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The compile cache links no device driver and no part of the computation library: a compile job
+# is a process of the compile environment (`python/`), and what the cache reads of a device (its
+# target and model) its caller hands it, as it hands the deployment's options of the cache.
+[dependencies]
+# The errors of reading a package's source (`package`), each with the file it concerns.
+anyhow.workspace = true
+# The directories that hold no package source (`hlse::compute::UNSOURCED`, `package`).
+hlse.workspace = true
+# The sealing key's randomness (`seal`).
+getrandom.workspace = true
+# The ignore files that leave files out of a package's source (`package`).
+ignore.workspace = true
+# Toolchain children (`child`): the reaper's fork, Landlock, resource limits, and O_NOFOLLOW
+# workspace enforcement (toolchain confinement).
+libc.workspace = true
+# The deployment's options of the cache, its roots and its jobs' bounds
+# (`proto::config::BuilderConfig`, `builder_config`).
+proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The user's cache directory, which holds the sealing key (`seal`).
+service.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+# A save of the package index that fails, which only costs the next process a read (`package`).
+tracing.workspace = true
+# The GPU targets' description, `python/src/hlse_compile/targets.toml`.
+toml.workspace = true
+
+# Whether the executable serves the checkout it was compiled in as its sysroot (`sysroot`): a
+# development build's live source. An installation is built without it and finds its sysroot
+# beside its executable.
+[features]
+live-source = []
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
+# ban, which every other crate inherits.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
+
+[lints.clippy]
+clone_on_ref_ptr = "warn"
+large_futures = "warn"
+mem_forget = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"

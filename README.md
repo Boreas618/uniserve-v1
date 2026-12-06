@@ -68,7 +68,7 @@ uv sync --locked --python /usr/bin/python3.12 --extra dev --extra test
 # Add --extra media for the media component (video generation)
 ```
 
-`uv run hlse ...` builds and runs the `hlse` binary in `.venv`, an editable install: a development build, which serves this checkout as its live source, as every Cargo build of `hlse` here does (`target/release/hlse`). `HLSE_SYSROOT=<directory>` names another sysroot for any build. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/compile/python/README.md](backends/compile/python/README.md) for the compile environment.
+`uv run hlse ...` builds and runs the `hlse` binary in `.venv`, an editable install: a development build, which serves this checkout as its live source, as every Cargo build of `hlse` here does (`target/release/hlse`). `HLSE_SYSROOT=<directory>` names another sysroot for any build. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/builder/python/README.md](backends/builder/python/README.md) for the compile environment.
 
 HLSE serves text, and chat with image inputs (PNG, JPEG, WebP and GIF, decoded in the engine's process by HLSE's own Apache-licensed image reader), without the media component. Video generation and its audio and video inputs need it: `hlse-media`, a separate GPL-3.0-or-later package ([License](#license)) that `--extra media` builds and installs into the environment beside `hlse` (or `uv pip install ./backends/media/package` into any environment). Without it, a video deployment's start is refused and an audio or video input fails, each with an error naming the component and how to install it ([docs/configuration.md](docs/configuration.md#media-component)).
 

@@ -67,8 +67,8 @@ impl ReplyKind {
             | DataOperation::InstantiateGraphs
             | DataOperation::LoadModules { .. }
             | DataOperation::Reclaim
-            | DataOperation::StartShadowMember(_)
-            | DataOperation::EndShadowMember { .. }
+            | DataOperation::StartSanitizerMember(_)
+            | DataOperation::EndSanitizerMember { .. }
             | DataOperation::AttachHost { .. }
             | DataOperation::DetachHost { .. } => Self::Unit,
             DataOperation::AwaitModules { .. } => Self::Bool,

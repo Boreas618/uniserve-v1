@@ -14,7 +14,7 @@ publish = false
 default = ["engine-fakes"]
 engine-fakes = [
     "dep:anyhow",
-    "dep:compile",
+    "dep:builder",
     "dep:crossbeam-channel",
     "dep:engine",
     "dep:nn-testing",
@@ -37,8 +37,8 @@ engine-fakes = [
 [dependencies]
 anyhow = { workspace = true, optional = true }
 # A test serves the checkout it is compiled in: the processes it starts locate that checkout as
-# their sysroot (`compile::sysroot`), the live source of a development build.
-compile = { workspace = true, optional = true, features = ["live-source"] }
+# their sysroot (`builder::sysroot`), the live source of a development build.
+builder = { workspace = true, optional = true, features = ["live-source"] }
 crossbeam-channel = { workspace = true, optional = true }
 engine = { workspace = true, optional = true }
 # The released checkpoints an ignored test reads, resolved into the Hugging Face cache

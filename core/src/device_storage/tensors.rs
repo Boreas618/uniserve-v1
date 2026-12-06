@@ -373,6 +373,7 @@ pub(crate) proof fn lemma_usage_storages(pre: DeviceStorageSpec, post: DeviceSto
     ensures
         post.usage(d, g) + pre.storage_bytes(d, g) == pre.usage(d, g) + post.storage_bytes(d, g),
         post.worker_bytes(d, g) == pre.worker_bytes(d, g),
+        post.worker_outside_bytes(d, g) == pre.worker_outside_bytes(d, g),
         post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g),
         post.ts_bytes(g) == pre.ts_bytes(g),
 {

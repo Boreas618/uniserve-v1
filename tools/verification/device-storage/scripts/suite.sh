@@ -18,7 +18,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Tasks:8 MC_Quota:32 MC_Restart:8 MC_Foreign:8 MC_Claims:48 MC_Moves:8 MC_Merge:8 MC_Sessions:4 MC_Derive:32 MC_Device:8 MC_Reclaim:4"
+design="MC_Tasks:8 MC_Quota:32 MC_Restart:8 MC_Foreign:8 MC_Claims:48 MC_Moves:8 MC_Merge:8 MC_Sessions:4 MC_Derive:32 MC_Device:8 MC_Outside:4 MC_Reclaim:4"
 
 # configuration, hazard switched on, the invariants one of which is reported.
 hazards="
@@ -47,6 +47,8 @@ MC_Quota NoBatchAdmission QuotaBound
 MC_Quota BatchStatedAdmission QuotaBound
 MC_Device NoBatchDeviceAdmission DeviceBound
 MC_Quota PartialBatchGrant BatchAtomicity
+MC_Outside LostOutside NoLostOutside
+MC_Outside NoOutsideLimitAdmission OutsideBound
 MC_Reclaim NoDeadline PendingFinality|Temporal
 MC_Reclaim DropDemandOnDeath Safety
 MC_Reclaim NoWindowExclusion Safety
@@ -65,7 +67,8 @@ MC_Restart NoHandover
 MC_Moves NoPacked NoRelocation NoPrune
 MC_Sessions NoSessionClosing
 MC_Derive NoDerived NoLostDerive NoRemoteDerived
-MC_Device NoFullRoom NoOutsideBeside NoHandover
+MC_Device NoFullRoom NoOutsideBeside NoFullOutside NoHandover
+MC_Outside NoFullRoom NoOutsideBeside NoFullOutside NoHandover
 "
 
 for part in $parts; do

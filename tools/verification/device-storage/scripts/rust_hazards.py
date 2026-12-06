@@ -511,6 +511,30 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
     ),
+    # Disconnecting a worker drops outside-quota reservations instead of retaining them in `lost`.
+    Hazard(
+        "LostOutside",
+        "NoLostOutside",
+        (
+            mutation(
+                "procs.rs",
+                "if !item_outside_exec(slot.1) && !another_holds {",
+                "if !another_holds {",
+            ),
+        ),
+    ),
+    # Reserving outside-quota items checks the deployment's per-GPU outside cap (`OutsideBound`).
+    Hazard(
+        "NoOutsideLimitAdmission",
+        "OutsideBound",
+        (
+            mutation(
+                "procs.rs",
+                "Some(out1) if out1 <= out_lim => {}",
+                "Some(_out1) => {}",
+            ),
+        ),
+    ),
 )
 
 

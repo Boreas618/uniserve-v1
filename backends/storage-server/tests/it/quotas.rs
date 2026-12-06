@@ -2466,6 +2466,7 @@ fn transfer_server_held_staging_quota_does_not_block_subsequent_reports() {
                 gpu: GPU,
                 total: 2000,
                 limit: None,
+                outside_limit: None,
                 reservations: vec![(StorageTag::Staging, 200)],
             },
             &[],

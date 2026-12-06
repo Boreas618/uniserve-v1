@@ -495,6 +495,8 @@ pub enum Request {
         gpu: [u8; 16],
         total: u64,
         limit: Option<u64>,
+        #[serde(default)]
+        outside_limit: Option<u64>,
         reservations: Vec<(StorageTag, u64)>,
     },
     /// The quotas of `gpus` (of every GPU when empty) and what the host

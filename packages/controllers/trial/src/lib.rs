@@ -1,8 +1,8 @@
 //! Built-in update trial controller.
 //!
 //! Judges an update's trial against the [`Thresholds`] it was registered with. A kernel
-//! generation's preparation is judged before it by the engine's resident shadow sandbox under
-//! the deployment's `worker_config.shadow` bounds; this controller decides nothing while an
+//! generation's preparation is judged before it by the engine's colocated sanitizer under
+//! the deployment's `sanitizer_config`; this controller decides nothing while an
 //! update prepares ([`TrialPhase::Preparing`]).
 //!
 //! - During [`TrialPhase::Trial`], reads the series the base publishes of the trial
@@ -213,7 +213,7 @@ impl Controller for TrialJudge {
         let trial = controller::trial()?;
         let elapsed = Instant::now() - trial.since;
         match trial.phase {
-            // The shadow sandbox judged the preparation before the controllers are asked.
+            // The sanitizer judged the preparation before the controllers are asked.
             TrialPhase::Preparing => None,
             TrialPhase::Trial => self.judge_trial(&trial, elapsed),
         }
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(base.run(|| judge.tune(&options(&[]))), None);
     }
 
-    /// A preparation is the shadow sandbox's to judge: the controller keeps no side while an
+    /// A preparation is the sanitizer's to judge: the controller keeps no side while an
     /// update prepares, whatever the comparison's readings.
     #[test]
     fn a_preparation_is_not_judged_by_the_trial_thresholds() {

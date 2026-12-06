@@ -62,7 +62,7 @@ macro_rules! kernel_file {
 }
 
 /// The source of a kernel, in the language of its toolchain: what the base's compile cache
-/// compiles (`compile::Source`), each kind a compiler of its compile environment.
+/// compiles (`builder::Source`), each kind a compiler of its compile environment.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum Source {
     /// A Triton program: the `@triton.jit` function `kernel` of the Python module `module`.

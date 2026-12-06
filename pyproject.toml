@@ -14,7 +14,7 @@ build-backend = "setuptools.build_meta"
 # executables and, in `<prefix>/share/hlse`, the sources they serve with
 # (`setup.py`). Its Python packages are
 # the workspace's members (`[tool.uv.workspace]`). The compile cache keeps its
-# own locked environment (`backends/compile/python`), the one place a compiler
+# own locked environment (`backends/builder/python`), the one place a compiler
 # runs Python.
 #
 # `requires-python` is the one statement of the Python release: uv selects the
@@ -83,8 +83,8 @@ hlse-media = { path = "backends/media/package" }
 # compile cache's environment is a project of its own with its own lock, which
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
-members = ["tests/support", "backends/compile/python/kernels"]
-exclude = ["backends/compile/python"]
+members = ["tests/support", "backends/builder/python/kernels"]
+exclude = ["backends/builder/python"]
 
 [tool.uv]
 # NCCL 2.30.4 is the oldest release `backends/platform` accepts on a host: an

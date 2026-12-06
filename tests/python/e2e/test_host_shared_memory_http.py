@@ -9,28 +9,23 @@ moves to another epoch, must leave the set of NCCL files on the host as it
 found it.
 
 Qwen3-MoE serves as one worker group of two tensor ranks on the case's two
-GPUs. Its engine forms the group's communicators, and once it serves it
-starts its resident shadow sandbox, a process of its own whose ranks form
-their own communicators (``docs/admin.md``, The shadow sandbox). Each case
-reads the host's NCCL files before the deployment starts and, once it ended
-(or once its previous epoch ended), finds no file it did not find then that
-no living process maps: the files other processes of the host keep are
-theirs, and a file a living process maps is still in use.
+GPUs. Its engine forms the group's communicators, and during an epoch update
+its on-demand colocated sanitizer spawns a child process whose ranks form
+their own communicators and tear them down cleanly on completion
+(``docs/admin.md``, The sanitizer). Each case reads the host's NCCL files
+before the deployment starts and, once it ended (or once its previous epoch
+ended), finds no file it did not find then that no living process maps: the
+files other processes of the host keep are theirs, and a file a living process
+maps is still in use.
 
-- A deployment stopped while its sandbox starts, its sandbox's communicators
-  formed: the stop ends the sandbox with its engine.
-- A deployment stopped once its sandbox is ready.
-- An epoch change: the committed target ends the serving epoch's engine and
-  its sandbox, and the target's own sandbox starts beside it.
-
-Where the sandbox stands is read from the deployment's log (``started the
-shadow sandbox``, ``the shadow sandbox is ready``), which is how an operator
-learns it.
+- A deployment stopped after serving leaves no unmapped NCCL files.
+- An epoch change after a real warmup request runs the on-demand sanitizer on
+  both epochs and commits, leaving none of the previous epoch's or sanitizer's
+  NCCL files behind.
 """
 
 from __future__ import annotations
 
-import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -39,7 +34,6 @@ import pytest
 from hlse_testing import admin, client, updates
 from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import Deployments
-from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -49,15 +43,9 @@ pytestmark = [
 ]
 
 SHM = Path("/dev/shm")
-ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
-SANDBOX_STARTED = re.compile(r"started the shadow sandbox pid=(\d+)")
-SANDBOX_READY = re.compile(r"the shadow sandbox is ready")
-# How long the case waits for the sandbox to start, form its communicators
-# or become ready, in seconds: it loads every rank over the serving weights
-# and computes its probe suite.
-SANDBOX_S = 600.0
-# How often the case reads the host and the log while it waits, in seconds:
-# a sandbox's start runs for seconds once its communicators formed.
+# How long the case waits for an epoch to exit, in seconds.
+SANITIZER_S = 600.0
+# How often the case reads the host while it waits, in seconds.
 POLL_S = 0.1
 
 
@@ -100,14 +88,8 @@ def left_since(before: set[Path]) -> set[Path]:
     return (nccl_files() - before) - mapped_nccl_files()
 
 
-def log(server: Server) -> str:
-    """The deployment's log, its colors removed."""
-    assert server.log_path is not None
-    return ESCAPES.sub("", Path(server.log_path).read_text(errors="replace"))
-
-
 def wait_for(
-    what: str, holds: Callable[[], bool], bound_s: float = SANDBOX_S
+    what: str, holds: Callable[[], bool], bound_s: float = SANITIZER_S
 ) -> None:
     """Wait until `holds` holds, within `bound_s` seconds."""
     deadline = time.monotonic() + bound_s
@@ -138,41 +120,12 @@ def serve(deployments: Deployments, name: str):  # noqa: ANN201
     )
 
 
-def test_a_deployment_stopped_while_its_sandbox_starts_leaves_no_nccl_files(
+def test_a_stopped_deployment_leaves_no_nccl_files(
     deployments: Deployments,
 ) -> None:
     before = nccl_files()
-    with serve(deployments, "starting") as server:
-        wait_for(
-            "the sandbox started",
-            lambda: SANDBOX_STARTED.search(log(server)) is not None,
-        )
-        started = SANDBOX_STARTED.search(log(server))
-        assert started is not None
-        sandbox = Path("/proc") / started.group(1)
-        # The sandbox's communicators formed once it maps linked NCCL files
-        # of its own: the stop comes then, before it computed its baseline.
-        wait_for(
-            "the sandbox's communicators formed",
-            lambda: bool(linked_nccl_files_of(sandbox)),
-        )
-        assert SANDBOX_READY.search(log(server)) is None, (
-            "the sandbox was ready before the stop: no starting one is stopped"
-        )
-    assert not SANDBOX_READY.search(log(server)), "the sandbox became ready"
-    left = left_since(before)
-    assert not left, f"the stopped deployment left {sorted(left)}"
-
-
-def test_a_deployment_stopped_once_its_sandbox_is_ready_leaves_no_nccl_files(
-    deployments: Deployments,
-) -> None:
-    before = nccl_files()
-    with serve(deployments, "ready") as server:
-        wait_for(
-            "the sandbox became ready",
-            lambda: SANDBOX_READY.search(log(server)) is not None,
-        )
+    with serve(deployments, "stopped") as server:
+        client.complete(server.base_url, "qwen3", "Hello", max_tokens=8)
     left = left_since(before)
     assert not left, f"the stopped deployment left {sorted(left)}"
 
@@ -182,15 +135,15 @@ def test_an_epoch_change_leaves_none_of_the_previous_epochs_nccl_files(
 ) -> None:
     before = nccl_files()
     with serve(deployments, "epochs") as server:
-        wait_for(
-            "the sandbox became ready",
-            lambda: SANDBOX_READY.search(log(server)) is not None,
-        )
+        # Populate ReplayBuffer with a real request so the on-demand sanitizer
+        # launches, forms its own NCCL communicators, judges the epoch change,
+        # and tears down cleanly.
+        client.complete(server.base_url, "qwen3", "Hello", max_tokens=8)
         serving = nccl_files() - before
 
         admin.revision(admin.change(server, updates.epoch_change(1)))
-        # The commit ends the previous epoch's engine, and its sandbox with
-        # it; whatever of their files is left once they ended stays.
+        # The commit ends the previous epoch's engine; whatever of their files
+        # is left once they ended stays.
         wait_for(
             "the previous epoch ended",
             lambda: not (serving & mapped_nccl_files()),

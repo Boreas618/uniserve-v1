@@ -26,5 +26,5 @@ max_running_requests = 128
 mem_fraction_static = 0.85
 admin_config = { port = 18190 }
 kv_cache_config = { prefix_caching = true, host_tier = true }
-compile_config = { max_jobs = 16 }
+builder_config = { max_jobs = 16 }
 cuda_graph_config = { prefill_token_sizes = [512, 2048], decode_batch_sizes = [1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128] }

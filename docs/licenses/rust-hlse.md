@@ -28,6 +28,7 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | bitflags | 2.13.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | bstr | 1.14.0 | MIT OR Apache-2.0 | crates.io | linked |  |
+| builder | 2.0.0 | Apache-2.0 | workspace: backends/builder | linked |  |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | crates.io | linked |  |
 | bytemuck | 1.25.0 | Zlib OR Apache-2.0 OR MIT | crates.io | linked |  |
 | byteorder | 1.5.0 | Unlicense OR MIT | crates.io | linked |  |
@@ -46,7 +47,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | color_quant | 1.1.0 | MIT | crates.io | linked |  |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 | crates.io | linked |  |
 | compact_str | 0.9.1 | MIT | crates.io | linked |  |
-| compile | 2.0.0 | Apache-2.0 | workspace: backends/compile | linked |  |
 | console | 0.16.3 | MIT | crates.io | linked |  |
 | convert_case | 0.4.0 | MIT | crates.io | build |  |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | crates.io | linked |  |

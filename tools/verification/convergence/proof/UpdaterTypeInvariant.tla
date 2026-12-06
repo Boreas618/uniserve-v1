@@ -18,7 +18,7 @@ EXTENDS FoldLemmas
 UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "incorrect", "commitAsked", "rollbackAsked",
             "trialBegan", "switchBegan", "nodes", "acked", "tmods", "source", "te", "launches",
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
-            "texited", "prevExited", "relaunchDue", "claimed", "recompute", "complete",
+            "texited", "prevExited", "relaunchDue", "sanHeld", "claimed", "recompute", "complete",
             "tlayouts", "retire", "bystanders", "program", "replicas", "rhosts", "started", "rfailed",
             "share", "relaunch", "tlost", "trelaunchDue", "tstaying"}
 SeqUFields == {"nodes", "targets", "bystanders", "rhosts", "program"}
@@ -46,7 +46,7 @@ WorldOK(w) == DOMAIN w = {"d", "out"} /\ IsSeq(w.out) /\ DaemonOK(w.d)
 (* The inputs the environment gives.                                        *)
 EventKinds == {"hello", "report", "exit"}
 DoneKinds == {"copy", "spawn", "claim", "keep", "command", "stop", "relaunch", "program",
-              "publish", "restart", "revoke"}
+              "publish", "restart", "revoke", "hold_sanitizer"}
 InputKinds == {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial", "done",
                "promote", "retain", "steer"} \cup RevisionInputs
 ApplyOK(i) == IsSeq(i.nodes) /\ IsSeq(i.bystanders) /\ IsSeq(i.rhosts) /\ IsSeq(i.standbys) /\ IsSeq(i.replicas)
@@ -270,6 +270,10 @@ LEMMA SpawnAskW ==
   PROVE  WorldOK(SpawnAsk(w, launch))
   BY AskW DEF SpawnAsk
 
+LEMMA HoldSanitizerAskW ==
+  ASSUME NEW w, WorldOK(w), NEW launch, NEW held
+  PROVE  WorldOK(HoldSanitizerAsk(w, launch, held))
+  BY AskW DEF HoldSanitizerAsk
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
 
@@ -431,6 +435,27 @@ LEMMA StopAllW ==
   <1> QED
     BY <1>2 DEF StopAll
 
+LEMMA ReleaseHeldSanitizersW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(ReleaseHeldSanitizers(w))
+  <1> DEFINE u == U(w)
+             w0 == SetU(w, "sanHeld", {})
+             Op(x, i) == IF i \in u.sanHeld /\ i \notin u.prevExited
+                         THEN HoldSanitizerAsk(x, u.nodes[i].launch, FALSE)
+                         ELSE x
+  <1>1. WorldOK(w0)
+    BY SetUW DEF UFields, SeqUFields
+  <1>2. Len(u.nodes) \in Nat
+    BY WorldFacts, IsSeqLen
+  <1>3. \A acc : \A i \in 1..Len(u.nodes) : WorldOK(acc) => WorldOK(Op(acc, i))
+    BY HoldSanitizerAskW
+  <1>4. WorldOK(FoldRange(Len(u.nodes), w0, Op))
+    <2> HIDE DEF Op, w0, u
+    <2> QED
+      BY ONLY <1>1, <1>2, <1>3, FoldRangeInv, IsaM("blast")
+  <1> QED
+    BY <1>4 DEF ReleaseHeldSanitizers
+
 LEMMA AbandonEndW ==
   ASSUME NEW w, WorldOK(w), NEW f, NEW stopped, NEW err, NEW reply
   PROVE  WorldOK(AbandonEnd(w, f, stopped, err, reply))
@@ -439,7 +464,7 @@ LEMMA AbandonEndW ==
   <1>2. WorldOK(SetU(w, "retire", U(w).retire \cup {f.epoch}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>1, <1>2, GrowOnW, SettleW DEF AbandonEnd
+    BY <1>1, <1>2, GrowOnW, ReleaseHeldSanitizersW, SettleW DEF AbandonEnd
 
 LEMMA BeginAbandonW ==
   ASSUME NEW w, WorldOK(w), NEW steps, NEW f, FinishOK(f), f.k \in FinishKinds, NEW stopped
@@ -505,7 +530,7 @@ LEMMA ClaimsEndW ==
   <1>4. CASE f.k = "commit"
     BY <1>1, <1>4, GrowOnW, SettleW DEF ClaimsEnd
   <1>5. CASE f.k = "rollback"
-    BY <1>1, <1>5, GrowOnW, EnterW, SettleW DEF ClaimsEnd
+    BY <1>1, <1>5, GrowOnW, ReleaseHeldSanitizersW, EnterW, SettleW DEF ClaimsEnd
   <1> QED
     BY <1>2, <1>3, <1>4, <1>5 DEF FinishKinds
 
@@ -1294,10 +1319,80 @@ LEMMA ClaimPreparedW ==
   <1> QED
     BY <1>2, StartClaimsW DEF ClaimPrepared, f
 
+LEMMA HeadIndicesSeq ==
+  ASSUME NEW ns, IsSeq(ns)
+  PROVE  IsSeq(HeadIndices(ns))
+  <1> DEFINE Op(acc, i) == IF ns[i].launch = ns[i].head THEN Append(acc, i) ELSE acc
+  <1>1. Len(ns) \in Nat
+    BY IsSeqLen
+  <1>2. \A acc : \A i \in 1..Len(ns) : IsSeq(acc) => IsSeq(Op(acc, i))
+    BY IsSeqAppend
+  <1>3. IsSeq(<< >>)
+    BY IsSeqEmpty
+  <1>4. IsSeq(FoldRange(Len(ns), << >>, Op))
+    <2> HIDE DEF Op
+    <2> QED
+      BY ONLY <1>1, <1>2, <1>3, FoldRangeInv, IsaM("blast")
+  <1> QED
+    BY <1>4 DEF HeadIndices
+
+LEMMA StartSpawnTargetsW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(StartSpawnTargets(w))
+  BY StepContOK, SetContW, SpawnAskW, AbandonW DEF StartSpawnTargets
+
 LEMMA PrepareEpochW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(PrepareEpoch(w))
-  BY StepContOK, SetContW, SpawnAskW, AbandonW DEF PrepareEpoch
+  <1> DEFINE u == U(w)
+             heads == HeadIndices(u.nodes)
+             Op(s, idx) == [w |-> HoldSanitizerAsk(s.w, u.nodes[idx].launch, TRUE),
+                            p |-> Append(s.p, Pending(Ticket(s.w), idx, FALSE, 0))]
+             P(s) == WorldOK(s.w) /\ IsSeq(s.p)
+             st == Fold(heads, [w |-> w, p |-> << >>], Op)
+  <1>1. IsSeq(heads)
+    BY WorldFacts, HeadIndicesSeq
+  <1>2. P([w |-> w, p |-> << >>])
+    BY IsSeqEmpty DEF P
+  <1>3. \A acc : \A j \in 1..Len(heads) : P(acc) => P(Op(acc, heads[j]))
+    BY HoldSanitizerAskW, IsSeqAppend DEF P
+  <1>4. P(st)
+    <2> HIDE DEF Op, P, heads, u
+    <2> QED
+      BY ONLY <1>1, <1>2, <1>3, FoldInv, IsaM("blast")
+  <1>5. WorldOK(st.w) /\ IsSeq(st.p)
+    BY <1>4 DEF P
+  <1>6. WorldOK(SetCont(st.w, [NoCont EXCEPT !.k = "sanitizers", !.pending = st.p]))
+    BY <1>5, PendingContOK, SetContW
+  <1> HIDE DEF st, heads, Op, P
+  <1> QED
+    BY <1>6, AbandonW, StartSpawnTargetsW DEF PrepareEpoch, st, heads, Op
+
+LEMMA SanitizerHeldDoneW ==
+  ASSUME NEW w, WorldOK(w), NEW ticket, NEW outcome
+  PROVE  WorldOK(SanitizerHeldDone(w, ticket, outcome))
+  <1> DEFINE c == w.d.cont
+             at == FirstIndex(c.pending, LAMBDA p : p.ticket = ticket)
+             u == U(w)
+             entry == c.pending[at]
+             rest == [j \in 1..(Len(c.pending) - 1) |-> IF j < at THEN c.pending[j] ELSE c.pending[j + 1]]
+             ok == outcome.k = "done"
+             w1 == IF ok THEN SetU(w, "sanHeld", u.sanHeld \cup {entry.index}) ELSE w
+  <1>1. IsSeq(rest)
+    <2>1. Len(c.pending) - 1 \in Int
+      BY WorldFacts, IsSeqLen
+    <2> QED
+      BY <2>1, IsSeqFn
+  <1>2. WorldOK(w1)
+    BY SetUW DEF UFields, SeqUFields
+  <1>3. WorldOK(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest]))
+    BY <1>1, <1>2, PendingContOK, SetContW
+  <1>4. WorldOK(SetCont(w1, NoCont))
+    BY <1>2, SetContW, NoContOK
+  <1> HIDE DEF w1, rest, entry, ok
+  <1> QED
+    BY <1>3, <1>4, AbandonW, AbandonClaimsW, StartSpawnTargetsW
+    DEF SanitizerHeldDone, w1, rest, entry, ok
 
 LEMMA RecoverySettleW ==
   ASSUME NEW w, WorldOK(w)
@@ -1655,7 +1750,7 @@ LEMMA HandleDoneW ==
   <1> HIDE DEF w0
   <1> QED
     BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryPublishedW, RetentionKeptW,
-       RetentionStoppedW, ReplyW, RelaunchedW, ProgramDoneW, RevocationDoneW
+       RetentionStoppedW, ReplyW, RelaunchedW, ProgramDoneW, RevocationDoneW, SanitizerHeldDoneW
     DEF HandleDone, w0, DoneKinds
 
 -----------------------------------------------------------------------------

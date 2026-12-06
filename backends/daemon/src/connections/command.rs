@@ -9,7 +9,7 @@
 //! reads one [`Report::Series`].
 //!
 //! A submitted package is applied as the command's executable serves it, in the sysroot that
-//! executable locates in the command's environment (`compile::sysroot::Named`). The socket is
+//! executable locates in the command's environment (`builder::sysroot::Named`). The socket is
 //! its owner's alone, so the command is a process of the daemon's user, and the daemon reads what
 //! its environment names of the sysroot from the process the socket's peer credentials name
 //! ([`stated_sysroot`]), which every command states whatever its version.
@@ -83,7 +83,7 @@ pub(crate) trait CommandService: Send + Sync + 'static {
         &self,
         address: String,
         image: PathBuf,
-        sysroot: Option<compile::sysroot::Named>,
+        sysroot: Option<builder::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> BoxFuture<'_, Result<Record, String>>;
@@ -240,7 +240,7 @@ async fn write<W: tokio::io::AsyncWrite + Unpin>(
 ///
 /// The process's environment or working directory cannot be read (it ended), or the path cannot
 /// be made absolute.
-pub(crate) fn stated_sysroot(pid: u32) -> anyhow::Result<compile::sysroot::Named> {
+pub(crate) fn stated_sysroot(pid: u32) -> anyhow::Result<builder::sysroot::Named> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let process = PathBuf::from(format!("/proc/{pid}"));
@@ -249,18 +249,18 @@ pub(crate) fn stated_sysroot(pid: u32) -> anyhow::Result<compile::sysroot::Named
     let directory = std::fs::read_link(process.join("cwd"))
         .with_context(|| format!("reading the working directory of process {pid}"))?;
     // `environ` holds the process's initial environment, each `NAME=value` ended by a NUL.
-    let prefix = format!("{}=", compile::sysroot::VARIABLE);
+    let prefix = format!("{}=", builder::sysroot::VARIABLE);
     let value = environment
         .split(|&byte| byte == 0)
         .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
         .map(std::ffi::OsStr::from_bytes);
-    compile::sysroot::Named::stated(value, &directory)
+    builder::sysroot::Named::stated(value, &directory)
 }
 
 /// The sysroot stated by the process connected to `descriptor` (the CLI command socket), read
 /// through `SO_PEERCRED` and `/proc/<pid>/{environ,cwd}`. Returns `None` when peer credentials or
 /// the peer's environment cannot be read.
-pub(crate) fn peer_sysroot(descriptor: &OwnedFd) -> Option<compile::sysroot::Named> {
+pub(crate) fn peer_sysroot(descriptor: &OwnedFd) -> Option<builder::sysroot::Named> {
     let credentials = rustix::net::sockopt::socket_peercred(descriptor)
         .inspect_err(|error| warn!(%error, "reading the command's credentials failed"))
         .ok()?;
@@ -494,8 +494,8 @@ mod tests {
             let mut command = std::process::Command::new("sleep");
             command.arg("30").current_dir(directory.path());
             match named {
-                Some(named) => command.env(compile::sysroot::VARIABLE, named),
-                None => command.env_remove(compile::sysroot::VARIABLE),
+                Some(named) => command.env(builder::sysroot::VARIABLE, named),
+                None => command.env_remove(builder::sysroot::VARIABLE),
             };
             let mut child = command.spawn().unwrap();
             // A command connects once its executable runs; until the child's exec its
@@ -517,13 +517,13 @@ mod tests {
 
         assert_eq!(
             stated(Some("sysroot")),
-            compile::sysroot::Named::Path(directory.path().canonicalize().unwrap().join("sysroot"))
+            builder::sysroot::Named::Path(directory.path().canonicalize().unwrap().join("sysroot"))
         );
         assert_eq!(
             stated(Some("/srv/sysroot")),
-            compile::sysroot::Named::Path(PathBuf::from("/srv/sysroot"))
+            builder::sysroot::Named::Path(PathBuf::from("/srv/sysroot"))
         );
-        assert_eq!(stated(None), compile::sysroot::Named::Unset);
-        assert_eq!(stated(Some("")), compile::sysroot::Named::Unset);
+        assert_eq!(stated(None), builder::sysroot::Named::Unset);
+        assert_eq!(stated(Some("")), builder::sysroot::Named::Unset);
     }
 }

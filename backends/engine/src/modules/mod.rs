@@ -35,7 +35,7 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
 /// reads a module another SDK's build left.
 ///
 /// The artifact is named by the digest of the source it was built from, which its bytes cannot
-/// be checked against without building again, so it is sealed ([`compile::seal`]) by the base
+/// be checked against without building again, so it is sealed ([`builder::seal`]) by the base
 /// process that built it, or installed it from another engine's build: a reader takes the bytes
 /// and the slice beside them only once their seals verify, and builds otherwise.
 fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
@@ -75,14 +75,14 @@ fn slice_context(wasm: &Path) -> String {
 
 /// The bytes of the cached artifact `wasm`, when a base process sealed them.
 fn sealed_wasm(wasm: &Path) -> Option<Vec<u8>> {
-    compile::seal::read_file(wasm, &wasm_context(wasm)).ok()
+    builder::seal::read_file(wasm, &wasm_context(wasm)).ok()
 }
 
 /// The device slice the build recorded beside the cached artifact `wasm`, when a base process
 /// sealed one there.
 fn sealed_slice(wasm: &Path) -> Option<String> {
     let path = slice_path(wasm);
-    compile::seal::read_file(&path, &slice_context(wasm))
+    builder::seal::read_file(&path, &slice_context(wasm))
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|slice| slice.trim().to_owned())
@@ -104,16 +104,16 @@ fn recorded(module: Module, wasm: &Path) -> Module {
 fn keep(wasm: &Path, module: &Module) {
     if let Some(slice) = module.slice() {
         let _ =
-            compile::seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm));
+            builder::seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm));
     }
-    let _ = compile::seal::write_file(wasm, module.bytes(), &wasm_context(wasm));
+    let _ = builder::seal::write_file(wasm, module.bytes(), &wasm_context(wasm));
 }
 
 /// The file of a staging root that records what it holds ([`Staged`]).
 const STAGED: &str = ".staged";
 
 /// What a staging root holds, by each file's path relative to it: the digest of the object its
-/// bytes are (`compile::package::copy::object`), and what `stat` stated of it once it was written.
+/// bytes are (`builder::package::copy::object`), and what `stat` stated of it once it was written.
 /// A file whose `stat` still states that holds those bytes: only the engine's builds write a
 /// staging root, under its package's build lock ([`lock_package_build`]).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -147,7 +147,7 @@ fn staged_stat(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
     ))
 }
 
-/// Stages the copy of a source, its `tree` (`compile::package::copy::tree`: every file's
+/// Stages the copy of a source, its `tree` (`builder::package::copy::tree`: every file's
 /// absolute path on the leader to its object's digest), of the root package in `package` (its
 /// directory on the leader), into the stable staging root `stage_root` of its package's builds,
 /// and returns the root package's place there.
@@ -164,7 +164,7 @@ fn staged_stat(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
 /// of its sources): by the record, or, when the root has none, by a walk that keeps only the
 /// root package's `Cargo.lock` Cargo writes when the source pins none.
 fn sync_staging(
-    tree: &compile::package::copy::Tree,
+    tree: &builder::package::copy::Tree,
     stage_root: &Path,
     package: &Path,
 ) -> io::Result<PathBuf> {
@@ -182,7 +182,7 @@ fn sync_staging(
     for (path, digest) in tree {
         let path = PathBuf::from(path);
         if path.file_name().is_some_and(|name| name == "Cargo.toml") {
-            let bytes = compile::package::copy::object(digest).map_err(io::Error::other)?;
+            let bytes = builder::package::copy::object(digest).map_err(io::Error::other)?;
             manifests.insert(path, bytes);
         }
     }
@@ -228,7 +228,7 @@ fn sync_staging(
             }
             let bytes = match bytes {
                 Some(bytes) => bytes.clone(),
-                None => compile::package::copy::object(digest).map_err(io::Error::other)?,
+                None => builder::package::copy::object(digest).map_err(io::Error::other)?,
             };
             // A file of the same bytes, as the first staging after the record was lost finds it,
             // keeps its modification time.
@@ -478,7 +478,7 @@ fn held(package: &proto::config::Package) -> nn::Result<bool> {
         return Ok(true);
     }
     let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
-    let tree = compile::package::copy::tree(&package.digest).map_err(|unread| {
+    let tree = builder::package::copy::tree(&package.digest).map_err(|unread| {
         refused(format!(
             "this node's copy of the source of digest {} does not read: {unread:#}",
             package.digest
@@ -514,7 +514,7 @@ fn held(package: &proto::config::Package) -> nn::Result<bool> {
 fn package_key(package: &proto::config::Package) -> String {
     let directory = Path::new(&package.directory);
     let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
-    let copy = compile::package::copy::tree(&package.digest)
+    let copy = builder::package::copy::tree(&package.digest)
         .ok()
         .flatten()
         .filter(|tree| tree.contains_key(&manifest));
@@ -524,7 +524,7 @@ fn package_key(package: &proto::config::Package) -> String {
         Some(tree) => {
             let read = |path: &Path| {
                 let digest = tree.get(path.to_str()?)?;
-                compile::package::copy::object(digest).ok()
+                builder::package::copy::object(digest).ok()
             };
             let files: Vec<PathBuf> = tree.keys().map(PathBuf::from).collect();
             let manifests = files
@@ -710,7 +710,7 @@ fn lock_package_build(cache: &Path, key: &str) -> nn::Result<fs::File> {
 /// copy of it.
 ///
 /// A node's copy is built from only as the daemon that wrote it sealed it: its tree verified
-/// under the daemon's key (`compile::package::copy::tree`) and every object staged checked
+/// under the daemon's key (`builder::package::copy::tree`) and every object staged checked
 /// against its name, so a copy no daemon wrote, or one changed since, fails the build.
 fn resolve_source_dir(
     package: &proto::config::Package,
@@ -718,7 +718,7 @@ fn resolve_source_dir(
     key: &str,
 ) -> nn::Result<PathBuf> {
     let pkg_dir = Path::new(&package.directory);
-    let tree = compile::package::copy::tree(&package.digest).map_err(|unread| {
+    let tree = builder::package::copy::tree(&package.digest).map_err(|unread| {
         refused(format!(
             "this node's copy of the source of digest {} does not read: {unread:#}",
             package.digest
@@ -944,7 +944,7 @@ pub fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<Stri
             .map_err(refused)?;
     if let Some(path) = &wasm_cache {
         let _ =
-            compile::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path));
+            builder::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path));
     }
     drop(lock_file);
     record_slice(package, &digest);
@@ -1537,15 +1537,15 @@ mod tests {
     }
 
     /// A copy of the root package `package` holding `files`, named by their digest: its tree.
-    fn copied(package: &str, files: &[(&str, &str)]) -> compile::package::copy::Tree {
+    fn copied(package: &str, files: &[(&str, &str)]) -> builder::package::copy::Tree {
         let files: std::collections::BTreeMap<String, Vec<u8>> = files
             .iter()
             .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()))
             .collect();
         let directory = Path::new(package);
-        let (digest, _) = compile::package::digest_of(directory, &files).unwrap();
-        compile::package::copy::write(&digest, directory, &files).unwrap();
-        compile::package::copy::tree(&digest).unwrap().unwrap()
+        let (digest, _) = builder::package::digest_of(directory, &files).unwrap();
+        builder::package::copy::write(&digest, directory, &files).unwrap();
+        builder::package::copy::tree(&digest).unwrap().unwrap()
     }
 
     /// The files of a root package at `package` that depends by absolute path on the package
@@ -1591,8 +1591,8 @@ mod tests {
             .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
             .collect();
         let directory = Path::new(package);
-        let (digest, _) = compile::package::digest_of(directory, &files).unwrap();
-        compile::package::copy::write(&digest, directory, &files).unwrap();
+        let (digest, _) = builder::package::digest_of(directory, &files).unwrap();
+        builder::package::copy::write(&digest, directory, &files).unwrap();
         proto::config::Package {
             directory: package.to_owned(),
             digest,

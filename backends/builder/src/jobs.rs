@@ -1,0 +1,1098 @@
+//! Compile jobs: what compiles a module the cache's roots lack, outside the process that asks.
+//!
+//! Each compilation is a process of its own, the compile environment's interpreter running the
+//! compile driver ([`crate::Environment::compile`]) in a workspace that holds the source's files,
+//! so a compiler's crash, its memory and its time are never the serving engine's. The jobs of a
+//! host are bounded under the toolchain confinement assumption (a toolchain child ends within its
+//! time and memory limits and writes files only in its working directories):
+//!
+//! - **in parallelism**: a job runs only while it holds one of the host's `max_jobs` slots, a
+//!   lock file of the host's job directory (`flock`), so every process of the host that compiles
+//!   (the engines of every deployment, a prebuild) shares one bound;
+//! - **in admission & runtime memory**: a job starts only when the host's available memory, less
+//!   the reserve the host keeps for serving (`host_reserve`), holds the peak one job of its
+//!   toolchain reserves (`peak_memory`), and every process of the job is killed once their
+//!   resident memory together exceeds that peak;
+//! - **in time**: every process of the job is killed once the job runs past its configured
+//!   deadline (`builder_config.timeout`), and when the job's program exits, whatever it left
+//!   running;
+//! - **in filesystem scope**: the job writes only its workspace, its output directory and the
+//!   record of its misses, and reads every file but the base's sealing keys: the job is a
+//!   toolchain child ([`crate::child`]), which the kernel confines. The base writes the
+//!   source's files into the workspace itself, every path validated to stay strictly inside it
+//!   (rejecting absolute paths, `..` traversal, NUL bytes, and symlink escapes).
+//!
+//! The cache of pinned third-party sources is shared by every job of the host, so a job only
+//! reads it: a job that misses a pinned file records the miss and fails, and the base provisions
+//! what it missed with the environment's own program (`hlse-compile provision`, which runs
+//! nothing of a package and verifies every file against its pin as it writes it) and runs the
+//! job again ([`MISS_ROUNDS`]). No job can change a pinned file another job verified and uses.
+//!
+//! The parallelism, memory and time bounds are the deployment's options of the builder
+//! (`builder_config`, [`proto::config::BuilderConfig`]).
+//!
+//! A key is compiled once whichever process asks first ([`crate::Cache::hold`]), and the module
+//! is sealed and published atomically into the writable root ([`crate::Cache::publish`]).
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+use proto::config::{BuilderConfig, PeakMemory};
+use serde::{Deserialize, Serialize};
+
+use crate::cache::{Cache, Record};
+use crate::child::{Outcome, Sink};
+use crate::environment::{Environment, Toolchain};
+use crate::key::{Build, Key};
+use crate::source::{File as SourceFile, Kind, OwnedConstant, OwnedSource, Source, Value};
+use crate::target::Target;
+use crate::{Error, Result};
+
+/// How long a job waits on the slot gate before re-probing cross-process locks or host memory.
+const WAIT: Duration = Duration::from_millis(200);
+
+/// The most times one request's job runs: once, and once more after each provisioning of the
+/// pinned files the job missed. A job misses a pin's published manifest, then its files, one pin
+/// after another, and each run provisions only what is new, so a job that misses nothing new
+/// fails with its log.
+const MISS_ROUNDS: usize = 8;
+
+/// Intra-process wakeup gate for compile job slots: releasing a slot increments `generation` and
+/// wakes every waiting worker thread immediately, while bounded timeouts still re-probe cross-
+/// process `flock` files and OS `MemAvailable` changes.
+struct SlotGate {
+    generation: Mutex<u64>,
+    ready: Condvar,
+}
+
+impl SlotGate {
+    fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.ready.notify_all();
+    }
+
+    fn wait_since(&self, seen: u64, timeout: Duration) {
+        let guard = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .ready
+            .wait_timeout_while(guard, timeout, |current| *current == seen);
+    }
+}
+
+/// Held host job slot: unlocks its `flock` file on drop and notifies intra-process waiters.
+struct SlotGuard<'a> {
+    file: Option<File>,
+    gate: &'a SlotGate,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        // Release the OS file lock before notifying waiters so the next thread acquires it
+        // immediately without an extra round-trip.
+        drop(self.file.take());
+        self.gate.notify();
+    }
+}
+
+/// The `builder_config.peak_memory` option that bounds a compile job of toolchain `kind`.
+const fn option(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Triton => "triton",
+        Kind::CuteDsl => "cute_dsl",
+        Kind::Nvcc => "cuda",
+    }
+}
+
+/// The reservation of one compile job of toolchain `kind` under `peak_memory`.
+const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
+    match kind {
+        Kind::Triton => peak_memory.triton,
+        Kind::CuteDsl => peak_memory.cute_dsl,
+        Kind::Nvcc => peak_memory.cuda,
+    }
+}
+
+/// Validates that `relative` stays strictly inside `workspace` without absolute paths, parent
+/// directory traversal (`..`), NUL bytes, or symlinks along any prefix or target component
+/// (toolchain confinement).
+///
+/// Returns the validated destination path inside `workspace`.
+///
+/// # Errors
+///
+/// Returns [`Error::WorkspacePath`] when `relative` is empty, absolute, contains `..`, contains a
+/// NUL byte, or traverses a symlink; returns [`Error::Io`] if `workspace` cannot be canonicalized.
+pub fn validate_workspace_path(workspace: &Path, relative: &str) -> Result<PathBuf> {
+    if relative.is_empty() {
+        return Err(Error::WorkspacePath {
+            path: relative.to_owned(),
+            reason: "empty source path".to_owned(),
+        });
+    }
+    if relative.as_bytes().contains(&0) {
+        return Err(Error::WorkspacePath {
+            path: relative.to_owned(),
+            reason: "path contains a NUL byte".to_owned(),
+        });
+    }
+
+    let rel = Path::new(relative);
+    if rel.is_absolute() {
+        return Err(Error::WorkspacePath {
+            path: relative.to_owned(),
+            reason: "absolute paths are forbidden inside a compile workspace".to_owned(),
+        });
+    }
+
+    let mut clean = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::WorkspacePath {
+                    path: relative.to_owned(),
+                    reason: "parent traversal (`..`) escapes the compile workspace".to_owned(),
+                });
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::WorkspacePath {
+                    path: relative.to_owned(),
+                    reason: "root or prefix components are forbidden".to_owned(),
+                });
+            }
+        }
+    }
+
+    if clean.as_os_str().is_empty() {
+        return Err(Error::WorkspacePath {
+            path: relative.to_owned(),
+            reason: "path resolves to the workspace directory itself".to_owned(),
+        });
+    }
+
+    let canonical_workspace =
+        std::fs::canonicalize(workspace).map_err(|error| Error::io(workspace, error))?;
+    let mut cursor = canonical_workspace.clone();
+    for component in clean.components() {
+        cursor.push(component);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(Error::WorkspacePath {
+                        path: relative.to_owned(),
+                        reason: format!(
+                            "component `{}` is a symbolic link",
+                            cursor.display()
+                        ),
+                    });
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io(&cursor, error)),
+        }
+    }
+
+    Ok(canonical_workspace.join(clean))
+}
+
+/// Writes `files` into `workspace` while confining every path to the workspace and
+/// opening each target file with `O_NOFOLLOW`.
+fn write_workspace_files<S: AsRef<str>>(workspace: &Path, files: &[SourceFile<S>]) -> Result<()> {
+    std::fs::create_dir_all(workspace).map_err(|error| Error::io(workspace, error))?;
+    let canonical_workspace =
+        std::fs::canonicalize(workspace).map_err(|error| Error::io(workspace, error))?;
+
+    for file in files {
+        let dest = validate_workspace_path(&canonical_workspace, file.path.as_ref())?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+            let canonical_parent =
+                std::fs::canonicalize(parent).map_err(|error| Error::io(parent, error))?;
+            if !canonical_parent.starts_with(&canonical_workspace) {
+                return Err(Error::WorkspacePath {
+                    path: file.path.as_ref().to_owned(),
+                    reason: "resolved parent directory escapes compile workspace".to_owned(),
+                });
+            }
+        }
+        write_file_nofollow(&dest, file.path.as_ref(), file.text.as_ref().as_bytes())?;
+    }
+
+    Ok(())
+}
+
+/// Writes `contents` to `dest`, refusing to follow a symbolic link at the final path component.
+fn write_file_nofollow(dest: &Path, display_path: &str, contents: &[u8]) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut handle = options.open(dest).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Error::WorkspacePath {
+                path: display_path.to_owned(),
+                reason: "target file is a symbolic link".to_owned(),
+            };
+        }
+        Error::io(dest, error)
+    })?;
+    handle
+        .write_all(contents)
+        .map_err(|error| Error::io(dest, error))
+}
+
+/// One module to compile: its key and what it is compiled from.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub key: Key,
+    pub source: OwnedSource,
+    pub constants: Vec<OwnedConstant>,
+}
+
+impl Request {
+    /// Builds a compile request from any borrowed or owned source and constant list without
+    /// leaking `'static` memory.
+    pub fn new<S, F>(key: Key, source: &Source<S, F>, constants: &[(S, Value)]) -> Self
+    where
+        S: Clone + Into<Cow<'static, str>>,
+        F: AsRef<[SourceFile<S>]>,
+    {
+        Self {
+            key,
+            source: source.to_owned_source(),
+            constants: constants
+                .iter()
+                .map(|(name, value)| (name.clone().into(), value.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// The compile request a job reads on its standard input
+/// (`hlse_compile.request.Request`).
+#[derive(Serialize)]
+struct Job<'a> {
+    kind: &'static str,
+    key: &'a str,
+    module: &'a str,
+    kernel: Option<&'a str>,
+    fields: serde_json::Map<String, serde_json::Value>,
+    package: &'a Path,
+    output: &'a Path,
+    target: serde_json::Value,
+    jobs: usize,
+    cache: &'a Path,
+    misses: &'a Path,
+    toolchain: &'a Toolchain,
+}
+
+/// A pinned source's files a job found the cache of pins lacking (`hlse_compile.fetch`'s
+/// record of misses): the pin's name, and the files by their paths in its manifest, none for its
+/// published manifest alone.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+struct Miss {
+    pin: String,
+    files: Vec<String>,
+}
+
+/// The most bytes of a job's record of misses the base reads: the job writes it, and a record
+/// longer than every file of every pin is no record of misses.
+const MISSES_BYTES: u64 = 16 << 20;
+
+/// The misses a job recorded in `misses`, each once; a line that names no pin is no miss (the
+/// environment's program refuses a name it does not pin).
+fn read_misses(misses: &Path) -> Vec<Miss> {
+    let Ok(file) = File::open(misses) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(file, MISSES_BYTES), &mut text);
+    let found: BTreeSet<Miss> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Miss>(line).ok())
+        .filter(|miss| {
+            miss.pin
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphanumeric())
+                && miss
+                    .pin
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        })
+        .collect();
+    found.into_iter().collect()
+}
+
+/// A host's compile jobs for one GPU: the cache they publish into, the environment they compile
+/// with, and the bounds they run under.
+pub struct Jobs {
+    cache: Cache,
+    /// The environment and its description, or why the host has none.
+    environment: Result<(Environment, Toolchain)>,
+    /// The jobs the host runs at once, and the compiler processes each job may run.
+    max_jobs: usize,
+    /// The host memory in bytes the jobs leave free.
+    host_reserve: u64,
+    /// The memory one job of each toolchain reserves (and the per-job RSS ceiling).
+    peak_memory: PeakMemory,
+    /// Wall-clock deadline enforced on each compile subprocess (`builder_config.timeout`,
+    /// toolchain confinement).
+    timeout: Duration,
+
+    /// The host's directory of job slots, on a file system of this host alone: every process of
+    /// the host that compiles shares the slots it holds.
+    slots: PathBuf,
+    /// Wakeup gate signaled whenever a compile job in this process releases a host slot.
+    gate: SlotGate,
+    /// The cache of pinned third-party sources: read by every job, written by the base alone
+    /// ([`Self::provision`]).
+    pins: PathBuf,
+    target: Target,
+    build: Build,
+}
+
+impl Jobs {
+    /// The jobs that compile for `target` on a device of model `device`, with the compile
+    /// `environment` and its toolchain ([`Environment::of`]; why there is none on a host without
+    /// one), publishing into `cache`,
+    /// bounded by `config`'s `max_jobs`, `host_reserve`, `peak_memory` and `timeout` over the
+    /// host's job slots in `slots`, and provisioning pinned sources into `pins`, which every job
+    /// reads.
+    ///
+    /// Keys are computed against the environment's toolchain identity, or, on a host without an
+    /// environment, against the identity a read-only root of `cache` records, so a host without
+    /// a toolchain finds what a release shipped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Toolchain`] when the host has neither an environment nor a read-only root that
+    /// records a toolchain: no key could ever be found.
+    pub fn new(
+        cache: Cache,
+        environment: Result<(Environment, Toolchain)>,
+        config: &BuilderConfig,
+        slots: PathBuf,
+        pins: PathBuf,
+        target: Target,
+        device: String,
+    ) -> Result<Self> {
+        let toolchains = match (&environment, cache.toolchain()) {
+            (Ok((_, toolchain)), _) => toolchain.identities().clone(),
+            (Err(_), Some(recorded)) => recorded,
+            (Err(error), None) => {
+                return Err(Error::Toolchain {
+                    kind: None,
+                    message: format!(
+                        "{error}, and no read-only root of the cache records the toolchain its \
+                         modules were compiled with"
+                    ),
+                });
+            }
+        };
+        if let Ok((_, described)) = &environment {
+            cache.record_toolchain(described.identities())?;
+        }
+
+        let build = Build::from_toolchains(toolchains, target.as_str(), device);
+        std::fs::create_dir_all(&slots).map_err(|error| Error::io(&slots, error))?;
+        Ok(Self {
+            cache,
+            environment,
+            max_jobs: config.max_jobs.get(),
+            host_reserve: config.host_reserve,
+            peak_memory: config.peak_memory,
+            timeout: config.timeout,
+            slots,
+            gate: SlotGate::new(),
+            pins,
+            target,
+            build,
+        })
+    }
+
+    /// What every key of these jobs is computed against.
+    pub fn build(&self) -> &Build {
+        &self.build
+    }
+
+    /// The cache the jobs publish into.
+    pub fn cache(&self) -> &Cache {
+        &self.cache
+    }
+
+    /// The resolved compile environment and toolchain description, when this host has one.
+    pub fn environment(&self) -> Option<(&Environment, &Toolchain)> {
+        self.environment
+            .as_ref()
+            .ok()
+            .map(|(environment, toolchain)| (environment, toolchain))
+    }
+
+    /// The key of `source` compiled with `constants` here.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Constants`] when two constants share a name.
+    pub fn key<S: AsRef<str>, F: AsRef<[SourceFile<S>]>>(
+        &self,
+        source: &Source<S, F>,
+        constants: &[(S, Value)],
+    ) -> Result<Key> {
+        Key::new(source, constants, &self.build)
+    }
+
+    /// The directory of each requested module, in the order of `requests`: the one a root holds,
+    /// or the one a compile job publishes. The jobs run at most `max_jobs` at once in this
+    /// process, and each holds one of the host's slots while it runs. Requests are scheduled in
+    /// longest-processing-time-first order (multi-TU custom CUDA builds and CuTe DSL before
+    /// single-file kernels) so heavy builds start in the first wave rather than forming a tail.
+    ///
+    /// # Errors
+    ///
+    /// The first failed request's error: a source the host has no toolchain for, a job that
+    /// fails (with its log), or a file that cannot be written.
+    pub fn ensure(&self, requests: &[Request]) -> Result<Vec<PathBuf>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let order = lpt_order(requests);
+        let next = AtomicUsize::new(0);
+        let found: Mutex<Vec<Option<Result<PathBuf>>>> =
+            Mutex::new((0..requests.len()).map(|_| None).collect());
+
+        std::thread::scope(|scope| {
+            for _ in 0..self.max_jobs.clamp(1, requests.len().max(1)) {
+                scope.spawn(|| {
+                    loop {
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&index) = order.get(pos) else {
+                            break;
+                        };
+                        let result = self.one(&requests[index]);
+                        found
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)[index] =
+                            Some(result);
+                    }
+                });
+            }
+        });
+
+        found
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|| Err(Error::Constants("a request was not run".to_owned())))
+            })
+            .collect()
+    }
+
+    /// The module of one request: found, or compiled by a job once this process holds its key.
+    fn one(&self, request: &Request) -> Result<PathBuf> {
+        if let Some(found) = self.cache.find(&request.key) {
+            return Ok(found);
+        }
+
+        let (environment, toolchain) = self.environment.as_ref().map_err(|error| {
+            Error::Toolchain {
+                kind: Some(request.source.kind()),
+                message: format!(
+                    "{} ({}) is in no root of the cache, and this host compiles nothing: {error}",
+                    request.source.name(),
+                    request.key
+                ),
+            }
+        })?;
+        toolchain.require(request.source.kind())?;
+
+        let _held = self.cache.hold(&request.key)?;
+        if let Some(found) = self.cache.find(&request.key) {
+            return Ok(found);
+        }
+
+        let _slot = self.slot(request.source.kind())?;
+        let mut provisioned = BTreeSet::new();
+        let mut round = 0;
+        let staged = loop {
+            round += 1;
+            let staged = self.cache.stage(&request.key)?;
+            let workspace = staged.with_extension("work");
+            let misses = staged.with_extension("misses");
+            let compiled = self.run(
+                environment,
+                toolchain,
+                request,
+                &workspace,
+                &staged,
+                &misses,
+            );
+            remove_tree(&workspace);
+            let missed = read_misses(&misses);
+            let _ = std::fs::remove_file(&misses);
+            let Err(error) = compiled else {
+                break staged;
+            };
+            remove_tree(&staged);
+
+            // A job that failed for pinned files the cache lacked runs again once they are
+            // provisioned; one that missed nothing new failed for its own reasons.
+            let new: Vec<Miss> = missed
+                .into_iter()
+                .filter(|miss| !provisioned.contains(miss))
+                .collect();
+            if new.is_empty() || round == MISS_ROUNDS {
+                return Err(error);
+            }
+            for miss in &new {
+                self.provision(environment, request, miss)?;
+            }
+            provisioned.extend(new);
+        };
+
+        // Every process of the job ended with it, so the output is the job's last word: the
+        // cache seals exactly what is there now.
+        let record = Record {
+            source: format!("{} {}", request.source.kind(), request.source.name()),
+            constants: constants(&request.constants),
+            target: self.build.target.clone(),
+            device: self.build.device.clone(),
+            toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
+        };
+        let published = self.cache.publish(&request.key, &staged, &record);
+        if published.is_err() {
+            remove_tree(&staged);
+        }
+        published
+    }
+
+    /// Runs one compile job: the source's files written strictly inside `workspace`, the driver run
+    /// there as a toolchain child (toolchain confinement) with the request on its standard input
+    /// and its output in the log, recording each pinned file the cache lacks in `misses`.
+    fn run(
+        &self,
+        environment: &Environment,
+        toolchain: &Toolchain,
+        request: &Request,
+        workspace: &Path,
+        output: &Path,
+        misses: &Path,
+    ) -> Result<()> {
+        crate::seal::remove_tree(workspace).map_err(|error| Error::io(workspace, error))?;
+        write_workspace_files(workspace, request.source.files())?;
+
+        #[expect(
+            clippy::expect_used,
+            reason = "a target's facts are plain fields that always serialize"
+        )]
+        let facts = serde_json::to_value(self.target.facts()).expect("a target's facts serialize");
+        let mut target = serde_json::Map::new();
+        target.insert("name".to_owned(), self.target.as_str().into());
+        if let serde_json::Value::Object(facts) = facts {
+            target.extend(facts);
+        }
+        let job = Job {
+            kind: request.source.kind().name(),
+            key: request.key.as_str(),
+            module: request.source.module(),
+            kernel: request.source.kernel(),
+            fields: match constants(&request.constants) {
+                serde_json::Value::Object(fields) => fields,
+                _ => serde_json::Map::new(),
+            },
+            package: workspace,
+            output,
+            target: serde_json::Value::Object(target),
+            jobs: self.max_jobs,
+            cache: &self.pins,
+            misses,
+            toolchain,
+        };
+        #[expect(
+            clippy::expect_used,
+            reason = "a request of strings, paths and JSON values always serializes"
+        )]
+        let input = serde_json::to_vec(&job).expect("a compile request serializes");
+
+        let log_path = self.cache.log(&request.key);
+        let log = File::create(&log_path).map_err(|error| Error::io(&log_path, error))?;
+        let errors = log
+            .try_clone()
+            .map_err(|error| Error::io(&log_path, error))?;
+        std::fs::create_dir_all(&self.pins).map_err(|error| Error::io(&self.pins, error))?;
+        File::create(misses).map_err(|error| Error::io(misses, error))?;
+
+        // The job is package code: it writes its workspace, its output and the record of its
+        // misses, and nothing else; it reads the cache of pins, which the base alone writes.
+        // Every tool's cache directories lie in the workspace and its scratch files in the
+        // child's own directory, both removed with the job, so no job reads what another left.
+        let finished = environment
+            .compile(
+                workspace,
+                self.timeout,
+                peak(&self.peak_memory, request.source.kind()),
+            )
+            .env("XDG_CACHE_HOME", workspace.join(".cache"))
+            .input(input)
+            .stdout(Sink::File(log))
+            .stderr(Sink::File(errors))
+            .writable(workspace)
+            .writable(output)
+            .writable_file(misses)
+            .run()?;
+
+        let failed = |reason: String| Error::Job {
+            key: request.key.to_string(),
+            name: request.source.name(),
+            log: format!("{reason}; {}:\n{}", log_path.display(), log_tail(&log_path)),
+        };
+        match finished.outcome {
+            Outcome::Exited(status) if status.success() => Ok(()),
+            Outcome::Exited(status) => Err(failed(status.to_string())),
+            Outcome::TimedOut { elapsed, limit } => Err(failed(format!(
+                "compile job timed out after {:.2}s (limit {:.2}s) and was killed",
+                elapsed.as_secs_f64(),
+                limit.as_secs_f64(),
+            ))),
+            Outcome::MemoryExceeded { observed, limit } => Err(failed(format!(
+                "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
+                 killed: a package whose module needs more states it as \
+                 `builder_config.peak_memory.{}`",
+                option(request.source.kind())
+            ))),
+        }
+    }
+
+    /// Provisions the files of a pinned source a job of `request` missed into the cache of pins:
+    /// the environment's program fetches and verifies them (`hlse-compile provision`), a
+    /// toolchain child that writes the cache alone and runs no code of a package, within the
+    /// job's limits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Job`] naming the pin and what the program said when it cannot provision them.
+    fn provision(&self, environment: &Environment, request: &Request, miss: &Miss) -> Result<()> {
+        let finished = environment
+            .provision(
+                &miss.pin,
+                &miss.files,
+                &self.pins,
+                self.max_jobs,
+                self.timeout,
+                peak(&self.peak_memory, request.source.kind()),
+            )
+            .stdout(Sink::Null)
+            .stderr(Sink::Capture)
+            .writable(&self.pins)
+            .run()?;
+        if finished.success() {
+            return Ok(());
+        }
+        Err(Error::Job {
+            key: request.key.to_string(),
+            name: request.source.name(),
+            log: format!(
+                "provisioning {} files of the {} pin it needs ended with {:?}: {}",
+                miss.files.len(),
+                miss.pin,
+                finished.outcome,
+                String::from_utf8_lossy(&finished.stderr).trim()
+            ),
+        })
+    }
+
+    /// One of the host's job slots, held until the returned guard drops, taken once the host's
+    /// memory holds one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read,
+    /// fails closed by serializing compilations to slot 0 (single-job mode) rather than assuming
+    /// unbounded memory.
+    fn slot(&self, kind: Kind) -> Result<SlotGuard<'_>> {
+        let needed = self
+            .host_reserve
+            .saturating_add(peak(&self.peak_memory, kind));
+        acquire_slot(
+            &self.slots,
+            self.max_jobs,
+            needed,
+            &self.gate,
+            WAIT,
+            crate::child::available_memory,
+        )
+    }
+}
+
+/// Longest-processing-time (LPT) scheduling priority for a compile request: heavier toolchains
+/// and multi-TU custom builds (`build.py`, CuTe DSL, multi-file CUDA) launch ahead of short
+/// kernels so heavy compiles start at `t = 0` instead of delaying the makespan into a second wave.
+fn schedule_weight(request: &Request) -> (u8, usize, usize) {
+    let files = request.source.files();
+    let has_build_script = files
+        .iter()
+        .any(|file| file.path.ends_with("/build.py") || file.path == "build.py");
+    let tier = match request.source.kind() {
+        Kind::Nvcc if has_build_script => 4,
+        Kind::CuteDsl => 3,
+        Kind::Nvcc => 2,
+        Kind::Triton => 1,
+    };
+    let bytes: usize = files.iter().map(|file| file.text.len()).sum();
+    (tier, files.len(), bytes)
+}
+
+/// Indices `0..requests.len()` sorted by descending [`schedule_weight`] with stable tie-breaking.
+fn lpt_order(requests: &[Request]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..requests.len()).collect();
+    order.sort_by(|&a, &b| {
+        schedule_weight(&requests[b])
+            .cmp(&schedule_weight(&requests[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+/// Removes a job's workspace or output, whatever its permissions; a directory that cannot be
+/// removed is left for the next job of its key, which removes it first.
+fn remove_tree(directory: &Path) {
+    let _ = crate::seal::remove_tree(directory);
+}
+
+/// Reads the last 40 lines of a compile job's log file.
+fn log_tail(log_path: &Path) -> String {
+    let text = std::fs::read_to_string(log_path).unwrap_or_default();
+    text.lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Acquires a bounded host compile slot from `slots`, gating concurrency on `read_memory` and
+/// waking via `gate` whenever an in-process job releases its slot.
+fn acquire_slot<'a>(
+    slots: &Path,
+    max_jobs: usize,
+    needed: u64,
+    gate: &'a SlotGate,
+    wait: Duration,
+    mut read_memory: impl FnMut() -> Option<u64>,
+) -> Result<SlotGuard<'a>> {
+    loop {
+        let seen = gate.generation();
+        let available = read_memory();
+        // Fail closed when host memory cannot be measured: serialize all compilations through
+        // slot 0 rather than admitting parallel jobs with an unknown memory floor.
+        let limit = match available {
+            Some(_) => max_jobs.max(1),
+            None => 1,
+        };
+
+        for index in 0..limit {
+            let path = slots.join(format!("{index}.lock"));
+            let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
+            if file.try_lock().is_err() {
+                continue;
+            }
+            let permitted = match available {
+                Some(bytes) => bytes >= needed,
+                None => index == 0,
+            };
+            if permitted {
+                return Ok(SlotGuard {
+                    file: Some(file),
+                    gate,
+                });
+            }
+            drop(file);
+            break;
+        }
+        gate.wait_since(seen, wait);
+    }
+}
+
+/// The constants as the compile request states them: an object by name.
+fn constants(constants: &[OwnedConstant]) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    for (name, value) in constants {
+        fields.insert(
+            name.as_ref().to_owned(),
+            serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    serde_json::Value::Object(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::Error;
+    use crate::key::Key;
+    use crate::source::{File as SourceFile, Source};
+
+    use super::{
+        Request, SlotGate, acquire_slot, lpt_order, validate_workspace_path, write_workspace_files,
+    };
+
+    #[test]
+    fn unreadable_meminfo_serializes_to_single_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SlotGate::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let path = dir.path().to_path_buf();
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                scope.spawn(move || {
+                    let _guard =
+                        acquire_slot(&path, 4, 1 << 30, &gate, Duration::from_secs(5), || None)
+                            .unwrap();
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn slot_release_wakes_waiter_via_condvar() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SlotGate::new());
+        let held = acquire_slot(dir.path(), 1, 1024, &gate, Duration::from_secs(5), || {
+            Some(1024 * 1024)
+        })
+        .unwrap();
+
+        let started = Arc::new(AtomicU64::new(0));
+        let path = dir.path().to_path_buf();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_started = Arc::clone(&started);
+        let handle = std::thread::spawn(move || {
+            waiter_started.store(1, Ordering::Release);
+            let began = Instant::now();
+            let _guard = acquire_slot(&path, 1, 1024, &waiter_gate, Duration::from_secs(5), || {
+                Some(1024 * 1024)
+            })
+            .unwrap();
+            began.elapsed()
+        });
+
+        while started.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let dropped_at = Instant::now();
+        drop(held);
+
+        let total = handle.join().unwrap();
+        let wake_delay = dropped_at.elapsed();
+        assert!(
+            total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
+            "expected immediate condvar wake, waited {total:?} (wake delay {wake_delay:?})"
+        );
+    }
+
+    #[test]
+    fn low_memory_waits_until_memory_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(SlotGate::new());
+        let available = Arc::new(AtomicU64::new(512));
+
+        let path = dir.path().to_path_buf();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_mem = Arc::clone(&available);
+        let handle = std::thread::spawn(move || {
+            let _guard = acquire_slot(&path, 2, 1024, &waiter_gate, Duration::from_secs(5), || {
+                Some(waiter_mem.load(Ordering::Acquire))
+            })
+            .unwrap();
+            waiter_mem.load(Ordering::Acquire)
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        available.store(2048, Ordering::Release);
+        gate.notify();
+
+        let observed = handle.join().unwrap();
+        assert_eq!(observed, 2048);
+    }
+
+    /// Toolchain confinement: paths escaping the workspace (`..`, absolute, NUL, or symlinks) are
+    /// refused and never write outside the workspace.
+    #[test]
+    fn escaping_workspace_paths_are_rejected() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("work");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Legitimate relative paths succeed.
+        let ok = validate_workspace_path(&workspace, "pkg/kernel.py").unwrap();
+        assert!(ok.starts_with(std::fs::canonicalize(&workspace).unwrap()));
+
+        // Escaping relative, absolute, empty, and NUL paths are rejected.
+        for bad in [
+            "",
+            ".",
+            "../escape.py",
+            "sub/../../escape.py",
+            "/tmp/escape.py",
+            "bad\0name.py",
+        ] {
+            let err = write_workspace_files(
+                &workspace,
+                &[SourceFile {
+                    path: bad,
+                    text: "evil",
+                }],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::WorkspacePath { .. }),
+                "expected WorkspacePath for {bad:?}, got {err:?}"
+            );
+        }
+        assert!(!parent.path().join("escape.py").exists());
+
+        // Pre-existing directory and file symlinks inside the workspace are rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, workspace.join("link_dir")).unwrap();
+            let dir_err = write_workspace_files(
+                &workspace,
+                &[SourceFile {
+                    path: "link_dir/escaped.py",
+                    text: "evil",
+                }],
+            )
+            .unwrap_err();
+            assert!(matches!(dir_err, Error::WorkspacePath { .. }));
+            assert!(!outside.join("escaped.py").exists());
+
+            let target_outside = outside.join("victim.py");
+            std::fs::write(&target_outside, "clean").unwrap();
+            std::os::unix::fs::symlink(&target_outside, workspace.join("link_file.py")).unwrap();
+            let file_err = write_workspace_files(
+                &workspace,
+                &[SourceFile {
+                    path: "link_file.py",
+                    text: "overwritten",
+                }],
+            )
+            .unwrap_err();
+            assert!(matches!(file_err, Error::WorkspacePath { .. }));
+            assert_eq!(std::fs::read_to_string(&target_outside).unwrap(), "clean");
+        }
+    }
+
+    #[test]
+    fn lpt_order_prioritizes_multi_tu_cuda_and_cute_dsl_before_triton() {
+        let key = |byte: char| Key::parse(&byte.to_string().repeat(64)).unwrap();
+        let triton_files = [SourceFile {
+            path: "kernel.py",
+            text: "def k(): pass",
+        }];
+        let single_cuda_files = [SourceFile {
+            path: "kernel.cu",
+            text: "__global__ void k() {}",
+        }];
+        let cute_files = [SourceFile {
+            path: "dsl.py",
+            text: "def spec(req): pass",
+        }];
+        let multi_cuda_files = [
+            SourceFile {
+                path: "src/build.py",
+                text: "def compile(req): pass",
+            },
+            SourceFile {
+                path: "src/entry.cu",
+                text: "__global__ void moe() {}",
+            },
+        ];
+
+        let requests = vec![
+            Request::new(
+                key('1'),
+                &Source::Triton {
+                    files: &triton_files[..],
+                    module: "kernel",
+                    kernel: "k",
+                },
+                &[],
+            ),
+            Request::new(
+                key('2'),
+                &Source::Cuda {
+                    files: &single_cuda_files[..],
+                    module: "single",
+                },
+                &[],
+            ),
+            Request::new(
+                key('3'),
+                &Source::CuteDsl {
+                    files: &cute_files[..],
+                    module: "dsl",
+                },
+                &[],
+            ),
+            Request::new(
+                key('4'),
+                &Source::Cuda {
+                    files: &multi_cuda_files[..],
+                    module: "moe",
+                },
+                &[],
+            ),
+        ];
+
+        assert_eq!(lpt_order(&requests), vec![3, 2, 1, 0]);
+    }
+}

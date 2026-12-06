@@ -78,7 +78,7 @@ Each model takes its neighbours as an environment that meets stated assumptions.
 | Read-only mapping: a GPU write to a read-only VMM mapping faults the context and leaves the mapped bytes unchanged | Engine memory isolation | External: CUDA driver / GPU | `backends/platform/tests/it/read_only_mapping.rs` (device test on GB200) | Tested |
 | Wasm sandbox: wasm instances reach the base only through registered imports (no WASI); fuel exhaustion or epoch expiry traps within bound | Package sandbox | External: wasmtime runtime | `backends/registry/tests/instance.rs` (`infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected`, `a_call_past_its_fuel_faults_with_out_of_fuel`) | Tested |
 | Descriptor passing: descriptors passed across processes refer to the same memory; daemon `exec` preserves open descriptors | Daemon state handover | External: OS kernel | `backends/daemon/src/node/handoff/tests.rs` (`a_kept_descriptor_crosses_the_exec_at_its_number`, `a_job_survives_the_daemons_exec`) | Tested |
-| Toolchain confinement: a toolchain child (a compile job or a root crate's build) ends within its time and memory limits and writes files only in its working directories | Compile backend | External: OS / toolchain | `backends/compile/tests/confinement.rs` and `backends/compile/src/jobs.rs` (`escaping_workspace_paths_are_rejected`) | Tested |
+| Toolchain confinement: a toolchain child (a compile job or a root crate's build) ends within its time and memory limits and writes files only in its working directories | Compile backend | External: OS / toolchain | `backends/builder/tests/confinement.rs` and `backends/builder/src/jobs.rs` (`escaping_workspace_paths_are_rejected`) | Tested |
 
 ### Liveness
 

@@ -9,13 +9,13 @@
 //! slice, `registry::Module::slice`, which leaves out the host code of schedules, handlers and
 //! controllers), the kernel sources those packages name (data a module reads by path and never
 //! holds, `proto::config::Package::kernels`), the toolchain and device the kernels are compiled
-//! for (`compile::Build`), and the weights digest of a separate drafter checkpoint when one is
+//! for (`builder::Build`), and the weights digest of a separate drafter checkpoint when one is
 //! active. A shared block's key is rooted at its cache group's page seed bound to these numerics
 //! ([`Numerics::key`]), so a block written by one generation's kernels or drafter is never found
 //! by a request another generation computes, while two epochs (or two restarts) of the same
 //! packages, sources, toolchain and drafter key their blocks alike.
 
-use compile::Build;
+use builder::Build;
 use proto::config::Kernels;
 use storage::Key;
 use storage::key::{Digest, keyed_by_writer};

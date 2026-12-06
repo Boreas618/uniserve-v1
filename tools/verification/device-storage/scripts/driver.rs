@@ -129,6 +129,7 @@ fn input(w: &[&str]) -> Input {
         "offload" => Input::Offload { head: num(w[1]), epoch: num(w[2]), host: num(w[3]), tag: num(w[4]) },
         "restore" => Input::Restore { head: num(w[1]), epoch: num(w[2]), tag: num(w[3]) },
         "calibrate" => Input::Calibrate { gpu: num(w[1]), bytes: num(w[2]) },
+        "set_outside_limit" => Input::SetOutsideLimit { deployment: num(w[1]), gpu: num(w[2]), bytes: num(w[3]) },
         "derive" => Input::Derive {
             proc_id: num(w[1]),
             key: Key([num(w[2]); 32]),

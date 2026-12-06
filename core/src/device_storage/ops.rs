@@ -250,6 +250,63 @@ pub(crate) open spec fn room_view(v: Seq<(LocationId, u64)>) -> Map<LocationId, 
     Map::new(kv_map(v).dom(), |g: LocationId| kv_map(v)[g] as nat)
 }
 
+/// The outside-quota reservation caps a [`DenseMap`] holds, as the spec states them.
+pub(crate) open spec fn outside_limits_view(
+    m: DenseMap<(DeploymentId, LocationId), u64>,
+) -> Map<(DeploymentId, LocationId), nat> {
+    Map::new(m.dom_spec(), |k: (DeploymentId, LocationId)| m.map_view()[k] as nat)
+}
+
+/// Which reservation items [`DeviceStorage::worker_scoped_bytes_checked`] sums.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerScope {
+    Inside,
+    Outside,
+    All,
+}
+
+impl WorkerScope {
+    pub(crate) open spec fn includes(self, item: ItemId) -> bool {
+        match self {
+            WorkerScope::Inside => !item_outside(item),
+            WorkerScope::Outside => item_outside(item),
+            WorkerScope::All => true,
+        }
+    }
+
+    pub(crate) fn includes_exec(self, item: ItemId) -> (res: bool)
+        ensures
+            res == self.includes(item),
+    {
+        match self {
+            WorkerScope::Inside => !item_outside_exec(item),
+            WorkerScope::Outside => item_outside_exec(item),
+            WorkerScope::All => true,
+        }
+    }
+
+    pub(crate) open spec fn spec_sum_of(self, s: DeviceStorageSpec, d: DeploymentId, g: LocationId) -> nat {
+        match self {
+            WorkerScope::Inside => s.worker_bytes(d, g),
+            WorkerScope::Outside => s.worker_outside_bytes(d, g),
+            WorkerScope::All => s.worker_all_bytes(d, g),
+        }
+    }
+
+    pub(crate) open spec fn spec_keys_of(
+        self,
+        s: DeviceStorageSpec,
+        d: DeploymentId,
+        g: LocationId,
+    ) -> Set<(ScopeId, EpochId, ItemId)> {
+        match self {
+            WorkerScope::Inside => s.inside_keys(d, g),
+            WorkerScope::Outside => s.outside_keys(d, g),
+            WorkerScope::All => s.worker_keys(d, g),
+        }
+    }
+}
+
 /// The tensors a [`DenseMap`] of records holds, as the spec states them.
 pub(crate) open spec fn tensors_view(m: DenseMap<(TensorKey, LocationId), TensorRecord>) -> Map<(TensorKey, LocationId), SpecTensor> {
     Map::new(m.dom_spec(), |id: (TensorKey, LocationId)| m.map_view()[id].spec_view())
@@ -258,6 +315,15 @@ pub(crate) open spec fn tensors_view(m: DenseMap<(TensorKey, LocationId), Tensor
 /// The storages a [`DenseMap`] of records holds, as the spec states them.
 pub(crate) open spec fn storages_view(m: DenseMap<StorageId, StorageRecord>) -> Map<StorageId, SpecStorage> {
     Map::new(m.dom_spec(), |s: StorageId| m.map_view()[s].spec_view())
+}
+
+/// Well-formedness of `outside_limits` (opaque over the map alone so mutations to other
+/// fields preserve it without unfolding).
+#[verifier::opaque]
+pub(crate) open spec fn outside_limits_wf(m: DenseMap<(DeploymentId, LocationId), u64>) -> bool {
+    &&& m.wf()
+    &&& forall|k: (DeploymentId, LocationId)|
+        #[trigger] m.dom_spec().contains(k) ==> m.map_view()[k] > 0
 }
 
 impl DeviceStorage {
@@ -277,6 +343,7 @@ impl DeviceStorage {
         &&& slot_map_wf(self.ts_reservations@)
         &&& seq_unique(self.gpu_locations@)
         &&& kv_unique(self.device_room@)
+        &&& outside_limits_wf(self.outside_limits)
         &&& seq_unique(self.locations@)
         &&& forall|g: LocationId| #[trigger] self.gpu_locations@.contains(g) ==> self.locations@.contains(g)
         &&& kv_unique(self.sessions@)
@@ -314,6 +381,7 @@ impl DeviceStorage {
             tasks: Map::empty(),
             gpu_locations: self.gpu_locations@.to_set(),
             device_room: room_view(self.device_room@),
+            outside_limits: outside_limits_view(self.outside_limits),
             sessions: kv_map(self.sessions@),
         }
     }
@@ -1107,14 +1175,15 @@ impl DeviceStorage {
 
     /// The bytes `deployment`'s workers and lost processes reserve on `gpu`: of every item when
     /// `all` (`worker_all_bytes`), else of the items inside its quota (`worker_bytes`). `None`
-    /// past `u64::MAX`.
-    pub(crate) fn worker_bytes_checked(
+    /// Computes the exact sum of worker + lost reservations for `(deployment, gpu)` selected by
+    /// `scope`, or `None` if the sum would overflow `u64::MAX`.
+    pub(crate) fn worker_scoped_bytes_checked(
         procs: &Vec<(ProcId, ProcState)>,
         lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
         spec_s: Ghost<DeviceStorageSpec>,
         deployment: DeploymentId,
         gpu: LocationId,
-        all: bool,
+        scope: WorkerScope,
     ) -> (res: Option<u64>)
         requires
             kv_unique(procs@),
@@ -1127,25 +1196,16 @@ impl DeviceStorage {
             spec_s@.dep_and_quota_inv(),
         ensures
             match res {
-                Some(b) => b as nat == (if all {
-                    spec_s@.worker_all_bytes(deployment, gpu)
-                } else {
-                    spec_s@.worker_bytes(deployment, gpu)
-                }),
-                None => (if all {
-                    spec_s@.worker_all_bytes(deployment, gpu)
-                } else {
-                    spec_s@.worker_bytes(deployment, gpu)
-                }) > u64::MAX as nat,
+                Some(b) => b as nat == scope.spec_sum_of(spec_s@, deployment, gpu),
+                None => scope.spec_sum_of(spec_s@, deployment, gpu) > u64::MAX as nat,
             },
     {
         let max_entries = Self::collect_worker_max_entries(procs, lost, spec_s, deployment, gpu);
         let mut total: u64 = 0;
         let mut idx: usize = 0;
         let ghost f = |k: (ScopeId, EpochId, ItemId)| spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2);
-        // The keys the sum counts: every key, or those of the items inside the quota.
-        let ghost keep = |k: (ScopeId, EpochId, ItemId)| all || !item_outside(k.2);
-        let ghost target = if all { spec_s@.worker_keys(deployment, gpu) } else { spec_s@.inside_keys(deployment, gpu) };
+        let ghost keep = |k: (ScopeId, EpochId, ItemId)| scope.includes(k.2);
+        let ghost target = scope.spec_keys_of(spec_s@, deployment, gpu);
         proof {
             assert(spec_s@.worker_keys(deployment, gpu).filter(keep) =~= target);
             lemma_finite_product_union_worker_keys(spec_s@, deployment, gpu);
@@ -1156,11 +1216,11 @@ impl DeviceStorage {
                 0 <= idx <= max_entries@.len(),
                 kv_unique(max_entries@),
                 kv_dom(max_entries@) =~= spec_s@.worker_keys(deployment, gpu),
-                target == (if all { spec_s@.worker_keys(deployment, gpu) } else { spec_s@.inside_keys(deployment, gpu) }),
+                target == scope.spec_keys_of(spec_s@, deployment, gpu),
                 spec_s@.worker_keys(deployment, gpu).filter(keep) =~= target,
                 target.finite(),
                 forall|k: (ScopeId, EpochId, ItemId)| #[trigger] f(k) == spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2),
-                forall|k: (ScopeId, EpochId, ItemId)| #[trigger] keep(k) == (all || !item_outside(k.2)),
+                forall|k: (ScopeId, EpochId, ItemId)| #[trigger] keep(k) == scope.includes(k.2),
                 forall|j: int| 0 <= j < max_entries@.len() ==>
                     max_entries@[j].1 as nat == f(max_entries@[j].0),
                 total as nat == set_sum(kv_dom(max_entries@.take(idx as int)).filter(keep), f),
@@ -1176,7 +1236,7 @@ impl DeviceStorage {
                 lemma_kv_push_fresh(max_entries@.take(idx as int), _k, b);
                 assert(next_dom =~= prev_dom.insert(_k));
             }
-            if all || !item_outside_exec(_k.2) {
+            if scope.includes_exec(_k.2) {
                 proof {
                     assert(keep(_k));
                     assert(next_dom.filter(keep) =~= prev_dom.filter(keep).insert(_k));
@@ -1231,6 +1291,76 @@ impl DeviceStorage {
             );
         }
         Some(total)
+    }
+
+    /// Computes worker + lost reservations for `(deployment, gpu)` (all items when `all` is true,
+    /// inside-quota items otherwise), or `None` if the sum would overflow `u64::MAX`.
+    pub(crate) fn worker_bytes_checked(
+        procs: &Vec<(ProcId, ProcState)>,
+        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        spec_s: Ghost<DeviceStorageSpec>,
+        deployment: DeploymentId,
+        gpu: LocationId,
+        all: bool,
+    ) -> (res: Option<u64>)
+        requires
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            kv_unique(lost@),
+            forall|i: int| 0 <= i < lost@.len() ==> slot_map_wf(lost@[i].1@) && lost@[i].1@.len() > 0,
+            spec_s@.procs == Map::new(kv_map(procs@).dom(), |p: ProcId| kv_map(procs@)[p].spec_view()),
+            spec_s@.lost == Map::new(kv_map(lost@).dom(), |r: Retainer| slot_map_view(kv_map(lost@)[r]@)),
+            spec_s@.proc_inv(),
+            spec_s@.dep_and_quota_inv(),
+        ensures
+            match res {
+                Some(b) => b as nat == (if all {
+                    spec_s@.worker_all_bytes(deployment, gpu)
+                } else {
+                    spec_s@.worker_bytes(deployment, gpu)
+                }),
+                None => (if all {
+                    spec_s@.worker_all_bytes(deployment, gpu)
+                } else {
+                    spec_s@.worker_bytes(deployment, gpu)
+                }) > u64::MAX as nat,
+            },
+    {
+        Self::worker_scoped_bytes_checked(
+            procs,
+            lost,
+            spec_s,
+            deployment,
+            gpu,
+            if all { WorkerScope::All } else { WorkerScope::Inside },
+        )
+    }
+
+    /// Computes worker + lost outside-quota reservations (`Item::Sanitizer`) for
+    /// `(deployment, gpu)`, or `None` if the sum would overflow `u64::MAX`.
+    pub(crate) fn worker_outside_bytes_checked(
+        procs: &Vec<(ProcId, ProcState)>,
+        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        spec_s: Ghost<DeviceStorageSpec>,
+        deployment: DeploymentId,
+        gpu: LocationId,
+    ) -> (res: Option<u64>)
+        requires
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            kv_unique(lost@),
+            forall|i: int| 0 <= i < lost@.len() ==> slot_map_wf(lost@[i].1@) && lost@[i].1@.len() > 0,
+            spec_s@.procs == Map::new(kv_map(procs@).dom(), |p: ProcId| kv_map(procs@)[p].spec_view()),
+            spec_s@.lost == Map::new(kv_map(lost@).dom(), |r: Retainer| slot_map_view(kv_map(lost@)[r]@)),
+            spec_s@.proc_inv(),
+            spec_s@.dep_and_quota_inv(),
+        ensures
+            match res {
+                Some(b) => b as nat == spec_s@.worker_outside_bytes(deployment, gpu),
+                None => spec_s@.worker_outside_bytes(deployment, gpu) > u64::MAX as nat,
+            },
+    {
+        Self::worker_scoped_bytes_checked(procs, lost, spec_s, deployment, gpu, WorkerScope::Outside)
     }
 
     pub(crate) fn update_max_entry(
@@ -1465,6 +1595,29 @@ impl DeviceStorage {
         }
         proof { lemma_kv_dom_finite(self.device_room@); }
         None
+    }
+
+    /// The outside-quota cap declared for `(deployment, gpu)`, if any.
+    pub(crate) fn outside_limit_of(&self, deployment: DeploymentId, gpu: LocationId) -> (res: Option<u64>)
+        requires
+            self.wf_struct(),
+        ensures
+            match res {
+                Some(lim) => self.spec_view().outside_limits.contains_key((deployment, gpu))
+                    && self.spec_view().outside_limits[(deployment, gpu)] == lim as nat,
+                None => !self.spec_view().outside_limits.contains_key((deployment, gpu)),
+            },
+    {
+        let key = (deployment, gpu);
+        proof {
+            reveal(outside_limits_wf);
+            self.outside_limits.lemma_wf_facts();
+            assert(self.outside_limits.map_view().dom() =~= self.outside_limits.dom_spec());
+        }
+        match self.outside_limits.get(&key) {
+            Some(lim) => Some(*lim),
+            None => None,
+        }
     }
 
     /// Every deployment that may hold storages or reservations on `gpu` under `(procs, lost,

@@ -30,6 +30,16 @@ QuotaBound == \A d \in Deployments, g \in Gpus : Fits(d, g)
 (* reservations, once.                                                      *)
 DeviceBound == \A g \in Gpus : DeviceFits(g)
 
+(* S11 OutsideBound: per deployment and GPU, worker reservations of items   *)
+(* outside the deployment's quota never exceed its stated outside cap.      *)
+OutsideBound == \A d \in Deployments, g \in Gpus : OutsideFits(d, g)
+
+(* S12 NoLostOutside: a disconnected process's outside-quota reservations   *)
+(* never enter `lost`; they end with the process.                           *)
+NoLostOutside ==
+    \A k \in Deployments \X Scopes \X Epochs, g \in Gpus, i \in OutsideItems :
+        lost[k][<<g, i>>] = 0
+
 (* S2 Claim: a claim's storage is reached only through its claim. Stated of *)
 (* each step by what it grants: a retainer a tensor gains is borne by a     *)
 (* process of the current claim and of an epoch its deployment holds, of    *)
@@ -169,6 +179,6 @@ BatchAtomicity == [][BatchAtomicityStep]_vars
 
 (* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`,   *)
 (* `HandsOver` and `DeriveComplete` are stated of steps.                    *)
-Safety == QuotaBound /\ DeviceBound /\ OneWriter /\ PublishedReadable /\ ReservedLive /\ TaskEnd /\ Layout
+Safety == QuotaBound /\ DeviceBound /\ OutsideBound /\ NoLostOutside /\ OneWriter /\ PublishedReadable /\ ReservedLive /\ TaskEnd /\ Layout
           /\ DeriveHidden
 =============================================================================

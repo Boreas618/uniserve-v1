@@ -6,7 +6,7 @@
 //! builds the same crate the same way and finds cargo's products in the same cache.
 //!
 //! A build runs the package's own code natively (its build scripts and procedural macros, and
-//! whatever its cargo configuration names), so cargo runs as a toolchain child ([`compile::child`],
+//! whatever its cargo configuration names), so cargo runs as a toolchain child ([`builder::child`],
 //! the toolchain confinement assumption): it writes only its own target directory and the lockfile
 //! of the crate's workspace, reads every file but the base's sealing keys, and every process of it
 //! is killed once it runs past [`BUILD_TIMEOUT`] or holds more than its share of the host's memory
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use compile::child::{Outcome, Sink};
+use builder::child::{Outcome, Sink};
 
 use crate::instance::Module;
 use crate::{Error, Result};
@@ -48,7 +48,7 @@ const BUILD_RESERVE: u64 = 8 << 30;
 /// [`Error::Load`] when the host's available memory (`MemAvailable` of `/proc/meminfo`) cannot
 /// be read: no limit then keeps the build within what serving leaves it, so it does not start.
 fn build_memory() -> Result<u64> {
-    let available = compile::child::available_memory().ok_or_else(|| {
+    let available = builder::child::available_memory().ok_or_else(|| {
         Error::Load(
             "the host's available memory (`MemAvailable` of `/proc/meminfo`) cannot be read, \
              which bounds a build's memory"
@@ -182,7 +182,7 @@ impl Module {
     /// The crate is built with the toolchain channel it pins (its `rust-toolchain.toml`, or the
     /// one of the workspace it lies in), and a crate that pins none with the toolchain the base
     /// was built with, so a module's code is compiled as the base's packages are whatever
-    /// toolchain the host defaults to ([`compile::cargo`]).
+    /// toolchain the host defaults to ([`builder::cargo`]).
     ///
     /// The module's device slice is built at the same time, from the same sources, into
     /// `target`'s [`SLICE_TARGET`], and its digest is the module's [`Module::slice`].
@@ -431,7 +431,7 @@ pub fn clean_root(directory: &Path, target: &Path) -> Result<()> {
         }
         // `cargo clean -p` removes the crate's units of the release profile for wasm32 by its
         // name (its fingerprints, dep-info, objects and the binary it uplifts) and nothing else.
-        let cleaned = compile::cargo::child(directory, BUILD_TIMEOUT, build_memory()?)
+        let cleaned = builder::cargo::child(directory, BUILD_TIMEOUT, build_memory()?)
             .map_err(|error| Error::Load(format!("cleaning {}: {error}", directory.display())))?
             .current_dir(directory)
             .args(["clean", "--release", "--offline"])
@@ -492,7 +492,7 @@ fn binary(
     let rustflags = rustflags_config(image);
     let wrapper = rustc_wrapper_config(target)?;
 
-    let mut child = compile::cargo::child(directory, BUILD_TIMEOUT, build_memory()?)
+    let mut child = builder::cargo::child(directory, BUILD_TIMEOUT, build_memory()?)
         .map_err(|error| Error::Load(format!("building {}: {error}", directory.display())))?
         .current_dir(directory)
         .args(["build", "--release", "--offline", "--quiet"])

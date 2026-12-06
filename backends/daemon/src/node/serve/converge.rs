@@ -26,11 +26,11 @@ impl Node {
             .to_string_lossy()
             .into_owned();
         let digest = crate::package::own_image().to_owned();
-        let sysroot = match compile::sysroot::Named::of_process()
+        let sysroot = match builder::sysroot::Named::of_process()
             .map_err(|error| format!("reading this leader's sysroot: {error:#}"))?
         {
-            compile::sysroot::Named::Unset => Some(None),
-            compile::sysroot::Named::Path(path) => Some(Some(path.to_string_lossy().into_owned())),
+            builder::sysroot::Named::Unset => Some(None),
+            builder::sysroot::Named::Path(path) => Some(Some(path.to_string_lossy().into_owned())),
         };
         let daemon_arc = Arc::clone(&live.daemon);
         let mut exec_task = tokio::task::spawn_blocking(move || {
@@ -103,7 +103,7 @@ impl Node {
         &self,
         address: String,
         image: PathBuf,
-        sysroot: compile::sysroot::Named,
+        sysroot: builder::sysroot::Named,
         connection: Option<OwnedFd>,
     ) -> String {
         let _turn = self.applying.lock().await;

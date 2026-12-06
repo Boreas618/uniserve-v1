@@ -22,7 +22,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, cheapest first.
-design="MC_MemberExec MC_Program MC_Revisions MC_Handover MC_Unproven MC_Lease MC_UnprovenTarget MC_ReplicasUnproven MC_Steer MC_GenerationWake MC_Recovery MC_Leadership MC_Shared MC_Generation MC_GenerationUndeliver MC_GenerationTwice MC_GenerationTwiceUndeliver MC_GenerationQuiet MC_Borrow MC_Epoch MC_Replicas MC_EpochFaults"
+design="MC_Sanitizer MC_MemberExec MC_Program MC_Revisions MC_Handover MC_Unproven MC_Lease MC_UnprovenTarget MC_ReplicasUnproven MC_Steer MC_GenerationWake MC_Recovery MC_Leadership MC_Shared MC_Generation MC_GenerationUndeliver MC_GenerationTwice MC_GenerationTwiceUndeliver MC_GenerationQuiet MC_Borrow MC_Epoch MC_Replicas MC_EpochFaults"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -62,6 +62,13 @@ MC_Handover KeepApplying OneLeader
 MC_Handover ReclaimRunning OldEmpty|Holding|Faithful
 MC_MemberExec SkipMemberRollback UniformClusterWhenIdle|NoOrphanBackupWhenIdle
 MC_MemberExec DropBackupEarly UpgradedMemberHoldsBackup|UniformClusterWhenIdle
+MC_Sanitizer ColdStartSpawnsSanitizer NoColdStartEarlySanitizer
+MC_Sanitizer EarlySanitizerUnpublishedWeights EarlySanitizerNeedsPublishedWeights
+MC_Sanitizer EarlySanitizerPastSettle NoEarlySanitizerPastSettle
+MC_Sanitizer PromoteUnsanitizedTarget NoUnsanitizedTargetParked
+MC_Sanitizer ConcurrentSanitizerRuns AtMostOneSanitizerRun
+MC_Sanitizer SanitizerWhileHeld NoSanitizerWhileHeld
+MC_Sanitizer LazySkipOnNonZeroDiff SoundLazyCalibrationSkip
 "
 
 # configuration, hazard, and the property checked alone that must be violated: the wrong
@@ -96,6 +103,7 @@ MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded NoCurrentInFlight
 MC_Leadership NoHandover NoTakenWhileDown NoResumedRefused NoResumedLost NoLaterCurrent
 MC_Handover NoHandover NoKeptAcross NoMigratedAcross NoRoutedByNew NoOldReaped
 MC_MemberExec NoUpgradeCommit NoPartialRollback NoApplyRollback NoChainedExecRollback
+MC_Sanitizer NoColdStartParked NoEarlyTargetParked NoSerialTargetParked NoHoldAfterActiveRun NoLazyCalibrationSkip NoNonZeroCalibrationRun NoMultiGenVerify
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for a complete

@@ -99,7 +99,7 @@ pub(crate) fn claim(
     process.deliver(&proto::process::Hello {
         oldest: offer.oldest(),
         newest: offer.newest(),
-        build: compile::sysroot::engine_build(),
+        build: builder::sysroot::engine_build(),
         peer: Some(proto::process::hello::Peer::Engine(
             proto::process::Engine {
                 deployment: launch.deployment.clone(),
@@ -125,18 +125,26 @@ pub(crate) fn claim(
     // each of its worker group under its number in the deployment, as each rank connects to the
     // Storage Server.
     let groups = &launch.engine_config.parallel.worker_groups;
-    let ranks = crate::process::ranks::members(launch)?
+    let mut scopes: Vec<proto::process::Scope> = crate::process::ranks::members(launch)?
         .into_iter()
-        .map(|(rank, group, ..)| (groups[group].id.0.clone(), rank));
+        .map(|(rank, group, ..)| proto::process::Scope {
+            group: groups[group].id.0.clone(),
+            rank,
+        })
+        .collect();
+    if let Some(first) = scopes.first().map(|scope| scope.rank) {
+        scopes.push(proto::process::Scope {
+            group: proto::SANITIZER_BASELINE_GROUP.to_owned(),
+            rank: first,
+        });
+    }
     process.deliver(&proto::process::Upstream {
         kind: Some(upstream::Kind::Request(proto::process::Request {
             id: CLAIM,
             kind: Some(request::Kind::Claim(proto::process::Claim {
                 host: launch.host.clone(),
                 deployment: launch.deployment.clone(),
-                scopes: ranks
-                    .map(|(group, rank)| proto::process::Scope { group, rank })
-                    .collect(),
+                scopes,
                 // A server the daemon starts for this claim takes the deployment's settings; the
                 // engine states none of its own.
                 storage: None,
@@ -246,7 +254,7 @@ pub(crate) fn attach_process(
     connection.deliver(&proto::process::Hello {
         oldest: offer.oldest(),
         newest: offer.newest(),
-        build: compile::sysroot::engine_build(),
+        build: builder::sysroot::engine_build(),
         peer: Some(proto::process::hello::Peer::Engine(
             proto::process::Engine {
                 deployment: deployment.to_owned(),
@@ -275,7 +283,7 @@ fn hello(
     connection.deliver(&wire::Hello {
         oldest: offer.oldest(),
         newest: offer.newest(),
-        build: compile::sysroot::engine_build(),
+        build: builder::sysroot::engine_build(),
         engine,
         // The request link: the process link states `PROCESS` on its own socket, and both name
         // the same engine number.

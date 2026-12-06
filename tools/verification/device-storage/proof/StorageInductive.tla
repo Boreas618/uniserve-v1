@@ -94,6 +94,7 @@ TsType == ts \in TsRec
 TaskType == task \in [Tasks -> TaskRec]
 RsType == rs \in RsRec
 RoomType == room \in [Gpus -> [on : BOOLEAN, bytes : Nat]]
+OutsideLimitsType == outsideLimits \in [Deployments \X Gpus -> Nat]
 
 TypeInv ==
     /\ DepType /\ HconnType /\ ProcType /\ ShotType /\ TenType /\ StoType
@@ -160,6 +161,11 @@ DeriveInv ==
 (* counts on the GPU once calibrated.                                       *)
 DeviceInv == RoomType /\ DeviceBound
 
+(* Every deployment's outside-quota cap on a GPU is a natural number (0 for *)
+(* none), holds its worker outside-quota usage when positive, and no        *)
+(* outside-quota reservation ever enters `lost`.                            *)
+OutsideInv == OutsideLimitsType /\ OutsideBound /\ NoLostOutside
+
 (* The invariant of everything but the derivations, which StorageStep1 to  *)
 (* StorageStep5 prove kept action by action, and its whole: StorageStep6    *)
 (* proves DeriveInv kept by every step and the derivations' own steps.     *)
@@ -171,6 +177,7 @@ CoreInv ==
     /\ ReservedLive
     /\ QuotaBound
     /\ DeviceInv
+    /\ OutsideInv
 
 (* Every deployment's published epochs are among its epochs and every active *)
 (* epoch is disjoint from `disc`, so a published epoch is never private.     *)

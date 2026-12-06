@@ -61,11 +61,11 @@ ROOT = Path(__file__).resolve().parents[2]
 #: The kernels' sources and build modules, as the package compiles them.
 KERNELS = ROOT / "packages" / "kernels" / "fused-layers" / "kernels" / "gdn"
 #: The compile helper and the C ABI headers every native module includes.
-COMPILE = ROOT / "backends" / "compile" / "python" / "src"
+COMPILE = ROOT / "backends" / "builder" / "python" / "src"
 INCLUDE = (
     ROOT
     / "backends"
-    / "compile"
+    / "builder"
     / "python"
     / "kernels"
     / "src"

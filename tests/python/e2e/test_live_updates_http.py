@@ -1680,7 +1680,8 @@ def test_step_changes_under_a_request_keep_its_stream_whole(
 STEP_OPTIONS: list[Config] = [
     {"worker_config": {"watchdog_timeout": "100s"}},
     {"worker_config": {"join_timeout": "100s"}},
-    {"worker_config": {"compare_timeout": "100s"}},
+    {"sanitizer_config": {"timeout": "100s"}},
+    {"sanitizer_config": {"tolerance": 2.5}},
     {"worker_config": {"report_period": "500ms"}},
     {"worker_config": {"copy_budget": "64MiB"}},
     {"device_config": {"queue_depth": 3}},

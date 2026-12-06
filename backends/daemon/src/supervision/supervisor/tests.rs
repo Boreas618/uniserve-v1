@@ -477,7 +477,7 @@ fn marker_script(path: &std::path::Path, tag: &str, marker: &std::path::Path) {
     let body = format!(
         "#!/bin/sh\nprintf '%s:%s' '{}' \"${{{}:-<unset>}}\" > '{}'\n",
         tag,
-        compile::sysroot::VARIABLE,
+        builder::sysroot::VARIABLE,
         marker.display()
     );
     std::fs::write(path, body).unwrap();
@@ -546,7 +546,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     let previous = PreviousImage {
         build: Some(old_build.to_owned()),
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
-        sysroot: Some(compile::sysroot::Named::Path(PathBuf::from(
+        sysroot: Some(builder::sysroot::Named::Path(PathBuf::from(
             "/srv/old-sysroot",
         ))),
     };
@@ -608,7 +608,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     supervisor.previous = Some(PreviousImage {
         build: None,
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
-        sysroot: Some(compile::sysroot::Named::Unset),
+        sysroot: Some(builder::sysroot::Named::Unset),
     });
     supervisor
         .spawn(Owner::Head, Asker::Updater, &build_spawn(14, old_build))

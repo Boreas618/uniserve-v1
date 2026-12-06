@@ -67,7 +67,7 @@ pub(crate) struct State {
     /// Stack of module keys reached by each active nested call being recorded, matching the
     /// nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so an inner call
     /// (e.g. a copy inside a package kernel) never discards modules reached by its enclosing call.
-    pub(crate) reached: Vec<Vec<compile::Key>>,
+    pub(crate) reached: Vec<Vec<builder::Key>>,
     /// The comparison of an update's two sides a diagnostic forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
@@ -964,7 +964,7 @@ impl Folder<'_> {
     /// a launch outside any call, whose entry names the module itself. The entry names the key,
     /// so the fingerprint holds which of the call's modules each launch launched, and not which
     /// source each was compiled from.
-    pub(crate) fn module(&mut self, key: &compile::Key) {
+    pub(crate) fn module(&mut self, key: &builder::Key) {
         let place = self
             .state
             .reached

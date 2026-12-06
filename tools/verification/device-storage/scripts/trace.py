@@ -30,10 +30,10 @@ from pathlib import Path
 # (`backends/storage-server/src/server/ledger.rs`, `GPUS`).
 GPUS = 64
 # The items of a reservation by the ledger's number (`ledger::item_id`): what a
-# worker reserves (graph pool, process storage, staging, its shadow sandbox,
+# worker reserves (graph pool, process storage, staging, its sanitizer,
 # private VMM storage) and what the Transfer Server reserves (staging, its
-# context), as `Server::reserve` admits them. The shadow sandbox's item
-# (`SHADOW_ITEM`) lies outside its deployment's quota and counts on its GPU's
+# context), as `Server::reserve` admits them. The sanitizer's item
+# (`SANITIZER_ITEM`) lies outside its deployment's quota and counts on its GPU's
 # room alone.
 WORKER_ITEMS = {0, 1, 2, 4, 5}
 TRANSFER_ITEMS = {2, 3}
@@ -448,6 +448,10 @@ class Run:
             self.locs.add(self.loc(location))
             self.epochs.add(epoch)
             self.bytes.append(limit)
+        for (d, location), cap in image.get("outside_limits", []):
+            self.deployments.add(d)
+            self.locs.add(self.loc(location))
+            self.bytes.append(cap)
         for (d, scope, epoch), slots in image["lost"]:
             self.scopes.add(scope)
             self.epochs.add(epoch)
@@ -543,6 +547,10 @@ class Run:
             # The room's bytes are scaled down to whole units (`room`), not
             # counted in the unit.
             self.locs.add(self.loc(m["gpu"]))
+        elif name == "SetOutsideLimit":
+            self.deployments.add(m["deployment"])
+            self.locs.add(self.loc(m["gpu"]))
+            self.bytes.append(m["bytes"])
 
     # Values
     def b(self, value):
@@ -749,6 +757,13 @@ class Run:
         }
         for (d, location, e), limit in image["limits"]:
             limits[(self.dep(d), self.loc(location), e)] = self.b(limit)
+        outside_limits = {
+            (self.dep(d), g): 0
+            for d in sorted(self.deployments)
+            for g in sorted(self.gpus)
+        }
+        for (d, location), cap in image.get("outside_limits", []):
+            outside_limits[(self.dep(d), self.loc(location))] = self.b(cap)
         res = [
             (
                 self.proc(p),
@@ -799,6 +814,7 @@ class Run:
             "ten": Fn(ten),
             "sto": Fn(sto),
             "limits": Fn(sorted(limits.items())),
+            "outsideLimits": Fn(sorted(outside_limits.items())),
             "res": Fn(res),
             "lost": Fn(
                 (key, self.slotted(slots))
@@ -1134,6 +1150,13 @@ class Run:
         if name == "Calibrate":
             return step(
                 "Calibrate", g=self.loc(m["gpu"]), b=self.room(m["bytes"])
+            )
+        if name == "SetOutsideLimit":
+            return step(
+                "SetOutsideLimit",
+                d=self.dep(m["deployment"]),
+                g=self.loc(m["gpu"]),
+                b=self.b(m["bytes"]),
             )
         if name == "TransferServerReset":
             # Outside an exec, the Transfer Server's connection closed

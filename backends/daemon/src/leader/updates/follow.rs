@@ -372,20 +372,20 @@ impl Replicas {
             epoch,
             keep,
             raised_fractions,
-            held_shadows,
         } = target;
         let config = *config;
         let recorder = first.recorder();
         let deployment: Vec<Arc<Replica>> = self.list();
         // The update ends without committing: expire any pending Storage Server requests of the
-        // abandoned/rolled-back target epoch (lifting reclaim pressure on serving epochs),
+        // abandoned/rolled-back target epoch (lifting reclaim pressure on serving epochs), and
         // restore any temporarily raised GPU fractions on serving replicas that remain on the
-        // previous epoch, and release held shadow sandboxes.
+        // previous epoch (a replica `kept` on the target epoch keeps its own shares). Held
+        // sanitizers are released by the core `Updater` itself
+        // (`Output::HoldSanitizer { held: false }`).
         let restore_serving = |kept: Vec<Arc<Replica>>| {
             let control = Arc::clone(&control);
             let deployment = deployment.clone();
             let raised = raised_fractions.clone();
-            let held = held_shadows.clone();
             async move {
                 let expired = tokio::task::spawn_blocking(move || {
                     control.node_op(NodeOp::ExpirePending { epoch })
@@ -404,7 +404,6 @@ impl Replicas {
                         "task expiring pending Storage Server requests failed"
                     ),
                 }
-                futures::future::join_all(held.iter().map(|engine| release_shadow(engine))).await;
                 for (index, prev_dep, prev_groups) in raised {
                     let Some(replica) = deployment.get(index) else {
                         continue;

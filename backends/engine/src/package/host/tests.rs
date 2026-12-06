@@ -632,7 +632,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use compile::Build;
+    use builder::Build;
     use hlse::abi::Argument;
     use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
     use ops::compute::Sources;

@@ -405,9 +405,9 @@ LEMMA AdvanceUpdaterS ==
   PROVE  WorldS(AdvanceUpdater(w, es))
   BY EventsS, ResolveStopsS, ProgressS, SettleS DEF AdvanceUpdater
 
-LEMMA PrepareEpochS ==
+LEMMA StartSpawnTargetsS ==
   ASSUME NEW w, WorldS(w), w.d.active
-  PROVE  WorldS(PrepareEpoch(w))
+  PROVE  WorldS(StartSpawnTargets(w))
   <1> DEFINE u == U(w)
              c == [NoCont EXCEPT !.k = "spawns", !.next = 1, !.ticket = Ticket(w)]
   <1>1. u.launches # << >> => 1 \in DOMAIN u.launches
@@ -424,7 +424,69 @@ LEMMA PrepareEpochS ==
       BY <1>1, <2>1, SetContS
   <1> HIDE DEF c
   <1> QED
-    BY <1>2, SpawnAskS, AbandonS DEF PrepareEpoch, c
+    BY <1>2, SpawnAskS, AbandonS DEF StartSpawnTargets, c
+
+LEMMA PrepareEpochS ==
+  ASSUME NEW w, WorldS(w), w.d.active
+  PROVE  WorldS(PrepareEpoch(w))
+  <1> DEFINE u == U(w)
+             heads == HeadIndices(u.nodes)
+             Op(s, idx) == [w |-> HoldSanitizerAsk(s.w, u.nodes[idx].launch, TRUE),
+                            p |-> Append(s.p, Pending(Ticket(s.w), idx, FALSE, 0))]
+             FoldP(s) == WorldS(s.w) /\ IsSeq(s.p)
+             st == Fold(heads, [w |-> w, p |-> << >>], Op)
+  <1>1. IsSeq(heads)
+    BY WorldFactsS, HeadIndicesSeq
+  <1>2. FoldP([w |-> w, p |-> << >>])
+    BY IsSeqEmpty DEF FoldP
+  <1>3. \A acc : \A j \in 1..Len(heads) : FoldP(acc) => FoldP(Op(acc, heads[j]))
+    BY HoldSanitizerAskS, IsSeqAppend DEF FoldP
+  <1>4. FoldP(st)
+    <2> HIDE DEF Op, FoldP, heads, u
+    <2> QED
+      BY ONLY <1>1, <1>2, <1>3, FoldInv, IsaM("blast")
+  <1>5. WorldS(st.w) /\ IsSeq(st.p)
+    BY <1>4 DEF FoldP
+  <1>6. WorldS(SetCont(st.w, [NoCont EXCEPT !.k = "sanitizers", !.pending = st.p]))
+    BY <1>5, PendingContOK, SetContS, ContKinds
+  <1> HIDE DEF st, heads, Op, FoldP
+  <1> QED
+    BY <1>6, AbandonS, StartSpawnTargetsS DEF PrepareEpoch, st, heads, Op
+
+LEMMA SanitizerHeldDoneS ==
+  ASSUME NEW w, WorldS(w), NEW ticket, NEW outcome
+  PROVE  WorldS(SanitizerHeldDone(w, ticket, outcome))
+  <1> DEFINE c == w.d.cont
+             at == FirstIndex(c.pending, LAMBDA p : p.ticket = ticket)
+             u == U(w)
+             entry == c.pending[at]
+             rest == [j \in 1..(Len(c.pending) - 1) |-> IF j < at THEN c.pending[j] ELSE c.pending[j + 1]]
+             ok == outcome.k = "done"
+             w1 == IF ok THEN SetU(w, "sanHeld", u.sanHeld \cup {entry.index}) ELSE w
+  <1>1. IsSeq(rest)
+    <2>1. Len(c.pending) - 1 \in Int
+      BY WorldFactsS, IsSeqLen
+    <2> QED
+      BY <2>1, IsSeqFn
+  <1>2. WorldS(w1) /\ w1.d.active = w.d.active
+    <2>1. "sanHeld" \in UFields \ (SeqUFields \cup RouteUFields) /\ "sanHeld" \in UFields
+      BY DEF UFields, SeqUFields, RouteUFields
+    <2>2. WorldS(SetU(w, "sanHeld", u.sanHeld \cup {entry.index}))
+      BY <2>1, SetUS
+    <2>3. SetU(w, "sanHeld", u.sanHeld \cup {entry.index}).d.active = w.d.active
+      BY <2>1, SetUShape DEF WorldS
+    <2> QED
+      BY <2>2, <2>3
+  <1>3. WorldS(SetCont(w1, [NoCont EXCEPT !.k = "sanitizers", !.pending = rest]))
+    BY <1>1, <1>2, PendingContOK, SetContS, ContKinds
+  <1>4. WorldS(SetCont(w1, NoCont)) /\ SetCont(w1, NoCont).d.active = w.d.active
+    BY <1>2, SetContS, ContKinds, NoContOK
+  <1>5. w.d.active => WorldS(StartSpawnTargets(SetCont(w1, NoCont)))
+    BY <1>4, StartSpawnTargetsS
+  <1> HIDE DEF w1, rest, entry, ok
+  <1> QED
+    BY <1>3, <1>4, <1>5, AbandonS, AbandonClaimsS
+    DEF SanitizerHeldDone, w1, rest, entry, ok
 
 LEMMA RecoverySettleS ==
   ASSUME NEW w, WorldS(w)
@@ -1025,7 +1087,7 @@ LEMMA HandleDoneS ==
   <1> HIDE DEF w0
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, RecoveryPublishedS, RetentionKeptS,
-       RetentionStoppedS, ReplyS, ProgramDoneS
+       RetentionStoppedS, ReplyS, ProgramDoneS, SanitizerHeldDoneS
     DEF HandleDone, w0, DoneKinds
 
 THEOREM ActS ==

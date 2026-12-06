@@ -10,7 +10,7 @@
 //! which a profile run's launch table records and the base compiles while it prepares; under a
 //! launching context the module is the one the generation loaded, and a miss is an error.
 
-use compile::{Kind, Value};
+use builder::{Kind, Value};
 use ops::LaunchGrid;
 use ops::compute::{Arg, Module, Named, NamedFile};
 use registry::Argument;
@@ -259,7 +259,7 @@ fn with_arguments<T>(
 mod tests {
     use std::sync::Arc;
 
-    use compile::{Build, File, Key, Source, Value};
+    use builder::{Build, File, Key, Source, Value};
     use ops::compute::Sources;
     use ops::{Context, Generation};
 

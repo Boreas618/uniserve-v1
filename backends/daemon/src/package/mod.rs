@@ -14,8 +14,8 @@
 //! the root package's own files, which a revision stores ([`revision`]). What the deployment's
 //! module is built from is identified by a digest ([`Source::digest`]): the files of every path
 //! package the root package depends on, transitively, and the `Cargo.lock` that pins every
-//! other dependency, read by `compile::package::source`, as the built-in packages the deployment
-//! is served with are (`compile::package::builtins`). A package whose dependencies reach the
+//! other dependency, read by `builder::package::source`, as the built-in packages the deployment
+//! is served with are (`builder::package::builtins`). A package whose dependencies reach the
 //! interface crate `hlse`, directly or through another package (a probe package whose `main`
 //! calls a reference probe's `register`), has a module: the engines build it from the package's
 //! directory and serve what its `main` registers (`proto::config::Package`).
@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, ensure};
-pub(crate) use compile::package::MANIFEST;
-use compile::package::{Content, INTERFACE, METADATA, Read};
+pub(crate) use builder::package::MANIFEST;
+use builder::package::{Content, INTERFACE, METADATA, Read};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
@@ -58,7 +58,7 @@ pub struct Source {
     #[serde(default, skip_serializing_if = "proto::config::Kernels::is_empty")]
     pub kernels: proto::config::Kernels,
     /// Whether the root package has a module: its dependencies reach the interface crate,
-    /// directly or through another package (`compile::package::Read::module`). A record written
+    /// directly or through another package (`builder::package::Read::module`). A record written
     /// before the source stated it leaves it false, and its manifest's direct dependency, which
     /// decided it when that record was read, decides it ([`Package::from_files`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -155,13 +155,13 @@ impl Package {
         let (address, directory, commit) = checkout(cache, address)?;
         // The executable's sysroot holds the built-in packages the package is served with, and
         // the lockfile whose registry versions a package outside it resolves to.
-        let sysroot = compile::sysroot::locate()?.path();
+        let sysroot = builder::sysroot::locate()?.path();
         // The built-in packages and the commit of the repository the directory lies in (a run of
         // git) are read on threads of their own while the package is: none reads what another
         // writes.
         let (read, files, commit, builtins) = std::thread::scope(|scope| {
             let builtins = scope.spawn(|| {
-                service::logging::timed("builtins", || compile::package::builtins(sysroot))
+                service::logging::timed("builtins", || builder::package::builtins(sysroot))
             });
             let commit = match commit {
                 Some(commit) => scope.spawn(move || Some(commit)),
@@ -170,10 +170,10 @@ impl Package {
             // Resolving writes the lockfile of a package that has none, which the files then
             // hold.
             let read =
-                service::logging::timed("source", || compile::package::source(&directory, sysroot))
+                service::logging::timed("source", || builder::package::source(&directory, sysroot))
                     .with_context(|| format!("resolving the package in {}", directory.display()));
             let files = read.as_ref().ok().map(|_| {
-                service::logging::timed("files", || compile::package::package_files(&directory))
+                service::logging::timed("files", || builder::package::package_files(&directory))
             });
             (read, files, joined(commit), joined(builtins))
         });
@@ -289,8 +289,8 @@ impl Package {
         package.config.package = config.package;
         package.config.builtins = match config.builtins {
             Some(builtins) => Some(builtins),
-            None => Some(compile::package::builtins(
-                compile::sysroot::locate()?.path(),
+            None => Some(builder::package::builtins(
+                builder::sysroot::locate()?.path(),
             )?),
         };
         Ok(package)
@@ -717,7 +717,7 @@ mod tests {
         let address = directory.to_string_lossy().into_owned();
         let first = Package::read(&address).unwrap();
         let first_source =
-            compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE)).unwrap();
+            builder::package::source(&directory, std::path::Path::new(proto::WORKSPACE)).unwrap();
         assert!(
             first_source
                 .files
@@ -744,7 +744,7 @@ mod tests {
         }
         let read = Package::read(&address).unwrap();
         let read_source =
-            compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE)).unwrap();
+            builder::package::source(&directory, std::path::Path::new(proto::WORKSPACE)).unwrap();
         assert_eq!(read.source.digest, first.source.digest);
         assert_eq!(read_source.digest, first_source.digest);
         assert_eq!(
@@ -758,7 +758,7 @@ mod tests {
 
         std::fs::write(directory.join("python/build.py"), "import triton\n").unwrap();
         assert_ne!(
-            compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE))
+            builder::package::source(&directory, std::path::Path::new(proto::WORKSPACE))
                 .unwrap()
                 .digest,
             first_source.digest

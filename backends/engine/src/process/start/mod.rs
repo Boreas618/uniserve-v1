@@ -76,7 +76,7 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
     Backing, FIRST_GENERATION, LoadedRank, Meeting, ModelRunner, Place, Placing, beside, bind,
-    capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
+    capacities, group_numbers, layout, load_ranks_with_hook, open_ranks, served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
@@ -84,7 +84,7 @@ use crate::executor::{Executor, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::parallel::{Rendezvous, SERVING};
 use crate::process::binding::{Target as LoadTarget, WeightBinding};
-use crate::process::shadow::ShadowMember;
+use crate::process::sanitizer::SanitizerMember;
 use crate::scheduler::{Ceilings, ceilings};
 use crate::scheduler::{Message, Output, Scheduler};
 
@@ -132,9 +132,9 @@ pub struct Engine {
     /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
     /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
     pub(crate) peer_modules: Option<Arc<epoch::PeerModules>>,
-    /// On a peer, its member of the scheduler node's shadow sandbox, which ends with the engine
-    /// (`crate::process::shadow::ShadowMember`).
-    pub(crate) shadow_member: Option<Arc<ShadowMember>>,
+    /// On a peer, its member of the scheduler node's sanitizer, which ends with the engine
+    /// (`crate::process::sanitizer::SanitizerMember`).
+    pub(crate) sanitizer_member: Option<Arc<SanitizerMember>>,
     /// Whether every peer link still serves, which ends the process when one is lost.
     pub(crate) liveness: Option<Arc<Liveness>>,
     /// CUPTI's always-on counters of the ranks' streams and of the threads that wait for the
@@ -158,6 +158,89 @@ pub struct Engine {
     /// operations thread closes it then and clears it. `None` for every other start and on a
     /// peer.
     pub(crate) transfers: Arc<Mutex<Option<epoch::Transfers>>>,
+    /// On single-host epoch update targets, the on-demand sanitizer handle and its precomputed
+    /// cross-epoch [`crate::process::sanitizer::Succession`] overlapped with `plan_load +
+    /// open_ranks + warm_up` and joined cleanly before `epoch::settle_warm`. Always `None` on cold
+    /// starts (`workers = 0`), multi-host deployments, and peers.
+    pub(crate) early_sanitizer: Option<(
+        Arc<crate::process::sanitizer::Sanitizer>,
+        crate::process::sanitizer::Succession,
+    )>,
+}
+
+/// Overlapped epoch-update sanitizer thread spawned once all local ranks have published target
+/// weights (`store.finish()`) and joined right before `epoch::settle_warm`.
+///
+/// Dropping before [`Self::join`] closes the sanitizer handle and joins the background thread so
+/// an early startup failure never leaks a sanitizer process or GPU context.
+struct EarlySanitizer {
+    sanitizer: Arc<crate::process::sanitizer::Sanitizer>,
+    predecessor: u64,
+    began: std::time::Instant,
+    handle: Option<JoinHandle<Result<crate::process::sanitizer::Succession>>>,
+}
+
+impl EarlySanitizer {
+    fn spawn(launch: EngineArgs, storage: StorageLaunch, predecessor: u64) -> Result<Self> {
+        let golden = launch.engine_config.graph_options();
+        let compile_timeout = launch.engine_config.builder.timeout;
+        let sanitizer = crate::process::sanitizer::Sanitizer::for_start(
+            launch,
+            storage,
+            golden,
+            true,
+            None,
+            hlse_core::updater::sanitizer::StartKind::EpochTarget {
+                early_eligible: true,
+                comparison_required: true,
+            },
+        );
+        sanitizer.weights_published();
+        sanitizer.begin_early()?;
+        let worker = Arc::clone(&sanitizer);
+        let handle = std::thread::Builder::new()
+            .name("sanitizer-early-succeed".to_owned())
+            .spawn(move || worker.succeed_early(predecessor, compile_timeout))
+            .context("spawning overlapped epoch-update sanitizer thread")?;
+        Ok(Self {
+            sanitizer,
+            predecessor,
+            began: std::time::Instant::now(),
+            handle: Some(handle),
+        })
+    }
+
+    fn join(
+        mut self,
+    ) -> Result<(
+        Arc<crate::process::sanitizer::Sanitizer>,
+        Result<crate::process::sanitizer::Succession>,
+    )> {
+        let wait_began = std::time::Instant::now();
+        let outcome = match self.handle.take() {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("overlapped epoch-update sanitizer panicked"))?,
+            None => bail!("overlapped epoch-update sanitizer was already joined"),
+        };
+        tracing::info!(
+            predecessor = self.predecessor,
+            overlapped_total_ms = self.began.elapsed().as_millis() as u64,
+            serial_wait_ms = wait_began.elapsed().as_millis() as u64,
+            ok = outcome.is_ok(),
+            "overlapped epoch-update sanitizer completed before settle_warm"
+        );
+        Ok((Arc::clone(&self.sanitizer), outcome))
+    }
+}
+
+impl Drop for EarlySanitizer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.sanitizer.close();
+            let _ = handle.join();
+        }
+    }
 }
 
 /// One scheduler of an [`Engine`] and how the control thread reaches it.
@@ -393,13 +476,14 @@ impl Engine {
             remotes: Vec::new(),
             upstream: None,
             peer_modules: None,
-            shadow_member: None,
+            sanitizer_member: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
             shares_regions: None,
             relist_predecessor: Arc::new(Mutex::new(None)),
             transfers: Arc::new(Mutex::new(None)),
+            early_sanitizer: None,
         })
     }
 
@@ -450,7 +534,7 @@ impl Engine {
             counters,
             streams,
             peer_modules,
-            shadow_member,
+            sanitizer_member,
             // What holds no device state: bounds, step values, stamps and descriptions.
             limits: _,
             capacities: _,
@@ -463,12 +547,17 @@ impl Engine {
             shares_regions: _,
             relist_predecessor: _,
             transfers: _,
+            early_sanitizer,
         } = self;
         let mut result: Result<()> = Ok(());
 
-        // A peer's member of the scheduler node's sandbox is a process of its own on this
+        if let Some((sanitizer, _)) = early_sanitizer {
+            sanitizer.close();
+        }
+
+        // A peer's member of the scheduler node's sanitizer is a process of its own on this
         // host's devices: it ends, reaped and its NCCL files removed, before the workers close.
-        if let Some(member) = shadow_member {
+        if let Some(member) = sanitizer_member {
             member.close();
         }
 
@@ -707,7 +796,53 @@ pub(crate) fn start(
             compiler: compiler.as_deref(),
         }
     };
-    let mut ranks = load_ranks(model_runner.ranks()?, backing, launch, meeting)?;
+    // On single-host non-suspended epoch update targets, start on-demand cross-epoch sanitizer
+    // verification as soon as all local ranks have published target weights (`store.finish()`),
+    // overlapping sanitizer cold launch + verification + orderly teardown with `plan_load +
+    // open_ranks + warm_up`. Cold starts (`beside(launch).is_none()`) never spawn a sanitizer.
+    let suspends =
+        launch.parked() && launch.standby_storage == proto::request::StandbyStorage::Suspended;
+    let early_slot: Arc<Mutex<Option<EarlySanitizer>>> = Arc::new(Mutex::new(None));
+    let on_weights_loaded: Option<Box<dyn FnOnce() + Send>> = if !meta
+        && remotes.is_empty()
+        && upstream.is_none()
+        && !suspends
+        && launch.engine_config.sanitizer.enabled
+        && crate::process::sanitizer::Sanitizer::supported(launch)
+        && let Some(predecessor) = beside(launch)
+    {
+        let slot = Arc::clone(&early_slot);
+        let launch_clone = launch.clone();
+        let storage_clone = storage.clone();
+        Some(Box::new(move || {
+            match EarlySanitizer::spawn(launch_clone, storage_clone, predecessor) {
+                Ok(early) => {
+                    tracing::info!(
+                        predecessor,
+                        "started overlapped epoch-update sanitizer once target weights published"
+                    );
+                    *service::lock(&slot) = Some(early);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        predecessor,
+                        %error,
+                        "spawning overlapped epoch-update sanitizer failed; will run after start"
+                    );
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let mut ranks = load_ranks_with_hook(
+        model_runner.ranks()?,
+        backing,
+        launch,
+        meeting,
+        on_weights_loaded,
+    )?;
+    let early_sanitizer = service::lock(&early_slot).take();
 
     // The device slices were built beside the ranks' load; the build the kernels compile for is
     // the compiler's.
@@ -821,6 +956,44 @@ pub(crate) fn start(
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
     // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
+    // Join any overlapped epoch-update sanitizer BEFORE `epoch::settle_warm` so:
+    // 1. Orderly userspace teardown (`workers = 0`, `Item::Sanitizer = 0`) finishes before
+    //    `settle_warm` instantiates graphs and grows KV segments (zero `MeasuredWindow` or
+    //    whole-GPU room contention);
+    // 2. A sanitizer error or `NumericGate`/`PoisonPool` refusal fails `start()` before
+    //    `settle_warm`, `Parked`, or `Promote`.
+    let early_sanitized = match early_sanitizer {
+        Some(early) => {
+            let predecessor = early.predecessor;
+            let (sanitizer, outcome) = early.join()?;
+            let succession = outcome.with_context(|| {
+                format!(
+                    "the epoch update target's sanitizer did not judge it against epoch \
+                     {predecessor}"
+                )
+            })?;
+            if let crate::process::sanitizer::Succession::Judged {
+                ref metrics,
+                verdict: crate::process::sanitizer::Verdict::Refused(ref reason),
+                ref reordered,
+            } = succession
+            {
+                bail!(
+                    "{}",
+                    crate::process::format_succession_refusal(
+                        predecessor,
+                        metrics,
+                        reason,
+                        reordered.as_deref(),
+                    )
+                );
+            }
+            sanitizer.begin_settle_warm()?;
+            Some((sanitizer, succession))
+        }
+        None => None,
+    };
+
     // Every start but a standby settles its memory now, before it reports `Parked`, so its
     // promotion admits at once: its graphs are instantiated before the KV cache takes the quota
     // past its fewest segments, its warm processes are reserved, deferred shared predecessor
@@ -908,6 +1081,7 @@ pub(crate) fn start(
     engine.shares_regions = shares_regions;
     engine.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
     engine.transfers = Arc::new(Mutex::new(transfers));
+    engine.early_sanitizer = early_sanitized;
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
     }
@@ -1094,9 +1268,9 @@ fn start_peer(
         &launch.engine_config,
         launch.revision,
     )));
-    // The scheduler node's shadow sandbox holds this host's ranks in a member the peer starts
+    // The scheduler node's sanitizer holds this host's ranks in a member the peer starts
     // and ends as the scheduler node asks.
-    let shadow_member = Arc::new(ShadowMember::new(
+    let sanitizer_member = Arc::new(SanitizerMember::new(
         launch.clone(),
         storage.clone(),
         first_rank,
@@ -1106,7 +1280,7 @@ fn start_peer(
         (Arc::clone(&binding), workers.clone()),
         (
             Arc::clone(&peer_modules),
-            Arc::clone(&shadow_member),
+            Arc::clone(&sanitizer_member),
             Arc::clone(&hosts),
         ),
         Arc::clone(&tuning),
@@ -1153,10 +1327,11 @@ fn start_peer(
         shares_regions: None,
         relist_predecessor: Arc::new(Mutex::new(None)),
         transfers: Arc::new(Mutex::new(None)),
+        early_sanitizer: None,
         remotes: Vec::new(),
         upstream: Some(upstream),
         peer_modules: Some(peer_modules),
-        shadow_member: Some(shadow_member),
+        sanitizer_member: Some(sanitizer_member),
         liveness: Some(liveness),
         counters: Arc::new(Mutex::new(counters)),
         streams: Arc::new(streams),

@@ -2,7 +2,7 @@
 
 ``pyproject.toml`` states the distribution and the executables it installs
 onto ``<prefix>/bin``. This file adds what an installed ``hlse`` serves
-with, its sysroot (``compile::sysroot``): the built-in packages, every package
+with, its sysroot (``builder::sysroot``): the built-in packages, every package
 a deployment may name by path, the interface crate, the workspace manifest,
 lockfile, toolchain and Cargo configuration they build with, and the compile
 environment's project, laid out as the repository lays them out, under
@@ -32,7 +32,7 @@ from setuptools import setup
 #: to.
 ROOT = Path(__file__).resolve().parent
 
-#: The installation's sysroot, relative to its prefix (``compile::sysroot``'s
+#: The installation's sysroot, relative to its prefix (``builder::sysroot``'s
 #: ``DATADIR``).
 DATADIR = "share/hlse"
 
@@ -54,9 +54,9 @@ PACKAGES = "packages/"
 #: configuration of every build under the root.
 ROOT_FILES = ("Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
 
-#: The compile environment's project (``compile::PROJECT``), without its
+#: The compile environment's project (``builder::PROJECT``), without its
 #: tests: the locked Python project kernels compile in.
-COMPILE_PROJECT = "backends/compile/python"
+COMPILE_PROJECT = "backends/builder/python"
 
 #: Directories no installation holds: build products, Python environments
 #: and caches, and the compile project's own tests.

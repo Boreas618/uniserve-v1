@@ -41,7 +41,7 @@ use service::lock;
 use super::epoch::{self, PeerModules, ask, at_boundary, resume, stopped};
 use crate::memory::client::StorageClient;
 use crate::process::binding::WeightBinding;
-use crate::process::shadow::ShadowMember;
+use crate::process::sanitizer::SanitizerMember;
 use crate::scheduler::{Bounded, Message};
 use crate::worker::Worker;
 
@@ -410,9 +410,9 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
 /// process's, with `tuning`, the peer's step values, which a relayed `Tune` replaces.
 pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
-    (peer_modules, shadow, hosts): (
+    (peer_modules, sanitizer, hosts): (
         Arc<PeerModules>,
-        Arc<ShadowMember>,
+        Arc<SanitizerMember>,
         Arc<Mutex<StorageClient>>,
     ),
     tuning: Arc<ArcSwap<Tuning>>,
@@ -420,7 +420,7 @@ pub(crate) fn operator(
     Box::new(move |operation| {
         operate(
             (&binding, &workers),
-            (&peer_modules, &shadow, &hosts, &*tuning),
+            (&peer_modules, &sanitizer, &hosts, &*tuning),
             operation,
         )
         .map_err(|error| format!("{error:#}"))
@@ -435,9 +435,9 @@ pub(crate) fn operator(
 /// What the operation fails with.
 fn operate(
     (binding, workers): (&Arc<WeightBinding>, &[Arc<Worker>]),
-    (peer_modules, shadow, hosts, tuning): (
+    (peer_modules, sanitizer, hosts, tuning): (
         &Arc<PeerModules>,
-        &ShadowMember,
+        &SanitizerMember,
         &Mutex<StorageClient>,
         &ArcSwap<Tuning>,
     ),
@@ -451,13 +451,13 @@ fn operate(
     };
     let reply = match operation {
         Operation::AwaitModules { generation } => {
-            let bound = tuning.load().compare_timeout;
+            let bound = tuning.load().sanitizer.timeout;
             encoded(&peer_modules.await_staged(generation, bound)?)
         }
         Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
         Operation::Reclaim => encoded(&super::generation::reclaim_local(workers, binding)?),
-        Operation::StartShadowMember(start) => encoded(&shadow.start(&start)?),
-        Operation::EndShadowMember { instance } => encoded(&shadow.end(instance)),
+        Operation::StartSanitizerMember(start) => encoded(&sanitizer.start(&start)?),
+        Operation::EndSanitizerMember { instance } => encoded(&sanitizer.end(instance)),
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).

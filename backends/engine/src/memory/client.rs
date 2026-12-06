@@ -891,6 +891,54 @@ impl StorageClient {
         Ok(self.of_deployment(gpu, quotas))
     }
 
+    /// Reserves `bytes` for the colocated sanitizer outside the deployment's quota on `device`
+    /// (`storage::StorageTag::Sanitizer`), declaring `limit` (`sanitizer_config.memory_limit`) so
+    /// Storage Server's `DeviceStorage` authoritatively enforces both `OutsideBound` and
+    /// whole-GPU `DeviceBound` (`0` releases the reservation).
+    pub(crate) fn reserve_sanitizer(&self, device: DeviceId, bytes: u64, limit: u64) -> Result<()> {
+        let total = device.total_memory()?;
+        let mut state = lock(&self.state);
+        let gpu = state.gpu(device)?;
+        state
+            .client
+            .reserve_with_outside_limit(
+                gpu,
+                total,
+                None,
+                Some(limit),
+                vec![(StorageTag::Sanitizer, bytes)],
+            )
+            .map_err(|error| match error {
+                storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    message,
+                } => Error::Unsupported(format!(
+                    "sanitizer reservation of {bytes} bytes on {device} exceeds \
+                     sanitizer_config.memory_limit ({limit} bytes) or whole-GPU calibrated room: \
+                     {message}"
+                )),
+                error => storage_error("reserving sanitizer outside-quota storage", error),
+            })?;
+        Ok(())
+    }
+
+    /// Queries the authoritative `storage::StorageTag::Sanitizer` bytes currently reserved for this
+    /// deployment on `device` in Storage Server's `DeviceStorage`.
+    pub(crate) fn sanitizer_usage(&self, device: DeviceId) -> Result<u64> {
+        let mut state = lock(&self.state);
+        let gpu = state.gpu(device)?;
+        let usage = state
+            .client
+            .usage(vec![gpu])
+            .map_err(|error| storage_error("querying sanitizer outside-quota usage", error))?;
+        let quota = self.of_deployment(gpu, usage.quotas);
+        Ok(quota
+            .reservations
+            .iter()
+            .find(|reservation| reservation.tag == StorageTag::Sanitizer)
+            .map_or(0, |reservation| reservation.bytes))
+    }
+
     /// The quota of the rank's deployment among `quotas` of `gpu`; an empty one when the
     /// server keeps none yet.
     fn of_deployment(&self, gpu: [u8; 16], quotas: Vec<Quota>) -> Quota {

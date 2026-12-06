@@ -30,7 +30,10 @@ impl EngineClient {
             EngineOp::Tune(tuning) => self.tune(&tuning).await,
             EngineOp::ReadSpans { since } => self.read_spans(since).await,
             EngineOp::ReadTargetLost => self.read_target_lost().await,
-            EngineOp::HoldShadow { held } => self.hold_shadow(held).await,
+            EngineOp::HoldSanitizer {
+                held,
+                replay_batches,
+            } => self.hold_sanitizer(held, replay_batches).await,
             EngineOp::ResizeCache(change) => self.resize_cache(change).await,
             EngineOp::LowerFractions { deployment, groups } => {
                 self.lower_fractions(deployment, groups).await
@@ -447,21 +450,31 @@ impl EngineClient {
         }
     }
 
-    /// Holds the engine's shadow sandbox ended, or releases the hold ([`EngineOp::HoldShadow`]):
-    /// an engine of a version before `SHADOW_HOLDS` is not asked.
-    async fn hold_shadow(&self, held: bool) -> Result<EngineReply, String> {
+    /// Holds the engine's sanitizer ended, or releases the hold ([`EngineOp::HoldSanitizer`]):
+    /// an engine of a version before `SANITIZER_HOLDS` is not asked.
+    async fn hold_sanitizer(
+        &self,
+        held: bool,
+        replay_batches: Vec<u8>,
+    ) -> Result<EngineReply, String> {
         if self
             .interface()
-            .is_some_and(|version| version < proto::SHADOW_HOLDS)
+            .is_some_and(|version| version < proto::SANITIZER_HOLDS)
         {
             return Ok(EngineReply::Empty);
         }
         match self
-            .ask(|id| wire::engine_command::Kind::HoldShadow(wire::HoldShadow { id, held }))
+            .ask(|id| {
+                wire::engine_command::Kind::HoldSanitizer(wire::HoldSanitizer {
+                    id,
+                    held,
+                    replay_batches: replay_batches.clone(),
+                })
+            })
             .await?
         {
             None => Ok(EngineReply::Empty),
-            other => Err(unexpected("hold_shadow", other)),
+            other => Err(unexpected("hold_sanitizer", other)),
         }
     }
 

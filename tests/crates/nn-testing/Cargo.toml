@@ -14,7 +14,7 @@ publish = false
 nn.workspace = true
 # The built-in kernel package, the registry a recorded forward resolves its calls in, and what
 # its modules' keys are computed against.
-compile.workspace = true
+builder.workspace = true
 # Meta tensors, the meta context a forward is recorded under, and the operators of the
 # backend's generic primitives.
 ops.workspace = true

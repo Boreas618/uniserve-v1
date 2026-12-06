@@ -123,16 +123,16 @@ fn collect(closed: Closed) {
 
 /// The compile jobs of the device tests: the tree's compile environment, a cache in the
 /// system's temporary directory, for `device`'s target and model.
-fn jobs(device: DeviceId) -> compile::Jobs {
+fn jobs(device: DeviceId) -> builder::Jobs {
     let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = std::env::temp_dir().join("hlse-markers-tests");
-    compile::Jobs::new(
-        compile::Cache::new(Vec::new(), root.join("modules")).unwrap(),
-        compile::Environment::of(Some(&tree)),
-        &proto::config::CompileConfig::default(),
+    builder::Jobs::new(
+        builder::Cache::new(Vec::new(), root.join("modules")).unwrap(),
+        builder::Environment::of(Some(&tree)),
+        &proto::config::BuilderConfig::default(),
         root.join("slots"),
         root.join("pins"),
-        compile::Target::arch(device.compute_capability().unwrap()).unwrap(),
+        builder::Target::arch(device.compute_capability().unwrap()).unwrap(),
         device.name().unwrap(),
     )
     .unwrap()
@@ -162,7 +162,7 @@ fn kernels(device: DeviceId) -> Kernels {
     let load = |function: &'static str| {
         let constants = super::constants(function);
         let request =
-            compile::Request::new(jobs.key(&source, &constants).unwrap(), &source, &constants);
+            builder::Request::new(jobs.key(&source, &constants).unwrap(), &source, &constants);
         let directory = jobs.ensure(&[request]).unwrap().remove(0);
         let device = platform::Device::new(device).unwrap();
         Arc::new(ops::compute::load(&device, &directory).unwrap())
@@ -180,7 +180,7 @@ fn installed(
     table: &[(std::borrow::Cow<'static, str>, String, String)],
 ) -> ops::Generation {
     let jobs = jobs(device);
-    let keys: std::collections::BTreeSet<compile::Key> = table
+    let keys: std::collections::BTreeSet<builder::Key> = table
         .iter()
         .flat_map(|(_, entry, _)| {
             entry
@@ -189,15 +189,15 @@ fn installed(
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         })
-        .map(|word| compile::Key::parse(&word).unwrap())
+        .map(|word| builder::Key::parse(&word).unwrap())
         .collect();
-    let requests: Vec<compile::Request> = keys
+    let requests: Vec<builder::Request> = keys
         .iter()
         .map(|key| ops::compute::request(key).unwrap())
         .collect();
     let directories = jobs.ensure(&requests).unwrap();
     let platform_device = platform::Device::new(device).unwrap();
-    let modules: Vec<(compile::Key, Arc<Image>)> = keys
+    let modules: Vec<(builder::Key, Arc<Image>)> = keys
         .into_iter()
         .zip(directories)
         .map(|(key, directory)| {

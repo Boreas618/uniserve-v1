@@ -202,8 +202,8 @@ fn boundary_reclamation_succeeds_on_meta_workers_without_blocking() {
 }
 
 /// The module key `index` names, as a launch entry writes it.
-fn module(index: u8) -> compile::Key {
-    compile::Key::parse(&format!("{index:064x}")).unwrap()
+fn module(index: u8) -> builder::Key {
+    builder::Key::parse(&format!("{index:064x}")).unwrap()
 }
 
 /// A runner's launch table entries: one call of `operator` per module, each reaching it.
@@ -219,7 +219,7 @@ fn entries(modules: &[u8]) -> Keys {
         .collect()
 }
 
-fn keys(modules: &[u8]) -> BTreeSet<compile::Key> {
+fn keys(modules: &[u8]) -> BTreeSet<builder::Key> {
     modules.iter().copied().map(module).collect()
 }
 
@@ -374,8 +374,8 @@ impl crate::runner::Runner for SourceCheckRunner {
 fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
     let old_text = "// existing kernel source";
     let new_text = "// newly added kernel source";
-    let old_digest = compile::digest(old_text.as_bytes());
-    let new_digest = compile::digest(new_text.as_bytes());
+    let old_digest = builder::digest(old_text.as_bytes());
+    let new_digest = builder::digest(new_text.as_bytes());
     service::keep_kernel_source(&old_digest, old_text.as_bytes()).unwrap();
     service::keep_kernel_source(&new_digest, new_text.as_bytes()).unwrap();
 

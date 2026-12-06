@@ -304,7 +304,7 @@ test = [
 requires-dist = [
     { name = "blake3", marker = "extra == 'test'", specifier = ">=1.0" },
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
-    { name = "hlse-kernels", marker = "extra == 'test'", editable = "backends/compile/python/kernels" },
+    { name = "hlse-kernels", marker = "extra == 'test'", editable = "backends/builder/python/kernels" },
     { name = "hlse-media", marker = "extra == 'media'", directory = "backends/media/package" },
     { name = "hlse-testing", marker = "extra == 'test'", editable = "tests/support" },
     { name = "httpx", marker = "extra == 'test'" },
@@ -326,7 +326,7 @@ provides-extras = ["media", "test", "dev", "gpu"]
 [[package]]
 name = "hlse-kernels"
 version = "2.0.0"
-source = { editable = "backends/compile/python/kernels" }
+source = { editable = "backends/builder/python/kernels" }
 
 [[package]]
 name = "hlse-media"

@@ -399,6 +399,10 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
             ErrorKind::Quota,
             "the storage would take its deployment's quota of the GPU past its limit",
         ),
+        Refusal::OutsideExceeded => (
+            ErrorKind::Quota,
+            "the sanitizer's outside-quota reservation on the GPU would exceed its declared limit",
+        ),
         Refusal::DeviceExceeded => (
             ErrorKind::Quota,
             "the storage would take the GPU's usage past its calibrated room",

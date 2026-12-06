@@ -133,6 +133,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Derive",
     "MC_Device",
     "MC_Reclaim",
+    "MC_Outside",
 )
 
 # The modules of `core/src/` the machine needs: the machine and its collections, and
@@ -270,6 +271,7 @@ SimTsReap == TRUE /\ TsReap /\ Same
 SimTsSettle == TRUE /\ TsSettle /\ Same
 SimTsReserve(g, i, b) == TRUE /\ TsReserve(g, {{<<i, b>>}}) /\ Same
 SimCalibrate(g, b) == TRUE /\ Calibrate(g, b) /\ Same
+SimSetOutsideLimit(d, g, b) == OutsideItems # {{}} /\ SetOutsideLimit(d, g, b) /\ Same
 SimStartChunk(t) == TRUE /\ StartChunk(t) /\ Same
 SimEndChunk(t) == TRUE /\ EndChunk(t) /\ Same
 SimTsReport(t) == TRUE /\ TsReport(t) /\ Same
@@ -422,6 +424,10 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
         r"\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : SimTsReserve(g, i, b)",
     ),
     ("Calibrate", r"\E g \in Gpus, b \in DeviceRooms : SimCalibrate(g, b)"),
+    (
+        "SetOutsideLimit",
+        r"\E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SimSetOutsideLimit(d, g, b)",
+    ),
     ("StartChunk", r"\E t \in Tasks : SimStartChunk(t)"),
     ("EndChunk", r"\E t \in Tasks : SimEndChunk(t)"),
     ("TsReport", r"\E t \in Tasks : SimTsReport(t)"),
@@ -1287,6 +1293,13 @@ class Replay:
         return self.take(f"calibrate {self.sym.loc[g]} {b}"), lambda r: [
             ("Done", "Calibrated")
         ]
+
+    def on_set_outside_limit(
+        self, pre: Tla, post: Tla, d: Any, g: Any, b: int
+    ) -> Any:
+        return self.take(
+            f"set_outside_limit {self.sym.dep[d]} {self.sym.loc[g]} {b}"
+        ), lambda r: [("Done", "OutsideLimitSet")]
 
     def on_ts_start(self, pre: Tla, post: Tla) -> Any:
         self.ts.update(

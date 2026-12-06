@@ -267,18 +267,18 @@ impl CudaGraphConfig {
     }
 }
 
-/// The compile cache an engine process compiles and finds its kernels' modules through
-/// (`compile_config`, `backends/compile`): its roots and the bounds of its compile jobs.
+/// The kernel and module builder an engine process compiles and finds its kernels' modules
+/// through (`builder_config`, `backends/builder`): its roots and the bounds of its build jobs.
 ///
 /// Every engine process reads it once, at its start, so a change is a new epoch. The job bounds
-/// are the host's: every process of the host that compiles shares one set of job slots, and each
+/// are the host's: every process of the host that builds shares one set of job slots, and each
 /// job starts only when the host's available memory holds its toolchain's peak beside the
 /// reserve.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CompileConfig {
+#[serde(default, deny_unknown_fields, try_from = "BuilderConfigStated")]
+pub struct BuilderConfig {
     /// Roots searched in this order before the writable root and never written: roots other
-    /// hosts share, or one a release ships prebuilt (`hlse compile`).
+    /// hosts share, or one a release ships prebuilt.
     pub read_only_roots: Vec<PathBuf>,
     /// The root compile jobs publish into; the deployment's own directory of the user's cache
     /// directory (`deployments/<name>/modules`) when unset.
@@ -291,11 +291,18 @@ pub struct CompileConfig {
     pub host_reserve: u64,
     /// The host memory one compile job of each toolchain reserves before it starts.
     pub peak_memory: PeakMemory,
+    /// Wall-clock deadline enforced on each build job and sanitizer module compilation
+    /// (`builder_config.timeout`): five minutes by default.
+    #[serde(with = "values::duration")]
+    pub timeout: Duration,
 }
 
-impl Default for CompileConfig {
-    /// No read-only root, the deployment's writable root, four jobs at once and 8 GiB of the
-    /// host's memory left free.
+/// The default wall-clock timeout of a build job (`builder_config.timeout`): five minutes.
+pub const DEFAULT_BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
+
+impl Default for BuilderConfig {
+    /// No read-only root, the deployment's writable root, four jobs at once, 8 GiB of the
+    /// host's memory left free, and a five-minute job timeout.
     fn default() -> Self {
         Self {
             read_only_roots: Vec::new(),
@@ -303,12 +310,59 @@ impl Default for CompileConfig {
             max_jobs: positive(4),
             host_reserve: 8 << 30,
             peak_memory: PeakMemory::default(),
+            timeout: DEFAULT_BUILDER_TIMEOUT,
         }
     }
 }
 
+/// [`BuilderConfig`] as a deployment states it, before validation.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BuilderConfigStated {
+    read_only_roots: Vec<PathBuf>,
+    writable_root: Option<PathBuf>,
+    max_jobs: NonZeroUsize,
+    #[serde(with = "values::bytes")]
+    host_reserve: u64,
+    peak_memory: PeakMemory,
+    #[serde(with = "values::duration")]
+    timeout: Duration,
+}
+
+impl Default for BuilderConfigStated {
+    fn default() -> Self {
+        let defaults = BuilderConfig::default();
+        Self {
+            read_only_roots: defaults.read_only_roots,
+            writable_root: defaults.writable_root,
+            max_jobs: defaults.max_jobs,
+            host_reserve: defaults.host_reserve,
+            peak_memory: defaults.peak_memory,
+            timeout: defaults.timeout,
+        }
+    }
+}
+
+impl TryFrom<BuilderConfigStated> for BuilderConfig {
+    type Error = String;
+
+    fn try_from(stated: BuilderConfigStated) -> Result<Self, String> {
+        if stated.timeout.is_zero() {
+            return Err("`builder_config.timeout` must be positive".into());
+        }
+        Ok(Self {
+            read_only_roots: stated.read_only_roots,
+            writable_root: stated.writable_root,
+            max_jobs: stated.max_jobs,
+            host_reserve: stated.host_reserve,
+            peak_memory: stated.peak_memory,
+            timeout: stated.timeout,
+        })
+    }
+}
+
 /// The peak host memory of one compile job of each toolchain, in bytes
-/// (`compile_config.peak_memory`): what a job reserves before it starts.
+/// (`builder_config.peak_memory`): what a job reserves before it starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PeakMemory {
@@ -542,19 +596,6 @@ pub struct WorkerConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub join_timeout: Duration,
-    /// Time the engine's resident shadow sandbox is given to compute a generation's probe steps
-    /// once it compiled and loaded the generation's modules (at least ten seconds), before the
-    /// sandbox is replaced and the update abandoned, and time a peer main process waits for the
-    /// generation's modules the scheduler node stages. A change bounds the next preparation
-    /// ([`Tuning`](crate::config::Tuning)).
-    #[serde(with = "values::duration")]
-    #[reload(step)]
-    pub compare_timeout: Duration,
-    /// The bounds the engine's resident shadow sandbox judges a kernel generation by
-    /// (`worker_config.shadow`). A change judges the next preparation
-    /// ([`Tuning`](crate::config::Tuning)).
-    #[reload(fields)]
-    pub shadow: ShadowBounds,
     /// Keep a standby beside every worker group: it maps the group's
     /// retained weights and cache, captures its graphs and parks, and
     /// replaces the group when it fails instead of a relaunch. A group whose
@@ -621,8 +662,6 @@ impl Default for WorkerConfig {
         Self {
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
-            compare_timeout: DEFAULT_COMPARE_TIMEOUT,
-            shadow: ShadowBounds::default(),
             standby: false,
             standby_storage: StandbyStorage::Auto,
             report_period: DEFAULT_REPORT_PERIOD,
@@ -634,137 +673,108 @@ impl Default for WorkerConfig {
     }
 }
 
-/// The bounds the engine's resident shadow sandbox judges a kernel generation's probe steps by
-/// (`worker_config.shadow`), each against the serving generation's on the same steps.
+/// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
 ///
-/// A generation whose largest relative logit difference ([`Self::strict_tolerance`]) lies within
-/// the strict bound passes. One between it and [`Self::logit_ceiling`] passes only when the
-/// distributions the two generations' logits give agree within every distribution bound, every
-/// differing choice is a near tie, and, when a per-operator comparison of its changed functions
-/// ran, no call differs by more than [`Self::operator_tolerance`]. Anything else, or a logit that
-/// is not finite, is refused. Every bound takes effect at the engines' next step.
+/// Five domain-level controls that take effect at the engines' next step (`Tuning`). Internal
+/// sanitizer invariants (`D = 4` teacher-forced decode steps, `0x7FC0_0000` poison fill,
+/// `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) remain engine-internal.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
-#[serde(default, deny_unknown_fields, try_from = "ShadowBoundsStated")]
-pub struct ShadowBounds {
-    /// The largest difference of any probe logit from the serving generation's, over the
-    /// largest serving logit, within which a generation passes outright: the relative tolerance
-    /// `torch.testing.assert_close` holds BF16 results to.
+#[serde(default, deny_unknown_fields, try_from = "SanitizerConfigStated")]
+pub struct SanitizerConfig {
+    /// Whether pre-switch sanitizer verification is enabled (`sanitizer_config.enabled`).
     #[reload(step)]
-    pub strict_tolerance: f64,
-    /// The largest relative logit difference a generation may show at all, past which it is
-    /// refused whatever its distributions: a change of accumulation order that flips one of a
-    /// mixture of experts' routes moves logits on real text by up to about a fifth.
+    pub enabled: bool,
+    /// Maximum wall-clock duration of one sanitizer verification pass (`sanitizer_config.timeout`).
+    #[serde(with = "values::duration")]
     #[reload(step)]
-    pub logit_ceiling: f64,
-    /// The largest Jensen–Shannon divergence, in nats, of any probe row's token distribution from
-    /// the serving generation's.
+    pub timeout: Duration,
+    /// Hard per-GPU device memory limit outside the serving quota (`sanitizer_config.memory_limit`).
+    #[serde(with = "values::bytes")]
     #[reload(step)]
-    pub js_max: f64,
-    /// The largest mean, over the probe rows, of the L1 distance between the two generations'
-    /// token distributions.
+    pub memory_limit: u64,
+    /// Maximum total prompt + decode tokens selected from the leader's `ReplayBuffer`
+    /// (`sanitizer_config.replay_tokens`).
     #[reload(step)]
-    pub l1_mean: f64,
-    /// The largest 95th percentile, over the probe rows, of the change of the serving
-    /// generation's most likely token's log-probability.
+    pub replay_tokens: NonZeroUsize,
+    /// Matched-sample `B/2` self-calibrated JSD gate multiplier (`sanitizer_config.tolerance`,
+    /// default `2.0`).
     #[reload(step)]
-    pub top1_dlogp_p95: f64,
-    /// The largest log-probability gap, in nats and on both sides, between two tokens a differing
-    /// choice picks for it to be a near tie (vLLM's `check_logprobs_close` asks each to be among
-    /// the other side's most likely tokens): a wider gap refuses the generation.
-    #[reload(step)]
-    pub near_tie: f64,
-    /// The largest difference of any call of a changed function, computed by both generations
-    /// on the same inputs, over the reference's largest magnitude.
-    #[reload(step)]
-    pub operator_tolerance: f64,
+    pub tolerance: f64,
 }
 
-impl Default for ShadowBounds {
+/// Default wall-clock duration of one sanitizer verification pass (`sanitizer_config.timeout`).
+pub const DEFAULT_SANITIZER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default per-GPU outside-quota device memory limit (`sanitizer_config.memory_limit`): 2 GiB.
+pub const DEFAULT_SANITIZER_MEMORY_LIMIT: u64 = 2 << 30;
+
+/// Default maximum total tokens selected from `ReplayBuffer` (`sanitizer_config.replay_tokens`).
+pub const DEFAULT_SANITIZER_REPLAY_TOKENS: usize = 8192;
+
+/// Default matched-sample `B/2` self-calibrated JSD multiplier (`sanitizer_config.tolerance`).
+pub const DEFAULT_SANITIZER_TOLERANCE: f64 = 2.0;
+
+impl Default for SanitizerConfig {
     fn default() -> Self {
         Self {
-            strict_tolerance: 1.6e-2,
-            logit_ceiling: 0.25,
-            js_max: 8e-3,
-            l1_mean: 8e-2,
-            top1_dlogp_p95: 0.25,
-            near_tie: 0.5,
-            operator_tolerance: 2e-2,
+            enabled: true,
+            timeout: DEFAULT_SANITIZER_TIMEOUT,
+            memory_limit: DEFAULT_SANITIZER_MEMORY_LIMIT,
+            replay_tokens: positive(DEFAULT_SANITIZER_REPLAY_TOKENS),
+            tolerance: DEFAULT_SANITIZER_TOLERANCE,
         }
     }
 }
 
-/// [`ShadowBounds`] as a deployment states them, before they are checked.
+/// [`SanitizerConfig`] as a deployment states it, before validation.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ShadowBoundsStated {
-    strict_tolerance: f64,
-    logit_ceiling: f64,
-    js_max: f64,
-    l1_mean: f64,
-    top1_dlogp_p95: f64,
-    near_tie: f64,
-    operator_tolerance: f64,
+struct SanitizerConfigStated {
+    enabled: bool,
+    #[serde(with = "values::duration")]
+    timeout: Duration,
+    #[serde(with = "values::bytes")]
+    memory_limit: u64,
+    replay_tokens: NonZeroUsize,
+    tolerance: f64,
 }
 
-impl Default for ShadowBoundsStated {
+impl Default for SanitizerConfigStated {
     fn default() -> Self {
-        let bounds = ShadowBounds::default();
+        let defaults = SanitizerConfig::default();
         Self {
-            strict_tolerance: bounds.strict_tolerance,
-            logit_ceiling: bounds.logit_ceiling,
-            js_max: bounds.js_max,
-            l1_mean: bounds.l1_mean,
-            top1_dlogp_p95: bounds.top1_dlogp_p95,
-            near_tie: bounds.near_tie,
-            operator_tolerance: bounds.operator_tolerance,
+            enabled: defaults.enabled,
+            timeout: defaults.timeout,
+            memory_limit: defaults.memory_limit,
+            replay_tokens: defaults.replay_tokens,
+            tolerance: defaults.tolerance,
         }
     }
 }
 
-impl TryFrom<ShadowBoundsStated> for ShadowBounds {
+impl TryFrom<SanitizerConfigStated> for SanitizerConfig {
     type Error = String;
 
-    /// Bounds every one of which is a finite number zero or more, the strict bound within the
-    /// ceiling.
-    fn try_from(stated: ShadowBoundsStated) -> Result<Self, String> {
-        let bounds = Self {
-            strict_tolerance: stated.strict_tolerance,
-            logit_ceiling: stated.logit_ceiling,
-            js_max: stated.js_max,
-            l1_mean: stated.l1_mean,
-            top1_dlogp_p95: stated.top1_dlogp_p95,
-            near_tie: stated.near_tie,
-            operator_tolerance: stated.operator_tolerance,
-        };
-        for (name, value) in bounds.named() {
-            if !value.is_finite() || value < 0.0 {
-                return Err(format!(
-                    "`worker_config.shadow.{name}` of {value}: a bound is a finite number zero or more"
-                ));
-            }
+    fn try_from(stated: SanitizerConfigStated) -> Result<Self, String> {
+        if stated.timeout.is_zero() {
+            return Err("`sanitizer_config.timeout` must be positive".into());
         }
-        if bounds.strict_tolerance > bounds.logit_ceiling {
+        if stated.memory_limit == 0 {
+            return Err("`sanitizer_config.memory_limit` must be positive".into());
+        }
+        if !stated.tolerance.is_finite() || stated.tolerance <= 0.0 {
             return Err(format!(
-                "`worker_config.shadow.strict_tolerance` of {} lies past `logit_ceiling` of {}",
-                bounds.strict_tolerance, bounds.logit_ceiling
+                "`sanitizer_config.tolerance` of {}: must be a finite positive number",
+                stated.tolerance
             ));
         }
-        Ok(bounds)
-    }
-}
-
-impl ShadowBounds {
-    /// Every bound with its option's name.
-    pub fn named(&self) -> [(&'static str, f64); 7] {
-        [
-            ("strict_tolerance", self.strict_tolerance),
-            ("logit_ceiling", self.logit_ceiling),
-            ("js_max", self.js_max),
-            ("l1_mean", self.l1_mean),
-            ("top1_dlogp_p95", self.top1_dlogp_p95),
-            ("near_tie", self.near_tie),
-            ("operator_tolerance", self.operator_tolerance),
-        ]
+        Ok(Self {
+            enabled: stated.enabled,
+            timeout: stated.timeout,
+            memory_limit: stated.memory_limit,
+            replay_tokens: stated.replay_tokens,
+            tolerance: stated.tolerance,
+        })
     }
 }
 
@@ -793,12 +803,6 @@ pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
 /// longest video, a prefill of the longest prompt) and below what an operator waits before
 /// replacing a stuck group by hand.
 pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
-
-/// How long the resident shadow sandbox's probe steps of a generation may take, when the
-/// deployment states no bound (`worker_config.compare_timeout`): five minutes, far above the
-/// seconds an eager probe suite takes on a loaded device, and short enough that a sandbox that
-/// hangs is replaced within the time an operator waits for an update.
-pub const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long the main processes of a multi-host epoch wait for one another as they start, when the
 /// deployment states no bound (`worker_config.join_timeout`): five minutes, a policy bound above

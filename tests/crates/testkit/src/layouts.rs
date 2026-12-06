@@ -35,15 +35,15 @@ pub fn package() -> proto::config::Package {
                 .expect("the MiniMax-H3 deployment is in the tree");
             // Named by the digest of its source, whose copy the host keeps, as a daemon names a
             // deployment's package: the module the first load builds is kept under the digest.
-            let compile::package::Read {
+            let builder::package::Read {
                 digest,
                 files,
                 kernels,
                 ..
-            } = compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE))
+            } = builder::package::source(&directory, std::path::Path::new(proto::WORKSPACE))
                 .expect("the MiniMax-H3 deployment reads");
-            if !compile::package::copy::held(&digest, &directory).expect("the source copy reads") {
-                compile::package::copy::keep(&digest, files).expect("the source copy is kept");
+            if !builder::package::copy::held(&digest, &directory).expect("the source copy reads") {
+                builder::package::copy::keep(&digest, files).expect("the source copy is kept");
             }
             let package = proto::config::Package {
                 directory: directory.to_string_lossy().into_owned(),

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use compile::{Jobs, Key, Target};
+use builder::{Jobs, Key, Target};
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceId, Stream};
 use tensor::{DType, Tensor};
@@ -46,13 +46,13 @@ impl Kernels {
         let name = DEVICE.name()?;
         let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-device");
-        let cache = compile::Cache::new(Vec::new(), scratch.join("modules"))?;
+        let cache = builder::Cache::new(Vec::new(), scratch.join("modules"))?;
         let jobs = Jobs::new(
             cache,
-            compile::Environment::of(Some(&tree)),
-            &proto::config::CompileConfig {
+            builder::Environment::of(Some(&tree)),
+            &proto::config::BuilderConfig {
                 max_jobs: proto::config::positive(8),
-                ..proto::config::CompileConfig::default()
+                ..proto::config::BuilderConfig::default()
             },
             scratch.join("slots"),
             scratch.join("pins"),

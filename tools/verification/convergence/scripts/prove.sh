@@ -17,7 +17,7 @@ T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 export Z3_MEMORY_MB=${Z3_MEMORY_MB:-8000}
 here=$(cd "$(dirname "$0")/.." && pwd)
-modules=${*:-MemberExecProof RevisionsProof ActionProperties FoldLemmas UpdaterTypeInvariant ConvergenceTypeInvariant StreamInvariant RollbackInvariant RouteInvariant RoutedStartedProof}
+modules=${*:-MemberExecProof SanitizerProof RevisionsProof ActionProperties FoldLemmas UpdaterTypeInvariant ConvergenceTypeInvariant StreamInvariant RollbackInvariant RouteInvariant RoutedStartedProof}
 cd "$here/proof"
 status=0
 for module in $modules; do

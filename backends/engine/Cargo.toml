@@ -31,7 +31,7 @@ bytemuck.workspace = true
 clap.workspace = true
 # The compile cache the modules a profile run names are compiled through, and the built-in kernel
 # package every generation's registry starts from.
-compile.workspace = true
+builder.workspace = true
 crossbeam-channel.workspace = true
 # A shadow comparison reads 16-bit floating elements as the tensor library does.
 half.workspace = true

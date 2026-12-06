@@ -319,7 +319,7 @@ pub(crate) fn predecessor_serving(
     let builtins = config.builtins.clone().unwrap_or_default();
     let abi_identity = match abi_identity {
         Some(id) if !id.is_empty() => id.to_owned(),
-        _ if served_build.is_none_or(|b| b.is_empty() || b == compile::sysroot::engine_build()) => {
+        _ if served_build.is_none_or(|b| b.is_empty() || b == builder::sysroot::engine_build()) => {
             hlse::abi::IDENTITY.to_owned()
         }
         _ => String::new(),
@@ -618,11 +618,11 @@ impl Leader {
     }
 
     /// Whether the serving epoch's engines run another build than the engines this daemon's
-    /// image starts (`compile::sysroot::engine_build`).
+    /// image starts (`builder::sysroot::engine_build`).
     pub(crate) fn runs_other_build(&self) -> bool {
         self.epochs
             .serving()
-            .is_some_and(|(_, record)| record.config.executable != compile::sysroot::engine_build())
+            .is_some_and(|(_, record)| record.config.executable != builder::sysroot::engine_build())
     }
 
     /// The per-replica path of a change that starts no update.
@@ -946,6 +946,16 @@ impl Leader {
             return Err(UpdateError::NoEngine);
         }
         let group = crate::engine::control::ENGINE_GROUP.to_owned();
+        // Always snapshot any available real `ReplayBuffer` batches even when `program == true`,
+        // because an `ApplyProgram` whose WASM modules alter GPU computation (`computes_alike ==
+        // false`) escalates directly into `Prepare` and runs the pre-switch `Sanitizer`. For
+        // pure-program candidates (`program == true`) do not block waiting on an idle buffer;
+        // explicit generation updates (`program == false`) wait up to `timeout` for real traffic.
+        let replay_batches = if sanitizer_uses_replay(&next.engine) {
+            self.snapshot_replay_batches(&next.engine, !program).await?
+        } else {
+            Vec::new()
+        };
         let update = if program {
             // The parked standbys install the program once the update committed, as the
             // replicas' engines took it.
@@ -967,8 +977,10 @@ impl Leader {
                 standbys,
                 options.trial,
             )
+            .with_replay_batches(replay_batches)
         } else {
             Update::generation(number, next.clone(), serving, group, nodes, options.trial)
+                .with_replay_batches(replay_batches)
         };
         let report = self.updates.apply(update)?;
         self.replicas.retain_observer_span(observe_span(options));
@@ -1162,17 +1174,15 @@ impl Leader {
         };
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
 
-        // Each moved serving engine ends its shadow sandbox before any target starts, and answers
-        // once the sandbox's processes exited. Every path out of the update but its commit, whose
-        // predecessors exit, releases the holds again (`follow_epoch`, or the holds' drop on a
-        // return before the update is applied).
-        let shadows = ShadowHolds::hold(
-            moved
-                .iter()
-                .filter_map(|index| replicas.get(*index)?.client())
-                .collect(),
-        )
-        .await?;
+        // Capture real `ReplayBuffer` batches once so `core::updater`'s `Output::HoldSanitizer`
+        // effects (`Leader::spawn_sanitizer_holder`) hold every moved serving world's sanitizer
+        // paused and publish Gen 0 `GoldenRef` before any target engine spawns, and release each
+        // surviving held sanitizer on abandon or rollback.
+        let epoch_replay = if sanitizer_uses_replay(&engine) {
+            self.snapshot_replay_batches(&engine, false).await?
+        } else {
+            Vec::new()
+        };
 
         let mut launches = Vec::new();
         let mut targets = Vec::with_capacity(worlds.len());
@@ -1325,7 +1335,8 @@ impl Leader {
                 bystanders,
             },
             options.trial,
-        );
+        )
+        .with_replay_batches(epoch_replay);
         let report = match self.updates.apply(update) {
             Ok(report) => report,
             Err(error) => {
@@ -1357,7 +1368,6 @@ impl Leader {
             epoch: target_epoch,
             keep: options.in_flight == InFlight::Keep,
             raised_fractions,
-            held_shadows: shadows.keep(),
         };
         let (registry, first, updater, kept) = (
             Arc::clone(&self.replicas),
@@ -1393,66 +1403,128 @@ impl Leader {
     }
 }
 
+impl Leader {
+    /// Snapshots real captured serving batches from [`Self::replay_buffer`] for `Sanitizer`
+    /// verification. When `wait_if_empty` is true (generation update on a real GPU deployment),
+    /// waits up to `engine.sanitizer.timeout` for real traffic rather than synthesizing a
+    /// fallback batch.
+    async fn snapshot_replay_batches(
+        &self,
+        engine: &EngineConfig,
+        wait_if_empty: bool,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let filter = proto::replay::ReplayFilter {
+            max_total_tokens: engine.sanitizer.replay_tokens.get(),
+            max_row_tokens: Some(engine.model.max_model_len as usize),
+            max_batches: 4,
+            exclude_multimodal: true,
+        };
+        let buffer = Arc::clone(self.replay_buffer());
+        let mut batches = buffer.snapshot(&filter);
+        if batches.is_empty() && wait_if_empty {
+            let timeout = engine.sanitizer.timeout;
+            let wait_buf = Arc::clone(&buffer);
+            let arrived = tokio::task::spawn_blocking(move || wait_buf.wait_non_empty(timeout))
+                .await
+                .unwrap_or(false);
+            if arrived {
+                batches = buffer.snapshot(&filter);
+            }
+            if batches.is_empty() {
+                return Err(UpdateError::Failed(anyhow::anyhow!(
+                    "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \
+                     (send a real warmup request before triggering an idle update)",
+                    timeout.as_secs()
+                )));
+            }
+        }
+        if batches.is_empty() {
+            return Ok(Vec::new());
+        }
+        service::msgpack::encode(&batches).map_err(|error| {
+            UpdateError::Failed(anyhow::anyhow!("encoding ReplayBuffer batches: {error}"))
+        })
+    }
+}
+
+/// Whether `engine` runs a real-GPU token sanitizer that consumes `ReplayBuffer` batches.
+fn sanitizer_uses_replay(engine: &EngineConfig) -> bool {
+    engine.sanitizer.enabled
+        && engine.load.format != "dummy"
+        && engine.device.device == proto::config::DeviceKind::Cuda
+        && !engine.parallel.worker_groups.is_empty()
+}
+
 mod follow;
 mod placement;
-/// The serving engines whose shadow sandboxes an epoch update holds ended while it prepares
-/// (`EngineOp::HoldShadow`), so its targets start in the device memory the sandboxes held.
-/// Dropped while it still holds engines (the update returned before it was applied), it releases
-/// each hold on a task of its own; an applied update takes the engines ([`Self::keep`]), and its
-/// follower releases them when the update ends with them serving on.
-struct ShadowHolds {
-    engines: Vec<Arc<EngineClient>>,
-}
 
-impl ShadowHolds {
-    /// Holds the sandbox of each of `engines` ended, every hold answered once that engine's
-    /// sandbox exited.
-    ///
-    /// # Errors
-    ///
-    /// An engine that does not answer its hold: the update fails, as its targets would start
-    /// beside a sandbox whose device memory it cannot count on, and every hold is released.
-    async fn hold(engines: Vec<Arc<EngineClient>>) -> Result<Self, UpdateError> {
-        let holds = Self { engines };
-        let answers = futures::future::join_all(
-            holds
-                .engines
-                .iter()
-                .map(|engine| engine.operate(EngineOp::HoldShadow { held: true })),
-        )
-        .await;
-        if let Some(reason) = answers.into_iter().find_map(Result::err) {
-            return Err(UpdateError::Failed(anyhow::anyhow!(
-                "a serving engine did not end its shadow sandbox before the update's targets \
-                 start: {reason}"
-            )));
-        }
-        Ok(holds)
-    }
-
-    /// The engines held, which the update's follower releases ([`release_shadow`]).
-    fn keep(mut self) -> Vec<Arc<EngineClient>> {
-        std::mem::take(&mut self.engines)
-    }
-}
-
-impl Drop for ShadowHolds {
-    fn drop(&mut self) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        for engine in self.engines.drain(..) {
-            runtime.spawn(async move { release_shadow(&engine).await });
-        }
-    }
-}
-
-/// Releases the hold of `engine`'s shadow sandbox, which the engine then starts again: the update
-/// that held it ended with the engine serving on. An engine that does not answer serves on
-/// without a sandbox until its next start.
-pub(super) async fn release_shadow(engine: &EngineClient) {
-    if let Err(error) = engine.operate(EngineOp::HoldShadow { held: false }).await {
-        warn!(%error, "a serving engine did not start its shadow sandbox again");
+impl Leader {
+    /// Carries out every `Output::HoldSanitizer` effect the core [`crate::updates::Updater`]
+    /// asks for: invokes `EngineOp::HoldSanitizer` on the serving world's engine and reports the
+    /// result by consuming the linear [`hlse_core::updater::HoldSanitizer`] token.
+    pub(crate) fn spawn_sanitizer_holder(
+        self: &Arc<Self>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) {
+        let weak = Arc::downgrade(self);
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(leader) = weak.upgrade() else {
+                    return;
+                };
+                let asks = leader.updates.hold_sanitizers();
+                if asks.is_empty() {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = leader.updates.hold_sanitizer_wanted() => {}
+                    }
+                    continue;
+                }
+                for (hold, replay_batches) in asks {
+                    let leader = Arc::clone(&leader);
+                    tokio::spawn(async move {
+                        let launch = hold.launch();
+                        let held = hold.held();
+                        let client = leader.replicas.list().into_iter().find_map(|replica| {
+                            let client = replica.client()?;
+                            holds(&client, launch).then_some(client)
+                        });
+                        let result: Result<(), String> = match client {
+                            Some(engine) => engine
+                                .operate(EngineOp::HoldSanitizer {
+                                    held,
+                                    replay_batches,
+                                })
+                                .await
+                                .map(|_| ()),
+                            None if !held => Ok(()),
+                            None => Err(format!(
+                                "serving engine launch {launch} has no active control client"
+                            )),
+                        };
+                        match result {
+                            Ok(()) => leader.updates.done(|now_ns| hold.done(now_ns)),
+                            Err(error) => {
+                                if !held {
+                                    warn!(
+                                        launch,
+                                        %error,
+                                        "a serving engine did not release its sanitizer hold"
+                                    );
+                                }
+                                let reason = format!(
+                                    "serving engine launch {launch} did not {} its sanitizer: \
+                                     {error}",
+                                    if held { "hold" } else { "release" }
+                                );
+                                leader.updates.done(|now_ns| hold.failed(reason, now_ns));
+                            }
+                        }
+                    });
+                }
+            }
+        });
     }
 }
 

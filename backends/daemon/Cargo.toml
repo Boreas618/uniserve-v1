@@ -17,8 +17,8 @@ bytes.workspace = true
 # its children from, as the `hlse` executable does.
 clap.workspace = true
 # The source a deployment's module is built from, its digest and this host's copy of it
-# (`compile::package`), and the seals of revisions (`compile::seal`).
-compile.workspace = true
+# (`builder::package`), and the seals of revisions (`builder::seal`).
+builder.workspace = true
 futures.workspace = true
 humantime.workspace = true
 libc.workspace = true
@@ -46,8 +46,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 # The tests read packages as a daemon of a development build does: with the checkout they are
-# compiled in as the sysroot (`compile::sysroot`), whose built-in packages they are served with.
-compile = { workspace = true, features = ["live-source"] }
+# compiled in as the sysroot (`builder::sysroot`), whose built-in packages they are served with.
+builder = { workspace = true, features = ["live-source"] }
 # The checkpoint resolution service `hlse-download` runs, which the leader's resolution tests
 # resolve through over a socketpair, as the leader does through the child.
 download.workspace = true

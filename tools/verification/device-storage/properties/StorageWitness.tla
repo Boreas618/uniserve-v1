@@ -53,4 +53,7 @@ NoBatchAllocated == ~\E s1, s2 \in Storages :
                         /\ sto[s1].on /\ sto[s1].st = "allocated"
                         /\ sto[s2].on /\ sto[s2].st = "allocated"
                         /\ sto[s1].holder = sto[s2].holder /\ sto[s1].loc = sto[s2].loc
+\* A deployment's outside-quota worker usage reaches its stated outside cap.
+NoFullOutside == \A d \in Deployments, g \in Gpus :
+                     outsideLimits[<<d, g>>] > 0 => OutsideUsage(d, g) < outsideLimits[<<d, g>>]
 =============================================================================

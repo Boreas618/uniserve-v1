@@ -1,0 +1,1602 @@
+//! Behavioral tests for the colocated `Sanitizer`, `PoisonPool` (`0x7FC0_0000`), matched-sample
+//! `B/2 + B/2` self-calibrated `NumericGate`, exact outside-quota memory ledger, colocated jitter
+//! `SanitizerPacer`, and on-demand orderly teardown protocol.
+
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use proto::config::GraphOptions;
+use proto::request::StandbyStorage;
+use tensor::DType;
+
+use crate::memory::context::{ContextLayout, StateField};
+use crate::memory::pool::CacheLayout;
+
+use super::group::{Leader, Lost, Member, Peers};
+use super::numeric_gate::{
+    CATASTROPHIC_JS_CAP, DEFAULT_TOLERANCE, EPS_MIN_NATS, GateMetrics, SanitizerSettings, Verdict,
+    evaluate_gate, row_jsd,
+};
+use super::poison::{
+    POISON_BYTES, POISON_WORD, PoisonTampering, build_poison_layout, verify_poison_slice,
+};
+use super::progress::Progress;
+use super::published::Identity;
+use super::replay::{
+    CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind, ReplayPlan,
+    ReplayRing, ReplayRow, ReplayShape, ReplaySource, StepOutputs, candidate_buckets,
+    select_fitting_batch, shrink_row_counts,
+};
+use super::worker::{ReplaySide, run_calibrated_verification, run_lazy_calibrated_verification};
+use super::*;
+
+fn test_shape(decode_rows: u32) -> ReplayShape {
+    ReplayShape {
+        max_model_len: 512,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("decode"),
+        decode_rows,
+        drafts: 0,
+        max_prefill_chunk: 64,
+        vocabulary: 16,
+    }
+}
+
+fn sample_row(
+    id: u64,
+    prefix: &[u32],
+    step: &[u32],
+    followup: &[u32],
+    kind: ReplayKind,
+) -> ReplayRow {
+    ReplayRow {
+        request_id: id,
+        prefix_tokens: prefix.to_vec(),
+        step_tokens: step.to_vec(),
+        followup_tokens: followup.to_vec(),
+        seed: None,
+        kind,
+        has_multimodal: false,
+    }
+}
+
+fn sample_multi_row_batch(seq: u64, count: usize) -> ReplayBatch {
+    let rows = (0..count)
+        .map(|i| {
+            let base = (i as u32 % 5) + 1;
+            sample_row(
+                i as u64 + 1,
+                &[base, base + 1, base + 2, base + 3, base + 4, base + 5],
+                &[base + 6],
+                &[base + 7, base + 8],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    ReplayBatch { seq, rows }
+}
+
+fn test_cache_layout(positions: u32, layers: u32) -> CacheLayout {
+    let fields = vec![
+        StateField {
+            name: "keys".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 64],
+        },
+        StateField {
+            name: "values".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 64],
+        },
+    ];
+    let ctx = ContextLayout::appended_planes("kv", (0, 0), layers, fields);
+    CacheLayout::new(&[ctx], positions, DType::BF16).unwrap()
+}
+
+fn default_graph_options() -> GraphOptions {
+    testkit::serving::launch().engine_config.graph_options()
+}
+
+/// Deterministic host-side model simulator implementing [`ReplaySide`] with configurable:
+/// - batch-size FP jitter (`batch_jitter`: realistic GEMM tiling perturbation between `B` and `B/2`)
+/// - additive logit drift (`drift_logit`: models incremental kernel drift or fusion differences)
+/// - cross-row contamination (`cross_talk`: mixes logits across slots when `B >= 2`)
+/// - bystander poison tampering (`oob_tamper`: overwrites a byte in a `0x7FC0_0000` guard range)
+/// - uninitialized poison read (`read_poison_nan`: injects `f32::from_bits(POISON_WORD)` into logits)
+#[derive(Clone)]
+struct SimulatedModel {
+    vocab: usize,
+    batch_jitter: f32,
+    drift_logit: f32,
+    cross_talk: f32,
+    oob_tamper: bool,
+    read_poison_nan: bool,
+    histories: BTreeMap<u32, Vec<u32>>,
+    next: BTreeMap<u32, Vec<u32>>,
+    bystander_buf: Vec<u8>,
+}
+
+impl SimulatedModel {
+    fn new(vocab: usize) -> Self {
+        Self {
+            vocab,
+            batch_jitter: 0.0,
+            drift_logit: 0.0,
+            cross_talk: 0.0,
+            oob_tamper: false,
+            read_poison_nan: false,
+            histories: BTreeMap::new(),
+            next: BTreeMap::new(),
+            bystander_buf: Vec::new(),
+        }
+    }
+
+    fn row_logits(&self, history: &[u32], batch_rows: usize, peer_sum: Option<u32>) -> Vec<f32> {
+        let sum: u32 = history.iter().copied().sum();
+        let fav = (sum as usize + 1) % self.vocab;
+        let alt = (fav + 3) % self.vocab;
+        let mut logits = vec![0.0_f32; self.vocab];
+        for (v, out) in logits.iter_mut().enumerate() {
+            let phase = ((sum as usize + v * 7) % 13) as f32 * 0.05;
+            *out = phase;
+        }
+        logits[fav] = 4.0;
+        logits[alt] = 2.0;
+
+        // Realistic tiny batch-size FP perturbation proportional to `batch_rows`.
+        if self.batch_jitter != 0.0 {
+            let delta = self.batch_jitter * (batch_rows as f32);
+            logits[fav] += delta;
+            logits[alt] -= delta;
+        }
+
+        // Systematic candidate drift.
+        if self.drift_logit != 0.0 {
+            logits[fav] -= self.drift_logit;
+            logits[alt] += self.drift_logit;
+        }
+
+        // Batch cross-talk: leaks another slot's token sum into this row's logits.
+        if self.cross_talk != 0.0
+            && let Some(peer) = peer_sum
+        {
+            let leak_idx = (peer as usize + 5) % self.vocab;
+            logits[leak_idx] += self.cross_talk;
+        }
+
+        // Uninitialized memory read from a `0x7FC0_0000` poisoned page.
+        if self.read_poison_nan {
+            logits[0] = f32::from_bits(POISON_WORD);
+        }
+
+        logits
+    }
+}
+
+impl ReplaySide for SimulatedModel {
+    fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+        self.histories.clear();
+        self.next.clear();
+        // Fill bystander guard slice with `POISON_WORD` (`0x7FC0_0000`), never zero-fill.
+        self.bystander_buf = POISON_BYTES.repeat(64);
+        Ok(())
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        let bucket = &plan.buckets[step.bucket];
+        let is_decode = bucket.is_decode();
+        let batch_rows = step.columns.slots.len();
+
+        let mut step_histories: Vec<(u32, Vec<u32>)> = Vec::with_capacity(batch_rows);
+        if is_decode {
+            for &slot_i32 in &step.columns.slots {
+                let slot = slot_i32 as u32;
+                let tok = self
+                    .next
+                    .get(&slot)
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0);
+                let hist = self.histories.entry(slot).or_default();
+                hist.push(tok);
+                step_histories.push((slot, hist.clone()));
+            }
+        } else {
+            let offsets = &step.columns.rows.query_offsets;
+            for (row_idx, &slot_i32) in step.columns.slots.iter().enumerate() {
+                let slot = slot_i32 as u32;
+                let lo = offsets[row_idx] as usize;
+                let hi = offsets[row_idx + 1] as usize;
+                let hist = self.histories.entry(slot).or_default();
+                for &tok in &step.columns.input_ids[lo..hi] {
+                    if tok >= 0 {
+                        hist.push(tok as u32);
+                    }
+                }
+                step_histories.push((slot, hist.clone()));
+            }
+        }
+
+        // Simulate an OOB kernel 4-byte zero write (`0.0_f32`) into a word-aligned offset of a
+        // `0x7FC0_0000` bystander guard page (`[0x00, 0x00, 0xC0, 0x7F]` -> `[0x00, 0x00, 0x00, 0x00]`).
+        if self.oob_tamper && step.scored && self.bystander_buf.len() >= 20 {
+            self.bystander_buf[16..20].copy_from_slice(&0.0_f32.to_le_bytes());
+        }
+
+        let mut chosen = Vec::with_capacity(step_histories.len());
+        let mut logits = Vec::new();
+        for (i, (slot, hist)) in step_histories.iter().enumerate() {
+            let peer_sum = if step_histories.len() >= 2 {
+                let peer_idx = (i + 1) % step_histories.len();
+                Some(step_histories[peer_idx].1.iter().copied().sum())
+            } else {
+                None
+            };
+            let row = self.row_logits(hist, batch_rows, peer_sum);
+            let best = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx as u32);
+            chosen.push(best);
+            self.next.insert(*slot, vec![best]);
+            if step.scored {
+                logits.extend_from_slice(&row);
+            }
+        }
+
+        Ok(Some(StepOutputs {
+            rows: chosen.len(),
+            chosen,
+            logits,
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: step.scored,
+        }))
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        self.next.insert(slot, futures.to_vec());
+        Ok(())
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        Ok(verify_poison_slice(
+            4096,
+            &self.bystander_buf,
+            "bystander_guard_0",
+        ))
+    }
+}
+
+// =========================================================================
+// 1. ReplayBuffer & Real-Traffic Plan Construction
+// =========================================================================
+
+#[test]
+fn empty_replay_ring_waits_for_real_traffic_and_never_synthesizes() {
+    let ring = Arc::new(ReplayRing::new(1024 * 1024));
+    let filter = ReplayFilter::default();
+
+    // Waiting on an empty ring times out cleanly rather than fabricating synthetic tokens.
+    let err = ring
+        .snapshot_or_wait(&filter, Duration::from_millis(40))
+        .expect_err("empty replay ring must not synthesize fallback tokens");
+    assert!(
+        err.to_string().contains("waiting for a real request"),
+        "unexpected error: {err:#}"
+    );
+
+    // Once real traffic arrives on another thread, the waiting sanitizer wakes up and receives it.
+    let producer = Arc::clone(&ring);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        producer.record_batch(sample_multi_row_batch(0, 2).rows)
+    });
+    let batches = ring
+        .snapshot_or_wait(&filter, Duration::from_secs(2))
+        .expect("sanitizer should wake when real traffic arrives");
+    let seq = handle.join().unwrap().expect("recorded batch seq");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].seq, seq);
+    assert_eq!(batches[0].rows.len(), 2);
+}
+
+#[test]
+fn replay_ring_filters_multimodal_prefers_multi_row_and_evicts_by_bytes() {
+    let ring = ReplayRing::new(4096);
+
+    // Record a multimodal row: must be excluded by default filter.
+    let mut mm_row = sample_row(1, &[1, 2, 3], &[4], &[], ReplayKind::Prefill);
+    mm_row.has_multimodal = true;
+    ring.record_batch(vec![mm_row]);
+
+    let default_filter = ReplayFilter::default();
+    assert!(
+        ring.snapshot(&default_filter).is_empty(),
+        "multimodal batch must be excluded when exclude_multimodal=true"
+    );
+
+    // Record a single-row batch, then a multi-row batch: multi-row must be preferred first.
+    let s1 = ring
+        .record_batch(vec![sample_row(2, &[1, 2], &[3], &[], ReplayKind::Decode)])
+        .unwrap();
+    let s2 = ring
+        .record_batch(sample_multi_row_batch(0, 3).rows)
+        .unwrap();
+    let snap = ring.snapshot(&ReplayFilter {
+        max_total_tokens: 1024,
+        max_row_tokens: Some(64),
+        max_batches: 4,
+        exclude_multimodal: true,
+    });
+    assert_eq!(snap.len(), 2);
+    assert_eq!(
+        snap[0].seq, s2,
+        "multi-row batch should be preferred for B/2 calibration"
+    );
+    assert_eq!(snap[1].seq, s1);
+
+    // FIFO host-RAM eviction keeps `host_bytes <= max_bytes`.
+    for i in 0..32 {
+        ring.record_batch(vec![sample_row(
+            100 + i,
+            &vec![1_u32; 64],
+            &[2],
+            &[],
+            ReplayKind::Prefill,
+        )]);
+    }
+    assert!(ring.host_bytes() <= 4096);
+}
+
+#[test]
+fn calibrated_plan_multi_row_and_single_row_warmup() {
+    let shape = test_shape(8);
+
+    // Multi-row B = 4: full plan has 1 captured decode + D = 4 follow-up decodes (5 scored steps),
+    // and two matched halves (2 rows + 2 rows).
+    let batch = sample_multi_row_batch(7, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build B=4 calibrated plan");
+    assert_eq!(plan.full.slots, 4);
+    assert_eq!(plan.halves.len(), 2);
+    assert_eq!(plan.halves[0].active_slots, vec![1, 2]);
+    assert_eq!(plan.halves[1].active_slots, vec![3, 4]);
+    assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
+
+    // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
+    let (all, max_slots) = candidate_buckets(&[batch], &shape, 16).unwrap();
+    assert_eq!(max_slots, 4);
+    for bucket in &plan.all_buckets {
+        assert!(all.contains(bucket));
+    }
+
+    // Single-row B = 1 warmup: splits real prefill tokens T/2 + T/2 without synthetic fallback.
+    let warmup = ReplayBatch {
+        seq: 8,
+        rows: vec![sample_row(
+            42,
+            &[1, 2, 3, 4],
+            &[5, 6, 7, 8],
+            &[],
+            ReplayKind::Prefill,
+        )],
+    };
+    let single_plan = CalibratedPlan::build(&warmup, &shape, 16).expect("build B=1 plan");
+    assert_eq!(single_plan.full.slots, 1);
+    assert_eq!(single_plan.halves.len(), 1);
+    assert_eq!(
+        single_plan.full.scored_step_count(),
+        1 + FOLLOWUP_DECODE_STEPS
+    );
+    // Split prefill emits at least 2 prefill chunks for the 8-token prompt.
+    let half_prefills = single_plan.halves[0]
+        .steps
+        .iter()
+        .filter(|s| !single_plan.halves[0].buckets[s.bucket].is_decode())
+        .count();
+    assert!(
+        half_prefills >= 2,
+        "B=1 self-calibration must split real prefill into >=2 chunks"
+    );
+}
+
+// =========================================================================
+// 2. PoisonPool (`0x7FC0_0000`) & OOB / Uninitialized-Read Hard Gates
+// =========================================================================
+
+#[test]
+fn poison_word_is_quiet_nan_never_zero_and_layout_guards_every_active_block() {
+    assert_eq!(POISON_WORD, 0x7FC0_0000);
+    assert!(f32::from_bits(POISON_WORD).is_nan());
+    assert_ne!(POISON_WORD, 0);
+
+    let layout = test_cache_layout(16, 2);
+    let placed = build_poison_layout(&layout, &[2, 2], None);
+    assert!(!placed.active_ranges.is_empty());
+    assert!(!placed.bystander_ranges.is_empty());
+
+    // Active ranges and bystander ranges must be strictly disjoint.
+    for active in &placed.active_ranges {
+        for (_, guard) in &placed.bystander_ranges {
+            let a_end = active.offset + active.bytes;
+            let g_end = guard.offset + guard.bytes;
+            assert!(
+                a_end <= guard.offset || g_end <= active.offset,
+                "active [{}, {a_end}) overlaps guard [{}, {g_end})",
+                active.offset,
+                guard.offset
+            );
+        }
+    }
+
+    // Compact mode falls back cleanly when arena budget is tight while preserving leading/trailing
+    // bystander guards.
+    let compact = build_poison_layout(&layout, &[2, 2], Some(placed.total_bytes - 1));
+    assert!(!compact.bystander_ranges.is_empty());
+    assert!(compact.total_bytes <= placed.total_bytes);
+}
+
+#[test]
+fn oob_write_to_bystander_poison_block_is_refused_with_exact_offset() {
+    let shape = test_shape(8);
+    let batch = sample_multi_row_batch(1, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.002;
+
+    // Candidate has bit-identical logits to GoldenRef, EXCEPT it writes 1 byte (`0x00`) OOB into
+    // a `0x7FC0_0000` bystander guard block.
+    let mut candidate = golden.clone();
+    candidate.oob_tamper = true;
+
+    let (metrics, verdict) =
+        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    assert!(metrics.d_max < 1e-12);
+    assert_eq!(metrics.poison_tampered_bytes, 2);
+    let tampering = metrics
+        .poison_tampering
+        .as_ref()
+        .expect("poison tampering details must be recorded");
+    assert_eq!(tampering.first_offset, 4096 + 16);
+    assert_eq!(tampering.expected, POISON_WORD);
+    assert_eq!(tampering.actual, 0);
+    assert!(
+        matches!(verdict, Verdict::Refused(ref reason) if reason.contains("poison pool")),
+        "expected poison pool refusal, got {verdict:?}"
+    );
+}
+
+#[test]
+fn uninitialized_poison_nan_read_is_refused_by_finite_logits_gate() {
+    let shape = test_shape(8);
+    let batch = sample_multi_row_batch(2, 2);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    let mut golden = SimulatedModel::new(16);
+    let mut candidate = SimulatedModel::new(16);
+    candidate.read_poison_nan = true;
+
+    let (metrics, verdict) =
+        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    assert!(metrics.non_finite_rows > 0);
+    assert!(
+        matches!(verdict, Verdict::Refused(ref reason) if reason.contains("non-finite")),
+        "expected non-finite refusal, got {verdict:?}"
+    );
+}
+
+// =========================================================================
+// 3. Matched-Sample B/2 Self-Calibrated NumericGate
+// =========================================================================
+
+#[test]
+fn batch_cross_talk_is_caught_by_self_calibrated_numeric_gate() {
+    let shape = test_shape(8);
+    let batch = sample_multi_row_batch(3, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    // Realistic small batch-size FP jitter on GoldenRef.
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.005;
+
+    // Candidate introduces subtle cross-row state/logit contamination across batch rows.
+    let mut candidate = golden.clone();
+    candidate.cross_talk = 0.8;
+
+    let (metrics, verdict) =
+        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    assert!(metrics.eps_nat_max > 0.0);
+    assert!(metrics.d_max > metrics.max_bound);
+    assert!(
+        matches!(verdict, Verdict::Refused(ref reason) if reason.contains("d_max")),
+        "batch cross-talk must be refused, got {verdict:?} (metrics={metrics:?})"
+    );
+}
+
+#[test]
+fn ten_generation_cumulative_drift_is_caught_against_pinned_gen0() {
+    let shape = test_shape(8);
+    let batch = sample_multi_row_batch(4, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    // Gen 0 GoldenRef stays permanently pinned (never overwritten when gen 1..k commit).
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.005;
+
+    let mut first_refused_gen: Option<usize> = None;
+    for generation in 1..=10 {
+        // Each generation adds a small incremental drift (+0.045 logit shift per generation).
+        let mut candidate = golden.clone();
+        candidate.drift_logit = 0.045 * (generation as f32);
+
+        let (metrics, verdict) =
+            run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
+                .unwrap();
+
+        if matches!(verdict, Verdict::Refused(_)) {
+            first_refused_gen = Some(generation);
+            assert!(
+                metrics.d_max > metrics.max_bound || metrics.d_mean > metrics.mean_bound,
+                "refusal at gen {generation} must be due to numeric gate breach"
+            );
+            break;
+        }
+    }
+
+    assert!(
+        first_refused_gen.is_some(),
+        "10 generations of cumulative drift MUST be refused against pinned Gen 0 GoldenRef"
+    );
+    // Gen 1 alone should have been small enough to pass while cumulative drift by <= 10 fails.
+    assert!(
+        first_refused_gen.unwrap() > 1,
+        "test setup expects incremental drift to start small and accumulate across generations"
+    );
+}
+
+#[test]
+fn order_and_fusion_equivalence_passes_within_self_calibrated_bound() {
+    let shape = test_shape(8);
+    let batch = sample_multi_row_batch(5, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    // GoldenRef exhibits small natural FP / MoE-routing sensitivity between full B and B/2.
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.02;
+
+    // Candidate represents an algebraic/operator fusion (e.g., Qwen3.6 `route_lin`) with slight
+    // FP rounding difference well inside `2.0 * max(eps_nat, 1e-4)` — admitted without requiring
+    // per-operator intermediate matching.
+    let mut candidate = golden.clone();
+    candidate.drift_logit = 0.015;
+
+    let (metrics, verdict) =
+        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    assert!(
+        metrics.d_max > 0.0,
+        "fusion perturbation should be non-zero"
+    );
+    assert!(metrics.d_max <= metrics.max_bound);
+    assert!(metrics.d_mean <= metrics.mean_bound);
+    assert_eq!(verdict, Verdict::Admitted);
+}
+
+#[test]
+fn catastrophic_cap_refuses_even_when_eps_nat_is_large() {
+    let metrics = GateMetrics {
+        eps_nat_max: 0.20,
+        eps_nat_mean: 0.20,
+        d_max: 0.26,
+        d_mean: 0.10,
+        max_bound: (DEFAULT_TOLERANCE * 0.20_f64.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP),
+        mean_bound: (DEFAULT_TOLERANCE * 0.20_f64.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP),
+        rows: 16,
+        ..GateMetrics::default()
+    };
+    let verdict = evaluate_gate(&metrics, DEFAULT_TOLERANCE);
+    assert!(
+        matches!(verdict, Verdict::Refused(ref reason) if reason.contains("d_max")),
+        "catastrophic 0.25 cap must refuse d_max=0.26 even when eps_nat=0.20; got {verdict:?}"
+    );
+}
+
+#[test]
+fn row_jsd_properties_and_settings_validation() {
+    let p = [3.0_f32, 1.0, 0.0, -1.0];
+    assert!(row_jsd(&p, &p).unwrap().js < 1e-12);
+    let q = [-1.0_f32, 0.0, 1.0, 3.0];
+    let cmp = row_jsd(&p, &q).unwrap();
+    assert!(cmp.js > 0.0 && cmp.js <= std::f64::consts::LN_2 + 1e-6);
+    assert!(row_jsd(&p, &[f32::NAN, 0.0, 0.0, 0.0]).is_none());
+
+    let defaults = SanitizerSettings::default();
+    assert!(defaults.enabled);
+    assert_eq!(defaults.timeout, Duration::from_secs(300));
+    assert_eq!(defaults.memory_limit, 2 * 1024 * 1024 * 1024);
+    assert_eq!(defaults.replay_tokens, 8192);
+    assert!((defaults.tolerance - 2.0).abs() < 1e-12);
+    defaults.validate().unwrap();
+
+    let mut bad = defaults.clone();
+    bad.tolerance = 0.0;
+    assert!(bad.validate().is_err());
+
+    let mut bad_nan = defaults.clone();
+    bad_nan.tolerance = f64::NAN;
+    assert!(bad_nan.validate().is_err());
+
+    let mut bad_mem = defaults.clone();
+    bad_mem.memory_limit = 0;
+    assert!(bad_mem.validate().is_err());
+
+    let mut bad_tok = defaults;
+    bad_tok.replay_tokens = 0;
+    assert!(bad_tok.validate().is_err());
+}
+
+// =========================================================================
+// 4. Authoritative Outside-Quota Accounting (`DeviceStorage`) & Batch Shrinking
+// =========================================================================
+
+#[test]
+fn device_storage_enforces_sanitizer_outside_bound_and_clears_on_disconnect() {
+    use hlse_core::device_storage::{
+        DeviceStorage, Done, Input, Output, ProcIdentity, Refusal, SANITIZER_ITEM,
+    };
+    use hlse_core::machine::Machine as _;
+
+    let mut storage = DeviceStorage::new(vec![0]);
+    let drain = |m: &mut DeviceStorage| -> Vec<Output> {
+        let mut out = Vec::new();
+        while let Some(item) = m.next() {
+            out.push(item);
+        }
+        out
+    };
+
+    // Establish claim + connected sanitizer process on GPU 0 with 100 MiB outside-quota cap.
+    storage.take(Input::HeadConnect {
+        head: 1,
+        deployment: 7,
+    });
+    drain(&mut storage);
+    storage.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 1,
+        retire: vec![],
+        secret: 42,
+    });
+    drain(&mut storage);
+    storage.take(Input::SetOutsideLimit {
+        deployment: 7,
+        gpu: 0,
+        bytes: 100 * 1024 * 1024,
+    });
+    assert_eq!(
+        drain(&mut storage),
+        vec![Output::Done(Done::OutsideLimitSet)]
+    );
+    storage.take(Input::LaunchProc {
+        proc_id: 10,
+        identity: ProcIdentity {
+            deployment: 7,
+            scope: 1,
+            generation: 1,
+        },
+        epoch: 1,
+        token: Some(42),
+    });
+    drain(&mut storage);
+    storage.take(Input::ConnectProc { proc_id: 10 });
+    drain(&mut storage);
+
+    // Exact booking succeeds up to `outside_limits[(7, 0)]` = 100 MiB.
+    storage.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SANITIZER_ITEM, 80 * 1024 * 1024)],
+    });
+    assert!(matches!(
+        drain(&mut storage).as_slice(),
+        [Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(7)
+        })]
+    ));
+    assert_eq!(storage.outside_usage(7, 0), Some(80 * 1024 * 1024));
+    assert_eq!(storage.outside_limit(7, 0), Some(100 * 1024 * 1024));
+
+    // Raising past `outside_limits` is authoritatively refused with `OutsideExceeded`.
+    storage.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SANITIZER_ITEM, 120 * 1024 * 1024)],
+    });
+    assert_eq!(
+        drain(&mut storage),
+        vec![Output::Refused {
+            reason: Refusal::OutsideExceeded,
+        }]
+    );
+    assert_eq!(storage.outside_usage(7, 0), Some(80 * 1024 * 1024));
+
+    // Disconnecting the sanitizer clears `Item::Sanitizer` without leaking into `lost`
+    // (`NoLostOutside`).
+    storage.take(Input::DisconnectProc { proc_id: 10 });
+    drain(&mut storage);
+    assert_eq!(storage.outside_usage(7, 0), Some(0));
+    assert!(storage.image().lost.is_empty());
+}
+
+#[test]
+fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
+    // Use realistic layer/page sizes so 2 rows take multiple `MAX_ALIGN` units and 4/8 rows
+    // strictly exceed `budget_for_two`.
+    let layout = test_cache_layout(64, 64);
+    let shape = test_shape(8);
+    let batch = sample_multi_row_batch(9, 8);
+
+    // Compute exact compact bytes needed for 2 rows vs 4 rows.
+    let unit = crate::memory::pool::layout::MAX_ALIGN;
+    let two_rows_compact = build_poison_layout(&layout, &[2, 2], Some(0)).total_bytes;
+    let four_rows_compact = build_poison_layout(&layout, &[2; 4], Some(0)).total_bytes;
+    let budget_for_two = two_rows_compact.div_ceil(unit) * unit;
+    assert!(
+        four_rows_compact > budget_for_two,
+        "4 rows ({four_rows_compact}) must exceed 2-row aligned budget ({budget_for_two})"
+    );
+
+    let chosen = select_fitting_batch(
+        std::slice::from_ref(&batch),
+        &layout,
+        &shape,
+        8192,
+        None,
+        budget_for_two,
+        |_, _| 0,
+    )
+    .expect("2-row shrunk prefix must fit");
+    assert_eq!(chosen.rows.len(), 2);
+
+    // `max_rows_cap` strictly narrows along the pre-profiled halving schedule during
+    // reclaim-and-retry after first-forward driver initialization.
+    let capped = select_fitting_batch(
+        std::slice::from_ref(&batch),
+        &layout,
+        &shape,
+        8192,
+        Some(7),
+        u64::MAX,
+        |_, _| 0,
+    )
+    .expect("capped prefix must fit");
+    assert_eq!(capped.rows.len(), 4);
+
+    // Fixed KV + per-bucket activation overhead narrows rows further when needed.
+    let one_row_compact =
+        crate::process::sanitizer::poison::build_poison_layout(&layout, &[2], Some(0)).total_bytes;
+    let budget_for_one = one_row_compact.div_ceil(unit) * unit;
+    let narrowed = select_fitting_batch(
+        std::slice::from_ref(&batch),
+        &layout,
+        &shape,
+        8192,
+        None,
+        budget_for_one + 100_000,
+        |slots, buckets| {
+            assert!(!buckets.is_empty());
+            if slots > 2 { 10_000_000_000 } else { 100_000 }
+        },
+    )
+    .expect("1-row prefix must fit when fixed overhead scales with slots");
+    assert_eq!(narrowed.rows.len(), 1);
+
+    // Budget smaller than even 1 row returns `None` (never exceeds `memory_limit`).
+    assert!(select_fitting_batch(&[batch], &layout, &shape, 8192, None, 1024, |_, _| 0).is_none());
+
+    // Descending power-of-two shrink schedule preserves `upper` and every power of two below it,
+    // ensuring narrowing from 5..=7 rows hits 4 (`2 + 2`) rather than dropping straight to 2.
+    assert_eq!(shrink_row_counts(9), vec![9, 8, 4, 2, 1]);
+    assert_eq!(shrink_row_counts(8), vec![8, 4, 2, 1]);
+    assert_eq!(shrink_row_counts(6), vec![6, 4, 2, 1]);
+    assert_eq!(shrink_row_counts(5), vec![5, 4, 2, 1]);
+    assert_eq!(shrink_row_counts(3), vec![3, 2, 1]);
+    assert_eq!(shrink_row_counts(1), vec![1]);
+
+    // Regression: when a 5-row batch exceeds `memory_limit` during first-forward cuBLASLt init and
+    // retries with `max_rows_cap = Some(4)`, it narrows to 4 rows (`2 + 2`) instead of skipping 4
+    // and falling back to a 2-row batch (`1 + 1`).
+    let five_row = sample_multi_row_batch(10, 5);
+    let two_row = sample_multi_row_batch(11, 2);
+    let retried = select_fitting_batch(
+        &[two_row, five_row],
+        &layout,
+        &shape,
+        8192,
+        Some(4),
+        u64::MAX,
+        |_, _| 0,
+    )
+    .expect("4-row prefix of 5-row batch must be selected");
+    assert_eq!(retried.seq, 10);
+    assert_eq!(retried.rows.len(), 4);
+
+    // At equal fitting row count `k = 4`, prefer the real batch with smaller exact GPU footprint
+    // and fewer tokens so cross-layout successors retain headroom to match `batch_digest`.
+    let long_four = ReplayBatch {
+        seq: 20,
+        rows: (0..4)
+            .map(|i| {
+                let prefix: Vec<u32> = (1..=120).map(|t| (t + i as u32) % 15 + 1).collect();
+                sample_row(100 + i as u64, &prefix, &[5], &[], ReplayKind::Decode)
+            })
+            .collect(),
+    };
+    let short_four = sample_multi_row_batch(21, 4);
+    let compact_tie = select_fitting_batch(
+        &[long_four, short_four],
+        &layout,
+        &shape,
+        8192,
+        None,
+        u64::MAX,
+        |_, _| 0,
+    )
+    .expect("compact 4-row batch must win tie against larger 4-row batch");
+    assert_eq!(compact_tie.seq, 21);
+    assert_eq!(compact_tie.rows.len(), 4);
+}
+
+#[test]
+fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
+    let shape = ReplayShape {
+        max_model_len: 4096,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("decode"),
+        decode_rows: 4,
+        drafts: 3,
+        max_prefill_chunk: 512,
+        vocabulary: 1024,
+    };
+    let short_prefix: Vec<u32> = (1..=39).collect();
+    let long_prefix: Vec<u32> = (100..313).collect();
+    let batch = ReplayBatch {
+        seq: 42,
+        rows: vec![
+            sample_row(1, &short_prefix, &[40], &[], ReplayKind::Decode),
+            sample_row(2, &long_prefix, &[400], &[], ReplayKind::Decode),
+        ],
+    };
+    let plan = CalibratedPlan::build(&batch, &shape, 64).expect("plan builds");
+    assert_eq!(plan.full.active_slots, vec![1, 2]);
+    assert_eq!(plan.full.pages, vec![2, 4]);
+    assert_eq!(plan.halves.len(), 2);
+    assert_eq!(plan.halves[0].active_slots, vec![1]);
+    assert_eq!(plan.halves[1].active_slots, vec![2]);
+    assert_eq!(plan.halves[1].pages, vec![4]);
+    for step in &plan.halves[1].steps {
+        assert!(
+            step.columns.slots.iter().all(|&slot| slot == 2),
+            "half_1 must stay on slot 2 so it uses slot 2's 4-page PoisonPool allocation"
+        );
+    }
+}
+
+// =========================================================================
+// 5. Colocated Jitter Pacing
+// =========================================================================
+
+#[test]
+fn sanitizer_pacer_narrows_and_paces_after_sustained_2x_p99() {
+    let mut pacer = SanitizerPacer::default();
+    let t0 = Instant::now();
+
+    // Establish steady-state live P99 = 10 ms.
+    for _ in 0..32 {
+        pacer.record_steady_step(Duration::from_millis(10));
+    }
+    assert_eq!(pacer.live_p99(), Some(Duration::from_millis(10)));
+    assert_eq!(
+        pacer.pacing(8192),
+        Pacing {
+            replay_tokens: 8192,
+            inter_step_pause: Duration::ZERO,
+        }
+    );
+
+    // Below 2x P99 (19 ms) never triggers even after > 3 s.
+    assert!(!pacer.observe_colocated_step(Duration::from_millis(19), t0));
+    assert!(!pacer.observe_colocated_step(
+        Duration::from_millis(19),
+        t0 + JITTER_SUSTAINED + Duration::from_secs(1)
+    ));
+    assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
+    assert_eq!(pacer.pacing(8192).inter_step_pause, Duration::ZERO);
+
+    // Sustained > 2x P99 (25 ms > 2.0 * 10 ms) for <= 3 s does NOT trigger yet.
+    assert!(!pacer.observe_colocated_step(Duration::from_millis(25), t0));
+    assert!(!pacer.observe_colocated_step(
+        Duration::from_millis(25),
+        t0 + JITTER_SUSTAINED - Duration::from_millis(50)
+    ));
+    assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
+
+    // Sustained > 2x P99 past 3 s halves 8192 -> 4096 (floored at MIN_NARROWED_REPLAY_TOKENS = 512)
+    // and adds an inter-step yield pause.
+    let _ = JITTER_RATIO;
+    assert!(pacer.observe_colocated_step(
+        Duration::from_millis(25),
+        t0 + JITTER_SUSTAINED + Duration::from_millis(10)
+    ));
+    let narrowed = pacer.pacing(8192);
+    assert_eq!(narrowed.replay_tokens, 4096);
+    assert!(narrowed.replay_tokens >= MIN_NARROWED_REPLAY_TOKENS);
+    assert_eq!(narrowed.inter_step_pause, BASE_INTER_STEP_PAUSE);
+}
+
+// =========================================================================
+// 6. On-Demand Lifecycle, Pinned Gen 0, Cross-Host Shutdown Relay & IPC
+// =========================================================================
+
+#[test]
+fn on_demand_sandbox_starts_idle_pins_gen0_and_closes_without_stall() {
+    let launch = testkit::serving::launch();
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-sanitizer-test.sock".to_owned(),
+        deployment: "sanitizer-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let mut gen0 = default_graph_options();
+    gen0.max_logprobs = 5;
+    let sandbox = Sanitizer::spawn(launch, storage, gen0.clone(), true, None);
+
+    // Steady-state handle holds zero child processes and keeps Gen 0 pinned across commits.
+    let mut gen1 = gen0.clone();
+    gen1.max_logprobs = 20;
+    sandbox.commit(1, gen1);
+    assert_eq!(
+        sandbox.golden_options().max_logprobs,
+        5,
+        "intermediate generation commits must NEVER overwrite pinned Gen 0 GoldenRef"
+    );
+
+    // `close()` on an idle on-demand handle returns immediately (zero `HoldSanitizer` stall).
+    let began = Instant::now();
+    sandbox.close();
+    assert!(
+        began.elapsed() < Duration::from_millis(50),
+        "idle on-demand sanitizer close must be instant"
+    );
+}
+
+#[test]
+fn cross_host_group_relays_shutdown_cleanly_without_triggering_abrupt_lost() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+
+    let leader_lost_fired = Arc::new(AtomicBool::new(false));
+    let member_lost_fired = Arc::new(AtomicBool::new(false));
+    let leader_lost: Lost = {
+        let flag = Arc::clone(&leader_lost_fired);
+        Arc::new(move |_| flag.store(true, Ordering::SeqCst))
+    };
+    let member_lost: Lost = {
+        let flag = Arc::clone(&member_lost_fired);
+        Arc::new(move |_| flag.store(true, Ordering::SeqCst))
+    };
+
+    let progress = Arc::new(Progress::default());
+    let progress_member = Arc::clone(&progress);
+    let endpoint_member = endpoint.clone();
+    let member_thread = std::thread::spawn(move || {
+        let (member, requests) = Member::connect(
+            &endpoint_member,
+            (1, 4, "peer-host"),
+            Instant::now() + Duration::from_secs(5),
+            &progress_member,
+            &member_lost,
+        )
+        .expect("member connects to leader");
+        let peers = Peers::Member(member);
+        // Collective agreement across leader + member.
+        let sum = peers
+            .agree(4_usize, |parts| parts.into_iter().sum::<usize>())
+            .unwrap();
+        assert_eq!(sum, 8);
+        // Member receives orderly `Shutdown` relayed by leader.
+        let req = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(req, SanitizerRequest::Shutdown));
+    });
+
+    let leader = Arc::new(
+        Leader::accept(
+            &listener,
+            (1, 1),
+            Instant::now() + Duration::from_secs(5),
+            &leader_lost,
+        )
+        .expect("leader accepts member"),
+    );
+    let peers = Peers::Leader(Arc::clone(&leader));
+    let sum = peers
+        .agree(4_usize, |parts| parts.into_iter().sum::<usize>())
+        .unwrap();
+    assert_eq!(sum, 8);
+
+    // Relay `Shutdown` and verify member exits cleanly without firing `lost`.
+    leader.relay(SanitizerRequest::Shutdown).unwrap();
+    member_thread.join().unwrap();
+    assert!(
+        !member_lost_fired.load(Ordering::SeqCst),
+        "orderly cross-host Shutdown must NOT fire member's abrupt-loss handler"
+    );
+}
+
+#[test]
+fn published_identity_detects_checkpoint_format_batch_and_layout_changes() {
+    let base = Identity {
+        checkpoint: "/models/qwen36".to_owned(),
+        format: "auto:BF16".to_owned(),
+        batch_digest: [1; 32],
+        layout: "tp4".to_owned(),
+    };
+    assert!(base.uncompared(&base, 1).is_none());
+    assert!(base.reordered(&base, 1).is_none());
+
+    // Cross-layout TP4 -> TP8 is comparable (same checkpoint/format/batch) with a reorder note.
+    let tp8 = Identity {
+        layout: "tp8".to_owned(),
+        ..base.clone()
+    };
+    assert!(tp8.uncompared(&base, 1).is_none());
+    assert!(tp8.reordered(&base, 1).is_some());
+
+    // Checkpoint, format, or batch change triggers `GoldenRef` rebuild (`uncompared = Some`).
+    let new_ckpt = Identity {
+        checkpoint: "/models/qwen36-v2".to_owned(),
+        ..base.clone()
+    };
+    assert!(new_ckpt.uncompared(&base, 1).is_some());
+
+    let new_fmt = Identity {
+        format: "fp8:BF16".to_owned(),
+        ..base.clone()
+    };
+    assert!(new_fmt.uncompared(&base, 1).is_some());
+
+    let new_batch = Identity {
+        batch_digest: [2; 32],
+        ..base.clone()
+    };
+    assert!(new_batch.uncompared(&base, 1).is_some());
+}
+
+#[test]
+fn ipc_protocol_frame_roundtrip_handles_diagnose_verify_and_orderly_shutdown() {
+    let (mut parent, mut child) = UnixStream::pair().unwrap();
+    let seen_shutdown = Arc::new(AtomicBool::new(false));
+    let seen_diagnose = Arc::new(AtomicUsize::new(0));
+
+    let shutdown_flag = Arc::clone(&seen_shutdown);
+    let diag_count = Arc::clone(&seen_diagnose);
+    let worker = std::thread::spawn(move || {
+        write_frame(
+            &mut child,
+            &SanitizerFrame::Loaded {
+                init_ms: 5,
+                ranks: 2,
+            },
+        )
+        .unwrap();
+        write_frame(&mut child, &SanitizerFrame::Ready { suite_ms: 12 }).unwrap();
+        loop {
+            match read_frame::<SanitizerRequest>(&mut child).unwrap() {
+                SanitizerRequest::Diagnose => {
+                    diag_count.fetch_add(1, Ordering::SeqCst);
+                    write_frame(
+                        &mut child,
+                        &SanitizerFrame::Diagnosis {
+                            standings: Vec::new(),
+                            silent: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                }
+                SanitizerRequest::Verify { .. } => {
+                    write_frame(&mut child, &SanitizerFrame::Executing).unwrap();
+                    write_frame(
+                        &mut child,
+                        &SanitizerFrame::Verified(Box::new(VerifyOutcome {
+                            metrics: GateMetrics::default(),
+                            operator: None,
+                            verdict: Verdict::Admitted,
+                            chosen: vec![1, 2],
+                            candidates: vec![vec![1], vec![2]],
+                            baseline_chosen: vec![1, 2],
+                            baseline_candidates: vec![vec![1], vec![2]],
+                            forward_ms: 4,
+                            opens: 1,
+                        })),
+                    )
+                    .unwrap();
+                }
+                SanitizerRequest::Shutdown => {
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    write_frame(&mut child, &SanitizerFrame::Ack).unwrap();
+                    break;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    assert!(matches!(
+        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
+        SanitizerFrame::Loaded { ranks: 2, .. }
+    ));
+    assert!(matches!(
+        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
+        SanitizerFrame::Ready { .. }
+    ));
+
+    write_frame(&mut parent, &SanitizerRequest::Diagnose).unwrap();
+    assert!(matches!(
+        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
+        SanitizerFrame::Diagnosis { .. }
+    ));
+
+    write_frame(
+        &mut parent,
+        &SanitizerRequest::Verify {
+            generation: 2,
+            stated: Box::new(default_graph_options()),
+            golden: Box::new(default_graph_options()),
+            tolerance: DEFAULT_TOLERANCE,
+            inter_step_pause_ms: 0,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
+        SanitizerFrame::Executing
+    ));
+    assert!(matches!(
+        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
+        SanitizerFrame::Verified(outcome) if outcome.verdict == Verdict::Admitted
+    ));
+
+    write_frame(&mut parent, &SanitizerRequest::Shutdown).unwrap();
+    assert!(matches!(
+        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
+        SanitizerFrame::Ack
+    ));
+    worker.join().unwrap();
+    assert!(seen_shutdown.load(Ordering::SeqCst));
+    assert_eq!(seen_diagnose.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
+    use super::numeric_gate::CalibrationBaseline;
+    use super::published::{decode_published, encode_published};
+    use super::replay::SuiteOutputs;
+
+    let batch = sample_multi_row_batch(42, 4);
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        format: "auto:BFloat16".into(),
+        batch_digest: [7; 32],
+        layout: "Model [text tp4 pp1 Local None]".into(),
+    };
+    let calibration = CalibrationBaseline {
+        eps_nat_max: 0.004982,
+        eps_nat_mean: 0.000414,
+        rows: 16,
+        non_finite_rows: 0,
+    };
+    let outputs = SuiteOutputs {
+        steps: vec![
+            StepOutputs {
+                rows: 4,
+                chosen: vec![1, 2, 3, 4],
+                logits: Vec::new(),
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: false,
+            },
+            StepOutputs {
+                rows: 4,
+                chosen: vec![5, 6, 7, 8],
+                logits: vec![1.25_f32, -0.5, 3.75, 0.0, 2.0, -1.0, 0.25, 4.5],
+                futures: vec![vec![5, 9], vec![6, 10]],
+                lengths: vec![12, 13],
+                scored: true,
+            },
+        ],
+    };
+
+    let encoded = encode_published(&identity, &batch, &outputs, &calibration).unwrap();
+    assert!(encoded.starts_with(b"HSB1"));
+    let decoded = decode_published(&encoded).unwrap();
+    assert_eq!(decoded.identity, identity);
+    assert_eq!(decoded.batch.seq, batch.seq);
+    assert_eq!(decoded.batch.rows.len(), batch.rows.len());
+    assert_eq!(decoded.calibration, calibration);
+    assert_eq!(decoded.outputs.steps.len(), 2);
+    assert!(!decoded.outputs.steps[0].scored);
+    assert!(decoded.outputs.steps[0].logits.is_empty());
+    assert!(decoded.outputs.steps[1].scored);
+    assert_eq!(decoded.outputs.steps[1].logits, outputs.steps[1].logits);
+    assert_eq!(decoded.outputs.steps[1].futures, outputs.steps[1].futures);
+    assert_eq!(decoded.outputs.steps[1].lengths, outputs.steps[1].lengths);
+
+    // Truncated and trailing-byte payloads must be rejected cleanly.
+    assert!(decode_published(&encoded[..encoded.len() - 1]).is_err());
+    let mut with_trailing = encoded.clone();
+    with_trailing.push(0);
+    assert!(decode_published(&with_trailing).is_err());
+}
+
+#[test]
+fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::numeric_gate::CalibrationBaseline;
+    use super::published::Publisher;
+    use super::replay::SuiteOutputs;
+
+    let server = StorageServer::start();
+    let mut daemon = storage::ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+    let scopes = vec![storage::Scope {
+        deployment: DEPLOYMENT.into(),
+        group: proto::SANITIZER_BASELINE_GROUP.into(),
+        rank: 0,
+    }];
+    let launch = |epoch: u64, claim: storage::Claim| StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let batch = sample_multi_row_batch(100, 4);
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        format: "auto:BFloat16".into(),
+        batch_digest: [3; 32],
+        layout: "Model [text tp4 pp1 Local None]".into(),
+    };
+    let calibration = CalibrationBaseline {
+        eps_nat_max: 0.002,
+        eps_nat_mean: 0.0005,
+        rows: 4,
+        non_finite_rows: 0,
+    };
+    let suite = SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: 2,
+            chosen: vec![1, 2],
+            logits: vec![1.0, 2.0, 0.5, -1.0, 0.25, 3.0, -0.5, 0.0],
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: true,
+        }],
+    };
+
+    // Epoch 1 publishes Gen 0 GoldenRef reference.
+    let c1 = daemon
+        .claim(Claimant::Head, 1, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut p1 = Publisher::new(launch(1, c1), 0);
+    p1.publish(&identity, &batch, &suite, &calibration).unwrap();
+    drop(p1);
+    daemon.publish(vec![1]).unwrap();
+
+    // Epoch 2 (same layout, bitwise-identical logits) publishes its own epoch-scoped reference,
+    // reads epoch 1, and then epoch 1 is retired.
+    let c2 = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut p2 = Publisher::new(launch(2, c2), 0);
+    p2.publish(&identity, &batch, &suite, &calibration).unwrap();
+    let read_e1 = p2.read(1).unwrap().expect("epoch 1 reference readable");
+    assert_eq!(read_e1.outputs.steps[0].logits, suite.steps[0].logits);
+    drop(p2);
+    daemon.publish(vec![2]).unwrap();
+    let _ = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), vec![1])
+        .unwrap();
+
+    // Epoch 3 MUST still find epoch 2's reference under `epoch-2/` after epoch 1 retires.
+    let c3 = daemon.claim(Claimant::Head, 3, scopes, Vec::new()).unwrap();
+    let mut p3 = Publisher::new(launch(3, c3), 0);
+    let read_e2 = p3
+        .read(2)
+        .unwrap()
+        .expect("epoch 2 reference must remain discoverable under epoch-2 after epoch 1 retires");
+    assert_eq!(read_e2.identity, identity);
+    assert_eq!(read_e2.calibration, calibration);
+    assert_eq!(read_e2.outputs.steps[0].logits, suite.steps[0].logits);
+}
+
+#[test]
+fn needs_forced_rerun_skips_second_pass_only_when_feeding_steps_match() {
+    use super::replay::SuiteOutputs;
+    use super::worker::needs_forced_rerun;
+
+    let batch = sample_multi_row_batch(7, 2);
+    let shape = test_shape(4);
+    let plan = CalibratedPlan::build(&batch, &shape, 4).unwrap().full;
+    assert!(plan.scored_step_count() >= 2);
+
+    let make_suite = |token: u32, flip_step: Option<usize>| -> SuiteOutputs {
+        let steps = plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let rows = plan.buckets[step.bucket].logits() as usize;
+                let chosen = vec![
+                    if flip_step == Some(index) {
+                        token + 1
+                    } else {
+                        token
+                    };
+                    rows
+                ];
+                StepOutputs {
+                    rows,
+                    chosen,
+                    logits: Vec::new(),
+                    futures: Vec::new(),
+                    lengths: Vec::new(),
+                    scored: step.scored,
+                }
+            })
+            .collect();
+        SuiteOutputs { steps }
+    };
+
+    let first_scored = plan.steps.iter().position(|step| step.scored).unwrap();
+    let last_scored = plan.steps.iter().rposition(|step| step.scored).unwrap();
+    assert!(first_scored < last_scored);
+
+    let pred = make_suite(5, None);
+    let identical = make_suite(5, None);
+    let final_step_diff = make_suite(5, Some(last_scored));
+    let feeding_step_diff = make_suite(5, Some(first_scored));
+
+    assert!(!needs_forced_rerun(&plan, &pred, &identical));
+    assert!(!needs_forced_rerun(&plan, &pred, &final_step_diff));
+    assert!(needs_forced_rerun(&plan, &pred, &feeding_step_diff));
+}
+
+#[test]
+fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
+    use super::numeric_gate::{GateTally, agreement, relative_diff};
+    use super::replay::SuiteOutputs;
+
+    let batch = sample_multi_row_batch(19, 4);
+    let vocab = 20_000_usize;
+    let mut shape = test_shape(4);
+    shape.vocabulary = vocab as u32;
+    let plan = CalibratedPlan::build(&batch, &shape, 4).unwrap().full;
+
+    // Build a suite with >= 65_536 total logit elements across multiple scored rows so both
+    // `GateTally::of_refs` and `agreement` exercise their multi-threaded evaluation paths,
+    // including an identical-row fast path on step 0 and perturbed logits on later steps.
+    let make_suite = |delta: f32| -> SuiteOutputs {
+        let mut scored_idx = 0_usize;
+        let steps = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let rows = plan.buckets[step.bucket].logits() as usize;
+                if !step.scored {
+                    return StepOutputs {
+                        rows,
+                        chosen: vec![0; rows],
+                        logits: Vec::new(),
+                        futures: Vec::new(),
+                        lengths: Vec::new(),
+                        scored: false,
+                    };
+                }
+                let mut logits = Vec::with_capacity(rows * vocab);
+                let mut chosen = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let peak = (row * 13 + scored_idx * 7) % vocab;
+                    for col in 0..vocab {
+                        let base = if col == peak {
+                            8.0_f32
+                        } else if col == (peak + 1) % vocab {
+                            7.2_f32
+                        } else {
+                            ((col % 17) as f32) * 0.05 - 1.0
+                        };
+                        let perturb = if scored_idx == 0 && row == 0 {
+                            0.0
+                        } else if col == (peak + 1) % vocab {
+                            delta
+                        } else {
+                            0.0
+                        };
+                        logits.push(base + perturb);
+                    }
+                    chosen.push(peak as u32);
+                }
+                scored_idx += 1;
+                StepOutputs {
+                    rows,
+                    chosen,
+                    logits,
+                    futures: Vec::new(),
+                    lengths: Vec::new(),
+                    scored: true,
+                }
+            })
+            .collect();
+        SuiteOutputs { steps }
+    };
+
+    let reference = make_suite(0.0);
+    let candidate = make_suite(0.35);
+    let tally = GateTally::of_refs(&plan, &[Some(&reference)], &[Some(&candidate)]);
+
+    let mut expected_js = Vec::new();
+    let mut expected_l1 = Vec::new();
+    let mut expected_l_inf = 0.0_f64;
+    let mut expected_flips = 0_usize;
+    for (step, (kept, next)) in plan
+        .steps
+        .iter()
+        .zip(reference.steps.iter().zip(&candidate.steps))
+    {
+        if !step.scored {
+            continue;
+        }
+        for (kept_row, next_row) in kept
+            .logits
+            .chunks_exact(vocab)
+            .zip(next.logits.chunks_exact(vocab))
+        {
+            expected_l_inf = expected_l_inf.max(relative_diff(kept_row, next_row));
+            let cmp = row_jsd(kept_row, next_row).unwrap();
+            expected_js.push(cmp.js);
+            expected_l1.push(cmp.l1);
+            expected_flips += usize::from(cmp.flipped);
+        }
+    }
+
+    assert_eq!(tally.js.len(), expected_js.len());
+    assert!(tally.js.len() * vocab >= 65_536);
+    assert_eq!(tally.js[0], 0.0);
+    assert_eq!(tally.flips, expected_flips);
+    assert!((tally.l_inf - expected_l_inf).abs() < 1e-12);
+    for (got, exp) in tally.js.iter().zip(&expected_js) {
+        assert!((got - exp).abs() < 1e-12);
+    }
+    for (got, exp) in tally.l1.iter().zip(&expected_l1) {
+        assert!((got - exp).abs() < 1e-12);
+    }
+
+    let (chosen, top) = agreement(std::iter::once(&reference));
+    assert_eq!(chosen.len(), expected_js.len());
+    assert_eq!(top.len(), expected_js.len());
+    for (tok, row_top) in chosen.iter().zip(&top) {
+        assert_eq!(row_top[0], *tok);
+    }
+}
+
+#[test]
+fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergence() {
+    let shape = test_shape(4);
+    let batch = sample_multi_row_batch(70, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    // 1. Exact bitwise match (`d_max == 0.0 && d_mean == 0.0 && flips == 0` with clean PoisonPool)
+    //    provably satisfies `0 <= tolerance * max(eps_nat, 1e-4)` and skips `B/2` self-calibration.
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.03;
+    let mut identical = golden.clone();
+    let (metrics, verdict, ran) =
+        run_lazy_calibrated_verification(&mut golden, &mut identical, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
+    assert!(!ran, "exact zero match must skip redundant B/2 passes");
+    assert_eq!(verdict, Verdict::Admitted);
+    assert_eq!(metrics.d_max, 0.0);
+    assert_eq!(metrics.d_mean, 0.0);
+    assert_eq!(metrics.flips, 0);
+    assert_eq!(metrics.poison_tampered_bytes, 0);
+
+    // 2. Identical logits WITH bystander PoisonPool tampering must still fail the hard gate.
+    let mut golden_oob = SimulatedModel::new(16);
+    golden_oob.batch_jitter = 0.03;
+    let mut oob = golden_oob.clone();
+    oob.oob_tamper = true;
+    let (metrics, verdict, _) =
+        run_lazy_calibrated_verification(&mut golden_oob, &mut oob, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
+    assert!(
+        matches!(verdict, Verdict::Refused(_)),
+        "PoisonPool tampering must be refused even when logits match bitwise"
+    );
+    assert!(metrics.poison_tampered_bytes >= 2);
+
+    // 3. Non-zero divergence triggers full `B/2` self-calibration and enforces exact `tolerance = 2.0`:
+    //    within `2 * eps_nat` is admitted, above `2 * eps_nat` is refused.
+    let mut golden_ok = SimulatedModel::new(16);
+    golden_ok.batch_jitter = 0.08;
+    let mut benign = golden_ok.clone();
+    benign.drift_logit = 0.05;
+    let (metrics_ok, verdict_ok, ran_ok) =
+        run_lazy_calibrated_verification(&mut golden_ok, &mut benign, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
+    assert!(ran_ok, "non-zero d_max must trigger full B/2 calibration");
+    assert!(metrics_ok.d_max > 0.0);
+    assert!(metrics_ok.eps_nat_max > 0.0);
+    assert_eq!(verdict_ok, Verdict::Admitted);
+
+    let mut golden_bad = SimulatedModel::new(16);
+    golden_bad.batch_jitter = 0.02;
+    let mut broken = golden_bad.clone();
+    broken.drift_logit = 0.60;
+    let (metrics_bad, verdict_bad, ran_bad) =
+        run_lazy_calibrated_verification(&mut golden_bad, &mut broken, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
+    assert!(ran_bad, "diverging candidate must run full B/2 calibration");
+    assert!(metrics_bad.d_max > metrics_bad.max_bound);
+    assert!(matches!(verdict_bad, Verdict::Refused(_)));
+}
+
+#[test]
+fn pre_resolved_toolchain_roundtrip_rebuilds_exact_identities() {
+    let mut original: builder::Toolchain = serde_json::from_value(serde_json::json!({
+        "interpreter": "/opt/hlse/.venv/bin/python",
+        "driver": "driver-digest",
+        "drivers": {
+            "triton": "triton-driver",
+            "cuda": "cuda-driver"
+        },
+        "kernels": { "missing": "none" },
+        "distributions": { "triton": "3.2.0" },
+        "triton": { "available": "3.2.0" },
+        "cute_dsl": { "missing": "none" },
+        "cuda": { "missing": "none" },
+        "cudnn": { "missing": "none" },
+        "host_compiler": { "missing": "none" },
+        "installed": "installed-digest"
+    }))
+    .unwrap();
+    original.rebuild_identities();
+    assert!(!original.identity().is_empty());
+
+    let encoded = service::msgpack::encode(&original).unwrap();
+    let mut decoded: builder::Toolchain = service::msgpack::decode(&encoded).unwrap();
+    assert!(
+        decoded.identity().is_empty(),
+        "identities are skipped on wire and recomputed on receipt"
+    );
+    decoded.rebuild_identities();
+    assert_eq!(decoded.identities(), original.identities());
+}

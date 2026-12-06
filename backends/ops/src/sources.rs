@@ -3,7 +3,7 @@
 //! A package's kernel sources are the files of its `kernels` directory: data of the package that
 //! the base reads and compiles, never code of its module. A kernel's `launch` names each file of
 //! its source by its package and its path there (`hlse::kernel_file!`), and the base computes
-//! the module's key from the digests of the files named ([`compile::Key::of`]), so no source text
+//! the module's key from the digests of the files named ([`builder::Key::of`]), so no source text
 //! crosses into a module or out of it, and nothing is hashed per launch. A generation holds the
 //! sources it compiles from ([`crate::Generation::with_sources`]): a generation of other sources
 //! computes other keys for exactly the calls whose sources name a changed file, with every module,
@@ -13,13 +13,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use compile::{Build, File, Key, Source, Value};
+use builder::{Build, File, Key, Source, Value};
 
 use crate::kernel::Image;
 use crate::{Error, Result};
 
 /// One file of a package's kernel sources: the digest its package's revision records
-/// ([`compile::digest`]) and its text, which a compile job writes into its workspace.
+/// ([`builder::digest`]) and its text, which a compile job writes into its workspace.
 #[derive(Clone, Debug)]
 pub struct Text {
     pub digest: String,
@@ -86,7 +86,7 @@ impl Sources {
                 .insert(
                     file.to_owned(),
                     Text {
-                        digest: compile::digest(text.as_bytes()),
+                        digest: builder::digest(text.as_bytes()),
                         text: Arc::from(text),
                     },
                 );
@@ -153,7 +153,7 @@ impl Sources {
 impl Text {
     /// The text of `bytes`, which are of `digest`.
     fn of(bytes: &[u8], digest: &str) -> std::result::Result<Self, String> {
-        let read = compile::digest(bytes);
+        let read = builder::digest(bytes);
         if read != digest {
             return Err(format!("its bytes are of digest {read}, not {digest}"));
         }
@@ -174,11 +174,11 @@ mod tests {
     #[test]
     fn sources_read_each_file_by_its_digest() {
         let kept = Sources::of([("kernels", "a.py", "one"), ("kernels", "b.cu", "two")]);
-        let three = compile::digest(b"three");
+        let three = builder::digest(b"three");
         let stated = BTreeMap::from([(
             "kernels".to_owned(),
             BTreeMap::from([
-                ("a.py".to_owned(), compile::digest(b"one")),
+                ("a.py".to_owned(), builder::digest(b"one")),
                 ("b.cu".to_owned(), three.clone()),
             ]),
         )]);
@@ -215,7 +215,7 @@ pub struct NamedFile {
 /// from the kernel sources of the context's generation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Named {
-    pub kind: compile::Kind,
+    pub kind: builder::Kind,
     pub module: String,
     pub kernel: Option<String>,
     pub files: Vec<NamedFile>,
@@ -234,7 +234,7 @@ impl Named {
 /// What every module key this process computed stands for: its source and constants. A key is a
 /// digest of them, so the map is a function and never goes stale; it is how the base turns the
 /// keys a profile run's launch tables name into what compile jobs compile.
-static REQUESTS: LazyLock<Mutex<HashMap<Key, compile::Request>>> = LazyLock::new(Mutex::default);
+static REQUESTS: LazyLock<Mutex<HashMap<Key, builder::Request>>> = LazyLock::new(Mutex::default);
 
 /// Records what `key` stands for, once.
 pub(crate) fn remember<S, F>(key: &Key, source: &Source<S, F>, constants: &[(S, Value)])
@@ -246,7 +246,7 @@ where
     if !requests.contains_key(key) {
         requests.insert(
             key.clone(),
-            compile::Request::new(key.clone(), source, constants),
+            builder::Request::new(key.clone(), source, constants),
         );
     }
 }
@@ -261,7 +261,7 @@ type NamedCall = (Named, Vec<(String, Value)>);
 
 /// Records what `key`, the key of a source a package names, stands for: the compile request of
 /// the files' texts, and the source by name with its constants.
-fn remember_named(key: &Key, request: compile::Request, named: NamedCall) {
+fn remember_named(key: &Key, request: builder::Request, named: NamedCall) {
     REQUESTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -306,7 +306,7 @@ fn named(key: &Key) -> Option<NamedCall> {
 
 /// What `key` stands for: the source and constants a `module` call of this process computed it
 /// from, or `None` for a key no call of this process computed.
-pub fn request(key: &Key) -> Option<compile::Request> {
+pub fn request(key: &Key) -> Option<builder::Request> {
     REQUESTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -393,7 +393,7 @@ pub(crate) struct MessageKey {
     message: Box<[u8]>,
     pub(crate) key: Key,
     pub(crate) source: Named,
-    pub(crate) constants: Vec<(String, compile::Value)>,
+    pub(crate) constants: Vec<(String, builder::Value)>,
 }
 
 impl Generation {
@@ -456,10 +456,10 @@ impl Generation {
     }
 
     /// Computes the compile-cache key of `source` with `constants` for this generation's build.
-    pub(crate) fn module_key<S: AsRef<str>, F: AsRef<[compile::File<S>]>>(
+    pub(crate) fn module_key<S: AsRef<str>, F: AsRef<[builder::File<S>]>>(
         &self,
-        source: &compile::Source<S, F>,
-        constants: &[(S, compile::Value)],
+        source: &builder::Source<S, F>,
+        constants: &[(S, builder::Value)],
     ) -> Result<Key> {
         let build = self.build.as_ref().ok_or_else(|| {
             Error::Compile(format!(
@@ -476,7 +476,7 @@ impl Generation {
     pub(crate) fn named_key(
         &self,
         source: &Named,
-        constants: &[(String, compile::Value)],
+        constants: &[(String, builder::Value)],
     ) -> Result<Key> {
         let build = self.build.as_ref().ok_or_else(|| {
             Error::Compile(format!(
@@ -504,32 +504,32 @@ impl Generation {
         &self,
         key: &Key,
         source: &Named,
-        constants: &[(String, compile::Value)],
-    ) -> Result<compile::Request> {
+        constants: &[(String, builder::Value)],
+    ) -> Result<builder::Request> {
         let mut files = Vec::with_capacity(source.files.len());
         for file in &source.files {
             let text = self.sources.file(&file.package, &file.file)?;
-            files.push(compile::File {
+            files.push(builder::File {
                 path: Cow::Owned(file.path.clone()),
                 text: Cow::Owned(text.text.to_string()),
             });
         }
         let module: Cow<'static, str> = Cow::Owned(source.module.clone());
         let source = match (source.kind, &source.kernel) {
-            (compile::Kind::Triton, Some(kernel)) => compile::Source::Triton {
+            (builder::Kind::Triton, Some(kernel)) => builder::Source::Triton {
                 files,
                 module,
                 kernel: Cow::Owned(kernel.clone()),
             },
-            (compile::Kind::Triton, None) => {
+            (builder::Kind::Triton, None) => {
                 return Err(Error::Compile(format!(
                     "the Triton program {module} names no kernel"
                 )));
             }
-            (compile::Kind::CuteDsl, _) => compile::Source::CuteDsl { files, module },
-            (compile::Kind::Nvcc, _) => compile::Source::Cuda { files, module },
+            (builder::Kind::CuteDsl, _) => builder::Source::CuteDsl { files, module },
+            (builder::Kind::Nvcc, _) => builder::Source::Cuda { files, module },
         };
-        Ok(compile::Request {
+        Ok(builder::Request {
             key: key.clone(),
             source,
             constants: constants
@@ -574,13 +574,13 @@ impl Generation {
     }
 
     /// The GPU target this generation compiles its modules for, if its build names one.
-    pub(crate) fn target(&self) -> Result<Option<compile::Target>> {
+    pub(crate) fn target(&self) -> Result<Option<builder::Target>> {
         let build = self.build.as_ref().ok_or_else(|| {
             Error::Compile(
                 "the context's generation states no device a module is compiled for".to_owned(),
             )
         })?;
-        Ok(compile::Target::named(&build.target).ok())
+        Ok(builder::Target::named(&build.target).ok())
     }
 
     /// The module of `key` this generation loaded.
@@ -661,7 +661,7 @@ impl Generation {
     pub(crate) fn message_key(
         &self,
         message: &[u8],
-        decode: impl FnOnce(&[u8]) -> Result<(Named, Vec<(String, compile::Value)>)>,
+        decode: impl FnOnce(&[u8]) -> Result<(Named, Vec<(String, builder::Value)>)>,
     ) -> Result<Arc<MessageKey>> {
         let digest = xxhash_rust::xxh3::xxh3_64(message);
         let found = self
@@ -723,7 +723,7 @@ mod generation_tests {
     /// new key stands for: the changed file's text.
     #[test]
     fn a_generation_of_other_sources_replaces_the_keys_of_the_changed_files() {
-        let build = Arc::new(compile::Build::new("t", "sm_100a", "NVIDIA GB200"));
+        let build = Arc::new(builder::Build::new("t", "sm_100a", "NVIDIA GB200"));
         let serving = Arc::new(
             Generation::new(1)
                 .with_build(Arc::clone(&build))
@@ -733,7 +733,7 @@ mod generation_tests {
                 ]))),
         );
         let named = |file: &str| Named {
-            kind: compile::Kind::Triton,
+            kind: builder::Kind::Triton,
             module: "m".to_owned(),
             kernel: Some("k".to_owned()),
             files: vec![NamedFile {
@@ -770,14 +770,14 @@ mod generation_tests {
     /// key stands for is remembered again once forgotten.
     #[test]
     fn a_module_message_takes_the_key_of_its_source_under_each_generation() {
-        let build = Arc::new(compile::Build::new("t", "sm_100a", "NVIDIA GB200"));
+        let build = Arc::new(builder::Build::new("t", "sm_100a", "NVIDIA GB200"));
         let serving = Arc::new(
             Generation::new(1)
                 .with_build(Arc::clone(&build))
                 .with_sources(Arc::new(Sources::of([("kernels", "c.py", "three")]))),
         );
         let named = Named {
-            kind: compile::Kind::Triton,
+            kind: builder::Kind::Triton,
             module: "m".to_owned(),
             kernel: Some("k".to_owned()),
             files: vec![NamedFile {
@@ -786,7 +786,7 @@ mod generation_tests {
                 file: "c.py".to_owned(),
             }],
         };
-        let constants = vec![("BLOCK".to_owned(), compile::Value::Integer(64))];
+        let constants = vec![("BLOCK".to_owned(), builder::Value::Integer(64))];
         // The message's bytes stand for the source and constants above, as a package's encoding
         // of them would.
         let message = b"m.k over kernels/c.py, BLOCK 64";
@@ -832,7 +832,7 @@ mod generation_tests {
     /// A message that does not decode is refused with what its decoding refuses.
     #[test]
     fn a_module_message_that_does_not_decode_is_refused() {
-        let generation = Arc::new(Generation::new(1).with_build(Arc::new(compile::Build::new(
+        let generation = Arc::new(Generation::new(1).with_build(Arc::new(builder::Build::new(
             "t",
             "sm_100a",
             "NVIDIA GB200",

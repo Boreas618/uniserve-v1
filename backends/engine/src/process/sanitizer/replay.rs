@@ -1,0 +1,1484 @@
+//! Real-traffic replay buffer types and deterministic replay plan construction for the sanitizer.
+//!
+//! The sanitizer never invents synthetic prompts or formula tokens. Every replay plan is built
+//! strictly from real [`ReplayBatch`] records captured from serving traffic (filtered by the
+//! sanitizer's token budget and exact KV memory limit). When no real batch is available yet (such
+//! as a cold or idle update), [`ReplaySource::snapshot_or_wait`] waits for real traffic up to the
+//! sanitizer timeout rather than falling back to synthetic inputs.
+//!
+//! For each selected real batch of `B` rows, [`CalibratedPlan::build`] constructs:
+//! - A **full-batch plan** (`B` rows): prefix reconstruction, the captured step, and
+//!   [`FOLLOWUP_DECODE_STEPS`] (`D = 4`) teacher-forced follow-up decode steps.
+//! - **Matched-sample half-batch plans** (`B/2 + B/2` when `B >= 2`, or a `T/2 + T/2` real prefill
+//!   split when `B == 1` and the single real row has `T >= 2` tokens) executed on pinned Gen 0
+//!   `GoldenRef` to measure natural floating-point / MoE-routing JSD noise (`eps_nat_max`,
+//!   `eps_nat_mean`) with the exact same sample count as the candidate comparison.
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use hlse::sampling::parameters::PARAMETER_COLUMNS;
+pub(crate) use proto::replay::{ReplayBatch, ReplayFilter, ReplayKind, ReplayRow};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::batch::philox::DrawAddress;
+use crate::batch::{Columns, Row, Rows, StepMode};
+use crate::memory::pool::CacheLayout;
+use crate::runner::buckets::Bucket;
+
+use super::poison;
+
+/// Number of teacher-forced follow-up decode steps replayed after the captured step (`D = 4`).
+///
+/// Kept as an internal engine invariant rather than a TOML switch (Unified Plan Section 3.4).
+pub(crate) const FOLLOWUP_DECODE_STEPS: usize = 4;
+
+/// Default maximum tokens per prefix-reconstruction chunk when the deployment does not state a
+/// smaller chunked-prefill limit.
+const DEFAULT_PREFILL_CHUNK: u32 = 512;
+
+/// Context length reached through the captured step (excluding follow-up decode steps).
+pub(crate) fn captured_len(row: &ReplayRow) -> usize {
+    row.prefix_tokens.len() + row.step_tokens.len()
+}
+
+/// Content digest of a [`ReplayBatch`]'s exact token sequences and kinds, used to verify
+/// cross-epoch sanitizer references were computed on identical real inputs.
+pub(crate) fn batch_digest(batch: &ReplayBatch) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((batch.rows.len() as u64).to_le_bytes());
+    for row in &batch.rows {
+        hasher.update([match row.kind {
+            ReplayKind::Prefill => 0,
+            ReplayKind::Decode => 1,
+        }]);
+        for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
+            hasher.update((slice.len() as u64).to_le_bytes());
+            for &token in slice {
+                hasher.update(token.to_le_bytes());
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Source of real captured traffic batches for the sanitizer (leader `ReplayBuffer` in serving,
+/// or an in-memory [`ReplayRing`] in tests).
+pub(crate) trait ReplaySource: Send + Sync {
+    /// Non-blocking snapshot of matching real batches currently held in host RAM (empty if none).
+    fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch>;
+
+    /// Returns at least one real batch matching `filter`, waiting up to `timeout` when the buffer
+    /// is empty. Never synthesizes fallback batches.
+    fn snapshot_or_wait(
+        &self,
+        filter: &ReplayFilter,
+        timeout: Duration,
+    ) -> Result<Vec<ReplayBatch>>;
+
+    /// Marks the source closed so any waiting verifier wakes immediately.
+    fn close(&self);
+}
+
+/// Stage 1 placeholder source before Stage 2 wires the daemon leader's `ReplayBuffer` into
+/// `Prepare`: never synthesizes fallback batches, waking immediately on close or timing out
+/// cleanly if no real traffic arrived.
+#[derive(Default)]
+pub(crate) struct PendingReplaySource {
+    closed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl ReplaySource for PendingReplaySource {
+    fn snapshot(&self, _filter: &ReplayFilter) -> Vec<ReplayBatch> {
+        Vec::new()
+    }
+
+    fn snapshot_or_wait(
+        &self,
+        _filter: &ReplayFilter,
+        timeout: Duration,
+    ) -> Result<Vec<ReplayBatch>> {
+        let deadline = Instant::now() + timeout;
+        let mut closed = service::lock(&self.closed);
+        while !*closed {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!(
+                    "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \
+                     (send a real warmup request before triggering an idle update)",
+                    timeout.as_secs()
+                );
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(closed, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            closed = next;
+        }
+        bail!("replay buffer closed before any real batch arrived")
+    }
+
+    fn close(&self) {
+        *service::lock(&self.closed) = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Pure host-RAM bounded ring buffer of real serving batches used by unit/behavioral tests
+/// (in Stage 2 serving, the sole production `ReplayBuffer` lives on the daemon leader).
+#[cfg(test)]
+pub(crate) struct ReplayRing {
+    max_host_bytes: usize,
+    state: Mutex<RingState>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RingState {
+    batches: VecDeque<ReplayBatch>,
+    host_bytes: usize,
+    next_seq: u64,
+    closed: bool,
+}
+
+#[cfg(test)]
+impl ReplayRing {
+    /// Creates an empty pure-host-RAM ring bounded by `max_host_bytes`.
+    pub(crate) fn new(max_host_bytes: usize) -> Self {
+        Self {
+            max_host_bytes: max_host_bytes.max(1),
+            state: Mutex::new(RingState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Records a real serving batch into host RAM, evicting oldest entries if needed to stay
+    /// within `max_host_bytes`. Empty batches are ignored.
+    pub(crate) fn record_batch(&self, rows: Vec<ReplayRow>) -> Option<u64> {
+        let rows: Vec<ReplayRow> = rows
+            .into_iter()
+            .filter(|row| !row.step_tokens.is_empty() || !row.prefix_tokens.is_empty())
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let mut state = service::lock(&self.state);
+        state.next_seq += 1;
+        let seq = state.next_seq;
+        let batch = ReplayBatch { seq, rows };
+        let bytes = batch.host_bytes();
+        while state.host_bytes + bytes > self.max_host_bytes && !state.batches.is_empty() {
+            if let Some(evicted) = state.batches.pop_front() {
+                state.host_bytes = state.host_bytes.saturating_sub(evicted.host_bytes());
+            }
+        }
+        state.host_bytes += bytes;
+        state.batches.push_back(batch);
+        drop(state);
+        self.changed.notify_all();
+        Some(seq)
+    }
+
+    /// Current host-RAM footprint of retained batches in bytes.
+    pub(crate) fn host_bytes(&self) -> usize {
+        service::lock(&self.state).host_bytes
+    }
+
+    /// Snapshots matching real batches from most recent to oldest, preferring multi-row batches
+    /// (`rows.len() >= 2`) for `B/2 + B/2` half-batch self-calibration and falling back to
+    /// single-row batches when only c=1 or warmup traffic exists.
+    pub(crate) fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
+        let state = service::lock(&self.state);
+        filter_batches(state.batches.iter().rev(), filter)
+    }
+}
+
+#[cfg(test)]
+impl ReplaySource for ReplayRing {
+    fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
+        ReplayRing::snapshot(self, filter)
+    }
+
+    fn snapshot_or_wait(
+        &self,
+        filter: &ReplayFilter,
+        timeout: Duration,
+    ) -> Result<Vec<ReplayBatch>> {
+        let deadline = Instant::now() + timeout;
+        let mut state = service::lock(&self.state);
+        loop {
+            let matching = filter_batches(state.batches.iter().rev(), filter);
+            if !matching.is_empty() {
+                return Ok(matching);
+            }
+            if state.closed {
+                bail!("replay buffer closed before any real batch arrived");
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!(
+                    "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \
+                     (send a real warmup request before triggering an idle update)",
+                    timeout.as_secs()
+                );
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+        }
+    }
+
+    fn close(&self) {
+        service::lock(&self.state).closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Filters candidate real batches according to `filter`, preferring multi-row batches (`B >= 2`)
+/// first so `B/2 + B/2` self-calibration splits real concurrent rows whenever available.
+#[cfg(test)]
+pub(crate) fn filter_batches<'a>(
+    batches: impl IntoIterator<Item = &'a ReplayBatch>,
+    filter: &ReplayFilter,
+) -> Vec<ReplayBatch> {
+    if filter.max_batches == 0 || filter.max_total_tokens == 0 {
+        return Vec::new();
+    }
+    let mut multi_row = Vec::new();
+    let mut single_row = Vec::new();
+
+    for batch in batches {
+        let rows: Vec<ReplayRow> = batch
+            .rows
+            .iter()
+            .filter(|row| !(filter.exclude_multimodal && row.has_multimodal))
+            .filter(|row| captured_len(row) > 0)
+            .filter(|row| {
+                filter
+                    .max_row_tokens
+                    .is_none_or(|limit| row.total_tokens() <= limit)
+            })
+            .cloned()
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        // Keep the largest prefix of real rows that fits inside `max_total_tokens`.
+        let mut kept = Vec::new();
+        let mut tokens = 0_usize;
+        for row in rows {
+            let row_tokens = row.total_tokens();
+            if tokens + row_tokens <= filter.max_total_tokens {
+                tokens += row_tokens;
+                kept.push(row);
+            }
+        }
+        if kept.is_empty() {
+            continue;
+        }
+        let filtered = ReplayBatch {
+            seq: batch.seq,
+            rows: kept,
+        };
+        if filtered.rows.len() >= 2 {
+            multi_row.push(filtered);
+        } else {
+            single_row.push(filtered);
+        }
+    }
+
+    let mut selected = Vec::with_capacity(filter.max_batches);
+    for batch in multi_row.into_iter().chain(single_row) {
+        if selected.len() >= filter.max_batches {
+            break;
+        }
+        selected.push(batch);
+    }
+    selected
+}
+
+/// Deployment runner shape parameters that govern how real replay batches map onto buckets and
+/// columns.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayShape {
+    pub(crate) max_model_len: u32,
+    pub(crate) prefill: Cow<'static, str>,
+    pub(crate) decode: Cow<'static, str>,
+    /// Maximum rows a decode bucket of the deployment can execute in one step.
+    pub(crate) decode_rows: u32,
+    /// Draft tokens carried per verification step (`0` when speculative decoding is disabled).
+    pub(crate) drafts: u32,
+    /// Maximum tokens fed per prefill chunk.
+    pub(crate) max_prefill_chunk: u32,
+    /// Model vocabulary size for token-id bounds validation.
+    pub(crate) vocabulary: u32,
+}
+
+impl ReplayShape {
+    /// Effective decode stride (`1` without speculation, `1 + drafts` with speculation).
+    pub(crate) fn stride(&self) -> u32 {
+        self.drafts.saturating_add(1)
+    }
+
+    /// Maximum single-row token length (`prefix + step`) that still leaves room for
+    /// [`FOLLOWUP_DECODE_STEPS`] follow-up decode steps within `max_model_len`.
+    pub(crate) fn max_captured_row_len(&self) -> u32 {
+        let followup_tokens = (FOLLOWUP_DECODE_STEPS as u32).saturating_mul(self.stride());
+        self.max_model_len.saturating_sub(followup_tokens).max(1)
+    }
+
+    /// Maximum prefill chunk length used during prefix reconstruction.
+    pub(crate) fn chunk_size(&self) -> u32 {
+        self.max_prefill_chunk.clamp(1, DEFAULT_PREFILL_CHUNK)
+    }
+}
+
+/// Outputs captured from one executed replay step on the host.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub(crate) struct StepOutputs {
+    /// Number of logits rows produced by this step.
+    pub(crate) rows: usize,
+    /// Argmax chosen token per logits row.
+    pub(crate) chosen: Vec<u32>,
+    /// Row-major logits `[rows, vocabulary]` in f32.
+    pub(crate) logits: Vec<f32>,
+    /// Per-slot next inputs (`[chosen_token, draft_1, ...]`) when speculating.
+    pub(crate) futures: Vec<Vec<u32>>,
+    /// Per-slot committed cache length after the step.
+    pub(crate) lengths: Vec<u32>,
+    /// Whether this step is scored by `NumericGate` (false for prefix-reconstruction chunks,
+    /// true for the captured step and all `D = 4` follow-up decode steps).
+    pub(crate) scored: bool,
+}
+
+/// Outputs of every executed step in one replay plan on one rank.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub(crate) struct SuiteOutputs {
+    pub(crate) steps: Vec<StepOutputs>,
+}
+
+/// One executable step in a [`ReplayPlan`].
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayStep {
+    pub(crate) label: String,
+    pub(crate) bucket: usize,
+    pub(crate) columns: Columns,
+    /// Whether this step's logits participate in `NumericGate` scoring.
+    pub(crate) scored: bool,
+    /// Explicit `(slot, tokens)` forced into device `Slots::future` immediately before this step
+    /// runs (used to inject captured real decode `step_tokens` or recorded `followup_tokens`).
+    pub(crate) force_before: Vec<(u32, Vec<u32>)>,
+    /// Logical batch row index (`0..B`) for each logits row emitted by this step, allowing
+    /// half-batch outputs to reassemble in exact `0..B` order for matched-sample calibration.
+    pub(crate) logical_rows: Vec<usize>,
+}
+
+impl ReplayStep {
+    /// The slot owning each logits row produced by this step.
+    pub(crate) fn logits_slots(&self, bucket: &Bucket) -> Vec<u32> {
+        let rows = &self.columns.rows;
+        rows.calls
+            .iter()
+            .flat_map(|call| {
+                let offset = |row: u32| rows.query_offsets[row as usize] as usize;
+                let tokens: usize = match bucket.is_decode() {
+                    true => offset(call.rows.end) - offset(call.rows.start),
+                    false => call.rows.len(),
+                };
+                std::iter::repeat_n(call.slot, tokens)
+            })
+            .collect()
+    }
+}
+
+/// A deterministic sequence of steps replaying a real batch (or one half of it).
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayPlan {
+    /// Highest 1-based slot index addressed by this plan (`1..=slots`).
+    pub(crate) slots: u32,
+    /// Exact 1-based slot IDs active in this plan (`full_row + 1` for each row in the subset),
+    /// preserving every row's `PoisonPool` slot and page allocation between `full` and `halves`.
+    pub(crate) active_slots: Vec<u32>,
+    /// Pages required by each active slot (in `active_slots` order; for `full`, `pages[s - 1]`
+    /// for slot `s`).
+    pub(crate) pages: Vec<u32>,
+    /// Unique buckets required by this plan's steps.
+    pub(crate) buckets: Vec<Bucket>,
+    /// Ordered steps: prefix reconstruction -> captured step -> `D = 4` follow-up decode steps.
+    pub(crate) steps: Vec<ReplayStep>,
+    /// Maps each 1-based slot `s` (`slot_to_full_row[s - 1]`) back to its original 0-based row
+    /// index in the full `B`-row batch.
+    pub(crate) slot_to_full_row: Vec<usize>,
+}
+
+impl ReplayPlan {
+    /// Whether any step verifies speculative drafts (`stride > 1`).
+    pub(crate) fn speculates(&self) -> bool {
+        self.buckets.iter().any(|bucket| bucket.stride() > 1)
+    }
+
+    /// Number of scored steps in this plan (captured step(s) + `D = 4` follow-up decodes).
+    pub(crate) fn scored_step_count(&self) -> usize {
+        self.steps.iter().filter(|step| step.scored).count()
+    }
+
+    /// Builds a replay plan for `rows` (with their original indices in the full batch
+    /// `full_row_indices`). When `split_single_prefill` is true (used only for the `B == 1`
+    /// self-calibration perturbation when a single real warmup request exists), the single row's
+    /// prefill is split at `T / 2` into two real half-chunks.
+    pub(crate) fn build_subset(
+        rows: &[ReplayRow],
+        full_row_indices: &[usize],
+        shape: &ReplayShape,
+        page: u32,
+        split_single_prefill: bool,
+    ) -> Result<Self> {
+        if rows.is_empty() {
+            bail!("cannot build a replay plan from zero real rows");
+        }
+        if rows.len() != full_row_indices.len() {
+            bail!("replay row slice and full-row index mapping lengths differ");
+        }
+        let max_captured = shape.max_captured_row_len() as usize;
+        for (idx, row) in rows.iter().enumerate() {
+            if captured_len(row) == 0 {
+                bail!("replay row {idx} has zero captured tokens");
+            }
+            if captured_len(row) > max_captured {
+                bail!(
+                    "replay row {idx} length {} exceeds max_captured_row_len {max_captured} \
+                     (max_model_len {})",
+                    captured_len(row),
+                    shape.max_model_len
+                );
+            }
+            for &token in row
+                .prefix_tokens
+                .iter()
+                .chain(&row.step_tokens)
+                .chain(&row.followup_tokens)
+            {
+                if shape.vocabulary > 0 && token >= shape.vocabulary {
+                    bail!(
+                        "replay row {idx} contains token {token} >= vocabulary {}",
+                        shape.vocabulary
+                    );
+                }
+            }
+        }
+
+        let max_slot = full_row_indices
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |row| row + 1);
+        let active_slots: Vec<u32> = full_row_indices
+            .iter()
+            .map(|&row| (row + 1) as u32)
+            .collect();
+        let mut builder = ReplayPlanBuilder {
+            shape,
+            page: page.max(1),
+            buckets: Vec::new(),
+            steps: Vec::new(),
+            lengths: vec![0_u32; max_slot],
+        };
+
+        let is_decode_batch = rows.iter().any(|row| row.kind == ReplayKind::Decode);
+        let chunk_size = shape.chunk_size() as usize;
+
+        // Stage 1: Reconstruct prefix KV / recurrent state for each row.
+        //
+        // Every row keeps its original `full` slot ID (`full_row + 1`) even inside `half_1` so
+        // asymmetric row lengths always address their own `PoisonPool` blocks and page counts
+        // (and inactive half slots stay filled with `0x7FC0_0000` NaN).
+        //
+        // For multi-row batches (`rows.len() >= 2`), pack rows into batched prefill steps so
+        // `golden_full` (`B` rows) and `golden_half_0` / `golden_half_1` (`B/2` rows) execute
+        // genuinely distinct TensorCore GEMM / MoE tile batch sizes during prefix construction as
+        // well as decode (matching live batched prefill and faithfully measuring natural BF16 /
+        // MoE-routing variance `eps_nat`). Single-row batches (`B == 1`) keep `split_single_prefill`
+        // `T/2 + T/2` chunk splitting for calibration.
+        if rows.len() == 1 {
+            let row = &rows[0];
+            let full_row = full_row_indices[0];
+            let slot = (full_row + 1) as u32;
+            match row.kind {
+                ReplayKind::Decode => {
+                    let prefix = &row.prefix_tokens;
+                    if !prefix.is_empty() {
+                        builder.push_prefill_chunks(
+                            slot,
+                            full_row,
+                            prefix,
+                            chunk_size,
+                            split_single_prefill && prefix.len() >= 2,
+                            false,
+                        );
+                    }
+                }
+                ReplayKind::Prefill => {
+                    if !row.prefix_tokens.is_empty() {
+                        builder.push_prefill_chunks(
+                            slot,
+                            full_row,
+                            &row.prefix_tokens,
+                            chunk_size,
+                            false,
+                            false,
+                        );
+                    }
+                    let captured = if row.step_tokens.is_empty() {
+                        &row.prefix_tokens
+                    } else {
+                        &row.step_tokens
+                    };
+                    if !row.step_tokens.is_empty() {
+                        builder.push_prefill_chunks(
+                            slot,
+                            full_row,
+                            captured,
+                            chunk_size,
+                            split_single_prefill && captured.len() >= 2,
+                            true,
+                        );
+                    }
+                }
+            }
+        } else {
+            // Pack all unscored prefix tokens (`Decode.prefix_tokens` and `Prefill.prefix_tokens`)
+            // into batched multi-row prefill steps up to `chunk_size` tokens per step.
+            let prefix_items: Vec<(u32, usize, &[u32])> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(local_idx, row)| {
+                    if row.prefix_tokens.is_empty() {
+                        None
+                    } else {
+                        let full_row = full_row_indices[local_idx];
+                        Some((
+                            (full_row + 1) as u32,
+                            full_row,
+                            row.prefix_tokens.as_slice(),
+                        ))
+                    }
+                })
+                .collect();
+            builder.push_batched_prefill_tokens(&prefix_items, chunk_size, false);
+
+            // For `ReplayKind::Prefill` rows, feed any captured `step_tokens` with the final chunk
+            // of each row scored.
+            let captured_items: Vec<(u32, usize, &[u32])> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(local_idx, row)| {
+                    if row.kind == ReplayKind::Prefill && !row.step_tokens.is_empty() {
+                        let full_row = full_row_indices[local_idx];
+                        Some(((full_row + 1) as u32, full_row, row.step_tokens.as_slice()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !captured_items.is_empty() {
+                builder.push_batched_prefill_tokens(&captured_items, chunk_size, true);
+            }
+        }
+
+        // Stage 2: Execute the captured batched Decode step when the batch contains Decode rows.
+        if is_decode_batch {
+            let mut decode_entries = Vec::new();
+            let mut force_before = Vec::new();
+            let mut logical_rows = Vec::new();
+            let mut max_stride = 1_u32;
+
+            for (local_idx, row) in rows.iter().enumerate() {
+                if row.kind != ReplayKind::Decode {
+                    continue;
+                }
+                let full_row = full_row_indices[local_idx];
+                let slot = (full_row + 1) as u32;
+                let step_stride = (row.step_tokens.len() as u32).clamp(1, shape.stride());
+                max_stride = max_stride.max(step_stride);
+                decode_entries.push((slot, builder.lengths[(slot - 1) as usize]));
+                force_before.push((slot, row.step_tokens[..step_stride as usize].to_vec()));
+                for _ in 0..step_stride {
+                    logical_rows.push(full_row);
+                }
+            }
+            if !decode_entries.is_empty() {
+                builder.push_decode_step(
+                    "captured decode",
+                    &decode_entries,
+                    max_stride,
+                    force_before,
+                    logical_rows,
+                    true,
+                );
+            }
+        }
+
+        // Stage 3: Execute `D = 4` teacher-forced follow-up decode steps over all rows in the
+        // subset.
+        let followup_stride = shape.stride();
+        for d in 0..FOLLOWUP_DECODE_STEPS {
+            let active_entries: Vec<(u32, u32)> = active_slots
+                .iter()
+                .map(|&slot| (slot, builder.lengths[(slot - 1) as usize]))
+                .collect();
+            // Stop cleanly if any row would exceed `max_model_len`.
+            if active_entries
+                .iter()
+                .any(|&(_, pos)| pos.saturating_add(followup_stride) > shape.max_model_len)
+            {
+                break;
+            }
+            // When not speculating and the real `ReplayRow` already recorded `followup_tokens[d]`,
+            // force that exact observed real token before the step (for both GoldenRef and
+            // Candidate). Otherwise leave `force_before` empty so GoldenRef chooses greedily and
+            // teacher-forces both half-batches and Candidate onto GoldenRef's chosen tokens/drafts.
+            let mut force_before = Vec::new();
+            if followup_stride == 1 {
+                for (local_idx, row) in rows.iter().enumerate() {
+                    if let Some(&tok) = row.followup_tokens.get(d) {
+                        let slot = active_slots[local_idx];
+                        force_before.push((slot, vec![tok]));
+                    }
+                }
+            }
+            let mut logical_rows = Vec::with_capacity(rows.len() * followup_stride as usize);
+            for &full_row in full_row_indices {
+                for _ in 0..followup_stride {
+                    logical_rows.push(full_row);
+                }
+            }
+            builder.push_decode_step(
+                &format!("followup decode {}", d + 1),
+                &active_entries,
+                followup_stride,
+                force_before,
+                logical_rows,
+                true,
+            );
+        }
+
+        let slots = max_slot as u32;
+        let pages: Vec<u32> = active_slots
+            .iter()
+            .map(|&slot| {
+                builder.lengths[(slot - 1) as usize]
+                    .div_ceil(page.max(1))
+                    .max(2)
+            })
+            .collect();
+        Ok(Self {
+            slots,
+            active_slots,
+            pages,
+            buckets: builder.buckets,
+            steps: builder.steps,
+            slot_to_full_row: (0..max_slot).collect(),
+        })
+    }
+}
+
+/// Paired full-batch and matched-sample half-batch plans for one real [`ReplayBatch`].
+#[derive(Clone, Debug)]
+pub(crate) struct CalibratedPlan {
+    /// Original real batch selected from `ReplayBuffer`.
+    pub(crate) batch: ReplayBatch,
+    /// Full `B`-row plan executed on `GoldenRef` and on `Candidate`.
+    pub(crate) full: ReplayPlan,
+    /// Matched-sample perturbation plans executed on `GoldenRef`:
+    /// - `[half_0, half_1]` (`rows[..B/2]` and `rows[B/2..]`) when `B >= 2`;
+    /// - `[split_0]` (`T/2 + T/2` prefill split) when `B == 1`.
+    pub(crate) halves: Vec<ReplayPlan>,
+    /// Union of all buckets across `full` and `halves`, so `StepRunner` profiles every bucket
+    /// needed by both full and half-batch execution.
+    pub(crate) all_buckets: Vec<Bucket>,
+}
+
+impl CalibratedPlan {
+    /// Builds the full-batch and matched-sample half-batch plans from one real `batch`.
+    pub(crate) fn build(batch: &ReplayBatch, shape: &ReplayShape, page: u32) -> Result<Self> {
+        if batch.rows.is_empty() {
+            bail!("cannot build a calibrated sanitizer plan from an empty ReplayBatch");
+        }
+        let max_rows = shape.decode_rows.max(1) as usize;
+        let clamped_rows: Vec<ReplayRow> = batch.rows.iter().take(max_rows).cloned().collect();
+        let batch = ReplayBatch {
+            seq: batch.seq,
+            rows: clamped_rows,
+        };
+        let b = batch.rows.len();
+        let full_indices: Vec<usize> = (0..b).collect();
+        let full = ReplayPlan::build_subset(&batch.rows, &full_indices, shape, page, false)?;
+
+        let halves = if b >= 2 {
+            let mid = b / 2;
+            let first = ReplayPlan::build_subset(
+                &batch.rows[..mid],
+                &full_indices[..mid],
+                shape,
+                page,
+                false,
+            )?;
+            let second = ReplayPlan::build_subset(
+                &batch.rows[mid..],
+                &full_indices[mid..],
+                shape,
+                page,
+                false,
+            )?;
+            vec![first, second]
+        } else {
+            let split = ReplayPlan::build_subset(&batch.rows, &full_indices, shape, page, true)?;
+            vec![split]
+        };
+
+        let mut all_buckets = full.buckets.clone();
+        for half in &halves {
+            for bucket in &half.buckets {
+                if !all_buckets.contains(bucket) {
+                    all_buckets.push(bucket.clone());
+                }
+            }
+        }
+
+        Ok(Self {
+            batch,
+            full,
+            halves,
+            all_buckets,
+        })
+    }
+
+    /// Reassembles the scored logits rows produced by [`Self::halves`] into a single
+    /// [`SuiteOutputs`] aligned 1-to-1 with [`Self::full`]'s scored steps and row order `0..B`.
+    ///
+    /// Returns `None` if any half output is missing or mismatched in row count.
+    pub(crate) fn reassemble_halves(
+        &self,
+        half_outputs: &[Option<SuiteOutputs>],
+    ) -> Option<SuiteOutputs> {
+        if half_outputs.len() != self.halves.len() {
+            return None;
+        }
+        let unwrapped: Vec<&SuiteOutputs> = half_outputs
+            .iter()
+            .map(Option::as_ref)
+            .collect::<Option<Vec<_>>>()?;
+
+        // Single-row case: 1-to-1 scored steps directly from `halves[0]`.
+        if self.batch.rows.len() == 1 {
+            let split_plan = &self.halves[0];
+            let split_out = unwrapped[0];
+            let full_scored_count = self.full.scored_step_count();
+            let split_scored: Vec<&StepOutputs> = split_plan
+                .steps
+                .iter()
+                .zip(&split_out.steps)
+                .filter(|(step, _)| step.scored)
+                .map(|(_, out)| out)
+                .collect();
+            if split_scored.len() != full_scored_count {
+                return None;
+            }
+            let mut assembled = Vec::with_capacity(self.full.steps.len());
+            let mut cursor = 0;
+            for step in &self.full.steps {
+                if step.scored {
+                    assembled.push(split_scored[cursor].clone());
+                    cursor += 1;
+                } else {
+                    assembled.push(StepOutputs::default());
+                }
+            }
+            return Some(SuiteOutputs { steps: assembled });
+        }
+
+        // Multi-row case (`B >= 2`): each scored step of `full` receives rows from `half_0`
+        // (`0..mid`) and `half_1` (`mid..B`), placed at the exact row positions matching `full`'s
+        // `logical_rows`.
+        let mut assembled = Vec::with_capacity(self.full.steps.len());
+
+        // Pre-index scored steps of each half by `(scored_ordinal, logical_row)` -> row slices.
+        // Note: a `Prefill` batch scores one prefill step per row, so its scored steps map by
+        // `logical_row` across the prefill phase and by follow-up ordinal `d` across follow-ups.
+        let mut half_scored_rows: Vec<Vec<(usize, Vec<f32>, u32)>> =
+            vec![Vec::new(); self.full.steps.len()];
+
+        // Collect all scored rows from each half, grouped into:
+        // - per-row captured prefill logits (for `Prefill` rows)
+        // - batched captured decode + `D = 4` follow-up decode logits (by decode step ordinal).
+        let mut prefill_by_row: Vec<Option<(Vec<f32>, u32)>> = vec![None; self.batch.rows.len()];
+        let mut decode_steps_by_ordinal: Vec<Vec<(usize, Vec<f32>, u32)>> = Vec::new();
+
+        for (half_plan, half_out) in self.halves.iter().zip(&unwrapped) {
+            if half_plan.steps.len() != half_out.steps.len() {
+                return None;
+            }
+            let mut decode_ordinal = 0_usize;
+            for (step, out) in half_plan.steps.iter().zip(&half_out.steps) {
+                if !step.scored {
+                    continue;
+                }
+                let width = out.logits.len() / out.rows.max(1);
+                if width == 0 || out.rows != step.logical_rows.len() {
+                    return None;
+                }
+                let is_decode = half_plan.buckets[step.bucket].is_decode();
+                if is_decode {
+                    if decode_steps_by_ordinal.len() <= decode_ordinal {
+                        decode_steps_by_ordinal.push(Vec::new());
+                    }
+                    for (local_row, &logical_row) in step.logical_rows.iter().enumerate() {
+                        let start = local_row * width;
+                        let logits = out.logits[start..start + width].to_vec();
+                        let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
+                        decode_steps_by_ordinal[decode_ordinal].push((logical_row, logits, chosen));
+                    }
+                    decode_ordinal += 1;
+                } else {
+                    for (local_row, &logical_row) in step.logical_rows.iter().enumerate() {
+                        let start = local_row * width;
+                        let logits = out.logits[start..start + width].to_vec();
+                        let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
+                        prefill_by_row[logical_row] = Some((logits, chosen));
+                    }
+                }
+            }
+        }
+
+        let mut decode_ordinal = 0_usize;
+        for (full_step_idx, step) in self.full.steps.iter().enumerate() {
+            if !step.scored {
+                assembled.push(StepOutputs::default());
+                continue;
+            }
+            let is_decode = self.full.buckets[step.bucket].is_decode();
+            if is_decode {
+                let pool = decode_steps_by_ordinal.get(decode_ordinal)?;
+                decode_ordinal += 1;
+                // Reorder rows to match `step.logical_rows` 1-to-1 (handling stride > 1 where
+                // the same logical row appears `stride` consecutive times).
+                let mut per_row_queues: std::collections::BTreeMap<
+                    usize,
+                    VecDeque<(Vec<f32>, u32)>,
+                > = std::collections::BTreeMap::new();
+                for (logical_row, logits, chosen) in pool {
+                    per_row_queues
+                        .entry(*logical_row)
+                        .or_default()
+                        .push_back((logits.clone(), *chosen));
+                }
+                let mut logits = Vec::new();
+                let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                for &logical_row in &step.logical_rows {
+                    let (row_logits, tok) = per_row_queues.get_mut(&logical_row)?.pop_front()?;
+                    logits.extend_from_slice(&row_logits);
+                    chosen.push(tok);
+                }
+                half_scored_rows[full_step_idx].clear();
+                assembled.push(StepOutputs {
+                    rows: step.logical_rows.len(),
+                    chosen,
+                    logits,
+                    futures: Vec::new(),
+                    lengths: Vec::new(),
+                    scored: true,
+                });
+            } else {
+                let mut logits = Vec::new();
+                let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                for &logical_row in &step.logical_rows {
+                    let (row_logits, tok) = prefill_by_row.get(logical_row)?.as_ref()?;
+                    logits.extend_from_slice(row_logits);
+                    chosen.push(*tok);
+                }
+                assembled.push(StepOutputs {
+                    rows: step.logical_rows.len(),
+                    chosen,
+                    logits,
+                    futures: Vec::new(),
+                    lengths: Vec::new(),
+                    scored: true,
+                });
+            }
+        }
+
+        Some(SuiteOutputs { steps: assembled })
+    }
+}
+
+/// Returns the decreasing row counts tried when narrowing a batch of `upper` rows to fit
+/// `avail_kv_bytes`: `upper`, followed by every descending power of two strictly below `upper`
+/// (`..., 8, 4, 2, 1`).
+///
+/// Using descending powers of two ensures reclaim-and-retry after first-forward driver/cuBLASLt
+/// initialization never skips balanced multi-row `B/2 + B/2` sizes such as `4` (`2 + 2`) when
+/// narrowing from `5..=7` rows (preventing an unnecessary jump straight to `2` rows (`1 + 1`)
+/// whose single-row halves underestimate `eps_nat`), while keeping pre-profiled
+/// [`candidate_buckets`] compact because each power-of-two half reuses the next lower entry.
+pub(crate) fn shrink_row_counts(upper: usize) -> Vec<usize> {
+    if upper == 0 {
+        return Vec::new();
+    }
+    let mut counts = vec![upper];
+    if upper > 1 {
+        let mut p = 1_usize << (usize::BITS - 1 - (upper - 1).leading_zeros());
+        while p >= 1 {
+            counts.push(p);
+            p >>= 1;
+        }
+    }
+    counts
+}
+
+/// Computes the union of buckets and maximum slot count across all candidate batches and halved
+/// shrink sizes that [`select_fitting_batch`] can emit, so `load_ranks` profiles every bucket
+/// `CalibratedPlan::build` may subsequently run.
+pub(crate) fn candidate_buckets(
+    batches: &[ReplayBatch],
+    shape: &ReplayShape,
+    page: u32,
+) -> Result<(Vec<Bucket>, u32)> {
+    let max_captured = shape.max_captured_row_len() as usize;
+    let max_decode_rows = shape.decode_rows.max(1) as usize;
+    let mut buckets = Vec::new();
+    let mut max_slots = 1_u32;
+
+    for batch in batches {
+        let valid_rows: Vec<ReplayRow> = batch
+            .rows
+            .iter()
+            .filter(|row| !row.has_multimodal)
+            .filter(|row| captured_len(row) > 0 && captured_len(row) <= max_captured)
+            .cloned()
+            .collect();
+        let upper = valid_rows.len().min(max_decode_rows);
+        for k in shrink_row_counts(upper) {
+            let sub = ReplayBatch {
+                seq: batch.seq,
+                rows: valid_rows[..k].to_vec(),
+            };
+            let plan = CalibratedPlan::build(&sub, shape, page)?;
+            max_slots = max_slots.max(plan.full.slots);
+            for bucket in plan.all_buckets {
+                if !buckets.contains(&bucket) {
+                    buckets.push(bucket);
+                }
+            }
+        }
+    }
+    if buckets.is_empty() {
+        bail!("no valid real ReplayBatch rows available to profile sanitizer buckets");
+    }
+    Ok((buckets, max_slots))
+}
+
+/// Selects the best real batch from `batches` that fits strictly inside `max_replay_tokens`,
+/// optional `max_rows_cap` (used on reclaim-and-retry after first-forward driver/cuBLASLt memory
+/// is measured), and `avail_bytes` using exact [`poison::build_poison_layout`] and
+/// `non_arena_bytes_for_plan(slots, all_buckets)` byte counts (zero estimation or headroom).
+///
+/// Prefers batches with `B >= 2` rows (for `B/2 + B/2` self-calibration), picking the largest
+/// fitting `k` from [`shrink_row_counts`] (`upper`, then halving down to `2` and `1`) so every
+/// emitted row count matches a pre-profiled bucket from [`candidate_buckets`]. Returns `None`
+/// when no real row fits; never fabricates synthetic tokens.
+pub(crate) fn select_fitting_batch<F>(
+    batches: &[ReplayBatch],
+    layout: &CacheLayout,
+    shape: &ReplayShape,
+    max_replay_tokens: usize,
+    max_rows_cap: Option<usize>,
+    avail_bytes: u64,
+    non_arena_bytes_for_plan: F,
+) -> Option<ReplayBatch>
+where
+    F: Fn(u32, &[Bucket]) -> u64,
+{
+    let page = layout.positions.max(1);
+    let max_captured = shape.max_captured_row_len() as usize;
+    let max_decode_rows = shape.decode_rows.max(1) as usize;
+
+    let fitting_bytes = |seq: u64, rows: &[ReplayRow]| -> Option<u64> {
+        if rows.is_empty() || rows.len() > max_decode_rows {
+            return None;
+        }
+        if max_rows_cap.is_some_and(|cap| rows.len() > cap) {
+            return None;
+        }
+        let total_tokens: usize = rows.iter().map(ReplayRow::total_tokens).sum();
+        if total_tokens == 0 || total_tokens > max_replay_tokens {
+            return None;
+        }
+        let sub = ReplayBatch {
+            seq,
+            rows: rows.to_vec(),
+        };
+        let plan = CalibratedPlan::build(&sub, shape, page).ok()?;
+        let slots = plan.full.slots + 1;
+        let non_arena = non_arena_bytes_for_plan(slots, &plan.all_buckets);
+        let arena_budget = avail_bytes.checked_sub(non_arena)?;
+        let placed = poison::build_poison_layout(layout, &plan.full.pages, Some(arena_budget));
+        let unit = crate::memory::pool::layout::MAX_ALIGN;
+        let units = placed.total_bytes.div_ceil(unit);
+        let arena_bytes = units.saturating_mul(unit);
+        (arena_bytes <= arena_budget).then(|| non_arena.saturating_add(arena_bytes))
+    };
+
+    let mut best_multi: Option<(ReplayBatch, u64)> = None;
+    let mut fallback_single: Option<(ReplayBatch, u64)> = None;
+
+    for batch in batches {
+        let valid_rows: Vec<ReplayRow> = batch
+            .rows
+            .iter()
+            .filter(|row| !row.has_multimodal)
+            .filter(|row| captured_len(row) > 0 && captured_len(row) <= max_captured)
+            .filter(|row| {
+                shape.vocabulary == 0
+                    || row
+                        .prefix_tokens
+                        .iter()
+                        .chain(&row.step_tokens)
+                        .chain(&row.followup_tokens)
+                        .all(|&tok| tok < shape.vocabulary)
+            })
+            .cloned()
+            .collect();
+        if valid_rows.is_empty() {
+            continue;
+        }
+        let upper = valid_rows.len().min(max_decode_rows);
+        // Filter the pre-profiled `shrink_row_counts(upper)` schedule by `max_rows_cap` so every
+        // narrowed candidate is guaranteed to have pre-profiled buckets from `candidate_buckets`.
+        // At equal row count `k`, prefer the real batch with smaller exact GPU footprint (and
+        // fewer tokens) so cross-layout successors (e.g. TP4 -> TP8 with higher communicator base
+        // memory) retain maximum headroom to replay the exact same `batch_digest` within
+        // `sanitizer_config.memory_limit`.
+        for k in shrink_row_counts(upper)
+            .into_iter()
+            .filter(|&k| max_rows_cap.is_none_or(|cap| k <= cap))
+        {
+            if let Some(total_bytes) = fitting_bytes(batch.seq, &valid_rows[..k]) {
+                let candidate = ReplayBatch {
+                    seq: batch.seq,
+                    rows: valid_rows[..k].to_vec(),
+                };
+                if k >= 2 {
+                    let better = match &best_multi {
+                        None => true,
+                        Some((best, best_bytes)) => {
+                            k > best.rows.len()
+                                || (k == best.rows.len()
+                                    && (total_bytes, candidate.total_tokens())
+                                        < (*best_bytes, best.total_tokens()))
+                        }
+                    };
+                    if better {
+                        best_multi = Some((candidate, total_bytes));
+                    }
+                } else {
+                    let better = match &fallback_single {
+                        None => true,
+                        Some((best, best_bytes)) => {
+                            (total_bytes, candidate.total_tokens())
+                                < (*best_bytes, best.total_tokens())
+                        }
+                    };
+                    if better {
+                        fallback_single = Some((candidate, total_bytes));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    best_multi.or(fallback_single).map(|(batch, _)| batch)
+}
+
+struct ReplayPlanBuilder<'a> {
+    shape: &'a ReplayShape,
+    page: u32,
+    buckets: Vec<Bucket>,
+    steps: Vec<ReplayStep>,
+    lengths: Vec<u32>,
+}
+
+impl ReplayPlanBuilder<'_> {
+    fn bucket(&mut self, bucket: Bucket) -> usize {
+        match self.buckets.iter().position(|held| *held == bucket) {
+            Some(index) => index,
+            None => {
+                self.buckets.push(bucket);
+                self.buckets.len() - 1
+            }
+        }
+    }
+
+    /// Emits prefill chunk steps for `tokens` on `slot`. When `split_at_half` is true and
+    /// `tokens.len() >= 2`, forces a split at `tokens.len() / 2` so `B == 1` self-calibration
+    /// measures real GEMM/attention chunk perturbation without synthetic tokens.
+    fn push_prefill_chunks(
+        &mut self,
+        slot: u32,
+        full_row: usize,
+        tokens: &[u32],
+        chunk_size: usize,
+        split_at_half: bool,
+        score_last: bool,
+    ) {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        if split_at_half && tokens.len() >= 2 {
+            let mid = tokens.len() / 2;
+            for (sub_start, sub_end) in [(0, mid), (mid, tokens.len())] {
+                let mut pos = sub_start;
+                while pos < sub_end {
+                    let next = (pos + chunk_size).min(sub_end);
+                    ranges.push((pos, next));
+                    pos = next;
+                }
+            }
+        } else {
+            let mut pos = 0;
+            while pos < tokens.len() {
+                let next = (pos + chunk_size).min(tokens.len());
+                ranges.push((pos, next));
+                pos = next;
+            }
+        }
+
+        let total_chunks = ranges.len();
+        for (chunk_idx, (lo, hi)) in ranges.into_iter().enumerate() {
+            let slice = &tokens[lo..hi];
+            let count = slice.len() as u32;
+            let start = self.lengths[(slot - 1) as usize];
+            let scored = score_last && (chunk_idx + 1 == total_chunks);
+            let bucket = self.bucket(Bucket::step(
+                self.shape.prefill.clone(),
+                StepMode::PREFILL_GREEDY,
+                1,
+                count,
+            ));
+            let columns = prefill_columns_from_tokens(
+                slot,
+                start,
+                slice,
+                (self.page, self.shape.max_model_len),
+                self.shape.prefill.clone(),
+            );
+            let label = match start {
+                0 => format!("prefill slot {slot} ({count})"),
+                _ => format!("prefill slot {slot} ({start}..{})", start + count),
+            };
+            self.steps.push(ReplayStep {
+                label,
+                bucket,
+                columns,
+                scored,
+                force_before: Vec::new(),
+                logical_rows: vec![full_row],
+            });
+            self.lengths[(slot - 1) as usize] = start + count;
+        }
+    }
+
+    /// Packs multi-row prefill token slices into batched prefill steps bounded by `chunk_size`
+    /// tokens per step. When `score_last` is true, earlier prefix chunks run unscored so the final
+    /// chunk of all rows can be scored together in one batched step when they fit within
+    /// `chunk_size`.
+    fn push_batched_prefill_tokens(
+        &mut self,
+        items: &[(u32, usize, &[u32])],
+        chunk_size: usize,
+        score_last: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let chunk_size = chunk_size.max(1);
+        let mut offsets = vec![0_usize; items.len()];
+
+        let total_len: usize = items.iter().map(|(_, _, toks)| toks.len()).sum();
+        let emit_step = |builder: &mut Self,
+                         entries: Vec<(u32, u32, &[u32])>,
+                         logical_rows: Vec<usize>,
+                         scored: bool| {
+            let total_tokens: usize = entries.iter().map(|(_, _, slice)| slice.len()).sum();
+            let bucket = builder.bucket(Bucket::step(
+                builder.shape.prefill.clone(),
+                StepMode::PREFILL_GREEDY,
+                entries.len() as u32,
+                total_tokens as u32,
+            ));
+            let columns = batched_prefill_columns(
+                &entries,
+                (builder.page, builder.shape.max_model_len),
+                builder.shape.prefill.clone(),
+            );
+            let desc = entries
+                .iter()
+                .map(|&(slot, start, slice)| format!("{slot}@{start}+{}", slice.len()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = format!("batched prefill of {} ({desc})", entries.len());
+            for &(slot, start, slice) in &entries {
+                builder.lengths[(slot - 1) as usize] = start + slice.len() as u32;
+            }
+            builder.steps.push(ReplayStep {
+                label,
+                bucket,
+                columns,
+                scored,
+                force_before: Vec::new(),
+                logical_rows,
+            });
+        };
+
+        if score_last && total_len > chunk_size {
+            // Reserve a final tail of each row so all rows' last tokens land together in a single
+            // batched scored step of at most `chunk_size` tokens.
+            let per_row_tail = (chunk_size / items.len().max(1)).max(1);
+            let tail_lens: Vec<usize> = items
+                .iter()
+                .map(|(_, _, toks)| toks.len().min(per_row_tail))
+                .collect();
+            let lead_ends: Vec<usize> = items
+                .iter()
+                .zip(&tail_lens)
+                .map(|((_, _, toks), &tail)| toks.len() - tail)
+                .collect();
+
+            // Drain all leading chunks unscored in batched steps.
+            loop {
+                let mut entries = Vec::new();
+                let mut logical_rows = Vec::new();
+                let mut budget = chunk_size;
+                for (idx, &(slot, full_row, tokens)) in items.iter().enumerate() {
+                    let off = offsets[idx];
+                    let end = lead_ends[idx];
+                    if off >= end || budget == 0 {
+                        continue;
+                    }
+                    let take = (end - off).min(budget);
+                    let start = self.lengths[(slot - 1) as usize];
+                    entries.push((slot, start, &tokens[off..off + take]));
+                    logical_rows.push(full_row);
+                    offsets[idx] = off + take;
+                    budget -= take;
+                }
+                if entries.is_empty() {
+                    break;
+                }
+                emit_step(self, entries, logical_rows, false);
+            }
+
+            // Emit the final batched scored step containing every row's tail.
+            let mut entries = Vec::with_capacity(items.len());
+            let mut logical_rows = Vec::with_capacity(items.len());
+            for (idx, &(slot, full_row, tokens)) in items.iter().enumerate() {
+                let off = offsets[idx];
+                if off < tokens.len() {
+                    let start = self.lengths[(slot - 1) as usize];
+                    entries.push((slot, start, &tokens[off..]));
+                    logical_rows.push(full_row);
+                    offsets[idx] = tokens.len();
+                }
+            }
+            if !entries.is_empty() {
+                emit_step(self, entries, logical_rows, true);
+            }
+            return;
+        }
+
+        loop {
+            let mut entries: Vec<(u32, u32, &[u32])> = Vec::new();
+            let mut logical_rows: Vec<usize> = Vec::new();
+            let mut budget = chunk_size;
+
+            for (idx, &(slot, full_row, tokens)) in items.iter().enumerate() {
+                let off = offsets[idx];
+                if off >= tokens.len() || budget == 0 {
+                    continue;
+                }
+                let remaining = tokens.len() - off;
+                let take = remaining.min(budget);
+                let start = self.lengths[(slot - 1) as usize];
+                entries.push((slot, start, &tokens[off..off + take]));
+                logical_rows.push(full_row);
+                offsets[idx] = off + take;
+                budget -= take;
+            }
+            if entries.is_empty() {
+                break;
+            }
+            emit_step(self, entries, logical_rows, score_last);
+        }
+    }
+
+    fn push_decode_step(
+        &mut self,
+        kind: &str,
+        rows: &[(u32, u32)],
+        stride: u32,
+        force_before: Vec<(u32, Vec<u32>)>,
+        logical_rows: Vec<usize>,
+        scored: bool,
+    ) {
+        let count = rows.len() as u32;
+        let bucket = self.bucket(Bucket::step(
+            self.shape.decode.clone(),
+            StepMode::DECODE_GREEDY,
+            count,
+            count * stride,
+        ));
+        let columns = decode_columns(
+            rows,
+            stride,
+            (self.page, self.shape.max_model_len),
+            self.shape.decode.clone(),
+        );
+        let positions = rows
+            .iter()
+            .map(|(slot, position)| format!("{slot}@{position}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.steps.push(ReplayStep {
+            label: format!("{kind} of {count} ({positions})"),
+            bucket,
+            columns,
+            scored,
+            force_before,
+            logical_rows,
+        });
+        for &(slot, position) in rows {
+            self.lengths[(slot - 1) as usize] = position + stride;
+        }
+    }
+}
+
+/// Builds prefill [`Columns`] directly from real token IDs `tokens` for `slot` starting at
+/// position `start`.
+pub(crate) fn prefill_columns_from_tokens(
+    slot: u32,
+    start: u32,
+    tokens: &[u32],
+    (page_size, max_kv_len): (u32, u32),
+    function: Cow<'static, str>,
+) -> Columns {
+    batched_prefill_columns(&[(slot, start, tokens)], (page_size, max_kv_len), function)
+}
+
+/// Builds multi-row batched prefill [`Columns`] from `(slot, start_pos, tokens)` entries.
+pub(crate) fn batched_prefill_columns(
+    entries: &[(u32, u32, &[u32])],
+    (page_size, max_kv_len): (u32, u32),
+    function: Cow<'static, str>,
+) -> Columns {
+    let count = entries.len();
+    let total_tokens: usize = entries.iter().map(|(_, _, toks)| toks.len()).sum();
+    let mut calls = Vec::with_capacity(count);
+    let mut positions = Vec::with_capacity(total_tokens);
+    let mut seq_lens = Vec::with_capacity(count);
+    let mut query_offsets = Vec::with_capacity(count + 1);
+    let mut input_ids = Vec::with_capacity(total_tokens);
+    let mut slots = Vec::with_capacity(count);
+
+    let mut cursor = 0_i32;
+    query_offsets.push(0);
+    for (row, &(slot, start, tokens)) in entries.iter().enumerate() {
+        let len = tokens.len() as u32;
+        let end = start + len;
+        calls.push(Row {
+            slot,
+            function: function.clone(),
+            cache_group: 0,
+            rows: row as u32..row as u32 + 1,
+        });
+        for pos in start..end {
+            positions.push(pos as i32);
+        }
+        for &tok in tokens {
+            input_ids.push(tok as i32);
+        }
+        seq_lens.push(end as i32);
+        cursor += len as i32;
+        query_offsets.push(cursor);
+        slots.push(slot as i32);
+    }
+
+    Columns {
+        rows: Rows {
+            calls,
+            positions: positions.clone(),
+            cache_positions: positions,
+            seq_lens,
+            query_offsets,
+            logits_rows: (0..count as i32).collect(),
+        },
+        input_ids,
+        slots,
+        parameters: vec![0.0; PARAMETER_COLUMNS as usize * count],
+        draws: vec![DrawAddress::default(); count],
+        page_size,
+        max_kv_len,
+        ..Columns::default()
+    }
+}
+
+/// Builds batched decode/verification [`Columns`] for `rows` (`(slot, position)`), each advancing
+/// `stride` tokens from each slot's device `Slots::future` row.
+pub(crate) fn decode_columns(
+    rows: &[(u32, u32)],
+    stride: u32,
+    (page_size, max_kv_len): (u32, u32),
+    function: Cow<'static, str>,
+) -> Columns {
+    let count = rows.len();
+    let calls = rows
+        .iter()
+        .enumerate()
+        .map(|(row, &(slot, _))| Row {
+            slot,
+            function: function.clone(),
+            cache_group: 0,
+            rows: row as u32..row as u32 + 1,
+        })
+        .collect();
+    let positions: Vec<i32> = rows
+        .iter()
+        .flat_map(|&(_, position)| (position..position + stride).map(|at| at as i32))
+        .collect();
+    let tokens = positions.len();
+    Columns {
+        rows: Rows {
+            calls,
+            positions: positions.clone(),
+            cache_positions: positions,
+            seq_lens: rows
+                .iter()
+                .map(|&(_, position)| (position + stride) as i32)
+                .collect(),
+            query_offsets: (0..=count as i32).map(|row| row * stride as i32).collect(),
+            logits_rows: (0..count as i32).collect(),
+        },
+        input_ids: vec![-1; tokens],
+        slots: rows.iter().map(|&(slot, _)| slot as i32).collect(),
+        parameters: vec![0.0; PARAMETER_COLUMNS as usize * count],
+        draws: vec![DrawAddress::default(); count],
+        page_size,
+        max_kv_len,
+        ..Columns::default()
+    }
+}

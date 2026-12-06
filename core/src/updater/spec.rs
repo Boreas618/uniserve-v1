@@ -32,6 +32,7 @@ pub ghost struct SpecEpochRecord {
 pub enum SpecContinuation {
     None,
     CopySources,
+    HoldSanitizers,
     SpawnTargets,
     ClaimPrepare,
     ClaimAbandon,
@@ -149,6 +150,7 @@ pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
             &&& match d.continuation {
                 SpecContinuation::None => true,
                 SpecContinuation::CopySources => !u.is_epoch && !u.recovery && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                SpecContinuation::HoldSanitizers => u.is_epoch && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned) && u.targets_len == 0,
                 SpecContinuation::SpawnTargets => u.is_epoch && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
                 SpecContinuation::ClaimPrepare => u.is_epoch && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
                 SpecContinuation::ClaimAbandon => u.is_epoch && !u.back && u.stage == Stage::Abandoned,
@@ -384,6 +386,8 @@ pub open spec fn spec_updater_effect_reply(pre: SpecUpdater, post: SpecUpdater) 
                 SpecContinuation::Programs => post == pre,
                 // A recovery's effects end through `spec_updater_recovery_done`.
                 SpecContinuation::Restarts | SpecContinuation::Publications => post == pre,
+                // Sanitizer holds end through `sanitizer_held_done` (`spec_updater_same_or_settled`).
+                SpecContinuation::HoldSanitizers => post == pre,
                 SpecContinuation::CopySources => {
                     ||| {
                         &&& post.active.is_some()

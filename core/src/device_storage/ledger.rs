@@ -162,6 +162,7 @@ impl DeviceStorage {
         &&& self.ts_reservations@ == other.ts_reservations@
         &&& self.gpu_locations@ == other.gpu_locations@
         &&& self.device_room@ == other.device_room@
+        &&& self.outside_limits == other.outside_limits
         &&& self.locations@ == other.locations@
         &&& self.sessions@ == other.sessions@
     }
@@ -177,6 +178,7 @@ impl DeviceStorage {
         &&& self.next_storage == other.next_storage
         &&& self.locations@ == other.locations@
         &&& self.device_room@ == other.device_room@
+        &&& self.outside_limits == other.outside_limits
         &&& self.sessions@ == other.sessions@
     }
 
@@ -190,6 +192,7 @@ impl DeviceStorage {
         &&& self.ts_reservations@ == other.ts_reservations@
         &&& self.gpu_locations@ == other.gpu_locations@
         &&& self.device_room@ == other.device_room@
+        &&& self.outside_limits == other.outside_limits
         &&& self.locations@ == other.locations@
         &&& self.sessions@ == other.sessions@
         &&& self.outputs.view() == other.outputs.view()
@@ -207,6 +210,7 @@ impl DeviceStorage {
         &&& self.ts_reservations@ == other.ts_reservations@
         &&& self.gpu_locations@ == other.gpu_locations@
         &&& self.device_room@ == other.device_room@
+        &&& self.outside_limits == other.outside_limits
         &&& self.locations@ == other.locations@
         &&& self.sessions@ == other.sessions@
         &&& self.outputs.view() == other.outputs.view()

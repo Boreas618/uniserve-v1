@@ -54,6 +54,7 @@ LedgerView ==
      ten |-> ten,
      sto |-> sto,
      limits |-> limits,
+     outsideLimits |-> outsideLimits,
      res |-> res,
      lost |-> lost,
      wonly |-> wonly,
@@ -128,6 +129,7 @@ Take(m) ==
             \/ ~ENABLED Relocate(m.src, m.tgt, m.b) /\ Unallocate(m.tgt)
       (* A room is a GPU's; the ledger refuses one of a host location. *)
       [] m.in = "Calibrate" -> m.g \in Gpus /\ Calibrate(m.g, m.b)
+      [] m.in = "SetOutsideLimit" -> m.g \in Gpus /\ SetOutsideLimit(m.d, m.g, m.b)
       [] m.in = "OpenSession" -> OpenSession(m.h, m.e, m.g, m.c)
       [] m.in = "CloseSession" -> CloseSession(m.h, m.k)
       [] m.in = "SessionEnd" -> SessionEnd(m.k)

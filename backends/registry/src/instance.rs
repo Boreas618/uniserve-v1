@@ -85,7 +85,7 @@ impl Module {
     /// built-in packages' and its deployment's modules.
     ///
     /// The code is native code the engine runs, so it is read only as the base sealed it
-    /// ([`compile::seal`]): a base process that compiled the bytes writes the code with the
+    /// ([`builder::seal`]): a base process that compiled the bytes writes the code with the
     /// digest of its content, bound to its name (the digest of the bytes and the engine's
     /// compatibility hash, which changes with wasmtime's version and its configuration) and
     /// tagged under the user's sealing key, which no toolchain child (a deployment's build
@@ -106,7 +106,7 @@ impl Module {
         let path = cache.join(COMPILED).join(&name);
         let context = format!("wasmtime code {name}");
 
-        let read = match compile::seal::open_file(&path, &context) {
+        let read = match builder::seal::open_file(&path, &context) {
             // SAFETY: the open file's content is code a base process of this user compiled from
             // these bytes under this engine configuration and serialized (`Module::serialize`):
             // its seal, the digest of that content bound to the bytes' digest and the engine's
@@ -123,7 +123,7 @@ impl Module {
                     None
                 }
             },
-            Err(compile::seal::Refused::Unsealed(_)) => None,
+            Err(builder::seal::Refused::Unsealed(_)) => None,
             Err(refused) => {
                 tracing::warn!(
                     %refused,
@@ -141,7 +141,7 @@ impl Module {
                     .serialize()
                     .map_err(|error| error.to_string())
                     .and_then(|code| {
-                        compile::seal::write_file(&path, &code, &context)
+                        builder::seal::write_file(&path, &code, &context)
                             .map_err(|error| error.to_string())
                     });
                 if let Err(error) = kept {

@@ -190,6 +190,7 @@
 
 mod effects;
 mod helpers;
+pub mod sanitizer;
 mod spec;
 #[cfg(test)]
 mod tests;

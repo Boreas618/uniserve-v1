@@ -77,7 +77,7 @@ fn target_scopes(ranks: std::ops::Range<u32>) -> Vec<process::Scope> {
     let mut claimed = scopes(ranks);
     if !claimed.is_empty() {
         claimed.push(process::Scope {
-            group: proto::SHADOW_BASELINE_GROUP.to_owned(),
+            group: proto::SANITIZER_BASELINE_GROUP.to_owned(),
             rank: first,
         });
     }
@@ -1916,4 +1916,65 @@ async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
         .expect("wait_quiescent succeeds once abandoned cleanup completes");
     assert_eq!(deployment.updater.in_flight(), None);
     assert!(deployment.updater.is_quiescent());
+}
+
+/// An epoch update holds every moved serving world's sanitizer via linear `HoldSanitizer` effects
+/// before spawning any target engine, abandons without spawning if holding fails, and releases
+/// held sanitizers on abandon and rollback (never on commit).
+#[test]
+fn epoch_update_holds_sanitizers_before_spawn_and_releases_on_abandon_or_rollback() {
+    // 1. Holding fails -> update abandons with zero target spawns.
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, LONG);
+    deployment
+        .updater
+        .apply(update)
+        .expect("no update is in flight");
+    deployment.engines.settle(&deployment.updater);
+    let holds = deployment.updater.hold_sanitizers();
+    assert_eq!(holds.len(), 1, "one serving world head must be held");
+    assert_eq!(holds[0].0.launch(), PREVIOUS);
+    assert!(holds[0].0.held());
+    assert!(deployment.engines.stops().is_empty());
+    let (hold, _) = holds.into_iter().next().unwrap();
+    deployment
+        .updater
+        .done(|now_ns| hold.failed("sanitizer hold failed".to_owned(), now_ns));
+    deployment.engines.settle(&deployment.updater);
+    assert_eq!(deployment.status()["phase"], "abandoned");
+    assert!(deployment.updater.hold_sanitizers().is_empty());
+
+    // 2. Holding succeeds, then operator rolls back while preparing -> sanitizer is released.
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, LONG);
+    deployment
+        .updater
+        .apply(update)
+        .expect("no update is in flight");
+    let (hold, _) = deployment
+        .updater
+        .hold_sanitizers()
+        .into_iter()
+        .next()
+        .expect("hold effect emitted");
+    assert!(hold.held());
+    deployment.updater.done(|now_ns| hold.done(now_ns));
+    deployment.engines.settle(&deployment.updater);
+    deployment
+        .updater
+        .rollback(decision("abandon after hold"))
+        .expect("update in flight");
+    deployment.engines.settle(&deployment.updater);
+    let releases = deployment.updater.hold_sanitizers();
+    assert_eq!(
+        releases.len(),
+        1,
+        "held sanitizer must be released on abandon"
+    );
+    assert_eq!(releases[0].0.launch(), PREVIOUS);
+    assert!(!releases[0].0.held());
+    for (release, _) in releases {
+        deployment.updater.done(|now_ns| release.done(now_ns));
+    }
+    assert_eq!(deployment.status()["phase"], "abandoned");
 }

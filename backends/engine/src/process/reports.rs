@@ -125,6 +125,24 @@ impl MainProcess {
             None => self.metrics.queue.push(wire::QueueDepth { rank, depth }),
         }
 
+        // Feed observed decode step latency into colocated sanitizer pacing without touching the
+        // scheduler hot path.
+        if let Some(sanitizer) = &self.sanitizer
+            && let Some(decode) = stats
+                .domain_stats
+                .iter()
+                .find(|domain| domain.domain == "decode" && domain.completed_batches > 0)
+        {
+            let total_us = decode
+                .launch_us
+                .saturating_add(decode.device_us)
+                .saturating_add(decode.completion_us);
+            let mean_step_us = total_us / decode.completed_batches;
+            if mean_step_us > 0 {
+                sanitizer.record_serving_step(std::time::Duration::from_micros(mean_step_us));
+            }
+        }
+
         self.broadcast(&from_engine::Kind::Stats(wire::Stats {
             scheduler: rank,
             snapshot: Some((&stats).into()),
@@ -611,25 +629,33 @@ impl MainProcess {
         }));
     }
 
-    /// `HoldShadow`: holds the resident shadow sandbox ended while an epoch update prepares, or
-    /// releases the hold. A hold ends the sandbox on a thread of its own, its members on the
-    /// peers' hosts included, and responds once every process of it was reaped: the leader starts
-    /// the update's targets only then, so their sandboxes and starts take the device memory this
-    /// one held. A release starts the sandbox again, which computes its baseline in the
-    /// background, and responds at once. An engine that runs no sandbox only responds.
-    pub(super) fn hold_shadow(&mut self, front: usize, hold: &wire::HoldShadow) {
-        self.shadow_held = hold.held;
+    /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares, or
+    /// releases the hold, delegating hold state to [`hlse_core::updater::sanitizer::SanitizerMachine`].
+    /// Because the sanitizer launches on-demand with orderly userspace teardown (zero resident
+    /// idle GPU contexts), steady-state holds complete immediately with zero serving stall; any
+    /// in-flight verification drains through orderly teardown before returning.
+    pub(super) fn hold_sanitizer(&mut self, front: usize, hold: &wire::HoldSanitizer) {
         if !hold.held {
-            self.spawn_shadow();
+            if let Some(sanitizer) = &self.sanitizer {
+                sanitizer.release_hold();
+            } else {
+                self.spawn_sanitizer();
+            }
             return self.operated(front, hold.id, Ok(None));
         }
 
-        let Some(sandbox) = self.shadow.take() else {
+        let Some(sanitizer) = self.sanitizer.clone() else {
             return self.operated(front, hold.id, Ok(None));
         };
         let id = hold.id;
+        let compile_timeout = self.launch.engine_config.builder.timeout;
+        let replay_batches: Vec<proto::replay::ReplayBatch> = if hold.replay_batches.is_empty() {
+            Vec::new()
+        } else {
+            service::msgpack::decode(&hold.replay_batches).unwrap_or_default()
+        };
         self.work(Box::new(move || {
-            sandbox.close();
+            sanitizer.hold(replay_batches, compile_timeout);
             Completed::Operated {
                 front,
                 id,
@@ -940,7 +966,7 @@ impl MainProcess {
                     Ok(lowered) => lowered,
                     Err(error) => return self.operated(front, id, Err(error)),
                 };
-                let wait = self.launch.engine_config.worker.compare_timeout;
+                let wait = self.launch.engine_config.sanitizer.timeout;
                 Box::new(move || {
                     let lowered = operations::set_shares(
                         &schedulers,

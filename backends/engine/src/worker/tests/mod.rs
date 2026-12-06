@@ -1240,10 +1240,10 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
 
 #[test]
 fn retarget_map_accepts_consistent_module_swap_and_rejects_partial_or_fingerprint_mismatch() {
-    let old_key = compile::Key::parse(&"1".repeat(64)).unwrap();
-    let new_key = compile::Key::parse(&"2".repeat(64)).unwrap();
-    let other_key = compile::Key::parse(&"3".repeat(64)).unwrap();
-    let entry = |key: &compile::Key| format!("builtin/rms id {key}");
+    let old_key = builder::Key::parse(&"1".repeat(64)).unwrap();
+    let new_key = builder::Key::parse(&"2".repeat(64)).unwrap();
+    let other_key = builder::Key::parse(&"3".repeat(64)).unwrap();
+    let entry = |key: &builder::Key| format!("builtin/rms id {key}");
 
     let kept = super::Launches {
         table: vec![

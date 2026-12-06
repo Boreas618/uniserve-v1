@@ -1385,6 +1385,7 @@ impl Server {
                     gpu,
                     total,
                     limit,
+                    outside_limit,
                     reservations,
                 },
                 Role::Worker { scope, .. },
@@ -1394,7 +1395,7 @@ impl Server {
                     deployment: scope.deployment,
                 },
                 *gpu,
-                (*total, *limit),
+                (*total, *limit, *outside_limit),
                 reservations,
             ),
             (
@@ -1409,7 +1410,7 @@ impl Server {
                 (id, request_id),
                 tensors::Reserver::Transfer,
                 *gpu,
-                (*total, None),
+                (*total, None, None),
                 reservations,
             ),
             (Request::WindowBegin { gpu }, Role::Worker { .. }) if local => self.window_begin(

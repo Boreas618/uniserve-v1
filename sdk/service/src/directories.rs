@@ -87,7 +87,7 @@ pub fn keep_kernel_source(digest: &str, bytes: &[u8]) -> io::Result<()> {
 /// This host's copies of the sources deployments' modules are built from:
 /// `$XDG_CACHE_HOME/hlse/sources`, which holds the sealed tree of each source's digest, naming
 /// every file at its absolute path on the deployment's leader by the object that holds its bytes,
-/// and the objects, each named by the SHA-256 of its bytes (`compile::package::copy`). The daemon
+/// and the objects, each named by the SHA-256 of its bytes (`builder::package::copy`). The daemon
 /// that reads a package writes its copy, and the daemon of every other node of a deployment of
 /// several nodes the leader's, before an engine there builds the module from it.
 ///

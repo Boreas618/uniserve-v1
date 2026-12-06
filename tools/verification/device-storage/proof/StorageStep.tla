@@ -19,10 +19,10 @@ USE Assumptions DEF Design, WellFormed
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  <1>1. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
+  <1>1. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, outsideLimits, res, lost, wonly, ts, task, rs, room>>
     BY DEF vars
   <1> QED
-    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, DeriveKept, DepKept
+    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept, DeriveKept, DepKept
     DEF IndInv, CoreInv
 
 (* FreeStorage is a storage number when one is free.                        *)
@@ -338,8 +338,10 @@ LEMMA DepInvStep ==
     BY <1>11, DepKept DEF IndInv, DeriveEnd
   <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
     BY <1>12, DepKept DEF IndInv, Calibrate
+  <1>13. CASE OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b)
+    BY <1>13, DepKept DEF IndInv, SetOutsideLimit
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE CoreInv'
@@ -428,8 +430,10 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>11, StepDeriveEnd DEF IndInv
   <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
     BY <1>12, StepCalibrate
+  <1>13. CASE OutsideItems # {} /\ \E d \in Deployments, g \in Gpus, b \in Bytes \cup {0} : SetOutsideLimit(d, g, b)
+    BY <1>13, StepSetOutsideLimit
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
 
 -----------------------------------------------------------------------------
 THEOREM Invariant == Spec => []IndInv
@@ -454,6 +458,18 @@ THEOREM SafeQuota == Spec => []QuotaBound
 
 THEOREM SafeDevice == Spec => []DeviceBound
   <1>1. (TypeOK /\ Safety) => DeviceBound
+    BY DEF Safety
+  <1> QED
+    BY <1>1, Safe, PTL
+
+THEOREM SafeOutsideBound == Spec => []OutsideBound
+  <1>1. (TypeOK /\ Safety) => OutsideBound
+    BY DEF Safety
+  <1> QED
+    BY <1>1, Safe, PTL
+
+THEOREM SafeNoLostOutside == Spec => []NoLostOutside
+  <1>1. (TypeOK /\ Safety) => NoLostOutside
     BY DEF Safety
   <1> QED
     BY <1>1, Safe, PTL
