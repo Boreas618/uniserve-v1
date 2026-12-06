@@ -8,11 +8,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# The packages the deployment is composed of: the interface crate and the controller `chunk`, each
-# a directory of the HLSE repository.
+# The packages the deployment is composed of: the interface crate and the controller library
+# (`controllers::chunk`), each a directory of the HLSE repository.
 [dependencies]
 hlse = { path = "../../../sdk/hlse" }
-chunk = { path = "../../../packages/controllers/chunk" }
+controllers = { path = "../../../packages/controllers" }
 
 # The deployment's options.
 [package.metadata.hlse]

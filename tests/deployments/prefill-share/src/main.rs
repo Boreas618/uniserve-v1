@@ -5,5 +5,5 @@
 
 fn main() {
     // Prompts take at most a quarter of a step's tokens.
-    prefill_share::register(0.25);
+    schedules::prefill_share::register(0.25);
 }

@@ -113,13 +113,11 @@ def package_dir(repository: Path, name: str) -> Path:
         return repository / "packages" / "layers"
     for group in (
         "builtins",
-        "controllers",
         "kernels",
         "models",
-        "probes",
         "protocols",
         "runners",
-        "schedules",
+        "tiers",
     ):
         candidate = repository / "packages" / group / name
         if (candidate / MANIFEST).exists():

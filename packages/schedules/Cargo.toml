@@ -1,0 +1,18 @@
+[package]
+name = "schedules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "WebAssembly scheduling classes and static zero-cost policy composition (`SchedClass` + `Compose`): arrival, shortest-first, priority, chunked prefill, prefill share, cache-aware routing, deadlines, disaggregation, PD latency tuning, reclamation, speculation, and hierarchical composition."
+
+[dependencies]
+hlse.workspace = true
+# Encoding of soft state handed to a replacement schedule across updates.
+serde.workspace = true
+
+[dev-dependencies]
+hlse-testing.workspace = true
+
+[lints]
+workspace = true

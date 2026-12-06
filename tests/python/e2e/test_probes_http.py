@@ -140,13 +140,28 @@ PACKAGE_ARGS: dict[str, str] = {
 }
 
 
+#: Workspace crate providing a named component registered by `compose`, when it
+#: lives inside a consolidated package crate.
+PACKAGE_CRATE: dict[str, str] = {
+    "latency": "probes",
+    "agreement": "controllers",
+}
+
+#: Fully qualified `register(...)` path for components inside a consolidated
+#: package crate.
+REGISTER_PATH: dict[str, str] = {
+    "latency": "probes::latency",
+    "agreement": "controllers::agreement",
+}
+
+
 def mains(*registered: str) -> str:
     """The `main` of a deployment that registers the packages `registered`."""
     lines = []
     for name in registered:
-        crate = name.replace("-", "_")
+        target = REGISTER_PATH.get(name, name.replace("-", "_"))
         args = PACKAGE_ARGS.get(name, "")
-        lines.append(f"    {crate}::register({args});\n")
+        lines.append(f"    {target}::register({args});\n")
     return f"fn main() {{\n{''.join(lines)}}}\n"
 
 
@@ -173,7 +188,10 @@ def compose(
     """  # noqa: D205
     assert server.package is not None
     current = admin.current(server).config
-    stated = packages.path_dependencies(repository, *names)
+    dep_crates = tuple(
+        dict.fromkeys(PACKAGE_CRATE.get(name, name) for name in names)
+    )
+    stated = packages.path_dependencies(repository, *dep_crates)
     for name, path in (extra or {}).items():
         stated[name] = {"path": str(path)}
     registered = [*names, *(extra or {})]

@@ -89,7 +89,10 @@ MAIN = "fn main() {\n    qwen36::register();\n}\n"
 #: ``disaggregation``, which computes prompts on replica 0 and tokens on
 #: replica 1.
 SPLIT_MAIN = (
-    "fn main() {\n    qwen36::register();\n    disaggregation::register();\n}\n"
+    "fn main() {\n"
+    "    qwen36::register();\n"
+    "    schedules::disaggregation::register();\n"
+    "}\n"
 )
 
 # A deployment that speculates: three drafts a verification at most.
@@ -404,7 +407,7 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
         name="package-split",
         calibration=deployments.calibration(),
         dependencies=packages.path_dependencies(
-            repository, "qwen36", "disaggregation"
+            repository, "qwen36", "schedules"
         ),
         main=SPLIT_MAIN,
     ) as server:

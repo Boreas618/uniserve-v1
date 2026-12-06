@@ -76,12 +76,11 @@ wasmtime = { workspace = true, optional = true }
 arc-swap.workspace = true
 # The allocators the arena suite replays, the base it serves their calls from, and the digest
 # that pins its workloads to the published traces.
-bands.workspace = true
+allocators.workspace = true
 # The buffer pool whose arena ledger checks the replayed allocators' every answer, and the device
 # storage ledger the Storage Server serves from, timed from outside it.
 hlse-core.workspace = true
 sha2.workspace = true
-slab.workspace = true
 hlse.workspace = true
 hlse-testing.workspace = true
 nn.workspace = true

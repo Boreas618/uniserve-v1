@@ -36,13 +36,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "agreement"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -71,6 +64,14 @@ name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+
+[[package]]
+name = "allocators"
+version = "2.0.0"
+dependencies = [
+ "hlse",
+ "hlse-testing",
+]
 
 [[package]]
 name = "android_system_properties"
@@ -159,15 +160,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrival"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
- "serde",
-]
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -242,14 +234,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "bands"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
 ]
 
 [[package]]
@@ -439,14 +423,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 
 [[package]]
-name = "cache-aware"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -547,27 +523,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunk"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
  "hlse",
  "layers",
-]
-
-[[package]]
-name = "chunked-prefill"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
 ]
 
 [[package]]
@@ -722,6 +682,14 @@ dependencies = [
  "getrandom 0.2.17",
  "once_cell",
  "tiny-keccak",
+]
+
+[[package]]
+name = "controllers"
+version = "2.0.0"
+dependencies = [
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -1156,15 +1124,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "deadline"
-version = "2.0.0"
-dependencies = [
- "arrival",
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
@@ -1246,14 +1205,6 @@ dependencies = [
  "option-ext",
  "redox_users",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "disaggregation"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
 ]
 
 [[package]]
@@ -1741,7 +1692,7 @@ dependencies = [
  "futures-task",
  "memchr",
  "pin-project-lite",
- "slab 0.4.12",
+ "slab",
 ]
 
 [[package]]
@@ -1974,7 +1925,7 @@ dependencies = [
  "futures-sink",
  "http",
  "indexmap 2.14.0",
- "slab 0.4.12",
+ "slab",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2085,14 +2036,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hierarchical"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "serde",
-]
-
-[[package]]
 name = "hlse"
 version = "2.0.0"
 dependencies = [
@@ -2112,8 +2055,9 @@ name = "hlse-builtins"
 version = "2.0.0"
 dependencies = [
  "accept",
- "arrival",
+ "allocators",
  "builtin-kernels",
+ "controllers",
  "dynamo",
  "fused-layers",
  "graph-runner",
@@ -2122,15 +2066,13 @@ dependencies = [
  "http-api",
  "kv-events",
  "openai",
+ "probes",
  "qwen3",
  "qwen36",
  "qwen4-exp",
- "request-probes",
- "slab 2.0.0",
+ "schedules",
  "sql-query",
- "step-probes",
  "telemetry",
- "trial",
 ]
 
 [[package]]
@@ -2687,29 +2629,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "latency"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "request-probes",
- "step-probes",
-]
-
-[[package]]
 name = "layers"
 version = "2.0.0"
 dependencies = [
  "hlse",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "layout"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
 ]
 
 [[package]]
@@ -3525,14 +3450,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
-name = "pd-schedule"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3660,14 +3577,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prefill-share"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3678,11 +3587,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "priority"
+name = "probes"
 version = "2.0.0"
 dependencies = [
  "hlse",
- "hlse-testing",
 ]
 
 [[package]]
@@ -3947,7 +3855,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
- "slab 0.4.12",
+ "slab",
  "thiserror 2.0.18",
  "tinyvec",
  "tracing",
@@ -4107,14 +4015,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
-name = "reclaim"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4219,12 +4119,12 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 name = "registry"
 version = "2.0.0"
 dependencies = [
- "agreement",
  "builder",
+ "controllers",
  "hlse",
  "hlse-core",
- "latency",
  "postcard",
+ "probes",
  "rayon",
  "rustc-demangle",
  "rustix",
@@ -4244,9 +4144,8 @@ dependencies = [
 name = "registry-composition"
 version = "2.0.0"
 dependencies = [
- "arrival",
- "hierarchical",
  "hlse",
+ "schedules",
 ]
 
 [[package]]
@@ -4256,13 +4155,6 @@ dependencies = [
  "hlse",
  "layers",
  "serde_json",
-]
-
-[[package]]
-name = "request-probes"
-version = "2.0.0"
-dependencies = [
- "hlse",
 ]
 
 [[package]]
@@ -4470,6 +4362,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "schedules"
+version = "2.0.0"
+dependencies = [
+ "hlse",
+ "hlse-testing",
+ "serde",
 ]
 
 [[package]]
@@ -4699,14 +4600,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "shortest-first"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
-
-[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4727,14 +4620,6 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
-
-[[package]]
-name = "slab"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
-]
 
 [[package]]
 name = "smallvec"
@@ -4781,14 +4666,6 @@ dependencies = [
  "byteorder",
  "libc",
  "winapi",
-]
-
-[[package]]
-name = "speculation"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
 ]
 
 [[package]]
@@ -4852,13 +4729,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "step-probes"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
 
 [[package]]
 name = "storage"
@@ -5103,9 +4973,9 @@ dependencies = [
 name = "testkit"
 version = "2.0.0"
 dependencies = [
+ "allocators",
  "anyhow",
  "arc-swap",
- "bands",
  "builder",
  "crossbeam-channel",
  "engine",
@@ -5123,7 +4993,6 @@ dependencies = [
  "serde_json",
  "service",
  "sha2",
- "slab 2.0.0",
  "storage",
  "storage-server",
  "tempfile",
@@ -5564,14 +5433,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "trial"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "hlse-testing",
 ]
 
 [[package]]

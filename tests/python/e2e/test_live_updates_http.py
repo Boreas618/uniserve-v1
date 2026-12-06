@@ -194,7 +194,7 @@ def _trial_controller(repository: Path, deployment: str) -> dict[str, Any]:
     """  # noqa: D205
     main = repository / "tests" / "deployments" / deployment / "src"
     return {
-        "dependencies": packages.path_dependencies(repository, "trial"),
+        "dependencies": packages.path_dependencies(repository, "controllers"),
         "main": (main / "main.rs").read_text(),
     }
 

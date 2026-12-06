@@ -8,7 +8,7 @@
 use hlse::time::Duration;
 
 fn main() {
-    deadline::register([
+    schedules::deadline::register([
         (1, Duration::from_millis(500)),
         (2, Duration::from_secs(600)),
     ]);

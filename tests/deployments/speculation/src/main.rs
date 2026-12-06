@@ -5,5 +5,5 @@
 
 fn main() {
     // A draft is verified when it survives with probability one half or more.
-    speculation::register(0.5);
+    schedules::speculation::register(0.5);
 }

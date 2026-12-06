@@ -7,9 +7,9 @@ publish = false
 description = "A deployment whose schedule is the package `pd-schedule` and whose controller is `chunk`, both reading the deployment's time series, which the end-to-end cases serve as `package`."
 
 [dependencies]
-chunk = { path = "../../../packages/controllers/chunk" }
+controllers.workspace = true
 hlse.workspace = true
-pd-schedule = { path = "../../../packages/schedules/pd-schedule" }
+schedules.workspace = true
 
 [lints]
 workspace = true

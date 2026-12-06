@@ -92,7 +92,7 @@ EAGER = (
 #: The ``main`` of a deployment whose schedule is ``speculation``: a draft is
 #: verified when it survives with probability one half or more, and the
 #: measured step times pay for it.
-SCHEDULED = "fn main() {\n    speculation::register(0.5);\n}\n"
+SCHEDULED = "fn main() {\n    schedules::speculation::register(0.5);\n}\n"
 
 #: Short prompts and prompts of several records.
 PROMPTS = (
@@ -257,7 +257,7 @@ def test_a_schedule_reads_the_step_time_measured_at_each_served_shape(
     with deployments.serve(
         OPTIONS,
         name="scheduled",
-        dependencies=packages.path_dependencies(repository, "speculation"),
+        dependencies=packages.path_dependencies(repository, "schedules"),
         main=SCHEDULED,
     ) as server:
 

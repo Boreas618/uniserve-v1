@@ -1,0 +1,16 @@
+[package]
+name = "controllers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "WebAssembly deployment controllers and update judges: trial rollback thresholds, prefill chunk sizing, parallel layout selection, and token agreement probing."
+
+[dependencies]
+hlse.workspace = true
+
+[dev-dependencies]
+hlse-testing.workspace = true
+
+[lints]
+workspace = true

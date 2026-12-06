@@ -13,15 +13,15 @@
 use hlse::time::{Duration, secs};
 
 fn main() {
-    pd_schedule::register(
-        pd_schedule::Targets {
+    schedules::pd_schedule::register(
+        schedules::pd_schedule::Targets {
             ttft: Duration::from_millis(1),
             tpot: secs(3600),
             keep: 1.0,
         },
         None,
     );
-    chunk::register(chunk::Bounds {
+    controllers::chunk::register(controllers::chunk::Bounds {
         tpot: secs(3600),
         ttft: Duration::from_millis(1),
         low: 256,

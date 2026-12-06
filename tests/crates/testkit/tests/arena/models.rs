@@ -66,8 +66,8 @@ fn run(model: &Model, allocator: &mut dyn Allocator) -> Measures {
 fn every_model_places_its_pages_with_either_allocator() {
     for model in Model::all() {
         for (name, measures) in [
-            ("slab", run(&model, &mut slab::Slabs::new(64))),
-            ("bands", run(&model, &mut bands::Bands::new())),
+            ("slab", run(&model, &mut allocators::slab::Slabs::new(64))),
+            ("bands", run(&model, &mut allocators::bands::Bands::new())),
         ] {
             assert_eq!(
                 measures.refused, 0,

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 fn main() {
-    chunk::register(chunk::Bounds {
+    controllers::chunk::register(controllers::chunk::Bounds {
         tpot: Duration::from_millis(50),
         ttft: Duration::from_secs(1),
         low: 512,

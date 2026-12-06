@@ -12,8 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 accept.workspace = true
-arrival.workspace = true
+allocators.workspace = true
 builtin-kernels.workspace = true
+controllers.workspace = true
 dynamo.workspace = true
 fused-layers.workspace = true
 graph-runner.workspace = true
@@ -21,15 +22,13 @@ host-tier.workspace = true
 http-api.workspace = true
 kv-events.workspace = true
 openai.workspace = true
+probes.workspace = true
 qwen3.workspace = true
 qwen36.workspace = true
 qwen4-exp.workspace = true
-request-probes.workspace = true
-slab.workspace = true
+schedules.workspace = true
 sql-query.workspace = true
-step-probes.workspace = true
 telemetry.workspace = true
-trial.workspace = true
 hlse.workspace = true
 
 [lints]

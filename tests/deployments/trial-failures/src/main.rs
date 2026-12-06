@@ -5,8 +5,8 @@
 //! The model is the engine's own family for the checkpoint the deployment serves.
 
 fn main() {
-    trial::register(trial::Thresholds {
+    controllers::trial::register(controllers::trial::Thresholds {
         failure_rate: Some(0.25),
-        ..trial::Thresholds::default()
+        ..controllers::trial::Thresholds::default()
     });
 }

@@ -189,9 +189,7 @@ def test_two_schedules_composed_by_role_divide_prefill_and_decode_under_load(
     with deployments.serve(
         config,
         name="hierarchical",
-        dependencies=packages.path_dependencies(
-            repository, "hierarchical", "shortest-first", "arrival"
-        ),
+        dependencies=packages.path_dependencies(repository, "schedules"),
         main=(main / "main.rs").read_text(),
         calibration=deployments.calibration(),
     ) as server:
@@ -230,11 +228,13 @@ def test_two_schedules_composed_by_role_divide_prefill_and_decode_under_load(
     assert counted == {"0": 0, "1": completed}, counted
 
 
-#: The first module: the model package `qwen3` and `hierarchical` by role,
-#: `arrival` at both child paths.
+#: The first module: the model package `qwen3` and `schedules::hierarchical`
+#: by role, `schedules::arrival` at both child paths.
 ROLE_MAIN = """
-use arrival::Arrival;
-use hierarchical::{DECODE, Division, PREFILL, register, register_child};
+use schedules::arrival::Arrival;
+use schedules::hierarchical::{
+    DECODE, Division, PREFILL, register, register_child,
+};
 
 fn main() {
     qwen3::register();
@@ -244,13 +244,15 @@ fn main() {
 }
 """
 
-#: The schedule that replaces it: `hierarchical` by role with
-#: `shortest-first` at `schedule/prefill`. Its module differs from the first
-#: in host code alone: a program.
+#: The schedule that replaces it: `schedules::hierarchical` by role with
+#: `schedules::shortest_first` at `schedule/prefill`. Its module differs from
+#: the first in host code alone: a program.
 PROGRAM_MAIN = """
-use arrival::Arrival;
-use hierarchical::{DECODE, Division, PREFILL, register, register_child};
-use shortest_first::ShortestFirst;
+use schedules::arrival::Arrival;
+use schedules::hierarchical::{
+    DECODE, Division, PREFILL, register, register_child,
+};
+use schedules::shortest_first::ShortestFirst;
 
 fn main() {
     qwen3::register();
@@ -263,8 +265,10 @@ fn main() {
 #: A generation: the kernel package `chunked-rms-norm` added, and the
 #: schedule by role again.
 GENERATION_MAIN = """
-use arrival::Arrival;
-use hierarchical::{DECODE, Division, PREFILL, register, register_child};
+use schedules::arrival::Arrival;
+use schedules::hierarchical::{
+    DECODE, Division, PREFILL, register, register_child,
+};
 
 fn main() {
     qwen3::register();
@@ -329,9 +333,7 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
             repository,
             "qwen3",
             "chunked-rms-norm",
-            "hierarchical",
-            "arrival",
-            "shortest-first",
+            "schedules",
         ),
         main=ROLE_MAIN,
     ) as server:

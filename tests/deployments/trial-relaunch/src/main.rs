@@ -5,8 +5,8 @@
 //! The model is the engine's own family for the checkpoint the deployment serves.
 
 fn main() {
-    trial::register(trial::Thresholds {
-        target_lost: trial::TargetLost::Relaunch,
-        ..trial::Thresholds::default()
+    controllers::trial::register(controllers::trial::Thresholds {
+        target_lost: controllers::trial::TargetLost::Relaunch,
+        ..controllers::trial::Thresholds::default()
     });
 }

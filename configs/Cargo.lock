@@ -181,19 +181,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunk"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "controllers"
+version = "2.0.0"
+dependencies = [
+ "hlse",
 ]
 
 [[package]]
@@ -990,7 +990,7 @@ dependencies = [
 name = "qwen3-moe-tp4"
 version = "0.1.0"
 dependencies = [
- "chunk",
+ "controllers",
  "hlse",
 ]
 

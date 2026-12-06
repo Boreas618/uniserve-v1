@@ -52,14 +52,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrival"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "serde",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -138,13 +130,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
-name = "cache-aware"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
 name = "cc"
 version = "1.2.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -192,25 +177,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunk"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
  "hlse",
  "layers",
-]
-
-[[package]]
-name = "chunked-prefill"
-version = "2.0.0"
-dependencies = [
- "hlse",
 ]
 
 [[package]]
@@ -228,6 +199,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "controllers"
+version = "2.0.0"
+dependencies = [
+ "hlse",
 ]
 
 [[package]]
@@ -308,14 +286,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "deadline"
-version = "2.0.0"
-dependencies = [
- "arrival",
- "hlse",
-]
-
-[[package]]
 name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
@@ -339,32 +309,32 @@ dependencies = [
 name = "deployment-cache-aware"
 version = "2.0.0"
 dependencies = [
- "cache-aware",
  "hlse",
+ "schedules",
 ]
 
 [[package]]
 name = "deployment-chunked-prefill"
 version = "2.0.0"
 dependencies = [
- "chunked-prefill",
  "hlse",
+ "schedules",
 ]
 
 [[package]]
 name = "deployment-deadline"
 version = "2.0.0"
 dependencies = [
- "deadline",
  "hlse",
+ "schedules",
 ]
 
 [[package]]
 name = "deployment-disaggregation"
 version = "2.0.0"
 dependencies = [
- "disaggregation",
  "hlse",
+ "schedules",
 ]
 
 [[package]]
@@ -378,10 +348,8 @@ dependencies = [
 name = "deployment-hierarchical"
 version = "2.0.0"
 dependencies = [
- "arrival",
- "hierarchical",
  "hlse",
- "shortest-first",
+ "schedules",
 ]
 
 [[package]]
@@ -396,9 +364,9 @@ dependencies = [
 name = "deployment-pd-schedule"
 version = "2.0.0"
 dependencies = [
- "chunk",
+ "controllers",
  "hlse",
- "pd-schedule",
+ "schedules",
 ]
 
 [[package]]
@@ -406,7 +374,7 @@ name = "deployment-prefill-share"
 version = "2.0.0"
 dependencies = [
  "hlse",
- "prefill-share",
+ "schedules",
 ]
 
 [[package]]
@@ -414,7 +382,7 @@ name = "deployment-priority"
 version = "2.0.0"
 dependencies = [
  "hlse",
- "priority",
+ "schedules",
 ]
 
 [[package]]
@@ -525,7 +493,7 @@ name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
  "hlse",
- "reclaim",
+ "schedules",
 ]
 
 [[package]]
@@ -533,7 +501,7 @@ name = "deployment-shortest-first"
 version = "2.0.0"
 dependencies = [
  "hlse",
- "shortest-first",
+ "schedules",
 ]
 
 [[package]]
@@ -541,7 +509,7 @@ name = "deployment-speculation"
 version = "2.0.0"
 dependencies = [
  "hlse",
- "speculation",
+ "schedules",
 ]
 
 [[package]]
@@ -555,16 +523,16 @@ dependencies = [
 name = "deployment-trial-failures"
 version = "2.0.0"
 dependencies = [
+ "controllers",
  "hlse",
- "trial",
 ]
 
 [[package]]
 name = "deployment-trial-relaunch"
 version = "2.0.0"
 dependencies = [
+ "controllers",
  "hlse",
- "trial",
 ]
 
 [[package]]
@@ -585,13 +553,6 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
-]
-
-[[package]]
-name = "disaggregation"
-version = "2.0.0"
-dependencies = [
- "hlse",
 ]
 
 [[package]]
@@ -800,14 +761,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hierarchical"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "serde",
-]
 
 [[package]]
 name = "hlse"
@@ -1196,13 +1149,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pd-schedule"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1231,20 +1177,6 @@ name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
-
-[[package]]
-name = "prefill-share"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
-name = "priority"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
 
 [[package]]
 name = "proc-macro2"
@@ -1311,13 +1243,6 @@ name = "r-efi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
-
-[[package]]
-name = "reclaim"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
 
 [[package]]
 name = "redox_syscall"
@@ -1399,6 +1324,14 @@ name = "rustversion"
 version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+
+[[package]]
+name = "schedules"
+version = "2.0.0"
+dependencies = [
+ "hlse",
+ "serde",
+]
 
 [[package]]
 name = "schemars"
@@ -1535,13 +1468,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "shortest-first"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1562,13 +1488,6 @@ dependencies = [
  "autocfg",
  "static_assertions",
  "version_check",
-]
-
-[[package]]
-name = "speculation"
-version = "2.0.0"
-dependencies = [
- "hlse",
 ]
 
 [[package]]
@@ -1713,13 +1632,6 @@ name = "tinyvec_macros"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
-
-[[package]]
-name = "trial"
-version = "2.0.0"
-dependencies = [
- "hlse",
-]
 
 [[package]]
 name = "typenum"

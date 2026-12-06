@@ -1,0 +1,18 @@
+[package]
+name = "allocators"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "WebAssembly storage allocators sharing an arena view and lazy state initialization base: 2 MiB cell slab allocator (`slab`) and dual-frontier band allocator (`bands`)."
+
+[dependencies]
+hlse.workspace = true
+
+[dev-dependencies]
+# The base the unit tests serve the allocators' calls from: storage arenas, held pages, and
+# request records.
+hlse-testing.workspace = true
+
+[lints]
+workspace = true
