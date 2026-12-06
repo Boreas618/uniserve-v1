@@ -48,7 +48,7 @@ fn launch(directory: &Path) -> EngineArgs {
 
 /// The engine process, killed when the test ends before it exited, with its pidfd, which is
 /// readable once the process exited, and the shared memory file it inherited, as its daemon
-/// holds it (`service::shared_memory`).
+/// holds it (`service::shm`).
 struct Engine {
     child: Child,
     exit: OwnedFd,
@@ -58,8 +58,8 @@ struct Engine {
 impl Engine {
     /// Starts `command` as the engine process, which inherits a shared memory file of its own.
     fn spawn(command: &mut Command) -> Self {
-        let shared = service::shared_memory::create().unwrap();
-        service::shared_memory::inherit(command, &shared);
+        let shared = service::shm::create().unwrap();
+        service::shm::inherit(command, &shared);
         let child = command.spawn().unwrap();
         let exit = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
         Self {
@@ -86,7 +86,7 @@ impl Drop for Engine {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        service::shared_memory::release(&self.shared);
+        service::shm::release(&self.shared);
     }
 }
 
@@ -1031,7 +1031,7 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
 /// serves leaves none of NCCL's shared memory once its daemon reaped it: the union's exchange
 /// communicator keeps its files linked in `/dev/shm` while it lives, the kill ends the process
 /// before any communicator is destroyed, and the daemon removes the files the process stated it
-/// maps, which no process maps once it is gone (`service::shared_memory`, `docs/architecture.md`,
+/// maps, which no process maps once it is gone (`service::shm`, `docs/architecture.md`,
 /// the orderly close).
 #[test]
 #[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
@@ -1076,7 +1076,7 @@ fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
         "the kill left {killed:?} of {linked:?}"
     );
 
-    service::shared_memory::release(&engine.shared);
+    service::shm::release(&engine.shared);
     let left: Vec<&PathBuf> = linked.iter().filter(|path| path.exists()).collect();
     assert!(
         left.is_empty(),
@@ -1090,7 +1090,7 @@ fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
 /// group while it reads the checkpoint's headers beside it, and the read fails with the group
 /// formed. The communicators keep files linked in `/dev/shm`, the failed epoch ends the process
 /// without destroying them, and the daemon removes the files the process stated as the group
-/// formed, which no process maps once it is gone (`service::shared_memory`, `docs/architecture.md`,
+/// formed, which no process maps once it is gone (`service::shm`, `docs/architecture.md`,
 /// the orderly close).
 #[test]
 #[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
@@ -1151,7 +1151,7 @@ fn an_engine_whose_start_fails_after_its_group_formed_leaves_no_nccl_shared_memo
         "the failed start left no NCCL shared memory linked"
     );
 
-    service::shared_memory::release(&engine.shared);
+    service::shm::release(&engine.shared);
     let left: Vec<PathBuf> = failed.into_iter().filter(|path| path.exists()).collect();
     assert!(
         left.is_empty(),

@@ -1,5 +1,5 @@
 //! Media bytes between the processes of a node and its peers: anonymous memory files
-//! ([`crate::shared_memory::anonymous`]) mapped read-only ([`MappedMedia`]).
+//! ([`service::shm::anonymous`]) mapped read-only ([`MappedMedia`]).
 //!
 //! A medium has no name. Over a Unix socket it crosses as a descriptor beside the frame that
 //! states it; over a connection to another host it crosses as bounded parts ahead of that frame
@@ -56,7 +56,7 @@ impl MediaReceiver {
                 "a medium's size exceeds the address space",
             )
         })?;
-        let file = crate::shared_memory::anonymous(length)?;
+        let file = service::shm::anonymous(length)?;
         Ok(Self {
             file,
             size,
@@ -91,7 +91,7 @@ impl MediaReceiver {
                 "a medium's transfer is incomplete or its frame changes the length",
             ));
         }
-        crate::shared_memory::seal(&self.file)?;
+        service::shm::seal(&self.file)?;
         MappedMedia::map(self.file.into(), size)
     }
 }
@@ -119,9 +119,9 @@ impl MappedMedia {
     /// Fails when `bytes` is empty, or when the kernel refuses the file, its storage, its seals
     /// or the mapping; no file is left behind.
     pub fn copy(bytes: &[u8]) -> io::Result<Self> {
-        let mut file = crate::shared_memory::anonymous(bytes.len())?;
+        let mut file = service::shm::anonymous(bytes.len())?;
         file.write_all(bytes)?;
-        crate::shared_memory::seal(&file)?;
+        service::shm::seal(&file)?;
         Self::map(file.into(), bytes.len() as u64)
     }
 
@@ -152,7 +152,7 @@ impl MappedMedia {
         if (file_length(&descriptor)?) < bytes as u64 {
             return Err(invalid("the medium's file is shorter than its bytes"));
         }
-        if !crate::shared_memory::sealed(&descriptor)? {
+        if !service::shm::sealed(&descriptor)? {
             return Err(invalid(
                 "the medium's file is not sealed against writes and size changes",
             ));
@@ -211,7 +211,7 @@ mod tests {
     /// A file anyone could still write is refused: a mapping reads bytes no process changes.
     #[test]
     fn an_unsealed_file_is_refused() {
-        let mut file = crate::shared_memory::anonymous(5).unwrap();
+        let mut file = service::shm::anonymous(5).unwrap();
         file.write_all(b"bytes").unwrap();
         assert!(MappedMedia::whole(file.into()).is_err());
     }

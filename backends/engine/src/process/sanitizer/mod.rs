@@ -51,7 +51,7 @@ use hlse_core::updater::sanitizer::{
 };
 use proto::config::{EngineArgs, GraphOptions};
 use serde::{Deserialize, Serialize};
-use service::shared_memory::ChildSection;
+use service::shm::ChildSection;
 
 use crate::memory::client::StorageLaunch;
 

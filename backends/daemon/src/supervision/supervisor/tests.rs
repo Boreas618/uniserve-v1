@@ -92,8 +92,8 @@ fn supervise(
 ) -> u32 {
     let mut command = Command::new(program);
     command.args(args).session();
-    let shared = ::service::shared_memory::create().unwrap();
-    ::service::shared_memory::inherit(&mut command, &shared);
+    let shared = ::service::shm::create().unwrap();
+    ::service::shm::inherit(&mut command, &shared);
     let records = Records {
         reason: Some(::service::exit_reason::create().unwrap()),
         shared: Some(shared),
@@ -348,7 +348,7 @@ fn a_killed_process_leaves_none_of_the_nccl_files_it_stated() {
         "printf 'x' > {segment}; echo {segment} > /proc/self/fd/${variable}; \
          echo $$ > {marker}; exec sleep 60",
         segment = segment.display(),
-        variable = ::service::shared_memory::VARIABLE,
+        variable = ::service::shm::VARIABLE,
         marker = marker.display(),
     );
     supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);
@@ -387,7 +387,7 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
         "printf 'x' > {segment}; echo {segment} > /proc/self/fd/${variable}; \
          sh -c 'sleep 0.5 & echo $$ > {outsider}; exec setsid sleep 60' & exec sleep 60",
         segment = segment.display(),
-        variable = ::service::shared_memory::VARIABLE,
+        variable = ::service::shm::VARIABLE,
         outsider = outsider.display(),
     );
     let engine = supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);

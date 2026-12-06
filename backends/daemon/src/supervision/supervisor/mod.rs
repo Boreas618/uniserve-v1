@@ -16,7 +16,7 @@
 //! its own (`service::exit_reason`), which the daemon reads when it reaps the process and carries
 //! in its exit report, so a process that fails before it can report anything (an engine that
 //! cannot read its launch) still says why. Every process also inherits a shared memory file of its
-//! own (`service::shared_memory`), where it states the NCCL files of `/dev/shm` it maps; once the
+//! own (`service::shm`), where it states the NCCL files of `/dev/shm` it maps; once the
 //! daemon reaped it, it removes each of them that no process maps any longer, so an engine that
 //! ended without destroying its communicators (killed, crashed, or ended at once) leaves none.
 //!
@@ -595,7 +595,7 @@ impl Supervisor {
         };
         let reason = ::service::exit_reason::create()
             .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
-        let shared = ::service::shared_memory::create()
+        let shared = ::service::shm::create()
             .map_err(|error| format!("creating the process's shared memory file: {error}"))?;
         let mut command = Command::new(program.as_os_str());
         command.arg(proto::ENGINE_COMMAND);
@@ -611,7 +611,7 @@ impl Supervisor {
         }
         crate::engine::launch::inherit(&mut command, launch);
         ::service::exit_reason::inherit(&mut command, &reason);
-        ::service::shared_memory::inherit(&mut command, &shared);
+        ::service::shm::inherit(&mut command, &shared);
         command.args(::service::logging::arguments());
         inherit_lifeline(&mut command, shell.lifeline());
         // A worker leads a session, and so a process group, of its own, with every process it
@@ -1478,7 +1478,7 @@ pub(crate) struct Child {
     exited: Option<ExitStatus>,
     /// The exit reason file the process inherited (`service::exit_reason`).
     reason: Option<OwnedFd>,
-    /// The shared memory file the process inherited (`service::shared_memory`).
+    /// The shared memory file the process inherited (`service::shm`).
     shared: Option<OwnedFd>,
     /// The GPUs the process runs on, by node ordinal: each stays claimed for the deployment
     /// until the process was reaped ([`Supervisor::release_unused_gpus`]).
@@ -1534,14 +1534,14 @@ impl Placement {
 pub(crate) struct Records {
     /// Its exit reason file (`service::exit_reason`).
     pub(crate) reason: Option<OwnedFd>,
-    /// Its shared memory file (`service::shared_memory`).
+    /// Its shared memory file (`service::shm`).
     pub(crate) shared: Option<OwnedFd>,
 }
 
 impl Child {
     /// Has `shell` start the process `command` describes, of the executable `image` opens, which
     /// inherits the files of `records` ([`::service::exit_reason::inherit`],
-    /// [`::service::shared_memory::inherit`]).
+    /// [`::service::shm::inherit`]).
     pub(crate) fn spawn(
         shell: &shell::Shell,
         image: std::os::fd::BorrowedFd<'_>,
@@ -1571,12 +1571,12 @@ impl Child {
     }
 
     /// Removes the NCCL shared memory the process stated that no process maps any longer
-    /// ([`::service::shared_memory::release`]); returns what it removed. Call it once the process
+    /// ([`::service::shm::release`]); returns what it removed. Call it once the process
     /// was reaped and nothing of its session is left.
     fn release_shared_memory(&self) -> Vec<PathBuf> {
         self.shared
             .as_ref()
-            .map(::service::shared_memory::release)
+            .map(::service::shm::release)
             .unwrap_or_default()
     }
 

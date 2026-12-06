@@ -169,11 +169,11 @@ impl Message for Response {
 
 /// Writes `bytes` into a physically backed anonymous `memfd` and seals it against mutation.
 pub(crate) fn seal_to_memfd(bytes: &[u8]) -> Result<OwnedFd> {
-    let mut file = proto::shared_memory::anonymous(bytes.len())
+    let mut file = service::shm::anonymous(bytes.len())
         .map_err(|error| Error::io("allocating media memfd", error))?;
     file.write_all(bytes)
         .map_err(|error| Error::io("writing media memfd", error))?;
-    proto::shared_memory::seal(&file).map_err(|error| Error::io("sealing media memfd", error))?;
+    service::shm::seal(&file).map_err(|error| Error::io("sealing media memfd", error))?;
     Ok(file.into())
 }
 

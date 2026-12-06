@@ -13,7 +13,7 @@ use std::os::fd::OwnedFd;
 /// A memfd holding exactly `bytes`, for the next image of an exec to read back with [`take`] at
 /// `[0, bytes.len())`.
 pub(crate) fn hold(bytes: &[u8]) -> io::Result<OwnedFd> {
-    let mut file = proto::shared_memory::anonymous(bytes.len().max(1))?;
+    let mut file = service::shm::anonymous(bytes.len().max(1))?;
     file.write_all(bytes)?;
     Ok(OwnedFd::from(file))
 }

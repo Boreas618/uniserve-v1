@@ -63,7 +63,7 @@ pub struct Args {
 /// down.
 ///
 /// Call it first in the process, before any thread exists: it takes its exit reason file and its
-/// shared memory file (`service::shared_memory`), where the main process states the NCCL files
+/// shared memory file (`service::shm`), where the main process states the NCCL files
 /// its communicators keep. The error the process ends with is stated as its exit reason, which
 /// its daemon's exit report carries: much of the start (the launch, the families) fails before
 /// the process dials its daemon or starts its log.
@@ -83,14 +83,14 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     // state, and the sanitizer states its NCCL files in the section of the engine's shared memory
     // file the engine lent it.
     if let Some(spec) = args.sanitizer {
-        service::shared_memory::take();
+        service::shm::take();
         return sanitizer(spec, args.sanitizer_ipc, args.lifeline, levels);
     }
     if args.describe {
         return describe(levels);
     }
     exit_reason::take();
-    service::shared_memory::take();
+    service::shm::take();
     let ended = serve(args, levels);
     if let Err(error) = &ended {
         exit_reason::state(&format!("{error:#}"));
