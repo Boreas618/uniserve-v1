@@ -2121,3 +2121,231 @@ fn a_suite_of_another_parallel_layout_is_compared_and_names_the_reduction_order(
     );
     assert!(reason.contains("tp4") && reason.contains("tp8"), "{reason}");
 }
+
+#[test]
+fn published_baseline_uses_compact_binary_format_and_reads_legacy_msgpack() {
+    use super::published::{Identity, Published, decode_published, encode_published};
+
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        tokens: [7; 32],
+        suite: [9; 32],
+        layout: "Model [text tp2 pp1 Local None]".into(),
+    };
+    let outputs = SuiteOutputs {
+        steps: vec![
+            StepOutputs {
+                rows: 2,
+                chosen: vec![1, 3],
+                logits: vec![-0.0_f32, 1.25, -4.5, 3.0e-38, 0.5, -1.0, 2.0, 4.0],
+                futures: vec![vec![1, 2], vec![3, 4]],
+                lengths: vec![12, 15],
+            },
+            StepOutputs {
+                rows: 1,
+                chosen: vec![2],
+                logits: vec![-2.0, 0.0, 8.5, 1.0],
+                futures: Vec::new(),
+                lengths: Vec::new(),
+            },
+        ],
+    };
+
+    let compact = encode_published(&identity, &outputs).unwrap();
+    assert!(compact.starts_with(b"HLB2"));
+    let decoded = decode_published(&compact).unwrap();
+    assert_eq!(decoded.identity, identity);
+    assert_eq!(decoded.outputs.steps.len(), outputs.steps.len());
+    for (got, want) in decoded.outputs.steps.iter().zip(&outputs.steps) {
+        assert_eq!(got.rows, want.rows);
+        assert_eq!(got.chosen, want.chosen);
+        assert_eq!(got.futures, want.futures);
+        assert_eq!(got.lengths, want.lengths);
+        let got_bits: Vec<u32> = got.logits.iter().map(|v| v.to_bits()).collect();
+        let want_bits: Vec<u32> = want.logits.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, want_bits);
+    }
+
+    // Legacy MessagePack payloads from an older epoch still decode cleanly.
+    let legacy = service::msgpack::encode(&Published {
+        identity: identity.clone(),
+        outputs: outputs.clone(),
+    })
+    .unwrap();
+    assert!(!legacy.starts_with(b"HLB2"));
+    assert!(compact.len() <= legacy.len());
+    let from_legacy = decode_published(&legacy).unwrap();
+    assert_eq!(from_legacy.identity, identity);
+    assert_eq!(from_legacy.outputs.steps[0].logits, outputs.steps[0].logits);
+}
+
+#[test]
+fn parallel_tally_matches_reference_metrics_and_rejects_non_finite() {
+    let plan = ProbePlan::build(&shape(64, 1, 0), (16, &formula(ToySide::VOCABULARY as u32)));
+    let baseline = run_steps(&mut ToySide::new(0.0), &plan, None)
+        .unwrap()
+        .unwrap();
+
+    // Identical logits hit the exact finite bitwise fast path with zero divergence.
+    let exact = Tally::of_refs(&plan, &[Some(&baseline)], &[Some(&baseline)], 0.5).metrics();
+    assert_eq!(exact.l_inf, 0.0);
+    assert_eq!(exact.js_max, 0.0);
+    assert_eq!(exact.js_mean, 0.0);
+    assert_eq!(exact.l1_mean, 0.0);
+    assert_eq!(exact.top1_dlogp_max, 0.0);
+    assert_eq!(exact.flips, 0);
+    assert_eq!(exact.near_tie_pass, 1.0);
+    assert_eq!(
+        judge(&exact, None, &ShadowBounds::default(), true).verdict,
+        Verdict::Strict
+    );
+
+    // Small perturbation matches scalar softmax/JS/L1/dlogp calculation.
+    let perturbed = run_steps(&mut ToySide::new(5e-5), &plan, Some(&baseline))
+        .unwrap()
+        .unwrap();
+    let metrics = Tally::of_refs(&plan, &[Some(&baseline)], &[Some(&perturbed)], 0.5).metrics();
+    assert!(metrics.l_inf > 0.0 && metrics.l_inf < 1e-3);
+    assert!(metrics.js_max > 0.0 && metrics.js_max < 1e-6);
+    assert_eq!(metrics.flips, 0);
+    assert_eq!(metrics.near_tie_pass, 1.0);
+
+    // Non-finite logits (NaN and Inf) must NEVER pass the bitwise fast path and must be refused.
+    let mut nan_suite = baseline.clone();
+    nan_suite.steps[0].logits[0] = f32::NAN;
+    let mut nan_base = baseline.clone();
+    nan_base.steps[0].logits[0] = f32::NAN;
+    let both_nan = Tally::of_refs(&plan, &[Some(&nan_base)], &[Some(&nan_suite)], 0.5).metrics();
+    assert!(both_nan.l_inf.is_nan());
+    assert!(matches!(
+        judge(&both_nan, None, &ShadowBounds::default(), true).verdict,
+        Verdict::Refused(_)
+    ));
+
+    let mut inf_suite = baseline.clone();
+    inf_suite.steps[0].logits[0] = f32::INFINITY;
+    let inf_metrics = Tally::of_refs(&plan, &[Some(&baseline)], &[Some(&inf_suite)], 0.5).metrics();
+    assert!(inf_metrics.l_inf.is_nan());
+    assert!(matches!(
+        judge(&inf_metrics, None, &ShadowBounds::default(), true).verdict,
+        Verdict::Refused(_)
+    ));
+}
+
+#[test]
+fn needs_forced_rerun_skips_second_pass_only_when_prior_steps_match() {
+    let plan = ProbePlan::build(
+        &shape(512, 1, 3),
+        (16, &formula(ToySide::VOCABULARY as u32)),
+    );
+    let baseline = run_steps(&mut ToySide::drafting(0.0, 0.0), &plan, None)
+        .unwrap()
+        .unwrap();
+
+    // Exact match on steps 0..N-1 needs no forced rerun.
+    let same_choices = run_steps(&mut ToySide::drafting(5e-5, 0.0), &plan, None)
+        .unwrap()
+        .unwrap();
+    assert!(!needs_forced_rerun(&plan, &baseline, &same_choices));
+
+    // A difference only on the final step (no subsequent step reads it) needs no forced rerun.
+    let mut last_only = same_choices.clone();
+    if let Some(last) = last_only.steps.last_mut() {
+        last.chosen[0] = last.chosen[0].wrapping_add(1);
+    }
+    assert!(!needs_forced_rerun(&plan, &baseline, &last_only));
+
+    // A draft mismatch before a verification step requires the teacher-forced rerun.
+    let draft_diff = run_steps(&mut ToySide::drafting(0.0, 2e-4), &plan, None)
+        .unwrap()
+        .unwrap();
+    assert!(needs_forced_rerun(&plan, &baseline, &draft_diff));
+
+    // A greedy flip before the final step requires the teacher-forced rerun (tie at length 200
+    // falls inside the 16 decode steps after the 189-token prompt).
+    let flipped = run_steps(&mut ToySide::tied_at(2e-4, 200), &plan, None)
+        .unwrap()
+        .unwrap();
+    assert!(needs_forced_rerun(&plan, &baseline, &flipped));
+
+    // Non-speculative suites also skip when choices match and rerun on an earlier flip.
+    let plain_plan = ProbePlan::build(&shape(64, 1, 0), (16, &formula(ToySide::VOCABULARY as u32)));
+    let plain_base = run_steps(&mut ToySide::new(0.0), &plain_plan, None)
+        .unwrap()
+        .unwrap();
+    let plain_same = run_steps(&mut ToySide::new(5e-5), &plain_plan, None)
+        .unwrap()
+        .unwrap();
+    let plain_flip = run_steps(&mut ToySide::new(2e-4), &plain_plan, None)
+        .unwrap()
+        .unwrap();
+    assert!(!needs_forced_rerun(&plain_plan, &plain_base, &plain_same));
+    assert!(needs_forced_rerun(&plain_plan, &plain_base, &plain_flip));
+}
+
+#[test]
+fn same_logits_epoch_chain_preserves_each_epochs_baseline_after_retirement() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::published::{Identity, Publisher};
+
+    let server = StorageServer::start();
+    let mut daemon = storage::ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+    let scopes = vec![storage::Scope {
+        deployment: DEPLOYMENT.into(),
+        group: proto::SHADOW_BASELINE_GROUP.into(),
+        rank: 0,
+    }];
+    let launch = |epoch: u64, claim: storage::Claim| StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch,
+        standby: false,
+        standby_storage: Default::default(),
+    };
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        tokens: [1; 32],
+        suite: [2; 32],
+        layout: "Model [text tp4 pp1 Local None]".into(),
+    };
+    let suite = constant_suite(2.0);
+
+    // Epoch 1 publishes baseline.
+    let c1 = daemon
+        .claim(Claimant::Head, 1, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut p1 = Publisher::new(launch(1, c1), 0);
+    p1.publish(&identity, &suite).unwrap();
+    drop(p1);
+    daemon.publish(vec![1]).unwrap();
+
+    // Epoch 2 (same layout, bitwise-identical logits) publishes its own baseline, reads epoch 1,
+    // and then epoch 1 is retired.
+    let c2 = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut p2 = Publisher::new(launch(2, c2), 0);
+    p2.publish(&identity, &suite).unwrap();
+    let read_e1 = p2.read(1).unwrap().expect("epoch 1 baseline readable");
+    assert_eq!(read_e1.outputs.steps[0].logits, suite.steps[0].logits);
+    drop(p2);
+    daemon.publish(vec![2]).unwrap();
+    let _ = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), vec![1])
+        .unwrap();
+
+    // Epoch 3 MUST still find epoch 2's baseline under `epoch-2/` after epoch 1's retirement.
+    let c3 = daemon.claim(Claimant::Head, 3, scopes, Vec::new()).unwrap();
+    let mut p3 = Publisher::new(launch(3, c3), 0);
+    let read_e2 = p3
+        .read(2)
+        .unwrap()
+        .expect("epoch 2 baseline must remain discoverable under epoch-2 after epoch 1 retires");
+    assert_eq!(read_e2.identity, identity);
+    assert_eq!(read_e2.outputs.steps[0].logits, suite.steps[0].logits);
+}

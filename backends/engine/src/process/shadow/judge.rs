@@ -60,70 +60,164 @@ pub(super) struct RowMetrics {
     pub(super) near_tie: bool,
 }
 
-/// The comparison of `next`, a candidate's logits row, with `kept`, the baseline's, of the same
-/// length: their softmax distributions' Jensen–Shannon divergence and L1 distance, the change of
-/// the log-probability of the baseline's choice, and whether the candidate chose otherwise and,
-/// if so, whether at a near tie: each side's choice among the other's [`AGREEMENT_TOP`] most
-/// likely tokens, and its log-probability within `near_tie` nats of the other's on both sides.
-/// `None` when either row holds a value that is not finite.
-pub(super) fn row_metrics(kept: &[f32], next: &[f32], near_tie: f64) -> Option<RowMetrics> {
-    let log_softmax = |row: &[f32]| -> Option<Vec<f64>> {
-        let largest = row
-            .iter()
-            .map(|&value| f64::from(value))
-            .try_fold(f64::NEG_INFINITY, |held, value| {
-                value.is_finite().then(|| held.max(value))
-            })?;
-        let sum: f64 = row
-            .iter()
-            .map(|&value| (f64::from(value) - largest).exp())
-            .sum();
-        let offset = largest + sum.ln();
-        Some(row.iter().map(|&value| f64::from(value) - offset).collect())
-    };
-    let (lp, lq) = (log_softmax(kept)?, log_softmax(next)?);
+/// Reusable per-thread buffers for [`row_metrics_with_scratch`] so evaluating hundreds of
+/// vocabulary-wide logits rows allocates no heap memory per row and computes only one `exp()`
+/// per element per side instead of two.
+#[derive(Default)]
+struct RowScratch {
+    exp_kept: Vec<f64>,
+    exp_next: Vec<f64>,
+}
 
-    let (mut js, mut l1) = (0.0_f64, 0.0_f64);
-    for (&a, &b) in lp.iter().zip(&lq) {
-        let (p, q) = (a.exp(), b.exp());
+/// Evaluates one logits row pair `(kept, next)` with reusable `scratch`, returning both the
+/// step-level relative-difference aggregates `(max_abs_diff, max_kept_abs)` and the row's
+/// distribution metrics (`None` when either row holds a non-finite value or lengths differ).
+fn eval_row(
+    kept: &[f32],
+    next: &[f32],
+    near_tie: f64,
+    scratch: &mut RowScratch,
+) -> (f64, f64, Option<RowMetrics>) {
+    if kept.len() != next.len() || kept.is_empty() {
+        return (f64::NAN, 0.0, None);
+    }
+
+    // Pass 1: verify finiteness, find per-side maxima/argmax, compute relative-difference
+    // aggregates, and detect exact equality in one scan.
+    let mut largest_k = f64::NEG_INFINITY;
+    let mut largest_n = f64::NEG_INFINITY;
+    let mut chose = 0_usize;
+    let mut chooses = 0_usize;
+    let mut most = 0.0_f64;
+    let mut scale = 0.0_f64;
+    let mut all_equal = true;
+
+    for (index, (&k_raw, &n_raw)) in kept.iter().zip(next).enumerate() {
+        if !k_raw.is_finite() || !n_raw.is_finite() {
+            return (f64::NAN, 0.0, None);
+        }
+        let k = f64::from(k_raw);
+        let n = f64::from(n_raw);
+        if k > largest_k {
+            largest_k = k;
+            chose = index;
+        }
+        if n > largest_n {
+            largest_n = n;
+            chooses = index;
+        }
+        if k_raw != n_raw {
+            all_equal = false;
+            most = most.max((n - k).abs());
+        }
+        scale = scale.max(k.abs());
+    }
+
+    // Identical finite rows have identical softmax distributions, zero divergence, and zero flips.
+    if all_equal {
+        return (
+            0.0,
+            scale,
+            Some(RowMetrics {
+                js: 0.0,
+                l1: 0.0,
+                top1_dlogp: 0.0,
+                flipped: false,
+                near_tie: true,
+            }),
+        );
+    }
+
+    // Pass 2: compute unnormalized probabilities once per element into reusable scratch buffers.
+    let len = kept.len();
+    scratch.exp_kept.clear();
+    scratch
+        .exp_kept
+        .reserve(len.saturating_sub(scratch.exp_kept.capacity()));
+    scratch.exp_next.clear();
+    scratch
+        .exp_next
+        .reserve(len.saturating_sub(scratch.exp_next.capacity()));
+
+    let mut sum_k = 0.0_f64;
+    let mut sum_n = 0.0_f64;
+    for (&k_raw, &n_raw) in kept.iter().zip(next) {
+        let ek = (f64::from(k_raw) - largest_k).exp();
+        let en = (f64::from(n_raw) - largest_n).exp();
+        sum_k += ek;
+        sum_n += en;
+        scratch.exp_kept.push(ek);
+        scratch.exp_next.push(en);
+    }
+
+    let offset_k = largest_k + sum_k.ln();
+    let offset_n = largest_n + sum_n.ln();
+    let inv_sum_k = 1.0 / sum_k;
+    let inv_sum_n = 1.0 / sum_n;
+
+    // Pass 3: accumulate Jensen–Shannon divergence and L1 distance without recomputing `exp()`.
+    let mut js = 0.0_f64;
+    let mut l1 = 0.0_f64;
+    for (((&k_raw, &n_raw), &ek), &en) in kept
+        .iter()
+        .zip(next)
+        .zip(&scratch.exp_kept)
+        .zip(&scratch.exp_next)
+    {
+        let p = ek * inv_sum_k;
+        let q = en * inv_sum_n;
         let m = 0.5 * (p + q);
         if m > 0.0 {
             let lm = m.ln();
             if p > 0.0 {
+                let a = f64::from(k_raw) - offset_k;
                 js += 0.5 * p * (a - lm);
             }
             if q > 0.0 {
+                let b = f64::from(n_raw) - offset_n;
                 js += 0.5 * q * (b - lm);
             }
         }
         l1 += (p - q).abs();
     }
 
-    let argmax = |row: &[f64]| {
-        row.iter()
-            .enumerate()
-            .fold((0, f64::NEG_INFINITY), |held, (index, &value)| {
-                if value > held.1 { (index, value) } else { held }
-            })
-            .0
-    };
-    let (chose, chooses) = (argmax(&lp), argmax(&lq));
+    let lp_chose = f64::from(kept[chose]) - offset_k;
+    let lq_chose = f64::from(next[chose]) - offset_n;
     let flipped = chose != chooses;
     let near_tie = !flipped || {
+        let lp_chooses = f64::from(kept[chooses]) - offset_k;
+        let lq_chooses = f64::from(next[chooses]) - offset_n;
         let among =
             |row: &[f32], token: usize| top_tokens(row, AGREEMENT_TOP).contains(&(token as u32));
         among(next, chose)
             && among(kept, chooses)
-            && lp[chose] - lp[chooses] <= near_tie
-            && lq[chooses] - lq[chose] <= near_tie
+            && lp_chose - lp_chooses <= near_tie
+            && lq_chooses - lq_chose <= near_tie
     };
-    Some(RowMetrics {
-        js: js.max(0.0),
-        l1,
-        top1_dlogp: (lq[chose] - lp[chose]).abs(),
-        flipped,
-        near_tie,
-    })
+
+    (
+        most,
+        scale,
+        Some(RowMetrics {
+            js: js.max(0.0),
+            l1,
+            top1_dlogp: (lq_chose - lp_chose).abs(),
+            flipped,
+            near_tie,
+        }),
+    )
+}
+
+/// The comparison of `next`, a candidate's logits row, with `kept`, the baseline's, of the same
+/// length: their softmax distributions' Jensen–Shannon divergence and L1 distance, the change of
+/// the log-probability of the baseline's choice, and whether the candidate chose otherwise and,
+/// if so, whether at a near tie: each side's choice among the other's [`AGREEMENT_TOP`] most
+/// likely tokens, and its log-probability within `near_tie` nats of the other's on both sides.
+/// `None` when either row holds a value that is not finite.
+#[cfg(test)]
+pub(super) fn row_metrics(kept: &[f32], next: &[f32], near_tie: f64) -> Option<RowMetrics> {
+    let mut scratch = RowScratch::default();
+    eval_row(kept, next, near_tie, &mut scratch).2
 }
 
 /// The per-row comparisons of a candidate's probe steps with the baseline's on some of the ranks
@@ -163,15 +257,46 @@ impl Tally {
         outputs: &[Option<SuiteOutputs>],
         near_tie: f64,
     ) -> Self {
+        let output_refs: Vec<Option<&SuiteOutputs>> = outputs.iter().map(Option::as_ref).collect();
+        Self::of_refs(plan, baselines, &output_refs, near_tie)
+    }
+
+    /// Borrowed counterpart of [`Self::of`] evaluating every compared logits row in parallel
+    /// across bounded host threads while preserving exact `(rank, step, row)` reduction order.
+    pub(super) fn of_refs(
+        plan: &ProbePlan,
+        baselines: &[Option<&SuiteOutputs>],
+        outputs: &[Option<&SuiteOutputs>],
+        near_tie: f64,
+    ) -> Self {
+        /// One step's metadata collected in `(rank, step)` order; `rows_range` indexes into the
+        /// flat `row_tasks` slice evaluated in parallel.
+        struct StepWork {
+            index: usize,
+            label: String,
+            kind: StepKind,
+        }
+
+        enum StepKind {
+            Malformed,
+            Empty,
+            Rows { start: usize, len: usize },
+        }
+
         let mut tally = Self::default();
+        let mut step_works: Vec<StepWork> = Vec::new();
+        let mut row_tasks: Vec<(&[f32], &[f32])> = Vec::new();
 
         for (baseline, outputs) in baselines.iter().zip(outputs) {
             let (Some(baseline), Some(outputs)) = (baseline, outputs) else {
                 continue;
             };
             if baseline.steps.len() != outputs.steps.len() {
-                tally.l_inf = f64::NAN;
-                tally.note_step((0, "the suite".into(), f64::NAN));
+                step_works.push(StepWork {
+                    index: 0,
+                    label: "the suite".into(),
+                    kind: StepKind::Malformed,
+                });
                 continue;
             }
             // The slots whose length departed from the baseline's after a step before.
@@ -179,8 +304,11 @@ impl Tally {
             for (index, (kept, next)) in baseline.steps.iter().zip(&outputs.steps).enumerate() {
                 let label = plan.steps.get(index).map_or("", |step| step.label.as_str());
                 if next.logits.len() != kept.logits.len() {
-                    tally.l_inf = f64::NAN;
-                    tally.note_step((index, label.to_owned(), f64::NAN));
+                    step_works.push(StepWork {
+                        index,
+                        label: label.to_owned(),
+                        kind: StepKind::Malformed,
+                    });
                     continue;
                 }
                 let width = kept.logits.len() / kept.rows.max(1);
@@ -196,32 +324,26 @@ impl Tally {
                     |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
                 let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
                 tally.diverged_rows += kept.rows - rows.len();
-                let gather = |logits: &[f32]| -> Vec<f32> {
-                    rows.iter()
-                        .flat_map(|&row| &logits[row * width..(row + 1) * width])
-                        .copied()
-                        .collect()
-                };
-                let (kept_logits, next_logits) = (gather(&kept.logits), gather(&next.logits));
 
-                let difference = relative_diff(&kept_logits, &next_logits);
-                tally.l_inf = combine(tally.l_inf, difference);
-                tally.note_step((index, label.to_owned(), difference));
-
-                for (kept_row, next_row) in kept_logits
-                    .chunks_exact(width)
-                    .zip(next_logits.chunks_exact(width))
-                {
-                    let Some(row) = row_metrics(kept_row, next_row, near_tie) else {
-                        tally.l_inf = f64::NAN;
-                        continue;
-                    };
-                    tally.js.push(row.js);
-                    tally.l1.push(row.l1);
-                    tally.dlogp.push(row.top1_dlogp);
-                    tally.flips += usize::from(row.flipped);
-                    tally.near += usize::from(row.near_tie);
+                let start = row_tasks.len();
+                for &row in &rows {
+                    let lo = row * width;
+                    let hi = (row + 1) * width;
+                    row_tasks.push((&kept.logits[lo..hi], &next.logits[lo..hi]));
                 }
+                let kind = if rows.is_empty() {
+                    StepKind::Empty
+                } else {
+                    StepKind::Rows {
+                        start,
+                        len: rows.len(),
+                    }
+                };
+                step_works.push(StepWork {
+                    index,
+                    label: label.to_owned(),
+                    kind,
+                });
 
                 // A slot's next inputs past the first are the drafts its proposer wrote, counted
                 // on a step whose compared rows chose every token alike.
@@ -255,6 +377,115 @@ impl Tally {
                 {
                     if kept != next {
                         diverged.insert(*slot as u32);
+                    }
+                }
+            }
+        }
+
+        // Evaluate all compared logits rows in parallel across bounded worker threads.
+        let total_rows = row_tasks.len();
+        let row_results: Vec<(f64, f64, Option<RowMetrics>)> = if total_rows == 0 {
+            Vec::new()
+        } else {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, 16);
+            // Avoid thread-spawn overhead on tiny unit-test vocabularies.
+            let total_elements: usize = row_tasks.iter().map(|(kept, _)| kept.len()).sum();
+            let threads = if total_elements < 65_536 {
+                1
+            } else {
+                max_threads.min(total_rows)
+            };
+            if threads <= 1 {
+                let mut scratch = RowScratch::default();
+                row_tasks
+                    .iter()
+                    .map(|&(kept, next)| eval_row(kept, next, near_tie, &mut scratch))
+                    .collect()
+            } else {
+                let chunk_size = total_rows.div_ceil(threads);
+                let chunks: Vec<Vec<(f64, f64, Option<RowMetrics>)>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = row_tasks
+                            .chunks(chunk_size)
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    let mut scratch = RowScratch::default();
+                                    chunk
+                                        .iter()
+                                        .map(|&(kept, next)| {
+                                            eval_row(kept, next, near_tie, &mut scratch)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    panic!("shadow tally worker thread panicked")
+                                })
+                            })
+                            .collect()
+                    });
+                let mut flat = Vec::with_capacity(total_rows);
+                for part in chunks {
+                    flat.extend(part);
+                }
+                flat
+            }
+        };
+
+        // Reduce per-row results in exact `(rank, step, row)` order so `l_inf`, `worst_step`,
+        // and the metric vectors match sequential evaluation identically.
+        tally.js.reserve(total_rows);
+        tally.l1.reserve(total_rows);
+        tally.dlogp.reserve(total_rows);
+        for step in step_works {
+            match step.kind {
+                StepKind::Malformed => {
+                    tally.l_inf = f64::NAN;
+                    tally.note_step((step.index, step.label, f64::NAN));
+                }
+                StepKind::Empty => {
+                    tally.l_inf = combine(tally.l_inf, 0.0);
+                    tally.note_step((step.index, step.label, 0.0));
+                }
+                StepKind::Rows { start, len } => {
+                    let slice = &row_results[start..start + len];
+                    let mut most = 0.0_f64;
+                    let mut scale = 0.0_f64;
+                    let mut finite = true;
+                    for &(row_most, row_scale, _) in slice {
+                        if row_most.is_nan() {
+                            finite = false;
+                            break;
+                        }
+                        most = most.max(row_most);
+                        scale = scale.max(row_scale);
+                    }
+                    let difference = if !finite {
+                        f64::NAN
+                    } else if scale > 0.0 {
+                        most / scale
+                    } else {
+                        most
+                    };
+                    tally.l_inf = combine(tally.l_inf, difference);
+                    tally.note_step((step.index, step.label, difference));
+
+                    for &(_, _, row) in slice {
+                        let Some(row) = row else {
+                            tally.l_inf = f64::NAN;
+                            continue;
+                        };
+                        tally.js.push(row.js);
+                        tally.l1.push(row.l1);
+                        tally.dlogp.push(row.top1_dlogp);
+                        tally.flips += usize::from(row.flipped);
+                        tally.near += usize::from(row.near_tie);
                     }
                 }
             }
@@ -465,6 +696,7 @@ pub(super) fn judge(
 /// The largest absolute difference of `candidate` from `reference` relative to the largest
 /// magnitude of `reference`, as `ops::comparison` measures a pair: `NaN` when either holds a
 /// value that is not finite, or their lengths differ.
+#[cfg(test)]
 pub(super) fn relative_diff(reference: &[f32], candidate: &[f32]) -> f64 {
     if reference.len() != candidate.len() {
         return f64::NAN;
@@ -514,17 +746,55 @@ pub(super) fn agreement<'a>(
         return (Vec::new(), Vec::new());
     };
     let mut chosen = Vec::new();
-    let mut candidates = Vec::new();
+    let mut rows: Vec<&[f32]> = Vec::new();
     for step in &suite.steps {
         chosen.extend_from_slice(&step.chosen);
         let width = step.logits.len() / step.rows.max(1);
         if width > 0 {
-            candidates.extend(
-                step.logits
-                    .chunks_exact(width)
-                    .map(|row| top_tokens(row, AGREEMENT_TOP)),
-            );
+            rows.extend(step.logits.chunks_exact(width));
         }
     }
+    let total_elements: usize = rows.iter().map(|row| row.len()).sum();
+    let threads = if total_elements < 65_536 || rows.len() <= 1 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 16)
+            .min(rows.len())
+    };
+    let candidates = if threads <= 1 {
+        rows.iter()
+            .map(|row| top_tokens(row, AGREEMENT_TOP))
+            .collect()
+    } else {
+        let chunk_size = rows.len().div_ceil(threads);
+        let chunks: Vec<Vec<Vec<u32>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|row| top_tokens(row, AGREEMENT_TOP))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| panic!("shadow agreement worker thread panicked"))
+                })
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(rows.len());
+        for part in chunks {
+            flat.extend(part);
+        }
+        flat
+    };
     (chosen, candidates)
 }

@@ -127,18 +127,144 @@ impl Identity {
     }
 }
 
+/// Magic prefix identifying the compact binary baseline wire format (`HLB2`):
+/// 4-byte magic + little-endian `u32` header length + MessagePack header (`Header`) + raw
+/// contiguous little-endian `f32` bytes for every step's `logits`. Readers fall back to legacy
+/// MessagePack (`service::msgpack::decode`) when the prefix is absent.
+const BINARY_MAGIC: &[u8; 4] = b"HLB2";
+
+/// Metadata of one probe step stored alongside raw `f32` logits in the `HLB2` binary format.
+#[derive(Serialize, Deserialize)]
+struct StepHeader {
+    rows: usize,
+    chosen: Vec<u32>,
+    logits_len: usize,
+    futures: Vec<Vec<u32>>,
+    lengths: Vec<u32>,
+}
+
+/// Borrowed view of [`StepHeader`] for zero-copy encoding.
+#[derive(Serialize)]
+struct StepHeaderRef<'a> {
+    rows: usize,
+    chosen: &'a [u32],
+    logits_len: usize,
+    futures: &'a [Vec<u32>],
+    lengths: &'a [u32],
+}
+
+/// Header of a `HLB2`-encoded baseline.
+#[derive(Deserialize)]
+struct BinaryHeader {
+    identity: Identity,
+    steps: Vec<StepHeader>,
+}
+
+/// Borrowed header for encoding a `HLB2` baseline without cloning `Identity` or step vectors.
+#[derive(Serialize)]
+struct BinaryHeaderRef<'a> {
+    identity: &'a Identity,
+    steps: Vec<StepHeaderRef<'a>>,
+}
+
+/// Encodes `(identity, outputs)` in the compact `HLB2` format (raw contiguous `f32` logits
+/// instead of per-element MessagePack float tags).
+pub(super) fn encode_published(identity: &Identity, outputs: &SuiteOutputs) -> Result<Vec<u8>> {
+    let steps = outputs
+        .steps
+        .iter()
+        .map(|step| StepHeaderRef {
+            rows: step.rows,
+            chosen: &step.chosen,
+            logits_len: step.logits.len(),
+            futures: &step.futures,
+            lengths: &step.lengths,
+        })
+        .collect();
+    let header = service::msgpack::encode(&BinaryHeaderRef { identity, steps })
+        .context("encoding the baseline's header")?;
+    let header_len = u32::try_from(header.len()).context("baseline header exceeds 4 GiB")?;
+    let logits_bytes: usize = outputs
+        .steps
+        .iter()
+        .map(|step| step.logits.len().saturating_mul(std::mem::size_of::<f32>()))
+        .sum();
+    let mut bytes = Vec::with_capacity(BINARY_MAGIC.len() + 4 + header.len() + logits_bytes);
+    bytes.extend_from_slice(BINARY_MAGIC);
+    bytes.extend_from_slice(&header_len.to_le_bytes());
+    bytes.extend_from_slice(&header);
+    for step in &outputs.steps {
+        #[cfg(target_endian = "little")]
+        bytes.extend_from_slice(bytemuck::cast_slice(&step.logits));
+        #[cfg(not(target_endian = "little"))]
+        for &value in &step.logits {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+/// Decodes a published baseline in either `HLB2` compact binary format or legacy MessagePack.
+pub(super) fn decode_published(bytes: &[u8]) -> Result<Published> {
+    if !bytes.starts_with(BINARY_MAGIC) {
+        return service::msgpack::decode(bytes).context("decoding the baseline");
+    }
+    if bytes.len() < 8 {
+        bail!("truncated HLB2 baseline header");
+    }
+    let header_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or_default()) as usize;
+    let payload_start = 8usize
+        .checked_add(header_len)
+        .filter(|&end| end <= bytes.len())
+        .context("HLB2 baseline header length past payload")?;
+    let header: BinaryHeader = service::msgpack::decode(&bytes[8..payload_start])
+        .context("decoding the HLB2 baseline header")?;
+    let mut cursor = payload_start;
+    let mut steps = Vec::with_capacity(header.steps.len());
+    for step in header.steps {
+        let byte_len = step
+            .logits_len
+            .checked_mul(std::mem::size_of::<f32>())
+            .context("HLB2 logits byte length overflows")?;
+        let end = cursor
+            .checked_add(byte_len)
+            .filter(|&end| end <= bytes.len())
+            .context("truncated HLB2 baseline logits payload")?;
+        let raw = &bytes[cursor..end];
+        cursor = end;
+        let mut logits = vec![0.0_f32; step.logits_len];
+        #[cfg(target_endian = "little")]
+        bytemuck::cast_slice_mut::<f32, u8>(&mut logits).copy_from_slice(raw);
+        #[cfg(not(target_endian = "little"))]
+        for (dst, chunk) in logits.iter_mut().zip(raw.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        steps.push(super::probes::StepOutputs {
+            rows: step.rows,
+            chosen: step.chosen,
+            logits,
+            futures: step.futures,
+            lengths: step.lengths,
+        });
+    }
+    if cursor != bytes.len() {
+        bail!(
+            "HLB2 baseline has {} trailing bytes",
+            bytes.len().saturating_sub(cursor)
+        );
+    }
+    Ok(Published {
+        identity: header.identity,
+        outputs: SuiteOutputs { steps },
+    })
+}
+
 /// The baseline a process publishes: what its suite is of, and its first rank's outputs.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(super) struct Published {
     pub(super) identity: Identity,
     pub(super) outputs: SuiteOutputs,
-}
-
-/// [`Published`] as a process encodes it, over the suite it holds.
-#[derive(Serialize)]
-struct Publishing<'a> {
-    identity: &'a Identity,
-    outputs: &'a SuiteOutputs,
 }
 
 /// The start of the name of every baseline an engine of epoch `epoch` published; the rest is
@@ -192,11 +318,18 @@ impl Publisher {
     ///
     /// The baseline does not encode, or the server refuses its storage or its put.
     pub(super) fn publish(&mut self, identity: &Identity, outputs: &SuiteOutputs) -> Result<()> {
+        let began = std::time::Instant::now();
         let client = self.client()?;
-        let bytes = service::msgpack::encode(&Publishing { identity, outputs })
-            .context("encoding the baseline")?;
+        let bytes = encode_published(identity, outputs)?;
+        let encode_ms = began.elapsed().as_millis() as u64;
         let length = bytes.len() as u64;
-        let key = Key(Sha256::digest(&bytes).into());
+        // Include the epoch number in the storage key so a same-layout successor with
+        // bitwise-identical logits publishes its own `shadow-baseline/epoch-{epoch}/...` record
+        // instead of deduplicating under its predecessor's epoch-N record name.
+        let mut hasher = Sha256::new();
+        hasher.update(self.storage.epoch.to_le_bytes());
+        hasher.update(&bytes);
+        let key = Key(hasher.finalize().into());
         let at = || Location::Host { numa_node: None };
 
         let (storage, _, descriptor) = client
@@ -231,6 +364,8 @@ impl Publisher {
         tracing::info!(
             epoch = self.storage.epoch,
             bytes = length,
+            encode_ms,
+            total_ms = began.elapsed().as_millis() as u64,
             "the shadow sandbox published its baseline on the host"
         );
         Ok(())
@@ -285,7 +420,7 @@ impl Publisher {
         client.call("releasing the predecessor's baseline", |c| {
             c.retain(own, vec![Location::Host { numa_node: None }])
         })?;
-        let published = service::msgpack::decode(&bytes).context("decoding the baseline")?;
+        let published = decode_published(&bytes)?;
         Ok(Some(published))
     }
 }

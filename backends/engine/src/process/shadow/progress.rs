@@ -33,7 +33,8 @@ impl Progress {
                 phase: "loaded",
                 since: Instant::now(),
                 step: None,
-                modules: Vec::new(),
+                modules: Vec::with_capacity(16),
+                depth: 0,
                 operator: None,
             }),
         });
@@ -95,8 +96,10 @@ struct State {
     phase: &'static str,
     since: Instant,
     step: Option<String>,
-    /// The paths of the module ranges the forward entered and has not exited, innermost last.
+    /// Reusable stack of module range paths (`modules[..depth]` are active, innermost last) so
+    /// thousands of eager `enter`/`exit` calls per probe suite avoid per-call `String` allocations.
     modules: Vec<String>,
+    depth: usize,
     operator: Option<String>,
 }
 
@@ -107,7 +110,7 @@ impl Watch {
         state.phase = phase;
         state.since = Instant::now();
         state.step = None;
-        state.modules.clear();
+        state.depth = 0;
         state.operator = None;
     }
 
@@ -115,7 +118,7 @@ impl Watch {
     pub(super) fn step(&self, step: String) {
         let mut state = service::lock(&self.state);
         state.step = Some(step);
-        state.modules.clear();
+        state.depth = 0;
         state.operator = None;
     }
 
@@ -126,7 +129,11 @@ impl Watch {
             phase: state.phase.to_owned(),
             for_ms: state.since.elapsed().as_millis() as u64,
             step: state.step.clone(),
-            module: state.modules.last().cloned(),
+            module: state
+                .depth
+                .checked_sub(1)
+                .and_then(|last| state.modules.get(last))
+                .cloned(),
             operator: state.operator.clone(),
         }
     }
@@ -136,13 +143,22 @@ impl ops::Profiler for Watch {
     fn enter(&self, class: &str, path: &str, _: &Stream) -> ProfilerResult<Option<u32>> {
         // A probed function of a deployment's module enters with its name alone.
         let module = if path.is_empty() { class } else { path };
-        service::lock(&self.state).modules.push(module.to_owned());
+        let mut state = service::lock(&self.state);
+        let depth = state.depth;
+        if let Some(slot) = state.modules.get_mut(depth) {
+            slot.clear();
+            slot.push_str(module);
+        } else {
+            state.modules.push(module.to_owned());
+        }
+        state.depth = depth + 1;
         // Any instance: the exit pops the innermost range, which is the one it ends.
         Ok(Some(0))
     }
 
     fn exit(&self, _: u32, _: &Stream) -> ProfilerResult<()> {
-        service::lock(&self.state).modules.pop();
+        let mut state = service::lock(&self.state);
+        state.depth = state.depth.saturating_sub(1);
         Ok(())
     }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
-use platform::{DeviceId, Stream};
+use platform::{DeviceId, PinnedBuffer, Stream};
 use proto::config::{GraphOptions, ShadowBounds};
 use tensor::{DType, Tensor};
 
@@ -28,8 +28,7 @@ use crate::parallel::Rendezvous;
 use crate::process::binding::Target;
 use crate::process::generation::same_modules;
 use crate::process::ranks::{
-    Backing, Keys, Loaded, Meeting, ModelRunner, Resolve, load_model_weights, load_ranks,
-    open_shadow_ranks,
+    Backing, Keys, Loaded, Meeting, ModelRunner, load_model_weights, load_ranks, open_shadow_ranks,
 };
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
@@ -38,8 +37,8 @@ use crate::runner::step::StepRunner;
 use super::group::{Leader, Lost, Member, Peers};
 use super::judge::{OperatorCheck, ProbeMetrics, Tally, agreement, judge};
 use super::probes::{
-    ProbePlan, ProbeShape, ProbeStep, ProbeText, StepOutputs, SuiteOutputs, probe_tables,
-    tokenize_probe_passages,
+    ProbePlan, ProbeShape, ProbeStep, ProbeText, StepOutputs, SuiteOutputs,
+    finalize_probe_passages, preload_probe_passages, probe_tables, tokenize_probe_passages,
 };
 use super::progress::{Progress, Watch};
 use super::published::{Identity, Publisher};
@@ -47,6 +46,37 @@ use super::{
     Role, ShadowFrame, ShadowRequest, ShadowSpec, Succession, VerifyOutcome, read_frame,
     write_frame,
 };
+
+/// Reusable page-locked host readback buffer for one shadow rank so every probe step issues a
+/// single async DMA batch (`chosen`, `logits`, `future`, `lengths`) behind its forward without
+/// pageable-memory staging stalls or per-step heap page faults.
+struct PinnedReadback {
+    device: DeviceId,
+    buffer: Option<Arc<PinnedBuffer>>,
+}
+
+impl PinnedReadback {
+    fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            buffer: None,
+        }
+    }
+
+    /// Returns a page-locked buffer holding at least `bytes`, growing geometrically on demand.
+    fn ensure(&mut self, bytes: usize) -> crate::error::Result<Arc<PinnedBuffer>> {
+        let needed = bytes.max(4096);
+        if let Some(buffer) = &self.buffer
+            && buffer.len() >= needed
+        {
+            return Ok(Arc::clone(buffer));
+        }
+        let alloc = needed.next_power_of_two();
+        let buffer = Arc::new(PinnedBuffer::new(self.device, alloc)?);
+        self.buffer = Some(Arc::clone(&buffer));
+        Ok(buffer)
+    }
+}
 
 /// One rank of the sandbox.
 struct ShadowRank {
@@ -74,6 +104,8 @@ struct ShadowRank {
     differences: bool,
     /// Where the rank stands, for the engine's diagnosis of a stalled sandbox.
     watch: Arc<Watch>,
+    /// Reusable page-locked host staging for batched async probe step readback.
+    readback: PinnedReadback,
     /// The baseline's outputs; `None` for a rank that computes no logits (a pipeline stage
     /// before the last, a dedicated expert rank).
     baseline: Option<SuiteOutputs>,
@@ -1209,13 +1241,54 @@ impl Session {
         let launch = &launch;
 
         crate::modules::kernels::serve(launch)?;
-        let compiler =
-            crate::modules::kernels::start(launch, false, crate::modules::kernels::environment)?
-                .context("the shadow sandbox computes on devices, and compiles their modules")?;
+
+        // Overlap CUDA primary context retention (~780ms), compile environment/toolchain sync,
+        // checkpoint tokenizer loading/encoding (~900ms), and Wasm runner module loading.
+        let ctx_preload: Vec<_> = launch
+            .devices
+            .iter()
+            .filter_map(|&ordinal| i32::try_from(ordinal).ok())
+            .map(|ordinal| {
+                std::thread::Builder::new()
+                    .name(format!("shadow-ctx-preload-{ordinal}"))
+                    .spawn(move || platform::PrimaryContext::retain(DeviceId(ordinal)))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .context("spawning shadow CUDA primary context preload threads")?;
+        let environment = crate::modules::kernels::Syncing::spawn()
+            .context("spawning the shadow compile environment's sync")?;
+        let preloaded_checkpoint = PathBuf::from(&launch.engine_config.model.model);
+        let tokenizer_thread = {
+            let checkpoint = preloaded_checkpoint.clone();
+            std::thread::Builder::new()
+                .name("shadow-tokenizer".to_owned())
+                .spawn(move || preload_probe_passages(&checkpoint))
+                .context("spawning shadow probe tokenizer thread")?
+        };
 
         // The probe suite's buckets are the deployment's prefill and decode functions at the
         // suite's shapes, beside an expert union's join bucket.
         let model_runner = ModelRunner::of(launch, None)?;
+
+        let mut _preloaded_contexts = Vec::with_capacity(ctx_preload.len());
+        for handle in ctx_preload {
+            match handle
+                .join()
+                .map_err(|_| anyhow!("shadow CUDA primary context preload panicked"))?
+            {
+                Ok(ctx) => _preloaded_contexts.push(ctx),
+                Err(err) if err.is_out_of_memory() => {
+                    tracing::info!(
+                        %err,
+                        "shadow CUDA primary context preload hit OOM before registration; \
+                         deferring to rank load"
+                    );
+                }
+                Err(err) => return Err(err).context("preloading shadow CUDA primary context"),
+            }
+        }
+        let compiler = crate::modules::kernels::start(launch, false, || environment.wait())?
+            .context("the shadow sandbox computes on devices, and compiles their modules")?;
         let function = |decode: bool| -> Cow<'static, str> {
             model_runner
                 .buckets()
@@ -1266,16 +1339,11 @@ impl Session {
             bail!("the shadow sandbox's launch places no rank on this host");
         }
 
-        let resolve: &Resolve<'_> = &|device, keys| {
-            let modules = crate::modules::kernels::module_keys(keys)?;
-            let prepared = compiler.prepare_load(device, &modules)?;
-            compiler.finish_load(prepared)
-        };
         let mut loaded = load_ranks(
             model_runners,
             Backing::Shadow {
                 storage: &spec.storage,
-                kernels: resolve,
+                compiler: Some(&compiler),
             },
             launch,
             meeting(spec)?,
@@ -1283,7 +1351,13 @@ impl Session {
 
         // The probe suite decides the arena each rank opens: the blocks its slots hold.
         let vocabulary = loaded[0].text()?.model.vocabulary();
-        let text = tokenize_probe_passages(loaded[0].model_runner.checkpoint(), vocabulary);
+        let actual_checkpoint = loaded[0].model_runner.checkpoint();
+        let text = match tokenizer_thread.join() {
+            Ok(preloaded) if actual_checkpoint == preloaded_checkpoint => {
+                finalize_probe_passages(actual_checkpoint, vocabulary, preloaded)
+            }
+            _ => tokenize_probe_passages(actual_checkpoint, vocabulary),
+        };
         let plan = ProbePlan::build(&shape, (page, &text));
         let memories = open_shadow_ranks(&mut loaded, &plan.pages, &plan.buckets)?;
         debug_assert_eq!(plan.buckets.len(), probe_buckets);
@@ -1308,43 +1382,66 @@ impl Session {
             .unwrap_or_default();
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
 
-        let mut ranks = Vec::with_capacity(loaded.len());
-        for (rank, memory) in loaded.into_iter().zip(memories) {
-            let device = rank
-                .model_runner
-                .device()
-                .context("a shadow rank serves no device")?;
-            let rank_number = rank.model_runner.rank() as usize;
-            let store = rank.store.context("a shadow rank holds no weight store")?;
-            let serving = rank.weights;
-            let Loaded::Text(text) = rank.loaded;
-            let runner = text.runner.context("a shadow rank was not opened")?;
-            let layout = Arc::clone(service::lock(&text.cache).layout());
-            let tables = probe_tables(&layout, &plan.pages)?;
-            service::lock(&text.cache).apply(&tables.changes(), Some(&memory.stream))?;
-            memory.stream.synchronize()?;
+        let watches: Vec<Arc<Watch>> = loaded
+            .iter()
+            .map(|rank| progress.watch(rank.model_runner.rank() as usize))
+            .collect();
+        let pages = &plan.pages;
+        let ranks: Vec<ShadowRank> = std::thread::scope(|scope| -> Result<Vec<ShadowRank>> {
+            let handles: Vec<_> = loaded
+                .into_iter()
+                .zip(memories)
+                .zip(watches)
+                .enumerate()
+                .map(|(index, ((rank, memory), watch))| {
+                    spawn_rank(scope, index, move || -> Result<ShadowRank> {
+                        let device = rank
+                            .model_runner
+                            .device()
+                            .context("a shadow rank serves no device")?;
+                        let store = rank.store.context("a shadow rank holds no weight store")?;
+                        let serving = rank.weights;
+                        let Loaded::Text(text) = rank.loaded;
+                        let runner = text.runner.context("a shadow rank was not opened")?;
+                        let layout = Arc::clone(service::lock(&text.cache).layout());
+                        let tables = probe_tables(&layout, pages)?;
+                        service::lock(&text.cache)
+                            .apply(&tables.changes(), Some(&memory.stream))?;
+                        memory.stream.synchronize()?;
 
-            ranks.push(ShadowRank {
-                model_runner: rank.model_runner,
-                device,
-                stream: memory.stream,
-                store,
-                cache: text.cache,
-                tables,
-                region: memory.region,
-                region_bytes: memory.region_bytes,
-                comparison: memory.comparison,
-                model: text.model,
-                runner,
-                kernels: rank.kernels,
-                keys: rank.keys,
-                serving,
-                differences: false,
-                watch: progress.watch(rank_number),
-                baseline: None,
-                _private: rank.private,
-            });
-        }
+                        Ok(ShadowRank {
+                            model_runner: rank.model_runner,
+                            device,
+                            stream: memory.stream,
+                            store,
+                            cache: text.cache,
+                            tables,
+                            region: memory.region,
+                            region_bytes: memory.region_bytes,
+                            comparison: memory.comparison,
+                            model: text.model,
+                            runner,
+                            kernels: rank.kernels,
+                            keys: rank.keys,
+                            serving,
+                            differences: false,
+                            watch,
+                            readback: PinnedReadback::new(device),
+                            baseline: None,
+                            _private: rank.private,
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().map_err(|_| {
+                        anyhow!("initializing a shadow rank's probe tables panicked")
+                    })?
+                })
+                .collect()
+        })?;
 
         Ok(Self {
             compiler,
@@ -1382,29 +1479,61 @@ impl Session {
     fn compute_baseline(&mut self, grant: &Grant) -> Result<(Duration, Duration)> {
         let began = Instant::now();
         let baselines = run_suites(&mut self.ranks, None, &self.plan, (None, Some(grant)))?;
+        let suite_done = began.elapsed();
         for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
             rank.baseline = baseline;
         }
+        let settle_began = Instant::now();
         self.settle_shadow_memory();
+        let settle_ms = settle_began.elapsed().as_millis() as u64;
         let held = grant.held();
+        tracing::info!(
+            suite_ms = suite_done.saturating_sub(held).as_millis() as u64,
+            settle_ms,
+            held_ms = held.as_millis() as u64,
+            "the shadow sandbox computed its baseline suite"
+        );
         Ok((began.elapsed().saturating_sub(held), held))
     }
 
     /// Re-measures and settles each shadow rank's exact driver-owned NVML bytes (e.g. cuBLASLt
-    /// handles/workspaces lazily created on the first forward) into `Item::Shadow`.
+    /// handles/workspaces lazily created on the first forward) into `Item::Shadow` in parallel
+    /// across devices.
     fn settle_shadow_memory(&self) {
-        for rank in &self.ranks {
-            if let Err(error) = platform::private::settle_initial_driver_bytes(
-                rank.device,
-                platform::private::StorageTag::Sanitizer,
-            ) {
-                tracing::debug!(
-                    device = %rank.device,
-                    %error,
-                    "settling shadow process NVML bytes after probe forward failed"
-                );
+        if self.ranks.len() <= 1 {
+            for rank in &self.ranks {
+                if let Err(error) = platform::private::settle_initial_driver_bytes(
+                    rank.device,
+                    platform::private::StorageTag::Sanitizer,
+                ) {
+                    tracing::debug!(
+                        device = %rank.device,
+                        %error,
+                        "settling shadow process NVML bytes after probe forward failed"
+                    );
+                }
             }
+            return;
         }
+        std::thread::scope(|scope| {
+            for rank in &self.ranks {
+                let device = rank.device;
+                let _ = std::thread::Builder::new()
+                    .name(format!("shadow-settle-{}", device.0))
+                    .spawn_scoped(scope, move || {
+                        if let Err(error) = platform::private::settle_initial_driver_bytes(
+                            device,
+                            platform::private::StorageTag::Sanitizer,
+                        ) {
+                            tracing::debug!(
+                                device = %device,
+                                %error,
+                                "settling shadow process NVML bytes after probe forward failed"
+                            );
+                        }
+                    });
+            }
+        });
     }
 
     /// Verifies the candidate `generation` of graph options `stated` against the serving
@@ -1427,8 +1556,10 @@ impl Session {
         bounds: &ShadowBounds,
         (peers, engine): (&Peers, &Engine),
     ) -> std::result::Result<VerifyOutcome, Failure> {
+        let verify_began = Instant::now();
         let (stated, serving) = (&judged(stated), &judged(serving));
         let built = self.build(generation, (stated, serving));
+        let build_ms = verify_began.elapsed().as_millis() as u64;
 
         // The build is agreed before any collective: a process whose build failed leads every
         // process to give its candidate back.
@@ -1497,6 +1628,7 @@ impl Session {
 
         // The probe rows' choices are the first suite's of the first rank that computes logits,
         // on whichever host it lies.
+        let agreement_began = Instant::now();
         let staged = self
             .staged
             .as_ref()
@@ -1520,6 +1652,14 @@ impl Session {
                     baseline.into_iter().flatten().next().unwrap_or_default(),
                 )
             })?;
+        tracing::info!(
+            generation,
+            build_ms,
+            forward_ms,
+            agreement_ms = agreement_began.elapsed().as_millis() as u64,
+            rechecked,
+            "the shadow sandbox finished verifying a candidate generation"
+        );
         Ok(VerifyOutcome {
             metrics,
             operator,
@@ -1594,6 +1734,7 @@ impl Session {
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
+        let suite_began = Instant::now();
         let outputs = run_suites(
             &mut self.ranks,
             Some(&mut staged.candidates),
@@ -1601,6 +1742,7 @@ impl Session {
             (None, None),
         )
         .map_err(|error| Failure::poisoned(format!("{error:#}")));
+        let suite_ms = suite_began.elapsed().as_millis() as u64;
         let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(failure) => {
@@ -1608,6 +1750,7 @@ impl Session {
                 return Err(failure);
             }
         };
+        let tally_began = Instant::now();
         let baselines: Vec<Option<&SuiteOutputs>> = self
             .ranks
             .iter()
@@ -1622,6 +1765,7 @@ impl Session {
             }
             tally.metrics()
         });
+        let tally_ms = tally_began.elapsed().as_millis() as u64;
         let metrics = match agreed {
             Ok(metrics) => metrics,
             Err(failure) => {
@@ -1635,10 +1779,20 @@ impl Session {
             .as_ref()
             .map(|(index, _, difference)| (*index, *difference));
 
+        let operator_began = Instant::now();
         let operator = match metrics.l_inf.is_finite() && metrics.l_inf <= bounds.strict_tolerance {
             true => Ok(None),
             false => self.compare_operators(&mut staged, peers),
         };
+        let operator_ms = operator_began.elapsed().as_millis() as u64;
+        tracing::info!(
+            generation = staged.generation,
+            suite_ms,
+            tally_ms,
+            operator_ms,
+            rows = metrics.rows,
+            "the shadow sandbox compared a candidate suite"
+        );
         self.staged = Some(staged);
         Ok((metrics, operator?))
     }
@@ -2054,6 +2208,7 @@ impl Session {
         bounds: &ShadowBounds,
         peers: &Peers,
     ) -> std::result::Result<Succession, Failure> {
+        let began = Instant::now();
         let computes_logits = self.ranks.iter().any(|rank| rank.baseline.is_some());
         let read = match computes_logits {
             false => None,
@@ -2075,6 +2230,7 @@ impl Session {
                 )),
             }),
         };
+        let read_ms = began.elapsed().as_millis() as u64;
 
         // The suites are compared only when every process that computes logits holds the
         // predecessor's: the first reason of a process in rank order otherwise.
@@ -2096,18 +2252,52 @@ impl Session {
 
         let published = read.and_then(std::result::Result::ok);
         let forced = published.as_ref().map(|published| &published.outputs);
-        let outputs =
-            run_suites(&mut self.ranks, None, &self.plan, (forced, None)).map_err(|error| {
-                Failure::poisoned(format!(
-                    "running the suite against epoch {predecessor}'s: {error:#}"
-                ))
-            })?;
+        // If every rank's already-computed free-running baseline chose the exact same next inputs
+        // as the predecessor on every step before the final one, a forced re-run would feed the
+        // identical inputs at every step and can be skipped without altering any comparison.
+        let local_needs_rerun = match forced {
+            Some(predecessor_outputs) => self.ranks.iter().any(|rank| {
+                rank.baseline
+                    .as_ref()
+                    .is_some_and(|own| needs_forced_rerun(&self.plan, predecessor_outputs, own))
+            }),
+            None => false,
+        };
+        let rerun = peers.agree(local_needs_rerun, |parts| {
+            parts.into_iter().any(|needed| needed)
+        })?;
+
+        let suite_began = Instant::now();
+        let forced_outputs = if rerun {
+            Some(
+                run_suites(&mut self.ranks, None, &self.plan, (forced, None)).map_err(|error| {
+                    Failure::poisoned(format!(
+                        "running the suite against epoch {predecessor}'s: {error:#}"
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
+        let suite_ms = suite_began.elapsed().as_millis() as u64;
+
+        let tally_began = Instant::now();
         let baselines: Vec<Option<&SuiteOutputs>> = self
             .ranks
             .iter()
             .map(|rank| forced.filter(|_| rank.baseline.is_some()))
             .collect();
-        let tally = Tally::of(&self.plan, &baselines, &outputs, bounds.near_tie);
+        let tally = match &forced_outputs {
+            Some(outputs) => Tally::of(&self.plan, &baselines, outputs, bounds.near_tie),
+            None => {
+                let own: Vec<Option<&SuiteOutputs>> = self
+                    .ranks
+                    .iter()
+                    .map(|rank| rank.baseline.as_ref())
+                    .collect();
+                Tally::of_refs(&self.plan, &baselines, &own, bounds.near_tie)
+            }
+        };
         // A process that read the predecessor's baseline states whether the two epochs' layouts
         // reduce in another order; every such process reads the same layouts.
         let reordered = published
@@ -2122,6 +2312,16 @@ impl Session {
             }
             (tally.metrics(), reordered.into_iter().flatten().next())
         })?;
+        let tally_ms = tally_began.elapsed().as_millis() as u64;
+        tracing::info!(
+            predecessor,
+            read_ms,
+            suite_ms,
+            tally_ms,
+            reused_baseline = !rerun,
+            rows = metrics.rows,
+            "the shadow sandbox compared its suite against its predecessor"
+        );
         // No per-operator comparison: the two epochs' functions run in two processes, one of
         // which has ended.
         let verdict = judge(&metrics, None, bounds, false).verdict;
@@ -2362,7 +2562,13 @@ fn run_suites(
                             index,
                             run_suite(
                                 runner,
-                                (&rank.cache, region, &rank.tables, &rank.stream),
+                                (
+                                    &rank.cache,
+                                    region,
+                                    &rank.tables,
+                                    &rank.stream,
+                                    &mut rank.readback,
+                                ),
                                 (kernels, &rank.watch),
                                 plan,
                                 (rank.baseline.as_ref(), None),
@@ -2384,7 +2590,13 @@ fn run_suites(
                             index,
                             run_suite(
                                 &mut rank.runner,
-                                (&rank.cache, &rank.region, &rank.tables, &rank.stream),
+                                (
+                                    &rank.cache,
+                                    &rank.region,
+                                    &rank.tables,
+                                    &rank.stream,
+                                    &mut rank.readback,
+                                ),
                                 (kernels, &rank.watch),
                                 plan,
                                 (forced, grant),
@@ -2432,7 +2644,13 @@ fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
 /// only as the grant passes it ([`Granted`]).
 fn run_suite(
     runner: &mut StepRunner,
-    (cache, region, tables, stream): (&Mutex<KvCacheMemory>, &Arc<Storage>, &BlockTables, &Stream),
+    (cache, region, tables, stream, readback): (
+        &Mutex<KvCacheMemory>,
+        &Arc<Storage>,
+        &BlockTables,
+        &Stream,
+        &mut PinnedReadback,
+    ),
     (kernels, watch): (Arc<ops::Generation>, &Arc<Watch>),
     plan: &ProbePlan,
     (baseline, grant): (Option<&SuiteOutputs>, Option<&Grant>),
@@ -2443,6 +2661,7 @@ fn run_suite(
         region,
         tables,
         stream,
+        readback,
         kernels,
         watch,
     };
@@ -2464,6 +2683,15 @@ pub(super) trait ProbeSide {
     /// Writes `futures` as the first next inputs of `slot`: the token the slot's next step
     /// reads and, after it, the drafts a verification of the slot reads.
     fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()>;
+
+    /// Batched counterpart of [`Self::force`]: defaults to sequential `force` calls and is
+    /// overridden by GPU ranks to sync once across all forced slots of a step.
+    fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+        for &(slot, futures) in updates {
+            self.force(slot, futures)?;
+        }
+        Ok(())
+    }
 }
 
 /// A rank's runner computing the suite under `kernels` over the sandbox's cache and tables.
@@ -2473,8 +2701,21 @@ struct RankSide<'a> {
     region: &'a Arc<Storage>,
     tables: &'a BlockTables,
     stream: &'a Stream,
+    readback: &'a mut PinnedReadback,
     kernels: Arc<ops::Generation>,
     watch: &'a Arc<Watch>,
+}
+
+/// Metadata for a single step's async DMA copies queued into a rank's reusable [`PinnedBuffer`]
+/// before [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single stream synchronization.
+struct StagedReadback {
+    pinned: Arc<PinnedBuffer>,
+    issued: platform::Issued,
+    chosen_len: usize,
+    logits_offset: usize,
+    logits_len: usize,
+    logits_dtype: DType,
+    state: Option<(usize, usize, usize, usize, usize)>,
 }
 
 impl ProbeSide for RankSide<'_> {
@@ -2494,38 +2735,37 @@ impl ProbeSide for RankSide<'_> {
             .step(format!("probe step {index} ({})", step.label));
         let bucket = &plan.buckets[step.bucket];
         let rows = bucket.logits() as usize;
+        let speculates = plan.speculates();
         let runner = &*self.runner;
         let tables = self.tables;
-        let read = Forward::graphs(runner).run_shadow_eager(
+        let readback = &mut *self.readback;
+        let staged = Forward::graphs(runner).run_shadow_eager(
             runner,
             bucket,
             (Arc::clone(&self.kernels), Arc::clone(self.watch) as _),
             |block| runner.probe_inputs(bucket, &step.columns, tables, block),
-            |stream| match runner.shadow_forward(bucket)? {
-                Some((chosen, logits)) => Ok(Some((chosen, logits, stream.clone()))),
-                None => Ok(None),
+            |stream| {
+                let Some((chosen, logits)) = runner.shadow_forward(bucket)? else {
+                    return Ok(None);
+                };
+                let staged =
+                    queue_probe_readback(runner, stream, readback, (&chosen, &logits), speculates)?;
+                Ok(Some(staged))
             },
         )?;
-        let Some((chosen, logits, stream)) = read else {
+        let Some(staged) = staged else {
             return Ok(None);
         };
-        let mut outputs = read_outputs(&stream, rows, &chosen, &logits)?;
-
-        // Where the suite verifies drafts, each step's proposer wrote its slots' drafts after
-        // the token they read next: what the slot's next step reads, a verification included;
-        // and the slot's length is what its verifications committed.
-        if plan.speculates() {
-            for &slot in &step.columns.slots {
-                let slot = u32::try_from(slot).context("a probe slot past u32")?;
-                outputs.futures.push(self.runner.probe_futures(slot)?);
-                outputs.lengths.push(self.runner.probe_length(slot)?);
-            }
-        }
+        let outputs = decode_probe_readback(runner, staged, rows, &step.columns.slots)?;
         Ok(Some(outputs))
     }
 
     fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
         Ok(self.runner.set_probe_futures(slot, futures)?)
+    }
+
+    fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+        Ok(self.runner.set_probe_futures_batch(updates)?)
     }
 }
 
@@ -2566,6 +2806,7 @@ pub(super) fn run_steps(
             let step = &plan.steps[index];
             let bucket = &plan.buckets[step.bucket];
             if plan.speculates() {
+                let mut updates = Vec::new();
                 let futures = step.columns.slots.iter().zip(&outputs.futures);
                 for ((&slot, next), kept) in futures.zip(&kept.futures) {
                     // Both rows hold the token and every draft a verification of the serving
@@ -2573,20 +2814,70 @@ pub(super) fn run_steps(
                     let width = next.len().min(kept.len());
                     if next[..width] != kept[..width] {
                         let slot = u32::try_from(slot).context("a probe slot past u32")?;
-                        side.force(slot, &kept[..width])?;
+                        updates.push((slot, &kept[..width]));
                     }
                 }
+                if !updates.is_empty() {
+                    side.force_batch(&updates)?;
+                }
             } else {
-                for (slot, chose, kept) in last_choices((step, bucket), &outputs, kept) {
-                    if chose != kept {
-                        side.force(slot, &[kept])?;
-                    }
+                let forced_tokens: Vec<(u32, [u32; 1])> =
+                    last_choices((step, bucket), &outputs, kept)
+                        .into_iter()
+                        .filter(|&(_, chose, kept)| chose != kept)
+                        .map(|(slot, _, kept)| (slot, [kept]))
+                        .collect();
+                if !forced_tokens.is_empty() {
+                    let updates: Vec<(u32, &[u32])> = forced_tokens
+                        .iter()
+                        .map(|(slot, tok)| (*slot, tok.as_slice()))
+                        .collect();
+                    side.force_batch(&updates)?;
                 }
             }
         }
         steps.push(outputs);
     }
     Ok((!steps.is_empty()).then_some(SuiteOutputs { steps }))
+}
+
+/// Whether `own`, a rank's already-computed free-running suite, differed from `predecessor` at
+/// any step `0..plan.steps.len() - 1` in a way that [`run_steps`] would teacher-force into a
+/// subsequent step. Returns `false` when every next input read by steps `1..` already matches
+/// `predecessor`, so [`Session::succeed`] can compare `own` directly without a second GPU pass.
+pub(super) fn needs_forced_rerun(
+    plan: &ProbePlan,
+    predecessor: &SuiteOutputs,
+    own: &SuiteOutputs,
+) -> bool {
+    if predecessor.steps.len() != own.steps.len() || predecessor.steps.len() != plan.steps.len() {
+        return true;
+    }
+    let last_feeding = plan.steps.len().saturating_sub(1);
+    for index in 0..last_feeding {
+        let kept = &predecessor.steps[index];
+        let next = &own.steps[index];
+        let step = &plan.steps[index];
+        let bucket = &plan.buckets[step.bucket];
+        if plan.speculates() {
+            if next.futures.len() != kept.futures.len() || next.lengths != kept.lengths {
+                return true;
+            }
+            for (next_row, kept_row) in next.futures.iter().zip(&kept.futures) {
+                let width = next_row.len().min(kept_row.len());
+                if next_row[..width] != kept_row[..width] {
+                    return true;
+                }
+            }
+        } else {
+            for (_, chose, kept_tok) in last_choices((step, bucket), next, kept) {
+                if chose != kept_tok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Each slot of `step` with the token `outputs` and `kept` chose at its last logits row: the
@@ -2642,15 +2933,18 @@ pub(super) fn refreshes_baseline(
         })
 }
 
-/// Copies a step's `chosen` tokens (`[rows]` U32) and `logits` (`[rows, vocabulary]`) to the
-/// host on `stream`, behind the step.
-fn read_outputs(
+/// Queues async DtoH copies of `chosen`, `logits`, and (when `speculates`) the whole `future`
+/// and `lengths` tables into `readback`'s reusable page-locked host buffer on `stream`, behind
+/// the step's forward and ahead of [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single
+/// synchronization.
+fn queue_probe_readback(
+    runner: &StepRunner,
     stream: &Stream,
-    rows: usize,
-    chosen: &Tensor,
-    logits: &Tensor,
-) -> crate::error::Result<StepOutputs> {
-    let read = |tensor: &Tensor| -> crate::error::Result<Vec<u8>> {
+    readback: &mut PinnedReadback,
+    (chosen, logits): (&Tensor, &Tensor),
+    speculates: bool,
+) -> crate::error::Result<StagedReadback> {
+    let tensor_lease = |tensor: &Tensor| -> crate::error::Result<(platform::Lease, usize)> {
         if !tensor.is_contiguous() {
             return Err(crate::error::Error::Invariant(
                 "a probe step's outputs are not contiguous".into(),
@@ -2662,15 +2956,87 @@ fn read_outputs(
             .ok_or_else(|| {
                 crate::error::Error::Invariant("a probe output's size overflows".into())
             })?;
-        let mut host = vec![0_u8; bytes];
-        // The output's `bytes` contiguous bytes, read once the stream passed what wrote them.
-        let from = crate::runner::span(tensor, bytes as u64)?;
-        platform::copy_to_host(&mut host, &from, stream)?;
-        Ok(host)
+        let lease = crate::runner::span(tensor, bytes as u64)?;
+        Ok((lease, bytes))
     };
-    let chosen_bytes = read(chosen)?;
-    let logits_bytes = read(logits)?;
-    stream.synchronize()?;
+
+    let (chosen_src, chosen_len) = tensor_lease(chosen)?;
+    let (logits_src, logits_len) = tensor_lease(logits)?;
+    let logits_offset = chosen_len.next_multiple_of(16);
+    let mut total = logits_offset + logits_len;
+
+    let state_leases = if speculates {
+        let (future_src, future_stride, future_width, lengths_src) = runner.probe_state_leases()?;
+        let future_offset = total.next_multiple_of(16);
+        let future_len = future_src.bytes() as usize;
+        let lengths_offset = (future_offset + future_len).next_multiple_of(16);
+        let lengths_len = lengths_src.bytes() as usize;
+        total = lengths_offset + lengths_len;
+        Some((
+            future_src,
+            lengths_src,
+            (
+                future_offset,
+                future_stride,
+                future_width,
+                lengths_offset,
+                lengths_len,
+            ),
+        ))
+    } else {
+        None
+    };
+
+    let pinned = readback.ensure(total)?;
+    let dst = pinned.lease();
+    let mut batch = platform::CopyBatch::new();
+    batch.push(dst.slice(0, chosen_len as u64)?, chosen_src)?;
+    batch.push(
+        dst.slice(logits_offset as u64, logits_len as u64)?,
+        logits_src,
+    )?;
+    let state = if let Some((future_src, lengths_src, meta)) = state_leases {
+        let (future_offset, _, _, lengths_offset, lengths_len) = meta;
+        batch.push(
+            dst.slice(future_offset as u64, future_src.bytes())?,
+            future_src,
+        )?;
+        batch.push(
+            dst.slice(lengths_offset as u64, lengths_len as u64)?,
+            lengths_src,
+        )?;
+        Some(meta)
+    } else {
+        None
+    };
+    let issued = batch.submit(stream)?;
+    Ok(StagedReadback {
+        pinned,
+        issued,
+        chosen_len,
+        logits_offset,
+        logits_len,
+        logits_dtype: logits.dtype(),
+        state,
+    })
+}
+
+/// Decodes a synchronized [`StagedReadback`] from its page-locked host buffer into
+/// [`StepOutputs`], converting large BF16/F16 logits buffers in parallel across bounded threads.
+fn decode_probe_readback(
+    runner: &StepRunner,
+    staged: StagedReadback,
+    rows: usize,
+    step_slots: &[i32],
+) -> Result<StepOutputs> {
+    // `run_shadow_eager` already synchronized the stream, so releasing `issued` completes at
+    // once and returns every copy lease before reading the pinned buffer.
+    staged.issued.wait()?;
+    // SAFETY: the stream synchronized before `staged.issued.wait()` returned, so no device DMA
+    // writes `staged.pinned` while we read it.
+    let raw = unsafe { staged.pinned.as_slice() };
+    let chosen_bytes = &raw[..staged.chosen_len];
+    let logits_bytes = &raw[staged.logits_offset..staged.logits_offset + staged.logits_len];
 
     let chosen: Vec<u32> = chosen_bytes
         .as_chunks::<4>()
@@ -2679,38 +3045,95 @@ fn read_outputs(
         .take(rows)
         .map(|word| u32::from_ne_bytes(*word))
         .collect();
-    let logits = match logits.dtype() {
-        DType::F32 => logits_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| f32::from_ne_bytes(*word))
-            .collect(),
-        DType::BF16 => logits_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|half| bf16::from_bits(u16::from_ne_bytes(*half)).to_f32())
-            .collect(),
-        DType::F16 => logits_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|half| f16::from_bits(u16::from_ne_bytes(*half)).to_f32())
-            .collect(),
+
+    let logits = match staged.logits_dtype {
+        DType::F32 => {
+            let count = logits_bytes.len() / 4;
+            let mut out = vec![0.0_f32; count];
+            #[cfg(target_endian = "little")]
+            bytemuck::cast_slice_mut::<f32, u8>(&mut out)
+                .copy_from_slice(&logits_bytes[..count * 4]);
+            #[cfg(not(target_endian = "little"))]
+            for (dst, word) in out.iter_mut().zip(logits_bytes.as_chunks::<4>().0) {
+                *dst = f32::from_ne_bytes(*word);
+            }
+            out
+        }
+        DType::BF16 => decode_half_logits(logits_bytes, |bits| bf16::from_bits(bits).to_f32()),
+        DType::F16 => decode_half_logits(logits_bytes, |bits| f16::from_bits(bits).to_f32()),
         other => {
             return Err(crate::error::Error::Invariant(format!(
                 "a probe step's logits are {other:?}"
-            )));
+            ))
+            .into());
         }
     };
+
+    let mut futures = Vec::new();
+    let mut lengths = Vec::new();
+    if let Some((future_offset, future_stride, future_width, lengths_offset, lengths_len)) =
+        staged.state
+    {
+        let future_bytes = &raw[future_offset..lengths_offset];
+        let lengths_bytes = &raw[lengths_offset..lengths_offset + lengths_len];
+        let future_words: &[u32] = bytemuck::cast_slice(future_bytes);
+        let length_words: &[i32] = bytemuck::cast_slice(lengths_bytes);
+        futures.reserve(step_slots.len());
+        lengths.reserve(step_slots.len());
+        for &slot in step_slots {
+            let slot = u32::try_from(slot).context("a probe slot past u32")?;
+            let row = runner.probe_slot_row(slot)?;
+            let start = row * future_stride;
+            let row_slice = future_words
+                .get(start..start + future_width)
+                .with_context(|| format!("probe future row {row} out of bounds"))?;
+            futures.push(row_slice.to_vec());
+            let len_i32 = *length_words
+                .get(row)
+                .with_context(|| format!("probe length row {row} out of bounds"))?;
+            let len = u32::try_from(len_i32).map_err(|_| {
+                crate::error::Error::Invariant(format!("slot {slot} holds a length of {len_i32}"))
+            })?;
+            lengths.push(len);
+        }
+    }
+
     Ok(StepOutputs {
         rows,
         chosen,
         logits,
-        futures: Vec::new(),
-        lengths: Vec::new(),
+        futures,
+        lengths,
     })
+}
+
+/// Converts a contiguous slice of 16-bit floating-point logits into `Vec<f32>`, fanning out
+/// across bounded host threads for multi-row verification steps (e.g. 32 × 248K elements).
+fn decode_half_logits(bytes: &[u8], convert: impl Fn(u16) -> f32 + Sync) -> Vec<f32> {
+    let pairs = bytes.as_chunks::<2>().0;
+    let count = pairs.len();
+    let mut out = vec![0.0_f32; count];
+    if count < 524_288 {
+        for (dst, half) in out.iter_mut().zip(pairs) {
+            *dst = convert(u16::from_ne_bytes(*half));
+        }
+        return out;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    let chunk = count.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (dst_chunk, src_chunk) in out.chunks_mut(chunk).zip(pairs.chunks(chunk)) {
+            let convert = &convert;
+            scope.spawn(move || {
+                for (dst, half) in dst_chunk.iter_mut().zip(src_chunk) {
+                    *dst = convert(u16::from_ne_bytes(*half));
+                }
+            });
+        }
+    });
+    out
 }
 
 /// The paths of the calls among `keys` whose modules `replaced` maps: the functions a candidate

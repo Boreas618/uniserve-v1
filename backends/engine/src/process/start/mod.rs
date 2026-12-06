@@ -75,9 +75,8 @@ use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved,
-    beside, bind, capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn,
-    standby,
+    Backing, FIRST_GENERATION, LoadedRank, Meeting, ModelRunner, Place, Placing, beside, bind,
+    capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
@@ -693,19 +692,8 @@ pub(crate) fn start(
         Links::Registered(channel) => (Vec::new(), Some(channel)),
     };
 
-    // Step 9 of each rank: the modules the calls of its profile run reached, compiled through
-    // the compile cache and loaded on its own device as the start's generation, and once the
-    // session numbered the rank's cache the modules its cache launches over that numbering.
-    let resolve = |device: DeviceId, keys: &Keys| -> Result<Resolved> {
-        let modules = crate::modules::kernels::module_keys(keys)?;
-        match &compiler {
-            Some(compiler) if !modules.is_empty() => {
-                let prepared = compiler.prepare_load(device, &modules)?;
-                compiler.finish_load(prepared)
-            }
-            _ => Ok(Vec::new()),
-        }
-    };
+    // Step 9 + 10 of each rank: stage/compile kernels on the host concurrently with weight
+    // derivation and load them on each device.
     let backing = if meta {
         // The ranks are placed on this host's CUDA devices whatever they load onto: a member of
         // an expert union shapes its exchange for the multiprocessors the driver counts on its
@@ -716,7 +704,7 @@ pub(crate) fn start(
     } else {
         Backing::Serving {
             storage,
-            kernels: &resolve,
+            compiler: compiler.as_deref(),
         }
     };
     let mut ranks = load_ranks(model_runner.ranks()?, backing, launch, meeting)?;

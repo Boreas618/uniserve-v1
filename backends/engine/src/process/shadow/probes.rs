@@ -88,10 +88,9 @@ const PASSAGE_VOCABULARY: u32 = 1024;
 /// `[rows, vocabulary]` row-major; and, in a suite that verifies drafts
 /// ([`ProbePlan::speculates`]), each slot's next inputs after the step, in the order of the
 /// step's slots: the token the slot reads next and the drafts the proposer wrote after it
-/// ([`crate::runner::step::StepRunner::probe_futures`]). Those are what the slot's next step reads, a verification
+/// (`StepRunner::probe_state_leases`). Those are what the slot's next step reads, a verification
 /// its drafts included, so a candidate's run is forced onto the baseline's ([`super::worker::run_steps`]).
-/// Beside them, each slot's committed length after the step
-/// ([`crate::runner::step::StepRunner::probe_length`]): a verification commits the drafts its
+/// Beside them, each slot's committed length after the step: a verification commits the drafts its
 /// model agrees with, so where a candidate chose otherwise at a near tie of a verification its
 /// slot continues from another length than the baseline's, and its later rows compare with none
 /// of the baseline's ([`super::judge::ProbeMetrics::diverged_rows`]).
@@ -199,25 +198,25 @@ impl ProbeText {
     }
 }
 
-/// The probe suite's prompt tokens for a model of `vocabulary` tokens: the passages encoded with
-/// `checkpoint`'s `tokenizer.json`, or the formula when the checkpoint holds none, it does not
-/// load or encode, a token it encodes lies past the vocabulary, or the vocabulary is a mock's
-/// (below [`PASSAGE_VOCABULARY`]).
-pub(super) fn tokenize_probe_passages(checkpoint: &Path, vocabulary: u32) -> ProbeText {
-    let formula = ProbeText::Formula { vocabulary };
-    if vocabulary < PASSAGE_VOCABULARY {
-        return formula;
-    }
+/// Raw tokenized passages loaded from a checkpoint's `tokenizer.json`, prior to vocabulary
+/// validation ([`finalize_probe_passages`]), so tokenizer file I/O and encoding can overlap with
+/// CUDA context and communicator initialization in [`super::worker::Session::load`].
+pub(super) enum PreloadedPassages {
+    /// No `tokenizer.json` exists in the checkpoint directory.
+    Missing,
+    /// Passages encoded by `tokenizer.json`.
+    Encoded(Vec<Vec<u32>>),
+    /// Loading or encoding `tokenizer.json` failed with a diagnostic reason.
+    Failed(String),
+}
+
+/// Loads `checkpoint/tokenizer.json` and encodes [`PASSAGES`] without touching the model or GPU.
+pub(super) fn preload_probe_passages(checkpoint: &Path) -> PreloadedPassages {
     let path = checkpoint.join("tokenizer.json");
     if !path.is_file() {
-        tracing::info!(
-            checkpoint = %checkpoint.display(),
-            "the shadow sandbox's probe prompts are the formula's tokens: the checkpoint holds no \
-             tokenizer.json"
-        );
-        return formula;
+        return PreloadedPassages::Missing;
     }
-    let encoded = tokenizers::Tokenizer::from_file(&path)
+    match tokenizers::Tokenizer::from_file(&path)
         .map_err(|error| format!("loading {}: {error}", path.display()))
         .and_then(|tokenizer| {
             PASSAGES
@@ -229,9 +228,34 @@ pub(super) fn tokenize_probe_passages(checkpoint: &Path, vocabulary: u32) -> Pro
                         .map_err(|error| format!("encoding a passage: {error}"))
                 })
                 .collect::<std::result::Result<Vec<Vec<u32>>, String>>()
-        })
-        .and_then(
-            |passages| match passages.iter().flatten().find(|&&id| id >= vocabulary) {
+        }) {
+        Ok(passages) => PreloadedPassages::Encoded(passages),
+        Err(reason) => PreloadedPassages::Failed(reason),
+    }
+}
+
+/// Validates `preloaded` passages against `vocabulary` and produces the suite's [`ProbeText`].
+pub(super) fn finalize_probe_passages(
+    checkpoint: &Path,
+    vocabulary: u32,
+    preloaded: PreloadedPassages,
+) -> ProbeText {
+    let formula = ProbeText::Formula { vocabulary };
+    if vocabulary < PASSAGE_VOCABULARY {
+        return formula;
+    }
+    let encoded = match preloaded {
+        PreloadedPassages::Missing => {
+            tracing::info!(
+                checkpoint = %checkpoint.display(),
+                "the shadow sandbox's probe prompts are the formula's tokens: the checkpoint holds no \
+                 tokenizer.json"
+            );
+            return formula;
+        }
+        PreloadedPassages::Failed(reason) => Err(reason),
+        PreloadedPassages::Encoded(passages) => {
+            match passages.iter().flatten().find(|&&id| id >= vocabulary) {
                 Some(id) => Err(format!(
                     "token {id} lies past the vocabulary of {vocabulary}"
                 )),
@@ -239,8 +263,9 @@ pub(super) fn tokenize_probe_passages(checkpoint: &Path, vocabulary: u32) -> Pro
                     Err("a passage encodes to no token".into())
                 }
                 None => Ok(passages),
-            },
-        );
+            }
+        }
+    };
     match encoded {
         Ok(passages) => {
             let all: Vec<u32> = passages.iter().flatten().copied().collect();
@@ -267,6 +292,18 @@ pub(super) fn tokenize_probe_passages(checkpoint: &Path, vocabulary: u32) -> Pro
             formula
         }
     }
+}
+
+/// The probe suite's prompt tokens for a model of `vocabulary` tokens: the passages encoded with
+/// `checkpoint`'s `tokenizer.json`, or the formula when the checkpoint holds none, it does not
+/// load or encode, a token it encodes lies past the vocabulary, or the vocabulary is a mock's
+/// (below [`PASSAGE_VOCABULARY`]).
+pub(super) fn tokenize_probe_passages(checkpoint: &Path, vocabulary: u32) -> ProbeText {
+    if vocabulary < PASSAGE_VOCABULARY {
+        return ProbeText::Formula { vocabulary };
+    }
+    let preloaded = preload_probe_passages(checkpoint);
+    finalize_probe_passages(checkpoint, vocabulary, preloaded)
 }
 
 /// The probe suite every rank runs (module documentation): its slots, the pages each takes
