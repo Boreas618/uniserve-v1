@@ -73,6 +73,6 @@ pub fn socket(
     Ok(runtime.deployment(deployment)?.socket(SERVICE))
 }
 pub use handshake::{Claim, Claimant, Role, Scope};
-pub use quota::{Item, Quota, Reservation};
+pub use quota::{Quota, QuotaClass, Reservation, StorageTag};
 pub use records::{HostStorage, Key, Location, Mode, Segment, Sharing, StorageRecord, TensorRecord};
 pub use transfer::{Listing, RetainedWeights, WeightsManifest};

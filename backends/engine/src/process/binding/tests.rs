@@ -125,8 +125,8 @@ fn an_update_takes_only_its_standing_room_and_the_quota_s() {
 #[test]
 fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
     const GIB: u64 = 1 << 30;
-    let reservation = |item, bytes| storage::protocol::Reservation {
-        item,
+    let reservation = |tag, bytes| storage::protocol::Reservation {
+        tag,
         scope: None,
         epochs: Vec::new(),
         segment: None,
@@ -145,11 +145,11 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
 
     // 60 GiB of weights: the 1 GiB context leaves 9 GiB of the quota's other 10 whether it is
     // idle or held, when it is among the reservations and counted once.
-    let idle = quota(vec![reservation(Item::Weights, 60 * GIB)]);
+    let idle = quota(vec![reservation(StorageTag::Weights, 60 * GIB)]);
     assert_eq!(Room::of(&idle, 100 * GIB, 1).quota, 9 * GIB);
     let held = quota(vec![
-        reservation(Item::Weights, 60 * GIB),
-        reservation(Item::TransferContext, GIB),
+        reservation(StorageTag::Weights, 60 * GIB),
+        reservation(StorageTag::TransferContext, GIB),
     ]);
     assert_eq!(Room::of(&held, 100 * GIB, 1).quota, 9 * GIB);
 
@@ -163,7 +163,7 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
 
     // When the usage and the Transfer Server's headroom exceed the quota limit, `holds` must require `given_back`
     // to clear the deficit on top of the requested room.
-    let over_limit = quota(vec![reservation(Item::Weights, 70 * GIB)]);
+    let over_limit = quota(vec![reservation(StorageTag::Weights, 70 * GIB)]);
     let over_room = Room::of(&over_limit, 100 * GIB, 1);
     assert_eq!(over_room.quota, 0);
     assert_eq!(over_room.quota_deficit, GIB);

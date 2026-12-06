@@ -296,7 +296,7 @@ pub(crate) fn weight_peers_for(
 /// creating a quota deficit until `EngineOp::ReserveStorage` shrinks the serving KV cache tail.
 /// Asking for `1` byte on each affected GPU causes `Room::holds` to release the fewest tail KV
 /// segments covering `quota_deficit + 1` so remote weight exposures do not fail on
-/// `Item::TransferContext` or `Item::Staging`.
+/// `StorageTag::TransferContext` or `StorageTag::Staging`.
 pub(crate) fn transfer_deficit_devices(
     reports: &[proto::admin::NodeUsage],
     deployment: &str,
@@ -318,7 +318,7 @@ pub(crate) fn transfer_deficit_devices(
             let held_context = quota
                 .reservations
                 .iter()
-                .any(|r| r.item == storage::Item::TransferContext);
+                .any(|r| r.tag == storage::StorageTag::TransferContext);
             let transfer_headroom = (if held_context {
                 0
             } else {
@@ -368,7 +368,7 @@ pub(crate) fn lendable(reports: &[proto::admin::NodeUsage], deployment: &str, ta
                     let held_context = other
                         .reservations
                         .iter()
-                        .any(|reservation| reservation.item == storage::Item::TransferContext);
+                        .any(|reservation| reservation.tag == storage::StorageTag::TransferContext);
                     let headroom = if held_context {
                         0
                     } else {

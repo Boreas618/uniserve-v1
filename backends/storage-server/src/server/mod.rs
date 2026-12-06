@@ -559,8 +559,18 @@ impl Server {
         self.drain_freed_gpus();
         self.send_events();
         self.serve_queues();
-        self.drain_freed_gpus();
-        self.flush_and_reap();
+        // Keep draining freed GPUs, serializing newly generated events (such as `Event::Reclaim` /
+        // `Event::LiftReclaim`), and flushing sockets until quiescent so `poll()` never sleeps
+        // with unsent events buffered in memory.
+        loop {
+            self.drain_freed_gpus();
+            self.send_events();
+            self.flush_and_reap();
+            if self.reclaim.has_freed_gpus() || !self.events.is_empty() {
+                continue;
+            }
+            break;
+        }
         Ok(())
     }
 
@@ -864,9 +874,9 @@ impl Server {
                     head: id,
                     deployment: dep_id,
                 });
-                if *epoch > 0 {
-                    self.reclaim_proc_connected(id, dep_id, *epoch, true);
-                }
+                // Register all local heads as live `ReclaimQueue` requesters while marking only
+                // engine heads (`epoch > 0`) as reclaimable targets.
+                self.reclaim_proc_connected(id, dep_id, *epoch, *epoch > 0);
             }
             Role::Connector | Role::Transfer | Role::Peer { .. } | Role::Operator => {}
         }
@@ -940,11 +950,18 @@ impl Server {
                     self.send_events();
                 }
                 Ok(Handling::Held) => {
-                    if let Some(client) = self.clients.get_mut(&id) {
+                    // The Transfer Server multiplexes independent requests (allocations, releases,
+                    // copies, staging quotas, measurement windows) over a single connection by
+                    // `request_id`: never head-of-line block its queue when one request suspends
+                    // in `ReclaimQueue`, or subsequent reports deadlock behind it.
+                    let is_transfer = self.transfers.client == Some(id);
+                    if !is_transfer && let Some(client) = self.clients.get_mut(&id) {
                         client.held = true;
                     }
                     self.send_events();
-                    return;
+                    if !is_transfer {
+                        return;
+                    }
                 }
                 Ok(Handling::Wait) => {
                     // The fences the ledger started run: the request is taken again, as it
@@ -1367,7 +1384,7 @@ impl Server {
                 Request::WindowEnd {
                     gpu,
                     total,
-                    item,
+                    tag,
                     bytes,
                 },
                 Role::Worker { .. },
@@ -1376,14 +1393,14 @@ impl Server {
                 hlse_core::device_storage::WindowOwner::Proc(id),
                 *gpu,
                 *total,
-                *item,
+                *tag,
                 *bytes,
             ),
             (
                 Request::WindowEnd {
                     gpu,
                     total,
-                    item,
+                    tag,
                     bytes,
                 },
                 Role::Transfer,
@@ -1392,7 +1409,7 @@ impl Server {
                 hlse_core::device_storage::WindowOwner::TransferServer,
                 *gpu,
                 *total,
-                *item,
+                *tag,
                 *bytes,
             ),
             (Request::RequestReclaim { gpu, bytes }, Role::Worker { .. }) if local => {

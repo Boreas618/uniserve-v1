@@ -250,10 +250,10 @@ pub enum DataOperation {
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
     /// Responds what the peer's process holds on each GPU of its ranks beside what its
-    /// `Item::Process` reservation charges there (`WeightBinding::process_use`).
+    /// `StorageTag::Process` reservation charges there (`WeightBinding::process_use`).
     ProcessUse,
     /// Reserves, on each GPU of the peer's ranks that `processes` names by its identity, the bytes
-    /// it states as the process's `Item::Process` (`WeightBinding::charge_process`).
+    /// it states as the process's `StorageTag::Process` (`WeightBinding::charge_process`).
     ChargeProcess { processes: BTreeMap<[u8; 16], u64> },
     /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
     InstantiateGraphs,

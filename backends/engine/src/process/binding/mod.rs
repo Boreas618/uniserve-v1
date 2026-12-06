@@ -110,7 +110,7 @@ use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
 use proto::request::wire::{DeviceMemory, PoolMemory, WeightLoad};
 use service::lock;
-use storage::Item;
+use storage::StorageTag;
 use storage::runtime::GroupId;
 
 use crate::runner::Runner;
@@ -271,7 +271,7 @@ pub(crate) struct Rank {
     pub update_reserve: u64,
     /// The growth part of the rank's standing update room: the device bytes a generation
     /// allocates beside serving outside its graphs, reserved in the GPU's quota as part of the
-    /// process's `Item::Process` and left free on the device, so the KV cache never grows into
+    /// process's `StorageTag::Process` and left free on the device, so the KV cache never grows into
     /// it ([`WeightBinding::reserve_serving`]). It is the sum of three measured figures: the
     /// bytes the rank's kernel modules took when its start loaded them (`modules`), which a
     /// generation of other kernel sources loads again beside the serving ones, the storage of
@@ -281,7 +281,7 @@ pub(crate) struct Rank {
     /// publishes again beside the serving ones and is lent out of the reservation for
     /// ([`WeightBinding::lend_published`]).
     pub growth_reserve: Growth,
-    /// The bytes of the device's `Item::Process` lent to the storages of the generation this
+    /// The bytes of the device's `StorageTag::Process` lent to the storages of the generation this
     /// engine prepares ([`WeightBinding::lend_published`]): out of its quota's reservations
     /// under an unchanged limit, and not the KV cache's room ([`cache_room`]). Every rank of the
     /// device states the device's figure; zero once the update ended
@@ -369,7 +369,7 @@ impl Growth {
 }
 
 /// What one rank's process holds in its GPU's quota beside its pools and the Storage Server's
-/// storages, as `Item::Process`. The process's first rank on a device holds the device's figures
+/// storages, as `StorageTag::Process`. The process's first rank on a device holds the device's figures
 /// and its other ranks there none, since NVML states the process whole.
 #[derive(Clone, Copy)]
 struct Reservation {
@@ -380,7 +380,7 @@ struct Reservation {
     /// The growth parts of the standing update rooms of the process's ranks on the device
     /// ([`Rank::growth_reserve`]), which the reservation holds beside what the process measures.
     growth: u64,
-    /// What `Item::Process` reserves for the process now: the warm figure with the growth part
+    /// What `StorageTag::Process` reserves for the process now: the warm figure with the growth part
     /// at first, raised to what the process measures when a generation's preparation allocated
     /// past it ([`WeightBinding::charge_process`]), and set to what the process measures with
     /// the growth part once a commit, rollback or discard released the superseded storages
@@ -622,7 +622,7 @@ fn room_of(rank: &Rank) -> Result<Room> {
 
 /// The room `rank`'s KV cache may take on its device: the quota's room ([`room_of`]) without the
 /// bytes of the limit an epoch update lends (`Rank::lent`) and the bytes of the device's
-/// `Item::Process` lent to the storages of the generation the engine prepares
+/// `StorageTag::Process` lent to the storages of the generation the engine prepares
 /// (`Rank::lent_bytes`), which the cache never grows into. A cache that holds more than the
 /// share leaves shows the excess as `Room::quota_deficit`: what it gives back before the lend
 /// can be returned.
@@ -1254,7 +1254,7 @@ impl WeightBinding {
     }
 
     /// What the process holds on each GPU of its ranks, this process's then every peer's,
-    /// beside what its `Item::Process` reservation charges there now ([`ProcessUse`]): what a
+    /// beside what its `StorageTag::Process` reservation charges there now ([`ProcessUse`]): what a
     /// generation's preparation measures once it allocated its storages, before it reports the
     /// generation prepared (`crate::process::operations::charge_process`). None for a process
     /// whose ranks have not reserved, which its first reservation measures whole.
@@ -1294,7 +1294,7 @@ impl WeightBinding {
     }
 
     /// Reserves, on each GPU `processes` names by its identity, the bytes it states as the
-    /// `Item::Process` of the process whose ranks run there, this process's then every peer's.
+    /// `StorageTag::Process` of the process whose ranks run there, this process's then every peer's.
     /// An epoch's ranks on one GPU are threads of one process, so the GPU names the process.
     /// Nothing is given back for a raise: the quota holds it or refuses it.
     ///
@@ -1342,7 +1342,7 @@ impl WeightBinding {
         Ok(())
     }
 
-    /// Lowers this process's `Item::Process` on each device of its ranks to what it measures now
+    /// Lowers this process's `StorageTag::Process` on each device of its ranks to what it measures now
     /// with the growth part of its ranks' standing update rooms there, which the next update
     /// takes, where that figure is below what it charges: at a quiescent batch boundary after a
     /// generation's commit, rollback or discard, once the superseded generation's releases are
@@ -1386,7 +1386,7 @@ impl WeightBinding {
     /// Lends the storages of the generation this engine prepares the room its load asks for on
     /// each GPU of this process's ranks that `devices` names (the bytes absolute, as a
     /// [`room::RoomAsk`] states them): what the GPU's quota lacks for the ask is taken out of the
-    /// process's `Item::Process` there, within the published part of its ranks' standing update
+    /// process's `StorageTag::Process` there, within the published part of its ranks' standing update
     /// rooms not lent yet ([`Growth::published`]), under an unchanged limit. The device's
     /// `Rank::lent_bytes` rises first, so the KV cache never grows into the room between the
     /// lower and the allocation it serves ([`cache_room`]); a lower is always within the quota.
@@ -1531,7 +1531,7 @@ impl WeightBinding {
         }
     }
 
-    /// States `process` bytes as `rank`'s process (`Item::Process`) in its GPU's quota.
+    /// States `process` bytes as `rank`'s process (`StorageTag::Process`) in its GPU's quota.
     fn reserve(&self, rank: &Rank, process: u64) -> Result<()> {
         let total = rank.device.memory_info()?.total;
 
@@ -1539,7 +1539,7 @@ impl WeightBinding {
             rank.device,
             total,
             quota_limit(total, rank.fraction),
-            vec![(Item::Process, process)],
+            vec![(StorageTag::Process, process)],
         )?;
         Ok(())
     }

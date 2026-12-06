@@ -1,86 +1,10 @@
 //! Device quotas, reservations, and host storage room records.
 
+pub use hlse_core::device_storage::{QuotaClass, StorageTag};
 use serde::{Deserialize, Serialize};
 
 use crate::handshake::Scope;
 use crate::records::{Segment, gpu_name};
-
-/// What one entry of a GPU's quota is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Item {
-    /// Read-only device storages the server retains: an epoch's weights.
-    Weights,
-    /// The device storages of one KV cache segment.
-    CacheSegment,
-    /// Exclusive device storages the server retains beside the KV cache's
-    /// value planes: the cache's flags and scales, the buffer pool, the
-    /// latent buffers.
-    Exclusive,
-    /// A worker's CUDA graph storage pool: the storage its captured graphs
-    /// address. Reserved by the worker.
-    GraphPool,
-    /// What a worker process holds on the device beside the storages the
-    /// server retains and its graph pool: its CUDA context, communicator
-    /// buffers, PyTorch's allocations, Rust's arenas and tables, the
-    /// product storage it has yet to make resident. Reserved by the worker.
-    Process,
-    /// Device storage a process holds to stage transfers. Reserved by the
-    /// process; the Transfer Server reserves the stagings it keeps for other
-    /// hosts' peers on the GPU in every quota of the GPU.
-    Staging,
-    /// The device storage of the Transfer Server's CUDA context, at the bytes its host's
-    /// calibration states ([`Request::Measured`](crate::protocol::Request::Measured)). Reserved by
-    /// the Transfer Server before it retains the context on the GPU, which it holds only while it
-    /// has work there, and ended when it released it.
-    TransferContext,
-    /// Device storage a shadow sandbox holds outside its deployment's quota: counted against the
-    /// GPU's calibrated whole-device room, never against its deployment's quota limit. Reserved
-    /// by the worker.
-    Shadow,
-    /// Device storage a worker holds in its private VMM region (temporary buffers, slot rows,
-    /// metadata tables, communicator buffers, CUDA graph descriptors, and workspaces). Booked
-    /// before `cuMemCreate` and lowered when the segment unmaps. Reserved by the worker.
-    Private,
-}
-
-impl Item {
-    /// Whether a process reserves the item itself
-    /// ([`Request::Quota`](crate::protocol::Request::Quota)), rather than the server deriving it
-    /// from the storages it retains.
-    pub fn of_process(self) -> bool {
-        matches!(
-            self,
-            Self::GraphPool
-                | Self::Process
-                | Self::Staging
-                | Self::TransferContext
-                | Self::Shadow
-                | Self::Private
-        )
-    }
-
-    /// Whether the item counts against its deployment's quota limit on the GPU. [`Item::Shadow`]
-    /// lies outside the deployment's quota and counts only against the GPU's calibrated room.
-    pub fn in_quota(self) -> bool {
-        !matches!(self, Self::Shadow)
-    }
-
-    /// The item's name, as listings print it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Weights => "weights",
-            Self::CacheSegment => "cache_segment",
-            Self::Exclusive => "exclusive",
-            Self::GraphPool => "graph_pool",
-            Self::Process => "process",
-            Self::Staging => "staging",
-            Self::TransferContext => "transfer_context",
-            Self::Shadow => "shadow",
-            Self::Private => "private",
-        }
-    }
-}
 
 /// One deployment's quota of one GPU: everything the deployment's
 /// epochs hold on it, and the Transfer Server's items there, beside which
@@ -108,7 +32,7 @@ pub struct Quota {
     /// whether or not a Transfer Server is connected now (one restarting, or
     /// the next of an exec); 0 for a GPU the host's calibration does not
     /// measure. The quota reserves it as an entry
-    /// ([`Item::TransferContext`]) only while the Transfer Server holds the
+    /// ([`StorageTag::TransferContext`]) only while the Transfer Server holds the
     /// context, from its first work on the GPU to its last, so a division of the GPU that
     /// leaves room for transfers counts it whether or not it is reserved.
     pub transfer_context: u64,
@@ -116,10 +40,10 @@ pub struct Quota {
     /// hosts may still take on the GPU: [`STAGING_BYTES`](crate::protocol::STAGING_BYTES), the
     /// bound of one peer's staging on one end, for each of the deployment's other hosts
     /// (`storage_config.peer_hosts`), less the stagings the quota reserves now
-    /// ([`Item::Staging`] of the Transfer Server). The Transfer Server reserves a staging chunk
-    /// as a peer's exposure needs it, so a division of the GPU that leaves room for transfers
-    /// counts it beside the context. 0 for a deployment of one host, and on a connection of a
-    /// version before 40, which states none.
+    /// ([`StorageTag::Staging`] of the Transfer Server). The Transfer Server reserves a staging
+    /// chunk as a peer's exposure needs it, so a division of the GPU that leaves room for
+    /// transfers counts it beside the context. 0 for a deployment of one host, and on a
+    /// connection of a version before 40, which states none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub transfer_staging: u64,
 }
@@ -136,7 +60,8 @@ fn is_zero(bytes: &u64) -> bool {
 /// One entry of a [`Quota`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
-    pub item: Item,
+    /// Diagnostic storage tag for logs, `/metrics`, and per-subsystem slot attribution.
+    pub tag: StorageTag,
     /// The worker scope that holds it; `None` for the Transfer Server's
     /// items and for storages several scopes hold.
     pub scope: Option<Scope>,
@@ -144,16 +69,16 @@ pub struct Reservation {
     /// a successor epoch maps of its predecessor, which are reserved once;
     /// none for the Transfer Server's items.
     pub epochs: Vec<u64>,
-    /// The segment of an [`Item::CacheSegment`].
+    /// The segment of a [`StorageTag::CacheSegment`].
     pub segment: Option<Segment>,
     pub bytes: u64,
 }
 
 impl Quota {
     /// The bytes every reservation inside the deployment's quota takes: what its quota limit
-    /// holds (every item except [`Item::Shadow`]).
+    /// holds (every entry whose [`QuotaClass`] is in-quota, i.e., not [`QuotaClass::DeviceRoomOnly`]).
     pub fn usage(&self) -> u64 {
-        self.bytes(|reservation| reservation.item.in_quota())
+        self.bytes(|reservation| reservation.quota_class().in_quota())
     }
 
     /// The bytes of the entries `select` picks.
@@ -185,7 +110,12 @@ impl Quota {
 }
 
 impl Reservation {
-    /// The entry on one line: its item, holder and bytes.
+    /// The 3-class accounting domain governing quota inequalities for this reservation.
+    pub const fn quota_class(&self) -> QuotaClass {
+        self.tag.quota_class()
+    }
+
+    /// The entry on one line: its tag, holder and bytes.
     pub fn describe(&self) -> String {
         let epochs: Vec<String> = self.epochs.iter().map(u64::to_string).collect();
         let holder = match (&self.scope, epochs.is_empty()) {
@@ -199,7 +129,7 @@ impl Reservation {
             .unwrap_or_default();
         format!(
             "{}{segment} of {holder}: {} bytes",
-            self.item.name(),
+            self.tag.name(),
             self.bytes
         )
     }

@@ -25,6 +25,45 @@ pub type LocationId = u32;
 pub type StorageId = u64;
 /// Reservation item identifier (graph pool, staging, workspace, ...).
 pub type ItemId = u8;
+
+/// The three physical accounting domains of [`DeviceStorage`].
+///
+/// Verus quota inequalities (`QuotaBound` and `DeviceBound`) inspect only this 3-class domain;
+/// diagnostic breakdown for logs and `/metrics` lives in [`StorageTag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
+pub enum QuotaClass {
+    /// Physical device storage retained by the Storage Server (weights, KV cache segments,
+    /// exclusive storages): derived from retained storages and counted in both deployment quota
+    /// and calibrated whole-device room.
+    ServerRetained,
+    /// Process- or Transfer-Server-owned reservation counted inside deployment quota and
+    /// calibrated whole-device room.
+    ProcessQuota,
+    /// Auxiliary process storage counted only against calibrated whole-device room (outside its
+    /// deployment's quota limit, e.g. colocated shadow/sanitizer sandbox).
+    DeviceRoomOnly,
+}
+
+impl QuotaClass {
+    /// Whether this accounting domain counts against its deployment's quota limit.
+    pub fn in_quota(self) -> (res: bool)
+        ensures
+            res == (self != QuotaClass::DeviceRoomOnly),
+    {
+        !matches!(self, QuotaClass::DeviceRoomOnly)
+    }
+
+    /// Whether a process reserves this domain itself rather than the server deriving it from
+    /// retained storages.
+    pub fn of_process(self) -> (res: bool)
+        ensures
+            res == (self != QuotaClass::ServerRetained),
+    {
+        !matches!(self, QuotaClass::ServerRetained)
+    }
+}
 /// A tensor's identity: its key and the location of its copy.
 pub type TensorId = (TensorKey, LocationId);
 /// An engine's session with its deployment's buffer pool: its epoch and launch generation.
@@ -852,6 +891,106 @@ pub struct DeviceStorage {
 }
 
 } // verus!
+
+/// Diagnostic storage tag for logs, `/metrics`, and per-subsystem reservation slots.
+///
+/// Kept outside `verus!` by design: never enters Verus quota inequalities, which inspect only the
+/// 3-class [`QuotaClass`] domain.
+// Keeps single-line `cfg_attr(..., serde)` required by `verus_core.sh` Audit 1.
+#[rustfmt::skip]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
+pub enum StorageTag {
+    /// Read-only device storages the server retains: an epoch's weights.
+    Weights,
+    /// The device storages of one KV cache segment.
+    CacheSegment,
+    /// Exclusive device storages the server retains beside the KV cache's value planes: the
+    /// cache's flags and scales, the buffer pool, the latent buffers.
+    Exclusive,
+    /// A worker's CUDA graph storage pool: the storage its captured graphs address.
+    GraphPool,
+    /// Driver-owned process storage: CUDA context, communicator buffers, loaded modules,
+    /// instantiated graphs, and runtime tables.
+    Process,
+    /// Device storage a process holds to stage transfers.
+    Staging,
+    /// Device storage of the Transfer Server's CUDA context while it has work on the GPU.
+    TransferContext,
+    /// Device storage a colocated sanitizer holds outside its deployment's quota: counted only
+    /// against the GPU's calibrated whole-device room.
+    Sanitizer,
+    /// Device storage a worker holds in its private VMM region, booked before `cuMemCreate`.
+    Private,
+}
+
+impl StorageTag {
+    /// The 3-class accounting domain governing quota inequalities for this tag.
+    pub const fn quota_class(self) -> QuotaClass {
+        match self {
+            Self::Weights | Self::CacheSegment | Self::Exclusive => QuotaClass::ServerRetained,
+            Self::GraphPool
+            | Self::Process
+            | Self::Staging
+            | Self::TransferContext
+            | Self::Private => QuotaClass::ProcessQuota,
+            Self::Sanitizer => QuotaClass::DeviceRoomOnly,
+        }
+    }
+
+    /// Ledger reservation slot id for process-reserved tags (`None` for server-retained tags).
+    pub const fn slot_id(self) -> Option<ItemId> {
+        match self {
+            Self::GraphPool => Some(0),
+            Self::Process => Some(1),
+            Self::Staging => Some(2),
+            Self::TransferContext => Some(3),
+            Self::Sanitizer => Some(super::spec::SHADOW_ITEM),
+            Self::Private => Some(5),
+            Self::Weights | Self::CacheSegment | Self::Exclusive => None,
+        }
+    }
+
+    /// Recovers the diagnostic tag for a ledger reservation slot id.
+    pub const fn from_slot_id(id: ItemId) -> Option<Self> {
+        match id {
+            0 => Some(Self::GraphPool),
+            1 => Some(Self::Process),
+            2 => Some(Self::Staging),
+            3 => Some(Self::TransferContext),
+            4 => Some(Self::Sanitizer),
+            5 => Some(Self::Private),
+            _ => None,
+        }
+    }
+
+    /// Whether a process reserves this tag itself rather than the server deriving it from retained
+    /// storages.
+    pub const fn of_process(self) -> bool {
+        !matches!(self.quota_class(), QuotaClass::ServerRetained)
+    }
+
+    /// Whether this tag counts against its deployment's quota limit on the GPU.
+    pub const fn in_quota(self) -> bool {
+        !matches!(self.quota_class(), QuotaClass::DeviceRoomOnly)
+    }
+
+    /// Diagnostic name as listings and `/metrics` print it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Weights => "weights",
+            Self::CacheSegment => "cache_segment",
+            Self::Exclusive => "exclusive",
+            Self::GraphPool => "graph_pool",
+            Self::Process => "process",
+            Self::Staging => "staging",
+            Self::TransferContext => "transfer_context",
+            Self::Sanitizer => "sanitizer",
+            Self::Private => "private",
+        }
+    }
+}
 
 /// Inputs a recorded trace states, built without the outputs they answer: a replay of a trace
 /// (`tools/verification/device-storage`) feeds the machine what a serving run fed it. Only

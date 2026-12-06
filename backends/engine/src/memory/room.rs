@@ -96,7 +96,7 @@ impl UpdateRoom {
 }
 
 /// What one process holds on one GPU beside its pools and the Storage Server's storages, beside
-/// what its `Item::Process` reservation charges for it in the GPU's quota now
+/// what its `StorageTag::Process` reservation charges for it in the GPU's quota now
 /// (`crate::process::binding::WeightBinding::process_use`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProcessUse {

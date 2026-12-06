@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ::storage::protocol::{ClientMessage, ErrorKind, Hello, Item, ServerMessage, Welcome};
+use ::storage::protocol::{ClientMessage, ErrorKind, Hello, ServerMessage, StorageTag, Welcome};
 use ::storage::{
     Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, Sharing, StorageRecord,
     TensorRecord,
@@ -1663,6 +1663,6 @@ pub(crate) fn quota_of(client: &mut Client) -> ::storage::Quota {
 }
 
 /// The bytes of `quota`'s reservations of `item` held by exactly `epochs`.
-pub(crate) fn reserved(quota: &::storage::Quota, item: Item, epochs: &[u64]) -> u64 {
-    quota.bytes(|reservation| reservation.item == item && reservation.epochs == epochs)
+pub(crate) fn reserved(quota: &::storage::Quota, tag: StorageTag, epochs: &[u64]) -> u64 {
+    quota.bytes(|reservation| reservation.tag == tag && reservation.epochs == epochs)
 }

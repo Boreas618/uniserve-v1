@@ -55,8 +55,8 @@ use service::lock;
 use storage::protocol::{ErrorKind, Sharing, TensorListing, Tensors, UnitRun};
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 use storage::{
-    Claim, Client, HostStorage, Item, Key, Location, Mode, QueuePair, Quota, Role, Scope, Segment,
-    StorageRecord, TensorRecord,
+    Claim, Client, HostStorage, Key, Location, Mode, QueuePair, Quota, Role, Scope, Segment,
+    StorageRecord, StorageTag, TensorRecord,
 };
 
 use crate::error::{Error, Result};
@@ -686,7 +686,7 @@ impl StorageClient {
         device: DeviceId,
         total: u64,
         quota: u64,
-        items: Vec<(Item, u64)>,
+        items: Vec<(StorageTag, u64)>,
     ) -> Result<Quota> {
         let mut state = lock(&self.state);
         let gpu = state.gpu(device)?;

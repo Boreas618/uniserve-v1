@@ -786,7 +786,7 @@ pub(crate) fn rooms(
             let graph: u64 = quota
                 .reservations
                 .iter()
-                .filter(|entry| entry.item == storage::Item::GraphPool)
+                .filter(|entry| entry.tag == storage::StorageTag::GraphPool)
                 .map(|entry| entry.bytes)
                 .sum();
             graphs += graph;

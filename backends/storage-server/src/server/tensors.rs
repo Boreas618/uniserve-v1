@@ -8,13 +8,13 @@ use std::io;
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Item, Key, Location, Mode, Response,
-    Scope, Segment, StorageRecord, TensorRecord, Tensors, Usage,
+    Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Key, Location, Mode, Response, Scope,
+    Segment, StorageRecord, StorageTag, TensorRecord, Tensors, Usage,
 };
 use hlse_core::device_storage::{Allocate, Done, Put, Refusal};
 
 use super::ledger::{
-    Answer, Backing, Input, Meta, access_of, item_id, mode_of, random_token, refused, token,
+    Answer, Backing, Input, Meta, access_of, mode_of, random_token, refused, token,
 };
 use super::{Attachment, Handling, Server, invalid, resource};
 use crate::ClientId;
@@ -251,22 +251,28 @@ impl Server {
         reserver: Reserver,
         gpu: [u8; 16],
         (total, limit): (u64, Option<u64>),
-        items: &[(Item, u64)],
+        items: &[(StorageTag, u64)],
     ) -> Result<Handling, (ErrorKind, String)> {
-        let allowed = |item: &Item| match &reserver {
+        let allowed = |tag: &StorageTag| match &reserver {
             Reserver::Worker { .. } => {
                 matches!(
-                    item,
-                    Item::GraphPool | Item::Process | Item::Staging | Item::Shadow | Item::Private
+                    tag,
+                    StorageTag::GraphPool
+                        | StorageTag::Process
+                        | StorageTag::Staging
+                        | StorageTag::Sanitizer
+                        | StorageTag::Private
                 )
             }
-            Reserver::Transfer => matches!(item, Item::Staging | Item::TransferContext),
+            Reserver::Transfer => {
+                matches!(tag, StorageTag::Staging | StorageTag::TransferContext)
+            }
         };
-        if let Some(&(item, _)) = items.iter().find(|(item, _)| !allowed(item)) {
+        if let Some(&(tag, _)) = items.iter().find(|(tag, _)| !allowed(tag)) {
             return Err(invalid(&match &reserver {
-                Reserver::Worker { .. } => format!("a worker reserves no {}", item.name()),
+                Reserver::Worker { .. } => format!("a worker reserves no {}", tag.name()),
                 Reserver::Transfer => {
-                    format!("the Transfer Server reserves no {}", item.name())
+                    format!("the Transfer Server reserves no {}", tag.name())
                 }
             }));
         }
@@ -288,14 +294,14 @@ impl Server {
                 caller_dep_epoch,
                 location,
                 (raises_bytes, in_quota),
-                super::reclaim::PendingKind::Quota {
+                Box::new(super::reclaim::QuotaWaiter {
                     reserver: reserver.clone(),
                     gpu,
                     location,
                     total,
                     limit,
-                    items: items.to_vec(),
-                },
+                    tags: items.to_vec(),
+                }),
             )
         {
             return Ok(held);
@@ -315,14 +321,14 @@ impl Server {
                     caller_dep_epoch,
                     location,
                     (raises_bytes, in_quota),
-                    super::reclaim::PendingKind::Quota {
+                    Box::new(super::reclaim::QuotaWaiter {
                         reserver,
                         gpu,
                         location,
                         total,
                         limit,
-                        items: items.to_vec(),
-                    },
+                        tags: items.to_vec(),
+                    }),
                 ) {
                     Ok(held)
                 } else {
@@ -334,18 +340,18 @@ impl Server {
     }
 
     /// Computes the exact positive raise in bytes (`0` if non-increasing) and whether any raised
-    /// item counts inside the deployment's quota.
-    fn reservation_raise_delta(
+    /// tag counts inside the deployment's quota.
+    pub(super) fn reservation_raise_delta(
         &self,
         id: ClientId,
         reserver: &Reserver,
         location: hlse_core::device_storage::LocationId,
-        items: &[(Item, u64)],
+        items: &[(StorageTag, u64)],
     ) -> (u64, bool) {
         let mut add: u64 = 0;
         let mut in_quota = false;
-        for &(item, new_bytes) in items {
-            let Some(iid) = item_id(item) else {
+        for &(tag, new_bytes) in items {
+            let Some(iid) = tag.slot_id() else {
                 continue;
             };
             let cur = match reserver {
@@ -369,7 +375,7 @@ impl Server {
             };
             if new_bytes > cur {
                 add = add.saturating_add(new_bytes - cur);
-                if item.in_quota() {
+                if tag.in_quota() {
                     in_quota = true;
                 }
             }
@@ -384,17 +390,17 @@ impl Server {
         reserver: Reserver,
         gpu: [u8; 16],
         (total, limit): (u64, Option<u64>),
-        items: &[(Item, u64)],
+        items: &[(StorageTag, u64)],
     ) -> Result<Handling, (ErrorKind, String)> {
         let numbered: Vec<_> = items
             .iter()
-            .filter_map(|(item, bytes)| Some((item_id(*item)?, *bytes)))
+            .filter_map(|(tag, bytes)| Some((tag.slot_id()?, *bytes)))
             .collect();
         let location = self.names.location_id(Location::Device { gpu })?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
-        let owner_key = match reserver {
-            Reserver::Worker { .. } => Some(id),
-            Reserver::Transfer => None,
+        let owner = match reserver {
+            Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
+            Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
         };
         let (input, deployment) = match reserver {
             Reserver::Worker { deployment } => (
@@ -419,7 +425,7 @@ impl Server {
                 // Clear any prior measurement overrun for items whose exact reservation was just
                 // accepted cleanly into `DeviceStorage`.
                 for &(iid, _) in &numbered {
-                    self.reclaim.clear_overrun(owner_key, location, iid);
+                    self.clear_overrun(owner, location, iid);
                 }
                 // The GPU's total as the last process that reserved on it stated it.
                 if total > 0 {
@@ -557,12 +563,12 @@ impl Server {
                     caller_dep_epoch,
                     location_id,
                     (bytes, true),
-                    super::reclaim::PendingKind::Allocate {
+                    Box::new(super::reclaim::AllocateWaiter {
                         location: location_id,
                         gpu,
                         bytes,
                         segment,
-                    },
+                    }),
                 )
             {
                 return Ok(held);
@@ -576,12 +582,12 @@ impl Server {
                         caller_dep_epoch,
                         location_id,
                         (bytes, true),
-                        super::reclaim::PendingKind::Allocate {
+                        Box::new(super::reclaim::AllocateWaiter {
                             location: location_id,
                             gpu,
                             bytes,
                             segment,
-                        },
+                        }),
                     ) {
                         return Ok(held);
                     }

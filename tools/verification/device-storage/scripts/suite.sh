@@ -46,6 +46,10 @@ MC_Device NoDeviceAdmission DeviceBound
 MC_Reclaim NoDeadline PendingFinality|Temporal
 MC_Reclaim DropDemandOnDeath Safety
 MC_Reclaim NoWindowExclusion Safety
+MC_Reclaim NoExhaustedCheckOnPromote Safety
+MC_Reclaim RefuseZeroShortfallOnExhausted Safety
+MC_Reclaim DropOverrunDemandOnDeath Safety
+MC_Reclaim WindowBlockDropsRequest Safety
 "
 
 # configuration and the witnesses it must violate.

@@ -238,7 +238,7 @@ use crate::runtime::{Open, Opened};
 /// [`Request::DetachHost`]), per-GPU serial device measurement windows ([`Request::WindowBegin`],
 /// [`Request::WindowEnd`]), non-blocking reclaim coordination ([`Event::Reclaim`],
 /// [`Event::LiftReclaim`], [`Request::Reclaimed`], [`Request::RequestReclaim`],
-/// [`Request::ExpirePending`]), and [`Item::Private`].
+/// [`Request::ExpirePending`]), and [`StorageTag::Private`].
 /// In version 52 the Transfer Server reports, and a listing states, the platform its host's
 /// hardware plugin describes, the rate of each pool of links that share one rate across ends as
 /// its calibration measured it, and the rate pitched copies of each row width reach on each class
@@ -366,7 +366,7 @@ pub enum Request {
     /// and refuses it ([`ErrorKind::Quota`]) when that would take the quota's usage past its
     /// limit; the host refuses host storage it cannot hold ([`ErrorKind::Resource`]). `segment`
     /// names the KV cache segment the storage is part of, which the quota reserves as that
-    /// segment ([`Item::CacheSegment`]). Responded with [`Response::Allocated`], whose
+    /// segment ([`StorageTag::CacheSegment`]). Responded with [`Response::Allocated`], whose
     /// descriptor travels with it. The storage is the caller's until it puts a tensor in it, and
     /// is freed when the caller's connection closes before it does.
     Allocate {
@@ -457,16 +457,16 @@ pub enum Request {
     /// [`Event::Download`]: one result per page of the task.
     Finished { task: u64, results: Vec<bool> },
     /// Reserve the caller's own items on GPU `gpu` (of total storage `total`):
-    /// each item of `reservations` takes its bytes, 0 releasing it; an item
-    /// left out keeps its reservation. A worker reserves [`Item::GraphPool`],
-    /// [`Item::Process`] and [`Item::Staging`] against its deployment's quota
-    /// under its scope and epoch, and states `limit`, `⌊total × fraction⌋`
-    /// for its configured fraction; it reserves [`Item::Shadow`] outside its
+    /// each tag of `reservations` takes its bytes, 0 releasing it; a tag
+    /// left out keeps its reservation. A worker reserves [`StorageTag::GraphPool`],
+    /// [`StorageTag::Process`], [`StorageTag::Staging`], and [`StorageTag::Private`] against its
+    /// deployment's quota under its scope and epoch, and states `limit`, `⌊total × fraction⌋`
+    /// for its configured fraction; it reserves [`StorageTag::Sanitizer`] outside its
     /// deployment's quota, counted only against the GPU's calibrated room. The
     /// processes of one scope and epoch (a rank, and the relaunch or standby
     /// that replaces it) serve in turn, so the larger of their reservations of
-    /// an item counts. The Transfer Server reserves [`Item::Staging`] and
-    /// [`Item::TransferContext`] against every quota of the GPU, stating no
+    /// a tag counts. The Transfer Server reserves [`StorageTag::Staging`] and
+    /// [`StorageTag::TransferContext`] against every quota of the GPU, stating no
     /// limit: its context before it retains it, which a quota without room
     /// refuses. A process that ends in order releases its reservations first;
     /// a worker's process that is lost leaves them reserved for its relaunch.
@@ -478,7 +478,7 @@ pub enum Request {
         gpu: [u8; 16],
         total: u64,
         limit: Option<u64>,
-        reservations: Vec<(Item, u64)>,
+        reservations: Vec<(StorageTag, u64)>,
     },
     /// The quotas of `gpus` (of every GPU when empty) and what the host
     /// admits of new host storage: of the caller's deployment for a worker
@@ -849,12 +849,12 @@ pub enum Request {
     WindowBegin { gpu: [u8; 16] },
     /// From a worker or the Transfer Server (version 51): exit the exclusive per-GPU device
     /// measurement window on `gpu`, unconditionally recording the exact driver-measured `bytes`
-    /// for `item` (`Item::Process` or `Item::TransferContext`). Responded with
+    /// for `tag` (`StorageTag::Process` or `StorageTag::TransferContext`). Responded with
     /// [`Response::WindowSettled`].
     WindowEnd {
         gpu: [u8; 16],
         total: u64,
-        item: Item,
+        tag: StorageTag,
         bytes: u64,
     },
     /// From an engine head (version 51): report progress or exhaustion while servicing an

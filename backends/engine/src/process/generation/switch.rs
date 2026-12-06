@@ -702,7 +702,7 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
 /// images are charged in the quota with the rest of the process, and a budget of the charged
 /// figure would keep every image a generation left and shrink the KV cache by each.
 ///
-/// Last, the process's `Item::Process` in each GPU's quota is set to what it measures once all of
+/// Last, the process's `StorageTag::Process` in each GPU's quota is set to what it measures once all of
 /// that is released and trimmed, with the growth part of the standing update room the next
 /// generation takes (`WeightBinding::settle_process`): it falls by what the superseded
 /// generation's storages took past that room, which a generation's preparation charged

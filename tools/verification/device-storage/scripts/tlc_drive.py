@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import os
 import random
 import re
@@ -131,6 +132,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Sessions",
     "MC_Derive",
     "MC_Device",
+    "MC_Reclaim",
 )
 
 # The modules of `core/src/` the machine needs: the machine and its collections, and
@@ -554,19 +556,22 @@ def simulate_config(
 # ---------------------------------------------------------------------------
 
 EXECUTOR_RS = (HERE / "driver.rs").read_text()
+RECLAIM_EXECUTOR_RS = (HERE / "reclaim_driver.rs").read_text()
 
 
-def compile_executor(
+def compile_executors(
     deps_tuple: tuple[Path, Path, Path, Path], tmp_path: Path
-) -> Path:
-    """Compile `core/src/device_storage/` and the executor.
+) -> tuple[Path, Path]:
+    """Compile `core/src/device_storage/` and both executors (`DeviceStorage` and `ReclaimQueue`).
 
     Without the `verification` feature: the inputs that report an effect can then only
     come from its output.
     """
     deps = deps_tuple[0]
     src_dir = tmp_path / "src"
-    shared_hazards.copy_core_subset(("device_storage",), src_dir, EXECUTOR_RS)
+    shared_hazards.copy_core_subset(
+        ("device_storage",), src_dir, EXECUTOR_RS + "\n" + RECLAIM_EXECUTOR_RS
+    )
     core_rlib = tmp_path / "libhlse_core.rlib"
     res = shared_hazards.compile_core_rlib(
         src_dir, core_rlib, deps_tuple, verification=False
@@ -575,37 +580,41 @@ def compile_executor(
         raise RuntimeError(
             f"failed to compile core/src/device_storage:\n{res.stderr[-4000:]}"
         )
-    exe_rs = tmp_path / "executor.rs"
-    exe_rs.write_text(EXECUTOR_RS)
-    exe = tmp_path / "executor"
-    res = subprocess.run(
-        [
-            tool_paths.find_rustc(),
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "-C",
-            "opt-level=1",
-            "-Awarnings",
-            "--crate-type=bin",
-            "-L",
-            f"dependency={deps}",
-            "-L",
-            f"dependency={tmp_path}",
-            "--extern",
-            f"hlse_core={core_rlib}",
-            str(exe_rs),
-            "-o",
-            str(exe),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"failed to compile the executor:\n{res.stderr[-4000:]}"
+
+    def build_bin(name: str, source: str) -> Path:
+        exe_rs = tmp_path / f"{name}.rs"
+        exe_rs.write_text(source)
+        exe = tmp_path / name
+        r = subprocess.run(
+            [
+                tool_paths.find_rustc(),
+                "--edition=2024",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=1",
+                "-Awarnings",
+                "--crate-type=bin",
+                "-L",
+                f"dependency={deps}",
+                "-L",
+                f"dependency={tmp_path}",
+                "--extern",
+                f"hlse_core={core_rlib}",
+                str(exe_rs),
+                "-o",
+                str(exe),
+            ],
+            capture_output=True,
+            text=True,
         )
-    return exe
+        if r.returncode != 0:
+            raise RuntimeError(f"failed to compile {name}:\n{r.stderr[-4000:]}")
+        return exe
+
+    return build_bin("executor", EXECUTOR_RS), build_bin(
+        "reclaim_executor", RECLAIM_EXECUTOR_RS
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1149,11 +1158,16 @@ class Replay:
         acc = {"ro": "r", "x": "x"}
         # The put names its storage whether or not a tensor lies in it: with no tensor, the put
         # frees it.
-        puts = ",".join(
-            f"{sym.key[k]}:{acc[sym.key_access[k]]}:{self.smap[s]}:{sym.offset[k]}:1"
-            for k in sorted(keys)
-        ) or "-"
-        return self.take(f"put {sym.proc[p]} {puts} {self.smap[s]}"), lambda r: [
+        puts = (
+            ",".join(
+                f"{sym.key[k]}:{acc[sym.key_access[k]]}:{self.smap[s]}:{sym.offset[k]}:1"
+                for k in sorted(keys)
+            )
+            or "-"
+        )
+        return self.take(
+            f"put {sym.proc[p]} {puts} {self.smap[s]}"
+        ), lambda r: [
             ("Done", "Put"),
             *self.released(pre, post),
         ]
@@ -1626,6 +1640,487 @@ def replay_config(
     )
 
 
+RECLAIM_SIM_TEMPLATE = r"""
+------------------------------ MODULE Sim_MC_Reclaim ------------------------------
+EXTENDS MC_Reclaim
+
+ASSUME PrintT(<<"META", [gpus |-> Gpus, epochs |-> Epochs, owners |-> Owners,
+    owner_epoch |-> OwnerEpoch, reqs |-> Reqs, room |-> Room, max_ask |-> MaxAsk]>>)
+
+SimProcConnect(w) == ProcConnect(w)
+SimProcDie(w) == ProcDie(w)
+SimEnterWindow(w, g) == EnterWindow(w, g)
+SimSettleAndExitWindow(w, g, delta) == SettleAndExitWindow(w, g, delta)
+SimAbsorbOverrun(w, g) == AbsorbOverrun(w, g)
+SimSubmitReq(r, w, g, ask) == SubmitReq(r, w, g, ask)
+SimPromoteHead(r) == PromoteHead(r)
+SimEngineReclaimSegment(w, g) == EngineReclaimSegment(w, g)
+SimEngineReportExhausted(w, g) == EngineReportExhausted(w, g)
+SimEpochReleaseStorage(g, e) == EpochReleaseStorage(g, e)
+SimRetryPending(r) == RetryPending(r)
+SimExpirePending(r) == ExpirePending(r)
+
+SimNext ==
+{next}
+
+SimForceEval == TLCEval(vars) = vars
+
+SimSpec == Init /\ [][SimNext]_vars
+=============================================================================
+"""
+
+RECLAIM_SIM_NEXT: tuple[tuple[str, str], ...] = (
+    ("ProcConnect", r"\E w \in Owners : SimProcConnect(w)"),
+    ("ProcDie", r"\E w \in Owners : SimProcDie(w)"),
+    ("EnterWindow", r"\E w \in Owners, g \in Gpus : SimEnterWindow(w, g)"),
+    (
+        "SettleAndExitWindow",
+        r"\E w \in Owners, g \in Gpus, delta \in 0..1 : SimSettleAndExitWindow(w, g, delta)",
+    ),
+    ("AbsorbOverrun", r"\E w \in Owners, g \in Gpus : SimAbsorbOverrun(w, g)"),
+    (
+        "SubmitReq",
+        r"\E r \in Reqs, w \in Owners, g \in Gpus, ask \in 1..MaxAsk : SimSubmitReq(r, w, g, ask)",
+    ),
+    ("PromoteHead", r"\E r \in Reqs : SimPromoteHead(r)"),
+    (
+        "EngineReclaimSegment",
+        r"\E w \in Owners, g \in Gpus : SimEngineReclaimSegment(w, g)",
+    ),
+    (
+        "EngineReportExhausted",
+        r"\E w \in Owners, g \in Gpus : SimEngineReportExhausted(w, g)",
+    ),
+    (
+        "EpochReleaseStorage",
+        r"\E g \in Gpus, e \in Epochs : SimEpochReleaseStorage(g, e)",
+    ),
+    ("RetryPending", r"\E r \in Reqs : SimRetryPending(r)"),
+    ("ExpirePending", r"\E r \in Reqs : SimExpirePending(r)"),
+)
+
+RECLAIM_SWARM: frozenset[str] = frozenset(
+    {"ProcDie", "ExpirePending", "EpochReleaseStorage"}
+)
+
+
+def simulate_reclaim_config(
+    num: int,
+    depth: int,
+    seed: int,
+    omit: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], list[list[dict[str, Any]]]]:
+    tla2tools = tlc_sim.TLA_TOOLS / "tla2tools.jar"
+    if not tla2tools.is_file():
+        raise FileNotFoundError(f"missing tla2tools.jar at {tla2tools}")
+    java = tlc_sim.find_java()
+    next_text = "\n".join(
+        f"    \\/ {text}" for name, text in RECLAIM_SIM_NEXT if name not in omit
+    )
+    with tempfile.TemporaryDirectory(prefix="tlc-reclaim-") as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "Sim_MC_Reclaim.tla").write_text(
+            RECLAIM_SIM_TEMPLATE.format(next=next_text)
+        )
+        out_lines: list[str] = []
+        skip_props = False
+        for line in (CONFIGS_DIR / "MC_Reclaim.cfg").read_text().splitlines():
+            stripped = line.strip()
+            if stripped.startswith("SPECIFICATION"):
+                out_lines.append("SPECIFICATION SimSpec")
+                skip_props = False
+            elif stripped.startswith("PROPERTIES"):
+                skip_props = True
+            elif stripped.startswith("INVARIANTS"):
+                skip_props = False
+                out_lines.append(line)
+                out_lines.append("    SimForceEval")
+            elif skip_props and stripped and not line[0].isspace():
+                skip_props = False
+                out_lines.append(line)
+            elif not skip_props:
+                out_lines.append(line)
+        (tmp_path / "Sim_MC_Reclaim.cfg").write_text(
+            "\n".join(out_lines) + "\n"
+        )
+        trace_prefix = tmp_path / "trace"
+        tla_lib = (
+            f"{MODEL_DIR}:{PROPERTIES_DIR}:{PROOF_DIR}:{CONFIGS_DIR}:{tmp_path}"
+        )
+        cmd = [
+            java,
+            "-XX:+UseParallelGC",
+            "-Xmx2g",
+            f"-DTLA-Library={tla_lib}",
+            "-cp",
+            str(tla2tools),
+            "tlc2.TLC",
+            "-noTE",
+            "-workers",
+            "1",
+            "-metadir",
+            str(tmp_path / "meta"),
+            "-seed",
+            str(seed),
+            "-depth",
+            str(depth),
+            "-simulate",
+            f"num={num},file={trace_prefix}",
+            "-config",
+            str(tmp_path / "Sim_MC_Reclaim.cfg"),
+            str(tmp_path / "Sim_MC_Reclaim.tla"),
+        ]
+        res = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"TLC simulate failed for MC_Reclaim (rc={res.returncode}):\n{res.stdout[-3000:]}\n{res.stderr[-2000:]}"
+            )
+        at = res.stdout.find('"META"')
+        if at < 0:
+            raise RuntimeError(
+                f"TLC printed no META for MC_Reclaim:\n{res.stdout[-2000:]}"
+            )
+        start = res.stdout.rfind("<<", 0, at)
+        meta_lines = []
+        for ln in res.stdout[start:].splitlines():
+            meta_lines.append(ln)
+            if ln.rstrip().endswith(">>"):
+                break
+        meta = conv(tlc_sim.parse_tla_value("\n".join(meta_lines)))[1]
+        trace_files = sorted(tmp_path.glob("trace_*"))
+        if not trace_files:
+            raise RuntimeError(
+                f"TLC produced no traces for MC_Reclaim:\n{res.stdout[-2000:]}"
+            )
+        return meta, [tlc_sim.parse_trace_file(p) for p in trace_files]
+
+
+class ReclaimExecutor:
+    def __init__(self, exe: Path) -> None:
+        self.proc = subprocess.Popen(
+            [str(exe)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def send(self, line: str) -> dict[str, Any]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        raw = self.proc.stdout.readline()
+        if not raw:
+            err = self.proc.stderr.read() if self.proc.stderr else ""
+            raise RuntimeError(f"reclaim executor exited on {line!r}: {err}")
+        return json.loads(raw)
+
+    def close(self) -> None:
+        if self.proc.stdin:
+            self.proc.stdin.close()
+        self.proc.wait(timeout=5)
+
+
+def replay_reclaim_config(
+    num: int,
+    depth: int,
+    batches: int,
+    seed: int,
+    exe: Path,
+    out_dir: Path | None,
+) -> tuple[bool, str]:
+    """Simulate `MC_Reclaim` behaviours and replay every step into shipped `ReclaimQueue`."""
+    traces_run = 0
+    steps = 0
+    actions: set[str] = set()
+    dep_id = 1
+    item_id = 1
+
+    def targets_arg(epoch_ids: list[int]) -> str:
+        return (
+            "-"
+            if not epoch_ids
+            else ",".join(f"{dep_id}:{e}" for e in sorted(epoch_ids))
+        )
+
+    for batch in range(batches):
+        if batch == 0:
+            omit: frozenset[str] = frozenset()
+        elif batch == 1:
+            omit = RECLAIM_SWARM
+        else:
+            rng = random.Random(seed * 1000 + batch)
+            omit = frozenset(
+                n for n in sorted(RECLAIM_SWARM) if rng.random() < 0.5
+            )
+        meta, traces = simulate_reclaim_config(num, depth, seed + batch, omit)
+        gpu_ids = {g: i + 1 for i, g in enumerate(sorted(meta["gpus"]))}
+        epoch_ids = {e: i + 1 for i, e in enumerate(sorted(meta["epochs"]))}
+        owner_ids = {w: i + 1 for i, w in enumerate(sorted(meta["owners"]))}
+        req_ids = {r: i + 1 for i, r in enumerate(sorted(meta["reqs"]))}
+        owner_epoch = {w: epoch_ids[e] for w, e in meta["owner_epoch"].items()}
+        gpu_list_str = ",".join(str(gpu_ids[g]) for g in sorted(meta["gpus"]))
+
+        def compare_reclaim(
+            post: dict[str, Any], state: dict[str, Any], ctx: str
+        ) -> None:
+            want_wins = {
+                gpu_ids[g]: (
+                    None
+                    if post["win"][g] == "none"
+                    else owner_ids[post["win"][g]]
+                )
+                for g in meta["gpus"]
+            }
+            got_wins = dict(state["windows"])
+            if got_wins != want_wins:
+                raise DivergenceError(
+                    f"{ctx}: windows got={got_wins} want={want_wins}"
+                )
+
+            want_pend = {
+                gpu_ids[g]: [req_ids[r] for r in post["pqueue"][g]]
+                for g in meta["gpus"]
+            }
+            got_pend = dict(state["pending"])
+            if got_pend != want_pend:
+                raise DivergenceError(
+                    f"{ctx}: pending_on got={got_pend} want={want_pend}"
+                )
+
+            want_ov = sorted(
+                (
+                    owner_ids[w],
+                    gpu_ids[g],
+                    item_id,
+                    ov["bytes"],
+                    tuple(
+                        sorted((dep_id, epoch_ids[e]) for e in ov["targets"])
+                    ),
+                )
+                for (w, g), ov in post["overrun"].items()
+                if ov["bytes"] > 0
+            )
+            got_ov = sorted(
+                (
+                    ov["owner"],
+                    ov["gpu"],
+                    ov["item"],
+                    ov["bytes"],
+                    tuple(sorted((t[0], t[1]) for t in ov["targets"])),
+                )
+                for ov in state["overruns"]
+            )
+            if got_ov != want_ov:
+                raise DivergenceError(
+                    f"{ctx}: overruns got={got_ov} want={want_ov}"
+                )
+
+            want_dem = sorted(
+                (gpu_ids[g], dep_id, epoch_ids[e], d["bytes"], d["exhausted"])
+                for (g, e), d in post["demand"].items()
+                if d["on"]
+            )
+            got_dem = sorted(
+                (
+                    d["gpu"],
+                    d["deployment"],
+                    d["epoch"],
+                    d["bytes"],
+                    d["exhausted"],
+                )
+                for d in state["demands"]
+            )
+            if got_dem != want_dem:
+                raise DivergenceError(
+                    f"{ctx}: demands got={got_dem} want={want_dem}"
+                )
+
+        ex = ReclaimExecutor(exe)
+        try:
+            for ti, trace in enumerate(traces):
+                init = conv(trace[0]["state"])
+                last = ex.send(f"reset {gpu_list_str}")
+                for w in sorted(meta["owners"]):
+                    if init["alive"][w]:
+                        last = ex.send(
+                            f"proc_connected {owner_ids[w]} {dep_id} {owner_epoch[w]} 1"
+                        )
+                tag_seq = 1
+                try:
+                    compare_reclaim(
+                        init, last, f"MC_Reclaim batch#{batch} trace#{ti} init"
+                    )
+                    for si in range(1, len(trace)):
+                        act = trace[si]["action"].removeprefix("Sim")
+                        args = [conv(a) for a in trace[si]["args"]]
+                        pre = conv(trace[si - 1]["state"])
+                        post = conv(trace[si]["state"])
+                        ctx = f"MC_Reclaim batch#{batch} trace#{ti} step#{si} {act}{tuple(args)}"
+                        outs: list[dict[str, Any]] = []
+                        if act == "ProcConnect":
+                            w = args[0]
+                            last = ex.send(
+                                f"proc_connected {owner_ids[w]} {dep_id} {owner_epoch[w]} 1"
+                            )
+                            outs = last["outs"]
+                        elif act == "ProcDie":
+                            w = args[0]
+                            last = ex.send(f"proc_gone {owner_ids[w]}")
+                            outs = last["outs"]
+                        elif act == "EnterWindow":
+                            w, g = args
+                            last = ex.send(
+                                f"enter_window {owner_ids[w]} {gpu_ids[g]} {tag_seq}"
+                            )
+                            tag_seq += 1
+                            outs = last["outs"]
+                        elif act == "SettleAndExitWindow":
+                            w, g, _delta = args
+                            pre_ov = pre["overrun"][(w, g)]
+                            post_ov = post["overrun"][(w, g)]
+                            if post_ov["bytes"] > pre_ov["bytes"]:
+                                tgts = [
+                                    epoch_ids[e] for e in post_ov["targets"]
+                                ]
+                                last = ex.send(
+                                    f"set_overrun {owner_ids[w]} {gpu_ids[g]} {item_id} {post_ov['bytes']} {targets_arg(tgts)}"
+                                )
+                                outs.extend(last["outs"])
+                            last = ex.send(
+                                f"exit_window {owner_ids[w]} {gpu_ids[g]}"
+                            )
+                            outs.extend(last["outs"])
+                        elif act == "AbsorbOverrun":
+                            w, g = args
+                            last = ex.send(
+                                f"set_overrun {owner_ids[w]} {gpu_ids[g]} {item_id} 0 -"
+                            )
+                            outs = last["outs"]
+                        elif act == "SubmitReq":
+                            r, w, g, ask = args
+                            r_post = post["req"][r]
+                            e_sym = meta["owner_epoch"][w]
+                            if r_post["st"] == "granted":
+                                pass
+                            elif r_post["st"] == "pending":
+                                tgts = [epoch_ids[e] for e in r_post["targets"]]
+                                last = ex.send(
+                                    f"enqueue {req_ids[r]} {owner_ids[w]} {gpu_ids[g]} {dep_id} {epoch_ids[e_sym]} {r_post['need']} {targets_arg(tgts)}"
+                                )
+                                outs = last["outs"]
+                                if not any(
+                                    o["kind"] == "PendingQueued"
+                                    and o["id"] == req_ids[r]
+                                    for o in outs
+                                ):
+                                    raise DivergenceError(
+                                        f"{ctx}: expected PendingQueued for {r}, got {outs}"
+                                    )
+                            elif r_post["st"] == "refused":
+                                if pre["demand"][(g, e_sym)]["on"]:
+                                    last = ex.send(
+                                        f"enqueue {req_ids[r]} {owner_ids[w]} {gpu_ids[g]} {dep_id} {epoch_ids[e_sym]} 0 -"
+                                    )
+                                else:
+                                    other = [
+                                        epoch_ids[e2]
+                                        for e2 in sorted(meta["epochs"])
+                                        if e2 != e_sym
+                                        and pre["held"][(g, e2)] > 0
+                                    ]
+                                    last = ex.send(
+                                        f"enqueue {req_ids[r]} {owner_ids[w]} {gpu_ids[g]} {dep_id} {epoch_ids[e_sym]} {ask} {targets_arg(other)}"
+                                    )
+                                outs = last["outs"]
+                                if not any(
+                                    o["kind"] == "PendingRefused"
+                                    and o["id"] == req_ids[r]
+                                    for o in outs
+                                ):
+                                    raise DivergenceError(
+                                        f"{ctx}: expected PendingRefused for {r}, got {outs}"
+                                    )
+                            else:
+                                raise DivergenceError(
+                                    f"{ctx}: unexpected req state {r_post}"
+                                )
+                        elif act == "PromoteHead":
+                            r = args[0]
+                            r_pre = pre["req"][r]
+                            g = r_pre["gpu"]
+                            e_sym = r_pre["epoch"]
+                            other = [
+                                epoch_ids[e2]
+                                for e2 in sorted(meta["epochs"])
+                                if e2 != e_sym and pre["held"][(g, e2)] > 0
+                            ]
+                            last = ex.send(
+                                f"promote {req_ids[r]} {r_pre['ask']} {targets_arg(other)}"
+                            )
+                            outs = last["outs"]
+                            if post["req"][r]["st"] == "refused" and not any(
+                                o["kind"] == "PendingRefused"
+                                and o["id"] == req_ids[r]
+                                for o in outs
+                            ):
+                                raise DivergenceError(
+                                    f"{ctx}: expected PendingRefused on promote, got {outs}"
+                                )
+                        elif act == "EngineReclaimSegment":
+                            w, g = args
+                            last = ex.send(
+                                f"reclaimed {owner_ids[w]} {gpu_ids[g]} 0"
+                            )
+                            outs = last["outs"]
+                        elif act == "EngineReportExhausted":
+                            w, g = args
+                            last = ex.send(
+                                f"reclaimed {owner_ids[w]} {gpu_ids[g]} 1"
+                            )
+                            outs = last["outs"]
+                        elif act == "EpochReleaseStorage":
+                            g, e_sym = args
+                            last = ex.send(
+                                f"target_released {gpu_ids[g]} {dep_id} {epoch_ids[e_sym]}"
+                            )
+                            outs = last["outs"]
+                        elif act == "RetryPending":
+                            r = args[0]
+                            granted = (
+                                1 if post["req"][r]["st"] == "granted" else 0
+                            )
+                            last = ex.send(f"resolve {req_ids[r]} {granted}")
+                            outs = last["outs"]
+                        elif act == "ExpirePending":
+                            r = args[0]
+                            last = ex.send(f"expire_one {req_ids[r]}")
+                            outs = last["outs"]
+                        else:
+                            raise DivergenceError(
+                                f"{ctx}: unknown action {act}"
+                            )
+
+                        compare_reclaim(post, last, ctx)
+                        steps += 1
+                        actions.add(act)
+                except DivergenceError as exc:
+                    agreed = f"{traces_run} traces and {steps} steps agreed before it"
+                    return (
+                        False,
+                        f"FAIL  tlc->rust device-storage MC_Reclaim: {agreed}; {divergence(exc, 'MC_Reclaim', batch, omit, trace, si if 'si' in locals() else 0, out_dir)}",
+                    )
+                traces_run += 1
+        finally:
+            ex.close()
+    return (
+        True,
+        f"ok    tlc->rust device-storage MC_Reclaim: {traces_run} traces ({batches} batches: whole model, all of SWARM left out, {batches - 2} swarm), {steps} steps, "
+        f"{len(actions)} actions ({','.join(sorted(actions))}), 0 mismatches",
+    )
+
+
 def divergence(
     exc: DivergenceError,
     cfg: str,
@@ -1736,12 +2231,22 @@ def main() -> int:
         args.deps_dir or default_deps_dir()
     )
     with tempfile.TemporaryDirectory(prefix="tlc-drive-device-storage-") as tmp:
-        exe = compile_executor(deps_tuple, Path(tmp))
+        exe, reclaim_exe = compile_executors(deps_tuple, Path(tmp))
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=max(1, args.jobs)
         ) as pool:
             futs = [
                 pool.submit(
+                    replay_reclaim_config,
+                    args.num,
+                    args.depth,
+                    args.batches,
+                    args.seed + 100 * idx,
+                    reclaim_exe,
+                    args.out,
+                )
+                if cfg == "MC_Reclaim"
+                else pool.submit(
                     replay_config,
                     cfg,
                     args.num,

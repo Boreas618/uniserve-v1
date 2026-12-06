@@ -1,23 +1,38 @@
 --------------------------- MODULE DeviceReclaim ---------------------------
 (***************************************************************************)
-(* Closed-loop model of per-GPU serial device measurement windows, FIFO    *)
-(* pending allocation/reclaim queue, standing reclaim demands (including   *)
-(* dead/restarting predecessor replicas with no live engine), driver OOM   *)
-(* reclaim-flush-retry doubling, and update deadline expiry                *)
-(* (`core/src/device_storage/reclaim.rs`, `backends/storage-server`).      *)
+(* Closed-loop model of per-GPU serial device measurement windows, unified *)
+(* FIFO pending admission/reclaim queue (including zero-shortfall window   *)
+(* waiters and in-place head promotion), standing reclaim demands shared   *)
+(* across pending requests and physical driver overruns (surviving dead or *)
+(* restarting predecessor replicas with no live engine), and update        *)
+(* deadline expiry (`core/src/device_storage/reclaim.rs`,                  *)
+(* `backends/storage-server`).                                             *)
 (*                                                                         *)
-(* Safety invariants:                                                      *)
-(*   - `DeviceBound`: total held storage + lost reservations + measured    *)
-(*     driver bytes on every GPU never exceeds its calibrated `Room`.      *)
+(* Safety invariants (`Safety`):                                           *)
+(*   - `DeviceBound`: total booked storage + reservations on every GPU     *)
+(*     never exceeds its calibrated `Room`.                                *)
 (*   - `WindowExclusive`: at most one active window holder per GPU; no     *)
 (*     queued waiter on a free GPU; no duplicate or dead waiters.          *)
+(*   - `QueueWellFormed`: `pqueue[g]` contains exactly the pending         *)
+(*     requests on `g`, with no duplicates, live owners, and               *)
+(*     `targets # {} => need > 0`.                                         *)
 (*   - `NoOrphanDemand`: every standing reclaim demand `(g, e)` is backed  *)
-(*     by at least one live pending request on `g` targeting `e`.          *)
-(*   - `NoBorrowFromLost`: a new epoch is never granted bytes still held   *)
-(*     in a dead epoch's unreleased storage or lost reservations.          *)
+(*     by at least one live pending request or active overrun on `g`       *)
+(*     targeting `e`.                                                      *)
+(*   - `StandingDemandKept`: every pending request's targets are covered   *)
+(*     by a standing demand with `bytes >= need`.                          *)
+(*   - `OverrunDemandKept`: every active overrun's targets are covered by  *)
+(*     a standing demand with `bytes >= overrun.bytes`.                    *)
+(*   - `NoWaitBehindDemandTargetingSelf`: no pending waiter on `g` belongs *)
+(*     to an epoch targeted by an active standing demand on `g`.           *)
+(*   - `NoExhaustedPending`: no positive-shortfall pending request with    *)
+(*     non-empty targets stays queued once all its targets are exhausted.  *)
+(*   - `NoZeroShortfallExhaustedRefusal`: reporting exhaustion never       *)
+(*     refuses a zero-shortfall FIFO waiter (`need = 0, targets = {}`).    *)
+(*   - `NoWindowBlockDrop`: a zero-shortfall request arriving behind a     *)
+(*     transient window queues FIFO instead of being spuriously refused.   *)
 (*                                                                         *)
-(* Liveness properties under `Fairness` (weak fairness of engine reclaim   *)
-(* reply, engine/epoch loss & release, window exit, and deadline expiry):  *)
+(* Liveness properties under `FairSpec`:                                   *)
 (*   - `PendingFinality`:                                                  *)
 (*       \A r \in Reqs : Pending(r) ~> (Granted(r) \/ Refused(r))          *)
 (*   - `WindowFinality`:                                                   *)
@@ -25,12 +40,21 @@
 (*           WaitingWindow(g, w) ~> (win[g] = w \/ ~alive[w])              *)
 (*                                                                         *)
 (* Hazards (switched via `Hazards`):                                       *)
-(*   - `NoDeadline`: deadline expiry disabled -> violates PendingFinality  *)
-(*     when an unresponsive engine never replies.                          *)
+(*   - `NoDeadline`: deadline expiry disabled -> violates PendingFinality. *)
 (*   - `DropDemandOnDeath`: clearing standing reclaim demand when a        *)
-(*     predecessor dies -> breaks StandingDemandKept / PendingFinality.    *)
+(*     predecessor dies -> breaks StandingDemandKept / OverrunDemandKept.  *)
 (*   - `NoWindowExclusion`: allowing concurrent windows -> breaks          *)
-(*     WindowExclusive / DeviceBound.                                      *)
+(*     WindowExclusive.                                                    *)
+(*   - `NoExhaustedCheckOnPromote`: skipping exhausted-target check on     *)
+(*     in-place head promotion -> breaks NoExhaustedPending.               *)
+(*   - `RefuseZeroShortfallOnExhausted`: omitting `need > 0` guard when    *)
+(*     refusing exhausted pending entries -> breaks                        *)
+(*     NoZeroShortfallExhaustedRefusal.                                    *)
+(*   - `DropOverrunDemandOnDeath`: clearing overrun-backed standing demand *)
+(*     when a predecessor dies -> breaks OverrunDemandKept.                *)
+(*   - `WindowBlockDropsRequest`: dropping a zero-shortfall request behind *)
+(*     an active window instead of queuing FIFO -> breaks                  *)
+(*     NoWindowBlockDrop.                                                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -49,19 +73,25 @@ H(name) == name \in Hazards
 NoDeadline == H("NoDeadline")
 DropDemandOnDeath == H("DropDemandOnDeath")
 NoWindowExclusion == H("NoWindowExclusion")
+NoExhaustedCheckOnPromote == H("NoExhaustedCheckOnPromote")
+RefuseZeroShortfallOnExhausted == H("RefuseZeroShortfallOnExhausted")
+DropOverrunDemandOnDeath == H("DropOverrunDemandOnDeath")
+WindowBlockDropsRequest == H("WindowBlockDropsRequest")
 
 VARIABLES
     alive,      \* [Owners -> BOOLEAN]: whether the owner process is currently connected
-    held,       \* [Gpus \X Epochs -> Nat]: segments currently held (storage + live/lost res)
+    held,       \* [Gpus \X Epochs -> Nat]: segments currently booked (within Room)
     reclaimable,\* [Gpus \X Epochs -> Nat]: subset of `held` that is cache-only / reclaimable
     win,        \* [Gpus -> Owners \cup {None}]: active exclusive device window holder
-    win2,       \* [Gpus -> SUBSET Owners]: extra concurrent holders (non-empty only under NoWindowExclusion)
+    win2,       \* [Gpus -> SUBSET Owners]: extra concurrent holders (only under NoWindowExclusion)
     wqueue,     \* [Gpus -> Seq(Owners)]: FIFO window wait queue per GPU
-    req,        \* [Reqs -> [st, owner, gpu, epoch, need, targets]]: pending/granted/refused
-    demand,     \* [Gpus \X Epochs -> [on, bytes, exhausted]]: standing reclaim demand state
+    pqueue,     \* [Gpus -> Seq(Reqs)]: unified FIFO pending queue (zero- and positive-shortfall)
+    req,        \* [Reqs -> [st, owner, gpu, epoch, ask, need, targets]]
+    overrun,    \* [Owners \X Gpus -> [bytes, targets]]: unabsorbed driver-measured overruns
+    demand,     \* [Gpus \X Epochs -> [on, bytes, exhausted]]: unified standing reclaim demands
     notified    \* [Owners \X Gpus -> BOOLEAN]: whether a live owner has been sent current demand
 
-vars == <<alive, held, reclaimable, win, win2, wqueue, req, demand, notified>>
+vars == <<alive, held, reclaimable, win, win2, wqueue, pqueue, req, overrun, demand, notified>>
 
 RECURSIVE SumOver(_, _)
 SumOver(S, f) ==
@@ -71,9 +101,20 @@ SumOver(S, f) ==
 
 DeviceUsage(g) == SumOver(Epochs, [e \in Epochs |-> held[<<g, e>>]])
 
+OverrunOn(g) == SumOver(Owners, [w \in Owners |-> overrun[<<w, g>>].bytes])
+
 Range(s) == {s[i] : i \in 1..Len(s)}
 
-NoReq == [st |-> "free", owner |-> None, gpu |-> None, epoch |-> None, need |-> 0, targets |-> {}]
+NoReq == [
+    st |-> "free",
+    owner |-> None,
+    gpu |-> None,
+    epoch |-> None,
+    ask |-> 0,
+    need |-> 0,
+    targets |-> {}
+]
+NoOverrun == [bytes |-> 0, targets |-> {}]
 NoDemand == [on |-> FALSE, bytes |-> 0, exhausted |-> FALSE]
 
 Pending(r) == req[r].st = "pending"
@@ -81,30 +122,69 @@ Granted(r) == req[r].st = "granted"
 Refused(r) == req[r].st = "refused"
 WaitingWindow(g, w) == w \in Range(wqueue[g])
 
-\* Recompute standing demands from the new `req1` state while preserving `exhausted` unless raised.
-RecomputeDemands(req1, dem0) ==
+\* Recompute unified standing demands from pending requests AND active overruns, preserving
+\* `exhausted` unless the peak demand increases.
+RecomputeDemands(req1, ov1, dem0) ==
     [ge \in Gpus \X Epochs |->
         LET g == ge[1]
             e == ge[2]
             P == {r \in Reqs : req1[r].st = "pending" /\ req1[r].gpu = g /\ e \in req1[r].targets}
-        IN IF P = {} THEN NoDemand
-           ELSE LET maxB == CHOOSE b \in {req1[r].need : r \in P} :
-                                \A r \in P : req1[r].need <= b
+            O == {w \in Owners : ov1[<<w, g>>].bytes > 0 /\ e \in ov1[<<w, g>>].targets}
+            vals == {req1[r].need : r \in P} \cup {ov1[<<w, g>>].bytes : w \in O}
+        IN IF vals = {} THEN NoDemand
+           ELSE LET maxB == CHOOSE b \in vals : \A v \in vals : v <= b
                     prev == dem0[ge]
                     exh == prev.on /\ prev.exhausted /\ maxB <= prev.bytes
                 IN [on |-> TRUE, bytes |-> maxB, exhausted |-> exh]]
 
-\* Remove every occurrence of `w` from sequence `s`.
+\* Remove every occurrence of `x` from sequence `s`.
 RECURSIVE FilterOut(_, _)
-FilterOut(s, w) ==
+FilterOut(s, x) ==
     IF s = <<>> THEN <<>>
-    ELSE IF Head(s) = w THEN FilterOut(Tail(s), w)
-    ELSE <<Head(s)>> \o FilterOut(Tail(s), w)
+    ELSE IF Head(s) = x THEN FilterOut(Tail(s), x)
+    ELSE <<Head(s)>> \o FilterOut(Tail(s), x)
 
-AllTargetsExhausted(r, dem) ==
-    \A e \in req[r].targets : ~dem[<<req[r].gpu, e>>].on \/ dem[<<req[r].gpu, e>>].exhausted
+\* Keep only elements of sequence `s` that belong to set `Keep`.
+RECURSIVE FilterIn(_, _)
+FilterIn(s, Keep) ==
+    IF s = <<>> THEN <<>>
+    ELSE IF Head(s) \in Keep THEN <<Head(s)>> \o FilterIn(Tail(s), Keep)
+    ELSE FilterIn(Tail(s), Keep)
 
-\* Initial state: epoch e1 may hold initial segments within Room; owners connected or starting.
+\* True iff `r` has targets and every target is absent or exhausted in `dem`.
+AllTargetsExhausted(r, req1, dem) ==
+    /\ req1[r].targets # {}
+    /\ \A e \in req1[r].targets : ~dem[<<req1[r].gpu, e>>].on \/ dem[<<req1[r].gpu, e>>].exhausted
+
+\* Vacuous check used only under `RefuseZeroShortfallOnExhausted` (omits `need > 0` / non-empty).
+AllTargetsExhaustedVacuous(r, req1, dem) ==
+    \A e \in req1[r].targets : ~dem[<<req1[r].gpu, e>>].on \/ dem[<<req1[r].gpu, e>>].exhausted
+
+\* Refuse any pending waiter whose `(gpu, epoch)` is targeted by `dem` (enforces
+\* `NoWaitBehindDemandTargetingSelf`) and remove it from `pq`.
+EvictTargetedReqs(req0, dem) ==
+    [r \in Reqs |->
+        IF req0[r].st = "pending" /\ dem[<<req0[r].gpu, req0[r].epoch>>].on
+        THEN [req0[r] EXCEPT !.st = "refused", !.need = 0, !.targets = {}]
+        ELSE req0[r]]
+
+SyncPendingQueues(pq0, req1) ==
+    [g \in Gpus |-> FilterIn(pq0[g], {r \in Reqs : req1[r].st = "pending" /\ req1[r].gpu = g})]
+
+NotifyTargets(not0, dem1, g, targets) ==
+    [og \in Owners \X Gpus |->
+        IF og[2] = g /\ alive[og[1]] /\ OwnerEpoch[og[1]] \in targets
+           /\ dem1[<<g, OwnerEpoch[og[1]]>>].on
+           /\ ~dem1[<<g, OwnerEpoch[og[1]]>>].exhausted
+        THEN TRUE
+        ELSE IF ~dem1[<<og[2], OwnerEpoch[og[1]]>>].on
+        THEN FALSE
+        ELSE not0[og]]
+
+ClearLiftedNotified(not0, dem1) ==
+    [og \in Owners \X Gpus |->
+        IF ~dem1[<<og[2], OwnerEpoch[og[1]]>>].on THEN FALSE ELSE not0[og]]
+
 Init ==
     /\ alive \in [Owners -> BOOLEAN]
     /\ held \in [Gpus \X Epochs -> 0..MaxAsk]
@@ -114,7 +194,9 @@ Init ==
     /\ win = [g \in Gpus |-> None]
     /\ win2 = [g \in Gpus |-> {}]
     /\ wqueue = [g \in Gpus |-> <<>>]
+    /\ pqueue = [g \in Gpus |-> <<>>]
     /\ req = [r \in Reqs |-> NoReq]
+    /\ overrun = [wg \in Owners \X Gpus |-> NoOverrun]
     /\ demand = [ge \in Gpus \X Epochs |-> NoDemand]
     /\ notified = [og \in Owners \X Gpus |-> FALSE]
 
@@ -123,7 +205,7 @@ Init ==
 \* ---------------------------------------------------------------------------
 
 \* An owner process connects (or relaunches). Any standing non-exhausted reclaim demand for its
-\* epoch is immediately delivered (`notified'`).
+\* epoch (whether backed by pending requests OR overruns) is immediately delivered.
 ProcConnect(w) ==
     /\ ~alive[w]
     /\ alive' = [alive EXCEPT ![w] = TRUE]
@@ -131,11 +213,12 @@ ProcConnect(w) ==
             IF og[1] = w /\ demand[<<og[2], OwnerEpoch[w]>>].on
                /\ ~demand[<<og[2], OwnerEpoch[w]>>].exhausted
             THEN TRUE ELSE notified[og]]
-    /\ UNCHANGED <<held, reclaimable, win, win2, wqueue, req, demand>>
+    /\ UNCHANGED <<held, reclaimable, win, win2, wqueue, pqueue, req, overrun, demand>>
 
 \* An owner disconnects or crashes: releases any held window (promoting next FIFO waiter),
-\* removes itself from window wait queues, refuses its own pending requests, and (in the design)
-\* preserves standing reclaim demands against its epoch while other epochs still wait on it.
+\* removes itself from window wait queues, refuses its own pending requests, clears its OWN
+\* overruns, and preserves standing reclaim demands (pending and overrun) owned by other live
+\* processes targeting its epoch.
 ProcDie(w) ==
     /\ alive[w]
     /\ alive' = [alive EXCEPT ![w] = FALSE]
@@ -148,23 +231,39 @@ ProcDie(w) ==
                IF win[g] = w /\ Len(wq1[g]) > 0 THEN Tail(wq1[g]) ELSE wq1[g]]
            req1 == [r \in Reqs |->
                IF req[r].st = "pending" /\ req[r].owner = w
-               THEN [req[r] EXCEPT !.st = "refused", !.targets = {}]
+               THEN [req[r] EXCEPT !.st = "refused", !.need = 0, !.targets = {}]
                ELSE req[r]]
-           dem1 == IF DropDemandOnDeath
-                   THEN [ge \in Gpus \X Epochs |->
-                            IF ge[2] = OwnerEpoch[w] THEN NoDemand
-                            ELSE RecomputeDemands(req1, demand)[ge]]
-                   ELSE RecomputeDemands(req1, demand)
+           pq1 == SyncPendingQueues(pqueue, req1)
+           ov1 == [wg \in Owners \X Gpus |->
+               IF wg[1] = w THEN NoOverrun ELSE overrun[wg]]
+           baseDem == RecomputeDemands(req1, ov1, demand)
+           dem1 == IF DropDemandOnDeath THEN
+                       [ge \in Gpus \X Epochs |->
+                           IF ge[2] = OwnerEpoch[w] THEN NoDemand ELSE baseDem[ge]]
+                   ELSE IF DropOverrunDemandOnDeath THEN
+                       [ge \in Gpus \X Epochs |->
+                           IF ge[2] = OwnerEpoch[w]
+                              /\ ~\E r \in Reqs :
+                                     req1[r].st = "pending"
+                                     /\ req1[r].gpu = ge[1]
+                                     /\ ge[2] \in req1[r].targets
+                           THEN NoDemand
+                           ELSE baseDem[ge]]
+                   ELSE baseDem
        IN /\ win' = winNext
           /\ win2' = [g \in Gpus |-> win2[g] \ {w}]
           /\ wqueue' = wqNext
+          /\ pqueue' = pq1
           /\ req' = req1
+          /\ overrun' = ov1
           /\ demand' = dem1
-          /\ notified' = [og \in Owners \X Gpus |-> IF og[1] = w THEN FALSE ELSE notified[og]]
+          /\ notified' = [og \in Owners \X Gpus |->
+                 IF og[1] = w \/ ~dem1[<<og[2], OwnerEpoch[og[1]]>>].on
+                 THEN FALSE ELSE notified[og]]
     /\ UNCHANGED <<held, reclaimable>>
 
 \* ---------------------------------------------------------------------------
-\* Per-GPU serial device measurement window.
+\* Per-GPU serial device measurement window and overrun settlement/absorption.
 \* ---------------------------------------------------------------------------
 
 EnterWindow(w, g) ==
@@ -181,16 +280,37 @@ EnterWindow(w, g) ==
        ELSE
            /\ wqueue' = [wqueue EXCEPT ![g] = Append(@, w)]
            /\ UNCHANGED <<win, win2>>
-    /\ UNCHANGED <<alive, held, reclaimable, req, demand, notified>>
+    /\ UNCHANGED <<alive, held, reclaimable, pqueue, req, overrun, demand, notified>>
 
-\* Driver operation inside the held window: succeeds iff DeviceUsage(g) + delta <= Room[g]
-\* (physical HBM bound), settles unconditionally, and exits the window (waking next FIFO waiter).
+\* Driver operation inside the held window settles and exits the window:
+\* - If `DeviceUsage(g) + delta <= Room[g]`, books `delta` directly into `held`.
+\* - If `delta = 1` and `DeviceUsage(g) = Room[g]` (physical growth past soft/room bound) and
+\*   another epoch holds memory on `g`, records an unabsorbed `overrun` of 1 segment targeting
+\*   other holders, raising the unified standing `demand` (and evicting any pending waiter of a
+\*   targeted epoch).
 SettleAndExitWindow(w, g, delta) ==
     /\ alive[w]
     /\ (win[g] = w \/ w \in win2[g])
     /\ delta \in 0..1
-    /\ DeviceUsage(g) + delta <= Room[g]
-    /\ held' = [held EXCEPT ![<<g, OwnerEpoch[w]>>] = @ + delta]
+    /\ LET e == OwnerEpoch[w]
+           otherHolders == {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
+           fits == DeviceUsage(g) + delta <= Room[g]
+           canOverrun == ~fits /\ delta = 1 /\ overrun[<<w, g>>].bytes = 0 /\ otherHolders # {}
+       IN /\ (fits \/ canOverrun)
+          /\ IF fits THEN
+                 /\ held' = [held EXCEPT ![<<g, e>>] = @ + delta]
+                 /\ UNCHANGED <<pqueue, req, overrun, demand, notified>>
+             ELSE
+                 LET ov1 == [overrun EXCEPT ![<<w, g>>] = [bytes |-> 1, targets |-> otherHolders]]
+                     demRaw == RecomputeDemands(req, ov1, demand)
+                     reqEv == EvictTargetedReqs(req, demRaw)
+                     dem1 == RecomputeDemands(reqEv, ov1, demRaw)
+                 IN /\ overrun' = ov1
+                    /\ req' = reqEv
+                    /\ pqueue' = SyncPendingQueues(pqueue, reqEv)
+                    /\ demand' = dem1
+                    /\ notified' = NotifyTargets(notified, dem1, g, otherHolders)
+                    /\ UNCHANGED held
     /\ IF win[g] = w THEN
            /\ IF Len(wqueue[g]) > 0 THEN
                   /\ win' = [win EXCEPT ![g] = Head(wqueue[g])]
@@ -202,47 +322,127 @@ SettleAndExitWindow(w, g, delta) ==
        ELSE
            /\ win2' = [win2 EXCEPT ![g] = @ \ {w}]
            /\ UNCHANGED <<win, wqueue>>
-    /\ UNCHANGED <<alive, reclaimable, req, demand, notified>>
+    /\ UNCHANGED <<alive, reclaimable>>
+
+\* Once space frees on `g`, absorb an active overrun back into `held` and lift any overrun-only
+\* standing demand.
+AbsorbOverrun(w, g) ==
+    /\ alive[w]
+    /\ overrun[<<w, g>>].bytes > 0
+    /\ DeviceUsage(g) + overrun[<<w, g>>].bytes <= Room[g]
+    /\ LET b == overrun[<<w, g>>].bytes
+           ov1 == [overrun EXCEPT ![<<w, g>>] = NoOverrun]
+           dem1 == RecomputeDemands(req, ov1, demand)
+       IN /\ held' = [held EXCEPT ![<<g, OwnerEpoch[w]>>] = @ + b]
+          /\ overrun' = ov1
+          /\ demand' = dem1
+          /\ notified' = ClearLiftedNotified(notified, dem1)
+    /\ UNCHANGED <<alive, reclaimable, win, win2, wqueue, pqueue, req>>
 
 \* ---------------------------------------------------------------------------
-\* Allocation request: immediate grant if room holds, else enqueue + Reclaim.
+\* Allocation request: immediate grant, zero-shortfall FIFO wait behind active
+\* window/queue/overrun, or positive-shortfall reclaim wait.
 \* ---------------------------------------------------------------------------
 
-SubmitReq(r, w, g, need) ==
+SubmitReq(r, w, g, ask) ==
     /\ req[r].st = "free"
     /\ alive[w]
-    /\ need \in 1..MaxAsk
-    /\ win[g] = None  \* allocations wait outside an active driver measurement window
+    /\ ask \in 1..MaxAsk
     /\ LET e == OwnerEpoch[w]
            otherHolders == {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
-       IN IF DeviceUsage(g) + need <= Room[g] THEN
-              /\ held' = [held EXCEPT ![<<g, e>>] = @ + need]
+           mustQueue == (win[g] # None /\ win[g] # w) \/ Len(pqueue[g]) > 0 \/ OverrunOn(g) > 0
+           fits == DeviceUsage(g) + OverrunOn(g) + ask <= Room[g]
+       IN IF demand[<<g, e>>].on THEN
+              \* Never queue behind a standing demand targeting caller's own epoch.
+              /\ req' = [req EXCEPT ![r] = [st |-> "refused", owner |-> w, gpu |-> g,
+                                            epoch |-> e, ask |-> ask, need |-> 0, targets |-> {}]]
+              /\ UNCHANGED <<held, pqueue, demand, notified>>
+          ELSE IF ~mustQueue /\ fits THEN
+              /\ held' = [held EXCEPT ![<<g, e>>] = @ + ask]
               /\ req' = [req EXCEPT ![r] = [st |-> "granted", owner |-> w, gpu |-> g,
-                                            epoch |-> e, need |-> need, targets |-> {}]]
-              /\ UNCHANGED <<demand, notified>>
+                                            epoch |-> e, ask |-> ask, need |-> 0, targets |-> {}]]
+              /\ UNCHANGED <<pqueue, demand, notified>>
+          ELSE IF mustQueue /\ fits THEN
+              \* Zero-shortfall waiter behind an active window, queue, or overrun.
+              IF WindowBlockDropsRequest /\ win[g] # None THEN
+                  /\ req' = [req EXCEPT ![r] = [st |-> "dropped", owner |-> w, gpu |-> g,
+                                                epoch |-> e, ask |-> ask, need |-> 0, targets |-> {}]]
+                  /\ UNCHANGED <<held, pqueue, demand, notified>>
+              ELSE
+                  /\ req' = [req EXCEPT ![r] = [st |-> "pending", owner |-> w, gpu |-> g,
+                                                epoch |-> e, ask |-> ask, need |-> 0, targets |-> {}]]
+                  /\ pqueue' = [pqueue EXCEPT ![g] = Append(@, r)]
+                  /\ UNCHANGED <<held, demand, notified>>
           ELSE IF otherHolders = {} THEN
               /\ req' = [req EXCEPT ![r] = [st |-> "refused", owner |-> w, gpu |-> g,
-                                            epoch |-> e, need |-> need, targets |-> {}]]
-              /\ UNCHANGED <<held, demand, notified>>
+                                            epoch |-> e, ask |-> ask, need |-> 0, targets |-> {}]]
+              /\ UNCHANGED <<held, pqueue, demand, notified>>
           ELSE
-              LET req1 == [req EXCEPT ![r] = [st |-> "pending", owner |-> w, gpu |-> g,
-                                              epoch |-> e, need |-> need, targets |-> otherHolders]]
-                  dem1 == RecomputeDemands(req1, demand)
-              IN /\ req' = req1
-                 /\ demand' = dem1
-                 /\ notified' = [og \in Owners \X Gpus |->
-                        IF og[2] = g /\ alive[og[1]] /\ OwnerEpoch[og[1]] \in otherHolders
-                           /\ dem1[<<g, OwnerEpoch[og[1]]>>].on
-                           /\ ~dem1[<<g, OwnerEpoch[og[1]]>>].exhausted
-                        THEN TRUE ELSE notified[og]]
-                 /\ UNCHANGED held
-    /\ UNCHANGED <<alive, reclaimable, win, win2, wqueue>>
+              LET reqCand == [req EXCEPT ![r] = [st |-> "pending", owner |-> w, gpu |-> g,
+                                                 epoch |-> e, ask |-> ask, need |-> ask,
+                                                 targets |-> otherHolders]]
+                  demCand == RecomputeDemands(reqCand, overrun, demand)
+              IN IF AllTargetsExhausted(r, reqCand, demCand) THEN
+                     /\ req' = [req EXCEPT ![r] = [st |-> "refused", owner |-> w, gpu |-> g,
+                                                   epoch |-> e, ask |-> ask, need |-> 0,
+                                                   targets |-> {}]]
+                     /\ UNCHANGED <<held, pqueue, demand, notified>>
+                 ELSE
+                     LET reqEv == EvictTargetedReqs(reqCand, demCand)
+                         dem1 == RecomputeDemands(reqEv, overrun, demCand)
+                         pq1 == SyncPendingQueues([pqueue EXCEPT ![g] = Append(@, r)], reqEv)
+                     IN /\ req' = reqEv
+                        /\ pqueue' = pq1
+                        /\ demand' = dem1
+                        /\ notified' = NotifyTargets(notified, dem1, g, otherHolders)
+                        /\ UNCHANGED held
+    /\ UNCHANGED <<alive, reclaimable, win, win2, wqueue, overrun>>
+
+\* ---------------------------------------------------------------------------
+\* In-place FIFO head promotion for a zero-shortfall waiter whose shortfall
+\* turned positive by the time the window cleared.
+\* ---------------------------------------------------------------------------
+
+PromoteHead(r) ==
+    /\ req[r].st = "pending"
+    /\ req[r].need = 0
+    /\ LET g == req[r].gpu
+           e == req[r].epoch
+           ask == req[r].ask
+           otherHolders == {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
+       IN /\ win[g] = None
+          /\ Len(pqueue[g]) > 0 /\ Head(pqueue[g]) = r
+          /\ DeviceUsage(g) + OverrunOn(g) + ask > Room[g]
+          /\ IF otherHolders = {} THEN
+                 LET req1 == [req EXCEPT ![r].st = "refused", ![r].need = 0, ![r].targets = {}]
+                     dem1 == RecomputeDemands(req1, overrun, demand)
+                 IN /\ req' = req1
+                    /\ pqueue' = [pqueue EXCEPT ![g] = Tail(@)]
+                    /\ demand' = dem1
+                    /\ notified' = ClearLiftedNotified(notified, dem1)
+             ELSE
+                 LET reqCand == [req EXCEPT ![r].need = ask, ![r].targets = otherHolders]
+                     demCand == RecomputeDemands(reqCand, overrun, demand)
+                 IN IF ~NoExhaustedCheckOnPromote /\ AllTargetsExhausted(r, reqCand, demCand) THEN
+                        LET req1 == [req EXCEPT ![r].st = "refused", ![r].need = 0, ![r].targets = {}]
+                            dem1 == RecomputeDemands(req1, overrun, demand)
+                        IN /\ req' = req1
+                           /\ pqueue' = [pqueue EXCEPT ![g] = Tail(@)]
+                           /\ demand' = dem1
+                           /\ notified' = ClearLiftedNotified(notified, dem1)
+                    ELSE
+                        LET reqEv == EvictTargetedReqs(reqCand, demCand)
+                            dem1 == RecomputeDemands(reqEv, overrun, demCand)
+                        IN /\ req' = reqEv
+                           /\ pqueue' = SyncPendingQueues(pqueue, reqEv)
+                           /\ demand' = dem1
+                           /\ notified' = NotifyTargets(notified, dem1, g, otherHolders)
+    /\ UNCHANGED <<alive, held, reclaimable, win, win2, wqueue, overrun>>
 
 \* ---------------------------------------------------------------------------
 \* Serving engine reclaim reply: either frees >= 1 segment, or reports exhausted.
 \* ---------------------------------------------------------------------------
 
-\* Engine frees 1 reclaimable segment on `g` (monotonically shrinking `held` and `reclaimable`).
 EngineReclaimSegment(w, g) ==
     /\ alive[w]
     /\ LET e == OwnerEpoch[w]
@@ -252,10 +452,11 @@ EngineReclaimSegment(w, g) ==
           /\ reclaimable[<<g, e>>] > 0
           /\ held' = [held EXCEPT ![<<g, e>>] = @ - 1]
           /\ reclaimable' = [reclaimable EXCEPT ![<<g, e>>] = @ - 1]
-    /\ UNCHANGED <<alive, win, win2, wqueue, req, demand, notified>>
+    /\ UNCHANGED <<alive, win, win2, wqueue, pqueue, req, overrun, demand, notified>>
 
-\* Engine has no reclaimable segment left on `g`: reports `exhausted = TRUE`. Any pending request
-\* on `g` whose every target is now exhausted is immediately refused.
+\* Engine has no reclaimable segment left on `g`: reports `exhausted = TRUE`. Any positive-
+\* shortfall pending request on `g` whose every target is now exhausted is immediately refused;
+\* zero-shortfall FIFO waiters (`need = 0, targets = {}`) stay queued.
 EngineReportExhausted(w, g) ==
     /\ alive[w]
     /\ LET e == OwnerEpoch[w]
@@ -266,18 +467,23 @@ EngineReportExhausted(w, g) ==
           /\ LET demMarked == [demand EXCEPT ![<<g, e>>].exhausted = TRUE]
                  req1 == [r \in Reqs |->
                      IF req[r].st = "pending" /\ req[r].gpu = g
-                        /\ AllTargetsExhausted(r, demMarked)
-                     THEN [req[r] EXCEPT !.st = "refused", !.targets = {}]
+                        /\ IF RefuseZeroShortfallOnExhausted
+                           THEN AllTargetsExhaustedVacuous(r, req, demMarked)
+                           ELSE req[r].need > 0 /\ AllTargetsExhausted(r, req, demMarked)
+                     THEN [req[r] EXCEPT
+                              !.st = IF req[r].need = 0 THEN "zero_refused" ELSE "refused",
+                              !.need = 0,
+                              !.targets = {}]
                      ELSE req[r]]
+                 dem1 == RecomputeDemands(req1, overrun, demMarked)
              IN /\ req' = req1
-                /\ demand' = RecomputeDemands(req1, demMarked)
-                /\ notified' = [og \in Owners \X Gpus |->
-                       IF og[2] = g /\ ~demand'[<<g, OwnerEpoch[og[1]]>>].on
-                       THEN FALSE ELSE notified[og]]
-    /\ UNCHANGED <<alive, held, reclaimable, win, win2, wqueue>>
+                /\ pqueue' = SyncPendingQueues(pqueue, req1)
+                /\ demand' = dem1
+                /\ notified' = ClearLiftedNotified(notified, dem1)
+    /\ UNCHANGED <<alive, held, reclaimable, win, win2, wqueue, overrun>>
 
-\* An epoch's storage or lost reservations on `g` are released externally (retirement / unclaim /
-\* close). Pending requests drop it as a target and may immediately grant next.
+\* An epoch's storage on `g` is released externally (retirement / unclaim / close). Pending
+\* requests and active overruns drop it as a target.
 EpochReleaseStorage(g, e) ==
     /\ held[<<g, e>>] > 0
     /\ held' = [held EXCEPT ![<<g, e>>] = 0]
@@ -286,73 +492,84 @@ EpochReleaseStorage(g, e) ==
                IF req[r].st = "pending" /\ req[r].gpu = g
                THEN [req[r] EXCEPT !.targets = @ \ {e}]
                ELSE req[r]]
+           ov1 == [wg \in Owners \X Gpus |->
+               IF wg[2] = g /\ overrun[wg].bytes > 0
+               THEN [overrun[wg] EXCEPT !.targets = @ \ {e}]
+               ELSE overrun[wg]]
+           dem1 == RecomputeDemands(req1, ov1, demand)
        IN /\ req' = req1
-          /\ demand' = RecomputeDemands(req1, demand)
+          /\ overrun' = ov1
+          /\ demand' = dem1
           /\ notified' = [og \in Owners \X Gpus |->
-                 IF og[2] = g /\ OwnerEpoch[og[1]] = e THEN FALSE ELSE notified[og]]
-    /\ UNCHANGED <<alive, win, win2, wqueue>>
+                 IF og[2] = g /\ (OwnerEpoch[og[1]] = e \/ ~dem1[<<g, OwnerEpoch[og[1]]>>].on)
+                 THEN FALSE ELSE notified[og]]
+    /\ UNCHANGED <<alive, win, win2, wqueue, pqueue>>
 
-\* Retry pending request `r`: grant if DeviceUsage(g) + need <= Room[g]; else if all its targets
-\* are gone/exhausted, refuse it.
+\* Retry the FIFO head pending request `r`: grant if window is free, no overrun remains, and
+\* room fits; else if `need > 0` and all targets are gone/exhausted, refuse it.
 RetryPending(r) ==
     /\ req[r].st = "pending"
     /\ LET g == req[r].gpu
            e == req[r].epoch
-           need == req[r].need
-       IN IF win[g] = None /\ DeviceUsage(g) + need <= Room[g] THEN
-              LET req1 == [req EXCEPT ![r].st = "granted", ![r].targets = {}]
-              IN /\ held' = [held EXCEPT ![<<g, e>>] = @ + need]
-                 /\ req' = req1
-                 /\ demand' = RecomputeDemands(req1, demand)
-                 /\ notified' = [og \in Owners \X Gpus |->
-                        IF og[2] = g /\ ~demand'[<<g, OwnerEpoch[og[1]]>>].on
-                        THEN FALSE ELSE notified[og]]
-          ELSE IF AllTargetsExhausted(r, demand) THEN
-              LET req1 == [req EXCEPT ![r].st = "refused", ![r].targets = {}]
-              IN /\ req' = req1
-                 /\ demand' = RecomputeDemands(req1, demand)
-                 /\ notified' = [og \in Owners \X Gpus |->
-                        IF og[2] = g /\ ~demand'[<<g, OwnerEpoch[og[1]]>>].on
-                        THEN FALSE ELSE notified[og]]
-                 /\ UNCHANGED held
-          ELSE FALSE
-    /\ UNCHANGED <<alive, reclaimable, win, win2, wqueue>>
+           ask == req[r].ask
+       IN /\ Len(pqueue[g]) > 0 /\ Head(pqueue[g]) = r
+          /\ IF win[g] = None /\ OverrunOn(g) = 0 /\ DeviceUsage(g) + ask <= Room[g] THEN
+                 LET req1 == [req EXCEPT ![r].st = "granted", ![r].need = 0, ![r].targets = {}]
+                     dem1 == RecomputeDemands(req1, overrun, demand)
+                 IN /\ held' = [held EXCEPT ![<<g, e>>] = @ + ask]
+                    /\ req' = req1
+                    /\ pqueue' = [pqueue EXCEPT ![g] = Tail(@)]
+                    /\ demand' = dem1
+                    /\ notified' = ClearLiftedNotified(notified, dem1)
+             ELSE IF req[r].need > 0 /\ (req[r].targets = {} \/ AllTargetsExhausted(r, req, demand)) THEN
+                 LET req1 == [req EXCEPT ![r].st = "refused", ![r].need = 0, ![r].targets = {}]
+                     dem1 == RecomputeDemands(req1, overrun, demand)
+                 IN /\ req' = req1
+                    /\ pqueue' = [pqueue EXCEPT ![g] = Tail(@)]
+                    /\ demand' = dem1
+                    /\ notified' = ClearLiftedNotified(notified, dem1)
+                    /\ UNCHANGED held
+             ELSE FALSE
+    /\ UNCHANGED <<alive, reclaimable, win, win2, wqueue, overrun>>
 
-\* Update deadline expiry / abandon: refuses pending request `r` and lifts unused reclaim bounds.
+\* Update deadline expiry / abandon: refuses pending request `r` and lifts unused demands.
 ExpirePending(r) ==
     /\ ~NoDeadline
     /\ req[r].st = "pending"
-    /\ LET g == req[r].gpu
-           req1 == [req EXCEPT ![r].st = "refused", ![r].targets = {}]
+    /\ LET req1 == [req EXCEPT ![r].st = "refused", ![r].need = 0, ![r].targets = {}]
+           dem1 == RecomputeDemands(req1, overrun, demand)
        IN /\ req' = req1
-          /\ demand' = RecomputeDemands(req1, demand)
-          /\ notified' = [og \in Owners \X Gpus |->
-                 IF og[2] = g /\ ~demand'[<<g, OwnerEpoch[og[1]]>>].on
-                 THEN FALSE ELSE notified[og]]
-    /\ UNCHANGED <<alive, held, reclaimable, win, win2, wqueue>>
+          /\ pqueue' = SyncPendingQueues(pqueue, req1)
+          /\ demand' = dem1
+          /\ notified' = ClearLiftedNotified(notified, dem1)
+    /\ UNCHANGED <<alive, held, reclaimable, win, win2, wqueue, overrun>>
 
 Next ==
     \/ \E w \in Owners : ProcConnect(w) \/ ProcDie(w)
     \/ \E w \in Owners, g \in Gpus :
           \/ EnterWindow(w, g)
           \/ \E delta \in 0..1 : SettleAndExitWindow(w, g, delta)
+          \/ AbsorbOverrun(w, g)
           \/ EngineReclaimSegment(w, g)
           \/ EngineReportExhausted(w, g)
-    \/ \E r \in Reqs, w \in Owners, g \in Gpus, need \in 1..MaxAsk : SubmitReq(r, w, g, need)
+    \/ \E r \in Reqs, w \in Owners, g \in Gpus, ask \in 1..MaxAsk : SubmitReq(r, w, g, ask)
     \/ \E g \in Gpus, e \in Epochs : EpochReleaseStorage(g, e)
-    \/ \E r \in Reqs : RetryPending(r) \/ ExpirePending(r)
+    \/ \E r \in Reqs : PromoteHead(r) \/ RetryPending(r) \/ ExpirePending(r)
 
 Spec == Init /\ [][Next]_vars
 
 ExitWindowAny(w, g) == \E delta \in 0..1 : SettleAndExitWindow(w, g, delta)
 
-\* Weak fairness of engine reply, window exit, pending retry, and deadline expiry.
+\* Weak fairness of window exit, overrun absorption, engine reply, head promotion, pending retry,
+\* and deadline expiry.
 Fairness ==
     /\ \A w \in Owners, g \in Gpus :
           /\ WF_vars(ExitWindowAny(w, g))
+          /\ WF_vars(AbsorbOverrun(w, g))
           /\ WF_vars(EngineReclaimSegment(w, g))
           /\ WF_vars(EngineReportExhausted(w, g))
     /\ \A r \in Reqs :
+          /\ WF_vars(PromoteHead(r))
           /\ WF_vars(RetryPending(r))
           /\ WF_vars(ExpirePending(r))
 
@@ -374,11 +591,26 @@ WindowExclusive ==
               /\ wqueue[g][i] # win[g]
               /\ \A j \in (i + 1)..Len(wqueue[g]) : wqueue[g][i] # wqueue[g][j]
 
+QueueWellFormed ==
+    /\ \A g \in Gpus :
+          /\ \A i \in 1..Len(pqueue[g]) :
+                LET r == pqueue[g][i]
+                IN /\ req[r].st = "pending"
+                   /\ req[r].gpu = g
+                   /\ alive[req[r].owner]
+                   /\ \A j \in (i + 1)..Len(pqueue[g]) : pqueue[g][i] # pqueue[g][j]
+    /\ \A r \in Reqs :
+          req[r].st = "pending" =>
+              /\ r \in Range(pqueue[req[r].gpu])
+              /\ (req[r].targets # {} => req[r].need > 0)
+
 NoOrphanDemand ==
     \A ge \in Gpus \X Epochs :
         demand[ge].on =>
-            \E r \in Reqs :
-                req[r].st = "pending" /\ req[r].gpu = ge[1] /\ ge[2] \in req[r].targets
+            \/ \E r \in Reqs :
+                   req[r].st = "pending" /\ req[r].gpu = ge[1] /\ ge[2] \in req[r].targets
+            \/ \E w \in Owners :
+                   overrun[<<w, ge[1]>>].bytes > 0 /\ ge[2] \in overrun[<<w, ge[1]>>].targets
 
 StandingDemandKept ==
     \A r \in Reqs :
@@ -386,7 +618,38 @@ StandingDemandKept ==
             \A e \in req[r].targets :
                 demand[<<req[r].gpu, e>>].on /\ demand[<<req[r].gpu, e>>].bytes >= req[r].need
 
-Safety == DeviceBound /\ WindowExclusive /\ NoOrphanDemand /\ StandingDemandKept
+OverrunDemandKept ==
+    \A w \in Owners, g \in Gpus :
+        overrun[<<w, g>>].bytes > 0 =>
+            \A e \in overrun[<<w, g>>].targets :
+                /\ demand[<<g, e>>].on
+                /\ demand[<<g, e>>].bytes >= overrun[<<w, g>>].bytes
+
+NoWaitBehindDemandTargetingSelf ==
+    \A r \in Reqs :
+        req[r].st = "pending" => ~demand[<<req[r].gpu, req[r].epoch>>].on
+
+NoExhaustedPending ==
+    \A r \in Reqs :
+        (req[r].st = "pending" /\ req[r].need > 0) => ~AllTargetsExhausted(r, req, demand)
+
+NoZeroShortfallExhaustedRefusal ==
+    \A r \in Reqs : req[r].st # "zero_refused"
+
+NoWindowBlockDrop ==
+    \A r \in Reqs : req[r].st # "dropped"
+
+Safety ==
+    /\ DeviceBound
+    /\ WindowExclusive
+    /\ QueueWellFormed
+    /\ NoOrphanDemand
+    /\ StandingDemandKept
+    /\ OverrunDemandKept
+    /\ NoWaitBehindDemandTargetingSelf
+    /\ NoExhaustedPending
+    /\ NoZeroShortfallExhaustedRefusal
+    /\ NoWindowBlockDrop
 
 PendingFinality == \A r \in Reqs : Pending(r) ~> (Granted(r) \/ Refused(r))
 

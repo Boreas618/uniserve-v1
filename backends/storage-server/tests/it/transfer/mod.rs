@@ -1028,7 +1028,7 @@ fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
         other => panic!("expected a refusal under the host rule, got {other:?}"),
     }
     assert_eq!(
-        reserved(&quota_of(&mut head), ::storage::Item::Weights, &[1]),
+        reserved(&quota_of(&mut head), ::storage::StorageTag::Weights, &[1]),
         bytes
     );
 }

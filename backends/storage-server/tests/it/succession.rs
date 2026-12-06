@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use storage::protocol::{Item, Priority, TaskStatus};
+use storage::protocol::{Priority, StorageTag, TaskStatus};
 use storage::{Claimant, Client, Role, Sharing};
 use storage_server::Children;
 
@@ -101,7 +101,12 @@ fn a_handover_under_load_hands_everything_over() {
                         .unwrap();
                     assert_eq!(got.tensors.len(), 1);
                     worker
-                        .reserve(GPU, 1000, Some(900), vec![(Item::Process, 10 + round % 40)])
+                        .reserve(
+                            GPU,
+                            1000,
+                            Some(900),
+                            vec![(StorageTag::Process, 10 + round % 40)],
+                        )
                         .unwrap();
                     let copy = span(tensor_region(weights), 0, tensor_region(cache), 0, 64);
                     let task = worker

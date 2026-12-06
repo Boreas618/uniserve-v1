@@ -380,6 +380,62 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
     ),
+    # ReclaimQueue hazards (`reclaim.rs` / `DeviceReclaim.tla`):
+    # 1. In-place head promotion checks whether all promoted targets are already exhausted.
+    Hazard(
+        "NoExhaustedCheckOnPromote",
+        "NoExhaustedPending",
+        (
+            mutation(
+                "reclaim.rs",
+                """        self.rebuild_demands();
+        if self.all_targets_exhausted(&self.pending[idx]) {
+            let entry = self.pending.remove(idx);""",
+                """        self.rebuild_demands();
+        if false && self.all_targets_exhausted(&self.pending[idx]) {
+            let entry = self.pending.remove(idx);""",
+            ),
+        ),
+    ),
+    # 2. Target exhaustion only refuses positive-shortfall entries, never zero-shortfall FIFO waiters.
+    Hazard(
+        "RefuseZeroShortfallOnExhausted",
+        "NoZeroShortfallExhaustedRefusal",
+        (
+            mutation(
+                "reclaim.rs",
+                "if entry.gpu == gpu && entry.bytes > 0 && self.all_targets_exhausted(entry) {",
+                "if entry.gpu == gpu && self.all_targets_exhausted(entry) {",
+            ),
+        ),
+    ),
+    # 3. Predecessor disconnect drops only its own overruns, preserving overrun demands owned by
+    #    other live processes against its epoch.
+    Hazard(
+        "DropOverrunDemandOnDeath",
+        "OverrunDemandKept",
+        (
+            mutation(
+                "reclaim.rs",
+                "            if owner_eq(ov.owner, owner) {",
+                "            if owner_eq(ov.owner, owner) || matches!(owner, WindowOwner::Proc(_)) {",
+            ),
+        ),
+    ),
+    # 4. Zero-shortfall requests blocked behind a transient window enqueue FIFO instead of refusing.
+    Hazard(
+        "WindowBlockDropsRequest",
+        "NoWindowBlockDrop",
+        (
+            mutation(
+                "reclaim.rs",
+                """        if bytes == 0 {
+            if raw_targets.len() > 0 {""",
+                """        if bytes == 0 {
+            if true || raw_targets.len() > 0 {""",
+            ),
+        ),
+    ),
 )
 
 

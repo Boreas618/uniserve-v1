@@ -5,23 +5,25 @@
 //! retained by the Storage Server as a shared weight or KV segment flows through this module:
 //!
 //! - [`allocate`] carves 256-byte-aligned blocks out of granularity-aligned `CU_MEM_HANDLE_TYPE_NONE`
-//!   VMM segments, pre-booking each segment's exact physical bytes in the registered budget
-//!   (`Item::Private` for serving ranks, `Item::Shadow` for the shadow sandbox) **before** calling
-//!   `cuMemCreate`, and unmapping empty segments via [`crate::reclaim`] once every [`Lease`] of
-//!   their blocks has dropped.
+//!   VMM segments, pre-booking each segment's exact physical bytes in the registered
+//!   [`StorageAccounting`] backend (`StorageTag::Private` for serving ranks,
+//!   `StorageTag::Sanitizer` for the sanitizer) **before** calling `cuMemCreate`, and unmapping
+//!   empty segments via [`crate::reclaim`] once every [`Lease`] of their blocks has dropped.
 //! - [`reserve`] pre-books exact physical bytes in the same cumulative per-device budget for
 //!   callers that manage their own local VMM handles directly (`DualMapping` local segments,
 //!   `SegmentedMapping` local segments, NCCL multicast/fabric arenas, and `alltoall` exchange
 //!   windows).
 //! - [`MeasuredWindow`] serializes driver-internal GPU allocations (primary context, eager module
 //!   loading, CUDA graph instantiation, NCCL/DeepEP communicator init, and graph trimming) per
-//!   device both inside this process and across processes via [`WindowHook`], flushing deferred
-//!   releases before each NVML reading so every driver delta is measured directly rather than
-//!   estimated.
+//!   device both inside this process and across processes via [`StorageAccounting`], flushing
+//!   deferred releases before each NVML reading so every driver delta is measured directly rather
+//!   than estimated.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+pub use hlse_core::device_storage::{QuotaClass, StorageTag};
 
 use super::vmm::{Protection, VirtualRange};
 use crate::driver::driver;
@@ -35,40 +37,26 @@ pub const ALIGNMENT: usize = 256;
 /// Default maximum retry attempts on CUDA OOM inside [`run_measured_with_oom_retry`].
 const MAX_OOM_ATTEMPTS: usize = 6;
 
-/// Which process-owned ledger item a [`MeasuredWindow`] settles into on the Storage Server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WindowItem {
-    /// Driver-internal process overhead: primary context, eager modules, graph executables, NCCL.
-    Process,
-    /// Graph and scratch virtual pools.
-    GraphPool,
-    /// Process-private VMM allocations.
-    Private,
-    /// Shadow-sandbox device allocations (outside deployment quota, within whole-GPU room).
-    Shadow,
-    /// Transfer/copy staging buffers.
-    Staging,
-}
-
-/// Cross-process Storage Server hook for per-GPU exclusive measurement windows and OOM reclaim.
+/// Per-device accounting backend for private VMM pre-booking, cross-process exclusive measurement
+/// windows, and OOM reclaim.
 ///
-/// The engine implements this over `StorageClient::{window_begin, window_end, request_reclaim}`;
-/// `platform` never talks to the Storage Server directly.
-pub trait WindowHook: Send + Sync {
-    /// Enters the cross-process per-GPU exclusive measurement window (`Request::WindowBegin`).
-    fn begin(&self, device: DeviceId) -> Result<()>;
+/// The engine implements this over `StorageClient`; `platform` never talks to the Storage Server
+/// directly.
+pub trait StorageAccounting: Send + Sync + 'static {
+    /// Updates the cumulative process-private VMM budget on `device` to `total_bytes` (never a
+    /// delta). Returning `Err` aborts the allocation before any `cuMemCreate` runs.
+    fn charge(&self, device: DeviceId, total_bytes: u64) -> Result<()>;
 
-    /// Settles exact driver-measured `bytes` for `item` and exits the window (`Request::WindowEnd`).
-    fn end(&self, device: DeviceId, item: WindowItem, bytes: u64) -> Result<()>;
+    /// Enters the cross-process per-GPU exclusive measurement window (`Request::WindowBegin`).
+    fn begin_window(&self, device: DeviceId) -> Result<()>;
+
+    /// Settles exact driver-measured `bytes` for `tag` and exits the window (`Request::WindowEnd`).
+    fn end_window(&self, device: DeviceId, tag: StorageTag, bytes: u64) -> Result<()>;
 
     /// Requests reclaim of at least `bytes` on `device` after a CUDA OOM
     /// (`Request::RequestReclaim`), returning `true` if space was freed.
-    fn request_reclaim(&self, device: DeviceId, bytes: u64) -> Result<bool>;
+    fn reclaim(&self, device: DeviceId, bytes: u64) -> Result<bool>;
 }
-
-/// Cumulative per-device private-budget callback (`bytes` is the new exact cumulative total on
-/// `device`, never a delta). Returning `Err` aborts the allocation before any `cuMemCreate` runs.
-pub type BudgetFn = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
 
 /// Whether the physical pages backed by a [`PrivateReservation`] are attributed to this process in
 /// `Nvml::process_storage` without already being counted in [`crate::created_bytes`].
@@ -76,7 +64,7 @@ pub type BudgetFn = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
 pub enum NvmlPresence {
     /// Physical pages appear in `Nvml::process_storage(device)` and are NOT in
     /// [`crate::created_bytes`]; [`nvml_counted_bytes`] counts them while mapped so
-    /// `Item::Process` subtracts them once and never double-counts `Item::Private`.
+    /// [`StorageTag::Process`] subtracts them once and never double-counts [`StorageTag::Private`].
     Counted,
     /// Physical pages are already counted in [`crate::created_bytes`] (e.g.
     /// `SegmentedMapping::create` via `PhysicalAllocation::create`), so [`nvml_counted_bytes`]
@@ -167,15 +155,10 @@ struct PrivateSegment {
     _range: VirtualRange,
 }
 
-struct BudgetState {
+struct AccountingState {
     total_bytes: u64,
     token: u64,
-    hook: Option<BudgetFn>,
-}
-
-struct WindowHookState {
-    token: u64,
-    hook: Option<Arc<dyn WindowHook>>,
+    backend: Option<Arc<dyn StorageAccounting>>,
 }
 
 struct RegionState {
@@ -193,10 +176,9 @@ struct DeviceEntry {
     /// Exact physical bytes mapped via `PrivateRegion` and `PrivateReservation(Counted)` that
     /// NVML attributes to this process and `created_bytes` does not count.
     nvml_counted_bytes: AtomicU64,
-    /// Serializes cumulative `Item::Private` / `Item::Shadow` budget updates to the Storage Server.
-    budget: Mutex<BudgetState>,
-    /// Optional cross-process Storage Server window hook.
-    window_hook: Mutex<WindowHookState>,
+    /// Serializes cumulative private VMM budget updates and holds the registered
+    /// [`StorageAccounting`] backend for `device`.
+    accounting: Mutex<AccountingState>,
     /// Leaf lock protecting the segment free lists (never held across CUDA calls or RPCs).
     region: Mutex<RegionState>,
 }
@@ -206,14 +188,10 @@ impl DeviceEntry {
         Self {
             active_windows: AtomicUsize::new(0),
             nvml_counted_bytes: AtomicU64::new(0),
-            budget: Mutex::new(BudgetState {
+            accounting: Mutex::new(AccountingState {
                 total_bytes: 0,
                 token: 0,
-                hook: None,
-            }),
-            window_hook: Mutex::new(WindowHookState {
-                token: 0,
-                hook: None,
+                backend: None,
             }),
             region: Mutex::new(RegionState {
                 granularity: None,
@@ -247,58 +225,38 @@ fn entry_for(device: DeviceId) -> Arc<DeviceEntry> {
     )
 }
 
-/// RAII guard unregistering a device's budget and window hooks when dropped (unless superseded by a
-/// newer [`register`] call on the same device).
-pub struct RegistrationGuard {
+/// RAII guard unregistering a device's [`StorageAccounting`] backend when dropped (unless
+/// superseded by a newer [`register`] call on the same device).
+pub struct AccountingGuard {
     device: DeviceId,
     token: u64,
 }
 
-impl Drop for RegistrationGuard {
+impl Drop for AccountingGuard {
     fn drop(&mut self) {
         let entry = entry_for(self.device);
-        {
-            let mut budget = lock(&entry.budget);
-            if budget.token == self.token {
-                budget.hook = None;
-            }
-        }
-        {
-            let mut wh = lock(&entry.window_hook);
-            if wh.token == self.token {
-                wh.hook = None;
-            }
+        let mut accounting = lock(&entry.accounting);
+        if accounting.token == self.token {
+            accounting.backend = None;
         }
     }
 }
 
-/// Registers the Storage Server budget callback and window hook for `device`.
+/// Registers the [`StorageAccounting`] backend for `device`.
 ///
 /// If any private allocations or reservations already exist on `device` before registration,
-/// `budget` is invoked immediately with the current cumulative total so the ledger starts exact.
-pub fn register(
-    device: DeviceId,
-    budget: Option<BudgetFn>,
-    window_hook: Option<Arc<dyn WindowHook>>,
-) -> Result<RegistrationGuard> {
+/// [`StorageAccounting::charge`] is invoked immediately with the current cumulative total so the
+/// ledger starts exact.
+pub fn register(device: DeviceId, backend: Arc<dyn StorageAccounting>) -> Result<AccountingGuard> {
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let entry = entry_for(device);
-    {
-        let mut state = lock(&entry.budget);
-        if let Some(ref hook) = budget
-            && state.total_bytes > 0
-        {
-            hook(state.total_bytes)?;
-        }
-        state.token = token;
-        state.hook = budget;
+    let mut state = lock(&entry.accounting);
+    if state.total_bytes > 0 {
+        backend.charge(device, state.total_bytes)?;
     }
-    {
-        let mut wh = lock(&entry.window_hook);
-        wh.token = token;
-        wh.hook = window_hook;
-    }
-    Ok(RegistrationGuard { device, token })
+    state.token = token;
+    state.backend = Some(backend);
+    Ok(AccountingGuard { device, token })
 }
 
 /// Acquires the process-local exclusive device window lock for `device` (without contacting the
@@ -332,7 +290,7 @@ fn static_window_mutex(device: DeviceId) -> &'static Mutex<()> {
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live
 /// `PrivateReservation(NvmlPresence::Counted)` guards. Subtracted alongside
-/// [`crate::created_bytes`] and graph pools when computing `Item::Process` from NVML.
+/// [`crate::created_bytes`] and graph pools when computing [`StorageTag::Process`] from NVML.
 pub fn nvml_counted_bytes(device: DeviceId) -> u64 {
     entry_for(device).nvml_counted_bytes.load(Ordering::Acquire)
 }
@@ -340,11 +298,11 @@ pub fn nvml_counted_bytes(device: DeviceId) -> u64 {
 /// Exact cumulative private bytes currently booked in `device`'s budget (sum of all live
 /// `PrivateRegion` segments and [`PrivateReservation`] guards).
 pub fn reserved_bytes(device: DeviceId) -> u64 {
-    lock(&entry_for(device).budget).total_bytes
+    lock(&entry_for(device).accounting).total_bytes
 }
 
-/// RAII reservation of `bytes` in `device`'s cumulative private budget (`Item::Private` or
-/// `Item::Shadow`).
+/// RAII reservation of `bytes` in `device`'s cumulative private budget (`StorageTag::Private` or
+/// `StorageTag::Sanitizer`).
 ///
 /// Created via [`reserve`] **before** calling `cuMemCreate`, activated via
 /// [`Self::mark_nvml_live`] once physical pages are created, and dropped **after** `cuMemRelease`
@@ -399,10 +357,10 @@ impl Drop for PrivateReservation {
         if crate::reclaim::discarding() {
             return;
         }
-        let mut state = lock(&entry.budget);
+        let mut state = lock(&entry.accounting);
         state.total_bytes = state.total_bytes.saturating_sub(self.bytes);
-        if let Some(ref hook) = state.hook {
-            let _ = hook(state.total_bytes);
+        if let Some(ref backend) = state.backend {
+            let _ = backend.charge(self.device, state.total_bytes);
         }
     }
 }
@@ -422,13 +380,13 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
         });
     }
     let entry = entry_for(device);
-    let mut state = lock(&entry.budget);
+    let mut state = lock(&entry.accounting);
     let next = state
         .total_bytes
         .checked_add(bytes)
         .ok_or_else(|| Error::invalid("private device budget overflow"))?;
-    if let Some(ref hook) = state.hook {
-        hook(next)?;
+    if let Some(ref backend) = state.backend {
+        backend.charge(device, next)?;
     }
     state.total_bytes = next;
     Ok(PrivateReservation {
@@ -677,17 +635,17 @@ fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
 }
 
 /// Exclusive per-GPU measurement window serializing driver-internal allocations inside this process
-/// and across processes via [`WindowHook`].
+/// and across processes via [`StorageAccounting`].
 ///
 /// Dropping without calling [`Self::settle`] or [`Self::settle_total`] still flushes deferred
-/// releases, re-measures NVML, and invokes [`WindowHook::end`] so the Storage Server's cross-process
-/// window is never leaked on early error returns.
+/// releases, re-measures NVML, and invokes [`StorageAccounting::end_window`] so the Storage
+/// Server's cross-process window is never leaked on early error returns.
 pub struct MeasuredWindow {
     device: DeviceId,
-    item: WindowItem,
+    tag: StorageTag,
     prior_bytes: u64,
     before_driver: Option<u64>,
-    hook: Option<Arc<dyn WindowHook>>,
+    backend: Option<Arc<dyn StorageAccounting>>,
     settled: bool,
     // Keep the local device lock held for the full window lifetime.
     _local: LocalWindowGuard,
@@ -696,11 +654,11 @@ pub struct MeasuredWindow {
 impl MeasuredWindow {
     /// Enters the exclusive measurement window for `device`, flushing deferred releases before
     /// recording the pre-operation NVML baseline.
-    pub fn enter(device: DeviceId, item: WindowItem, prior_bytes: u64) -> Result<Self> {
+    pub fn enter(device: DeviceId, tag: StorageTag, prior_bytes: u64) -> Result<Self> {
         let local = lock_device_window(device);
-        let hook = lock(&entry_for(device).window_hook).hook.clone();
-        if let Some(ref hook) = hook {
-            hook.begin(device)?;
+        let backend = lock(&entry_for(device).accounting).backend.clone();
+        if let Some(ref backend) = backend {
+            backend.begin_window(device)?;
         }
         let entry = entry_for(device);
         entry.active_windows.fetch_add(1, Ordering::AcqRel);
@@ -713,17 +671,17 @@ impl MeasuredWindow {
         match before {
             Ok(before_driver) => Ok(Self {
                 device,
-                item,
+                tag,
                 prior_bytes,
                 before_driver,
-                hook,
+                backend,
                 settled: false,
                 _local: local,
             }),
             Err(err) => {
                 entry.active_windows.fetch_sub(1, Ordering::AcqRel);
-                if let Some(ref hook) = hook {
-                    let _ = hook.end(device, item, prior_bytes);
+                if let Some(ref backend) = backend {
+                    let _ = backend.end_window(device, tag, prior_bytes);
                 }
                 entry.drain_pending_unmaps();
                 Err(err)
@@ -732,7 +690,7 @@ impl MeasuredWindow {
     }
 
     /// Flushes deferred releases, re-measures NVML, settles `prior_bytes + measured_delta` via
-    /// [`WindowHook::end`], exits the window, and returns `(new_bytes, signed_delta)`.
+    /// [`StorageAccounting::end_window`], exits the window, and returns `(new_bytes, signed_delta)`.
     pub fn settle(mut self) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
         let after_driver = sample_driver_bytes(self.device)?;
@@ -744,8 +702,8 @@ impl MeasuredWindow {
         };
         let new_bytes = self.prior_bytes.saturating_add_signed(delta);
         self.settled = true;
-        let result = if let Some(ref hook) = self.hook {
-            hook.end(self.device, self.item, new_bytes)
+        let result = if let Some(ref backend) = self.backend {
+            backend.end_window(self.device, self.tag, new_bytes)
         } else {
             Ok(())
         };
@@ -753,13 +711,13 @@ impl MeasuredWindow {
         result.map(|()| (new_bytes, delta))
     }
 
-    /// Settles an explicit caller-measured `total_bytes` via [`WindowHook::end`] and exits the
-    /// window cleanly.
+    /// Settles an explicit caller-measured `total_bytes` via [`StorageAccounting::end_window`] and
+    /// exits the window cleanly.
     pub fn settle_total(mut self, total_bytes: u64) -> Result<()> {
         let _ = crate::reclaim::flush();
         self.settled = true;
-        let result = if let Some(ref hook) = self.hook {
-            hook.end(self.device, self.item, total_bytes)
+        let result = if let Some(ref backend) = self.backend {
+            backend.end_window(self.device, self.tag, total_bytes)
         } else {
             Ok(())
         };
@@ -791,20 +749,21 @@ impl Drop for MeasuredWindow {
             }
             _ => self.prior_bytes,
         };
-        if let Some(ref hook) = self.hook {
-            let _ = hook.end(self.device, self.item, adjusted);
+        if let Some(ref backend) = self.backend {
+            let _ = backend.end_window(self.device, self.tag, adjusted);
         }
         self.finish_local();
     }
 }
 
 /// Runs `op` inside a per-GPU [`MeasuredWindow`], settling the exact measured delta on success
-/// into `*item_bytes`. If `op` fails with CUDA OOM and a [`WindowHook`] is registered, exits the
-/// window, calls [`WindowHook::request_reclaim`] with doubling segment sizes starting from
-/// `initial_reclaim_bytes`, flushes deferred frees, and retries until space is freed or exhausted.
+/// into `*item_bytes`. If `op` fails with CUDA OOM and a [`StorageAccounting`] backend is
+/// registered, exits the window, calls [`StorageAccounting::reclaim`] with doubling segment sizes
+/// starting from `initial_reclaim_bytes`, flushes deferred frees, and retries until space is freed
+/// or exhausted.
 pub fn run_measured_with_oom_retry<T, F>(
     device: DeviceId,
-    item: WindowItem,
+    tag: StorageTag,
     item_bytes: &mut u64,
     initial_reclaim_bytes: u64,
     mut op: F,
@@ -814,7 +773,7 @@ where
 {
     let mut reclaim_bytes = initial_reclaim_bytes.max(1);
     for attempt in 0..MAX_OOM_ATTEMPTS {
-        let window = MeasuredWindow::enter(device, item, *item_bytes)?;
+        let window = MeasuredWindow::enter(device, tag, *item_bytes)?;
         match op() {
             Ok(value) => {
                 let (settled, _delta) = window.settle()?;
@@ -823,13 +782,13 @@ where
             }
             Err(err) if err.is_out_of_memory() && attempt + 1 < MAX_OOM_ATTEMPTS => {
                 // Drop `window` first so the Storage Server window closes and predecessors can
-                // reclaim before we call `request_reclaim`.
+                // reclaim before we call `reclaim`.
                 drop(window);
-                let hook = lock(&entry_for(device).window_hook).hook.clone();
-                let Some(hook) = hook else {
+                let backend = lock(&entry_for(device).accounting).backend.clone();
+                let Some(backend) = backend else {
                     return Err(err);
                 };
-                if !hook.request_reclaim(device, reclaim_bytes)? {
+                if !backend.reclaim(device, reclaim_bytes)? {
                     return Err(err);
                 }
                 let _ = crate::reclaim::flush();
@@ -844,9 +803,9 @@ where
     unreachable!("MAX_OOM_ATTEMPTS > 0")
 }
 
-/// Whether `device` currently has a registered Storage Server [`WindowHook`].
-pub fn has_window_hook(device: DeviceId) -> bool {
-    lock(&entry_for(device).window_hook).hook.is_some()
+/// Whether `device` currently has a registered [`StorageAccounting`] backend.
+pub fn has_accounting(device: DeviceId) -> bool {
+    lock(&entry_for(device).accounting).backend.is_some()
 }
 
 #[cfg(test)]
@@ -881,24 +840,65 @@ mod tests {
         assert!(fl.is_empty());
     }
 
+    struct MockAccounting {
+        limit: AtomicU64,
+        charges: Mutex<Vec<u64>>,
+        events: Mutex<Vec<String>>,
+        reclaim_responses: Mutex<Vec<bool>>,
+    }
+
+    impl MockAccounting {
+        fn new(limit: u64, reclaim_responses: Vec<bool>) -> Self {
+            Self {
+                limit: AtomicU64::new(limit),
+                charges: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
+                reclaim_responses: Mutex::new(reclaim_responses),
+            }
+        }
+    }
+
+    impl StorageAccounting for MockAccounting {
+        fn charge(&self, _device: DeviceId, total_bytes: u64) -> Result<()> {
+            self.charges.lock().unwrap().push(total_bytes);
+            if total_bytes > self.limit.load(Ordering::Acquire) {
+                return Err(Error::invalid("quota exceeded"));
+            }
+            Ok(())
+        }
+
+        fn begin_window(&self, _device: DeviceId) -> Result<()> {
+            self.events.lock().unwrap().push("begin".to_owned());
+            Ok(())
+        }
+
+        fn end_window(&self, _device: DeviceId, tag: StorageTag, bytes: u64) -> Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("end:{tag:?}:{bytes}"));
+            Ok(())
+        }
+
+        fn reclaim(&self, _device: DeviceId, bytes: u64) -> Result<bool> {
+            self.events.lock().unwrap().push(format!("reclaim:{bytes}"));
+            let mut responses = self.reclaim_responses.lock().unwrap();
+            Ok(if responses.is_empty() {
+                false
+            } else {
+                responses.remove(0)
+            })
+        }
+    }
+
     #[test]
     fn private_reservation_prebooks_rolls_back_on_refusal_and_lowers_on_drop() {
         // Use a synthetic high device ordinal unused by real GPUs so tests stay isolated.
         let dev = DeviceId(9_001);
-        let calls: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
-        let limit = Arc::new(AtomicU64::new(4096));
+        let backend = Arc::new(MockAccounting::new(4096, Vec::new()));
 
-        let calls_hook = Arc::clone(&calls);
-        let limit_hook = Arc::clone(&limit);
-        let budget: BudgetFn = Arc::new(move |total| {
-            calls_hook.lock().unwrap().push(total);
-            if total > limit_hook.load(Ordering::Acquire) {
-                return Err(Error::invalid("quota exceeded"));
-            }
-            Ok(())
-        });
-
-        let _reg = register(dev, Some(budget), None).unwrap();
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+        assert!(has_accounting(dev));
         assert_eq!(reserved_bytes(dev), 0);
         assert_eq!(nvml_counted_bytes(dev), 0);
 
@@ -924,52 +924,22 @@ mod tests {
 
         drop(r2);
         assert_eq!(reserved_bytes(dev), 0);
-        assert_eq!(*calls.lock().unwrap(), vec![2048, 3072, 5120, 1024, 0]);
-    }
-
-    struct RecordingWindowHook {
-        events: Mutex<Vec<String>>,
-        reclaim_responses: Mutex<Vec<bool>>,
-    }
-
-    impl WindowHook for RecordingWindowHook {
-        fn begin(&self, _device: DeviceId) -> Result<()> {
-            self.events.lock().unwrap().push("begin".to_owned());
-            Ok(())
-        }
-
-        fn end(&self, _device: DeviceId, item: WindowItem, bytes: u64) -> Result<()> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("end:{item:?}:{bytes}"));
-            Ok(())
-        }
-
-        fn request_reclaim(&self, _device: DeviceId, bytes: u64) -> Result<bool> {
-            self.events.lock().unwrap().push(format!("reclaim:{bytes}"));
-            let mut responses = self.reclaim_responses.lock().unwrap();
-            Ok(if responses.is_empty() {
-                false
-            } else {
-                responses.remove(0)
-            })
-        }
+        assert_eq!(
+            *backend.charges.lock().unwrap(),
+            vec![2048, 3072, 5120, 1024, 0]
+        );
     }
 
     #[test]
     fn measured_window_exits_on_oom_doubles_reclaim_and_retries() {
         let dev = DeviceId(9_002);
-        let hook = Arc::new(RecordingWindowHook {
-            events: Mutex::new(Vec::new()),
-            reclaim_responses: Mutex::new(vec![true, true]),
-        });
-        let _reg = register(dev, None, Some(Arc::clone(&hook) as Arc<dyn WindowHook>)).unwrap();
+        let backend = Arc::new(MockAccounting::new(u64::MAX, vec![true, true]));
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
 
         let attempts = AtomicUsize::new(0);
         let mut item_bytes = 500_u64;
         let out =
-            run_measured_with_oom_retry(dev, WindowItem::Process, &mut item_bytes, 1024, || {
+            run_measured_with_oom_retry(dev, StorageTag::Process, &mut item_bytes, 1024, || {
                 let n = attempts.fetch_add(1, Ordering::AcqRel);
                 if n < 2 {
                     Err(Error::Driver {
@@ -987,7 +957,7 @@ mod tests {
         assert_eq!(out, 42);
         assert_eq!(item_bytes, 500);
         assert_eq!(
-            *hook.events.lock().unwrap(),
+            *backend.events.lock().unwrap(),
             vec![
                 "begin",
                 "end:Process:500",

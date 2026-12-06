@@ -22,7 +22,7 @@
 //!
 //! Every pool maps through one `platform::Allocator`, which states each pool's mapped bytes to
 //! its `platform::Budget` before it maps. The budget here reserves the sum with the Storage
-//! Server as the rank's [`Item::GraphPool`] in the GPU's quota, so a mapping the quota cannot
+//! Server as the rank's [`StorageTag::GraphPool`] in the GPU's quota, so a mapping the quota cannot
 //! hold is refused before any storage is created, and the epochs that share the GPU see what
 //! the rank maps.
 //!
@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 
 use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, Lease, Lender, PoolKind, Quiet};
 use proto::request::wire::{DeviceMemory, PoolMemory};
-use storage::Item;
+use storage::StorageTag;
 
 use crate::error::{Error, Result};
 use crate::memory::client::{StorageClient, quota_limit};
@@ -106,7 +106,12 @@ impl Budget for Reservation {
         let sum = stated.iter().sum();
         let limit = self.usage.limit.load(Ordering::Acquire);
         self.client
-            .reserve(device, self.total, limit, vec![(Item::GraphPool, sum)])
+            .reserve(
+                device,
+                self.total,
+                limit,
+                vec![(StorageTag::GraphPool, sum)],
+            )
             .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
 
         for (published, bytes) in self.usage.mapped.iter().zip(stated) {

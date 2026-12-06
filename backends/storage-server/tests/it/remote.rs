@@ -485,18 +485,18 @@ mod device {
             vec![tensor(key(1), "weights", 0, 0, Sharing::Private)],
             &[(record(gpu, granularity), &pattern(granularity, 7))],
         );
-        // The Transfer Server's reservation of `item` in the deployment's quota of the GPU.
-        let reserved = |head: &mut Client, item: ::storage::Item| -> u64 {
+        // The Transfer Server's reservation of `tag` in the deployment's quota of the GPU.
+        let reserved = |head: &mut Client, tag: ::storage::StorageTag| -> u64 {
             head.usage(vec![uuid])
                 .unwrap()
                 .quotas
                 .iter()
                 .flat_map(|quota| &quota.reservations)
-                .filter(|entry| entry.item == item && entry.scope.is_none())
+                .filter(|entry| entry.tag == tag && entry.scope.is_none())
                 .map(|entry| entry.bytes)
                 .sum()
         };
-        assert_eq!(reserved(&mut head, ::storage::Item::Staging), 0);
+        assert_eq!(reserved(&mut head, ::storage::StorageTag::Staging), 0);
 
         let endpoint = endpoint(&host.socket);
         let mut peer = Client::connect_peer(&endpoint, "model", &PEER_SECRET).unwrap();
@@ -514,14 +514,14 @@ mod device {
             .unwrap();
         // The staging's first chunk takes a quarter of the bytes a peer's live exposures take
         // at most, whatever the exposure's own length.
-        let staged = reserved(&mut head, ::storage::Item::Staging);
+        let staged = reserved(&mut head, ::storage::StorageTag::Staging);
         assert!(
             staged >= ::storage::protocol::STAGING_BYTES / 4,
             "the quota reserves {staged} bytes of the peer's staging"
         );
-        assert!(reserved(&mut head, ::storage::Item::TransferContext) > 0);
+        assert!(reserved(&mut head, ::storage::StorageTag::TransferContext) > 0);
         peer.unexpose(exposure, false).unwrap();
-        assert_eq!(reserved(&mut head, ::storage::Item::Staging), staged);
+        assert_eq!(reserved(&mut head, ::storage::StorageTag::Staging), staged);
 
         // Once the peer's connection ends, its staging is released and its reservation ends,
         // and the context's once its session's idle grace passed.
@@ -529,8 +529,8 @@ mod device {
         let deadline = Instant::now()
             + storage_server::transfer::IDLE_GRACE
             + std::time::Duration::from_secs(30);
-        while reserved(&mut head, ::storage::Item::Staging) > 0
-            || reserved(&mut head, ::storage::Item::TransferContext) > 0
+        while reserved(&mut head, ::storage::StorageTag::Staging) > 0
+            || reserved(&mut head, ::storage::StorageTag::TransferContext) > 0
         {
             assert!(
                 Instant::now() < deadline,

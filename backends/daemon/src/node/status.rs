@@ -347,7 +347,7 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
         let mut reserved: BTreeMap<Labels, u64> = BTreeMap::new();
         for reservation in &quota.reservations {
             let mut labels = gpu.clone();
-            labels.insert("item".to_owned(), name_of(&reservation.item));
+            labels.insert("item".to_owned(), name_of(&reservation.tag));
             labels.insert(
                 "scope".to_owned(),
                 reservation
@@ -571,10 +571,10 @@ mod tests {
 
     #[test]
     fn a_storage_report_becomes_gauges() {
-        use storage::protocol::{HostStorage, Item, Quota, Reservation};
+        use storage::protocol::{HostStorage, Quota, Reservation, StorageTag};
 
         let reservation = |epochs: Vec<u64>, bytes| Reservation {
-            item: Item::Weights,
+            tag: StorageTag::Weights,
             scope: None,
             epochs,
             segment: None,
@@ -597,7 +597,7 @@ mod tests {
                     reservation(vec![1, 2], 5),
                     reservation(vec![2], 7),
                     Reservation {
-                        item: Item::Process,
+                        tag: StorageTag::Process,
                         scope: Some(worker.clone()),
                         epochs: vec![2],
                         segment: None,
