@@ -49,6 +49,7 @@ mod context;
 pub mod cupti;
 mod device;
 mod driver;
+pub mod driver_gate;
 mod error;
 mod graph;
 pub mod host;

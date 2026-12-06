@@ -1089,3 +1089,169 @@ fn takeover_disambiguates_multiple_alignments_for_the_same_page_bytes() {
     let next = second_base.run(|| second.allocate(&[wide_demand(3), wide_demand(4)]));
     assert_eq!(next, [Some(2 * WIDE_SLOT), Some(3 * WIDE_SLOT)]);
 }
+
+/// Lowering an arena's bound (`arena.bytes`) below live pages causes periodic `migrate(&[])` to
+/// evacuate movable pages extending past `limit_bytes` strictly below `end`, skipping fixed pages
+/// and pages inside a straddling cell that already lie within `limit_bytes`.
+#[test]
+fn evacuate_tail_moves_pages_past_shrunk_bound_below_end() {
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, 512 * KIB)];
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * CELL,
+        pages: pages.clone(),
+    });
+    let mut slabs = Slabs::new(64);
+
+    // Fill 4 cells of CHECKPOINT (4 pages per 62 MiB cell = 16 pages total), then free cell 0
+    // so room exists below the shrunk bound.
+    let state_demand = |request| Demand {
+        align: 512 * KIB,
+        ..demand(request, 2, CHECKPOINT, 64)
+    };
+    let placed: Vec<Page> = base
+        .run(|| slabs.allocate(&(1..=16).map(state_demand).collect::<Vec<_>>()))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("fits in 4 cells"),
+            bytes: CHECKPOINT,
+        })
+        .collect();
+    base.run(|| slabs.deallocate(&placed[0..4]));
+
+    // Fix one page in cell 3 (placed[14]) to verify fixed pages are left untouched.
+    base.run(|| slabs.fix(&[placed[14]], true));
+
+    // Shrink the bound into the middle of cell 2: first 2 slots of cell 2 lie `<= limit_bytes`,
+    // last 2 slots of cell 2 and all of cell 3 lie `> limit_bytes`.
+    let limit_bytes = 2 * CELL + 2 * 16_252_928;
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: limit_bytes,
+        pages,
+    });
+
+    // Periodic empty `migrate(&[])` evacuates movable pages past `limit_bytes` (highest cells
+    // first, respecting `COMPACTION_CELLS` per call) into cell 0 (`< limit_bytes`).
+    let mut all_moves = Vec::new();
+    for _ in 0..4 {
+        let moves = base.run(|| slabs.migrate(&[]));
+        if moves.is_empty() {
+            break;
+        }
+        for mv in &moves {
+            assert!(
+                mv.page.end() > limit_bytes,
+                "only pages extending past limit_bytes may be evacuated: {mv:?}"
+            );
+            assert_ne!(mv.page, placed[14], "fixed page must not be evacuated");
+            let Location::Page(dst) = mv.to else {
+                panic!("expected in-arena destination, got {:?}", mv.to);
+            };
+            assert!(
+                dst.end() <= limit_bytes,
+                "destination must lie strictly within limit_bytes: {dst:?} > {limit_bytes}"
+            );
+        }
+        let freed: Vec<Page> = moves.iter().map(|mv| mv.page).collect();
+        all_moves.extend(moves);
+        base.run(|| slabs.deallocate(&freed));
+    }
+
+    // Cell 3 had 3 movable pages (placed[12], [13], [15]); cell 2 had 2 pages past `limit_bytes`
+    // (placed[10], [11]); cell 0 held 4 vacant slots, so 4 movable tail pages relocated into cell 0
+    // (and neither fixed placed[14] nor below-limit placed[8..10] moved).
+    assert_eq!(all_moves.len(), 4);
+    assert!(
+        all_moves
+            .iter()
+            .all(|mv| mv.page != placed[8] && mv.page != placed[9])
+    );
+}
+
+/// Tail-evacuation moves out of runs past a shrunk bound (`head + span > end`) must not inflate
+/// `Mirror::closing` (`vacancy().closing` / `room().after_moves`), and resizing back across an
+/// in-flight closing run keeps `closing` exact through completion.
+#[test]
+fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, 512 * KIB)];
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 3 * CELL,
+        pages: pages.clone(),
+    });
+    let mut slabs = Slabs::new(64);
+
+    let state_demand = |request| Demand {
+        align: 512 * KIB,
+        ..demand(request, 2, CHECKPOINT, 64)
+    };
+    let placed: Vec<Page> = base
+        .run(|| slabs.allocate(&(1..=12).map(state_demand).collect::<Vec<_>>()))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("fits in 3 cells"),
+            bytes: CHECKPOINT,
+        })
+        .collect();
+    // Free cell 0 so cell 2's tail pages can evacuate into cell 0; cell 1 stays full.
+    base.run(|| slabs.deallocate(&placed[0..4]));
+
+    // Lower bound to 2 cells: cell 2 lies past `end`.
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 2 * CELL,
+        pages: pages.clone(),
+    });
+    let moves = base.run(|| slabs.migrate(&[]));
+    assert_eq!(moves.len(), 4);
+
+    // While cell 2 is closing past `end`, `closing` within `0..end` must stay 0 so `room()`
+    // reports no phantom capacity for another page size (`KV`).
+    let vac = base.run(|| slabs.vacancy(&[(0, KV, 128 * KIB)]));
+    assert_eq!(vac[0].closing, 0);
+    let fits = base.run(|| {
+        slabs.room(&[Room {
+            arena: 0,
+            bytes: KV,
+            align: 128 * KIB,
+            enough: 8,
+        }])
+    });
+    assert_eq!(fits[0].now, 0);
+    assert_eq!(fits[0].after_moves, 0);
+
+    // Growing back to 3 cells brings the still-closing cell 2 inside `0..end` on the next
+    // mirror sync (`room`), so `closing` becomes 1, then returns cleanly to 0 when the evacuated
+    // sources are deallocated.
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 3 * CELL,
+        pages,
+    });
+    let fits_grown = base.run(|| {
+        slabs.room(&[Room {
+            arena: 0,
+            bytes: KV,
+            align: 128 * KIB,
+            enough: 8,
+        }])
+    });
+    assert!(fits_grown[0].after_moves > fits_grown[0].now);
+    let vac_grown = base.run(|| slabs.vacancy(&[(0, KV, 128 * KIB)]));
+    assert_eq!(vac_grown[0].closing, 1);
+
+    let freed: Vec<Page> = moves.iter().map(|mv| mv.page).collect();
+    base.run(|| slabs.deallocate(&freed));
+    let vac_done = base.run(|| slabs.vacancy(&[(0, KV, 128 * KIB)]));
+    assert_eq!(vac_done[0].closing, 0);
+}

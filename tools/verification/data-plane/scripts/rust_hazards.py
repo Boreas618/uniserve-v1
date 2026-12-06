@@ -116,6 +116,21 @@ DATA_PLANE_MODEL = rh.ModelSpec(
                 ),
             ),
         ),
+        rh.HazardSpec(
+            name="StaleCarriedAfterLease",
+            expected_prop=r"NoStaleCarryReuse",
+            mutations=(
+                rh.Mutation(
+                    "core/src/buffer_pool/pages.rs",
+                    "                            if "
+                    "(prev.0 != lessee.0 || prev.1 != lessee.1) "
+                    "&& self.sessions_find(prev.0).is_some() {",
+                    "                            if false && "
+                    "(prev.0 != lessee.0 || prev.1 != lessee.1) "
+                    "&& self.sessions_find(prev.0).is_some() {",
+                ),
+            ),
+        ),
     ),
 )
 

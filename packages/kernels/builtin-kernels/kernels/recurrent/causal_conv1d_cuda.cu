@@ -235,10 +235,12 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
         }
         if (checkpoint == start + i + 1) {
           const int64_t kept_page = checkpoint_pages_ptr[row];
-          elem_t* dst = state_ptr + page_elements(kept_page);
-          dst[0 * channels + ch] = from_f32(h0);
-          dst[1 * channels + ch] = from_f32(h1);
-          dst[2 * channels + ch] = from_f32(h2);
+          if (kept_page >= 0) {
+            elem_t* dst = state_ptr + page_elements(kept_page);
+            dst[0 * channels + ch] = from_f32(h0);
+            dst[1 * channels + ch] = from_f32(h1);
+            dst[2 * channels + ch] = from_f32(h2);
+          }
         }
       }
       const bool already_live =
@@ -274,10 +276,12 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
         }
         if (checkpoint == start + i + 1) {
           const int64_t kept_page = checkpoint_pages_ptr[row];
-          elem_t* dst = state_ptr + page_elements(kept_page);
-          dst[0 * channels + ch] = from_f32(h0);
-          dst[1 * channels + ch] = from_f32(h1);
-          dst[2 * channels + ch] = from_f32(h2);
+          if (kept_page >= 0) {
+            elem_t* dst = state_ptr + page_elements(kept_page);
+            dst[0 * channels + ch] = from_f32(h0);
+            dst[1 * channels + ch] = from_f32(h1);
+            dst[2 * channels + ch] = from_f32(h2);
+          }
         }
       }
 
@@ -331,8 +335,10 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
     }
     if (checkpoint == start + i + 1) {
       const int64_t kept_page = checkpoint_pages_ptr[row];
-      store_ring_state(
-          state_ptr + page_elements(kept_page), hist, head, channels, ch);
+      if (kept_page >= 0) {
+        store_ring_state(
+            state_ptr + page_elements(kept_page), hist, head, channels, ch);
+      }
     }
   }
 
@@ -492,15 +498,18 @@ extern "C" __global__ void causal_conv1d_prefill(
       const int32_t checkpoint = checkpoints_ptr[row];
       const bool keeps = (checkpoint > start) && (checkpoint <= end);
       if (keeps) {
-        elem_t kept_hist[kHistory];
+        const int64_t kept_page = checkpoint_pages_ptr[row];
+        if (kept_page >= 0) {
+          elem_t kept_hist[kHistory];
 #pragma unroll
-        for (int j = 0; j < kHistory; ++j) {
-          kept_hist[j] = input(first, start, held_at, checkpoint - start - kHistory + j);
-        }
-        const int64_t kept_at = page_elements(checkpoint_pages_ptr[row]);
+          for (int j = 0; j < kHistory; ++j) {
+            kept_hist[j] = input(first, start, held_at, checkpoint - start - kHistory + j);
+          }
+          const int64_t kept_at = page_elements(kept_page);
 #pragma unroll
-        for (int j = 0; j < kHistory; ++j) {
-          state_ptr[kept_at + static_cast<int64_t>(j) * channels + ch] = kept_hist[j];
+          for (int j = 0; j < kHistory; ++j) {
+            state_ptr[kept_at + static_cast<int64_t>(j) * channels + ch] = kept_hist[j];
+          }
         }
       }
 #pragma unroll

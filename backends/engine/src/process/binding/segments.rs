@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::memory::client::unit_runs;
+use crate::memory::division;
 use crate::memory::pool::info::SegmentReach;
 use crate::process::ranks::Place;
 
@@ -213,19 +214,27 @@ impl WeightBinding {
             .iter()
             .map(|rank| lock(rank))
             .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
-            .filter_map(|rank| {
-                let cache = lock(rank.cache.as_ref()?);
-                let placement = cache.placement()?;
-                let endpoint = placement.remote.clone()?;
-                let runs = unit_runs(cache.plane_runs());
-                let place = (
-                    placement.region.clone(),
-                    placement.memory.clone(),
-                    placement.part,
-                    runs,
-                    cache.unit_layout(),
-                );
-                Some((endpoint, place))
+            .flat_map(|rank| {
+                let Some(cache) = rank.cache.as_ref() else {
+                    return Vec::new();
+                };
+                let cache = lock(cache);
+                cache
+                    .placements()
+                    .iter()
+                    .filter_map(|&(subregion, ref placement)| {
+                        let endpoint = placement.remote.clone()?;
+                        let runs = unit_runs(cache.plane_runs_of(subregion));
+                        let place = (
+                            placement.region.clone(),
+                            placement.memory.clone(),
+                            placement.part,
+                            runs,
+                            cache.unit_layout_of(subregion),
+                        );
+                        Some((endpoint, place))
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -411,6 +420,103 @@ impl WeightBinding {
         }
     }
 
+    /// Zero-copy imports existing shared predecessor segments of device region `region` up to
+    /// segment `to` on every rank of `groups` (here and on peers) without allocating new physical
+    /// memory or zeroing live prefix-cache pages.
+    pub(crate) fn import_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        to: u32,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::ImportSegments {
+            groups: groups.to_vec(),
+            region,
+            to,
+        })?;
+        let here = self.import_of(Some(groups), region, to);
+        joined_tables(here, responses)
+    }
+
+    /// [`Self::import_segments`] on the ranks of `groups` in this process.
+    fn import_of(
+        &self,
+        groups: Option<&[GroupId]>,
+        region: u8,
+        to: u32,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if let Some(groups) = groups
+                && !rank.of(groups)
+            {
+                continue;
+            }
+            let _worker = rank.worker()?;
+            selected.push((
+                rank.cache.as_ref().map(Arc::clone),
+                Arc::clone(&rank.client),
+                self.kv_gauge(index),
+            ));
+        }
+
+        let mut tables = Vec::with_capacity(selected.len());
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|(cache, client, gauge)| {
+                    scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let Some(cache) = cache else {
+                            return Ok(None);
+                        };
+                        let restore = {
+                            let cache = lock(&cache);
+                            cache.prepare_wake(region, Some(to))?
+                        };
+                        if let Some(restore) = restore {
+                            let held = platform::reclaim::relaxed(|| restore.run_import(&*client))?;
+                            let table = {
+                                let mut cache = lock(&cache);
+                                let current = cache
+                                    .segment_table(region)
+                                    .map_or(0, |(table, _)| table.held);
+                                if held > current {
+                                    cache.commit_wake(region, held);
+                                }
+                                publish(gauge.as_deref(), &cache);
+                                crate::profiling::storage_remapped();
+                                segment_table(&cache, region)
+                            };
+                            place_units(&client, &cache)?;
+                            return Ok(table);
+                        }
+                        let cache = lock(&cache);
+                        Ok(segment_table(&cache, region))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment import thread panicked".into()))
+                });
+                match ended {
+                    Ok(table) => tables.push(table),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(tables),
+        }
+    }
+
     /// The segment table of device region `region` of every rank of the worker groups `groups`,
     /// the peers' included, as the rank holds it now, in rank order; none for a rank that keeps no
     /// cache or whose memory of the region is not split. What the head grants after a wake, which
@@ -551,90 +657,6 @@ impl WeightBinding {
         Ok(false)
     }
 
-    /// The room each GPU of the ranks that hold `regions` (each region's worker groups and
-    /// number), this process's then every peer's, must hold beside everything it reserves for the
-    /// process's warm process to fit beside the start's segments: one [`DeviceRoom`] per GPU whose
-    /// warm process passes the quota (`division::excess`), and none for a GPU whose quota holds
-    /// it. A start gives back none of its own segments once its graphs are instantiated; what it
-    /// lacks it asks for (`crate::process::epoch::settle_warm`).
-    ///
-    /// # Errors
-    ///
-    /// When NVML cannot state a rank's process, or a rank's quota or device cannot be read, here
-    /// or on a peer's host.
-    pub(crate) fn warm_rooms(&self, regions: &[(Vec<GroupId>, u8)]) -> Result<Vec<DeviceRoom>> {
-        let responses = self.ask_peers(None, || DataOperation::WarmRooms {
-            regions: regions.to_vec(),
-        })?;
-        let here = self.warm_rooms_here(regions);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::WarmRooms(rooms) => Ok(rooms),
-            other => Err(other),
-        });
-        let (mut rooms, peers) = both(here, peers)?;
-        rooms.extend(peers.into_iter().flatten());
-        Ok(rooms)
-    }
-
-    /// [`Self::warm_rooms`] of this process's ranks: the devices of the ranks that hold any of
-    /// `regions`. The process is measured once per device, as [`Self::warm_here`] measures it.
-    ///
-    /// # Errors
-    ///
-    /// When NVML cannot state a rank's process, or a rank's quota or device cannot be read.
-    pub(super) fn warm_rooms_here(
-        &self,
-        regions: &[(Vec<GroupId>, u8)],
-    ) -> Result<Vec<DeviceRoom>> {
-        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            if rank.cache.is_none() || !regions.iter().any(|(groups, _)| rank.of(groups)) {
-                continue;
-            }
-            devices
-                .entry(rank.device)
-                .or_insert_with(|| Arc::clone(&rank.client));
-        }
-        // The growth parts of the standing update rooms of each device's ranks, which the
-        // process's reservation holds beside what it measures (`Self::reserve_serving`): the
-        // room asked for is the room the reservation takes.
-        let mut growths: BTreeMap<DeviceId, u64> = BTreeMap::new();
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            *growths.entry(rank.device).or_default() += rank.growth_reserve.bytes();
-        }
-
-        let nvml = Nvml::init()?;
-        let pools = self.device_pools();
-        let mut rooms = Vec::new();
-        for (device, client) in devices {
-            let (graphs, unattributed) = pools.get(&device).cloned().unwrap_or_default();
-            // The warm process, its graphs instantiated, with its growth part: what it reserves.
-            let process = measure(&nvml, device, &graphs, unattributed)?
-                .saturating_add(growths.get(&device).copied().unwrap_or(0));
-            let (quota, _) = client.usage(device)?;
-            let lacking = division::excess(&quota, client.epoch(), process)?;
-            if lacking == 0 {
-                continue;
-            }
-
-            let free = device.memory_info()?.free;
-            let measured = Room::of(&quota, free, client.epoch());
-            tracing::info!(
-                device = device.0,
-                process,
-                lacking,
-                "the warm process passes the GPU's quota beside the start's segments"
-            );
-            rooms.push((
-                device.uuid()?.0,
-                room::wanted(measured.quota.min(measured.free), lacking),
-            ));
-        }
-        Ok(rooms)
-    }
-
     /// The room of the device of every rank of the worker groups `groups` whose memory of device
     /// region `region` is split, the peers' after this process's: its GPU's identity, its room,
     /// and the device bytes one unit of that memory takes, which a release of a unit gives back to
@@ -661,25 +683,6 @@ impl WeightBinding {
         let (mut rooms, peers) = both(here, peers)?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
-    }
-
-    /// Whether any rank of this binding (or any remote peer rank) runs on a GPU named in
-    /// `devices`.
-    ///
-    /// Returns `true` conservatively when this binding spans remote peers or when a local
-    /// device's UUID cannot be read, so a `MakeRoom` operation skips the serial operations
-    /// thread only when it is certain no rank touches any requested GPU.
-    pub(crate) fn touches_devices(&self, devices: &BTreeMap<[u8; 16], u64>) -> bool {
-        if !self.remotes.is_empty() {
-            return true;
-        }
-        self.ranks.iter().any(|rank| {
-            let rank = lock(rank);
-            match rank.device.uuid() {
-                Ok(uuid) => devices.contains_key(&uuid.0),
-                Err(_) => true,
-            }
-        })
     }
 
     /// [`Self::device_rooms`] of this process's ranks.
@@ -737,6 +740,258 @@ impl WeightBinding {
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
         Ok(tables)
     }
+
+    /// The cache layout and total arena bytes of the first local rank that holds a KV cache;
+    /// `None` for an engine of no rank (such as CPU-only control tests).
+    pub(crate) fn cache_layout(&self) -> Option<(Arc<crate::memory::pool::CacheLayout>, u64)> {
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if let Some(cache) = rank.cache.as_ref() {
+                let cache = lock(cache);
+                let layout = Arc::clone(cache.layout());
+                let bytes = u64::from(cache.units()).saturating_mul(
+                    cache
+                        .segment_table(cache.split_regions().first().copied().unwrap_or(0))
+                        .map_or(0, |(_, unit_bytes)| unit_bytes),
+                );
+                return Some((layout, bytes));
+            }
+        }
+        None
+    }
+
+    /// Maps temporary switch-time host region parts (`(class, region_name, part_bytes,
+    /// region_number)`) on every local rank and relays `attachments` + `entries` to peers so
+    /// switch-time host offload works across single-host and multi-host deployments alike.
+    pub(crate) fn attach_temporary_host_parts(
+        &self,
+        attachments: &[storage::runtime::HostAttachment],
+        entries: &[(u8, String, u64, u8)],
+    ) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::AttachHost {
+            attachments: attachments.to_vec(),
+            entries: entries.to_vec(),
+        })?;
+        let here = self.attach_temporary_host_parts_here(attachments, entries);
+        both(here, expect_unit(responses)).map(drop)
+    }
+
+    /// Local ranks' side of [`Self::attach_temporary_host_parts`]. Maps and pins every rank's
+    /// host parts in parallel WITHOUT holding `KvCacheMemory`'s mutex so live decode steps never
+    /// stall on Storage Server `HostPart` creation or `cuMemHostRegister`, then registers the new
+    /// host region numbers and copy part bits on each rank's [`BlockTables`] before returning.
+    pub(crate) fn attach_temporary_host_parts_here(
+        &self,
+        attachments: &[storage::runtime::HostAttachment],
+        entries: &[(u8, String, u64, u8)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut targets = Vec::with_capacity(self.ranks.len());
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            let Some(cache) = rank.cache.as_ref().map(Arc::clone) else {
+                continue;
+            };
+            let worker = rank.worker.upgrade();
+            let client = Arc::clone(&rank.client);
+            drop(rank);
+            let (info, part, placement) = {
+                let cache = lock(&cache);
+                let info = cache.temporary_host_attach_info();
+                let placement = cache.placement().cloned();
+                let part = placement.as_ref().map_or(0, |placement| placement.part);
+                (info, part, placement)
+            };
+            if let Some((device, needs_stream)) = info {
+                targets.push((device, client, cache, worker, part, placement, needs_stream));
+            }
+        }
+
+        let map_entries: Vec<(u8, String, u64, u8, Option<u32>)> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (class, name, part_bytes, region_number))| {
+                let active_units = attachments
+                    .get(idx)
+                    .map(|attach| attach.region.units)
+                    .filter(|&units| units > 0);
+                (
+                    *class,
+                    name.clone(),
+                    *part_bytes,
+                    *region_number,
+                    active_units,
+                )
+            })
+            .collect();
+        let host_parts = &self.host_parts;
+        let map_entries = &map_entries;
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .into_iter()
+                .map(
+                    |(device, client, cache, worker, part, placement, needs_stream)| {
+                        scope.spawn(move || -> Result<()> {
+                            let mapped = crate::memory::pool::HostTier::map_temporary(
+                                (host_parts, &client),
+                                device,
+                                map_entries,
+                                part,
+                            )
+                            .map_err(|error| {
+                                Error::Invariant(format!("attaching temporary host parts: {error}"))
+                            })?;
+                            let stream = if needs_stream {
+                                Some(platform::Stream::new(device).map_err(|error| {
+                                    Error::Invariant(format!(
+                                        "creating host copy stream for temporary host parts: \
+                                         {error}"
+                                    ))
+                                })?)
+                            } else {
+                                None
+                            };
+                            {
+                                let mut cache = lock(&cache);
+                                cache.install_temporary_host_parts(mapped, stream).map_err(
+                                    |error| {
+                                        Error::Invariant(format!(
+                                            "installing temporary host parts: {error}"
+                                        ))
+                                    },
+                                )?;
+                            }
+                            if let Some(worker) = worker {
+                                let group = worker.group();
+                                let host_name = placement
+                                    .as_ref()
+                                    .map(|p| p.memory.split('/').next().unwrap_or(""))
+                                    .unwrap_or("");
+                                let mut table_regions = Vec::with_capacity(entries.len());
+                                let mut table_parts = Vec::with_capacity(entries.len());
+                                for (idx, &(class, _, part_bytes, region_number)) in
+                                    entries.iter().enumerate()
+                                {
+                                    table_regions.push((region_number, part_bytes));
+                                    if let Some(attach) = attachments.get(idx)
+                                        && let Some((_, class_parts)) =
+                                            attach.parts.iter().find(|(g, _)| *g == group)
+                                        && let Some((_, ranks)) =
+                                            class_parts.iter().find(|(c, _)| *c == class)
+                                        && !ranks.is_empty()
+                                    {
+                                        let eff_part = if attach.region.unit_bytes
+                                            > attach.region.part_bytes
+                                        {
+                                            part
+                                        } else {
+                                            0
+                                        };
+                                        let mut ordered: Vec<(&str, u32)> = ranks
+                                            .iter()
+                                            .map(|(on, at)| (on.as_str(), *at))
+                                            .collect();
+                                        ordered.sort_unstable();
+                                        ordered.dedup();
+                                        let bit = ordered
+                                            .iter()
+                                            .position(|stated| *stated == (host_name, eff_part))
+                                            .and_then(|pos| u32::try_from(pos).ok());
+                                        table_parts.push((region_number, bit));
+                                    }
+                                }
+                                let sub = worker.attach_host_regions(table_regions, table_parts)?;
+                                match sub.wait() {
+                                    Status::Success(_) => {}
+                                    Status::Failed(fault) => return Err(Error::Shared(fault)),
+                                    Status::Cancelled => {
+                                        return Err(Error::State(
+                                            "the rank's worker closed before registering \
+                                             temporary host regions",
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(placement) = placement
+                                && placement.remote.is_none()
+                            {
+                                let host =
+                                    placement.memory.split('/').next().unwrap_or("").to_owned();
+                                for (_, name, _, _) in entries {
+                                    let _ = client.place(name, &host, part, &[], None);
+                                }
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::Invariant(
+                            "temporary host-part attach worker thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Detaches temporary switch-time host region parts named in `names` (or all temporary parts
+    /// when empty) on every local rank and peer, releasing pinned host memfd mappings.
+    pub(crate) fn detach_temporary_host_parts(&self, names: &[String]) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::DetachHost {
+            names: names.to_vec(),
+        })?;
+        let here = self.detach_temporary_host_parts_here(names);
+        both(here, expect_unit(responses)).map(drop)
+    }
+
+    /// Local ranks' side of [`Self::detach_temporary_host_parts`]. Synchronizes detachment through
+    /// each rank's worker (`BlockTables::detach_host_regions`) before releasing `HostPart`
+    /// mappings (`cuMemHostUnregister`) so no queued host copy can race with unregistration.
+    pub(crate) fn detach_temporary_host_parts_here(&self, names: &[String]) -> Result<()> {
+        let mut to_release = Vec::new();
+        for rank in &self.ranks {
+            let (cache, worker) = {
+                let rank = lock(rank);
+                (rank.cache.as_ref().map(Arc::clone), rank.worker.upgrade())
+            };
+            let Some(cache) = cache else {
+                continue;
+            };
+            let (part, detached, removed_names, dropped_parts) = {
+                let mut cache = lock(&cache);
+                let part = cache.placement().map_or(0, |placement| placement.part);
+                let (detached, removed_names, dropped_parts) =
+                    cache.detach_temporary_host_parts(names);
+                (part, detached, removed_names, dropped_parts)
+            };
+            if !detached.is_empty()
+                && let Some(worker) = worker
+                && let Ok(sub) = worker.detach_host_regions(detached)
+            {
+                let _ = sub.wait();
+            }
+            to_release.push((part, removed_names, dropped_parts));
+        }
+        for (part, removed_names, dropped_parts) in to_release {
+            for name in removed_names {
+                self.host_parts.remove(&name, part);
+            }
+            drop(dropped_parts);
+        }
+        Ok(())
+    }
 }
 
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
@@ -751,34 +1006,37 @@ impl WeightBinding {
 ///
 /// The server's refusal or the connection's failure.
 fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
-    let (placement, runs, layout) = {
+    let entries: Vec<_> = {
         let cache = lock(cache);
         // A peer's rank's units are stated by the scheduler node ([`WeightBinding::place_peers`]).
-        let Some(placement) = cache
-            .placement()
-            .filter(|placement| placement.remote.is_none())
-            .cloned()
-        else {
-            return Ok(());
-        };
-        (
-            placement,
-            unit_runs(cache.plane_runs()),
-            cache.unit_layout(),
-        )
+        cache
+            .placements()
+            .iter()
+            .filter(|(_, placement)| placement.remote.is_none())
+            .map(|&(subregion, ref placement)| {
+                (
+                    placement.clone(),
+                    unit_runs(cache.plane_runs_of(subregion)),
+                    cache.unit_layout_of(subregion),
+                )
+            })
+            .collect()
     };
-    client
-        .place(
-            &placement.region,
-            &placement.memory,
-            placement.part,
-            &runs,
-            layout,
-        )
-        .map_err(|error| {
-            Error::Invariant(format!(
-                "placing the units of region {} again: {error:#}",
-                placement.region
-            ))
-        })
+    for (placement, runs, layout) in entries {
+        client
+            .place(
+                &placement.region,
+                &placement.memory,
+                placement.part,
+                &runs,
+                layout,
+            )
+            .map_err(|error| {
+                Error::Invariant(format!(
+                    "placing the units of region {} again: {error:#}",
+                    placement.region
+                ))
+            })?;
+    }
+    Ok(())
 }

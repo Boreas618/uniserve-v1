@@ -61,6 +61,7 @@ pub use crate::storage::Class;
 pub use arena::ArenaState;
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
+pub use state::{TailReclaimEntry, TailReclaimPlan, reclaimable_tail_order, safe_reclaim_bound};
 
 use arena::Arenas;
 #[cfg(verus_keep_ghost)]
@@ -5577,6 +5578,12 @@ pub(crate) proof fn lemma_deferred_refs_reverse(
     };
 }
 
+/// Non-increasing region units across a transition that does not grow any region.
+pub(crate) open spec fn regions_units_le(pre: Seq<Region>, post: Seq<Region>) -> bool {
+    &&& post.len() == pre.len()
+    &&& forall|r: int| 0 <= r < pre.len() ==> post[r].units_spec() <= pre[r].units_spec()
+}
+
 /// The buffer pool of one deployment on one host.
 pub struct BufferPool {
     /// Arena of live blocks (`None` for freed slots).
@@ -5642,6 +5649,8 @@ pub struct BufferPool {
     /// dual-arena region so `(arena_rw, arena_ro)` share one physical budget and return
     /// exact original byte intervals on shrink or close.
     pub(crate) dual_borrowed: Vec<(u8, u8, u64, u64)>,
+    /// Units past `reserved` mapped by each open session `(client, region)` for device regions.
+    pub(crate) mapped: DenseMap<(ClientId, u8), u32>,
     /// Transient retry queue for committed blocks whose publish relocation to `arena_ro` found no
     /// room and waits for `arena_ro` to grow or free pages.
     pub(crate) unpublished: Vec<UnpublishedItem>,
@@ -5754,6 +5763,7 @@ impl BufferPool {
         &&& forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
         &&& self.placing.wf()
         &&& self.places.wf()
+        &&& self.mapped.wf()
         &&& self.asked.wf()
     }
 
@@ -5955,6 +5965,7 @@ impl BufferPool {
             places: DenseMap::new(),
             next_set: 0,
             dual_borrowed: Vec::new(),
+            mapped: DenseMap::new(),
             unpublished: Vec::new(),
             asked: FifoQueue::new(),
             ghost_held: Ghost(held_empty()),
@@ -7994,6 +8005,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
@@ -8193,6 +8205,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
@@ -8340,6 +8353,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                regions_units_le(old(self).regions@, self.regions@),
                 self.groups == old(self).groups,
                 self.owners == old(self).owners,
                 self.copies == old(self).copies,
@@ -8485,6 +8499,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                regions_units_le(old(self).regions@, self.regions@),
                 self.groups == old(self).groups,
                 self.owners == old(self).owners,
                 self.copies == old(self).copies,
@@ -8782,6 +8797,10 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            grown <= count,
+            (region as int) < old(self).regions@.len() ==>
+                final(self).regions@[region as int].units_spec() as int
+                    == old(self).regions@[region as int].units_spec() as int + grown as int,
             final(self).groups == old(self).groups,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==>
@@ -8878,6 +8897,9 @@ impl BufferPool {
             forall|b: int| 0 <= b < final(self).blocks@.len() ==>
                 final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some(),
             grown <= count,
+            (region as int) < old(self).regions@.len() ==>
+                final(self).regions@[region as int].units_spec() as int
+                    == old(self).regions@[region as int].units_spec() as int + grown as int,
     {
         let r_idx = region as usize;
         let p_idx = peer as usize;
@@ -8974,6 +8996,8 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.regions@[r_idx as int].units_spec() as int
+                    == old(self).regions@[r_idx as int].units_spec() as int + grown as int,
                 self.groups == old(self).groups,
                 self.blocks@ == old(self).blocks@,
                 (p_space as usize) < self.quota@.len(),
@@ -9146,6 +9170,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==>
@@ -9234,6 +9259,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
@@ -15000,12 +15026,20 @@ impl BufferPool {
                 ));
             };
         }
+        let caps_before = if self.session_has_lend(queue.0) {
+            self.snapshot_region_caps_for_peer(queue.0)
+        } else {
+            Vec::new()
+        };
         let found = match self.owners_remove(queue.0, owner) {
             Some(f) => f,
             None => return Err(Cause::Owner),
         };
         let blocks = self.disown_owner(found);
         self.retire(queue.0, blocks, after);
+        if caps_before.len() > 0 {
+            self.notify_cap_lifted(&caps_before);
+        }
         Ok(Some(Completion::Done))
     }
 
@@ -15292,6 +15326,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
     {
         let cidx = match self.cache_find(key) {
@@ -15608,11 +15643,15 @@ impl BufferPool {
                 },
             decreases keys@.len() - ki,
         {
-            // A page another queue pair's workers move is repointed in their tables alone: the
-            // pin stops short of that block, as at a key no device copy serves.
+            // A page another queue pair's workers move is repointed in their tables alone, and a
+            // block whose device pages extend past what `client` maps in a segmented device region
+            // cannot be addressed by `client`: the pin stops short of that block, as at a key no
+            // device copy serves.
             match self.usable(client, group, class, &keys[ki]) {
                 Some(bid) => {
-                    if self.moved_elsewhere(queue, bid) {
+                    if self.moved_elsewhere(queue, bid)
+                        || !self.block_within_client_mapped(client, bid)
+                    {
                         break;
                     }
                     blocks.push(bid);

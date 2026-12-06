@@ -20,11 +20,11 @@ use tensor::DType;
 
 use crate::memory::context::StateField;
 
-use super::files::{Files, concatenated, extents, holds, shard, staged};
 use super::backends::{
     CheckpointBackend, CheckpointHost, GraphBackend, RequestRecords, RequestStoreBackend,
     interface_access,
 };
+use super::files::{Files, concatenated, extents, holds, shard, staged};
 use super::{
     FIELD, PAGES, Paged, Record, code, contiguous_strides, declared_fields, dtype, opened_key,
     selected_key,
@@ -1143,8 +1143,7 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 }))
             }
             2 => {
-                let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) =
-                    hlse::abi::decode(input)?;
+                let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) = hlse::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
                     let handle =

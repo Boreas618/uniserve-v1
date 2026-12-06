@@ -184,6 +184,8 @@ pub(super) struct TransfersHandoff {
     task_ns: Option<u64>,
     timed: bool,
     contexts: Vec<ContextBytes>,
+    #[serde(default)]
+    granularities: Vec<([u8; 16], u64)>,
     measured: bool,
     exposures: exposures::ExposuresHandoff,
     totals: Vec<(String, Vec<TaskTotal>)>,
@@ -234,6 +236,9 @@ pub(super) struct Transfers {
     /// storage takes the context's room while the next Transfer Server starts. A Transfer
     /// Server's report ([`Request::Measured`]) restates it.
     contexts: Vec<ContextBytes>,
+    /// Exact CUDA VMM hardware allocation granularity (`cuMemGetAllocationGranularity`) per GPU,
+    /// reported by the Transfer Server at startup without creating a CUDA context.
+    granularities: BTreeMap<[u8; 16], u64>,
     /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
     measured: bool,
     /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
@@ -293,6 +298,11 @@ struct Total {
 }
 
 impl Transfers {
+    /// Whether any freed device storage releases are queued to be pushed to the Transfer Server.
+    pub(super) fn has_unsent_releases(&self) -> bool {
+        !self.unsent.is_empty()
+    }
+
     /// What the connected Transfer Server measured and the task cost the server timed, which an
     /// import's copy manifest plans by; a task of no timed cost counts nothing.
     pub(super) fn calibration(&self) -> super::sessions::Calibration<'_> {
@@ -332,6 +342,7 @@ impl Transfers {
             task_ns: None,
             timed: false,
             contexts,
+            granularities: BTreeMap::new(),
             measured: false,
             pending_pool_transfers: Vec::new(),
             exposures: Exposures::new(),
@@ -426,6 +437,11 @@ impl Transfers {
             task_ns: self.task_ns,
             timed: self.timed,
             contexts: self.contexts.clone(),
+            granularities: self
+                .granularities
+                .iter()
+                .map(|(&gpu, &gran)| (gpu, gran))
+                .collect(),
             measured: self.measured,
             exposures: self.exposures.hand_over(),
             totals: self
@@ -470,6 +486,7 @@ impl Transfers {
         transfers.task_ns = handoff.task_ns;
         transfers.timed = handoff.timed;
         transfers.contexts = handoff.contexts;
+        transfers.granularities = handoff.granularities.into_iter().collect();
         transfers.measured = handoff.measured;
         transfers.exposures = Exposures::take_over(handoff.exposures);
         for (deployment, totals) in handoff.totals {
@@ -507,6 +524,17 @@ struct Mapping {
 }
 
 impl Server {
+    /// Exact CUDA VMM allocation granularity (`cuMemGetAllocationGranularity`) reported by the
+    /// Transfer Server for `gpu`, or `1` before the Transfer Server has reported granularities.
+    pub(super) fn gpu_granularity(&self, gpu: [u8; 16]) -> u64 {
+        self.transfers
+            .granularities
+            .get(&gpu)
+            .copied()
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// The deployment of a head's or a worker's role.
     fn deployment_of(role: &Role) -> Option<&str> {
         match role {
@@ -635,6 +663,7 @@ impl Server {
                 platform,
                 pools,
                 rows,
+                granularities,
             } => {
                 self.transfers.measured = true;
                 // A later report adds links from other hosts as copies
@@ -703,6 +732,11 @@ impl Server {
                     match known.iter_mut().find(|entry| entry.gpu == context.gpu) {
                         Some(entry) => *entry = *context,
                         None => known.push(*context),
+                    }
+                }
+                for &(gpu, granularity) in granularities {
+                    if granularity > 0 {
+                        self.transfers.granularities.insert(gpu, granularity);
                     }
                 }
                 Ok(Handling::Response(Response::Noted, Vec::new()))

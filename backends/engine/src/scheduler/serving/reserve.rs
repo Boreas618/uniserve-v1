@@ -91,6 +91,11 @@ impl Places {
         self.0.is_empty()
     }
 
+    /// Total pages counted across all sizes.
+    pub(in crate::scheduler) fn total_pages(&self) -> u64 {
+        self.0.values().copied().fold(0u64, u64::saturating_add)
+    }
+
     /// Whether these places hold at least `need`'s pages of every size `need` counts.
     pub(in crate::scheduler) fn covers(&self, need: &Places) -> bool {
         need.0.iter().all(|(size, &pages)| self.get(size) >= pages)
@@ -288,6 +293,29 @@ impl Scheduler {
         let mut need = Places::default();
         for class in &classes {
             need.add_all(&class.places, class.demand);
+        }
+        // When an active `Message::Bound` (`reply.is_some()`) still has movable pages extending
+        // strictly past `bound_bytes`, include their exact per-size counts in `need` so the page
+        // reserve evicts only the exact shortfall of oldest LRU unheld blocks below `bound_bytes`
+        // required for periodic `migrate(&[])` (`Slabs::evacuate_tail`) to compact them below the
+        // bound without waiting for long-running requests to finish.
+        for (bound_arena, bound_bytes) in self.active_bounds() {
+            let tail_counts = self
+                .allocator
+                .tail_pages_past_bound(bound_arena, bound_bytes);
+            if tail_counts.is_empty() {
+                continue;
+            }
+            for (page_bytes, count) in tail_counts {
+                let target_size = classes
+                    .iter()
+                    .flat_map(|class| class.places.iter().map(|(&size, _)| size))
+                    .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
+                    .max_by_key(|&(_, _, align)| align);
+                if let Some(size) = target_size {
+                    need.add(size, count);
+                }
+            }
         }
         let Some((room, _)) = self.ask_room(&need) else {
             return;

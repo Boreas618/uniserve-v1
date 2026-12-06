@@ -722,7 +722,7 @@ fn derive_host(
         let rounds: Rounds = spans.iter().map(|(round, _)| *round).collect();
         let spans: Vec<Span> = spans.into_iter().map(|(_, span)| span).collect();
         store
-            .derive_within_room(
+            .derive_tensor(
                 "deriving the host's weights from another epoch's copies",
                 tensors.clone(),
                 (spans.clone(), rounds),

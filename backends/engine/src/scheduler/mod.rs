@@ -75,7 +75,8 @@ use queue::{ClassShape, Pair};
 use serving::{Bound, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 pub use types::{
-    Bounded, Ceilings, Clock, Error, Executor, GraphLimits, ModelCheckpoint, Output, ceilings,
+    Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor, GraphLimits, ModelCheckpoint, Output,
+    TailState, ceilings,
 };
 
 /// What reaches the scheduler's thread, on its one channel (vLLM's engine-core input queue).
@@ -189,6 +190,25 @@ pub enum Message {
     /// epoch update's target after its shadow sandbox passes and immediately before it reports
     /// `Parked`, so its holders hold the requests still running at the switch.
     Precopy(Sender<()>),
+    /// Inspects occupancy past `units` on device region `region` (by number) using the
+    /// authoritative unheld tail keys from `BufferPool::tail_unheld_blocks` so switch-time
+    /// reclaim can skip temporary host attachment and copies when the tail is already free.
+    InspectTail(u8, u32, Vec<storage::Key>, Sender<TailState>),
+    /// Stores to the host tier the **unheld** published cached blocks (`holder_count == 0`) named
+    /// by `BufferPool::tail_unheld_blocks` on device region `region` that have not yet been
+    /// offered, replying with [`DemotedUnheld`] once all issued stores finish.
+    DemoteUnheld(u8, Vec<storage::Key>, Sender<DemotedUnheld>),
+    /// Enables switch-time temporary host offload/load for the given context classes (without
+    /// enabling steady-state write-policy `offer()` when `host_tier = false`), and records the
+    /// calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
+    AttachHost(Vec<u8>, Option<u64>, Sender<()>),
+    /// Disables switch-time temporary host offload/load for the given context classes once a
+    /// switch completes, restoring steady-state `host_tier = false` behavior.
+    DetachHost(Vec<u8>, Sender<()>),
+    /// Cancels an active `Message::Bound` on the named region (or every region for `None`),
+    /// replying `Bounded::Ended` immediately so an active reclaim wait unblocks on
+    /// `Event::LiftReclaim`.
+    LiftBound(Option<u8>),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -262,6 +282,25 @@ struct Drain {
     retry_shrink: Vec<u32>,
     /// The arenas a give-back is resizing while requests still run ([`Scheduler::give_back`]).
     giving: Vec<u32>,
+    /// Arenas on which a lending drain already ran its one-shot unheld-cache eviction pass
+    /// (`Resize(arena, 0)`) while `lent` was non-empty so `BufferPool::evict_past` freed unheld
+    /// cached blocks without evicting lent blocks or emitting spurious `Kept` replies.
+    lent_evicted: HashSet<u32>,
+    /// Whether the lending drain already ran a tail-shrink pass for the current `lent` set;
+    /// cleared when `Completion::Returned` releases a lent owner.
+    lent_shrunk: bool,
+}
+
+/// Wire payload, arena byte needs, and latency timestamps of an active handoff import whose
+/// lifecycle state (`pending`, `submitted`, shortage-wait, priority order) is owned by
+/// [`hlse_core::serving::Serving`].
+pub(super) struct PendingImport {
+    pub(super) token: hlse_core::serving::Import,
+    pub(super) request: runtime::Request,
+    pub(super) began: Instant,
+    pub(super) submitted_at: Option<Instant>,
+    /// Exact byte needs per target arena (`group.regions(class)[0]`, never `joint_usage`).
+    pub(super) needs: HashMap<u32, u64>,
 }
 
 /// What the `Resized` of a `Resize` the scheduler submitted is owed to.
@@ -289,6 +328,16 @@ enum Listing {
     /// learns the blocks the pool holds there (`Catalogue`), having first forgotten, with
     /// `forget`, those it knows that the pool no longer holds ([`Scheduler::listed`]).
     Catalogue { forget: bool, asked: Instant },
+}
+
+/// In-flight `DemoteUnheld` offload tracking: replies with [`DemotedUnheld`] once all issued
+/// host-tier stores finish.
+struct DemoteUnheld {
+    reply: Sender<DemotedUnheld>,
+    pending: HashSet<storage::Key>,
+    blocks: u32,
+    bytes: u64,
+    by_class: Vec<u32>,
 }
 
 /// The scheduler state for one data-parallel rank.
@@ -358,15 +407,10 @@ pub struct Scheduler {
     migrations: HashMap<RequestId, (OwnerId, Event)>,
     /// The machine's `Lend` of each owner whose lend the pool has not answered: P/D's lender.
     lending: HashMap<OwnerId, hlse_core::serving::Lend>,
-    /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
-    /// borrower.
-    importing: HashMap<OwnerId, hlse_core::serving::Import>,
-    /// The request of each import in `importing`, by owner, with its group's index, the
-    /// positions `top` it fills, when the import began, and when the pool took it, if it did:
-    /// one not submitted waits for its group's arenas to hold its pages (an arena's growth
-    /// outstanding, a release), and one the pool answers short waits again
-    /// ([`Scheduler::submit_roomed_imports`]). The log of its landing measures from both.
-    import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, Instant, Option<Instant>)>,
+    /// Active handoff imports by borrower owner: holds the core's linear [`hlse_core::serving::Import`]
+    /// token, wire RPC payload, target-arena byte needs, and logging timestamps; scheduling order
+    /// and shortage-wait state are authoritative in [`Self::serving`].
+    importing: HashMap<OwnerId, PendingImport>,
     /// The holder owners of an epoch update's pre-copy, by the predecessor's `(session, owner)`
     /// each copies (`Message::Precopy`), until a continuation takes one or the scheduler resumes.
     holders: serving::Holders,
@@ -460,6 +504,8 @@ pub struct Scheduler {
     /// group's pin), and no room waits for them ([`Scheduler::returning`]). Each is asked again
     /// at the next completed batch or freed places, and before a drain's shrink to nothing
     /// ([`Scheduler::evict_kept`]), until the pool evicts it.
+    /// Keys the pool kept after an idle eviction retry, waiting for a completed batch or freed
+    /// places before asking again.
     aside: Vec<storage::Key>,
     /// The running requests a shortage named to give way while a step of theirs was in flight:
     /// each forms no further step, and is preempted once its steps in flight end
@@ -480,8 +526,18 @@ pub struct Scheduler {
     overwritten: Vec<u8>,
     /// The context classes the session gives a host tier: their blocks are stored to it.
     hosted: Vec<u8>,
+    /// Context classes temporarily attached to a switch-time host region when `host_tier = false`:
+    /// eligible for `DemoteUnheld` and `Load`, never for steady-state `offer()`.
+    switch_hosted: Vec<u8>,
+    /// Calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
+    host_link_bytes_per_second: Option<u64>,
     /// The keys the write policy offered to the host tier, each once ([`Scheduler::offer`]).
     offered: HashSet<storage::Key>,
+    /// Keys admitted into `Contexts.shared` after an immediate `Completion::Loaded` with no copy:
+    /// if a subsequent `Pin` discovers the device does not hold such a block, the host tier no
+    /// longer held it either, so `map_settled` forgets it from `Contexts.tier` instead of
+    /// demoting and livelocking.
+    unfilled_loaded: HashSet<storage::Key>,
     /// The machine's `Store`s not yet answered by the pool, by the digest key they copy.
     storing: HashMap<storage::Key, hlse_core::serving::Store>,
     /// Queued host-tier store keys waiting to be submitted in `copy_budget`-paced waves, grouped
@@ -533,6 +589,9 @@ pub struct Scheduler {
     /// A `Demote`'s reply and the keys it waits for: sent, with the blocks demoted, once every
     /// store it issued ended.
     demoting: Option<(Sender<u32>, HashSet<storage::Key>, u32)>,
+    /// A `DemoteUnheld`'s reply and pending keys: sent with `(demoted_blocks, demoted_bytes)`
+    /// once every store it issued ended.
+    demoting_unheld: Option<DemoteUnheld>,
     /// While [`Scheduler::store_unoffered`] issues stores, the keys of those the machine gave.
     issuing: Option<HashSet<storage::Key>>,
     /// The sliding window of each context, in positions (0 for a context that keeps every
@@ -546,6 +605,12 @@ pub struct Scheduler {
     /// The groups a reservation found short since the last decision: none of their preempted
     /// requests resumes at the next ([`Scheduler::readmit`]).
     shortages: std::collections::HashSet<usize>,
+    /// Per-request rate-limiting state `(last_warned, suppressed)` for `record_shortage` warnings
+    /// so prolonged capacity stalls do not flood logs while keeping first-occurrence visibility.
+    shortage_warned: HashMap<RequestId, (Instant, u64)>,
+    /// Rate-limiting state `(last_warned, last_kept_count, suppressed)` for kept-block `aside`
+    /// warnings in `Completion::Evicted`.
+    aside_warned: Option<(Instant, usize, u64)>,
     /// Groups with mapped moves or copies that still need a batch submission to carry them out:
     /// cleared as soon as any batch is submitted to the group's executor, or satisfied with a
     /// single empty carrier batch when no batch forms and the group has queue room.
@@ -592,9 +657,9 @@ pub struct Scheduler {
     /// Last cross-frontier shift (`free_pool == 0`) per dual-arena pair (keyed by `rw` arena),
     /// storing `(target_arena, shifted_at)` to enforce bidirectional hysteresis cooldown.
     last_frontier_shift: HashMap<u32, (u32, Instant)>,
-    /// Each `Resize` the pool has not answered, in the order submitted, by arena, with what its
-    /// `Resized` is owed to: the pool answers an arena's resizes in that order.
-    resizing: Vec<(u32, Owed)>,
+    /// Each `Resize` the pool has not answered, in the order submitted, by arena, asked bytes, and
+    /// what its `Resized` is owed to: the pool answers an arena's resizes in that order.
+    resizing: Vec<(u32, u64, Owed)>,
     /// The bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
     bounds: Vec<Bound>,
 
@@ -877,7 +942,10 @@ impl Scheduler {
             contexts,
             overwritten,
             hosted,
+            switch_hosted: Vec::new(),
+            host_link_bytes_per_second: None,
             offered: HashSet::new(),
+            unfilled_loaded: HashSet::new(),
             storing: HashMap::new(),
             pending_stores: BTreeMap::new(),
             store_bytes_in_flight: HashMap::new(),
@@ -894,10 +962,13 @@ impl Scheduler {
             load_copies: HashMap::new(),
             relist: false,
             demoting: None,
+            demoting_unheld: None,
             issuing: None,
             windows,
             preempted: HashSet::new(),
             shortages: std::collections::HashSet::new(),
+            shortage_warned: HashMap::new(),
+            aside_warned: None,
             pending_carriers: HashSet::new(),
             layout_classes: layout.classes.clone(),
             block_size,
@@ -908,7 +979,6 @@ impl Scheduler {
             next_owner: (rank << 48) + 1,
             lending: HashMap::new(),
             importing: HashMap::new(),
-            import_rooms: HashMap::new(),
             holders: HashMap::new(),
             holders_until: None,
             adoptions: HashMap::new(),
@@ -1136,6 +1206,10 @@ impl Scheduler {
                 let id = batch.id.0;
                 self.outbox = Some(Vec::new());
                 self.update(batch, output);
+                if self.growth.is_empty() && self.groups.iter().all(|g| g.in_flight == 0) {
+                    self.take(Input::WakeShortage { group: None });
+                    self.perform();
+                }
                 self.flush_outbox();
                 spans::applied(id, started);
             }
@@ -1161,6 +1235,8 @@ impl Scheduler {
                     shrinking: None,
                     retry_shrink: Vec::new(),
                     giving: Vec::new(),
+                    lent_evicted: HashSet::new(),
+                    lent_shrunk: false,
                 });
                 self.end_waiting(cause);
                 // The drain ends every bound: the epoch's memory is given back or handed on.
@@ -1222,6 +1298,8 @@ impl Scheduler {
                     }
                     None => {
                         self.growth.remove(&arena);
+                        self.take(Input::WakeShortage { group: None });
+                        self.perform();
                     }
                 }
             }
@@ -1235,6 +1313,63 @@ impl Scheduler {
             // stored yet goes to the host tier; the reply waits for those stores.
             Message::Demote(_, _, reply) => self.demote(reply),
             Message::Precopy(reply) => self.start_precopy(reply),
+            Message::InspectTail(region, units, unheld_keys, reply) => {
+                self.inspect_tail(region, units, &unheld_keys, reply);
+            }
+            Message::DemoteUnheld(region, unheld_keys, reply) => {
+                self.demote_unheld(region, &unheld_keys, reply);
+            }
+            Message::AttachHost(classes, bps, reply) => {
+                for class in classes {
+                    if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
+                        self.switch_hosted.push(class);
+                    }
+                }
+                if bps.is_some() {
+                    self.host_link_bytes_per_second = bps;
+                }
+                let _ = reply.send(());
+            }
+            Message::DetachHost(classes, reply) => {
+                if classes.is_empty() {
+                    self.switch_hosted.clear();
+                } else {
+                    self.switch_hosted.retain(|c| !classes.contains(c));
+                }
+                // Drop every host-tier block belonging to a class that no longer has any attached
+                // host tier (`hosted` or `switch_hosted`), so future arrivals never try to `Load`
+                // from a detached host region and subsequent switches actually store recomputed
+                // blocks into their fresh host region.
+                let digests: Vec<hlse_core::key::Key> = self
+                    .serving
+                    .contexts()
+                    .tier_blocks()
+                    .into_iter()
+                    .filter(|(_, shared)| {
+                        self.contexts.get(shared.ctx).is_some_and(|class| {
+                            !self.hosted.contains(class) && !self.switch_hosted.contains(class)
+                        })
+                    })
+                    .map(|(digest, _)| digest)
+                    .collect();
+                for digest in &digests {
+                    let key = storage::Key(digest.0);
+                    self.offered.remove(&key);
+                    self.unfilled_loaded.remove(&key);
+                }
+                if !digests.is_empty() {
+                    self.take(Input::ForgetTier { digests });
+                    self.perform();
+                }
+                // If steady-state `hosted` is empty, forget remaining offered keys so a later
+                // switch can re-offload blocks into a fresh temporary host region.
+                if self.hosted.is_empty() && self.switch_hosted.is_empty() {
+                    self.offered.clear();
+                    self.unfilled_loaded.clear();
+                }
+                let _ = reply.send(());
+            }
+            Message::LiftBound(region) => self.end_bounds(region.map(u32::from)),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());
@@ -1377,11 +1512,11 @@ impl Scheduler {
         // forming batches so any batch formed this step carries them without an extra empty batch.
         self.pair.flush(self.executor.as_ref());
         let pending_carriers = &self.pending_carriers;
-        let moving = self.pair.start_moves(
-            self.executor.as_ref(),
-            self.budget.copy_budget,
-            |group| !pending_carriers.contains(&group),
-        );
+        let moving =
+            self.pair
+                .start_moves(self.executor.as_ref(), self.budget.copy_budget, |group| {
+                    !pending_carriers.contains(&group)
+                });
         self.pending_carriers.extend(moving);
 
         let submitted = self.submitted();
@@ -1689,9 +1824,7 @@ impl Scheduler {
             return;
         }
         // A previous final `Resize(0)` returned `bytes > 0`, meaning the buffer pool still holds
-        // retiring or cached pages. Retry any remaining published blocks or set-aside evictions
-        // first: a deferred release of a cached block drops its extra ref without emitting
-        // `Freed`, so only another `Evict` releases its pages before the next `Resize(0)`.
+        // retiring or cached pages. Retry kept/aside evictions first before re-issuing `Resize(0)`.
         if let Some(drain) = self.draining.as_mut() {
             drain.flushed_published = false;
         }
@@ -1727,17 +1860,79 @@ impl Scheduler {
         if drain.shrinking.is_some() {
             return;
         }
-        // While a lending drain still has requests running, lends in flight, or lent owners not
-        // yet returned by its successor, do not flush cached blocks or give back tail segments:
-        // lent owners still pin blocks across the arena (leaving little tail to reclaim), while
-        // evicting their keys emits spurious `Kept` replies and releasing even one segment runs
-        // `Request::Retain` across every rank on the Storage Server's single main thread, stalling
-        // the successor's in-flight `Import` completions. Once every lend returns
-        // (`Completion::Returned`), `respond_to_drain` flushes and shrinks the entire arena to
-        // zero in one pass.
+        // While a lending drain still has requests running, lends in flight, or batches executing
+        // on the device, do not flush cached blocks or shrink: running steps and lend creation
+        // finish first.
         if drain.lend
-            && (!self.serving.drained() || !self.lending.is_empty() || !drain.lent.is_empty())
+            && (!self.serving.drained()
+                || !self.lending.is_empty()
+                || self.groups.iter().any(|group| group.in_flight > 0))
         {
+            return;
+        }
+        // Once every running request has been lent (`drained && lending.is_empty()`) while lent
+        // owners still wait for the successor to import them (`!drain.lent.is_empty()`), break the
+        // cross-layout catch-22 cleanly without calling `self.flush()` (which would emit spurious
+        // `Kept` replies for lent blocks):
+        //   1. On arenas that hold published cached blocks (`ro` in dual-arena, or single-arena),
+        //      issue a one-shot `Resize(arena, 0)` so `BufferPool::evict_past` evicts all unheld
+        //      cached blocks (`refs == 1`) while preserving 100% of lent blocks (`held_eq`),
+        //      updating `allocator.reach(arena)` via `Completion::Freed`.
+        //   2. Shrink each arena (`rw` immediately, `ro`/single-arena right after step 1 updates
+        //      `reach`) straight down to `reach` in one `Resize`, immediately freeing empty `rw`
+        //      and unheld `ro` segments so the successor's `EngineCommand::Grow` expands its `rw`
+        //      arena and imports every lent request.
+        // Repeated only when `Completion::Returned` frees a lent owner (and only if `target`
+        // actually drops below `bytes`).
+        if drain.lend && !drain.lent.is_empty() {
+            if drain.lent_shrunk {
+                return;
+            }
+            let mut started_evict = false;
+            let mut submitted_shrink = false;
+            for arena in self.context_arenas() {
+                if self.resizing(arena) {
+                    continue;
+                }
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+                if part == 0 {
+                    continue;
+                }
+                let (_, bytes) = self.allocator.usage(arena);
+                if bytes == 0 {
+                    continue;
+                }
+                let holds_cache = self.dual_pair(arena).is_none_or(|(_, ro)| ro == arena);
+                let needs_evict = holds_cache
+                    && self
+                        .draining
+                        .as_ref()
+                        .is_some_and(|drain| !drain.lent_evicted.contains(&arena));
+                if needs_evict {
+                    if let Some(drain) = self.draining.as_mut() {
+                        drain.lent_evicted.insert(arena);
+                        drain.giving.push(arena);
+                    }
+                    self.submit_resize(arena, 0, Owed::Drain);
+                    started_evict = true;
+                    continue;
+                }
+                let (reach, _) = self.allocator.reach(arena);
+                let target = reach.div_ceil(part).saturating_mul(part);
+                if target < bytes {
+                    if let Some(drain) = self.draining.as_mut() {
+                        drain.giving.push(arena);
+                    }
+                    self.submit_resize(arena, target, Owed::Drain);
+                    submitted_shrink = true;
+                }
+            }
+            if !started_evict
+                && submitted_shrink
+                && let Some(drain) = self.draining.as_mut()
+            {
+                drain.lent_shrunk = true;
+            }
             return;
         }
         self.flush();
@@ -2035,7 +2230,7 @@ impl Scheduler {
     /// has not offered) is stored there, and the reply, the blocks stored, waits until those
     /// stores ended. A deployment without a host tier demotes nothing.
     fn demote(&mut self, reply: Sender<u32>) {
-        if self.hosted.is_empty() {
+        if self.hosted.is_empty() && self.switch_hosted.is_empty() {
             let _ = reply.send(0);
             return;
         }
@@ -2045,6 +2240,78 @@ impl Scheduler {
         let issued = self.store_unoffered();
         self.demoting = Some((reply, issued, 0));
         self.reply_to_demote();
+    }
+
+    /// `DemoteUnheld`: stores to the host tier only the **unheld** published blocks
+    /// (`holder_count == 0`) of classes in `hosted ∪ switch_hosted` named by
+    /// `BufferPool::tail_unheld_blocks` that have not yet been offered, replying with
+    /// [`DemotedUnheld`] once all issued stores finish.
+    fn demote_unheld(
+        &mut self,
+        _region: u8,
+        unheld_keys: &[storage::Key],
+        reply: Sender<DemotedUnheld>,
+    ) {
+        if self.hosted.is_empty() && self.switch_hosted.is_empty() {
+            let _ = reply.send(DemotedUnheld::default());
+            return;
+        }
+        if let Some(earlier) = self.demoting_unheld.take() {
+            let _ = earlier.reply.send(DemotedUnheld {
+                blocks: earlier.blocks,
+                bytes: earlier.bytes,
+                by_class: earlier.by_class,
+            });
+        }
+        let pending = self.store_unoffered_unheld(unheld_keys);
+        self.demoting_unheld = Some(DemoteUnheld {
+            reply,
+            pending,
+            blocks: 0,
+            bytes: 0,
+            by_class: Vec::new(),
+        });
+        self.reply_to_demote();
+    }
+
+    /// Stores to the host tier only the unheld (`holder_count == 0`) published blocks in
+    /// `unheld_keys` of classes with an active steady-state or switch-temporary host tier that
+    /// have not yet been offered.
+    fn store_unoffered_unheld(&mut self, unheld_keys: &[storage::Key]) -> HashSet<storage::Key> {
+        let unheld_set: HashSet<storage::Key> = unheld_keys.iter().copied().collect();
+        let mut unoffered = Vec::new();
+        let mut seen = HashSet::new();
+        let contexts = self.serving.contexts();
+        for group in 0..self.groups.len() {
+            for (digest, shared) in contexts.shared_blocks(group) {
+                let Some(block) = shared.id else {
+                    continue;
+                };
+                let Some(&class) = self.contexts.get(shared.ctx) else {
+                    continue;
+                };
+                if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
+                    continue;
+                }
+                let key = storage::Key(digest.0);
+                if unheld_set.contains(&key)
+                    && contexts.holder_count(group, &digest) == 0
+                    && !self.offered.contains(&key)
+                    && seen.insert(key)
+                {
+                    unoffered.push((block, key));
+                }
+            }
+        }
+        self.issuing = Some(HashSet::new());
+        for (block, key) in unoffered {
+            self.offered.insert(key);
+            self.take(Input::Store { block });
+        }
+        self.perform();
+        let issued = self.issuing.take().unwrap_or_default();
+        self.flush_stores();
+        issued
     }
 
     /// Stores to the host tier every published block the write policy has not offered it; the
@@ -2100,25 +2367,25 @@ impl Scheduler {
     fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         let arena = u32::from(region);
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+        let bytes = u64::from(units).saturating_mul(part);
         // The arena's ledger is leased to one queue pair at a time: a promotion takes the lease
         // of the arenas its scheduler's contexts take pages from; a region no ledger holds (the
         // slot rows) has none to take.
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
-        let bytes = u64::from(units).saturating_mul(part);
         self.submit_resize(arena, bytes, Owed::Reply(reply, bytes));
     }
 
     /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
     fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
         self.pair.submit(runtime::Request::Resize { arena, bytes });
-        self.resizing.push((arena, owed));
+        self.resizing.push((arena, bytes, owed));
     }
 
     /// Whether a `Resize` of `arena` is still unanswered.
     fn resizing(&self, arena: u32) -> bool {
-        self.resizing.iter().any(|(known, _)| *known == arena)
+        self.resizing.iter().any(|(known, ..)| *known == arena)
     }
 
     /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`: a
@@ -2128,13 +2395,16 @@ impl Scheduler {
     /// Every `Resized` states the arena's bytes to its bound, which it may have reached.
     fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
         self.expanding.remove(&arena);
+        if bytes > given {
+            self.wake_short_imports();
+        }
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let owed = self
             .resizing
             .iter()
-            .position(|(known, _)| *known == arena)
-            .map(|position| self.resizing.remove(position).1);
+            .position(|(known, ..)| *known == arena)
+            .map(|position| self.resizing.remove(position).2);
         match owed {
             Some(Owed::Reply(reply, asked)) => {
                 let _ = reply.send(units);
@@ -2288,9 +2558,12 @@ impl Scheduler {
             Input::Arrived(_) => cost::Operation::Arrive,
             Input::Cancelled { .. } => cost::Operation::Cancel,
             Input::Tick { .. } => cost::Operation::Tick,
-            Input::Reclaim { .. } => cost::Operation::Reclaim,
+            Input::Reclaim { .. } | Input::ForgetTier { .. } => cost::Operation::Reclaim,
             Input::Nexted(_) => cost::Operation::Answer,
-            Input::Grown(_) | Input::Defer { .. } => cost::Operation::Grown,
+            Input::Grown(_)
+            | Input::Defer { .. }
+            | Input::DeferShortage { .. }
+            | Input::WakeShortage { .. } => cost::Operation::Grown,
             Input::Finished(_) => cost::Operation::Finish,
             Input::Learned(_) | Input::Listed(_) | Input::Catalogued(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
@@ -2305,7 +2578,7 @@ impl Scheduler {
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,
             Input::Lend { .. } | Input::Lent(_) => cost::Operation::Lend,
-            Input::Imported(_) => cost::Operation::Import,
+            Input::Imported(_) | Input::ImportSubmitted { .. } => cost::Operation::Import,
         };
         let started = Instant::now();
         self.serving.take(input);

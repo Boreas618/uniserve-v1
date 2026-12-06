@@ -758,35 +758,12 @@ AbandonsOn(w, r) == SetU(w, "incorrect", r.k = "incorrect")
 \* command caused them.
 UpdateReports == {"prepared", "prepare_failed", "switched", "rolled_back"}
 
-\* An ask for room no update makes room for is refused.
-RefuseRoom(w, launch, r) ==
-    IF r.k = "room_wanted" THEN Send(w, [k |-> "room", to |-> launch, id |-> r.id, refused |-> TRUE]) ELSE w
-
-\* `recovery_room_wanted`: an engine's ask for room while a recovery starts its replicas is asked
-\* of the leader, which makes it from the storage of the closed epochs the recovery retained; once
-\* the recovery no longer starts them, an ask is refused.
-RecoveryRoom(w, e) ==
-    IF e.r.k = "room_wanted" /\ U(w).phase = "preparing"
-    THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> U(w).n, host |-> e.host,
-                 launch |-> e.launch, id |-> e.r.id])
-    ELSE RefuseRoom(w, e.launch, e.r)
-
 \* Hazard `UntaggedReports`: a report of another update is taken as this update's.
-\* An engine that loads the generation it prepares asks for the room its quota lacks where it
-\* cannot decide it itself (one with no session with its host's Storage Server): the leader
-\* decides it, as for an epoch update's target (`RoomMade`), and refuses it, since no serving
-\* engine gives back its KV cache for an update. A program update prepares nothing, and an update
-\* past its preparation no longer loads: either refuses.
 GenerationReport(w, i, r) ==
     LET u == U(w)
     \* A program update commands its engines nothing: no report answers what it awaits. A report
     \* that another update's command caused answers nothing this update awaits.
-    IN IF r.k = "room_wanted"
-       THEN IF ~u.program.on /\ u.phase = "preparing"
-            THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> u.n, host |-> u.nodes[i].host,
-                         launch |-> u.nodes[i].launch, id |-> r.id])
-            ELSE RefuseRoom(w, u.nodes[i].launch, r)
-       ELSE IF u.program.on THEN w
+    IN IF u.program.on THEN w
        ELSE IF r.k \in UpdateReports /\ r.n # u.n /\ "UntaggedReports" \notin Hazards THEN w
        ELSE IF u.phase = "preparing" THEN
           IF r.k = "prepared"
@@ -807,9 +784,6 @@ TargetReport(w, j, r) ==
        THEN LET w1 == SetU(w, "targets", [u.targets EXCEPT ![j].gen = r.g, ![j].shares = r.shares])
                 w2 == SetRec(w1, u.te, "gen", r.g)
             IN SetU(w2, "parked", u.parked \cup {j})
-       ELSE IF r.k = "room_wanted" /\ u.phase # "preparing" THEN RefuseRoom(w, t.launch, r)
-       ELSE IF u.phase = "preparing" /\ r.k = "room_wanted"
-            THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> u.n, host |-> t.host, launch |-> t.launch, id |-> r.id])
        ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) \/ r.k = "prepare_failed" THEN Abandon(w) ELSE w)
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "serving"
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
@@ -844,9 +818,7 @@ PreviousReport(w, i, r) ==
 ReportArrived(w, host, launch, r) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
-    IN IF at.i = 0 THEN RefuseRoom(w, launch, r)
-       \* An epoch update's serving engines ask no room of their own.
-       ELSE IF u.form = "epoch" /\ ~at.target /\ r.k = "room_wanted" THEN RefuseRoom(w, launch, r)
+    IN IF at.i = 0 THEN w
        ELSE IF u.form # "epoch" THEN GenerationReport(w, at.i, r)
        ELSE IF at.target THEN TargetReport(w, at.i, r)
        ELSE PreviousReport(w, at.i, r)
@@ -959,9 +931,7 @@ Undelivered(w, host, launch, n) ==
 (***************************************************************************)
 (* `Update::advance`: each event while the update has not left, an ended  *)
 (* update awaiting only the proof that the engines it stopped ended, then *)
-(* `progress`. With no update in flight, an engine's ask for room is      *)
-(* refused and nothing else moves; with a recovery in flight, an ask for  *)
-(* room is the recovery's (`RecoveryRoom`) and nothing else moves.        *)
+(* `progress`. With no update or a recovery in flight, nothing moves.     *)
 (***************************************************************************)
 Events(w, es) ==
     Fold(es, w, LAMBDA x, e :
@@ -972,10 +942,7 @@ Events(w, es) ==
                   [] e.k = "exit" -> Exit(x, e.host, e.launch))
 
 AdvanceUpdater(w, es) ==
-    IF ~w.d.active
-    THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x)
-    ELSE IF U(w).form = "recovery"
-    THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x)
+    IF ~w.d.active \/ U(w).form = "recovery" THEN w
     ELSE Settle(Progress(ResolveStops(Events(w, es), 0)))
 
 (***************************************************************************)
@@ -1249,34 +1216,15 @@ RevocationDone(w, launch, outcome) ==
        THEN w
        ELSE ResolveStops(SetU(w, "texited", u.texited \cup {launch}), 0)
 
-\* `handle_room_made`: the engine that asked is answered while the update prepares; a room not
-\* made abandons the update, as the load that asked for it cannot go on.
-RoomMade(w, e, outcome) ==
-    LET u == U(w)
-        at == NodeOf(u, e.host, e.launch)
-        made == outcome.k = "done"
-        \* An epoch update's target, or an engine of a generation update (not a program's).
-        asker == at.target \/ (u.form = "generation" /\ ~u.program.on)
-    IN IF ~w.d.active \/ u.n # e.update \/ u.phase # "preparing" \/ at.i = 0 \/ ~asker THEN w
-       ELSE LET w1 == Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> ~made])
-            IN Settle(IF made THEN w1 ELSE Abandon(w1))
-
-\* `recovery_room_made`: the engine a recovery starts is answered while the recovery starts its
-\* replicas; a room not made fails that start alone, which its restart's end reports.
-RecoveryRoomMade(w, e, outcome) ==
-    IF U(w).n # e.update \/ U(w).phase # "preparing" THEN w
-    ELSE Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> outcome.k # "done"])
-
 HandleDone(w, input) ==
     LET t == input.ticket
         e == input.effect
         o == input.outcome
         w0 == IF e.k # "command" THEN [w EXCEPT !.d.asked = @ \ {t}] ELSE w
-    \* A recovery takes the ends of its own restarts, rooms and publications, the retention in
+    \* A recovery takes the ends of its own restarts and publications, the retention in
     \* flight its own; any other end is of an effect nothing of the recovery depends on.
     IN IF w0.d.active /\ U(w0).form = "recovery"
        THEN CASE e.k = "restart" -> RecoveryRestartDone(w0, t, e.replica, o)
-              [] e.k = "room" -> RecoveryRoomMade(w0, e, o)
               [] e.k = "publish" -> RecoveryPublished(w0, t)
               [] e.k = "keep" /\ Retains(w0, t) -> RetentionKept(w0, t, o)
               [] e.k = "stop" /\ Retains(w0, t) -> RetentionStopped(w0, t, o)
@@ -1288,7 +1236,6 @@ HandleDone(w, input) ==
                                  ELSE Settle(Progress(StopEnded(w0, e.launch, o.k = "done")))
               [] e.k = "relaunch" -> Relaunched(w0, e.launch, o)
               [] e.k = "revoke" -> Settle(Progress(RevocationDone(w0, e.launch, o)))
-              [] e.k = "room" -> RoomMade(w0, e, o)
               [] e.k = "program" -> ProgramDone(w0, t, o)
               [] e.k \in {"publish", "restart"} -> w0
 

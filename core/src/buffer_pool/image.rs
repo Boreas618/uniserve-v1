@@ -85,6 +85,8 @@ pub struct Snapshot {
     /// Borrowed peer-space quota ranges `(borrower_region, lender_space, offset, bytes)` backing
     /// shared dual-arena elastic sizing.
     pub(crate) dual_borrowed: Vec<(u8, u8, u64, u64)>,
+    /// Units past `reserved` mapped by each open session `(client, region)` for device regions.
+    pub(crate) mapped: Vec<((ClientId, u8), u32)>,
 }
 
 // -------------------------------------------------------------------------
@@ -159,6 +161,7 @@ pub ghost struct PoolState {
     pub(crate) places: Map<(u32, u64), u64>,
     pub(crate) next_set: usize,
     pub(crate) dual_borrowed: Seq<(u8, u8, u64, u64)>,
+    pub(crate) mapped: Map<(ClientId, u8), u32>,
 }
 
 /// The map a list of pairs states: a later pair of a key replaces an earlier one.
@@ -294,6 +297,7 @@ impl Snapshot {
             places: pairs_map(self.places@),
             next_set: self.next_set,
             dual_borrowed: self.dual_borrowed@,
+            mapped: pairs_map(self.mapped@),
         }
     }
 }
@@ -334,6 +338,7 @@ impl BufferPool {
             places: self.places.map_view(),
             next_set: self.next_set,
             dual_borrowed: self.dual_borrowed@,
+            mapped: self.mapped.map_view(),
         }
     }
 
@@ -378,6 +383,7 @@ impl BufferPool {
         &&& self.places == other.places
         &&& self.next_set == other.next_set
         &&& self.dual_borrowed == other.dual_borrowed
+        &&& self.mapped == other.mapped
     }
 }
 
@@ -1449,6 +1455,7 @@ impl BufferPool {
             places: raw_places,
             next_set: raw_next_set,
             dual_borrowed: raw_dual_borrowed,
+            mapped: raw_mapped,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -1620,6 +1627,7 @@ impl BufferPool {
         let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         let placing = pairs_into_map(raw_placing);
         let places = pairs_into_map(raw_places);
+        let mapped = pairs_into_map(raw_mapped);
 
         let completions = vec_into_queue(raw_completions);
         let started = vec_into_queue(raw_started);
@@ -1656,6 +1664,7 @@ impl BufferPool {
             places,
             next_set: raw_next_set,
             dual_borrowed: raw_dual_borrowed,
+            mapped,
             unpublished: Vec::new(),
             asked: FifoQueue::new(),
             spans: FifoQueue::new(),
@@ -2037,6 +2046,7 @@ impl BufferPool {
             places,
             next_set: self.next_set,
             dual_borrowed: self.dual_borrowed.clone(),
+            mapped: self.mapped.iter().map(|(&k, &v)| (k, v)).collect(),
         })
     }
 

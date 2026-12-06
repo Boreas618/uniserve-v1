@@ -25,19 +25,17 @@ fn wire_orders(
         .collect()
 }
 
-/// One rank's prepared allocation for a new expert order: the orders it took, the GPU it
-/// allocated on and the bytes it reserves there (the `PrepareExperts` report).
+/// One rank's prepared allocation for a new expert order: the orders it took
+/// (the `PrepareExperts` report).
 struct Allocation {
     orders: BTreeMap<String, Vec<u32>>,
-    gpu: storage::manifest::Gpu,
-    bytes: u64,
 }
 
 impl TryFrom<wire::ExpertAllocation> for Allocation {
     type Error = String;
 
     fn try_from(allocation: wire::ExpertAllocation) -> Result<Self, Self::Error> {
-        let gpu = allocation.gpu.as_slice().try_into().map_err(|_| {
+        let _: storage::manifest::Gpu = allocation.gpu.as_slice().try_into().map_err(|_| {
             format!(
                 "a rank allocated on a GPU named by {} bytes, not a UUID's 16",
                 allocation.gpu.len()
@@ -49,8 +47,6 @@ impl TryFrom<wire::ExpertAllocation> for Allocation {
                 .into_iter()
                 .map(|(module, order)| (module, order.experts))
                 .collect(),
-            gpu,
-            bytes: allocation.bytes,
         })
     }
 }
@@ -173,12 +169,8 @@ async fn prepare(
     if let Some(unknown) = orders.keys().find(|name| !names.contains(name)) {
         return Err(format!("{unknown:?} is not a routed expert layer"));
     }
-    let mut devices = BTreeMap::new();
-    for allocation in &allocations {
-        *devices.entry(allocation.gpu).or_default() += allocation.bytes;
-    }
-    client.operate(EngineOp::ReserveStorage(devices)).await?;
-    // The engine responds once every rank's copies completed.
+    // The engine shrinks its KV tail for the prepared allocations and responds once every rank's
+    // copies completed.
     client.operate(EngineOp::StartExperts).await?;
     Ok(allocations)
 }

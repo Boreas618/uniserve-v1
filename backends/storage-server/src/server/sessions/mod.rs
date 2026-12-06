@@ -210,6 +210,10 @@ pub(super) enum Dispatch {
         request: u64,
         result: Result<RetainedWeights, (ErrorKind, String)>,
     },
+    /// The buffer pool lifted an active-writer peer cap for the open engine session `engine`.
+    RegionCapLifted {
+        engine: Engine,
+    },
 }
 
 /// The server's sessions and what it keeps for the buffer pools.
@@ -915,9 +919,10 @@ impl Sessions {
     }
 
     /// What the end of `engine`'s session leaves of its epoch, the server
-    /// holding it open no more: when it was its epoch's last session, the
-    /// return is whether the epoch's update was rolled back while it was open, which the pool
-    /// then rolls back. An epoch's other sessions (its engine's standby) keep both.
+    /// holding it open no more: when it was its epoch's last session, removes that epoch's
+    /// device-region placements and returns whether the epoch's update was rolled back while it
+    /// was open, which the pool then rolls back. An epoch's other sessions (its engine's standby)
+    /// keep both.
     fn epoch_ends(&mut self, engine: &Engine) -> bool {
         let (deployment, epoch, _) = engine;
         let others = self
@@ -928,8 +933,25 @@ impl Sessions {
         if others {
             return false;
         }
+        let places_before = self.places.len();
+        self.places
+            .retain(|(of, at_epoch, ..), _| !(of == deployment && *at_epoch == Some(*epoch)));
+        if self.places.len() != places_before {
+            self.places_version += 1;
+        }
         let session = (deployment.clone(), *epoch);
         self.rolled.remove(&session)
+    }
+
+    /// Resolves the engine epoch owning buffer-pool session `pool` of `deployment`, while open or
+    /// waiting for its engine's processes to exit.
+    pub(super) fn session_epoch(&self, deployment: &str, pool: PoolSession) -> Option<u64> {
+        self.open
+            .iter()
+            .map(|(engine, (_, id))| (engine, *id))
+            .chain(self.gone.iter().map(|(engine, id)| (engine, *id)))
+            .find(|((of, ..), id)| of == deployment && *id == pool)
+            .map(|((_, epoch, _), _)| *epoch)
     }
 
     /// See [`Request::Grant`], from the local head `id` of `epoch` of `deployment`: the run of
@@ -972,7 +994,7 @@ impl Sessions {
         self.session_head(id, deployment, epoch)?;
         let (named, region_name) = (deployment.to_owned(), region.to_owned());
         self.thread
-            .call(move |pools| pools.withdraw(&named, &region_name, segment))
+            .call(move |pools| pools.withdraw(&named, &region_name, segment, Some(epoch)))
             .map_err(resource)?
             .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
         tracing::debug!(
@@ -983,6 +1005,56 @@ impl Sessions {
             "a segment left a memory space"
         );
         Ok(Handling::Response(Response::Withdrawn, Vec::new()))
+    }
+
+    /// See [`Request::Segments`], from the local head `id` of `epoch` of `deployment`.
+    pub(super) fn segments(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        region: &str,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let engine = self.session_head(id, deployment, epoch)?;
+        let caller = self.open.get(&engine).map(|&(_, pool)| pool);
+        let (named, region_name) = (deployment.to_owned(), region.to_owned());
+        let (segments, peer_mapped_units, sessions) = self
+            .thread
+            .call(move |pools| pools.segments(&named, &region_name, caller, epoch))
+            .map_err(resource)?
+            .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
+        Ok(Handling::Response(
+            Response::Segments {
+                segments,
+                peer_mapped_units,
+                sessions: Some(sessions),
+            },
+            Vec::new(),
+        ))
+    }
+
+    /// See [`Request::Tail`], from the local head `id` of `epoch` of `deployment`.
+    pub(super) fn tail(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        region: &str,
+        bound_bytes: u64,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let _engine = self.session_head(id, deployment, epoch)?;
+        let (named, region_name) = (deployment.to_owned(), region.to_owned());
+        let (reach_bytes, running_reach_bytes, unheld_keys) = self
+            .thread
+            .call(move |pools| pools.tail(&named, &region_name, bound_bytes))
+            .map_err(resource)?
+            .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
+        Ok(Handling::Response(
+            Response::Tail {
+                reach_bytes,
+                running_reach_bytes,
+                unheld_keys,
+            },
+            Vec::new(),
+        ))
     }
 
     /// See [`Request::AttachHost`], from the local head `id` of `epoch` of `deployment`.
@@ -1060,14 +1132,14 @@ impl Sessions {
     /// processes: the server's ledger closed it, at its opener's [`Request::Close`] or once the
     /// processes of an engine whose opener's connection closed are out, so no worker of the
     /// engine still writes its blocks. Returns once the pool closed it.
-    pub(super) fn close_engine(&mut self, engine: &Engine) {
+    pub(super) fn close_engine(&mut self, engine: &Engine) -> bool {
         let Some(pool) = self
             .open
             .remove(engine)
             .map(|(_, pool)| pool)
             .or_else(|| self.gone.remove(engine))
         else {
-            return;
+            return false;
         };
         self.versions.remove(&pool);
         self.remote.remove(engine);
@@ -1095,12 +1167,13 @@ impl Sessions {
         if let Err(error) = closed {
             tracing::error!(%error, "the buffer pools' thread did not close a session");
         }
+        true
     }
 
     /// See [`Request::Place`], after verifying the worker holds a current claim.
     pub(super) fn place(
         &mut self,
-        deployment: &str,
+        (deployment, epoch): (&str, u64),
         (region, memory, part): (&str, &str, u32),
         runs: &[UnitRun],
         layout: Option<UnitLayout>,
@@ -1124,6 +1197,7 @@ impl Sessions {
         }
         let place = (
             deployment.to_owned(),
+            (!hosted).then_some(epoch),
             region.to_owned(),
             memory.to_owned(),
             part,
@@ -1169,6 +1243,7 @@ impl Sessions {
         }
         let place = (
             deployment.to_owned(),
+            (!hosted).then_some(epoch),
             region.to_owned(),
             memory.to_owned(),
             part,
@@ -1282,7 +1357,7 @@ impl Sessions {
         self.retiring.remove(&key);
         let places_before = self.places.len();
         self.places
-            .retain(|(of, name, ..), _| !(of == deployment && name == region));
+            .retain(|(of, _, name, ..), _| !(of == deployment && name == region));
         if self.places.len() != places_before {
             self.places_version += 1;
         }
@@ -1522,6 +1597,14 @@ impl Sessions {
                 request,
                 result,
             }),
+            Notice::RegionCapLifted { deployment, client } => {
+                let engine = self
+                    .open
+                    .iter()
+                    .find(|((dep, ..), (_, pool))| *dep == deployment && *pool == client)
+                    .map(|(engine, _)| engine.clone())?;
+                Some(Dispatch::RegionCapLifted { engine })
+            }
         }
     }
 
@@ -1893,6 +1976,7 @@ impl Sessions {
         let placed = |(host, part): &HostPart| {
             let place = (
                 deployment.to_owned(),
+                None,
                 region.to_owned(),
                 host.clone(),
                 *part,
@@ -1915,10 +1999,16 @@ impl Sessions {
         (count, parts)
     }
 
-    /// The ranks of a deployment's memory that placed a region's units,
-    /// by rank index, with where their units lie.
-    fn ranks(&self, deployment: &str, region: &str, memory: &str) -> BTreeMap<u32, &handoff::Rank> {
-        handoff::ranks(&self.places, deployment, region, memory)
+    /// The ranks of a deployment's memory that placed a region's units, by rank index, with
+    /// where their units lie.
+    fn ranks(
+        &self,
+        deployment: &str,
+        epoch: Option<u64>,
+        region: &str,
+        memory: &str,
+    ) -> BTreeMap<u32, &handoff::Rank> {
+        handoff::ranks(&self.places, deployment, epoch, region, memory)
     }
 
     /// A pool's task starts: a transfer goes to the Transfer Servers of the
@@ -1941,8 +2031,14 @@ impl Sessions {
         let running = Running::new(session.clone(), task, keys);
         self.running.insert(number, running);
         let started = if copies.iter().all(|copy| copy.key.is_none()) {
-            handoff::transfer_blocks(&self.part_bytes, &self.places, &session.0, &copies)
-                .map(|tasks| self.prepare_transfer(&session, number, tasks))
+            handoff::transfer_blocks(
+                &self.part_bytes,
+                &self.places,
+                &session.0,
+                session.1,
+                &copies,
+            )
+            .map(|tasks| self.prepare_transfer(&session, number, tasks))
         } else if copies.iter().all(|copy| copy.reads.is_empty()) {
             // Copies that read nothing are a prefetch's from the remote store.
             self.move_pages(&session, number, &copies, false, connector_connected)

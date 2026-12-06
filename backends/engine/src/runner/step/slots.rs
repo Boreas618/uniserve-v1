@@ -786,7 +786,11 @@ impl Slots {
             &device.stream,
         )?);
         if let Some(future) = &device.future {
-            drop(platform::fill_u8(&future.storage.lease(), 0, &device.stream)?);
+            drop(platform::fill_u8(
+                &future.storage.lease(),
+                0,
+                &device.stream,
+            )?);
         }
         self.unproposed()
     }

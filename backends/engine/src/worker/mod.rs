@@ -329,24 +329,6 @@ pub(crate) struct Profiled {
     pub(crate) fits: bool,
 }
 
-/// The graphs a generation update captures again on one worker, for what it takes beside the
-/// serving graphs ([`Worker::update_bytes`]).
-#[derive(Clone, Debug)]
-pub(crate) enum Recaptured {
-    /// Every bucket of every runner.
-    Every,
-    /// These buckets, by the runner's index among the worker's.
-    Buckets(Vec<BTreeSet<Bucket>>),
-    /// The buckets the worker's generation of other kernel sources copies or captures again
-    /// (`Graphs::retarget_bytes`): its generation, and the keys of the serving modules compiled
-    /// from a changed source mapped to the keys it compiles them under.
-    Sources(Arc<Generation>, Arc<BTreeMap<compile::Key, compile::Key>>),
-    /// The buckets whose graphs launch a module of a key `replaced` maps, each copied
-    /// (`Graphs::named_bytes`): what a generation of other kernel sources takes before its
-    /// modules are compiled.
-    Named(Arc<BTreeMap<compile::Key, compile::Key>>),
-}
-
 /// One runner's shape under a generation's graph options, measured by a profile run of its
 /// forward over graphs that hold no device ([`Worker::measure`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -366,11 +348,6 @@ pub(crate) struct Measured {
     /// The base device address of the runner's region now, identifying its entry in the rank's
     /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
     pub(crate) region_base: u64,
-    /// The device bytes the shape takes beside what serves until its generation commits: its
-    /// graphs' instantiations at the serving graphs' mean, the storage it does not share, its own
-    /// region when the runner's region does not hold its peak, and its own planning region when
-    /// the runner's standing one does not hold its planning walks.
-    pub(crate) extra: u64,
 }
 
 /// A control operation: what the worker calls with its runners at a batch boundary, with
@@ -478,6 +455,15 @@ pub(crate) enum Job {
     /// Apply requests to the rank's device block tables ([`BlockTables::apply`]) and return them
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
+    /// Register temporary switch-time host regions and their host-part copy bits on the rank's
+    /// [`BlockTables`] so `Store` and `Load` copies over those regions execute on this worker.
+    AttachHostRegions {
+        regions: Vec<(u8, u64)>,
+        parts: Vec<(u8, Option<u32>)>,
+    },
+    /// Remove detached temporary switch-time host regions from the rank's [`BlockTables`] after
+    /// all queued copies over those regions have run.
+    DetachHostRegions(Vec<u8>),
     /// Hand every bucket the runners state and have no graph of to the capture thread, under
     /// the serving generation, which captures them as the rank's load planned them: the warm-up.
     Capture,
@@ -554,6 +540,8 @@ impl Job {
             Self::Pass { .. } => c"hlse.worker.pass",
             Self::Map { .. } => c"hlse.worker.map",
             Self::Stamp(_) => c"hlse.worker.stamp",
+            Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
+            Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
             Self::Capture => c"hlse.worker.capture",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
@@ -593,6 +581,16 @@ impl std::fmt::Display for Job {
                 formatter,
                 "applying and stamping {} requests",
                 requests.len()
+            ),
+            Self::AttachHostRegions { regions, .. } => write!(
+                formatter,
+                "registering {} temporary host regions on the block tables",
+                regions.len()
+            ),
+            Self::DetachHostRegions(regions) => write!(
+                formatter,
+                "removing {} temporary host regions from the block tables",
+                regions.len()
             ),
             Self::Capture => formatter.write_str("warming up: capturing the runners' buckets"),
             Self::Prepare(next, _) => write!(formatter, "preparing generation {}", next.number()),
@@ -984,6 +982,20 @@ impl Worker {
         self.queue.submit(Job::Stamp(requests))
     }
 
+    /// Registers temporary switch-time host regions on the rank's [`BlockTables`].
+    pub(crate) fn attach_host_regions(
+        &self,
+        regions: Vec<(u8, u64)>,
+        parts: Vec<(u8, Option<u32>)>,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::AttachHostRegions { regions, parts })
+    }
+
+    /// Removes detached temporary switch-time host regions from the rank's [`BlockTables`].
+    pub(crate) fn detach_host_regions(&self, regions: Vec<u8>) -> Result<Submission> {
+        self.queue.submit(Job::DetachHostRegions(regions))
+    }
+
     /// Warms the runners up: hands every bucket they state to the capture thread under the
     /// serving generation ([`Job::Capture`]), which captures them, each planned by the rank's
     /// load. The submission completes once every bucket's graph is installed, and fails with
@@ -1104,14 +1116,7 @@ impl Worker {
                     let kernels = keyed(graphs.kernels(), sources.as_ref());
                     Ok(runner
                         .measure(&asked, model.as_ref(), &kernels)?
-                        .map(|measure| {
-                            (
-                                measure,
-                                (graphs.region_bytes(), graphs.region_base()),
-                                graphs.planning_bytes(),
-                                graphs.graph_bytes(),
-                            )
-                        }))
+                        .map(|measure| (measure, (graphs.region_bytes(), graphs.region_base()))))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -1119,7 +1124,7 @@ impl Worker {
         measures
             .into_iter()
             .map(|measured| {
-                let Some((measure, (region, region_base), standing, graph)) = measured else {
+                let Some((measure, (region, region_base))) = measured else {
                     return Ok(None);
                 };
                 let instance = &*measure.instance;
@@ -1129,17 +1134,6 @@ impl Worker {
                 let peak = graphs.peak();
                 let captured = instance.buckets();
                 let planning = graphs.planning_peak(&captured);
-                // The shape's graphs sit beside what serves. A shape the runner's region holds
-                // computes in it, and one whose captured buckets' planning walks the runner's
-                // standing planning region holds plans there (`Graphs::over`); a shape that
-                // outgrows either takes a region of its own for it beside what serves.
-                let own_region = if peak > region { peak } else { 0 };
-                let own_planning = if planning > standing { planning } else { 0 };
-                let extra = graph
-                    .saturating_mul(captured.len() as u64)
-                    .saturating_add(own_region)
-                    .saturating_add(own_planning)
-                    .saturating_add(measure.storage);
 
                 Ok(Some(Measured {
                     keys: graphs.keys(),
@@ -1148,7 +1142,6 @@ impl Worker {
                     planning,
                     region,
                     region_base,
-                    extra,
                 }))
             })
             .collect()
@@ -1160,40 +1153,6 @@ impl Worker {
     /// of a bucket this worker holds no graph of is ready.
     pub(crate) fn ready(&self, number: u64, keys: Option<Vec<Key>>) -> Submission {
         self.readiness.wait(number, keys)
-    }
-
-    /// The device bytes a generation update that captures `recaptured` again takes on this
-    /// worker's device beside what serves, summed over its runners (`Graphs::update_bytes`) but
-    /// those `shaped` names by their index, which the generation's graph options shape and whose
-    /// measure counts them instead (`Measured::extra`). A work thread's call, never the control
-    /// thread's.
-    ///
-    /// # Errors
-    ///
-    /// The close of the queue.
-    pub(crate) fn update_bytes(&self, recaptured: Recaptured, shaped: Vec<bool>) -> Result<u64> {
-        self.call("reading what a generation update takes", move |runners| {
-            runners
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !shaped.get(*index).copied().unwrap_or(false))
-                .map(|(index, runner)| {
-                    let buckets = match &recaptured {
-                        Recaptured::Every => None,
-                        Recaptured::Buckets(buckets) => {
-                            Some(buckets.get(index).cloned().unwrap_or_default())
-                        }
-                        Recaptured::Sources(next, replaced) => {
-                            return runner.graphs().retarget_bytes(next, replaced);
-                        }
-                        Recaptured::Named(replaced) => {
-                            return Ok(runner.graphs().named_bytes(replaced));
-                        }
-                    };
-                    Ok(runner.graphs().update_bytes(buckets.as_ref()))
-                })
-                .sum::<crate::error::Result<u64>>()
-        })
     }
 
     /// The buckets generation `number` examines on this worker, in the order the capture thread

@@ -1149,16 +1149,6 @@ pub(crate) fn beside(launch: &EngineArgs) -> Option<u64> {
         .map(|predecessor| predecessor.epoch)
 }
 
-/// The fraction of each GPU the leader lends the deployment's quota while `launch`'s target
-/// starts beside its predecessor (`Predecessor::lent`): what the device held outside the quota
-/// as the update began. Zero for every other start, and for a target whose leader lent none.
-pub(crate) fn lent(launch: &EngineArgs) -> f64 {
-    match (beside(launch), launch.predecessor.as_ref()) {
-        (Some(_), Some(predecessor)) if predecessor.lent.is_finite() => predecessor.lent.max(0.0),
-        _ => 0.0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;

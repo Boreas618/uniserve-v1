@@ -48,7 +48,6 @@ mod operations;
 pub(crate) mod ranks;
 mod reports;
 mod requests;
-mod room;
 mod router;
 pub(crate) mod shadow;
 mod shapes;
@@ -176,6 +175,12 @@ enum Completed {
         config: Box<proto::config::EngineConfig>,
         result: Result<()>,
     },
+    /// KV tail shrink preceding `StartExperts` finished on the operations thread.
+    ExpertsRoomMade {
+        front: usize,
+        id: u64,
+        result: Result<()>,
+    },
     InstallProgram {
         front: usize,
         id: u64,
@@ -193,6 +198,15 @@ enum Completed {
     /// ([`MainProcess::kept_program`]); `None` when it could not be prepared. The number is
     /// [`MainProcess::changes`] as the swap left it: a later change makes the program stale.
     ProgramKept(u64, Option<Box<reports::ProgramReady>>),
+    /// The Storage Server requested GPU memory reclaim on `gpu` (`Event::Reclaim`).
+    Reclaim {
+        gpu: [u8; 16],
+        bytes: u64,
+    },
+    /// The Storage Server lifted reclaim pressure on `gpu` (`Event::LiftReclaim`).
+    LiftReclaim {
+        gpu: [u8; 16],
+    },
     Noop,
 }
 
@@ -476,12 +490,6 @@ pub(crate) enum Input {
     LinkClosed(String),
     /// The worker of rank `.0` of the started epoch found a sticky error on its device's context.
     Faulted(usize),
-    /// The start asks for room in its GPUs' quotas (`crate::memory::room`): each GPU's identity
-    /// and the bytes its quota must hold, and where the response goes.
-    RoomWanted(
-        Vec<crate::memory::room::DeviceRoom>,
-        Sender<std::result::Result<(), String>>,
-    ),
     /// The supervising daemon sent `SIGTERM` so this process ends its workers and destroys its
     /// communicators in order before exiting.
     Terminate,
@@ -642,7 +650,6 @@ pub fn run(launch: EngineArgs) -> Result<()> {
     main.storage = Some(storage.clone());
     let _term_signal = install_term_signal(main.inbox.0.clone());
     let lost = main.link_closed();
-    let room = main.room();
     let start: Start = Box::new(move |launch| {
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
@@ -666,7 +673,7 @@ pub fn run(launch: EngineArgs) -> Result<()> {
             .context("starting the device slices' build")?;
         let liveness = Liveness::new(lost);
 
-        start::start(launch, &storage, (schedule, slices), liveness, room)
+        start::start(launch, &storage, (schedule, slices), liveness)
     });
     if let Err(failed) = main.serve(start, filed) {
         let error = format!("{:#}", failed.error);
@@ -998,31 +1005,6 @@ fn format_video(
     )))
 }
 
-/// Raises the processes' reservations to what they hold past the end of the update of
-/// `generation`, the room made by the KV cache first ([`operations::settle_raises`]), on the
-/// operations thread once the update's boundary ended. A process of no session head of its own
-/// (a peer's) is raised by its scheduler node's. A raise that fails leaves the reservations as
-/// the boundary set them, which the next generation's preparation charges again
-/// ([`operations::charge_process`]); the update itself has ended and stands.
-fn settle_raises(
-    schedulers: &[Sender<crate::scheduler::Message>],
-    head: Option<&std::sync::Mutex<crate::memory::client::StorageClient>>,
-    binding: &binding::WeightBinding,
-    wait: Duration,
-    generation: u64,
-) {
-    let Some(head) = head else {
-        return;
-    };
-    if let Err(error) = operations::settle_raises(schedulers, head, binding, wait) {
-        tracing::warn!(
-            generation,
-            error = format!("{error:#}"),
-            "the processes' reservations did not rise to what they hold past the update"
-        );
-    }
-}
-
 /// Refuses a launch that states no epoch or host, or a world whose inherited sockets disagree
 /// with the role it states, by name rather than at the claim or the first collective.
 fn check(launch: &EngineArgs) -> Result<()> {
@@ -1175,9 +1157,9 @@ pub(crate) struct MainProcess {
     /// start, while it is parked, or during a drain; applied once a promotion makes the engine
     /// serve.
     grow: bool,
-    /// The lend an epoch update's target holds from its start (`epoch::Lend`), which a grow
-    /// returns once its predecessor's storage is retired; the operations thread clears it then.
-    lend: Arc<std::sync::Mutex<Option<epoch::Lend>>>,
+    /// Predecessor epoch whose retirement triggers a `Message::Relist` on every scheduler so
+    /// shared-region blocks published during the predecessor's drain become visible.
+    relist_predecessor: Arc<std::sync::Mutex<Option<u64>>>,
     /// When the last promotion opened admission (`open_admission`), until the opening ended:
     /// the start of the admission pause `opened` states.
     promoted: Option<Instant>,
@@ -1205,10 +1187,8 @@ pub(crate) struct MainProcess {
     tuned: Option<Arc<Tuning>>,
     /// What the engine last announced it serves, which an attaching daemon is told.
     announced: Option<wire::EngineInfo>,
-    /// The start's asks for room the daemon has not responded to, by the id their `RoomWanted`
-    /// states, each with where its response goes; and the id the next ask takes.
-    rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
-    next_room: u64,
+    /// Per-GPU bytes reported by `PrepareExperts`, shrunk from the KV tail before `StartExperts`.
+    prepared_experts: BTreeMap<[u8; 16], u64>,
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
     /// host), lazily instantiated over `hlse-builtins` and the deployment's module.
     handlers: Arc<HandlerPool>,
@@ -1259,6 +1239,12 @@ pub(crate) struct MainProcess {
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-read rings or
     /// chase newly appended spans on every page.
     span_pager: Arc<std::sync::Mutex<service::span::Pager>>,
+    /// Background watcher polling the head Storage Server connection for unsolicited
+    /// `Event::Reclaim` / `Event::LiftReclaim` messages.
+    reclaim_watch: Option<operations::reclaim::ReclaimWatch>,
+    /// Tracks active GPU reclaim pressure and temporary switch-time host regions attached while
+    /// `host_tier = false`.
+    switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
     /// Whether the supervising daemon ended this process with `SIGTERM`: its requests then leave
@@ -1403,7 +1389,7 @@ impl MainProcess {
             recompute: false,
             warmed: false,
             grow: false,
-            lend: Arc::new(std::sync::Mutex::new(None)),
+            relist_predecessor: Arc::new(std::sync::Mutex::new(None)),
             promoted: None,
             readied: None,
             operations,
@@ -1415,8 +1401,7 @@ impl MainProcess {
             next_metrics: Instant::now() + report_period,
             tuned: None,
             announced: None,
-            rooms: BTreeMap::new(),
-            next_room: 1,
+            prepared_experts: BTreeMap::new(),
             handlers: Arc::new(HandlerPool::new()),
             fetches: Arc::default(),
             controller: Arc::new(std::sync::Mutex::new(None)),
@@ -1430,85 +1415,13 @@ impl MainProcess {
             shadow_held: false,
             succession_uncompared: Vec::new(),
             span_pager: Arc::new(std::sync::Mutex::new(service::span::Pager::new())),
+            reclaim_watch: None,
+            switch_host: Arc::new(std::sync::Mutex::new(
+                operations::reclaim::SwitchHostState::default(),
+            )),
             ending: None,
             terminated: false,
         })
-    }
-
-    /// The start's asks for room in its GPUs' quotas, relayed through this control thread to the
-    /// daemon ([`Self::want_room`]) and responded to by its `Room`: made for a recovery's start
-    /// from the closed epochs it retained, refused for every other (`crate::memory::room`). A
-    /// generation's load is answered here, out of the processes' reservations.
-    fn room(&self) -> Arc<dyn crate::memory::room::RoomAsk> {
-        Arc::new(room::Relay::new(self.inbox.0.clone()))
-    }
-
-    /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its response to
-    /// go to `response` once the daemon's `Room` names it.
-    ///
-    /// A serving engine that prepares a generation answers the room the generation's load asks
-    /// for (a pack of its package's constants, say) itself: the KV cache gives a generation no
-    /// room, so no graph is instantiated while any of its tail segments is given back, and the
-    /// room is lent out of the processes' reservations, within the published part of the ranks'
-    /// standing update rooms ([`binding::WeightBinding::lend_published`]). The lend runs on the
-    /// admin pool, since it reads the quotas and reserves at the Storage Server; an ask past that
-    /// part is refused with what the quota lacks, and the load fails with the refusal, and its
-    /// generation with it.
-    fn want_room(
-        &mut self,
-        devices: Vec<crate::memory::room::DeviceRoom>,
-        response: Sender<std::result::Result<(), String>>,
-    ) {
-        if let Update::Preparing(generation) = self.update {
-            let Some(binding) = self
-                .engine
-                .as_ref()
-                .map(|engine| Arc::clone(&engine.binding))
-            else {
-                let _ = response.send(Err("the engine has not started".to_owned()));
-                return;
-            };
-            let job: Job = Box::new(move || {
-                let lent = binding.lend_published(&devices).map_err(|error| {
-                    tracing::warn!(
-                        generation,
-                        ?devices,
-                        %error,
-                        "a generation's load lacks room in its quotas"
-                    );
-                    format!("generation {generation}'s load: {error}")
-                });
-                let _ = response.send(lent);
-                Completed::Noop
-            });
-            if self.admin_pool.send(job).is_err() {
-                let reason = "the engine admin pool ended".to_owned();
-                self.fail(
-                    reason.clone(),
-                    lifecycle::fault(proto::process::FaultKind::Work, reason, None),
-                );
-            }
-            return;
-        }
-        let id = self.next_room;
-        self.next_room += 1;
-        tracing::info!(id, devices = ?devices, "the start asks the daemon for room in its GPUs' quotas");
-        self.rooms.insert(id, response);
-        self.report(lifecycle::room_wanted(id, &devices));
-    }
-
-    /// `Room`: the daemon's response to the start's ask `id`, made or refused.
-    fn room_made(&mut self, room: proto::process::Room) {
-        let Some(response) = self.rooms.remove(&room.id) else {
-            tracing::warn!(id = room.id, "a room no ask of this process waits for");
-            return;
-        };
-        let responded = if room.refused.is_empty() {
-            Ok(())
-        } else {
-            Err(room.refused)
-        };
-        let _ = response.send(responded);
     }
 
     /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
@@ -2230,8 +2143,7 @@ impl MainProcess {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
                 // A synchronous video request's events are its job's: the handler responds to
                 // its record and its video once they ended.
-                if let Ok(video) =
-                    service::msgpack::decode::<handlers::VideoSession>(&req.session)
+                if let Ok(video) = service::msgpack::decode::<handlers::VideoSession>(&req.session)
                 {
                     return format_video(
                         &handlers,
@@ -2252,36 +2164,37 @@ impl MainProcess {
                         decoded.push((timed.choice, timed.at_ns, event));
                     }
                 }
-                let respond_fn = |key: &str,
-                                  request: &hlse::request::Request,
-                                  outputs: &[hlse::handler::Output]|
-                 -> std::result::Result<hlse::handler::Response, String> {
-                    // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
-                    // tokens in parallel and never contend with `/metrics` scrapes.
-                    let mut pooled = handlers
-                        .checkout(
-                            &builtins,
-                            package.as_ref(),
-                            handlers::HandlerContext::default(),
-                        )
-                        .map_err(|err| err.to_string())?;
-                    match pooled
-                        .get_mut()
-                        .map_err(|err| err.to_string())?
-                        .respond_without_probe(key, request, outputs)
-                    {
-                        Ok(resp) => Ok(resp),
-                        Err(err) => {
-                            if matches!(
-                                err,
-                                registry::Error::Fault(_) | registry::Error::Ended(_)
-                            ) {
-                                pooled.discard();
+                let respond_fn =
+                    |key: &str,
+                     request: &hlse::request::Request,
+                     outputs: &[hlse::handler::Output]|
+                     -> std::result::Result<hlse::handler::Response, String> {
+                        // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
+                        // tokens in parallel and never contend with `/metrics` scrapes.
+                        let mut pooled = handlers
+                            .checkout(
+                                &builtins,
+                                package.as_ref(),
+                                handlers::HandlerContext::default(),
+                            )
+                            .map_err(|err| err.to_string())?;
+                        match pooled
+                            .get_mut()
+                            .map_err(|err| err.to_string())?
+                            .respond_without_probe(key, request, outputs)
+                        {
+                            Ok(resp) => Ok(resp),
+                            Err(err) => {
+                                if matches!(
+                                    err,
+                                    registry::Error::Fault(_) | registry::Error::Ended(_)
+                                ) {
+                                    pooled.discard();
+                                }
+                                Err(err.to_string())
                             }
-                            Err(err.to_string())
                         }
-                    }
-                };
+                    };
                 let formatted = chat
                     .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -2325,14 +2238,13 @@ impl MainProcess {
                 // media request reads no cached block, so it goes to the scheduler of the
                 // fewest running requests, the first of them on a tie.
                 let routed = match &decoded {
-                    proto::request::Request::Generation(request) => service::lock(&router)
-                        .route(
-                            &engine_config,
-                            (&builtins, package.as_ref()),
-                            request,
-                            &slots,
-                            Some(req.waiter),
-                        ),
+                    proto::request::Request::Generation(request) => service::lock(&router).route(
+                        &engine_config,
+                        (&builtins, package.as_ref()),
+                        request,
+                        &slots,
+                        Some(req.waiter),
+                    ),
                     proto::request::Request::Media(_) => slots
                         .iter()
                         .enumerate()
@@ -2529,8 +2441,8 @@ impl MainProcess {
                 return self.end(ending);
             }
 
-            // The wait ends at the watchdog's deadline while a job is in flight, and at the
-            // metrics second otherwise.
+            // The wait ends at the watchdog's deadline while a job is in flight, at the periodic
+            // Sleep until the earliest stall deadline or the metrics second.
             let deadline = self
                 .watchdog
                 .deadline(&self.in_flight())
@@ -2660,7 +2572,19 @@ impl MainProcess {
                 result,
                 process,
             } => self.attached(&address, result, process),
-            Completed::Operated { front, id, result } => self.operated(front, id, *result),
+            Completed::Operated { front, id, result } => {
+                if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = *result {
+                    let mut devices: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+                    for rank in &allocs.ranks {
+                        if let Ok(gpu) = <[u8; 16]>::try_from(rank.gpu.as_slice()) {
+                            let entry = devices.entry(gpu).or_default();
+                            *entry = entry.saturating_add(rank.bytes);
+                        }
+                    }
+                    self.prepared_experts = devices;
+                }
+                self.operated(front, id, *result);
+            }
             Completed::FractionsLowered {
                 front,
                 id,
@@ -2673,6 +2597,10 @@ impl MainProcess {
                 }
                 self.operated(front, id, result.map(|()| None));
             }
+            Completed::ExpertsRoomMade { front, id, result } => match result {
+                Ok(()) => self.on_ranks(front, id, Ok(RankOperation::StartExperts)),
+                Err(error) => self.operated(front, id, Err(error)),
+            },
             Completed::InstallProgram { front, id, program } => {
                 self.install_program(front, id, program);
             }
@@ -2689,6 +2617,8 @@ impl MainProcess {
                 built,
                 result,
             } => self.program_installed(front, id, target, built, result),
+            Completed::Reclaim { gpu, bytes } => self.on_reclaim(gpu, bytes),
+            Completed::LiftReclaim { gpu } => self.on_lift_reclaim(gpu),
             Completed::Noop => {}
         }
     }
@@ -2753,7 +2683,6 @@ impl MainProcess {
                 }
             }
             Input::Faulted(rank) => self.faulted(rank),
-            Input::RoomWanted(devices, response) => self.want_room(devices, response),
             Input::Terminate => {
                 tracing::info!("received SIGTERM; shutting down the engine in order");
                 self.terminated = true;
@@ -2973,6 +2902,19 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
+        // Stop the head reclaim watcher before closing the engine so it releases its weak ref
+        // and socket fd cleanly before `Engine::close` tears down the session.
+        drop(self.reclaim_watch.take());
+        if let Some(engine) = self.engine.as_ref()
+            && let Some(head) = engine.head.as_ref()
+        {
+            let _ = operations::reclaim::detach_switch_host(
+                &engine.inboxes(),
+                head,
+                &engine.binding,
+                &self.switch_host,
+            );
+        }
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
         // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
         // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
@@ -3072,9 +3014,91 @@ impl MainProcess {
         }
     }
 
+    /// Handles an unsolicited Storage Server `Event::Reclaim { gpu, bytes }` on the serial
+    /// operations thread without blocking the control thread.
+    fn on_reclaim(&mut self, gpu: [u8; 16], bytes: u64) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(head) = engine.head.clone() else {
+            return;
+        };
+        if !lock(&self.switch_host).enqueue_reclaim(gpu, bytes) {
+            return;
+        }
+        let schedulers = engine.inboxes();
+        let binding = Arc::clone(&engine.binding);
+        let switch_host = Arc::clone(&self.switch_host);
+        let config = self.launch.engine_config.clone();
+        self.serial(Box::new(move || {
+            if let Err(error) = operations::reclaim::reclaim_queued_gpu(
+                &schedulers,
+                &head,
+                &binding,
+                &switch_host,
+                &config,
+                gpu,
+            ) {
+                tracing::warn!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    bytes,
+                    %error,
+                    "handling Storage Server GPU reclaim failed"
+                );
+                let _ = lock(&head).reclaimed(gpu, true);
+            }
+            Completed::Noop
+        }));
+    }
+
+    /// Handles an unsolicited Storage Server `Event::LiftReclaim { gpu }`: cancels any active
+    /// scheduler bound immediately on the control thread (`Message::LiftBound`) so a waiting
+    /// `reclaim_gpu` unblocks at once, then queues KV regrow and temporary host detach on the
+    /// serial operations thread.
+    fn on_lift_reclaim(&mut self, gpu: [u8; 16]) {
+        let lift_gen = lock(&self.switch_host).clear_pending(gpu);
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        for scheduler in &engine.schedulers {
+            let _ = scheduler
+                .inbox
+                .send(crate::scheduler::Message::LiftBound(None));
+        }
+        // While a generation update is in flight (`Prepare`/`Prepared`/`Trial`/`Committing`),
+        // old and new generation graphs coexist and `grow_after_update()` will regrow the KV
+        // cache and detach temporary host regions once the superseded generation actually drops.
+        if self.update != Update::Steady {
+            return;
+        }
+        let Some(head) = engine.head.clone() else {
+            return;
+        };
+        let schedulers = engine.inboxes();
+        let binding = Arc::clone(&engine.binding);
+        let switch_host = Arc::clone(&self.switch_host);
+        self.serial(Box::new(move || {
+            if let Err(error) = operations::reclaim::lift_reclaim(
+                &schedulers,
+                &head,
+                &binding,
+                &switch_host,
+                gpu,
+                lift_gen,
+            ) {
+                tracing::warn!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    %error,
+                    "lifting GPU reclaim failed"
+                );
+            }
+            Completed::Noop
+        }));
+    }
+
     /// The start ended: the engine is installed, and parks or opens admission.
     fn started(&mut self, started: Result<Engine>) {
-        let mut engine = match started {
+        let engine = match started {
             Ok(engine) => engine,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -3092,9 +3116,26 @@ impl MainProcess {
             });
             worker.on_fault(&faulted);
         }
-        // The lend an epoch update's target settled under is the main process's from here on: a
-        // grow returns it once the commit retired the predecessor's storage.
-        *lock(&self.lend) = engine.lend.take();
+        *lock(&self.relist_predecessor) = lock(&engine.relist_predecessor).take();
+        if let Some(head) = engine.head.as_ref() {
+            let completed = self.completed.0.clone();
+            match operations::reclaim::ReclaimWatch::start(head, move |signal| {
+                let message = match signal {
+                    operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
+                        Completed::Reclaim { gpu, bytes }
+                    }
+                    operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
+                        Completed::LiftReclaim { gpu }
+                    }
+                };
+                let _ = completed.send(message);
+            }) {
+                Ok(watch) => self.reclaim_watch = Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error, "starting head reclaim watcher failed");
+                }
+            }
+        }
         self.engine = Some(engine);
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();
@@ -3518,7 +3559,6 @@ impl MainProcess {
                 self.release();
             }
             command::Kind::Grow(_) => self.grow(),
-            command::Kind::Room(room) => self.room_made(room),
             // The interface's reader hands each answer to the ask that waits for it
             // (`egress::Relay::answer`): one here answers an ask that stopped waiting.
             command::Kind::Dialed(_)
@@ -3672,50 +3712,7 @@ impl MainProcess {
         // The sandbox's probe forwards of the generation end within the epoch's comparison bound,
         // or the generation is abandoned.
         let bound = self.launch.engine_config.worker.compare_timeout;
-        // A generation takes the ranks' standing update rooms and what the quota leaves beside
-        // them, and nothing of the KV cache: the cache gives no segment back while a generation
-        // prepares, so none of its graphs is instantiated while any tail segment of the cache is
-        // given back. A generation the room cannot hold is refused before it captures, and a
-        // growth of the processes the quota cannot hold fails it before it is stated prepared.
-        let parts = self.segment_parts().ok();
-        // Once the generation's storages are allocated, what they grew the epoch's processes by
-        // past their reservations on each GPU (which hold the growth part of the standing update
-        // room) is charged in its quota before the generation is stated prepared
-        // ([`operations::charge_process`]); a growth the quota refuses fails the preparation,
-        // and its discard releases it.
-        let charge_parts = parts.clone();
-        let charge = move || -> Result<()> {
-            let Some((_, _, binding)) = &charge_parts else {
-                return Ok(());
-            };
-            let grown: Vec<_> = binding
-                .process_use()?
-                .into_iter()
-                .filter(|process| process.growth() > 0)
-                .collect();
-            if grown.is_empty() {
-                return Ok(());
-            }
-
-            operations::charge_process(binding, &grown)
-        };
-        let room_workers = workers.clone();
         let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
-        let stated = options.as_ref().map(|options| options.stated.clone());
-        let room = move |recaptured: &[crate::worker::Recaptured],
-                         shapes: &generation::Shapes|
-              -> Result<()> {
-            let Some((_, _, binding)) = &parts else {
-                return Ok(());
-            };
-            let rooms = generation::update_room(
-                &room_workers,
-                binding,
-                recaptured,
-                (shapes, stated.as_ref()),
-            )?;
-            generation::refuse_lacking(generation, &rooms)
-        };
         let mut shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
             // Resolve package probes on the preparation worker thread rather than the control loop
@@ -3767,7 +3764,6 @@ impl MainProcess {
                 &binding,
                 peer_modules.as_ref(),
                 &boundary,
-                &room,
             )
             .and_then(|sources| {
                 // A generation that composes another drafter has the schedulers ask the model of
@@ -3790,7 +3786,6 @@ impl MainProcess {
                     drafter.as_ref(),
                 );
                 generation::ready_first(route.as_ref(), &workers, generation)?;
-                charge().context("charging what the preparation grew the process by")?;
                 let opens = verified_opens + (binding.opens() - opened_before);
                 let prepared = Prepared {
                     schedule,
@@ -4153,8 +4148,6 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
-        let head = engine.head.clone();
-        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             if let Err(error) = generation::discard(&workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
@@ -4162,7 +4155,6 @@ impl MainProcess {
             if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
                 tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
-            settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
             Completed::Noop
         }));
         self.grow_after_update();
@@ -4342,8 +4334,6 @@ impl MainProcess {
         // Generation numbers are the daemon's, so it is not the trial's number less one.
         let kept = self.kept.unwrap_or(self.generation);
         let updating = self.updating;
-        let head = engine.head.clone();
-        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             // The trial's buckets after its hottest group switch before the commit; a switch
             // that failed ends the trial in a rollback instead.
@@ -4360,9 +4350,6 @@ impl MainProcess {
                     ((generation, kept), kept_numerics),
                     limits.as_ref(),
                 );
-                if rolled.is_ok() {
-                    settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
-                }
                 return Completed::RolledBack {
                     update: updating,
                     kept,
@@ -4377,9 +4364,6 @@ impl MainProcess {
                 generation,
                 renumbered,
             );
-            if committed.is_ok() {
-                settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
-            }
             Completed::Committed {
                 generation,
                 result: committed,
@@ -4493,8 +4477,6 @@ impl MainProcess {
             switching.stop();
         }
         let updating = self.updating;
-        let head = engine.head.clone();
-        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             let rolled = generation::rollback(
                 &schedulers,
@@ -4504,9 +4486,6 @@ impl MainProcess {
                 ((generation, kept), kept_numerics),
                 limits.as_ref(),
             );
-            if rolled.is_ok() {
-                settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
-            }
             if let Some(Err(error)) = switching.map(generation::Switching::finish) {
                 tracing::info!(generation, %error, "the trial's buckets stopped switching");
             }
@@ -4690,34 +4669,31 @@ impl MainProcess {
                 return;
             }
         };
-        let lend = Arc::clone(&self.lend);
+        let relist = Arc::clone(&self.relist_predecessor);
+        let switch_host = Arc::clone(&self.switch_host);
         let transfers = self
             .engine
             .as_ref()
             .map(|engine| Arc::clone(&engine.transfers));
-        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
-            // A lend the target kept past its admission returns first, once its predecessor's
-            // storage is retired; until then the cache grows only within its share.
-            let kept = lock(&lend).clone();
-            if let Some(kept) = kept {
-                match epoch::return_lend(&schedulers, &head, &binding, &kept, wait) {
-                    Ok(true) => {
-                        *lock(&lend) = None;
-                        // The predecessor's storage is retired: it publishes nothing more into
-                        // the regions the target shared with it, so each scheduler learns the
-                        // pool's catalogue again (the blocks it committed while it drained, less
-                        // those it evicted), no request waiting for the listing. A scheduler
-                        // that stopped reports its own failure.
+            // Once the predecessor's storage is retired it publishes nothing more into the regions
+            // the target shared with it, so each scheduler learns the pool's catalogue again (the
+            // blocks committed during the drain, less those evicted).
+            let predecessor = *lock(&relist);
+            if let Some(predecessor) = predecessor {
+                match binding.holds_storage_of(predecessor) {
+                    Ok(false) => {
+                        *lock(&relist) = None;
                         for scheduler in &schedulers {
                             let _ = scheduler.send(crate::scheduler::Message::Relist);
                         }
                     }
-                    Ok(false) => {}
+                    Ok(true) => {}
                     Err(error) => tracing::warn!(
+                        predecessor,
                         error = %format!("{error:#}"),
-                        "the target keeps the lend: its KV cache did not give back its tail past \
-                         its share, and the next grow tries again"
+                        "checking whether the predecessor's storage retired failed; will retry on \
+                         the next grow"
                     ),
                 }
             }
@@ -4738,6 +4714,19 @@ impl MainProcess {
             }
             if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
                 tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
+            }
+            if lock(&switch_host).ready_to_detach()
+                && let Err(error) = operations::reclaim::detach_switch_host(
+                    &schedulers,
+                    &head,
+                    &binding,
+                    &switch_host,
+                )
+            {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "detaching temporary switch host regions after grow failed"
+                );
             }
             Completed::Noop
         }));
@@ -4864,9 +4853,29 @@ impl MainProcess {
                 );
             }
             Kind::StartExperts(start) => {
-                self.on_ranks(front, start.id, Ok(RankOperation::StartExperts));
+                let devices = std::mem::take(&mut self.prepared_experts);
+                if devices.values().any(|&bytes| bytes > 0)
+                    && let Ok((schedulers, head, binding)) = self.segment_parts()
+                {
+                    let wait = self.launch.engine_config.worker.compare_timeout;
+                    let id = start.id;
+                    self.serial(Box::new(move || {
+                        let result = operations::shrink_for_limits(
+                            &schedulers,
+                            &head,
+                            &binding,
+                            &devices,
+                            false,
+                            wait,
+                        );
+                        Completed::ExpertsRoomMade { front, id, result }
+                    }));
+                } else {
+                    self.on_ranks(front, start.id, Ok(RankOperation::StartExperts));
+                }
             }
             Kind::AbortExperts(abort) => {
+                self.prepared_experts.clear();
                 self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
@@ -4899,9 +4908,9 @@ impl MainProcess {
             }
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::HoldShadow(hold) => self.hold_shadow(front, &hold),
-            Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {
+                self.prepared_experts.clear();
                 let order: BTreeMap<String, Vec<u32>> = commit
                     .order
                     .into_iter()

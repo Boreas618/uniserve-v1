@@ -297,6 +297,8 @@ impl Scheduler {
             // A lend of this queue pair ended (its importer gave it back or its lease passed):
             // a notice to the lender, which only a draining scheduler waits on.
             (RequestId(0), Completion::Returned { .. }) => None,
+            // Authoritative fixity notices to the allocator (`FirstFit` proposes no moves).
+            (RequestId(0), Completion::Fixed { .. }) => None,
             completion => Some(completion),
         }
     }
@@ -1957,4 +1959,64 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
         server_error(worker1.host_part(switch_name, 0, 4096, None)),
         ErrorKind::Invalid
     );
+}
+
+/// Protocol v53 `Request::Segments`: an open engine head reads the authoritative segment table
+/// for a shared device region even after another epoch withdraws or grants segments.
+#[test]
+fn head_reads_authoritative_region_segments_across_concurrent_epoch_changes() {
+    let server = Running::with_children(None);
+    let mut daemon = head(&server.socket);
+    let ranks = vec![scope("text", 0)];
+    let claim1 = daemon
+        .claim(Claimant::Head, 1, ranks.clone(), Vec::new())
+        .unwrap();
+    let claim2 = daemon.claim(Claimant::Head, 2, ranks, Vec::new()).unwrap();
+    let units = arena("prefill", 0);
+
+    let mut head1 = engine_head(&server.socket, 1, claim1);
+    let (opened1, _) = head1.open_pool(shared_layout(1)).unwrap();
+    assert!(opened1.segments[UNITS].is_empty());
+    head1
+        .grant(units.clone(), 0, &[(segment(1, 0), 4), (segment(1, 1), 4)])
+        .unwrap();
+
+    // Epoch 2 opens when both segments are present, then Epoch 1 withdraws segment 1/1.
+    let mut head2 = engine_head(&server.socket, 2, claim2);
+    let (opened2, _) = head2.open_pool(shared_layout(2)).unwrap();
+    assert_eq!(
+        opened2.segments[UNITS],
+        [(segment(1, 0), 0, 4), (segment(1, 1), 4, 4)]
+    );
+    head1.withdraw(units.clone(), segment(1, 1)).unwrap();
+
+    // Epoch 2 queries the live table via `Request::Segments` and sees only `1/0`, plus
+    // Protocol v54 `peer_mapped_units == Some(4)` (Epoch 1 withdrew `1/1`) and `sessions == 2`.
+    let (segs, peer_mapped, sessions) = head2.region_state(units.clone()).unwrap();
+    assert_eq!(segs, [(segment(1, 0), 0, 4)]);
+    assert_eq!(peer_mapped, Some(4));
+    assert_eq!(sessions, Some(2));
+
+    // Epoch 2 re-grants `1/1` contiguously at unit 4, and both heads observe both segments.
+    // Epoch 1 still maps only 4 units while Epoch 2 maps 8, so Epoch 2's peer cap stays 4.
+    head2
+        .grant(units.clone(), 4, &[(segment(1, 1), 4)])
+        .unwrap();
+    assert_eq!(
+        head1.segments(units.clone()).unwrap(),
+        [(segment(1, 0), 0, 4), (segment(1, 1), 4, 4)]
+    );
+    assert_eq!(head2.region_state(units.clone()).unwrap().1, Some(4));
+
+    // Unknown region is refused as invalid.
+    assert_eq!(
+        server_error(head2.segments("missing region".into())),
+        ErrorKind::Invalid
+    );
+
+    // Once Epoch 1 closes its session, Epoch 2 observes `peer_mapped == None` and `sessions == 1`.
+    head1.close_pool().unwrap();
+    let (_, peer_after, sessions_after) = head2.region_state(units).unwrap();
+    assert_eq!(peer_after, None);
+    assert_eq!(sessions_after, Some(1));
 }

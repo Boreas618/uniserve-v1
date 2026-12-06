@@ -1432,7 +1432,6 @@ impl HandlerHost {
         self.registry
             .call(INTERFACE, key, RESPOND, &(request, outputs))
     }
-
 }
 
 #[cfg(test)]
@@ -1826,7 +1825,9 @@ mod tests {
                 models: vec!["qwen3-test".to_owned()],
                 capabilities: br#"{"video":{},"video_jobs":{}}"#.to_vec(),
                 stats_json: stats.to_vec(),
-                events_json: br#"[{"id":1,"time":10,"kind":"step","labels":{},"fields":{},"revision":1}]"#.to_vec(),
+                events_json:
+                    br#"[{"id":1,"time":10,"kind":"step","labels":{},"fields":{},"revision":1}]"#
+                        .to_vec(),
                 fetch: Some(Arc::new(fetch)),
                 ..HandlerContext::default()
             },
@@ -2190,7 +2191,9 @@ mod tests {
                 );
                 // Its response goes to the frontend's response server.
                 assert_eq!(
-                    request.replies_to().map(|reply_to| reply_to.address.as_str()),
+                    request
+                        .replies_to()
+                        .map(|reply_to| reply_to.address.as_str()),
                     Some("127.0.0.1:9000")
                 );
             }

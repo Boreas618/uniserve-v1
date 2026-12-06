@@ -36,8 +36,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use platform::{
-    Behind, CopyBatch, Device, DeviceAllocation, DeviceId, DualMapping, Function, Issued,
-    LaunchConfig, Lease, Library, PinnedBuffer, SegmentKind, Stream, WriteLease,
+    Behind, CopyBatch, Device, DeviceId, DualMapping, Function, Issued, LaunchConfig, Lease,
+    Library, PinnedBuffer, SegmentKind, Stream, WriteLease,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -427,7 +427,7 @@ pub struct StepDescView {
 /// until that point. A write that finds no free region waits for the oldest held point.
 struct Staging {
     memory: Arc<PinnedBuffer>,
-    device: Arc<DeviceAllocation>,
+    device: platform::private::PrivateAllocation,
     scatter: Function,
     /// Where the next region begins (rounded up to 8-byte alignment before allocation).
     head: usize,
@@ -451,7 +451,7 @@ impl Staging {
         let scatter = library.kernel("scatter_u32")?;
         Ok(Self {
             memory: Arc::new(PinnedBuffer::new(device, bytes)?),
-            device: Arc::new(DeviceAllocation::linear(device, bytes)?),
+            device: platform::private::allocate(device, bytes)?,
             scatter,
             head: 0,
             held: VecDeque::new(),
@@ -1605,11 +1605,20 @@ impl PageTables {
                     self.columns
                 )));
             }
-            let entries = indices(
-                change.pages.as_deref(),
-                (block.bytes, &block.offsets),
-                |field| block.aligns[field],
-            )
+            // Column 0 holds the slot's live recurrent state; columns `>= 1` in the device state
+            // table are read exclusively by `prepare_inputs` to pick a writable checkpoint target
+            // for recurrent kernels, while host-side checkpoint restores (`BeforeReplay`) read
+            // `BlockTables::own`. Clearing non-writable checkpoint columns (pinned prefix
+            // checkpoints or committed checkpoints relocated to hardware-RO `ImmutableArena`) to
+            // `NO_PAGE` prevents kernels from ever writing to a read-only checkpoint page.
+            let state_pages = if position > 0 && !change.writable {
+                None
+            } else {
+                change.pages.as_deref()
+            };
+            let entries = indices(state_pages, (block.bytes, &block.offsets), |field| {
+                block.aligns[field]
+            })
             .map_err(refusal)?;
             let fields = self.aligns.len();
             for (field, entry) in entries.into_iter().enumerate() {
@@ -2579,7 +2588,7 @@ mod tests {
                         .expect_err("write to leading GuardHole must fault")
                 }
                 "read_guard_after" => {
-                    let scratch = DeviceAllocation::linear(device, 64).unwrap();
+                    let scratch = platform::DeviceAllocation::linear(device, 64).unwrap();
                     launch_read_u32(
                         device,
                         &stream,
@@ -2609,5 +2618,47 @@ mod tests {
         let ptx = std::str::from_utf8(SCATTER_U32_PTX).expect("valid UTF-8 PTX");
         assert!(ptx.contains(".version 7.0"));
         assert!(ptx.contains(".visible .entry scatter_u32("));
+    }
+
+    /// Overwritten checkpoint columns (`position >= 1`) in the device state table are write
+    /// targets for recurrent kernels: read-only checkpoints (`writable: false`, such as pinned
+    /// prefix checkpoints or published checkpoints in `ImmutableArena`) must remain `NO_PAGE` so
+    /// no kernel ever writes to a read-only page, while live state (`position: 0`) and writable
+    /// private checkpoints remain populated.
+    #[test]
+    fn non_writable_overwritten_checkpoints_are_cleared_while_writable_and_live_pages_remain() {
+        let layout = layout();
+        // 1 slot -> 2 rows, width 2 -> 3 columns (live 0, checkpoints 1 and 2), 1 state field.
+        let mut tables = PageTables::meta(&layout, 1, 2).unwrap();
+        let state_change = |position, offset, writable| Change {
+            imported: false,
+            slot: 1,
+            class: 1,
+            position,
+            pages: Some(vec![page(offset, 512)]),
+            reset: false,
+            writable,
+        };
+
+        tables
+            .apply(
+                &[
+                    state_change(0, 1536, true),
+                    state_change(1, 2560, true),
+                    state_change(2, 3584, false),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(tables.host_state()[0], 3);
+        assert_eq!(tables.host_state()[1], 5);
+        assert_eq!(tables.host_state()[2], NO_PAGE);
+
+        // Publishing/relocating checkpoint 1 marks it read-only and clears its device write slot
+        // while leaving the live state column untouched.
+        tables.apply(&[state_change(1, 4608, false)], None).unwrap();
+        assert_eq!(tables.host_state()[0], 3);
+        assert_eq!(tables.host_state()[1], NO_PAGE);
+        assert_eq!(tables.host_state()[2], NO_PAGE);
     }
 }

@@ -3,6 +3,8 @@
 
 use std::sync::Mutex;
 
+use platform::DeviceAllocation;
+
 use super::*;
 
 #[test]

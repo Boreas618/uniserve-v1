@@ -22,13 +22,15 @@
 //! its own binding ([`operator`]), and the scheduler node's pause orders a boundary operation
 //! against the batches of every rank, a peer's included.
 
+pub(crate) mod reclaim;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::executor::messages::{DataOperation, RankOperation, RankReports};
 use crate::executor::upstream::Operate;
-use crate::process::binding::{ProcessUse, WeightsUpdated};
+use crate::process::binding::WeightsUpdated;
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
@@ -105,17 +107,13 @@ pub(crate) fn wake(
     Ok(reached)
 }
 
-/// Gives the KV cache's tail segments back until every device of the engine has the room the
-/// device's quota must hold beside everything it reserves: `bytes`, or for a GPU `devices` names
-/// by its identity, the bytes stated for it (`ResizeCache { MakeRoom }`). The requests that hold
+/// Gives the KV cache's tail segments back until every device `devices` names (by GPU UUID)
+/// has the room its quota must hold beside everything it reserves (used by in-place
+/// `mem_fraction_static` lowering and in-place expert redistribution). The requests that hold
 /// the tail run on, and the release takes it once they let it go (`Message::Bound`), within
-/// `wait`, the update's preparation bound; [`epoch::grow`] takes it back. With `demote`, as a
-/// generation update's room asks, each region's scheduler first stores to the host tier the
-/// cached blocks its shrink evicts that have no host copy (`Message::Demote`), so the prefixes
-/// the yield takes from the device stay reusable from host memory, and the requests that hold
-/// the tail do not run on: they give way at once, their KV kept in the host tier, and resume
-/// from it once the region has room for them (a yielding `Message::Bound`), since a generation
-/// update cannot wait for them to end.
+/// `wait`; [`epoch::grow`] takes it back. With `demote`, each region's scheduler first stores to
+/// the host tier the cached blocks its shrink evicts that have no host copy (`Message::Demote`),
+/// and requests holding the tail give way to host memory.
 ///
 /// For each region of the KV planes, the segments released are the fewest from the tail whose
 /// release leaves every device of the region's ranks the room; segment 0 is kept. Every region
@@ -125,19 +123,18 @@ pub(crate) fn wake(
 ///
 /// When even a release of every segment past the first leaves a device too little room, with
 /// nothing changed; a region whose pages still reach past what its release keeps once `wait`
-/// passed, naming the units past it and the running requests that hold them, one whose bound
-/// a drain ended, or, with `demote`, one whose requests past the bound the host tier cannot
-/// keep, with the regions decided before it released; a scheduler that stopped, the Storage
-/// Server's refusal, or a rank's failure.
-pub(crate) fn make_room(
+/// passed, one whose bound a drain ended, or, with `demote`, one whose requests past the bound
+/// the host tier cannot keep; a scheduler that stopped, the Storage Server's refusal, or a rank's
+/// failure.
+pub(crate) fn shrink_for_limits(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
-    (bytes, devices): (u64, &BTreeMap<[u8; 16], u64>),
+    devices: &BTreeMap<[u8; 16], u64>,
     demote: bool,
     wait: Duration,
 ) -> Result<()> {
-    let needed = |gpu: &[u8; 16]| devices.get(gpu).copied().unwrap_or(bytes);
+    let needed = |gpu: &[u8; 16]| devices.get(gpu).copied().unwrap_or(0);
 
     // Per region of the KV planes whose release makes room: its index, its number, the
     // scheduler that resizes it, the first segment released and the units the region keeps,
@@ -211,8 +208,7 @@ pub(crate) fn make_room(
         if !room.holds(needed(gpu), freed) {
             bail!(
                 "a release of every KV cache segment past the first across all regions leaves \
-                 a device too little room for {bytes} bytes (by device {devices:?}, freed \
-                 {freed}): {room:?}"
+                 a device too little room (by device {devices:?}, freed {freed}): {room:?}"
             );
         }
     }
@@ -286,120 +282,31 @@ pub(crate) fn make_room(
     Ok(())
 }
 
-/// Charges what a generation's preparation grew the epoch's processes by in their GPUs' quotas,
-/// once the preparation allocated its storages (its kernel modules loaded, what a native module
-/// allocated for itself) and before it reports the generation prepared. `grown` is each process
-/// on a GPU that measured past its reservation there ([`WeightBinding::process_use`]), which
-/// holds the growth part of the ranks' standing update rooms beside what the process measured
-/// when it last settled: the process's `StorageTag::Process` is raised to what it measured, out of
-/// what the quota leaves. The KV cache gives nothing back for it. The reservations return to
-/// what the processes measure with the growth part once the update's commit, rollback or
-/// discard released the superseded storages (`WeightBinding::settle_process`).
+/// Sets every rank's share of its GPU to `fractions`'s, by the rank's number
+/// (`ResizeCache { Fraction }`): each GPU's cache gives back its tail segments until it fits the
+/// new limit ([`shrink_for_limits`], whose requests are waited for within `wait`; with `demote`
+/// the blocks the shrink evicts are stored to the host tier first and the requests that hold the
+/// tail give way), and every rank then reserves under the new share. A share that does not fall
+/// gives nothing back.
 ///
 /// # Errors
 ///
-/// The quota's refusal of a raise, naming the growth past the standing room. The preparation
-/// fails with it, and its discard releases what it allocated.
-pub(crate) fn charge_process(binding: &WeightBinding, grown: &[ProcessUse]) -> Result<()> {
-    tracing::info!(
-        ?grown,
-        "a generation's preparation grew the process past its standing update room"
-    );
-    let measured: BTreeMap<[u8; 16], u64> = grown
-        .iter()
-        .map(|process| (process.gpu, process.measured))
-        .collect();
-    binding.charge_process(&measured).with_context(|| {
-        let past: u64 = grown.iter().map(ProcessUse::growth).sum();
-        format!(
-            "the generation grew the process {past} bytes past its standing update room, and the \
-             GPU's quota holds no more for it"
-        )
-    })
-}
-
-/// Raises each process's `StorageTag::Process` to what it settles at once a generation update ended
-/// (its commit, rollback or discard released the superseded storages at a batch boundary):
-/// what the process measures with the growth part of its standing update room
-/// ([`ProcessUse::settled`]), on every GPU where that passes what the reservation charges, this
-/// process's and every peer's. The boundary lowered every reservation that falls
-/// (`WeightBinding::settle_process`) and ended the generation's lend; a rise returns what the
-/// generation's storages were lent of the reservation (`WeightBinding::lend_published`), which
-/// the superseded storages' release gave the quota back, and beyond it is storage the process
-/// keeps past the update, which the GPU's quota holds from the KV cache: its tail segments are given back first, as a
-/// `ResizeCache { MakeRoom }` gives them ([`make_room`], the blocks the yield evicts demoted to
-/// the host tier), until each GPU's quota has room for the rise beside the Transfer Server's
-/// headroom, and only then is the reservation raised. Runs on the operations thread, after the
-/// boundary and before the update's grow, which grows the cache into what remains.
-///
-/// # Errors
-///
-/// As [`make_room`], when the cache cannot give the room back, or the quota's refusal of the
-/// raise; the reservations stand as the boundary left them.
-pub(crate) fn settle_raises(
-    schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
-    binding: &WeightBinding,
-    wait: Duration,
-) -> Result<()> {
-    let raised: Vec<ProcessUse> = binding
-        .process_use()?
-        .into_iter()
-        .filter(|process| process.settle_raise() > 0)
-        .collect();
-    if raised.is_empty() {
-        return Ok(());
-    }
-    tracing::info!(
-        ?raised,
-        "the processes keep storage past the update's end: the KV cache gives their GPUs' quotas \
-         the room before their reservations rise"
-    );
-
-    // The room each GPU's quota must have beside what it reserves: the rise, not yet reserved.
-    let rises: BTreeMap<[u8; 16], u64> = raised
-        .iter()
-        .map(|process| (process.gpu, process.settle_raise()))
-        .collect();
-    make_room(schedulers, head, binding, (0, &rises), true, wait)
-        .context("making room in the GPUs' quotas for the processes' storage past the update")?;
-
-    let settled: BTreeMap<[u8; 16], u64> = raised
-        .iter()
-        .map(|process| (process.gpu, process.settled()))
-        .collect();
-    binding
-        .charge_process(&settled)
-        .context("raising the processes' reservations to what they hold past the update")
-}
-
-/// Sets every rank's share of its GPU to `fractions`'s, by the rank's number, and the fraction
-/// an epoch update lends the quota beside it to `lent` (`ResizeCache { Fraction }`): each GPU's
-/// cache gives back its tail segments until it fits the part of the new limit the cache may
-/// fill, the lend aside ([`make_room`], whose requests are waited for within `wait`; with
-/// `demote` the blocks the shrink evicts are stored to the host tier first and the requests that
-/// hold the tail give way), and every rank then reserves under the share with the lend. A share
-/// that does not fall gives nothing back, and neither does a lend that grows or ends: the cache
-/// never took any of it.
-///
-/// # Errors
-///
-/// As [`make_room`], with nothing changed, when the cache cannot give back enough; the quota's
-/// refusal of the new limit.
+/// As [`shrink_for_limits`], with nothing changed, when the cache cannot give back enough; the
+/// quota's refusal of the new limit.
 pub(crate) fn set_shares(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
-    (fractions, lent): (&BTreeMap<u32, f64>, f64),
+    fractions: &BTreeMap<u32, f64>,
     demote: bool,
     wait: Duration,
 ) -> Result<()> {
     let lowered = binding.lowered_limits(fractions)?;
     if !lowered.is_empty() {
-        make_room(schedulers, head, binding, (0, &lowered), demote, wait)?;
+        shrink_for_limits(schedulers, head, binding, &lowered, demote, wait)?;
     }
     binding
-        .set_fractions(fractions, lent)
+        .set_fractions(fractions)
         .context("reserving under the shares of the GPUs")
 }
 
@@ -500,18 +407,20 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
 
 /// What a peer runs each operation of the scheduler node's data plane with
 /// (`crate::executor::upstream::Upstream::serve`): [`operate`] on `binding` and `workers`, this
-/// process's, with `tuning`, the peer's step values, which a relayed `Tune` replaces. `config` is the epoch's engine configuration, whose bounds the graph
-/// options of a measured generation are resolved against.
+/// process's, with `tuning`, the peer's step values, which a relayed `Tune` replaces.
 pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
-    (peer_modules, shadow): (Arc<PeerModules>, Arc<ShadowMember>),
+    (peer_modules, shadow, hosts): (
+        Arc<PeerModules>,
+        Arc<ShadowMember>,
+        Arc<Mutex<StorageClient>>,
+    ),
     tuning: Arc<ArcSwap<Tuning>>,
-    config: proto::config::EngineConfig,
 ) -> Operate {
     Box::new(move |operation| {
         operate(
-            (&binding, &workers, &config),
-            (&peer_modules, &shadow, &*tuning),
+            (&binding, &workers),
+            (&peer_modules, &shadow, &hosts, &*tuning),
             operation,
         )
         .map_err(|error| format!("{error:#}"))
@@ -525,12 +434,13 @@ pub(crate) fn operator(
 ///
 /// What the operation fails with.
 fn operate(
-    (binding, workers, config): (
-        &Arc<WeightBinding>,
-        &[Arc<Worker>],
-        &proto::config::EngineConfig,
+    (binding, workers): (&Arc<WeightBinding>, &[Arc<Worker>]),
+    (peer_modules, shadow, hosts, tuning): (
+        &Arc<PeerModules>,
+        &ShadowMember,
+        &Mutex<StorageClient>,
+        &ArcSwap<Tuning>,
     ),
-    (peer_modules, shadow, tuning): (&Arc<PeerModules>, &ShadowMember, &ArcSwap<Tuning>),
     operation: DataOperation,
 ) -> Result<Vec<u8>> {
     use DataOperation as Operation;
@@ -540,26 +450,6 @@ fn operate(
         Err(remaining) => remaining,
     };
     let reply = match operation {
-        Operation::UpdateRoom { options } => {
-            // Options that shape the runners otherwise measure their shapes; options of other
-            // modules alone keep them, and every graph of them is counted.
-            let serving = config.graph_options();
-            let reshapes = options
-                .as_ref()
-                .is_some_and(|options| options.reshapes(&serving));
-            let shapes = match &options {
-                Some(options) if reshapes => super::generation::measure_for_room(
-                    workers,
-                    binding,
-                    options,
-                    &super::shapes::runner_options(config, options)?,
-                )?,
-                _ => super::generation::Shapes::new(),
-            };
-            encoded(&super::generation::update_room_here(
-                workers, binding, &shapes,
-            )?)
-        }
         Operation::AwaitModules { generation } => {
             let bound = tuning.load().compare_timeout;
             encoded(&peer_modules.await_staged(generation, bound)?)
@@ -588,6 +478,34 @@ fn operate(
             }
             crate::probes::serve(&builtins, package.as_ref());
             encoded(&RankReports::None)
+        }
+        Operation::AttachHost {
+            attachments,
+            entries,
+        } => {
+            {
+                let mut hosts = lock(hosts);
+                for attach in &attachments {
+                    // Peer Storage Server holds a host-only session (`open_hosts`), so attach
+                    // the region without scheduler class bindings or group parts.
+                    let peer_attach = storage::runtime::HostAttachment {
+                        region: attach.region.clone(),
+                        bindings: Vec::new(),
+                        parts: Vec::new(),
+                    };
+                    hosts.attach_host(peer_attach)?;
+                }
+            }
+            binding.attach_temporary_host_parts_here(&attachments, &entries)?;
+            encoded(&())
+        }
+        Operation::DetachHost { names } => {
+            binding.detach_temporary_host_parts_here(&names)?;
+            let mut hosts = lock(hosts);
+            for name in names {
+                let _ = hosts.detach_host(name);
+            }
+            encoded(&())
         }
         Operation::Rank(operation) => encoded(&here(binding, &operation)?),
         _ => unreachable!("handled by WeightBinding::run_data_operation"),

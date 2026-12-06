@@ -644,6 +644,26 @@ impl Chained {
         }
         Some((self.chain, *self.digests))
     }
+
+    /// The per-context block digests (`[ctx][k]`) hashed for this chain.
+    pub fn block_digests(&self) -> (res: &Vec<Vec<Key>>) {
+        &self.digests.blocks
+    }
+
+    /// Number of block-aligned chain prefixes (`prompt.len() / block_size + 1`).
+    pub fn chain_len(&self) -> (res: usize) {
+        self.chain.len()
+    }
+
+    /// The snapshot digest at block-aligned depth `k` (`0 <= k < chain_len()`) of overwritten
+    /// context `ctx` under declaration version `ver`.
+    pub fn snapshot_digest(&self, ver: usize, ctx: usize, k: usize) -> (res: Option<Key>) {
+        if k >= self.chain.len() {
+            return None;
+        }
+        let none: Vec<Token> = Vec::new();
+        Some(final_digest(ver, ctx, KeyForm::Snapshot, &self.chain[k], none.as_slice()))
+    }
 }
 
 impl Clone for Chained {

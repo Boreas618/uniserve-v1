@@ -337,19 +337,6 @@ pub open spec fn spec_updater_events(pre: SpecUpdater, post: SpecUpdater) -> boo
     spec_updater_same_or_settled(pre, post)
 }
 
-/// Concrete updater transition for `Input::RoomMade`: no-op outside `Preparing`; in `Preparing`,
-/// either leaves `SpecUpdater` unchanged (room granted) or abandons (`spec_updater_abandon`).
-pub open spec fn spec_updater_room_made(pre: SpecUpdater, post: SpecUpdater) -> bool {
-    &&& spec_updater_inv(post)
-    &&& match pre.active {
-        Some(u) if u.stage == Stage::Preparing && !u.back => {
-            ||| post == pre
-            ||| spec_updater_abandon(pre, post)
-        }
-        _ => post == pre,
-    }
-}
-
 /// Concrete updater transition for the end of a relaunch (`Updater.tla` `Relaunched`): during
 /// rollback (`Switching(back=true)`) it stays in rollback or settles strictly `RolledBack`; on
 /// trial, where a lost target is started again, it moves on as an engine's event does (the
@@ -681,7 +668,6 @@ pub open spec fn spec_updater_done(pre: SpecUpdater, post: SpecUpdater) -> bool 
     } else {
         ||| spec_updater_effect_reply(pre, post)
         ||| spec_updater_same_or_settled(pre, post)
-        ||| spec_updater_room_made(pre, post)
         ||| spec_updater_relaunched(pre, post)
     }
 }

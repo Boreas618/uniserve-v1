@@ -17,7 +17,7 @@
 //!   generation form, inside the serving engines;
 //! - step options: in place, at the engines' next step or immediately in the daemon.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -287,110 +287,6 @@ pub(crate) fn weight_peers_for(
     peers
 }
 
-/// Returns `{ gpu -> 1 }` for every GPU of `deployment` on a host in `peer_hosts` whose quota
-/// usage plus Transfer Server headroom (unheld `transfer_context` plus `transfer_staging`)
-/// exceeds its quota `limit`.
-///
-/// A deployment that started single-node (`peer_hosts = 0`) filled its KV cache with
-/// `transfer_staging = 0`; once grown to multi-node, `transfer_staging` adds 512 MiB of headroom,
-/// creating a quota deficit until `EngineOp::ReserveStorage` shrinks the serving KV cache tail.
-/// Asking for `1` byte on each affected GPU causes `Room::holds` to release the fewest tail KV
-/// segments covering `quota_deficit + 1` so remote weight exposures do not fail on
-/// `StorageTag::TransferContext` or `StorageTag::Staging`.
-pub(crate) fn transfer_deficit_devices(
-    reports: &[proto::admin::NodeUsage],
-    deployment: &str,
-    peer_hosts: &BTreeSet<String>,
-) -> BTreeMap<storage::manifest::Gpu, u64> {
-    let mut devices = BTreeMap::new();
-    for report in reports {
-        if !peer_hosts.contains(&report.host) {
-            continue;
-        }
-        for quota in report
-            .quotas
-            .iter()
-            .filter(|q| q.deployment.as_deref() == Some(deployment))
-        {
-            let Some(limit) = quota.limit else {
-                continue;
-            };
-            let held_context = quota
-                .reservations
-                .iter()
-                .any(|r| r.tag == storage::StorageTag::TransferContext);
-            let transfer_headroom = (if held_context {
-                0
-            } else {
-                quota.transfer_context
-            })
-            .saturating_add(quota.transfer_staging);
-            if quota.usage().saturating_add(transfer_headroom) > limit {
-                devices.insert(quota.gpu, 1);
-            }
-        }
-    }
-    devices
-}
-
-/// The fraction of every GPU of `deployment` an epoch update lends its quota for the time its
-/// targets load beside the serving epoch: the least, over the GPUs `reports` name, of what the
-/// device holds free outside every quota on it, less what a target that states `target` of the
-/// GPU raises the quota's limit by first. Each GPU's free memory is NVML's at the reports
-/// (`NodeUsage::devices`); what each quota of the GPU leaves of its limit is memory it may still
-/// take, and the Transfer Server's context and stagings are counted whether it holds them or not
-/// (`division::transfer_headroom`'s rule). Zero when a GPU states no memory or no limit: the
-/// update then lends nothing, and its targets load in the quota alone. Rounded down to a
-/// thousandth, so a rank's stated fraction never passes what was measured.
-pub(crate) fn lendable(reports: &[proto::admin::NodeUsage], deployment: &str, target: f64) -> f64 {
-    let mut lent: Option<f64> = None;
-    for report in reports {
-        for quota in report
-            .quotas
-            .iter()
-            .filter(|quota| quota.deployment.as_deref() == Some(deployment))
-        {
-            let (Some(limit), Some(memory)) = (
-                quota.limit,
-                report.devices.iter().find(|device| device.gpu == quota.gpu),
-            ) else {
-                return 0.0;
-            };
-            if memory.total == 0 {
-                return 0.0;
-            }
-            // What every quota of the GPU may still take of its limit lies inside the quotas.
-            let inside: u64 = report
-                .quotas
-                .iter()
-                .filter(|other| other.gpu == quota.gpu)
-                .map(|other| {
-                    let held_context = other
-                        .reservations
-                        .iter()
-                        .any(|reservation| reservation.tag == storage::StorageTag::TransferContext);
-                    let headroom = if held_context {
-                        0
-                    } else {
-                        other.transfer_context
-                    }
-                    .saturating_add(other.transfer_staging);
-                    other.limit.map_or(0, |limit| {
-                        limit.saturating_sub(other.usage().saturating_add(headroom))
-                    })
-                })
-                .sum();
-            let total = memory.total as f64;
-            let outside = memory.free.saturating_sub(inside) as f64 / total;
-            // A target that states more of the GPU than the limit raises it by that first.
-            let raised = (target - limit as f64 / total).max(0.0);
-            let gpu = (outside - raised).max(0.0);
-            lent = Some(lent.map_or(gpu, |lent| lent.min(gpu)));
-        }
-    }
-    lent.map_or(0.0, |lent| (lent * 1000.0).floor() / 1000.0)
-}
-
 /// Why an epoch update cannot take `options`, by the option's name: the switch hands every
 /// request of the previous epoch over to its targets at one step boundary (`docs/admin.md`,
 /// "Switching"), and a share below one would have the previous epoch serve on beside the targets
@@ -430,7 +326,6 @@ pub(crate) fn predecessor_serving(
     };
     proto::request::wire::Predecessor {
         epoch,
-        lent: 0.0,
         builtins: builtins.directory,
         builtins_digest: builtins.digest,
         package: config
@@ -853,10 +748,6 @@ impl Leader {
                 launches.len()
             )));
         }
-        // The closed epochs whose storage the recovery's starts may take room from: those whose
-        // engines the retention proved ended, or why there are none.
-        let mut retired: Result<Vec<u64>, String> =
-            Err("no closed epoch's engines were proven ended".to_owned());
         if !dead_epochs.is_empty() {
             // The updater keeps the weights of the epochs no replica serves only once every
             // engine of theirs is proven ended, its own records of the deployment's launches
@@ -868,26 +759,20 @@ impl Leader {
                 epochs,
             } = self.updates.closed_engines(&dead_epochs);
             if !epochs.is_empty() {
-                let retained = self
-                    .updates
-                    .retain(engines, ended, epochs.clone(), hosts.clone());
-                retired = match tokio::time::timeout(RETAIN_BOUND, retained).await {
-                    Ok(Ok(Ok(()))) => Ok(epochs),
+                let retained = self.updates.retain(engines, ended, epochs, hosts.clone());
+                match tokio::time::timeout(RETAIN_BOUND, retained).await {
+                    Ok(Ok(Ok(()))) => {}
                     Ok(Ok(Err(reason))) => {
                         warn!(
                             "the weights of closed epochs are not kept before recovery: {reason}"
                         );
-                        Err(format!(
-                            "the closed epochs' weights were not kept ({reason})"
-                        ))
                     }
                     Ok(Err(_)) | Err(_) => {
                         warn!(
                             "the retention of closed epochs' weights did not end before recovery"
                         );
-                        Err("the retention of the closed epochs did not end".to_owned())
                     }
-                };
+                }
             }
         }
 
@@ -939,25 +824,8 @@ impl Leader {
                 .collect(),
             hosts,
         };
-        // Each host's scopes of the recovery's engines, which a retirement there keeps.
-        let mut scopes: BTreeMap<String, Vec<proto::process::Scope>> = BTreeMap::new();
-        for (_, args) in starts.values() {
-            for host in &recovery.hosts {
-                let held = scopes.entry(host.clone()).or_default();
-                for scope in crate::engine::control::host_scopes(&args.engine_config, host) {
-                    if !held.contains(&scope) {
-                        held.push(scope);
-                    }
-                }
-            }
-        }
         let serving = self.epochs.serving().map_or(0, |(epoch, _)| epoch.number());
         let group = crate::engine::control::ENGINE_GROUP.to_owned();
-        // The starts' asks for room are made from the closed epochs' storage while the recovery
-        // starts its replicas ([`Self::make_room`]), and from nothing once it ended.
-        let _making =
-            self.recovery_room
-                .begin(RecoveryRoom::new(number, target_epoch, retired, scopes));
         self.updates
             .apply(Update::recovery(number, next, serving, group, recovery))?;
         let report = Box::pin(self.restart_replicas(number, target, starts)).await?;
@@ -1294,11 +1162,10 @@ impl Leader {
         };
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
 
-        // Each moved serving engine ends its shadow sandbox before the lend is measured and any
-        // target starts, and answers once the sandbox's processes exited: the targets' starts and
-        // sandboxes take the device memory it held, which the lend then counts free. Every path
-        // out of the update but its commit, whose predecessors exit, releases the holds again
-        // (`follow_epoch`, or the holds' drop on a return before the update is applied).
+        // Each moved serving engine ends its shadow sandbox before any target starts, and answers
+        // once the sandbox's processes exited. Every path out of the update but its commit, whose
+        // predecessors exit, releases the holds again (`follow_epoch`, or the holds' drop on a
+        // return before the update is applied).
         let shadows = ShadowHolds::hold(
             moved
                 .iter()
@@ -1307,64 +1174,11 @@ impl Leader {
         )
         .await?;
 
-        // The targets load, divide and warm up beside the serving epoch in the device memory
-        // outside the quota, which the update lends the quota: each target states its own
-        // fraction with the lent one (`Predecessor::lent`), and the serving engines state the
-        // lend beside their shares below. No KV cache grows into a lend. A target settles once
-        // its predecessor exited and returns the lend once its cache fits its own share, at its
-        // settle or at its first grow after the commit retired its predecessor's storage; a
-        // rollback ends the serving engines' lend again.
-        let target_fraction = engine
-            .parallel
-            .worker_groups
-            .iter()
-            .filter_map(|group| group.mem_fraction_static)
-            .fold(engine.mem_fraction_static, f64::max);
-        let measuring = Arc::clone(&control);
-        let lent =
-            match tokio::task::spawn_blocking(move || measuring.node_op(NodeOp::MemoryReports))
-                .await
-            {
-                Ok(Ok(crate::engine::control::NodeReply::StorageReports(reports))) => {
-                    lendable(&reports, control.deployment(), target_fraction)
-                        .min(1.0 - target_fraction)
-                        .max(0.0)
-                }
-                Ok(Ok(other)) => {
-                    warn!(
-                        ?other,
-                        "the GPUs' memory came back as another reply: nothing is lent"
-                    );
-                    0.0
-                }
-                Ok(Err(error)) => {
-                    warn!(
-                        error = format!("{error:#}"),
-                        "the GPUs' memory could not be read: nothing is lent"
-                    );
-                    0.0
-                }
-                Err(error) => {
-                    warn!(%error, "reading the GPUs' memory did not complete: nothing is lent");
-                    0.0
-                }
-            };
-        info!(
-            epoch = target_epoch,
-            lent,
-            "the update lends the quota this fraction of each GPU, which its devices hold free \
-             outside every quota, until each target's KV cache fits its own share"
-        );
-
         let mut launches = Vec::new();
         let mut targets = Vec::with_capacity(worlds.len());
-        let mut weight_peer_hosts = BTreeSet::new();
         for ((args, _, numbers), predecessor) in worlds.into_iter().zip(&predecessors) {
             let mut parked = args.clone();
-            parked.predecessor = Some(proto::request::wire::Predecessor {
-                lent,
-                ..predecessor.clone()
-            });
+            parked.predecessor = Some(predecessor.clone());
             let (placing, numbering) = (Arc::clone(&control), numbers.clone());
             let mut world =
                 tokio::task::spawn_blocking(move || placing.target_world(&parked, &numbering))
@@ -1375,15 +1189,6 @@ impl Leader {
                 launch.weight_peers =
                     weight_peers_for(&launch.host, &serving_hosts, &storage_endpoints);
                 if !launch.weight_peers.is_empty() {
-                    for serving_host in &serving_hosts {
-                        if serving_host != &launch.host
-                            && storage_endpoints
-                                .get(serving_host.as_str())
-                                .is_some_and(|tcp| !tcp.is_empty())
-                        {
-                            weight_peer_hosts.insert(serving_host.clone());
-                        }
-                    }
                     info!(
                         host = %launch.host,
                         epoch = target_epoch,
@@ -1413,13 +1218,10 @@ impl Leader {
         record.previous = None;
         record.generation = None;
 
-        // Each moved serving replica states the lend beside its shares, so its limit reaches the
-        // target's fraction with the lent one, as its targets state it, and the Storage Server's
-        // quota bound (`QuotaBound`), whose limit is the least any epoch states, holds the
-        // targets beside the serving epoch; its KV cache keeps to its shares (`ResizeCache::lent`).
-        // Every path out of the update but its commit ends the serving lend again
-        // (`follow_epoch`); a commit retires the serving epoch's statement, and each target
-        // returns its own lend once its KV cache fits its share.
+        // If the target raises `mem_fraction_static` above the serving epoch's limit, raise the
+        // moved serving replicas' stated limit ahead of launch so the target can reserve under its
+        // higher fraction without violating `QuotaBound` (whose limit is the least any live epoch
+        // states); restored if the update rolls back or ends before committing.
         let mut raised_fractions = Vec::new();
         for &index in &moved {
             let Some(replica) = replicas.get(index) else {
@@ -1436,28 +1238,28 @@ impl Leader {
                 .iter()
                 .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
                 .collect();
-            // The serving engine keeps its shares, which its KV cache fills, and states the lend
-            // beside them: the most any of its shares must rise by to reach its target's share
-            // with the update's lend, which its cache never grows into.
-            let raised_dep = prev_dep.max((engine.mem_fraction_static + lent).min(1.0));
-            let mut serving_lent = raised_dep - prev_dep;
-            for (group_id, frac) in &prev_groups {
+            let raised_dep = prev_dep.max(engine.mem_fraction_static.min(1.0));
+            let mut raised_groups = prev_groups.clone();
+            let mut any_raised = raised_dep > prev_dep;
+            for (group_id, frac) in &mut raised_groups {
                 let target_group_frac = engine
                     .parallel
                     .worker_groups
                     .iter()
                     .find(|g| g.id.0 == *group_id)
                     .and_then(|g| g.mem_fraction_static)
-                    .unwrap_or(engine.mem_fraction_static);
-                let target_group_frac = (target_group_frac + lent).min(1.0);
-                serving_lent = serving_lent.max(target_group_frac - frac);
+                    .unwrap_or(engine.mem_fraction_static)
+                    .min(1.0);
+                if target_group_frac > *frac {
+                    *frac = target_group_frac;
+                    any_raised = true;
+                }
             }
-            if serving_lent > 0.0 {
+            if any_raised {
                 client
                     .operate(EngineOp::LowerFractions {
-                        deployment: prev_dep,
-                        groups: prev_groups.clone(),
-                        lent: serving_lent,
+                        deployment: raised_dep,
+                        groups: raised_groups,
                     })
                     .await
                     .map_err(|error| {
@@ -1467,62 +1269,11 @@ impl Leader {
                     })?;
                 info!(
                     replica = replica.ordinal(),
-                    share = prev_dep,
-                    lent = serving_lent,
-                    "the serving replica states the update's lend beside its share, which its KV \
-                     cache keeps to"
+                    previous = prev_dep,
+                    raised = raised_dep,
+                    "raised serving replica GPU fraction limit to match target epoch"
                 );
                 raised_fractions.push((index, prev_dep, prev_groups));
-            }
-        }
-
-        // Before launching cross-host targets that will pull weights from serving hosts' Storage
-        // Servers, clear any transfer-headroom quota deficit on those serving hosts (for example,
-        // a server that started single-node with `transfer_staging = 0` and grew to multi-node).
-        if !weight_peer_hosts.is_empty() {
-            let query = Arc::clone(&control);
-            match tokio::task::spawn_blocking(move || query.node_op(NodeOp::StorageReports)).await {
-                Ok(Ok(crate::engine::control::NodeReply::StorageReports(reports))) => {
-                    let deficit_devices = transfer_deficit_devices(
-                        &reports,
-                        control.deployment(),
-                        &weight_peer_hosts,
-                    );
-                    if !deficit_devices.is_empty() {
-                        info!(
-                            hosts = ?weight_peer_hosts,
-                            gpus = deficit_devices.len(),
-                            "clearing transfer headroom quota deficit on serving GPUs before \
-                             cross-host weight transfer"
-                        );
-                        self.reserve_storage_on_serving(deficit_devices)
-                            .await
-                            .map_err(|reason| {
-                                UpdateError::Failed(anyhow::anyhow!(
-                                    "making transfer headroom on serving hosts before cross-host \
-                                     epoch: {reason}"
-                                ))
-                            })?;
-                    }
-                }
-                Ok(Ok(_)) => {
-                    warn!(
-                        "StorageReports returned an unexpected reply while checking transfer \
-                         headroom"
-                    );
-                }
-                Ok(Err(error)) => {
-                    warn!(
-                        error = format!("{error:#}"),
-                        "could not read StorageReports while checking transfer headroom"
-                    );
-                }
-                Err(error) => {
-                    warn!(
-                        %error,
-                        "StorageReports task panicked while checking transfer headroom"
-                    );
-                }
             }
         }
 
@@ -1578,13 +1329,19 @@ impl Leader {
         let report = match self.updates.apply(update) {
             Ok(report) => report,
             Err(error) => {
+                let expiring = Arc::clone(&control);
+                let _ = tokio::task::spawn_blocking(move || {
+                    expiring.node_op(NodeOp::ExpirePending {
+                        epoch: target_epoch,
+                    })
+                })
+                .await;
                 for (index, prev_dep, prev_groups) in raised_fractions {
                     if let Some(client) = replicas.get(index).and_then(|r| r.client()) {
                         let _ = client
                             .operate(EngineOp::LowerFractions {
                                 deployment: prev_dep,
                                 groups: prev_groups,
-                                lent: 0.0,
                             })
                             .await;
                     }
@@ -1633,273 +1390,6 @@ impl Leader {
             }
         }
         Ok(())
-    }
-
-    /// Spawns the background task that decides the room an engine's start asks for in its GPUs'
-    /// quotas ([`Self::make_room`]), until `stop` is cancelled.
-    ///
-    /// Asks for disjoint GPUs run concurrently, while asks that touch the same GPU serialize on
-    /// per-GPU locks acquired in sorted UUID order to prevent deadlock.
-    pub(crate) fn spawn_room_maker(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {
-        let Some(mut asks) = self.updates.room_asks() else {
-            return;
-        };
-        let weak = Arc::downgrade(self);
-        let stop = stop.clone();
-        let gpu_locks: Arc<
-            std::sync::Mutex<BTreeMap<storage::manifest::Gpu, Arc<tokio::sync::Mutex<()>>>>,
-        > = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-        tokio::spawn(async move {
-            loop {
-                let wanted = tokio::select! {
-                    () = stop.cancelled() => return,
-                    wanted = asks.recv() => match wanted {
-                        Some(wanted) => wanted,
-                        None => return,
-                    },
-                };
-                let Some(leader) = weak.upgrade() else {
-                    return;
-                };
-                let gpu_locks = Arc::clone(&gpu_locks);
-                let stop = stop.clone();
-                tokio::spawn(async move {
-                    // Serialize only asks that overlap on a GPU; acquire per-GPU locks in
-                    // sorted UUID order so multi-GPU asks cannot deadlock.
-                    let mut gpus: Vec<storage::manifest::Gpu> =
-                        wanted.devices().iter().map(|&(gpu, _)| gpu).collect();
-                    gpus.sort_unstable();
-                    gpus.dedup();
-                    let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
-                        let mut table = service::lock(&gpu_locks);
-                        gpus.into_iter()
-                            .map(|gpu| {
-                                Arc::clone(
-                                    table
-                                        .entry(gpu)
-                                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-                                )
-                            })
-                            .collect()
-                    };
-                    let mut guards = Vec::with_capacity(locks.len());
-                    for lock in locks {
-                        let guard = tokio::select! {
-                            () = stop.cancelled() => return,
-                            guard = lock.lock_owned() => guard,
-                        };
-                        guards.push(guard);
-                    }
-
-                    let made = tokio::select! {
-                        () = stop.cancelled() => return,
-                        made = leader.make_room(&wanted) => made,
-                    };
-                    drop(guards);
-
-                    match &made {
-                        Ok(()) => info!(
-                            update = wanted.update(),
-                            host = %wanted.host(),
-                            launch = wanted.launch(),
-                            "the leader made the room an update's load asked for"
-                        ),
-                        Err(reason) => warn!(
-                            update = wanted.update(),
-                            host = %wanted.host(),
-                            launch = wanted.launch(),
-                            %reason,
-                            "the leader refused the room an update's load asked for"
-                        ),
-                    }
-                    let devices = wanted
-                        .devices()
-                        .iter()
-                        .map(|(gpu, bytes)| {
-                            format!("{bytes} bytes on {}", storage::protocol::gpu_name(gpu))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    leader.updates.done(|now_ns| match made {
-                        Ok(()) => wanted.made(now_ns),
-                        Err(reason) => wanted.refused(format!("{reason} ({devices})"), now_ns),
-                    });
-                });
-            }
-        });
-    }
-
-    /// Makes the room `wanted` asks for, or refuses it. A recovery's start, which no serving
-    /// epoch stands beside, takes it from the storage of the closed epochs the recovery retained
-    /// ([`RecoveryRoom::make`]).
-    ///
-    /// Every other ask is refused: no serving engine gives back any of its KV cache for an update.
-    /// An epoch update's target loads beside the serving epoch in the device memory the update
-    /// lends the quota ([`lendable`]) and settles only once its predecessor exited, and a
-    /// generation takes the standing update room its ranks hold from their start
-    /// (`docs/architecture.md`, "Memory across an update"), so a graph is never instantiated over
-    /// memory a KV cache gave back and serving never pauses to give it back. The refusal abandons
-    /// the update, which states it with the GPUs and bytes asked for.
-    async fn make_room(&self, wanted: &core::Room) -> Result<(), String> {
-        if let Some(recovery) = self.recovery_room.of(wanted.update()) {
-            let control = self
-                .replicas()
-                .first()
-                .and_then(|replica| replica.control())
-                .ok_or_else(|| "this leader starts no engine of its own".to_owned())?;
-            return recovery.make(control, wanted.host()).await;
-        }
-        Err(
-            "the update's load does not fit beside the serving epoch in the quota and the device \
-             memory the update lent it, and no serving engine gives back its KV cache for an \
-             update"
-                .to_owned(),
-        )
-    }
-
-    /// Fans out `EngineOp::ReserveStorage(devices)` across every distinct serving engine client.
-    async fn reserve_storage_on_serving(
-        &self,
-        devices: BTreeMap<storage::manifest::Gpu, u64>,
-    ) -> Result<(), String> {
-        let mut clients: Vec<Arc<EngineClient>> = Vec::new();
-        for replica in self.replicas() {
-            if let Some(client) = replica.client()
-                && !clients.iter().any(|held| Arc::ptr_eq(held, &client))
-            {
-                clients.push(client);
-            }
-        }
-        if clients.is_empty() {
-            return Err("no serving engine holds a KV cache to give room from".to_owned());
-        }
-
-        // Fan out across all serving engines concurrently so independent replicas on distinct
-        // GPUs shrink their KV cache tails in parallel rather than sequentially.
-        futures::future::try_join_all(clients.into_iter().map(|client| {
-            let devices = devices.clone();
-            async move { client.operate(EngineOp::ReserveStorage(devices)).await }
-        }))
-        .await?;
-        Ok(())
-    }
-}
-
-/// The recovery in flight whose starts ask for room, if any ([`Leader::make_room`]).
-#[derive(Default)]
-pub(crate) struct RecoveryRooms(std::sync::Mutex<Option<Arc<RecoveryRoom>>>);
-
-impl RecoveryRooms {
-    /// Makes `room` the recovery whose starts' asks are answered, until the returned guard drops.
-    fn begin(&self, room: RecoveryRoom) -> RecoveryRoomGuard<'_> {
-        *service::lock(&self.0) = Some(Arc::new(room));
-        RecoveryRoomGuard(self)
-    }
-
-    /// The recovery of update `update`, while it starts its replicas.
-    fn of(&self, update: u64) -> Option<Arc<RecoveryRoom>> {
-        service::lock(&self.0)
-            .as_ref()
-            .filter(|room| room.update == update)
-            .cloned()
-    }
-}
-
-/// Ends the recovery's answers to asks for room as the recovery ends.
-struct RecoveryRoomGuard<'a>(&'a RecoveryRooms);
-
-impl Drop for RecoveryRoomGuard<'_> {
-    fn drop(&mut self) {
-        *service::lock(&self.0.0) = None;
-    }
-}
-
-/// Where a recovery's starts take room from: the storage the closed epochs it recovers from
-/// hold on each host. Their engines were proven ended and no replica serves them, so the first
-/// ask on a host retires them there, all at once, by a claim of the recovery's epoch that keeps
-/// the recovery's own scopes on the host; the weights a recovered engine already maps stay, as
-/// its epoch retains them too. Every ask on a host is answered by that one retirement.
-pub(crate) struct RecoveryRoom {
-    /// The recovery's update number.
-    update: u64,
-    /// The epoch the recovery starts its replicas at.
-    epoch: u64,
-    /// The closed epochs to retire, or why none may be.
-    retire: Result<Vec<u64>, String>,
-    /// Each host's scopes of the recovery's engines.
-    scopes: BTreeMap<String, Vec<proto::process::Scope>>,
-    /// Each host's retirement, once its first ask began it.
-    retired: std::sync::Mutex<BTreeMap<String, Arc<Retirement>>>,
-}
-
-/// One host's retirement of the closed epochs: its end, once it ended, which every ask on the
-/// host is answered by.
-type Retirement = tokio::sync::OnceCell<Result<(), String>>;
-
-impl RecoveryRoom {
-    fn new(
-        update: u64,
-        epoch: u64,
-        retire: Result<Vec<u64>, String>,
-        scopes: BTreeMap<String, Vec<proto::process::Scope>>,
-    ) -> Self {
-        Self {
-            update,
-            epoch,
-            retire,
-            scopes,
-            retired: std::sync::Mutex::default(),
-        }
-    }
-
-    /// Makes room on `host` by retiring the closed epochs there, once: an ask that finds the
-    /// retirement begun waits for its end. `Err` says why no room was made.
-    async fn make(&self, control: Arc<EngineControl>, host: &str) -> Result<(), String> {
-        let retire = match &self.retire {
-            Ok(retire) if !retire.is_empty() => retire.clone(),
-            Ok(_) => return Err("the recovery retains no closed epoch's storage".to_owned()),
-            Err(reason) => {
-                return Err(format!(
-                    "no closed epoch's storage gives room for the recovery: {reason}"
-                ));
-            }
-        };
-        let once = Arc::clone(
-            service::lock(&self.retired)
-                .entry(host.to_owned())
-                .or_default(),
-        );
-        let (epoch, scopes) = (
-            self.epoch,
-            self.scopes.get(host).cloned().unwrap_or_default(),
-        );
-        once.get_or_init(|| async {
-            let host = host.to_owned();
-            let ended = retire.clone();
-            let retired = tokio::task::spawn_blocking(move || {
-                control.node_op(NodeOp::RetireEpochs {
-                    host: &host,
-                    epoch,
-                    scopes: &scopes,
-                    retire: &ended,
-                })
-            })
-            .await;
-            match retired {
-                Ok(Ok(_)) => {
-                    info!(
-                        epochs = ?retire,
-                        epoch,
-                        "retired the closed epochs' storage for the recovery's room"
-                    );
-                    Ok(())
-                }
-                Ok(Err(error)) => Err(format!("{error:#}")),
-                Err(error) => Err(format!("the retirement did not end: {error}")),
-            }
-        })
-        .await
-        .clone()
     }
 }
 

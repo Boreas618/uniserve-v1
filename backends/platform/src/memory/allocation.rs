@@ -78,6 +78,7 @@ impl Drop for LinearMemory {
         }
         let (context, address) = (self.context.clone(), self.address);
         reclaim::defer(move || {
+            let _gate = crate::driver_gate::enter_driver_op();
             in_context(context.raw(), |driver| {
                 // SAFETY: the allocation is owned and freed once.
                 driver.check(unsafe { (driver.mem_free)(address) }, "cuMemFree_v2")
@@ -155,6 +156,20 @@ impl DeviceAllocation {
         let mut devices = vec![device];
         devices.extend(access.iter().filter(|peer| **peer != device));
 
+        let mut private_reservation = if retainable {
+            None
+        } else {
+            // Non-retained exportable VMM allocations (e.g. shadow sandbox local KV planes) are
+            // not owned by the Storage Server, so pre-book them in the device's private/shadow
+            // ledger before `cuMemCreate`.
+            Some(crate::private::reserve(
+                device,
+                rounded as u64,
+                crate::private::NvmlPresence::Counted,
+            )?)
+        };
+        let _window = (!retainable).then(|| crate::private::lock_device_window(device));
+
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let mut range = VirtualRange::new(context.clone());
@@ -164,6 +179,10 @@ impl DeviceAllocation {
         }
         let properties = sys::CUmemAllocationProp::device(device.handle()?, handle_types);
         let handle = range.create(rounded, &properties)?;
+        if let Some(reservation) = private_reservation.take() {
+            reservation.mark_nvml_live();
+            range.defer_private_reservation(reservation);
+        }
         range.reserve(rounded, granularity)?;
         range.map(0, rounded, handle)?;
         range.grant(&devices, Protection::ReadWrite)?;
@@ -360,6 +379,7 @@ impl Drop for PinnedBuffer {
         let context = self.context.clone();
         let address = self.pointer.as_ptr() as usize;
         reclaim::defer(move || {
+            let _gate = crate::driver_gate::enter_driver_op();
             in_context(context.raw(), |driver| {
                 // SAFETY: the allocation is owned and freed once.
                 driver.check(
@@ -442,6 +462,7 @@ impl HostRegistration {
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
+        let _gate = crate::driver_gate::enter_driver_op();
 
         driver.check(
             // SAFETY: the caller guarantees the range is mapped and stays mapped
@@ -475,6 +496,7 @@ impl HostRegistration {
 impl Drop for HostRegistration {
     fn drop(&mut self) {
         let pointer = self.pointer.as_ptr();
+        let _gate = crate::driver_gate::enter_driver_op();
         let _ = in_context(self.context.raw(), |driver| {
             // SAFETY: the range was registered by this owner and is still mapped.
             driver.check(

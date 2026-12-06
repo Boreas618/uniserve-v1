@@ -1037,7 +1037,6 @@ impl Replica {
 
         args.predecessor = Some(wire::Predecessor {
             epoch: serving.epoch(),
-            lent: 0.0,
             // A standby names no modules of its predecessor's to open (`Predecessor::builtins`).
             ..Default::default()
         });

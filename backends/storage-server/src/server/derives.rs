@@ -94,6 +94,53 @@ impl Derives {
 }
 
 impl Server {
+    /// Exact unbooked hardware-granularity rounding bytes (`observed - tensor.bytes`) already
+    /// committed to active in-flight derivations on `location`. While a derivation is allocating
+    /// and copying, `DeviceStorage` books each pending storage at its logical `tensor.bytes` until
+    /// `Derive::done(observed)` publishes it; counting this exact delta prevents concurrent
+    /// allocations (such as predecessor KV segment growth) from taking the rounding slack and
+    /// failing `Derive::done` with `QuotaExceeded`.
+    pub(super) fn pending_derive_rounding(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+    ) -> u64 {
+        let gran = self
+            .names
+            .gpu(location)
+            .map_or(1, |gpu| self.gpu_granularity(gpu));
+        let mut total: u64 = 0;
+        for deriving in self.derives.active.values() {
+            for (_, derive) in &deriving.targets {
+                if derive.location() != location {
+                    continue;
+                }
+                let physical = deriving
+                    .observed
+                    .get(&derive.storage())
+                    .copied()
+                    .unwrap_or_else(|| derive.bytes().max(1).next_multiple_of(gran));
+                total = total.saturating_add(physical.saturating_sub(derive.bytes()));
+            }
+        }
+        total
+    }
+
+    /// Reports that a pending derivation `derive` will not be carried out, freeing its pending
+    /// storage cleanly. The ledger answers `Refusal::CopyFailed`, which is expected; any other
+    /// answer indicates a ledger protocol mismatch.
+    fn fail_pending_derive(&mut self, derive: Derive) {
+        match self.take(derive.failed()) {
+            Answer::Refused(Refusal::CopyFailed) => {}
+            Answer::Refused(reason) => {
+                tracing::error!(
+                    ?reason,
+                    "the ledger refused the report of a failed derivation"
+                );
+            }
+            _ => tracing::error!("the ledger answered the report of a failed derivation"),
+        }
+    }
+
     /// A worker's [`Request::Derive`] of `tensors`, each on the GPU it states, from `spans` in
     /// `rounds`, request `request` of client `id` of `deployment`: refused at once, or responded
     /// once its copies ended.
@@ -110,6 +157,22 @@ impl Server {
         deployment: &str,
         tensors: &[(Location, TensorRecord)],
         (spans, rounds): (&[Span], &Rounds),
+    ) -> Result<Handling, (ErrorKind, String)> {
+        self.begin_derive_inner((id, request), deployment, tensors, (spans, rounds), None)
+    }
+
+    /// Inner implementation of [`Self::begin_derive`]. When invoked while resolving a FIFO head
+    /// [`DeriveWaiter`](super::reclaim::DeriveWaiter) entry on `dequeued_from`, that GPU's own head
+    /// entry is not treated
+    /// as a blocking queue ahead of itself (while any remaining target GPU with a shortfall or
+    /// queue ahead is enqueued cleanly in deterministic `LocationId` order).
+    pub(super) fn begin_derive_inner(
+        &mut self,
+        (id, request): (ClientId, u64),
+        deployment: &str,
+        tensors: &[(Location, TensorRecord)],
+        (spans, rounds): (&[Span], &Rounds),
+        dequeued_from: Option<hlse_core::device_storage::LocationId>,
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = match tensors {
             [(_, tensor)] => format!("deriving {}", tensor.name),
@@ -201,6 +264,51 @@ impl Server {
             )));
         }
 
+        // Compute each target GPU's exact physical allocation demand (rounded up per tensor to the
+        // Transfer Server's exact hardware VMM granularity, matching `device_storage()` and
+        // `Input::Derived { observed }`) in deterministic `LocationId` order. If any target GPU
+        // faces a shortfall or active measurement window / FIFO entry, suspend through
+        // `ReclaimQueue` so older epochs reclaim KV cache instead of refusing cross-layout weight
+        // derivation.
+        let mut per_gpu_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64> =
+            BTreeMap::new();
+        for (location, tensor) in tensors {
+            let Location::Device { gpu } = location else {
+                continue;
+            };
+            let loc = self.names.location_id(*location)?;
+            let gran = self.gpu_granularity(*gpu);
+            let aligned = tensor.bytes.max(1).next_multiple_of(gran);
+            let entry = per_gpu_bytes.entry(loc).or_insert(0);
+            *entry = entry.saturating_add(aligned);
+        }
+        let owner = hlse_core::device_storage::WindowOwner::Proc(id);
+        let caller_dep_epoch = self.proc_dep_epoch(id);
+        for (&loc, &needed_bytes) in &per_gpu_bytes {
+            let shortfall = self.compute_shortfall(caller_dep_epoch, loc, needed_bytes, true, None);
+            let must_queue = Some(loc) != dequeued_from && self.must_queue_on(loc, owner);
+            if (shortfall > 0 || must_queue)
+                && Some(loc) != dequeued_from
+                && let Some(held) = self.try_enqueue_admission(
+                    (id, request),
+                    owner,
+                    caller_dep_epoch,
+                    loc,
+                    (needed_bytes, true),
+                    Box::new(super::reclaim::DeriveWaiter {
+                        location: loc,
+                        deployment: deployment.to_owned(),
+                        tensors: tensors.to_vec(),
+                        spans: spans.to_vec(),
+                        rounds: rounds.clone(),
+                        needed_bytes,
+                    }),
+                )
+            {
+                return Ok(held);
+            }
+        }
+
         let tag = self.derives.next;
         self.derives.next += 1;
         let mut targets: Vec<(Region, Derive)> = Vec::with_capacity(tensors.len());
@@ -215,7 +323,7 @@ impl Server {
                 meta: Meta::of(tensor).encode(),
                 tag,
             };
-            let refusal = match self.take(input) {
+            let (refusal, reclaimable) = match self.take(input) {
                 Answer::Derive(derive) => {
                     let region = Region::Tensor {
                         key: tensor.key,
@@ -226,21 +334,49 @@ impl Server {
                 }
                 Answer::Refused(Refusal::QuotaExceeded) => {
                     let deployment = self.deployment_of_proc(id);
-                    self.quota_refusal(&deployment, location_id, &what)
+                    (self.quota_refusal(&deployment, location_id, &what), true)
                 }
-                Answer::Refused(Refusal::DeviceExceeded) => self.device_refusal(location_id, &what),
-                Answer::Refused(reason) => refused(reason, &format!("{what}: {}", tensor.name)),
-                _ => invalid(&format!("{what}: the ledger answered nothing")),
+                Answer::Refused(Refusal::DeviceExceeded) => {
+                    (self.device_refusal(location_id, &what), true)
+                }
+                Answer::Refused(reason) => {
+                    (refused(reason, &format!("{what}: {}", tensor.name)), false)
+                }
+                _ => (
+                    invalid(&format!("{what}: the ledger answered nothing")),
+                    false,
+                ),
             };
             // The tensors admitted before free their storage: the request derives all or none.
             for (_, derive) in targets {
-                self.report(derive.failed());
+                self.fail_pending_derive(derive);
+            }
+            if reclaimable
+                && Some(location_id) != dequeued_from
+                && let Some(&needed_bytes) = per_gpu_bytes.get(&location_id)
+                && let Some(held) = self.try_enqueue_admission(
+                    (id, request),
+                    owner,
+                    caller_dep_epoch,
+                    location_id,
+                    (needed_bytes, true),
+                    Box::new(super::reclaim::DeriveWaiter {
+                        location: location_id,
+                        deployment: deployment.to_owned(),
+                        tensors: tensors.to_vec(),
+                        spans: spans.to_vec(),
+                        rounds: rounds.clone(),
+                        needed_bytes,
+                    }),
+                )
+            {
+                return Ok(held);
             }
             return Err(refusal);
         }
         let fail_all = |server: &mut Self, targets: Vec<(Region, Derive)>| {
             for (_, derive) in targets {
-                server.report(derive.failed());
+                server.fail_pending_derive(derive);
             }
         };
         let Some(transfer_server) = self.transfers.client else {
@@ -476,6 +612,11 @@ impl Server {
                 _ => None,
             })
             .collect();
+        let target_locations: BTreeSet<hlse_core::device_storage::LocationId> = deriving
+            .targets
+            .iter()
+            .map(|(_, derive)| derive.location())
+            .collect();
         let mut refusal = None;
         for (_, derive) in deriving.targets {
             let storage = derive.storage();
@@ -537,7 +678,11 @@ impl Server {
             }
         };
         // A failed derivation's storages leave their GPU once the Transfer Server released their
-        // creating handles, which the response waits for.
+        // creating handles, which the response waits for. Wake any reclaim waiters on target GPUs
+        // now that this derivation's pending rounding bytes are settled or freed.
+        for loc in target_locations {
+            self.reclaim.note_freed_gpu(loc);
+        }
         self.respond_once_released(
             (deriving.client, deriving.request),
             (reply, Vec::new()),

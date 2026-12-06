@@ -5402,6 +5402,619 @@ impl BufferPool {
         Ok(())
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Authoritative dual-arena tail reclaim queries (`TailReclaimSafe`)
+    // -----------------------------------------------------------------------------------------
+
+    /// Spec predicate: block `bid` is currently indexed as a device copy in `self.cache`.
+    pub open(crate) spec fn block_cached_device_spec(&self, bid: BlockId) -> bool {
+        exists|ci: int, di: int|
+            0 <= ci < self.cache.vals_spec().len()
+                && 0 <= di < self.cache.vals_spec()[ci].device@.len()
+                && (#[trigger] self.cache.vals_spec()[ci].device@[di]).0 == bid
+    }
+
+    /// Spec predicate: key `key` is currently present in `self.cache`.
+    pub open(crate) spec fn cache_contains_spec(&self, key: Key) -> bool {
+        self.cache.dom_spec().contains(key)
+    }
+
+    /// Spec predicate: block `bid` is live, device-cached, and held by nothing beyond its cache
+    /// entry (`refs <= 1`, hence zero owners, copies, borrows, lends, or placements by
+    /// `refs_balanced`).
+    pub open(crate) spec fn block_unheld_cached_spec(&self, bid: BlockId) -> bool {
+        (bid as int) < self.blocks@.len()
+            && self.blocks@[bid as int].is_some()
+            && self.blocks@[bid as int].unwrap().refs <= 1
+            && self.block_cached_device_spec(bid)
+    }
+
+    /// Spec predicate: held arena range `h` in `region` is pinned (actively held live block,
+    /// retired range awaiting readers, or destination of an in-flight move) and must not be
+    /// reclaimed below.
+    pub open(crate) spec fn held_range_pinned_spec(&self, region: u8, h: super::arena::Held) -> bool {
+        match h.hold {
+            super::arena::Hold::Live(_) => {
+                let place = (region as u32, h.offset);
+                !(self.places.dom_spec().contains(place)
+                    && self.block_unheld_cached_spec(self.places.map_view()[place] as BlockId))
+            },
+            super::arena::Hold::Retired { .. } | super::arena::Hold::Moving { .. } => true,
+        }
+    }
+
+    /// Held ranges of arena `region` in its owning ledger (empty when no ledger holds `region`).
+    pub open(crate) spec fn arena_held_seq_spec(&self, region: u8) -> Seq<super::arena::Held> {
+        match self.first_arena_ledger_spec(region, 0) {
+            Some(idx) => self.ledgers.vals_spec()[idx].arena_held_spec(region as u32),
+            None => Seq::empty(),
+        }
+    }
+
+    /// Authoritative reach (`offset + bytes` end of the highest held range) of `region`'s arena.
+    pub fn region_reach(&self, region: u8) -> (reach: u64)
+        requires
+            self.inv(),
+    {
+        match self.arena_ledger(region) {
+            Some(lidx) => {
+                proof {
+                    self.ledgers.lemma_map_view_at(lidx as int);
+                }
+                match self.ledgers.val_at(lidx).arena_reach(region as u32) {
+                    Some(end) => end,
+                    None => 0,
+                }
+            },
+            None => 0,
+        }
+    }
+
+    /// Whether `region` is the immutable (`ro`) half of any `[rw, ro]` dual-arena pair declared by
+    /// an open group.
+    pub fn region_is_immutable(&self, region: u8) -> (yes: bool)
+        requires
+            self.inv(),
+    {
+        let mut g: usize = 0;
+        while g < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= g <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - g,
+        {
+            let group = self.groups.val_at(g);
+            let mut c: usize = 0;
+            while c < group.regions.len()
+                invariant
+                    0 <= c <= group.regions@.len(),
+                decreases group.regions@.len() - c,
+            {
+                let regs = &group.regions[c];
+                if regs.len() == 2 && regs[0] != regs[1] && regs[1] == region {
+                    return true;
+                }
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+        false
+    }
+
+    /// Authoritative pinned running reach (in bytes) of arena `region`: the highest byte end
+    /// (`offset + bytes`) over every `Hold::Retired`, `Hold::Moving`, and actively-held
+    /// `Hold::Live` range (`!block_unheld_cached_spec`). No tail reclaim may target below this
+    /// bound (`TailReclaimSafe` / `NoReclaimBelowReach`).
+    pub fn running_reach(&self, region: u8) -> (reach: u64)
+        requires
+            self.inv(),
+        ensures
+            forall|i: int| 0 <= i < self.arena_held_seq_spec(region).len()
+                && self.held_range_pinned_spec(region, #[trigger] self.arena_held_seq_spec(region)[i])
+                ==> super::arena::held_end(self.arena_held_seq_spec(region)[i]) <= reach as int,
+    {
+        let lidx = match self.arena_ledger(region) {
+            Some(idx) => idx,
+            None => return 0,
+        };
+        let n = self.blocks.len();
+        let mut cached_device: Vec<bool> = Vec::with_capacity(n);
+        let mut z: usize = 0;
+        while z < n
+            invariant
+                0 <= z <= n,
+                cached_device@.len() == z,
+                forall|b: int| 0 <= b < z ==> !cached_device@[b],
+            decreases n - z,
+        {
+            cached_device.push(false);
+            z = z + 1;
+        }
+        proof {
+            self.cache.lemma_wf_lens();
+        }
+        let mut ci: usize = 0;
+        while ci < self.cache.len()
+            invariant
+                self.inv(),
+                0 <= ci <= self.cache.vals_spec().len(),
+                cached_device@.len() == self.blocks@.len(),
+                forall|b: int| 0 <= b < cached_device@.len() ==> (
+                    cached_device@[b] <==> exists|c: int, d: int|
+                        0 <= c < ci
+                            && 0 <= d < self.cache.vals_spec()[c].device@.len()
+                            && (#[trigger] self.cache.vals_spec()[c].device@[d]).0 == b
+                ),
+            decreases self.cache.vals_spec().len() - ci,
+        {
+            let entry = self.cache.val_at(ci);
+            let mut di: usize = 0;
+            while di < entry.device.len()
+                invariant
+                    self.inv(),
+                    0 <= ci < self.cache.vals_spec().len(),
+                    entry == self.cache.vals_spec()[ci as int],
+                    0 <= di <= entry.device@.len(),
+                    cached_device@.len() == self.blocks@.len(),
+                    forall|b: int| 0 <= b < cached_device@.len() ==> (
+                        cached_device@[b] <==> (
+                            (exists|c: int, d: int|
+                                0 <= c < ci
+                                    && 0 <= d < self.cache.vals_spec()[c].device@.len()
+                                    && (#[trigger] self.cache.vals_spec()[c].device@[d]).0 == b)
+                            || (exists|d: int|
+                                0 <= d < di && (#[trigger] entry.device@[d]).0 == b)
+                        )
+                    ),
+                decreases entry.device@.len() - di,
+            {
+                let bid = entry.device[di].0;
+                if bid < cached_device.len() {
+                    cached_device.set(bid, true);
+                }
+                proof {
+                    assert forall|b: int| 0 <= b < cached_device@.len() implies (
+                        cached_device@[b] <==> (
+                            (exists|c: int, d: int|
+                                0 <= c < ci
+                                    && 0 <= d < self.cache.vals_spec()[c].device@.len()
+                                    && (#[trigger] self.cache.vals_spec()[c].device@[d]).0 == b)
+                            || (exists|d: int|
+                                0 <= d < di + 1 && (#[trigger] entry.device@[d]).0 == b)
+                        )
+                    ) by {
+                        if b == bid as int {
+                            assert(entry.device@[di as int].0 == b);
+                        }
+                    };
+                }
+                di = di + 1;
+            }
+            proof {
+                assert forall|b: int| 0 <= b < cached_device@.len() implies (
+                    cached_device@[b] <==> exists|c: int, d: int|
+                        0 <= c < ci + 1
+                            && 0 <= d < self.cache.vals_spec()[c].device@.len()
+                            && (#[trigger] self.cache.vals_spec()[c].device@[d]).0 == b
+                ) by {
+                    if exists|d: int| 0 <= d < entry.device@.len() && (#[trigger] entry.device@[d]).0 == b {
+                        let d = choose|d: int| 0 <= d < entry.device@.len() && (#[trigger] entry.device@[d]).0 == b;
+                        assert(self.cache.vals_spec()[ci as int].device@[d].0 == b);
+                    }
+                    if exists|c: int, d: int|
+                        0 <= c < ci + 1
+                            && 0 <= d < self.cache.vals_spec()[c].device@.len()
+                            && (#[trigger] self.cache.vals_spec()[c].device@[d]).0 == b
+                    {
+                        let (c, d) = choose|c: int, d: int|
+                            0 <= c < ci + 1
+                                && 0 <= d < self.cache.vals_spec()[c].device@.len()
+                                && (#[trigger] self.cache.vals_spec()[c].device@[d]).0 == b;
+                        if c == ci as int {
+                            assert(entry.device@[d].0 == b);
+                        }
+                    }
+                };
+            }
+            ci = ci + 1;
+        }
+        proof {
+            self.ledgers.lemma_map_view_at(lidx as int);
+            self.cache.lemma_wf_lens();
+            assert(ci == self.cache.vals_spec().len());
+            assert forall|b: int| 0 <= b < cached_device@.len() implies (cached_device@[b] <==> self.block_cached_device_spec(b as BlockId)) by {
+                assert((b as BlockId) as int == b);
+            };
+        }
+        let held = self.ledgers.val_at(lidx).arena_held(region as u32);
+        let mut reach: u64 = 0;
+        let mut i: usize = 0;
+        while i < held.len()
+            invariant
+                self.inv(),
+                0 <= i <= held@.len(),
+                held@ == self.arena_held_seq_spec(region),
+                cached_device@.len() == self.blocks@.len(),
+                forall|b: int| 0 <= b < cached_device@.len() ==> (cached_device@[b] <==> self.block_cached_device_spec(b as BlockId)),
+                forall|j: int| 0 <= j < held@.len() ==> super::arena::held_end(#[trigger] held@[j]) <= u64::MAX as int,
+                forall|j: int| 0 <= j < i && self.held_range_pinned_spec(region, #[trigger] held@[j])
+                    ==> super::arena::held_end(held@[j]) <= reach as int,
+            decreases held@.len() - i,
+        {
+            let h = held[i];
+            let unheld_cached = match h.hold {
+                super::arena::Hold::Live(_) => {
+                    let place = (region as u32, h.offset);
+                    match self.places.get(&place) {
+                        Some(bid_ref) => {
+                            let bid = *bid_ref as BlockId;
+                            if bid < self.blocks.len() {
+                                match &self.blocks[bid] {
+                                    Some(block) => block.refs <= 1 && cached_device[bid],
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            }
+                        },
+                        None => false,
+                    }
+                },
+                super::arena::Hold::Retired { .. } | super::arena::Hold::Moving { .. } => false,
+            };
+            if !unheld_cached {
+                let end = h.offset + h.bytes;
+                if end > reach {
+                    reach = end;
+                }
+            }
+            proof {
+                assert(unheld_cached <==> !self.held_range_pinned_spec(region, held@[i as int]));
+            }
+            i = i + 1;
+        }
+        reach
+    }
+
+    /// Authoritative unheld device-cached blocks reaching strictly past `bound_bytes` in `region`,
+    /// returning `(block_id, key, block_region)`.
+    pub fn tail_unheld_blocks(&self, region: u8, bound_bytes: u64) -> (blocks: Vec<(BlockId, Key, u8)>)
+        requires
+            self.inv(),
+        ensures
+            forall|j: int| 0 <= j < blocks@.len() ==> {
+                let (bid, key, _) = #[trigger] blocks@[j];
+                &&& self.block_unheld_cached_spec(bid)
+                &&& self.cache_contains_spec(key)
+                &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
+            },
+    {
+        let mut out: Vec<(BlockId, Key, u8)> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < self.cache.len()
+            invariant
+                self.inv(),
+                0 <= ci <= self.cache.keys_spec().len(),
+                forall|j: int| 0 <= j < out@.len() ==> {
+                    let (bid, key, _) = #[trigger] out@[j];
+                    &&& self.block_unheld_cached_spec(bid)
+                    &&& self.cache.dom_spec().contains(key)
+                    &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
+                },
+            decreases self.cache.keys_spec().len() - ci,
+        {
+            let key = *self.cache.key_at(ci);
+            let entry = self.cache.val_at(ci);
+            let mut di: usize = 0;
+            while di < entry.device.len()
+                invariant
+                    self.inv(),
+                    0 <= ci < self.cache.keys_spec().len(),
+                    self.cache.vals_spec().len() == self.cache.keys_spec().len(),
+                    key == self.cache.keys_spec()[ci as int],
+                    entry == self.cache.vals_spec()[ci as int],
+                    0 <= di <= entry.device@.len(),
+                    forall|j: int| 0 <= j < out@.len() ==> {
+                        let (bid, k, _) = #[trigger] out@[j];
+                        &&& self.block_unheld_cached_spec(bid)
+                        &&& self.cache_contains_spec(k)
+                        &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
+                    },
+                decreases entry.device@.len() - di,
+            {
+                let bid = entry.device[di].0;
+                if bid < self.blocks.len() {
+                    if let Some(block) = &self.blocks[bid] {
+                        if block.refs <= 1 && self.reaches_past(bid, region as u32, bound_bytes) {
+                            let ghost before = out@;
+                            out.push((bid, key, block.region()));
+                            proof {
+                                assert(self.cache.vals_spec()[ci as int].device@[di as int].0 == bid);
+                                assert(self.block_cached_device_spec(bid));
+                                assert(self.block_unheld_cached_spec(bid));
+                                assert(self.cache.dom_spec().contains(key));
+                                assert(self.block_reaches_past_spec(bid, region as u32, bound_bytes));
+                                assert forall|j: int| 0 <= j < out@.len() implies {
+                                    let (b, k, _) = #[trigger] out@[j];
+                                    &&& self.block_unheld_cached_spec(b)
+                                    &&& self.cache_contains_spec(k)
+                                    &&& self.block_reaches_past_spec(b, region as u32, bound_bytes)
+                                } by {
+                                    if j < before.len() {
+                                        assert(out@[j] == before[j]);
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+                di = di + 1;
+            }
+            ci = ci + 1;
+        }
+        out
+    }
+
+    /// Computes the authoritative safe tail-reclaim plan for `region`: `safe_bound_bytes` is never
+    /// below [`Self::running_reach`] (`TailReclaimSafe` / `NoReclaimBelowReach`).
+    pub fn plan_tail_reclaim(&self, region: u8, retained: bool, target_bytes: u64) -> (plan: TailReclaimPlan)
+        requires
+            self.inv(),
+        ensures
+            plan.region == region,
+            plan.safe_bound_bytes >= plan.running_reach_bytes,
+            plan.safe_bound_bytes >= target_bytes,
+            forall|i: int| 0 <= i < self.arena_held_seq_spec(region).len()
+                && self.held_range_pinned_spec(region, #[trigger] self.arena_held_seq_spec(region)[i])
+                ==> super::arena::held_end(self.arena_held_seq_spec(region)[i]) <= plan.safe_bound_bytes as int,
+    {
+        let reach_bytes = self.region_reach(region);
+        let running_reach_bytes = self.running_reach(region);
+        let safe_bound_bytes = safe_reclaim_bound(running_reach_bytes, target_bytes);
+        let is_immutable = retained || self.region_is_immutable(region);
+        TailReclaimPlan {
+            region,
+            reach_bytes,
+            running_reach_bytes,
+            safe_bound_bytes,
+            is_immutable,
+        }
+    }
+
+}
+
+/// Candidate region descriptor for [`reclaimable_tail_order`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailReclaimEntry {
+    pub region: u8,
+    /// True for StorageServer-retained read-only shared cache regions (`ro`); false for writable
+    /// workspaces (`rw`).
+    pub retained: bool,
+    pub target_bytes: u64,
+    pub reach_bytes: u64,
+    pub running_reach_bytes: u64,
+    pub immediately_free_bytes: u64,
+    pub unpinned_tail_bytes: u64,
+    pub releasable_bytes: u64,
+}
+
+/// Authoritative tail-reclaim plan computed directly from [`BufferPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailReclaimPlan {
+    pub region: u8,
+    pub reach_bytes: u64,
+    pub running_reach_bytes: u64,
+    pub safe_bound_bytes: u64,
+    pub is_immutable: bool,
+}
+
+/// Safe tail-reclaim bound that never cuts below `running_reach_bytes` (`NoReclaimBelowReach`).
+pub fn safe_reclaim_bound(running_reach_bytes: u64, target_bytes: u64) -> (bound: u64)
+    ensures
+        bound >= running_reach_bytes,
+        bound >= target_bytes,
+        bound == running_reach_bytes || bound == target_bytes,
+{
+    if target_bytes >= running_reach_bytes {
+        target_bytes
+    } else {
+        running_reach_bytes
+    }
+}
+
+/// Whether `e` has pinned running allocations reaching past `target_bytes` with zero unpinned tail
+/// bytes available above `running_reach_bytes`.
+pub open spec fn tail_entry_pinned_blocked(e: TailReclaimEntry) -> bool {
+    e.running_reach_bytes > e.target_bytes && e.unpinned_tail_bytes == 0
+}
+
+/// Total lexicographic priority key for dual-arena tail reclaim ordering:
+/// 1. Unpinned or partially unpinned regions (`!tail_entry_pinned_blocked`) strictly before
+///    completely pinned regions.
+/// 2. Retained read-only shared cache (`retained == true`) strictly before writable workspace
+///    (`retained == false`) (`NoReclaimRwBeforeRoUnpinned`).
+/// 3. Empty tail (`reach_bytes <= target_bytes`) before non-empty.
+/// 4. Non-zero immediately free tail before zero.
+/// 5. Descending `immediately_free_bytes`, descending `unpinned_tail_bytes`, descending
+///    `releasable_bytes`, ascending `region`.
+pub open spec fn tail_entry_le(a: TailReclaimEntry, b: TailReclaimEntry) -> bool {
+    let a0 = tail_entry_pinned_blocked(a);
+    let b0 = tail_entry_pinned_blocked(b);
+    if a0 != b0 {
+        !a0
+    } else if a.retained != b.retained {
+        a.retained
+    } else {
+        let a2 = a.reach_bytes > a.target_bytes;
+        let b2 = b.reach_bytes > b.target_bytes;
+        if a2 != b2 {
+            !a2
+        } else {
+            let a3 = a.immediately_free_bytes == 0;
+            let b3 = b.immediately_free_bytes == 0;
+            if a3 != b3 {
+                !a3
+            } else if a.immediately_free_bytes != b.immediately_free_bytes {
+                a.immediately_free_bytes > b.immediately_free_bytes
+            } else if a.unpinned_tail_bytes != b.unpinned_tail_bytes {
+                a.unpinned_tail_bytes > b.unpinned_tail_bytes
+            } else if a.releasable_bytes != b.releasable_bytes {
+                a.releasable_bytes > b.releasable_bytes
+            } else {
+                a.region <= b.region
+            }
+        }
+    }
+}
+
+fn tail_entry_le_exec(a: TailReclaimEntry, b: TailReclaimEntry) -> (res: bool)
+    ensures
+        res == tail_entry_le(a, b),
+{
+    let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
+    let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
+    if a0 != b0 {
+        !a0
+    } else if a.retained != b.retained {
+        a.retained
+    } else {
+        let a2 = a.reach_bytes > a.target_bytes;
+        let b2 = b.reach_bytes > b.target_bytes;
+        if a2 != b2 {
+            !a2
+        } else {
+            let a3 = a.immediately_free_bytes == 0;
+            let b3 = b.immediately_free_bytes == 0;
+            if a3 != b3 {
+                !a3
+            } else if a.immediately_free_bytes != b.immediately_free_bytes {
+                a.immediately_free_bytes > b.immediately_free_bytes
+            } else if a.unpinned_tail_bytes != b.unpinned_tail_bytes {
+                a.unpinned_tail_bytes > b.unpinned_tail_bytes
+            } else if a.releasable_bytes != b.releasable_bytes {
+                a.releasable_bytes > b.releasable_bytes
+            } else {
+                a.region <= b.region
+            }
+        }
+    }
+}
+
+proof fn lemma_tail_entry_le_transitive(a: TailReclaimEntry, b: TailReclaimEntry, c: TailReclaimEntry)
+    requires
+        tail_entry_le(a, b),
+        tail_entry_le(b, c),
+    ensures
+        tail_entry_le(a, c),
+{
+}
+
+proof fn lemma_tail_entry_le_total(a: TailReclaimEntry, b: TailReclaimEntry)
+    ensures
+        tail_entry_le(a, b) || tail_entry_le(b, a),
+{
+}
+
+/// Authoritative dual-arena tail reclaim ordering: returns `entries` sorted by [`tail_entry_le`]
+/// so any retained read-only cache region with unpinned tail strictly precedes every writable
+/// workspace region (`NoReclaimRwBeforeRoUnpinned`), and unpinned regions strictly precede pinned
+/// ones.
+pub fn reclaimable_tail_order(entries: &Vec<TailReclaimEntry>) -> (sorted: Vec<TailReclaimEntry>)
+    ensures
+        sorted@.len() == entries@.len(),
+        sorted@.to_multiset() == entries@.to_multiset(),
+        forall|i: int, j: int|
+            0 <= i < j < sorted@.len() ==> tail_entry_le(#[trigger] sorted@[i], #[trigger] sorted@[j]),
+        // Explicit `NoReclaimRwBeforeRoUnpinned`: no writable region precedes a retained read-only
+        // region with unpinned tail.
+        forall|i: int, j: int|
+            0 <= i < j < sorted@.len()
+                && (#[trigger] sorted@[j]).retained
+                && !tail_entry_pinned_blocked(sorted@[j])
+                ==> (#[trigger] sorted@[i]).retained && !tail_entry_pinned_blocked(sorted@[i]),
+{
+    let mut sorted: Vec<TailReclaimEntry> = Vec::new();
+    let mut k: usize = 0;
+    proof {
+        assert(entries@.subrange(0, 0) =~= Seq::<TailReclaimEntry>::empty());
+    }
+    while k < entries.len()
+        invariant
+            0 <= k <= entries@.len(),
+            sorted@.len() == k,
+            sorted@.to_multiset() == entries@.subrange(0, k as int).to_multiset(),
+            forall|i: int, j: int|
+                0 <= i < j < sorted@.len() ==> tail_entry_le(#[trigger] sorted@[i], #[trigger] sorted@[j]),
+        decreases entries@.len() - k,
+    {
+        let e = entries[k];
+        let mut pos: usize = sorted.len();
+        while pos > 0 && !tail_entry_le_exec(sorted[pos - 1], e)
+            invariant
+                0 <= pos <= sorted@.len(),
+                forall|i: int, j: int|
+                    0 <= i < j < sorted@.len() ==> tail_entry_le(#[trigger] sorted@[i], #[trigger] sorted@[j]),
+                forall|j: int| pos <= j < sorted@.len() ==> tail_entry_le(e, #[trigger] sorted@[j]),
+            decreases pos,
+        {
+            proof {
+                lemma_tail_entry_le_total(sorted@[pos as int - 1], e);
+            }
+            pos = pos - 1;
+        }
+        let ghost pre_sorted = sorted@;
+        sorted.insert(pos, e);
+        proof {
+            pre_sorted.insert_ensures(pos as int, e);
+            assert(sorted@ == pre_sorted.insert(pos as int, e));
+            assert(entries@.subrange(0, k as int + 1) =~= entries@.subrange(0, k as int).push(e));
+            vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos as int), seq![e]);
+            assert(pre_sorted =~= pre_sorted.subrange(0, pos as int) + pre_sorted.subrange(pos as int, pre_sorted.len() as int));
+            assert(sorted@ =~= (pre_sorted.subrange(0, pos as int) + seq![e]) + pre_sorted.subrange(pos as int, pre_sorted.len() as int));
+            vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos as int) + seq![e], pre_sorted.subrange(pos as int, pre_sorted.len() as int));
+            vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos as int), pre_sorted.subrange(pos as int, pre_sorted.len() as int));
+            assert(pre_sorted.push(e) =~= pre_sorted + seq![e]);
+            vstd::seq_lib::lemma_multiset_commutative(pre_sorted, seq![e]);
+            assert(entries@.subrange(0, k as int + 1) =~= entries@.subrange(0, k as int) + seq![e]);
+            vstd::seq_lib::lemma_multiset_commutative(entries@.subrange(0, k as int), seq![e]);
+            assert(sorted@.to_multiset() =~= entries@.subrange(0, k as int + 1).to_multiset());
+            assert forall|i: int, j: int|
+                0 <= i < j < sorted@.len() implies tail_entry_le(#[trigger] sorted@[i], #[trigger] sorted@[j])
+            by {
+                if i < pos as int && j < pos as int {
+                    assert(sorted@[i] == pre_sorted[i] && sorted@[j] == pre_sorted[j]);
+                } else if i < pos as int && j == pos as int {
+                    assert(sorted@[i] == pre_sorted[i]);
+                    assert(sorted@[j] == e);
+                    assert(tail_entry_le(pre_sorted[pos as int - 1], e));
+                    if i < pos as int - 1 {
+                        assert(tail_entry_le(pre_sorted[i], pre_sorted[pos as int - 1]));
+                        lemma_tail_entry_le_transitive(pre_sorted[i], pre_sorted[pos as int - 1], e);
+                    }
+                } else if i == pos as int && j > pos as int {
+                    assert(sorted@[i] == e);
+                    assert(sorted@[j] == pre_sorted[j - 1]);
+                } else if i < pos as int && j > pos as int {
+                    assert(sorted@[i] == pre_sorted[i] && sorted@[j] == pre_sorted[j - 1]);
+                } else {
+                    assert(sorted@[i] == pre_sorted[i - 1] && sorted@[j] == pre_sorted[j - 1]);
+                }
+            };
+        }
+        k = k + 1;
+    }
+    proof {
+        assert(entries@.subrange(0, entries@.len() as int) =~= entries@);
+        assert forall|i: int, j: int|
+            0 <= i < j < sorted@.len()
+                && (#[trigger] sorted@[j]).retained
+                && !tail_entry_pinned_blocked(sorted@[j])
+            implies (#[trigger] sorted@[i]).retained && !tail_entry_pinned_blocked(sorted@[i])
+        by {
+            assert(tail_entry_le(sorted@[i], sorted@[j]));
+        };
+    }
+    sorted
 }
 
 fn compare_count_key(a: (u8, Option<u8>, BlockState), b: (u8, Option<u8>, BlockState)) -> i8 {

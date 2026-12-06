@@ -379,6 +379,11 @@ impl InProcessPool {
                 (queue, stated)
             }
             Output::Freed { queue, pages } => (queue, Completion::Freed { pages }),
+            Output::Fixed {
+                queue,
+                pages,
+                fixed,
+            } => (queue, Completion::Fixed { pages, fixed }),
             _ => return,
         };
         self.produced(queue, runtime::RequestId(0), completion);
@@ -568,6 +573,40 @@ impl InProcessPool {
         self.pool.region_number(name)
     }
 
+    /// Attaches a temporary switch-time host region to open session `epoch`
+    /// (`BufferPool::attach_host`).
+    pub fn attach_host(
+        &mut self,
+        epoch: u64,
+        attach: &storage::runtime::HostAttachment,
+    ) -> Result<(u8, u32), String> {
+        let client = self
+            .pool
+            .session(epoch)
+            .ok_or_else(|| format!("epoch {epoch} has no open session"))?;
+        self.pool.attach_host(client, attach)
+    }
+
+    /// Detaches host region `region` from open session `epoch` (`BufferPool::detach_host`).
+    pub fn detach_host(&mut self, epoch: u64, region: &str) -> (bool, bool) {
+        let Some(client) = self.pool.session(epoch) else {
+            return (true, true);
+        };
+        let Some(number) = self.pool.region_number(region) else {
+            return (true, true);
+        };
+        self.pool.detach_host(client, number)
+    }
+
+    /// Authoritative unheld cached keys of `region` with pages reaching at or past `min_bytes`.
+    pub fn tail_unheld_keys(&self, region: u8, min_bytes: u64) -> Vec<storage::Key> {
+        self.pool
+            .tail_unheld_blocks(region, min_bytes)
+            .into_iter()
+            .map(|(_, k, _)| storage::Key(k.0))
+            .collect()
+    }
+
     /// The blocks of the context classes held privately for requests: [`Self::held_blocks`]
     /// without the slot rows, which a preempted request keeps.
     pub fn held_context_blocks(&self) -> u32 {
@@ -732,7 +771,7 @@ mod tests {
                         }));
                     }
                     asked @ Completion::Upcall { .. } => self.questions.push(asked),
-                    Completion::Freed { .. } => {}
+                    Completion::Freed { .. } | Completion::Fixed { .. } => {}
                     Completion::Returned { owner } => self.returned.push(owner),
                     completion => read.push((id.0, completion)),
                 }

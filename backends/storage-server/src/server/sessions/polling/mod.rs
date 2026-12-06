@@ -395,7 +395,11 @@ impl Pools {
             .deployments
             .get_mut(deployment)
             .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
-        hosted.grant(deployment, region, grant, holders)
+        let notices = hosted.grant(deployment, region, grant, holders)?;
+        for notice in notices {
+            self.notify(notice);
+        }
+        Ok(())
     }
 
     /// See [`BufferPool::withdraw_segment`], for the region `region` of the
@@ -405,12 +409,42 @@ impl Pools {
         deployment: &str,
         region: &str,
         segment: Segment,
+        by_epoch: Option<u64>,
     ) -> Result<(), String> {
         let hosted = self
             .deployments
             .get_mut(deployment)
             .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
-        hosted.withdraw(deployment, region, segment)
+        hosted.withdraw(deployment, region, segment, by_epoch)
+    }
+
+    /// See [`Deployment::segments`], for the region `region` of the pool of `deployment`.
+    pub(super) fn segments(
+        &self,
+        deployment: &str,
+        region: &str,
+        caller: Option<ClientId>,
+        caller_epoch: u64,
+    ) -> Result<(::storage::runtime::Segments, Option<u32>, u32), String> {
+        let hosted = self
+            .deployments
+            .get(deployment)
+            .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
+        hosted.segments(deployment, region, caller, caller_epoch)
+    }
+
+    /// See [`Deployment::tail`], for the region `region` of the pool of `deployment`.
+    pub(super) fn tail(
+        &self,
+        deployment: &str,
+        region: &str,
+        bound_bytes: u64,
+    ) -> Result<(u64, u64, Vec<::storage::Key>), String> {
+        let hosted = self
+            .deployments
+            .get(deployment)
+            .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
+        hosted.tail(deployment, region, bound_bytes)
     }
 
     /// See [`Deployment::reclaim`], for the pool of `deployment`.
@@ -464,9 +498,17 @@ impl Pools {
     /// Ends the session `client` of the pool of `deployment` and drops its
     /// queue pairs ([`BufferPool::end`]). Returns whether it was open.
     pub(super) fn close(&mut self, deployment: &str, client: ClientId) -> bool {
-        self.deployments
+        let Some((closed, notices)) = self
+            .deployments
             .get_mut(deployment)
-            .is_some_and(|hosted| hosted.close(deployment, client))
+            .map(|hosted| hosted.close(deployment, client))
+        else {
+            return false;
+        };
+        for notice in notices {
+            self.notify(notice);
+        }
+        closed
     }
 
     /// Retires the host region `region` of `deployment`'s pool, which no session names

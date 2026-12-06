@@ -360,6 +360,10 @@ pub enum Input {
     /// a group. Refused when the tier holds the digest, when the key is of another declaration
     /// (a version outside `1..=ver`, an undeclared context), or when it names a tail.
     TierLearned { key: BlockKey },
+    /// The buffer pool's host tier no longer holds the block under `digest` (for example, a
+    /// temporary switch-time host region was detached or a host block was evicted). The tier
+    /// forgets it; nothing in any device group changes.
+    TierEvict { digest: Key },
 }
 
 /// Every action [`Contexts`] asks of the buffer pool and the runner. The serving machine turns
@@ -488,6 +492,8 @@ pub enum Output {
     Demoted { group: usize, block: usize, digest: Key },
     /// The host tier holds the block the pool stated under `digest` (`Input::TierLearned`).
     TierLearned { digest: Key },
+    /// The host tier no longer holds the block under `digest` (`Input::TierEvict`).
+    TierEvicted { digest: Key },
     /// Input could not run in the current state (no state changed).
     Rejected { reason: &'static str },
 }
@@ -915,6 +921,7 @@ impl Clone for Input {
             },
             Self::Demote { block } => Self::Demote { block: *block },
             Self::TierLearned { key } => Self::TierLearned { key: key.clone() },
+            Self::TierEvict { digest } => Self::TierEvict { digest: *digest },
         }
     }
 }
@@ -1138,6 +1145,7 @@ impl Clone for Output {
                 digest: *digest,
             },
             Self::TierLearned { digest } => Self::TierLearned { digest: *digest },
+            Self::TierEvicted { digest } => Self::TierEvicted { digest: *digest },
             Self::Rejected { reason } => Self::Rejected { reason },
         }
     }

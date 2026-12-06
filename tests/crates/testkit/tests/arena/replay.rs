@@ -291,6 +291,15 @@ impl Backend<'_> {
                         let pages: Vec<Page> = pages.into_iter().map(page).collect();
                         self.allocator.deallocate(&pages);
                     }
+                    Output::Fixed {
+                        queue,
+                        pages,
+                        fixed,
+                    } => {
+                        assert_eq!(queue, QUEUE);
+                        let pages: Vec<Page> = pages.into_iter().map(page).collect();
+                        self.allocator.fix(&pages, fixed);
+                    }
                     Output::Refused { count, .. } => self.measures.refused += count,
                     other => panic!("the replay carries out no {other:?}"),
                 }

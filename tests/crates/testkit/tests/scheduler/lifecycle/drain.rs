@@ -1508,12 +1508,13 @@ fn precopy_message_lists_owners_and_replies_on_convergence() {
     );
 }
 
-/// A shrinking lending drain defers flushing cached blocks and giving back tail segments while any
-/// lent owner still stands, avoiding spurious `Kept` evictions and Storage Server `Retain` stalls
-/// during the successor's in-flight `Import`s. Once the importer returns the lend, the drain
-/// flushes, shrinks to zero, and replies.
+/// A shrinking lending drain must not call `Request::Evict` (avoiding spurious `Kept` replies on
+/// lent blocks) while lent owners stand, yet once running steps and lend creation finish it
+/// shrinks unheld tail memory down to the exact lent reach (via `BufferPool::evict_past` + one
+/// tail `Resize`) so a cross-layout successor can grow its arena and import the lends. Once the
+/// importer returns the lend, the drain flushes, shrinks to zero, and replies.
 #[test]
-fn a_shrinking_lending_drain_defers_give_back_until_its_lends_return() {
+fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends_stand() {
     let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
 
     // Populate the prefix cache with a completed request before the crossing request starts.
@@ -1543,8 +1544,15 @@ fn a_shrinking_lending_drain_defers_give_back_until_its_lends_return() {
     assert!(
         !while_lent
             .iter()
-            .any(|req| matches!(req, Request::Evict { .. } | Request::Resize { .. })),
-        "a shrinking lending drain must not evict or resize while lends stand: {while_lent:?}"
+            .any(|req| matches!(req, Request::Evict { .. })),
+        "a shrinking lending drain must not submit Request::Evict while lends stand: {while_lent:?}"
+    );
+    assert!(
+        while_lent
+            .iter()
+            .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0)),
+        "a shrinking lending drain must shrink unheld tail to lent reach so the successor can \
+         grow and import: {while_lent:?}"
     );
 
     assert!(harness.pool.give_back(lend.session, OwnerId(lend.owner)));
@@ -1555,4 +1563,62 @@ fn a_shrinking_lending_drain_defers_give_back_until_its_lends_return() {
             .any(|req| matches!(req, Request::Resize { bytes: 0, .. })),
         "returning the lend did not trigger the final shrink to zero"
     );
+}
+
+/// When two running requests are lent by a shrinking drain and the higher-offset lend returns
+/// first, dropping its published shared blocks from `refs == 2` to `refs == 1` must re-trigger
+/// `evict_past(0)` and shrink the arena down to the remaining lend's reach before the second lend
+/// returns.
+#[test]
+fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_lend_stands() {
+    let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
+
+    let first = harness.submit(token(1, 2 * BLOCK, BUDGET));
+    harness.run_until(30, |harness| harness.tokens(first).len() >= 2);
+    let second = harness.submit(token(2, 6 * BLOCK, BUDGET));
+    harness.run_until(40, |harness| harness.tokens(second).len() >= 2);
+
+    let replied = harness.drain_lending(Instant::now());
+    harness.run_until(60, |harness| {
+        harness.terminal(first).is_some() && harness.terminal(second).is_some()
+    });
+    let lend_of = |id| match harness.terminal(id) {
+        Some(Event::Migratable {
+            cause: MigrationCause::Drain,
+            lend: Some(lend),
+            ..
+        }) => lend,
+        other => panic!("expected drain lend for {id:?}: {other:?}"),
+    };
+    let lend1 = lend_of(first);
+    let lend2 = lend_of(second);
+
+    // Let the initial tail-shrink settle while both lends stand.
+    assert!(!replied_within(&mut harness, &replied, 15));
+    let kv = harness.region("kv-0");
+    let before_return = shrunk(&harness)
+        .into_iter()
+        .filter(|(region, _)| *region == kv)
+        .map(|(_, units)| units)
+        .min()
+        .unwrap_or(u32::MAX);
+
+    // Returning the second (tail) lend must evict its newly-unheld published blocks and shrink
+    // the arena strictly below `before_return` while `lend1` still stands.
+    assert!(harness.pool.give_back(lend2.session, OwnerId(lend2.owner)));
+    assert!(!replied_within(&mut harness, &replied, 20));
+    let after_tail_return = shrunk(&harness)
+        .into_iter()
+        .filter(|(region, _)| *region == kv)
+        .map(|(_, units)| units)
+        .min()
+        .unwrap_or(u32::MAX);
+    assert!(
+        after_tail_return < before_return,
+        "returning the tail lend must shrink arena strictly below {before_return}, got \
+         {after_tail_return}"
+    );
+
+    assert!(harness.pool.give_back(lend1.session, OwnerId(lend1.owner)));
+    assert!(replied_within(&mut harness, &replied, 20));
 }

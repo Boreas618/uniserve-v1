@@ -560,13 +560,16 @@ impl Server {
         self.send_events();
         self.serve_queues();
         // Keep draining freed GPUs, serializing newly generated events (such as `Event::Reclaim` /
-        // `Event::LiftReclaim`), and flushing sockets until quiescent so `poll()` never sleeps
-        // with unsent events buffered in memory.
+        // `Event::LiftReclaim` emitted by `drain_freed_gpus` or client disconnect), and flushing
+        // sockets until quiescent so `poll()` never sleeps with unsent events buffered in memory.
         loop {
             self.drain_freed_gpus();
             self.send_events();
             self.flush_and_reap();
-            if self.reclaim.has_freed_gpus() || !self.events.is_empty() {
+            if self.reclaim.has_freed_gpus()
+                || !self.events.is_empty()
+                || self.transfers.has_unsent_releases()
+            {
                 continue;
             }
             break;
@@ -874,8 +877,9 @@ impl Server {
                     head: id,
                     deployment: dep_id,
                 });
-                // Register all local heads as live `ReclaimQueue` requesters while marking only
-                // engine heads (`epoch > 0`) as reclaimable targets.
+                // Register all local heads as live `ReclaimQueue` requesters (so daemon
+                // `Request::Restore` can suspend and trigger reclaim), while only engine heads
+                // (`epoch > 0`) are recorded as reclaimable targets.
                 self.reclaim_proc_connected(id, dep_id, *epoch, *epoch > 0);
             }
             Role::Connector | Role::Transfer | Role::Peer { .. } | Role::Operator => {}
@@ -950,10 +954,11 @@ impl Server {
                     self.send_events();
                 }
                 Ok(Handling::Held) => {
-                    // The Transfer Server multiplexes independent requests (allocations, releases,
-                    // copies, staging quotas, measurement windows) over a single connection by
-                    // `request_id`: never head-of-line block its queue when one request suspends
-                    // in `ReclaimQueue`, or subsequent reports deadlock behind it.
+                    // The Transfer Server multiplexes independent requests (allocations,
+                    // releases, copies, staging quotas, measurement windows) over a single
+                    // connection by `request_id`: never head-of-line block its queue when one
+                    // request suspends in `ReclaimQueue`, or subsequent `Released`/`Allocated`/
+                    // `WindowEnd` reports deadlock behind it.
                     let is_transfer = self.transfers.client == Some(id);
                     if !is_transfer && let Some(client) = self.clients.get_mut(&id) {
                         client.held = true;
@@ -1170,6 +1175,32 @@ impl Server {
                 }
                 self.sessions
                     .withdraw(id, (&deployment, epoch), region, *segment)
+            }
+            (
+                Request::Segments { region },
+                Role::Head {
+                    deployment, epoch, ..
+                },
+            ) => {
+                if !local {
+                    return Err(invalid("a session's memory is stated on its host"));
+                }
+                self.sessions.segments(id, (&deployment, epoch), region)
+            }
+            (
+                Request::Tail {
+                    region,
+                    bound_bytes,
+                },
+                Role::Head {
+                    deployment, epoch, ..
+                },
+            ) => {
+                if !local {
+                    return Err(invalid("a session's memory is stated on its host"));
+                }
+                self.sessions
+                    .tail(id, (&deployment, epoch), region, *bound_bytes)
             }
             (
                 Request::AttachHost(attach),
@@ -1521,7 +1552,7 @@ impl Server {
                             return Err(tensors::stale(pid, &scope, epoch));
                         }
                         self.sessions.place(
-                            &scope.deployment,
+                            (&scope.deployment, epoch),
                             (region, memory, *part),
                             runs,
                             layout.clone(),
@@ -1875,7 +1906,7 @@ impl Server {
     /// their share of the host's memory. Its epoch, if a claim retired it meanwhile, is no
     /// longer live: what it left in the pool's tables leaves them.
     fn close_engine(&mut self, engine: &sessions::Engine) {
-        self.sessions.close_engine(engine);
+        let _ = self.sessions.close_engine(engine);
         self.reclaim_segments(&engine.0);
         self.fit_host_tiers(0);
     }
@@ -1960,6 +1991,9 @@ impl Server {
                     request,
                     result,
                 }) => self.finish_peer_weights(client, request, result),
+                Some(sessions::Dispatch::RegionCapLifted { engine }) => {
+                    self.notify_region_cap_lifted(&engine);
+                }
                 Some(sessions::Dispatch::Pages {
                     number,
                     upload,
@@ -2122,6 +2156,7 @@ impl Server {
         match &client.role {
             Some(Role::Worker { .. }) if client.pidfd.is_some() => {
                 self.reclaim_client_gone(id);
+                self.clear_shadow_reservations(id);
                 self.report(Input::DisconnectProc { proc_id: id });
                 self.on_any_gpu_space_freed();
             }
@@ -2150,6 +2185,37 @@ impl Server {
         }
         self.send_events();
         client.connection.shutdown();
+    }
+
+    /// Clears any `StorageTag::Sanitizer` reservations held by disconnecting worker `id` before
+    /// `DisconnectProc` runs so an ephemeral shadow sandbox stopped by `HoldShadow` or exit does
+    /// not leave ghost `StorageTag::Sanitizer` bytes in `lost` for the remainder of its engine's
+    /// epoch.
+    fn clear_shadow_reservations(&mut self, id: ClientId) {
+        let Some(shadow_item) = ::storage::protocol::StorageTag::Sanitizer.slot_id() else {
+            return;
+        };
+        let shadow_gpus: Vec<hlse_core::device_storage::LocationId> = self
+            .ledger
+            .list_procs()
+            .find(|(pid, _)| *pid == id)
+            .map(|(_, st)| {
+                st.reservations
+                    .iter()
+                    .filter(|((_, item), bytes)| *item == shadow_item && *bytes > 0)
+                    .map(|((loc, _), _)| *loc)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for gpu in shadow_gpus {
+            let _ = self.take(Input::Reserve {
+                proc_id: id,
+                gpu,
+                limit: None,
+                items: vec![(shadow_item, 0)],
+            });
+            self.reclaim.note_freed_gpu(gpu);
+        }
     }
 
     /// Write pending replies and drop closed clients.

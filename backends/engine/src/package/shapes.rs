@@ -765,5 +765,4 @@ mod tests {
         assert_eq!(multi[1].decl.window, 64);
         assert!(multi[2].is_content() && multi[3].is_content());
     }
-
 }

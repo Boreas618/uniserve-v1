@@ -45,7 +45,7 @@ WorldOK(w) == DOMAIN w = {"d", "out"} /\ IsSeq(w.out) /\ DaemonOK(w.d)
 
 (* The inputs the environment gives.                                        *)
 EventKinds == {"hello", "report", "exit"}
-DoneKinds == {"copy", "spawn", "claim", "keep", "command", "stop", "relaunch", "room", "program",
+DoneKinds == {"copy", "spawn", "claim", "keep", "command", "stop", "relaunch", "program",
               "publish", "restart", "revoke"}
 InputKinds == {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial", "done",
                "promote", "retain", "steer"} \cup RevisionInputs
@@ -269,11 +269,6 @@ LEMMA SpawnAskW ==
   ASSUME NEW w, WorldOK(w), NEW launch
   PROVE  WorldOK(SpawnAsk(w, launch))
   BY AskW DEF SpawnAsk
-
-LEMMA RefuseRoomW ==
-  ASSUME NEW w, WorldOK(w), NEW launch, NEW r
-  PROVE  WorldOK(RefuseRoom(w, launch, r))
-  BY SendW DEF RefuseRoom
 
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
@@ -1141,7 +1136,7 @@ LEMMA GenerationReportW ==
   <1>3. WorldOK(SetU(w, "acked", u.acked \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>2, <1>3, AskW, RefuseRoomW, AbandonW, RollBackW, FailsOnW DEF GenerationReport
+    BY <1>2, <1>3, AbandonW, RollBackW, FailsOnW DEF GenerationReport
 
 LEMMA TargetReportW ==
   ASSUME NEW w, WorldOK(w), NEW j, NEW r
@@ -1172,7 +1167,7 @@ LEMMA TargetReportW ==
     BY SetUW, StopW DEF UFields, SeqUFields
   <1> HIDE DEF t
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, RefuseRoomW, AskW, AbandonW, RollBackW, FailsOnW DEF TargetReport, t
+    BY <1>3, <1>5, <1>6, <1>7, AbandonW, RollBackW, FailsOnW DEF TargetReport, t
 
 LEMMA PreviousReportW ==
   ASSUME NEW w, WorldOK(w), NEW i, NEW r
@@ -1192,7 +1187,7 @@ LEMMA PreviousReportW ==
 LEMMA ReportArrivedW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW r
   PROVE  WorldOK(ReportArrived(w, host, launch, r))
-  BY RefuseRoomW, GenerationReportW, TargetReportW, PreviousReportW DEF ReportArrived
+  BY GenerationReportW, TargetReportW, PreviousReportW DEF ReportArrived
 
 LEMMA HelloW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW build
@@ -1266,34 +1261,10 @@ LEMMA EventsW ==
   <1> QED
     BY <1>3 DEF Events
 
-LEMMA RecoveryRoomW ==
-  ASSUME NEW w, WorldOK(w), NEW e
-  PROVE  WorldOK(RecoveryRoom(w, e))
-  BY AskW, RefuseRoomW DEF RecoveryRoom
-
 LEMMA AdvanceUpdaterW ==
   ASSUME NEW w, WorldOK(w), NEW es, EventsOK(es)
   PROVE  WorldOK(AdvanceUpdater(w, es))
-  <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
-             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
-  <1>1. IsSeq(es)
-    BY DEF EventsOK
-  <1>2. \A acc : \A j \in 1..Len(es) : WorldOK(acc) => WorldOK(Op(acc, es[j]))
-    BY RefuseRoomW
-  <1>3. WorldOK(Fold(es, w, Op))
-    <2> HIDE DEF Op
-    <2> QED
-      BY ONLY <1>1, <1>2, WorldOK(w), FoldInv, IsaM("blast")
-  <1>2a. \A acc : \A j \in 1..Len(es) : WorldOK(acc) => WorldOK(RecoveryOp(acc, es[j]))
-    BY RecoveryRoomW
-  <1>3a. WorldOK(Fold(es, w, RecoveryOp))
-    <2> HIDE DEF RecoveryOp
-    <2> QED
-      BY ONLY <1>1, <1>2a, WorldOK(w), FoldInv, IsaM("blast")
-  <1>4. WorldOK(Settle(Progress(ResolveStops(Events(w, es), 0))))
-    BY EventsW, ResolveStopsW, ProgressW, SettleW
-  <1> QED
-    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
+  BY EventsW, ResolveStopsW, ProgressW, SettleW DEF AdvanceUpdater
 
 -----------------------------------------------------------------------------
 (* Starting an update.                                                      *)
@@ -1663,16 +1634,6 @@ LEMMA RelaunchedW ==
   <1> QED
     BY <1>3, <1>4, <1>5 DEF Relaunched, w1, nodes, x1, x2
 
-LEMMA RoomMadeW ==
-  ASSUME NEW w, WorldOK(w), NEW e, NEW outcome
-  PROVE  WorldOK(RoomMade(w, e, outcome))
-  BY SendW, AbandonW, SettleW DEF RoomMade
-
-LEMMA RecoveryRoomMadeW ==
-  ASSUME NEW w, WorldOK(w), NEW e, NEW outcome
-  PROVE  WorldOK(RecoveryRoomMade(w, e, outcome))
-  BY SendW DEF RecoveryRoomMade
-
 LEMMA RevocationDoneW ==
   ASSUME NEW w, WorldOK(w), NEW launch, NEW outcome
   PROVE  WorldOK(RevocationDone(w, launch, outcome))
@@ -1693,8 +1654,8 @@ LEMMA HandleDoneW ==
     BY <1>1, UndeliveredW, StopEndedW, RevocationDoneW, ProgressW, SettleW
   <1> HIDE DEF w0
   <1> QED
-    BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryRoomMadeW, RecoveryPublishedW, RetentionKeptW,
-       RetentionStoppedW, ReplyW, RelaunchedW, RoomMadeW, ProgramDoneW, RevocationDoneW
+    BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryPublishedW, RetentionKeptW,
+       RetentionStoppedW, ReplyW, RelaunchedW, ProgramDoneW, RevocationDoneW
     DEF HandleDone, w0, DoneKinds
 
 -----------------------------------------------------------------------------

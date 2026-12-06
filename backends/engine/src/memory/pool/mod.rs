@@ -78,10 +78,11 @@ use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
 use self::arena::{Arena, ArenaProtection, ArenaSubregion, TrialSpare};
+pub(crate) use self::arena::{ArenaSubregion as Subregion, initial_dual_targets};
 pub(crate) use self::arena::{Extent, SplitRelease, SplitRestore, initial_dual_split};
 pub use self::arena::{MigrationDirection, View};
 pub use self::blocks::Blocks;
-use self::host::HostTier;
+pub(crate) use self::host::{HostTier, MappedTemporaryHost};
 use self::host_pages::HostParts;
 pub use self::layout::{CacheLayout, Stored};
 pub use self::per_page::PerPageLayout;
@@ -323,9 +324,9 @@ pub struct KvCacheMemory {
     /// The host tier, once the rank's parts of the host regions are mapped
     /// ([`Self::map_host_parts`]).
     host: Option<HostTier>,
-    /// Where the rank's part of the arena's units is stated at a Storage Server, once its open
-    /// stated it ([`Self::set_placement`]).
-    placement: Option<Placement>,
+    /// Where the rank's part of each arena subregion's units is stated at a Storage Server, once
+    /// its open stated it ([`Self::set_placement`], [`Self::add_placement`]).
+    placements: Vec<(ArenaSubregion, Placement)>,
     /// Newly attached pages per `(slot, class)` not yet read by a forward, populated only while
     /// memory tracing or the live device ledger is active (`platform::trace::wants("issue")`).
     pending_reads: HashMap<(u32, u8), Vec<Page>>,
@@ -378,6 +379,7 @@ impl KvCacheMemory {
             mode: config.write_protection,
             mutable_fraction: config.mutable_fraction,
             initial_rw_segments: None,
+            defer_shared_prefix: None,
         };
         let arena = Arena::meta(config.units, config.unit_bytes, step.bytes(), protection)?;
         let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
@@ -392,7 +394,7 @@ impl KvCacheMemory {
             publisher: Publisher::none(),
             workspace: None,
             regions: None,
-            placement: None,
+            placements: Vec::new(),
             host: None,
             pending_reads: HashMap::new(),
             writable_blocks: HashMap::new(),
@@ -412,14 +414,15 @@ impl KvCacheMemory {
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
     ) -> Result<Self> {
-        Self::open_with_rw(config, None, (device, peers, epoch), owner, stream)
+        Self::open_with_rw(config, None, None, (device, peers, epoch), owner, stream)
     }
 
-    /// Opens the rank's arena with an optional explicit initial `MutableArena` local segment count
-    /// (used by `open_rank` when `kv_ro` and `kv_rw` tables are already partitioned).
+    /// Opens the rank's arena with optional explicit initial `MutableArena` local segment count
+    /// and optional deferred shared predecessor segment prefix cap (supplied by `open_rank`).
     pub(crate) fn open_with_rw(
         config: KvCacheConfig,
         initial_rw_segments: Option<u32>,
+        defer_shared_prefix: Option<u32>,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
@@ -430,6 +433,39 @@ impl KvCacheMemory {
             mode: config.write_protection,
             mutable_fraction: config.mutable_fraction,
             initial_rw_segments,
+            defer_shared_prefix,
+        };
+
+        // Allocate arena-independent private structures (`tables`, `publisher`, `workspace`)
+        // BEFORE `Arena::open` maps the predecessor's shared `ImmutableArena` segments so any
+        // reclaim they trigger comes from the predecessor's still-unshared `ImmutableArena` empty
+        // tail instead of waiting on running requests in `MutableArena`.
+        let tables = if config.write_protection == WriteProtection::Off {
+            PageTables::open_linear(
+                &config.layout,
+                (config.slots, config.width),
+                (device, stream),
+                tables::STAGING_BYTES,
+            )?
+        } else {
+            PageTables::open_ring(
+                &config.layout,
+                (config.slots, config.width),
+                StepDescShape::default(),
+                config.effective_queue_depth(),
+                (device, stream),
+                tables::STAGING_BYTES,
+            )?
+        };
+        let publisher = if config.write_protection == WriteProtection::Off {
+            Publisher::none()
+        } else {
+            Publisher::new(device)?
+        };
+        // An arena of no appended class is lent to no attention, so it holds no workspace.
+        let workspace = match config.workspace_bytes {
+            0 => None,
+            bytes => Some(Storage::linear(device, bytes as usize)?),
         };
 
         // Only a model that keeps a recurrent state steps through spare pages, which a
@@ -449,22 +485,6 @@ impl KvCacheMemory {
             stream,
         )?;
         let step = StepPages::new(&config.layout, config.step, arena.step_va_start());
-        let tables = match config.write_protection {
-            WriteProtection::Off => PageTables::open_linear(
-                &config.layout,
-                (config.slots, config.width),
-                (device, stream),
-                tables::STAGING_BYTES,
-            )?,
-            WriteProtection::Always | WriteProtection::Trial => PageTables::open_ring(
-                &config.layout,
-                (config.slots, config.width),
-                StepDescShape::default(),
-                config.effective_queue_depth(),
-                (device, stream),
-                tables::STAGING_BYTES,
-            )?,
-        };
         // The per-page state is keyed as the region's memory is: by the epoch of its first
         // segment, so every epoch that maps the region maps the same flags and scales of the
         // pages it shares. In `"off"` and `"always"` modes it spans the region's page indices
@@ -483,15 +503,6 @@ impl KvCacheMemory {
             stream,
         };
         let per_page = per_page_states(&config.layout, arena.appended_bytes(), Some(&taken))?;
-        let publisher = match config.write_protection {
-            WriteProtection::Off => Publisher::none(),
-            WriteProtection::Always | WriteProtection::Trial => Publisher::new(device)?,
-        };
-        // An arena of no appended class is lent to no attention, so it holds no workspace.
-        let workspace = match config.workspace_bytes {
-            0 => None,
-            bytes => Some(Storage::linear(device, bytes as usize)?),
-        };
 
         stream.synchronize()?;
 
@@ -504,7 +515,7 @@ impl KvCacheMemory {
             publisher,
             workspace,
             regions: None,
-            placement: None,
+            placements: Vec::new(),
             host: None,
             pending_reads: HashMap::new(),
             writable_blocks: HashMap::new(),
@@ -1139,10 +1150,10 @@ impl KvCacheMemory {
         (first, first + bytes)
     }
 
-    /// Where the Storage Server retains every unit of the region's memory, for copies between
-    /// processes.
-    pub(crate) fn plane_runs(&self) -> &[CachePlaneRun] {
-        self.arena.runs()
+    /// Where the Storage Server retains every currently held unit of `subregion`, for copies
+    /// between processes (`Immutable` -> `kv_ro`, `Mutable` -> `kv_rw`, `Main` -> single arena).
+    pub(crate) fn plane_runs_of(&self, subregion: ArenaSubregion) -> &[CachePlaneRun] {
+        self.arena.runs_of(subregion)
     }
 
     /// The segments the region's memory is made of, in unit order; `None` for an arena that does
@@ -1244,23 +1255,45 @@ impl KvCacheMemory {
         Ok(())
     }
 
-    /// Records where the rank's part of the arena's units is stated, `placement`, which a change
-    /// of the segments the arena holds states again.
-    pub(crate) fn set_placement(&mut self, placement: Placement) {
-        self.placement = Some(placement);
+    /// Records where the rank's part of `subregion`'s units is stated, replacing any previous
+    /// placement of the same `subregion`.
+    pub(crate) fn add_placement(&mut self, subregion: ArenaSubregion, placement: Placement) {
+        if let Some(existing) = self
+            .placements
+            .iter_mut()
+            .find(|(held, _)| *held == subregion)
+        {
+            existing.1 = placement;
+        } else {
+            self.placements.push((subregion, placement));
+        }
     }
 
-    /// Where the rank's part of the arena's units is stated, once its open stated it.
+    /// Where the rank's part of the primary arena's units is stated, once its open stated it.
     pub(crate) fn placement(&self) -> Option<&Placement> {
-        self.placement.as_ref()
+        self.placements.first().map(|(_, placement)| placement)
     }
 
-    /// How the rank's part of the arena lays out the blocks of its classes, as every place of it
+    /// Every recorded `(subregion, Placement)` pair for this arena (`[Main]` in single-arena mode;
+    /// `[Immutable, Mutable]` in dual-arena `"always"` mode).
+    pub(crate) fn placements(&self) -> &[(ArenaSubregion, Placement)] {
+        &self.placements
+    }
+
+    /// How the rank's part of `subregion` lays out the blocks of its classes, as every place of it
     /// states it (`storage::protocol::Request::Place`): each class's block in the copy manifest's
-    /// vocabulary ([`CacheLayout::paged`]), with where each E4M3 part's scales lie, by which a
-    /// handoff copies a request's blocks between replicas of any two layouts. `None` for an arena
-    /// of no class it describes, whose blocks no handoff moves.
-    pub(crate) fn unit_layout(&self) -> Option<::storage::protocol::UnitLayout> {
+    /// vocabulary ([`CacheLayout::paged`]), with where each E4M3 part's scales lie (offset by
+    /// `mut_va_start` for [`ArenaSubregion::Mutable`] so scales align with unified per-page
+    /// indices), by which a handoff copies a request's blocks between replicas of any two layouts.
+    /// `None` for an arena of no class it describes, whose blocks no handoff moves.
+    pub(crate) fn unit_layout_of(
+        &self,
+        subregion: ArenaSubregion,
+    ) -> Option<::storage::protocol::UnitLayout> {
+        let base_offset = match subregion {
+            ArenaSubregion::Mutable if self.arena.is_dual() => self.arena.mut_va_start(),
+            _ => 0,
+        };
         let mut paged = self.config.layout.paged();
         for class in &mut paged {
             let Some((_, appended)) = self
@@ -1288,7 +1321,7 @@ impl KvCacheMemory {
                         part: (layer * fields + field) as u32,
                         key,
                         location: ::storage::Location::Device { gpu },
-                        offset: appended.layer_offset(layer as u32),
+                        offset: base_offset + appended.layer_offset(layer as u32),
                         align: per_page.align,
                     });
                 }
@@ -1328,6 +1361,13 @@ impl KvCacheMemory {
         for change in &mut held {
             if let Some(pages) = &mut change.pages {
                 for page in pages.iter_mut() {
+                    if self.arena.is_dual() && change.writable && arena_ro == Some(page.arena) {
+                        return Err(Error::Invalid(format!(
+                            "writable block table entry (slot={}, class={}, position={}) cannot \
+                             address read-only ImmutableArena page (arena={}, offset={})",
+                            change.slot, change.class, change.position, page.arena, page.offset
+                        )));
+                    }
                     let unified = self.arena.translate_page(page, arena_rw, arena_ro)?;
                     page.offset = unified;
                 }
@@ -1704,6 +1744,76 @@ impl KvCacheMemory {
         }
         self.host = Some(host);
         Ok(())
+    }
+
+    /// Returns `(device, needs_host_stream)` so the caller can map temporary switch-time host
+    /// parts and construct a host copy stream outside `KvCacheMemory`'s mutex.
+    pub(crate) fn temporary_host_attach_info(&self) -> Option<(DeviceId, bool)> {
+        self.arena
+            .device_id()
+            .map(|device| (device, self.host.is_none()))
+    }
+
+    /// Installs already-mapped temporary switch-time host parts into this rank's host tier
+    /// without performing any I/O or CUDA registration while holding the cache mutex.
+    pub(crate) fn install_temporary_host_parts(
+        &mut self,
+        mapped: Vec<MappedTemporaryHost>,
+        stream: Option<Stream>,
+    ) -> Result<()> {
+        let Some(device) = self.arena.device_id() else {
+            return Ok(());
+        };
+        let classes = self.config.layout.classes.len();
+        let host = match &mut self.host {
+            Some(host) => host,
+            None => {
+                let stream = match stream {
+                    Some(stream) => stream,
+                    None => Stream::new(device)?,
+                };
+                self.host.insert(HostTier::empty(classes, stream))
+            }
+        };
+        let numbers: Vec<(u8, u8)> = mapped
+            .iter()
+            .map(|entry| (entry.class, entry.region))
+            .collect();
+        host.install_temporary(mapped);
+        if let Some(regions) = &mut self.regions {
+            for (class, region_number) in numbers {
+                if let Some(slot) = regions.host.get_mut(usize::from(class)) {
+                    *slot = Some(region_number);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches temporary switch-time host regions named in `names` (or all temporary regions when
+    /// empty) from this rank's lookup tables and clears their region numbers from
+    /// [`CacheRegions::host`], returning `(detached_region_numbers, removed_names, dropped_parts)`
+    /// so the caller removes those regions from `BlockTables` and releases pinned host mappings
+    /// (`cuMemHostUnregister`) AFTER dropping the cache mutex.
+    pub(crate) fn detach_temporary_host_parts(
+        &mut self,
+        names: &[String],
+    ) -> (Vec<u8>, Vec<String>, Vec<Arc<host_pages::HostPart>>) {
+        let Some(host) = &mut self.host else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let (detached, removed_names, dropped_parts) = host.detach_temporary(names);
+        if let Some(regions) = &mut self.regions {
+            for slot in &mut regions.host {
+                if slot.is_some_and(|num| detached.contains(&num)) {
+                    *slot = None;
+                }
+            }
+        }
+        if host.is_empty() {
+            self.host = None;
+        }
+        (detached, removed_names, dropped_parts)
     }
 
     /// Issues `copies`, each from a page to a page of as many bytes, between the arena's region

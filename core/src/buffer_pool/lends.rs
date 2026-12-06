@@ -314,8 +314,10 @@ impl BufferPool {
     {
         let client = queue.0;
         if self.owners_find(client, owner).is_some() {
+            let caps_before = self.snapshot_region_caps_for_peer(client);
             let deadline = sat_add_u64(self.now, lease);
             self.lends_insert(queue, owner, deadline);
+            self.notify_cap_lifted(&caps_before);
         }
         self.complete(queue, request, Completion::Done);
     }

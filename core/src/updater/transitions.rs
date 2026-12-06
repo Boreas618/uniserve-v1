@@ -11,9 +11,9 @@ use vstd::prelude::*;
 use crate::collections::FifoQueue;
 use crate::machine::Machine;
 
+use super::helpers::*;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
-use super::helpers::*;
 use super::types::*;
 
 mod answers;
@@ -1356,7 +1356,6 @@ pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
         Output::KeepWeights(e) => Some(e.ticket),
         Output::Relaunch(e) => Some(e.ticket),
         Output::Revoke(e) => Some(e.ticket),
-        Output::AskRoom(e) => Some(e.ticket),
         Output::Program(e) => Some(e.ticket),
         Output::Restart(e) => Some(e.ticket),
         _ => None,

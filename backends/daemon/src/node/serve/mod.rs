@@ -45,8 +45,8 @@ use crate::updates::{Updater, spawn_advancer};
 
 /// The submitter a revision records for the package a node started with.
 mod converge;
-pub(crate) use converge::roll_back_members;
 use converge::Followed;
+pub(crate) use converge::roll_back_members;
 mod member;
 pub(crate) use member::run_resumed_member;
 use member::{HandingRecovery, member, recover_handing};
@@ -1050,7 +1050,6 @@ impl Node {
         }
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &status_stop);
-        leader.spawn_room_maker(&token);
         // The last lifecycle event the controllers were lent. They are lent the events after
         // `from`, the last one recorded before the deployment serves, so the `serving` event
         // recorded below reaches them however late their loop's task first runs.
@@ -1254,10 +1253,8 @@ impl Node {
         ));
         // Each controller's last refused proposal, with the revision that served when it was
         // refused.
-        let mut refused: std::collections::HashMap<
-            String,
-            (Option<u64>, hlse::options::Options),
-        > = std::collections::HashMap::new();
+        let mut refused: std::collections::HashMap<String, (Option<u64>, hlse::options::Options)> =
+            std::collections::HashMap::new();
         loop {
             let proposal = tokio::select! {
                 () = stop.cancelled() => return,

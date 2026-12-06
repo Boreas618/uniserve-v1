@@ -769,11 +769,6 @@ LEMMA SpawnAskR ==
   PROVE  WorldR(SpawnAsk(w, launch), b) /\ U(SpawnAsk(w, launch)) = U(w) /\ SpawnAsk(w, launch).d.active = w.d.active
   BY AskR DEF SpawnAsk, GenCmd
 
-LEMMA RefuseRoomR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, NEW r
-  PROVE  WorldR(RefuseRoom(w, launch, r), b) /\ RefuseRoom(w, launch, r).d = w.d
-  BY SendR DEF RefuseRoom, GenCmd
-
 
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)

@@ -127,7 +127,6 @@ enum Input {
     /// take becomes whole.
     Steer,
     Relaunched(u64, u64),
-    RoomMade(u64, bool),
     /// The leader reports how the engine of the launch took the program asked of it.
     Program(u64, ProgramEnd),
     /// The leader started the engine of the replica at the launch.
@@ -270,10 +269,6 @@ struct Deployment {
     updater: Updater,
     engines: Engines,
     trace: Arc<Trace>,
-    /// The targets' asks for room, which the leader answers by consuming them.
-    asks: tokio::sync::mpsc::UnboundedReceiver<hlse_core::updater::Room>,
-    /// The asks taken that no input answered yet.
-    unanswered: Vec<hlse_core::updater::Room>,
     /// The recovery's starts taken that no input reported yet.
     restarts: Vec<hlse_core::updater::Restart>,
 }
@@ -400,7 +395,6 @@ impl Deployment {
                         args.engine = engine.launch;
                         args.predecessor = Some(proto::request::wire::Predecessor {
                             epoch: SERVING,
-                            lent: 0.0,
                             ..Default::default()
                         });
                         if engine.head != engine.launch {
@@ -446,13 +440,10 @@ impl Deployment {
                 ))
             }
         };
-        let asks = updater.room_asks().expect("the asks are read once");
         let deployment = Self {
             updater,
             engines,
             trace,
-            asks,
-            unanswered: Vec::new(),
             restarts: Vec::new(),
         };
         deployment.updater.trace_to(Arc::clone(&deployment.trace));
@@ -603,26 +594,6 @@ impl Deployment {
                     vec![HOST.to_owned()],
                 ));
             }
-            Input::RoomMade(launch, ok) => {
-                // The leader answers the ask engine `launch` made, when it made one; the
-                // others wait for their own input.
-                while let Ok(wanted) = self.asks.try_recv() {
-                    self.unanswered.push(wanted);
-                }
-                let (answered, waiting) = std::mem::take(&mut self.unanswered)
-                    .into_iter()
-                    .partition::<Vec<_>, _>(|wanted| wanted.launch() == *launch);
-                self.unanswered = waiting;
-                for wanted in answered {
-                    if *ok {
-                        self.updater.done(|now_ns| wanted.made(now_ns));
-                    } else {
-                        self.updater.done(|now_ns| {
-                            wanted.refused("the serving engines hold the memory".to_owned(), now_ns)
-                        });
-                    }
-                }
-            }
         }
         // The nodes reply to what the input made the updater ask of them before the next input.
         self.engines.settle(&self.updater);
@@ -758,17 +729,8 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
                 ..Default::default()
             }),
         ));
-        inputs.push(Input::Report(
-            launch,
-            report::Kind::RoomWanted(process::RoomWanted {
-                id: 1,
-                devices: Vec::new(),
-            }),
-        ));
         inputs.push(Input::Report(launch, fault()));
         inputs.push(Input::Exit(launch));
-        inputs.push(Input::RoomMade(launch, true));
-        inputs.push(Input::RoomMade(launch, false));
     }
     inputs.extend([
         Input::Commit,
@@ -790,45 +752,24 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
         Form::Program => {
             inputs.push(Input::Program(STANDBY.1, ProgramEnd::Swapped));
             inputs.push(Input::Program(STANDBY.1, ProgramEnd::Failed));
-            room_asked(&mut inputs, configuration.serving[0].launch);
         }
         Form::Recovery => {
             for (replica, _, launch) in RECOVERED {
                 inputs.push(Input::Restarted(replica, launch));
                 inputs.push(Input::RestartFailed(replica));
             }
-            // The first replica's engine asks for room as it loads, before or after its start
-            // ended, and the leader makes it or not.
-            let (_, _, launch) = RECOVERED[0];
-            room_asked(&mut inputs, launch);
         }
         Form::Retention => {
             inputs.push(Input::Retain(false));
             inputs.push(Input::Retain(true));
         }
-        Form::Generation => room_asked(&mut inputs, configuration.serving[0].launch),
-        Form::Epoch => {}
+        Form::Generation | Form::Epoch => {}
     }
     if configuration.toggles_stops {
         inputs.push(Input::RefuseStops(true));
         inputs.push(Input::RefuseStops(false));
     }
     inputs
-}
-
-/// Engine `launch` asks for room as it loads, and the leader makes it or not. A generation
-/// update's engine is granted it only while the update prepares its generation; a program
-/// update's engine is refused it.
-fn room_asked(inputs: &mut Vec<Input>, launch: u64) {
-    inputs.push(Input::Report(
-        launch,
-        report::Kind::RoomWanted(process::RoomWanted {
-            id: 1,
-            devices: Vec::new(),
-        }),
-    ));
-    inputs.push(Input::RoomMade(launch, true));
-    inputs.push(Input::RoomMade(launch, false));
 }
 
 /// The daemon state a record states, or the one before it when it states none.

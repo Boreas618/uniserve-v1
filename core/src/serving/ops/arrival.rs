@@ -396,6 +396,10 @@ impl Serving {
         {
             self.entries.push(None);
         }
+        let import_top = match import {
+            Some(through) => through,
+            None => 0,
+        };
         let ghost extended = *self;
         self.put_entry(slot, Some(Entry {
             id: request,
@@ -412,6 +416,11 @@ impl Serving {
             unanswered: None,
             held: Vec::new(),
             lend_due: false,
+            shortage_wait: false,
+            deferred_pending: 0,
+            is_continuation: import.is_some(),
+            import_submitted: false,
+            import_top,
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request }));
@@ -509,6 +518,11 @@ impl Serving {
             unanswered: None,
             held: Vec::new(),
             lend_due: false,
+            shortage_wait: false,
+            deferred_pending: 0,
+            is_continuation: false,
+            import_submitted: false,
+            import_top: 0,
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request }));

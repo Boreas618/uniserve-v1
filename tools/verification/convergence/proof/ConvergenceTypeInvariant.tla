@@ -196,11 +196,6 @@ LEMMA EndsOfEnv ==
       BY <1>1a DEF EndsOf
     <2> QED
       BY <1>0, <2>1 DEF EndEnvs
-  <1>1b. CASE m.k = "ask_room"
-    <2>1. e \in IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "room", launch |-> m.launch] \in Refusals, "failed", env)
-      BY <1>1b DEF EndsOf
-    <2> QED
-      BY <1>0, <2>1 DEF EndEnvs
   <1>1c. CASE m.k = "program"
     <2>1. e \in IfEnd(TRUE, "failed", env) \cup IfEnd(TRUE, "done", env)
                 \cup IfEnd([k |-> "program", launch |-> m.launch] \in Refusals, "failed", env)
@@ -256,7 +251,7 @@ LEMMA EndsOfEnv ==
     <2> QED
       BY <2>1 DEF End, EndEnvs
   <1> QED
-    BY <1>1, <1>1a, <1>1b, <1>1c, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF EffectKinds
+    BY <1>1, <1>1a, <1>1c, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF EffectKinds
 
 LEMMA EndsOfOK ==
   ASSUME NEW m, m.k \in EffectKinds, NEW E, NEW Pg, NEW R, NEW X, ReqOK(R), KindsIn(X, {"exit"}),

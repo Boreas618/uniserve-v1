@@ -67,11 +67,11 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crate::modules::kernels::Keys;
 use crate::runner::model::Model;
 use crate::runner::{GraphOptions, RunnerId};
-use crate::worker::{Change, Measured, Profiled, Recaptured, Replacement, Reshape, Worker};
+use crate::worker::{Change, Measured, Profiled, Replacement, Reshape, Worker};
 
 use super::epoch::PeerModules;
 use crate::executor::Route;
-use crate::process::binding::{UpdateRoom, WeightBinding};
+use crate::process::binding::WeightBinding;
 
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
 /// ([`Worker::measure`]); empty for a generation of the serving options.
@@ -166,10 +166,9 @@ pub(crate) fn kernels(
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
     boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
-    room: &dyn Fn(&[Recaptured], &Shapes) -> Result<()>,
 ) -> Result<Option<Arc<ops::compute::Sources>>> {
     let began = Instant::now();
-    let staged = stage_kernels(workers, (generation, options), binding, room);
+    let staged = stage_kernels(workers, (generation, options), binding);
     let staged_at = began.elapsed();
     let staged = match staged {
         Ok(staged) => staged,
@@ -185,7 +184,6 @@ pub(crate) fn kernels(
         held,
         superseded,
         plan,
-        recaptured,
         prepared,
         sources,
     }) = staged
@@ -300,34 +298,6 @@ pub(crate) fn kernels(
         })
         .collect();
 
-    let shapes = match &plan {
-        Plan::Shapes(shapes) => shapes.clone(),
-        Plan::Kernels | Plan::Model(..) | Plan::Sources(_) => Shapes::new(),
-    };
-    // A generation of other kernel sources made the room of the copies of the graphs that launch
-    // its modules while they compiled; a bucket it captures again instead takes a planning walk's
-    // memory beside, which its modules state once they are loaded.
-    let recaptured = match &plan {
-        Plan::Sources(replaced) => {
-            let captures = nexts
-                .iter()
-                .zip(&held)
-                .any(|(next, kept)| captures(kept, next, replaced));
-            captures.then(|| {
-                nexts
-                    .iter()
-                    .map(|next| Recaptured::Sources(Arc::clone(next), Arc::clone(replaced)))
-                    .collect()
-            })
-        }
-        _ => Some(recaptured),
-    };
-    if let Some(recaptured) = recaptured {
-        room(&recaptured, &shapes)
-            .context("holding the generation's graphs in the standing update room")
-            .map_err(given_back)?;
-    }
-
     let changes: Vec<Change> = match (plan, options) {
         (Plan::Shapes(shapes), Some(options)) => {
             // The model a generation of other drafts or modules serves its shapes with loads into
@@ -399,7 +369,6 @@ struct Staged {
     /// Each device's [`superseded`] modules, in the workers' order.
     superseded: Vec<BTreeSet<compile::Key>>,
     plan: Plan,
-    recaptured: Vec<Recaptured>,
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
     /// The kernel sources of the generation's packages, for a generation of other graph options.
     sources: Option<Arc<ops::compute::Sources>>,
@@ -414,7 +383,6 @@ fn stage_kernels(
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &WeightBinding,
-    room: &dyn Fn(&[Recaptured], &Shapes) -> Result<()>,
 ) -> Result<Option<Staged>> {
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
@@ -469,39 +437,16 @@ fn stage_kernels(
             },
         },
     };
-    // The modules compile while the room their graphs' copies take is made: a generation of
-    // other kernel sources copies every graph that launches a module of a replaced key, whose
-    // instantiations its serving graphs state before anything compiles.
-    let staged = match &plan {
-        Plan::Sources(replaced) if !replaced.is_empty() => std::thread::scope(|scope| {
-            let sources = Plan::Sources(Arc::clone(replaced));
-            let (held, serving_keys) = (&held, &serving_keys);
-            let staging =
-                scope.spawn(move || stage_modules(workers, (held, serving_keys), &sources, moved));
-            let named: Vec<Recaptured> = workers
-                .iter()
-                .map(|_| Recaptured::Named(Arc::clone(replaced)))
-                .collect();
-            let made = room(&named, &Shapes::new()).context(
-                "holding the copies of the generation's graphs in the standing update room",
-            );
-            let staged = staging
-                .join()
-                .map_err(|_| anyhow!("staging the generation's modules panicked"))?;
-            made.and(staged)
-        }),
-        _ => stage_modules(workers, (&held, &serving_keys), &plan, moved),
-    };
+    let staged = stage_modules(workers, (&held, &serving_keys), &plan, moved);
     // The modules the serving generations hold for launches the generation no longer makes: the
     // generation is made without them.
     let staged = staged.and_then(|staged| {
         staged
-            .map(|(recaptured, prepared)| {
+            .map(|prepared| {
                 Ok(Staged {
                     superseded: superseded(&launched, &plan)?,
                     held,
                     plan,
-                    recaptured,
                     prepared,
                     sources,
                 })
@@ -601,26 +546,6 @@ fn sourced(
     Ok(Some(Plan::Sources(Arc::new(replaced))))
 }
 
-/// Whether a bucket of `kept`, a device's serving generation, whose graph launches a module of a
-/// key `replaced` maps is captured again under `next`, the device's generation of other kernel
-/// sources, rather than copied: the call may launch the new module otherwise
-/// (`ops::Image::replacement`). A module either generation does not hold, or one of other
-/// parameters, is what the copy refuses.
-fn captures(
-    kept: &ops::Generation,
-    next: &ops::Generation,
-    replaced: &BTreeMap<compile::Key, compile::Key>,
-) -> bool {
-    replaced.iter().any(
-        |(key, next_key)| match (kept.module(key), next.module(next_key)) {
-            (Some(kept), Some(image)) => {
-                matches!(kept.replacement(&image), Ok(ops::Replacement::Capture))
-            }
-            _ => false,
-        },
-    )
-}
-
 /// The plan of a generation of other modules that keeps the shapes ([`kernels`]): its model,
 /// loaded on every rank of `workers` over the weights the rank serves, and every runner profiled
 /// with it ([`profile`]); `None` when a runner's forwards with it do not fit the runner's region
@@ -712,21 +637,16 @@ fn remodel(
 /// the plan's launch tables name that a device's serving generation lacks, compiled and read on
 /// the host. `None` when the generation changes no kernel: it lacks no module, places the probes
 /// where the serving one does and changes no shape or model.
-#[expect(
-    clippy::type_complexity,
-    reason = "internal staging pair unpacked immediately by `stage_kernels`"
-)]
+/// Per-worker staged module payloads ready to be loaded on GPU inside the batch boundary.
+type PreparedWorkerModules =
+    Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>;
+
 fn stage_modules(
     workers: &[Arc<Worker>],
     (held, serving_keys): (&[Arc<ops::Generation>], &BTreeMap<String, BTreeSet<String>>),
     plan: &Plan,
     moved: bool,
-) -> Result<
-    Option<(
-        Vec<Recaptured>,
-        Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
-    )>,
-> {
+) -> Result<Option<PreparedWorkerModules>> {
     let keys = match plan {
         Plan::Kernels | Plan::Sources(_) => serving_keys.clone(),
         Plan::Shapes(shapes) => shaped_keys(serving_keys, shapes),
@@ -776,30 +696,6 @@ fn stage_modules(
         return Ok(None);
     }
 
-    // A generation of another model captures again the buckets whose launches it changes; one
-    // that places the probes elsewhere or shapes the runners otherwise captures every graph
-    // again, and so is every graph counted for one whose modules alone change the launches.
-    let recaptured = match plan {
-        Plan::Model(_, profiles) => profiles
-            .iter()
-            .map(|runners| {
-                Recaptured::Buckets(
-                    runners
-                        .iter()
-                        .map(|profiled| {
-                            profiled
-                                .iter()
-                                .flat_map(|profiled| profiled.changed.iter())
-                                .map(|(bucket, _)| bucket.clone())
-                                .collect()
-                        })
-                        .collect(),
-                )
-            })
-            .collect(),
-        _ => workers.iter().map(|_| Recaptured::Every).collect(),
-    };
-
     // Compile and read every missing module on the host before pausing any scheduler,
     // staging devices concurrently so single-flight coalescing shares host work across ranks.
     let compiler = crate::modules::kernels::compiler();
@@ -841,7 +737,7 @@ fn stage_modules(
             })
             .collect::<Result<Vec<_>>>()
     })?;
-    Ok(Some((recaptured, prepared)))
+    Ok(Some(prepared))
 }
 
 /// Every worker's runners profiled with its model ([`Worker::profile`]), in the workers' order,
@@ -896,13 +792,36 @@ fn finish_prepared(
     let Some(compiler) = compiler else {
         return Ok(vec![Vec::new(); prepared.len()]);
     };
+    let finish_one = |device: platform::DeviceId,
+                      staged: crate::modules::kernels::PreparedModules| {
+        let prior = platform::private::process_bytes(device);
+        let window = platform::private::MeasuredWindow::enter(
+            device,
+            platform::private::StorageTag::Process,
+            prior,
+        )
+        .with_context(|| {
+            format!(
+                "entering measurement window for module load on device {}",
+                device.0
+            )
+        })?;
+        let loaded = compiler
+            .finish_load(staged)
+            .with_context(|| format!("loading the generation's modules on device {}", device.0))?;
+        let _ = window.settle().with_context(|| {
+            format!(
+                "settling measured module bytes after load on device {}",
+                device.0
+            )
+        })?;
+        Ok(loaded)
+    };
     if prepared.len() <= 1 {
         return prepared
             .into_iter()
             .map(|entry| match entry {
-                Some((device, staged)) => compiler.finish_load(staged).with_context(|| {
-                    format!("loading the generation's modules on device {}", device.0)
-                }),
+                Some((device, staged)) => finish_one(device, staged),
                 None => Ok(Vec::new()),
             })
             .collect();
@@ -912,9 +831,7 @@ fn finish_prepared(
             .into_iter()
             .map(|entry| {
                 scope.spawn(move || match entry {
-                    Some((device, staged)) => compiler.finish_load(staged).with_context(|| {
-                        format!("loading the generation's modules on device {}", device.0)
-                    }),
+                    Some((device, staged)) => finish_one(device, staged),
                     None => Ok(Vec::new()),
                 })
             })
@@ -995,13 +912,12 @@ fn measure_one(
         .context("loading the model the generation serves with over meta weights")?
         .pop()
         .flatten();
-    let (model, weights, open_keys) = match model {
-        Some((model, weights, open_keys)) => (Some(model), weights, open_keys),
-        None => (None, 0, crate::modules::kernels::Keys::new()),
+    let (model, open_keys) = match model {
+        Some((model, _weights, open_keys)) => (Some(model), open_keys),
+        None => (None, crate::modules::kernels::Keys::new()),
     };
     let mut shapes = worker.measure(options, model, sources.cloned())?;
     if let Some(first) = shapes.iter_mut().flatten().next() {
-        first.extra = first.extra.saturating_add(weights);
         first.keys.extend(open_keys);
     }
     Ok(shapes)
@@ -1229,54 +1145,6 @@ fn generation_sources(
     )))
 }
 
-/// Measures every worker's runners' shapes for a room query (`MeasureRoom` on the scheduler node
-/// and `DataOperation::UpdateRoom` on peer nodes), keying the profiling context against `stated`'s
-/// kernel sources so packages introducing new kernel source files resolve them instead of failing
-/// against the serving epoch's source table.
-pub(crate) fn measure_for_room(
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    stated: &proto::config::GraphOptions,
-    runners: &GraphOptions,
-) -> Result<Shapes> {
-    let held = serving_kernels(workers)?;
-    let sources = generation_sources(stated, held.first())?;
-    measure(workers, binding, Some(&held), runners, sources.as_ref())
-}
-
-/// What a generation update would take on every rank's device, this process's ranks then every
-/// peer's ([`update_room`]), measured without loading anything: with `recapture`, a generation
-/// that places the probes elsewhere, every graph is captured again; with `options`, the
-/// generation's graph options where they differ from the serving ones, every graph of a runner
-/// they keep the shape of is counted (a generation of other modules captures again the buckets
-/// whose launches its model changes, which only loading it states, so the figure bounds what it
-/// takes), and the graphs of every shape they give the runners, beside the storage and the
-/// regions those take ([`kernels`]). None when it captures nothing again. What a validation of a
-/// change reports before the change begins (`MeasureRoom`).
-///
-/// # Errors
-///
-/// Options a runner cannot serve in place, a worker that closed, or a rank's quota or device that
-/// cannot be read, here or on a peer.
-pub(crate) fn room(
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    (recapture, options): (bool, Option<&Options>),
-) -> Result<Vec<UpdateRoom>> {
-    let shapes = match options {
-        Some(options) if options.reshapes => {
-            measure_for_room(workers, binding, &options.stated, &options.runners)?
-        }
-        _ => Shapes::new(),
-    };
-    if !recapture && options.is_none() {
-        return Ok(Vec::new());
-    }
-    let stated = options.map(|options| &options.stated);
-    let every: Vec<Recaptured> = workers.iter().map(|_| Recaptured::Every).collect();
-    update_room(workers, binding, &every, (&shapes, stated))
-}
-
 /// The generation of kernels each worker's device serves, in the workers' order: what the
 /// next one is built from.
 ///
@@ -1296,109 +1164,6 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
             Ok(kernels)
         })
         .collect()
-}
-
-
-/// What a generation update that captures `recaptured` again on each of this process's workers
-/// asks of every rank's device until its commit, this process's ranks then every peer's, in rank
-/// order: the device bytes its graphs and planning walks take beside the serving graphs, and the room
-/// the device has for them (`binding::UpdateRoom`), which [`refuse_lacking`] holds the
-/// generation to. A generation of other graph options (`stated`, which every peer measures its
-/// own runners under) counts, for each runner its options shape, what `shapes` measured of it in
-/// place of its graphs' own figure: every graph of the shape, its planning, its storage and its
-/// region. A peer counts
-/// every graph of the runners the options keep the shape of: its own preparation, from its own
-/// daemon's command, is what states which of them its ranks capture again. What a validation of
-/// the update states before it begins.
-///
-/// # Errors
-///
-/// A worker that closed, or a rank's quota or device that cannot be read, here or on a peer.
-pub(crate) fn update_room(
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    recaptured: &[Recaptured],
-    (shapes, stated): (&Shapes, Option<&proto::config::GraphOptions>),
-) -> Result<Vec<UpdateRoom>> {
-    let extra = update_bytes(workers, recaptured, shapes)?;
-    Ok(binding.update_rooms(stated, |device| extra.get(&device.0).copied().unwrap_or(0))?)
-}
-
-/// Refuses generation `generation` when a rank's room (`rooms`, from [`update_room`]) does not
-/// hold what the generation takes on the rank's device beside what serves: the ranks' standing
-/// update rooms and what the quota leaves beside them are all a generation takes, since the KV
-/// cache gives a generation nothing (`UpdateRoom`). The refusal names each such GPU with the
-/// bytes the generation takes there and the bytes its room holds.
-///
-/// # Errors
-///
-/// The refusal, when any rank's room lacks.
-pub(crate) fn refuse_lacking(generation: u64, rooms: &[UpdateRoom]) -> Result<()> {
-    let lacking: Vec<String> = rooms
-        .iter()
-        .filter(|room| room.lacking() > 0)
-        .map(|room| {
-            let gpu: String = room.gpu.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!(
-                "GPU {gpu}, where it takes {} bytes beside serving and the room holds {}",
-                room.extra, room.room
-            )
-        })
-        .collect();
-    if lacking.is_empty() {
-        return Ok(());
-    }
-
-    tracing::warn!(
-        generation,
-        ?rooms,
-        "a generation outgrows the standing update room"
-    );
-    bail!(
-        "generation {generation} does not fit the standing update room, and the KV cache gives \
-         a generation no room: {}",
-        lacking.join("; ")
-    )
-}
-
-/// [`update_room`] of this process's ranks alone, every graph of a runner `shapes` does not
-/// shape captured again: what a peer responds.
-///
-/// # Errors
-///
-/// As [`update_room`].
-pub(crate) fn update_room_here(
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    shapes: &Shapes,
-) -> Result<Vec<UpdateRoom>> {
-    let every: Vec<Recaptured> = workers.iter().map(|_| Recaptured::Every).collect();
-    let extra = update_bytes(workers, &every, shapes)?;
-    Ok(binding.update_rooms_here(|device| extra.get(&device.0).copied().unwrap_or(0))?)
-}
-
-/// The bytes a generation update that captures `recaptured` again on each worker takes on each
-/// device beside what serves, by CUDA ordinal, over the workers on it: each runner's graphs'
-/// figure for the buckets it captures again (`Graphs::update_bytes`), or, for a runner a
-/// generation of other graph options shapes, what `shapes` measured of its shape.
-fn update_bytes(
-    workers: &[Arc<Worker>],
-    recaptured: &[Recaptured],
-    shapes: &Shapes,
-) -> Result<BTreeMap<i32, u64>> {
-    let mut extra: BTreeMap<i32, u64> = BTreeMap::new();
-    for (index, worker) in workers.iter().enumerate() {
-        let Some(device) = worker.device() else {
-            continue;
-        };
-        let measured = shapes.get(index).map(Vec::as_slice).unwrap_or_default();
-        let shaped: Vec<bool> = measured.iter().map(Option::is_some).collect();
-        let captured = recaptured.get(index).cloned().unwrap_or(Recaptured::Every);
-        let graphs = worker.update_bytes(captured, shaped)?;
-        let shaped: u64 = measured.iter().flatten().map(|shape| shape.extra).sum();
-        *extra.entry(device.0).or_default() += graphs + shaped;
-    }
-    Ok(extra)
 }
 
 /// The submission of `job` on every rank of `route`, this node's and its peers' (`Route::switch`);

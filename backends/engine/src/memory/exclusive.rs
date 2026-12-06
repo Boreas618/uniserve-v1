@@ -167,6 +167,13 @@ pub trait ExclusiveStorage {
     /// whose storage does not exist.
     fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)>;
 
+    /// Requests one coalesced exact reclaim on `device` before mapping shared segments if
+    /// `bytes` of local segment storage exceeds the device's current free quota. Implementations
+    /// not backed by a Storage Server leave this a no-op.
+    fn pre_reclaim(&self, _device: DeviceId, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Takes multiple segmented storages (such as a KV cache's key and value planes) together so
     /// implementations backed by a Storage Server can import their device VMM mappings in
     /// parallel across planes.
@@ -237,6 +244,18 @@ pub trait ExclusiveStorage {
             self.restore_segments(config, storage, segments)?;
         }
         Ok(())
+    }
+
+    /// Zero-copy maps existing retained segment parts `segments` from shared storage without
+    /// allocating new physical memory or zeroing their contents. Returns the length of the
+    /// contiguous leading prefix of `segments` that existed and was mapped.
+    fn import_existing_segments(
+        &self,
+        _config: &SegmentedConfig<'_>,
+        _storage: &Storage,
+        _segments: &[usize],
+    ) -> Result<usize> {
+        Ok(0)
     }
 }
 

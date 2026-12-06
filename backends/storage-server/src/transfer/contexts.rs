@@ -255,6 +255,15 @@ impl Contexts {
         })
     }
 
+    /// Marks the context manager as shutting down so the idle reaper and any dropping `Hold`
+    /// release GPU sessions directly without issuing `WindowBegin`/`WindowEnd` RPCs to a dead
+    /// Storage Server connection.
+    pub(super) fn begin_shutdown(&self) {
+        let (lock, wake) = &*self.reaper;
+        ::service::lock(lock).stopping = true;
+        wake.notify_all();
+    }
+
     /// Hook called when an allocation mapping drops so live GPU sessions release its entries.
     pub(super) fn forget_hook(self: &Arc<Self>) -> Arc<dyn Fn(u64) + Send + Sync> {
         let contexts = Arc::clone(self);
@@ -353,7 +362,7 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
                     drop(state);
                     for (index, generation) in drained {
                         if let Some(slot) = slots.get(index) {
-                            slot.release_if_idle(generation);
+                            slot.release_if_idle(generation, true);
                         }
                     }
                     return;
@@ -382,7 +391,7 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
         };
         for (index, generation) in due {
             if let Some(slot) = slots.get(index) {
-                slot.release_if_idle(generation);
+                slot.release_if_idle(generation, false);
             }
         }
     }
@@ -574,27 +583,36 @@ impl Slot {
 
     /// The moment the Transfer Server stops holding the GPU's context: inside the GPU's exclusive
     /// device window, closes registrations, mappings, and the context, flushes deferred driver
-    /// calls so physical HBM is free, and exits the window settling `StorageTag::TransferContext` to 0.
-    fn release(&self, session: &Session) {
+    /// calls so physical HBM is free, and exits the window settling `StorageTag::TransferContext`
+    /// to 0.
+    ///
+    /// During shutdown (`stopping == true`, after the Storage Server connection closed), skips the
+    /// Storage Server window RPCs completely so teardown never blocks waiting for a dead event loop.
+    fn release(&self, session: &Session, stopping: bool) {
         let started = Instant::now();
-        let (win_tx, win_rx) = mpsc::sync_channel(1);
-        let entered = self
-            .reservations
-            .send(Reservation::WindowBegin {
-                gpu: self.gpu.uuid,
-                response: win_tx,
-            })
-            .is_ok()
-            && win_rx.recv().is_ok_and(|res| res.is_ok());
+        let entered = if stopping {
+            false
+        } else {
+            let (win_tx, win_rx) = mpsc::sync_channel(1);
+            self.reservations
+                .send(Reservation::WindowBegin {
+                    gpu: self.gpu.uuid,
+                    response: win_tx,
+                })
+                .is_ok()
+                && win_rx.recv().is_ok_and(|res| res.is_ok())
+        };
 
         session.close();
         if let Err(error) = platform::reclaim::flush() {
             tracing::warn!(%error, gpu = %self.name(), "releasing a GPU's mappings failed");
         }
-        if entered {
-            self.end_window_with(0);
-        } else {
-            self.release_reservation();
+        if !stopping {
+            if entered {
+                self.end_window_with(0);
+            } else {
+                self.release_reservation();
+            }
         }
         tracing::info!(
             gpu = %self.name(),
@@ -625,7 +643,7 @@ impl Slot {
     }
 
     /// Releases the GPU session if no new hold arrived since `generation`.
-    fn release_if_idle(&self, generation: u64) {
+    fn release_if_idle(&self, generation: u64, stopping: bool) {
         let session = {
             let mut state = self.lock();
             if state.holders > 0 || state.generation != generation || state.changing {
@@ -637,7 +655,7 @@ impl Slot {
             state.changing = true;
             session
         };
-        self.release(&session);
+        self.release(&session, stopping);
         self.lock().changing = false;
         self.changed.notify_all();
     }
@@ -688,7 +706,7 @@ impl Drop for Guard {
             }
         };
         if stopping {
-            slot.release_if_idle(generation);
+            slot.release_if_idle(generation, true);
         } else {
             wake.notify_one();
         }
@@ -1003,5 +1021,64 @@ mod tests {
         let started = Instant::now();
         drop(contexts);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn contexts_shutdown_skips_window_rpc_and_does_not_hang_on_dead_receiver() {
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let contexts = Contexts::new(
+            vec![GpuContext {
+                device: DeviceId(0),
+                uuid: [9u8; 16],
+                total: 1 << 30,
+                read_only_registration: false,
+            }],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        // Populate slot 0 with a dummy active session (no CUDA driver context needed) and drop a
+        // hold so it sits in `reaper.pending`, then hold a second reference to drop during
+        // shutdown. Keep `receiver` alive and unserviced (reproducing TransferServer teardown when
+        // the Storage Server event loop is gone).
+        let hold_before_shutdown = contexts.hold(DeviceId(0)).unwrap();
+        let hold_during_shutdown = contexts.hold(DeviceId(0)).unwrap();
+        {
+            let mut state = contexts.slots[0].lock();
+            state.session = Some(Arc::new(Session {
+                device: DeviceId(0),
+                read_only_registration: false,
+                live: Mutex::new(None),
+            }));
+        }
+        drop(hold_before_shutdown);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            contexts.begin_shutdown();
+            drop(hold_during_shutdown);
+            drop(contexts);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Contexts shutdown deadlocked waiting for WindowBegin RPC");
+        handle.join().unwrap();
+
+        // Shutdown must not have issued any `WindowBegin` RPC to the dead receiver.
+        while let Ok(msg) = receiver.try_recv() {
+            assert!(
+                !matches!(msg, Reservation::WindowBegin { .. }),
+                "unexpected WindowBegin during shutdown"
+            );
+        }
     }
 }

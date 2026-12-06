@@ -514,21 +514,6 @@ pub(crate) fn parked(
     }))
 }
 
-/// `RoomWanted`, the start's ask `id` for `devices`'s room in their quotas, each a GPU's identity
-/// and the bytes its quota must hold.
-pub(crate) fn room_wanted(id: u64, devices: &[crate::memory::room::DeviceRoom]) -> Report {
-    report(report::Kind::RoomWanted(proto::process::RoomWanted {
-        id,
-        devices: devices
-            .iter()
-            .map(|(gpu, bytes)| proto::process::GpuRoom {
-                gpu: gpu.to_vec(),
-                bytes: *bytes,
-            })
-            .collect(),
-    }))
-}
-
 /// `Drained` of `epoch`.
 pub(crate) fn drained_report(epoch: u64) -> Report {
     report(report::Kind::Drained(proto::process::Drained { epoch }))

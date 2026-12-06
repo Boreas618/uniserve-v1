@@ -49,13 +49,10 @@
 //! A table a model writes after its load ([`nn::RetainedWeights::writable`]) is device storage
 //! of this process alone, since published storage is read-only.
 //!
-//! ## Room for a publication
+//! ## Allocation admission
 //!
-//! The server creates every allocation a weight is published in, and refuses one that would take
-//! its GPU's quota past the limit. A store of a starting rank beside a serving epoch holds that
-//! start's [`RoomAsk`]: a refused allocation asks the leader for room, which a recovery's start is
-//! given from the closed epochs it retained and every other start is refused, and is asked for
-//! again once made ([`WeightStore::with_room`]).
+//! The server creates every allocation a weight is published in and admits or queues it against
+//! the GPU's exact ledger and demand-reclaim queue.
 //!
 //! ## A replacement in place
 //!
@@ -84,7 +81,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nn::{RetainedWeights, Shape, Tensor, WeightKey};
@@ -94,13 +90,12 @@ use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
 
 use self::convert::Converter;
 pub(crate) use self::layout::refusal;
-use self::layout::{allocation_bytes, byte_length, packed_offset, unretained, weight_name};
+use self::layout::{allocation_bytes, byte_length, packed_offset, weight_name};
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
 use crate::memory::manifest;
 use crate::memory::offload::{HostLayers, Plan, Scope};
-use crate::memory::room::RoomAsk;
 pub(crate) use crate::memory::storage_key;
 use service::lock;
 
@@ -217,14 +212,6 @@ pub struct WeightStore {
     granularity: usize,
     /// The stream the store's copies run on, beside the streams the rank serves on.
     stream: Stream,
-    /// Whom a publication the GPU's quota refuses asks for room: a starting rank's start, which
-    /// the leader responds. `None` for a store whose refused publication fails.
-    room: Option<Arc<dyn RoomAsk>>,
-    /// Upper bound on device bytes still to be published by the active load, initialized in
-    /// [`Self::ask_room`] and decremented on each successful [`Self::allocate`]. Used when a
-    /// concurrent KV-cache regrow consumes free quota mid-load so the first refusal asks for the
-    /// remaining load in one round rather than once per tensor.
-    planned_remaining: AtomicU64,
     /// The rank's offloaded layer stack, whose weights the store holds in host storage; unset
     /// for a rank that keeps every weight in device storage.
     offload: OnceLock<Arc<HostLayers>>,
@@ -260,8 +247,6 @@ impl WeightStore {
             gpu,
             granularity,
             stream: Stream::new(device)?,
-            room: None,
-            planned_remaining: AtomicU64::new(0),
             offload: OnceLock::new(),
             readonly: None,
             converter: None,
@@ -324,13 +309,6 @@ impl WeightStore {
         self.offload.get().filter(|layers| layers.holds(key))
     }
 
-    /// The store, whose publications the GPU's quota refuses asking `room` for room for their
-    /// allocations and publishing again once it is made.
-    pub(crate) fn with_room(mut self, room: Arc<dyn RoomAsk>) -> Self {
-        self.room = Some(room);
-        self
-    }
-
     /// The store, converting weights between layouts on its device with `converter`, the
     /// gather of runs loaded on it ([`convert`]).
     pub(crate) fn with_converter(mut self, converter: Arc<Converter>) -> Self {
@@ -346,14 +324,13 @@ impl WeightStore {
 
     /// Has the Storage Server derive `tensors`, each on the GPU it states, from the copies
     /// `spans`, in `rounds` over them ([`storage::Client::derive`]), doing `what`: all of them
-    /// are published once every copy landed, or none, retained by this store's scope. A refusal
-    /// for want of a GPU's quota asks the store's [`RoomAsk`] for the exact bytes of `tensors`
-    /// on each GPU they lie on, and retries the derivation once. Returns the bytes derived.
+    /// are published once every copy landed, or none, retained by this store's scope. Returns the
+    /// bytes derived.
     ///
     /// # Errors
     ///
-    /// When the server refuses or the derivation fails, or no room was made.
-    pub(crate) fn derive_within_room(
+    /// When the server refuses or the derivation fails.
+    pub(crate) fn derive_tensor(
         &self,
         what: &str,
         tensors: Vec<(Location, TensorRecord)>,
@@ -363,8 +340,8 @@ impl WeightStore {
             .map_err(Error::Unsupported)
     }
 
-    /// Like [`Self::derive_within_room`], returning `Ok(Err(reason))` when the GPU's quota still
-    /// refuses after asking [`RoomAsk`] (if any), so bounded-staging callers can halve their wave
+    /// Like [`Self::derive_tensor`], returning `Ok(Err(reason))` when the GPU's quota refuses
+    /// after server-side `ReclaimQueue` admission, so bounded-staging callers can halve their wave
     /// budget without losing typed quota-refusal distinction.
     pub(crate) fn try_derive_within_room(
         &self,
@@ -372,38 +349,20 @@ impl WeightStore {
         tensors: Vec<(Location, TensorRecord)>,
         (spans, rounds): (Vec<storage::protocol::Span>, storage::protocol::Rounds),
     ) -> Result<std::result::Result<u64, String>> {
-        let mut taken: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-        for (location, tensor) in &tensors {
-            if let Location::Device { gpu } = location {
-                *taken.entry(*gpu).or_default() += self.storage_bytes(tensor.bytes);
-            }
-        }
-        let bytes: u64 = taken.values().sum();
-        let derive = |client: &mut storage::Client| {
-            client.derive(tensors.clone(), spans.clone(), rounds.clone())
-        };
-        let refused = match self.client.call_within_quota(what, derive)? {
-            Ok(derived) => return Ok(Ok(derived)),
-            Err(refused) => refused,
-        };
-        let Some(room) = &self.room else {
-            return Ok(Err(format!(
-                "{what}: the GPUs' quotas refused {bytes} bytes ({refused})"
-            )));
-        };
-
-        let exact: Vec<([u8; 16], u64)> = taken.into_iter().collect();
-        if let Err(reason) = room.ask(&exact) {
-            return Ok(Err(format!(
-                "{what}: the GPUs' quotas refused {bytes} bytes ({refused}), and no room was made \
-                 for them: {reason}"
-            )));
-        }
-        match self.client.call_within_quota(what, derive)? {
+        let bytes: u64 = tensors
+            .iter()
+            .filter_map(|(location, tensor)| match location {
+                Location::Device { .. } => Some(self.storage_bytes(tensor.bytes)),
+                Location::Host { .. } => None,
+            })
+            .sum();
+        match self
+            .client
+            .call_within_quota(what, |client| client.derive(tensors, spans, rounds))?
+        {
             Ok(derived) => Ok(Ok(derived)),
             Err(refused) => Ok(Err(format!(
-                "{what}: the GPUs' quotas refused {bytes} bytes again once room was made for \
-                 them: {refused}"
+                "{what}: the GPUs' quotas refused {bytes} bytes ({refused})"
             ))),
         }
     }
@@ -454,7 +413,6 @@ impl WeightStore {
     pub(crate) fn storage_bytes(&self, length: u64) -> u64 {
         crate::memory::division::allocation_bytes(length, self.granularity as u64)
     }
-
     /// Runs `read` over the lease of the record `key` the Storage Server retains on the store's
     /// GPU, mapped read-only for the call alone, then ends this rank's retention of it; `None`,
     /// running nothing, when the server retains no such record. The caller has observed the
@@ -493,80 +451,17 @@ impl WeightStore {
 
     /// Has the Storage Server create device storage of at least `bytes` on the store's GPU, the
     /// server's request doing `what`: the GPU's quota counts the storage from this request on, at
-    /// the size the server's Transfer Server made it. A refusal for want of quota asks the
-    /// store's [`RoomAsk`] for room for the remaining planned load (falling back to `bytes` if
-    /// the bulk upper bound cannot be met), and the storage is asked for again once it is made.
+    /// the size the server's Transfer Server made it.
     ///
     /// Returns the storage's number, which a put names, its record and its descriptor.
     ///
     /// # Errors
     ///
-    /// The server's refusal, including the quota's when the store asks no one for room, the room
-    /// was not made, or the quota refuses again.
+    /// The server's refusal or connection failure.
     fn allocate(&self, what: &str, bytes: u64) -> Result<(u64, StorageRecord, OwnedFd)> {
-        self.allocate_storage(what, bytes, true)
-    }
-
-    /// [`Self::allocate`], the storage counted among the load's planned weights when `planned`
-    /// (a weight's storage) and not when it is a scratch the load frees again.
-    fn allocate_storage(
-        &self,
-        what: &str,
-        bytes: u64,
-        planned: bool,
-    ) -> Result<(u64, StorageRecord, OwnedFd)> {
         let location = Location::Device { gpu: self.gpu };
-        let allocate = |client: &mut storage::Client| client.allocate(location, bytes, None);
-        let consume = || {
-            if !planned {
-                return;
-            }
-            let _ =
-                self.planned_remaining
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
-                        Some(rem.saturating_sub(bytes))
-                    });
-        };
-        let Some(room) = &self.room else {
-            let granted = self.client.call(what, allocate)?;
-            consume();
-            return Ok(granted);
-        };
-        let refused = match self.client.call_within_quota(what, allocate)? {
-            Ok(granted) => {
-                consume();
-                return Ok(granted);
-            }
-            Err(refused) => refused,
-        };
-
-        let ask = bytes.max(self.planned_remaining.load(Ordering::Relaxed));
-        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
-            if ask > bytes {
-                room.ask(&[(self.gpu, bytes)]).map_err(|exact_reason| {
-                    Error::Unsupported(format!(
-                        "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room \
-                         was made for them: {exact_reason}"
-                    ))
-                })?;
-            } else {
-                return Err(Error::Unsupported(format!(
-                    "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room was \
-                     made for them: {reason}"
-                )));
-            }
-        }
-        let granted = self
-            .client
-            .call_within_quota(what, allocate)?
-            .map_err(|refused| {
-                Error::Unsupported(format!(
-                    "{what}: the GPU's quota refused {bytes} bytes again once room was made for \
-                     them: {refused}"
-                ))
-            })?;
-        consume();
-        Ok(granted)
+        self.client
+            .call(what, |client| client.allocate(location, bytes, None))
     }
 
     /// The device this store's weights are mapped on.
@@ -585,16 +480,15 @@ impl WeightStore {
     }
 
     /// Atomically allocates `sizes` device storages on this store's GPU in one request
-    /// (`Request::AllocateBatch`), triggering at most one reclaim (or [`RoomAsk`] round) for the
-    /// combined size.
+    /// (`Request::AllocateBatch`), triggering at most one server-side reclaim for the combined
+    /// size.
     pub(crate) fn allocate_batch(&self, what: &str, sizes: &[u64]) -> Result<Vec<BatchEntry>> {
         self.try_allocate_batch(what, sizes)?
             .map_err(Error::Unsupported)
     }
 
-    /// Like [`Self::allocate_batch`], returning `Ok(Err(reason))` when the GPU's quota still
-    /// refuses after asking [`RoomAsk`] (if any), so callers with optional staging can halve or
-    /// drop the staging entry cleanly.
+    /// Like [`Self::allocate_batch`], returning `Ok(Err(reason))` when the GPU's quota refuses,
+    /// so callers with optional staging can halve or drop the staging entry cleanly.
     pub(crate) fn try_allocate_batch(
         &self,
         what: &str,
@@ -602,51 +496,12 @@ impl WeightStore {
     ) -> Result<std::result::Result<Vec<BatchEntry>, String>> {
         let total: u64 = sizes.iter().copied().fold(0_u64, u64::saturating_add);
         let location = Location::Device { gpu: self.gpu };
-        let allocate =
-            |client: &mut storage::Client| client.allocate_batch(location, sizes.to_vec());
-        let consume = || {
-            let _ =
-                self.planned_remaining
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
-                        Some(rem.saturating_sub(total))
-                    });
-        };
-        let refused = match self.client.call_within_quota(what, allocate)? {
-            Ok(granted) => {
-                consume();
-                return Ok(Ok(granted));
-            }
-            Err(refused) => refused,
-        };
-        let Some(room) = &self.room else {
-            return Ok(Err(format!(
-                "{what}: the GPU's quota refused {total} bytes ({refused})"
-            )));
-        };
-        let ask = total.max(self.planned_remaining.load(Ordering::Relaxed));
-        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
-            if ask > total {
-                if let Err(exact_reason) = room.ask(&[(self.gpu, total)]) {
-                    return Ok(Err(format!(
-                        "{what}: the GPU's quota refused {total} bytes ({refused}), and no room \
-                         was made for them: {exact_reason}"
-                    )));
-                }
-            } else {
-                return Ok(Err(format!(
-                    "{what}: the GPU's quota refused {total} bytes ({refused}), and no room was \
-                     made for them: {reason}"
-                )));
-            }
-        }
-        match self.client.call_within_quota(what, allocate)? {
-            Ok(granted) => {
-                consume();
-                Ok(Ok(granted))
-            }
+        match self.client.call_within_quota(what, |client| {
+            client.allocate_batch(location, sizes.to_vec())
+        })? {
+            Ok(granted) => Ok(Ok(granted)),
             Err(refused) => Ok(Err(format!(
-                "{what}: the GPU's quota refused {total} bytes again once room was made for \
-                 them: {refused}"
+                "{what}: the GPU's quota refused {total} bytes ({refused})"
             ))),
         }
     }
@@ -681,28 +536,6 @@ impl WeightStore {
                 client.put(storages, Vec::new())
             })
     }
-
-    /// Total bytes held in process-owned writable tables (including `load/dummy` weights).
-    pub(crate) fn table_bytes(&self) -> u64 {
-        let state = lock(&self.state);
-        let bytes = |tables: &[Written]| -> u64 {
-            tables
-                .iter()
-                .map(|table| table.storage.bytes() as u64)
-                .sum()
-        };
-        let serving = state.serving_tables.as_deref().map_or(0, bytes);
-        let loading = bytes(&state.loading_tables);
-        let staged = state.staged_tables.as_deref().map_or(0, bytes);
-        // The slots an offloaded layer stack streams through are device storage of this process
-        // as the tables are.
-        let slots = self.offload.get().map_or(0, |layers| layers.device_bytes());
-        serving
-            .saturating_add(loading)
-            .saturating_add(staged)
-            .saturating_add(slots)
-    }
-
     /// Ends the load: publishes the shared allocations of the weights packed since the last
     /// call and returns the weights the load reached, in its order, each with whether the
     /// model writes it after the load.
@@ -743,7 +576,6 @@ impl WeightStore {
         let order = std::mem::take(&mut state.order);
         self.retain_manifest(&mut state, &order)?;
 
-        self.planned_remaining.store(0, Ordering::Relaxed);
         Ok(order)
     }
 
@@ -853,7 +685,6 @@ impl WeightStore {
     /// caller to [`forget`](Self::forget). The shared allocations it packed stay unpublished and
     /// any writable tables allocated during the load are released immediately.
     pub(crate) fn abandon(&self) -> Vec<(WeightKey, bool)> {
-        self.planned_remaining.store(0, Ordering::Relaxed);
         let mut state = lock(&self.state);
         state.loading_tables.clear();
         std::mem::take(&mut state.order)
@@ -951,16 +782,9 @@ impl WeightStore {
         lock(&self.state).derived_bytes
     }
 
-    /// Counts `bytes` of a weight derived for this store's loads, which the load then no longer
-    /// plans to take of the GPU.
+    /// Counts `bytes` of a weight derived for this store's loads.
     pub(crate) fn note_derived(&self, bytes: u64) {
         lock(&self.state).derived_bytes += bytes;
-        // The derived weight is no longer among what the load plans to take of the GPU.
-        let _ = self
-            .planned_remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
-                Some(rem.saturating_sub(bytes))
-            });
     }
 
     /// The key the Storage Server retains this device's copy of `weight` under.
@@ -1191,65 +1015,6 @@ impl WeightStore {
         Ok(released.len())
     }
 
-    /// Asks for the room a load of `weights` takes beside what the GPU's quota holds, before
-    /// the load publishes any of them: one ask for the whole load, when the `available` bytes
-    /// the quota and the device leave now do not hold it. `weights` are `(key, writable,
-    /// length)` in a load's order, as a meta load of the same model states them
-    /// ([`MetaWeights::into_loads`](crate::memory::reload::MetaWeights::into_loads)); what the
-    /// load takes is [`Self::added_bytes`] of those the Storage Server retains nowhere this rank's
-    /// epoch maps, each key counted once. Returns the bytes asked for, 0 when none were.
-    ///
-    /// A start beside a serving epoch whose load is not asked for at once asks for each
-    /// allocation the quota refuses (`Self::allocate`), and each ask waits for the serving engines'
-    /// KV caches to give back their tail: a load of tens of gigabytes takes as many rounds as it
-    /// publishes allocations. A publication the estimate misses still asks for its own room.
-    ///
-    /// # Errors
-    ///
-    /// The server's refusal to list what it retains, or the room not made, why the serving
-    /// epoch could not give it back.
-    pub(crate) fn ask_room(
-        &self,
-        weights: &[(WeightKey, bool, u64)],
-        available: u64,
-    ) -> Result<u64> {
-        let Some(room) = &self.room else {
-            return Ok(0);
-        };
-        let listing = self
-            .client
-            .call("listing the storages the server retains", |client| {
-                client.list()
-            })?;
-        // Only what this rank's epoch maps is a weight the load does not add: a weight an epoch
-        // private to the server retains is granted to that epoch alone, and the load publishes
-        // it again beside it (`storage::protocol::TensorListing::maps_in`).
-        let epoch = self.client.epoch();
-        let retained: BTreeSet<Key> = listing
-            .tensors
-            .iter()
-            .filter(|tensor| tensor.maps_in(epoch))
-            .map(|tensor| tensor.key)
-            .collect();
-
-        let added = unretained(weights, &retained, |key| self.key(key));
-        let bytes = self.added_bytes(&added);
-        // Retain the remaining-load upper bound even when `available` covers it now, so a
-        // mid-load quota refusal after a concurrent KV regrow asks for the rest of the load once.
-        self.planned_remaining.store(bytes, Ordering::Relaxed);
-        if bytes <= available {
-            return Ok(0);
-        }
-
-        room.ask(&[(self.gpu, bytes)]).map_err(|reason| {
-            Error::Unsupported(format!(
-                "the load's {bytes} bytes of new weights beside the {available} the GPU's quota \
-                 leaves, and no room was made for them: {reason}"
-            ))
-        })?;
-        Ok(bytes)
-    }
-
     /// The device bytes a load of `weights`, `(key, writable, length)` of weights this rank
     /// maps none of, takes on the device: a weight of its own allocation its length rounded up
     /// to the granularity, the packed weights the allocations of the granularity their aligned
@@ -1275,32 +1040,6 @@ impl WeightStore {
         }
         let packs = packed.div_ceil(granularity).saturating_mul(granularity);
         own.saturating_add(packs)
-    }
-
-    /// The device bytes a generation of another deployment package publishes again of a load's
-    /// `weights` (the order [`Self::finish`] returned): the constants the package copied from
-    /// the host while it opened (`crate::package::OPEN_PRODUCER`), at what their allocations take
-    /// ([`Self::added_bytes`]). A constant's key digests its values, so a package that computes
-    /// other numbers publishes new storage beside the serving one until the update ends. The
-    /// checkpoint's weights and the model's own computed ones are the same in every generation of
-    /// the epoch and mapped again; a weight this rank maps none of counts nothing.
-    pub(crate) fn package_bytes(&self, weights: &[(WeightKey, bool)]) -> u64 {
-        let constants: Vec<(WeightKey, bool, u64)> = {
-            let state = lock(&self.state);
-            weights
-                .iter()
-                .filter(|(key, _)| {
-                    key.provenance.is_some_and(|provenance| {
-                        provenance.producer == crate::package::OPEN_PRODUCER
-                    })
-                })
-                .filter_map(|(key, writable)| {
-                    let mapping = state.mapped.get(&self.key(key))?;
-                    Some((key.clone(), *writable, mapping.length))
-                })
-                .collect()
-        };
-        self.added_bytes(&constants)
     }
 
     /// Unmaps the weights of `keys` and ends the rank's retention of them: a load that will
@@ -1504,7 +1243,7 @@ impl WeightStore {
         // which the store keeps mapped as it keeps a retained one.
         if self.readonly.is_some() {
             drop(state);
-            let storage = Storage::retainable(self.device, length)?;
+            let storage = Storage::linear(self.device, length)?;
             write(&storage.lease().slice(0, length as u64)?, &self.stream)?;
             self.stream.synchronize()?;
             let mapping = Mapping {
@@ -1861,12 +1600,12 @@ impl WeightStore {
             let length = lengths[index];
             let storage_key = storage_keys[index];
             let target = if let Some(mapping) = existing_mapping {
-                let scratch = Storage::retainable(self.device, length)
-                    .map_err(|error| refusal(key, error))?;
+                let scratch =
+                    Storage::linear(self.device, length).map_err(|error| refusal(key, error))?;
                 Target::Existing { mapping, scratch }
             } else if self.readonly.is_some() {
-                let storage = Storage::retainable(self.device, length)
-                    .map_err(|error| refusal(key, error))?;
+                let storage =
+                    Storage::linear(self.device, length).map_err(|error| refusal(key, error))?;
                 Target::ReadOnly {
                     storage,
                     storage_key,
@@ -2104,7 +1843,7 @@ impl WeightStore {
             Error::Invalid(format!("{:?} elements overflow a length", shape.dims()))
         })?;
 
-        let storage = Storage::retainable(self.device, length)?;
+        let storage = Storage::linear(self.device, length)?;
         let zeroed = storage.lease().slice(0, length as u64)?;
         platform::fill_u8(&zeroed, 0, &self.stream)?.wait()?;
 

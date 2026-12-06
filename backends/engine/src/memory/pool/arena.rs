@@ -80,6 +80,12 @@ pub(crate) struct ArenaProtection {
     /// `kv_ro` and `kv_rw` segment tables are already partitioned across epochs/relaunch). When
     /// `None`, `Arena::open` partitions `requested_total` via [`initial_dual_split`].
     pub initial_rw_segments: Option<u32>,
+    /// Optional prefix cap on predecessor-owned retained segments mapped immediately during
+    /// `Arena::open`. When `Some(prefix)`, segments `prefix..` owned by an earlier epoch stay
+    /// unmapped (and therefore unshared on the predecessor) while `step_pages`, `Slots`,
+    /// `warm_up`, `instantiate_graphs`, and `reserve_serving` settle, then are zero-copy imported
+    /// inside `epoch::settle_warm`.
+    pub defer_shared_prefix: Option<u32>,
 }
 
 impl Default for ArenaProtection {
@@ -88,6 +94,7 @@ impl Default for ArenaProtection {
             mode: WriteProtection::Always,
             mutable_fraction: DEFAULT_MUTABLE_FRACTION,
             initial_rw_segments: None,
+            defer_shared_prefix: None,
         }
     }
 }
@@ -189,10 +196,15 @@ struct DeviceArena {
     storage: Arc<Storage>,
     /// The segments of a split arena.
     segments: Option<Segments>,
-    /// Where the Storage Server retains every unit's bytes, run by run. A split arena holds one
-    /// run per segment in unit order, of the segments given back too, whose storage keeps its key
-    /// when it is created again; [`Arena::runs`] states those of the segments held.
+    /// Where the Storage Server retains every unit's bytes of the primary/immutable arena, run by
+    /// run. A split arena holds one run per segment in unit order, of the segments given back too,
+    /// whose storage keeps its key when it is created again; [`Arena::runs`] states those of the
+    /// segments held.
     runs: Vec<CachePlaneRun>,
+    /// Where the Storage Server retains every unit's bytes of `MutableArena` (`column = 3`) in
+    /// `"always"` dual-arena mode, in unit order starting at unit 0; empty outside `"always"`
+    /// mode or when not retained at a Storage Server.
+    runs_rw: Vec<CachePlaneRun>,
 }
 
 /// The bytes of the region's memory the arena holds now, from its start (module documentation,
@@ -510,7 +522,7 @@ impl Arena {
         };
         let effective_parts = parts.or(synthesized.as_deref());
 
-        let (storage, segments, runs, created) = match effective_parts {
+        let (storage, segments, runs, runs_rw, created) = match effective_parts {
             None => {
                 let config = ExclusiveConfig {
                     name: ARENA,
@@ -541,7 +553,7 @@ impl Arena {
                     true => vec![(0, region_bytes + step_bytes, false)],
                     false => Vec::new(),
                 };
-                (storage, None, runs, created)
+                (storage, None, runs, Vec::new(), created)
             }
             Some(parts) => {
                 if segments::units(parts) != units {
@@ -627,6 +639,7 @@ impl Arena {
                 storage,
                 segments,
                 runs,
+                runs_rw,
             }),
             extent,
         };
@@ -1021,17 +1034,32 @@ impl Arena {
         self.step_va_start() + self.step_bytes + self.trial_spare_reserved
     }
 
-    /// Where the Storage Server retains every unit's bytes, run by run: of a split arena, the
-    /// runs of the retained segments it holds now (`[0, ro_held)` in `"always"` mode, `[0, held)`
-    /// otherwise), which a release and a restore move; empty for an arena of no device or not
-    /// retained at a Storage Server.
-    pub(crate) fn runs(&self) -> &[CachePlaneRun] {
+    /// Where the Storage Server retains every currently held unit's bytes of `subregion`, run by
+    /// run: `[0, ro_held)` for [`ArenaSubregion::Immutable`], `[0, rw_held)` for
+    /// [`ArenaSubregion::Mutable`], and `[0, released_from)` for [`ArenaSubregion::Main`].
+    pub(crate) fn runs_of(&self, subregion: ArenaSubregion) -> &[CachePlaneRun] {
         let Some(device) = &self.device else {
             return &[];
         };
-        match &device.segments {
-            None => &device.runs,
-            Some(segments) => {
+        match (&device.segments, subregion) {
+            (None, ArenaSubregion::Mutable) => &[],
+            (None, _) => &device.runs,
+            (Some(segments), ArenaSubregion::Mutable) => {
+                let Some(dual) = &segments.dual else {
+                    return &[];
+                };
+                let held = usize::try_from(dual.rw_held).unwrap_or(usize::MAX);
+                &device.runs_rw[..held.min(device.runs_rw.len())]
+            }
+            (Some(segments), ArenaSubregion::Immutable) => {
+                let held_count = segments
+                    .dual
+                    .as_ref()
+                    .map_or(segments.released_from, |dual| dual.ro_held);
+                let held = usize::try_from(held_count).unwrap_or(usize::MAX);
+                &device.runs[..held.min(device.runs.len())]
+            }
+            (Some(segments), ArenaSubregion::Main) => {
                 let held_count = segments
                     .dual
                     .as_ref()
@@ -1687,6 +1715,32 @@ impl SplitRestore {
         );
         Ok(())
     }
+
+    /// Zero-copy imports existing retained predecessor segments in `[from, count)` without
+    /// allocating new physical memory or zeroing live prefix-cache contents, returning the new
+    /// contiguous held segment count (`from + imported`).
+    pub(crate) fn run_import(&self, owner: &dyn ExclusiveStorage) -> Result<u32> {
+        let began = std::time::Instant::now();
+        let config = SegmentedConfig {
+            name: ARENA,
+            device: self.device,
+            parts: &self.parts,
+            access: &self.peers,
+            spares: &[],
+            dual: self.dual_storage,
+        };
+        let imported = owner.import_existing_segments(&config, &self.storage, &self.indices)?;
+        let held = self.from.saturating_add(imported as u32);
+        if imported > 0 {
+            tracing::info!(
+                first = self.from,
+                segments = imported,
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "zero-copy imported shared segments of the arena"
+            );
+        }
+        Ok(held)
+    }
 }
 
 /// Temporarily mapped evacuation storage for `"trial"` mode (`write_protection = "trial"`).
@@ -1947,11 +2001,12 @@ fn check(units: u32, unit_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// What [`split`] takes: the storage, its segments, the runs it retains and the byte ranges
-/// created for this rank (`(offset, bytes, is_dual_ro)`).
+/// What [`split`] takes: the storage, its segments, the primary/immutable runs, the mutable runs
+/// (in `"always"` mode), and the byte ranges created for this rank (`(offset, bytes, is_dual_ro)`).
 type Split = (
     Arc<Storage>,
     Option<Segments>,
+    Vec<CachePlaneRun>,
     Vec<CachePlaneRun>,
     Vec<(u64, u64, bool)>,
 );
@@ -1970,6 +2025,39 @@ pub(crate) fn initial_dual_split(total: u32, mutable_fraction: f64) -> (u32, u32
         .round()
         .clamp(1.0, f64::from(total - 1)) as u32;
     (total - rw, rw)
+}
+
+/// Computes initial `(target_ro, target_rw)` segment counts summing to `target_total` for a
+/// dual-arena (`"always"`) rank whose full region spans `units` segments and currently holds
+/// `existing = (existing_ro, existing_rw)` segments in the buffer pool's segment tables.
+///
+/// On a fresh region (`existing == (0, 0)`), funds `MutableArena` (`kv_rw`) first up to the full
+/// arena's `rw_budget`, leaving 1 segment for `ImmutableArena` (`kv_ro`) when `target_total >= 2`.
+/// `precopy` and switch `Import` allocate destination pages in `kv_rw` before publishing to
+/// `kv_ro`, so funding `kv_rw` up front avoids starving imports behind an empty `kv_ro` while
+/// keeping total physical HBM identical (`target_ro + target_rw == target_total`). When
+/// `target_total == units`, this reduces identically to `initial_dual_split(units, rw_share)`.
+pub(crate) fn initial_dual_targets(
+    units: u32,
+    (existing_ro, existing_rw): (u32, u32),
+    target_total: u32,
+    rw_share: f64,
+) -> (u32, u32) {
+    if existing_ro == 0 && existing_rw == 0 && target_total > 0 {
+        let (_, full_rw_budget) = initial_dual_split(units, rw_share);
+        let rw = if target_total >= 2 {
+            (target_total - 1).min(full_rw_budget)
+        } else {
+            target_total
+        };
+        (target_total.saturating_sub(rw), rw)
+    } else {
+        let (ideal_ro, _) = initial_dual_split(target_total, rw_share);
+        let ro = ideal_ro
+            .max(existing_ro)
+            .min(target_total.saturating_sub(existing_rw));
+        (ro, target_total.saturating_sub(ro))
+    }
 }
 
 /// Takes the arena of `parts` segments of units of `unit_bytes` and `step_bytes` of step pages,
@@ -2005,6 +2093,12 @@ fn split(
     let mut segment_parts: Vec<SegmentPart> = Vec::new();
     let rw_start_index;
 
+    let defer_shared_part = |part: &PlaneSegment, index: usize| {
+        protection
+            .defer_shared_prefix
+            .is_some_and(|keep| part.segment.epoch != epoch && (index as u32) >= keep)
+    };
+
     match protection.mode {
         WriteProtection::Always => {
             // [ImmutableArena (N DualReadOnly, retained) | GuardHole (Guard) | MutableArena (N ReadWrite, local)]
@@ -2013,7 +2107,9 @@ fn split(
                     length: (u64::from(part.segment.units) * unit_bytes) as usize,
                     column: 0,
                     segment: part.segment,
-                    create: part.create && (i as u32) < ro_create_cap,
+                    create: part.create
+                        && (i as u32) < ro_create_cap
+                        && !defer_shared_part(part, i),
                     kind: SegmentKind::DualReadOnly,
                     local: false,
                 });
@@ -2031,28 +2127,36 @@ fn split(
                 local: true,
             });
             rw_start_index = segment_parts.len();
-            for part in parts {
-                // MutableArena segments are worker-local and created below after measuring how
-                // many ImmutableArena segments were imported from StorageServer so respawn never
-                // overshoots total physical HBM (`ro_held + rw_held <= initial_total`).
+            for (i, part) in parts.iter().enumerate() {
+                // MutableArena segments are retained at the Storage Server under this epoch's own
+                // key (`column = 3`, own `epoch`, monotonic ordinal `i`) so TransferServer handoff
+                // imports read/write `kv_rw` spans directly and give-back drops all keys in one
+                // `retain` RPC. Keeping `create: false` prevents hard-fault relaunches from ever
+                // re-importing a crashed process's `MutableArena` (`take_parts` purges any stale
+                // column-3 storages of this epoch before fresh `restore_segments` allocation
+                // below), and sizing after `ro_held` ensures `ro_held + rw_held <= initial_total`.
                 segment_parts.push(SegmentPart {
                     length: (u64::from(part.segment.units) * unit_bytes) as usize,
                     column: 3,
-                    segment: part.segment,
+                    segment: CacheSegment {
+                        epoch,
+                        ordinal: i as u32,
+                        units: part.segment.units,
+                    },
                     create: false,
                     kind: SegmentKind::ReadWrite,
-                    local: true,
+                    local: false,
                 });
             }
         }
         WriteProtection::Trial | WriteProtection::Off => {
             rw_start_index = 0;
-            for part in parts {
+            for (i, part) in parts.iter().enumerate() {
                 segment_parts.push(SegmentPart {
                     length: (u64::from(part.segment.units) * unit_bytes) as usize,
                     column: 0,
                     segment: part.segment,
-                    create: part.create,
+                    create: part.create && !defer_shared_part(part, i),
                     kind: SegmentKind::ReadWrite,
                     local: false,
                 });
@@ -2109,6 +2213,54 @@ fn split(
         spares: &spares,
         dual: dual_storage,
     };
+    // Request exact reclaim for all physical allocations `Arena::open` is about to make across
+    // EVERY write-protection mode (`Off`, `Trial`, `Always`): own-epoch retained parts (such as
+    // `step_pages` — up to multi-GB at 128K context — or cross-layout segments) plus local
+    // `MutableArena` segments in `"always"` mode (recurrent `spares` are VA-only reservations with
+    // zero initial physical backing) BEFORE `owner.segmented(&config)` maps any predecessor
+    // segments, so the predecessor frees the full exact deficit from unshared tail segments before
+    // any segment enters `epochs = [predecessor, successor]`.
+    {
+        let existing_ro = parts.iter().filter(|p| p.existing).count() as u32;
+        let rw_bytes: u64 = if protection.mode == WriteProtection::Always {
+            let planned_rw = match protection.initial_rw_segments {
+                Some(rw_n) => rw_n.min(count as u32) as usize,
+                None => {
+                    let planned_ro = existing_ro.max(ro_create_cap.min(requested_total));
+                    requested_total.saturating_sub(planned_ro) as usize
+                }
+            };
+            segment_parts[rw_start_index..rw_start_index + planned_rw]
+                .iter()
+                .map(|p| p.length as u64)
+                .sum()
+        } else {
+            0
+        };
+        // Only count physical allocations this `Arena::open` will actually create: `column == 1`
+        // (`step_pages`, always newly created for this epoch) plus `column == 0` segments newly
+        // minted by this open (`!existing`). Segments already present in the Storage Server table
+        // (`existing == true`) are zero-copy imported even on same-epoch rollback where
+        // `part.segment.epoch == epoch`.
+        let own_retained_bytes: u64 = segment_parts
+            .iter()
+            .enumerate()
+            .filter(|&(idx, p)| {
+                !p.local
+                    && p.create
+                    && match p.column {
+                        1 => true,
+                        0 => parts.get(idx).is_some_and(|part| !part.existing),
+                        _ => false,
+                    }
+            })
+            .map(|(_, p)| p.length as u64)
+            .sum();
+        let needed_bytes = rw_bytes.saturating_add(own_retained_bytes);
+        if needed_bytes > 0 {
+            owner.pre_reclaim(device, needed_bytes)?;
+        }
+    }
     let (storage, mut made) = owner.segmented(&config)?;
 
     // In `"always"` mode, count mapped `ImmutableArena` segments (zero-copy imported on hard-fault
@@ -2136,11 +2288,15 @@ fn split(
                 physical_target.saturating_sub(ro_held)
             }
         };
-        for i in 0..rw_target as usize {
-            let idx = rw_start_index + i;
-            storage.create_segment_local(idx)?;
-            if let Some(flag) = made.get_mut(idx) {
-                *flag = true;
+        let rw_indices: Vec<usize> = (0..rw_target as usize)
+            .map(|i| rw_start_index + i)
+            .collect();
+        if !rw_indices.is_empty() {
+            owner.restore_segments(&config, &storage, &rw_indices)?;
+            for &idx in &rw_indices {
+                if let Some(flag) = made.get_mut(idx) {
+                    *flag = true;
+                }
             }
         }
         let eff_ro_budget = ro_held
@@ -2162,11 +2318,14 @@ fn split(
     };
 
     // Every retained segment's run, mapped or given back: a segment created again later keeps its
-    // key, so the runs of the segments held at any time are the first ones (`Arena::runs`).
+    // key, so the runs of the segments held at any time are the first ones (`Arena::runs_of`).
     let mut runs = Vec::with_capacity(count);
     let mut keyed = true;
+    let mut runs_rw = Vec::with_capacity(if dual.is_some() { count } else { 0 });
+    let mut keyed_rw = dual.is_some();
     let mut created = Vec::new();
     let mut first = 0;
+    let mut first_rw = 0;
     let mut offset = 0;
     for (index, part) in segment_parts.iter().enumerate() {
         if index < count {
@@ -2183,6 +2342,20 @@ fn split(
                 None => keyed = false,
             }
             first += part.segment.units;
+        } else if dual.is_some() && index >= rw_start_index && index < rw_start_index + count {
+            match owner.segment_key(&config, index)? {
+                Some((key, gpu)) => runs_rw.push(CachePlaneRun {
+                    field: format!("{ARENA}/0"),
+                    key,
+                    gpu,
+                    first: first_rw,
+                    count: part.segment.units,
+                    offset: 0,
+                    bytes: unit_bytes,
+                }),
+                None => keyed_rw = false,
+            }
+            first_rw += part.segment.units;
         }
         if made.get(index).copied().unwrap_or(false) {
             created.push((
@@ -2218,6 +2391,9 @@ fn split(
     if !keyed {
         runs.clear();
     }
+    if !keyed_rw {
+        runs_rw.clear();
+    }
 
     let segments = Segments {
         segments: parts.iter().map(|part| part.segment).collect(),
@@ -2228,7 +2404,7 @@ fn split(
         dual,
         trial_spare,
     };
-    Ok((storage, Some(segments), runs, created))
+    Ok((storage, Some(segments), runs, runs_rw, created))
 }
 
 #[cfg(test)]
@@ -2313,6 +2489,34 @@ mod tests {
         }
         assert_eq!(initial_dual_split(8, 0.25), (6, 2));
         assert_eq!(initial_dual_split(10, 0.15), (8, 2));
+    }
+
+    /// `initial_dual_targets` funds `kv_rw` up to the full arena's `rw_budget` on fresh regions
+    /// (keeping 1 segment for `kv_ro` when `target_total >= 2`), matches `initial_dual_split`
+    /// identically when `target_total == units`, and preserves existing shared tables on
+    /// same-layout updates.
+    #[test]
+    fn initial_dual_targets_funds_rw_first_on_fresh_regions_and_preserves_existing() {
+        use super::{initial_dual_split, initial_dual_targets};
+
+        // Fresh cross-layout TP2 (26,900 units, rw_budget=4,035, initial target=991):
+        assert_eq!(initial_dual_targets(26_900, (0, 0), 991, 0.15), (1, 990));
+        // Fresh cross-layout TP4 (8,042 units, rw_budget=1,206, initial target=125):
+        assert_eq!(initial_dual_targets(8_042, (0, 0), 125, 0.15), (1, 124));
+        // Fresh single-segment open:
+        assert_eq!(initial_dual_targets(10, (0, 0), 1, 0.15), (0, 1));
+        // Fresh full-arena open reduces identically to `initial_dual_split`:
+        for total in [2_u32, 8, 10, 64, 1_000] {
+            assert_eq!(
+                initial_dual_targets(total, (0, 0), total, 0.15),
+                initial_dual_split(total, 0.15)
+            );
+        }
+        // Same-layout update beside existing tables preserves `(existing_ro, existing_rw)`:
+        assert_eq!(
+            initial_dual_targets(26_900, (3_400, 958), 4_358, 0.15),
+            (3_400, 958)
+        );
     }
 
     /// `Extent::wait_ro_returned` drains only launches issued before `ImmutableArena` shrank.

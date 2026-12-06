@@ -255,3 +255,99 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
         .withdraw(2, (local, 1), region, segment(0))
         .unwrap();
 }
+
+/// Two live epochs that share a device region and memory name (such as dual-arena `kv_rw` on a
+/// same-layout update) keep distinct per-epoch placements: epoch 2 placing its own `MutableArena`
+/// runs never overwrites epoch 1's, closing epoch 1 clears only epoch 1's device placements, and
+/// shared host-region placements stay intact for epoch 2.
+#[test]
+fn device_places_are_scoped_per_epoch_while_host_places_are_shared() {
+    use storage::Location;
+    use storage::protocol::{Key, UnitRun};
+
+    let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
+    let shared_region = "kv 0 shared";
+    let memory = "host/0";
+    let host = "host kv";
+
+    let mut open_epoch = |epoch: u64| {
+        let mut spec = layout(epoch, host);
+        spec.regions[0].name = shared_region.to_owned();
+        spec.regions[0].space = shared_region.to_owned();
+        spec.groups[0].memory = memory.to_owned();
+        sessions
+            .open_pool(epoch, (DEPLOYMENT, epoch, epoch), &spec)
+            .unwrap();
+        if sessions
+            .check_host_part(DEPLOYMENT, (host, 0), PART)
+            .unwrap()
+            .is_err()
+        {
+            sessions.insert_host_part(DEPLOYMENT, (host, 0), 100, PART);
+        }
+        (DEPLOYMENT.to_owned(), epoch, epoch)
+    };
+
+    let engine1 = open_epoch(1);
+    let engine2 = open_epoch(2);
+
+    let run = |tag: u8| UnitRun {
+        field: "arena/0".to_owned(),
+        key: Key([tag; 32]),
+        location: Location::Device { gpu: [tag; 16] },
+        first: 0,
+        count: 4,
+        offset: 0,
+        bytes: 64,
+    };
+
+    sessions
+        .place((DEPLOYMENT, 1), (shared_region, memory, 0), &[run(1)], None)
+        .unwrap();
+    sessions
+        .place((DEPLOYMENT, 1), (host, "node-a", 0), &[], None)
+        .unwrap();
+    sessions
+        .place((DEPLOYMENT, 2), (shared_region, memory, 0), &[run(2)], None)
+        .unwrap();
+
+    assert_eq!(
+        sessions
+            .ranks(DEPLOYMENT, Some(1), shared_region, memory)
+            .get(&0)
+            .map(|r| r.runs[0].key),
+        Some(Key([1; 32]))
+    );
+    assert_eq!(
+        sessions
+            .ranks(DEPLOYMENT, Some(2), shared_region, memory)
+            .get(&0)
+            .map(|r| r.runs[0].key),
+        Some(Key([2; 32]))
+    );
+
+    // Closing epoch 1 clears epoch 1's device placement while leaving epoch 2's device placement
+    // and the shared host-region placement untouched.
+    sessions.close_engine(&engine1);
+    assert!(
+        sessions
+            .ranks(DEPLOYMENT, Some(1), shared_region, memory)
+            .is_empty()
+    );
+    assert_eq!(
+        sessions
+            .ranks(DEPLOYMENT, Some(2), shared_region, memory)
+            .get(&0)
+            .map(|r| r.runs[0].key),
+        Some(Key([2; 32]))
+    );
+    let (_, host_parts) = sessions.parts_at(DEPLOYMENT, None, host, &[("node-a".to_owned(), 0)]);
+    assert_eq!(host_parts.len(), 1);
+
+    sessions.close_engine(&engine2);
+    assert!(
+        sessions
+            .ranks(DEPLOYMENT, Some(2), shared_region, memory)
+            .is_empty()
+    );
+}

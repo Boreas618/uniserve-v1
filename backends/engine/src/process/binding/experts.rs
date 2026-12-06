@@ -507,14 +507,8 @@ impl WeightBinding {
                     shape: shape.clone(),
                 };
 
-                let tensor = loader.load(
-                    name,
-                    &source,
-                    nn::Layout::ROW_MAJOR,
-                    &shape,
-                    None,
-                    false,
-                )?;
+                let tensor =
+                    loader.load(name, &source, nn::Layout::ROW_MAJOR, &shape, None, false)?;
                 tensors.insert(name.clone(), tensor);
             }
             Ok(())

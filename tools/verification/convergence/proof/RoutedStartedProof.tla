@@ -282,11 +282,6 @@ LEMMA EndsOfStarted ==
           BY <3>2 DEF EndsOf
         <4> QED
           BY <1>0, <4>1
-      <3>3. CASE m.k = "ask_room"
-        <4>1. e \in IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "room", launch |-> m.launch] \in Refusals, "failed", env)
-          BY <3>3 DEF EndsOf
-        <4> QED
-          BY <1>0, <4>1
       <3>4. CASE m.k = "program"
         <4>1. e \in IfEnd(TRUE, "failed", env) \cup IfEnd(TRUE, "done", env)
                     \cup IfEnd([k |-> "program", launch |-> m.launch] \in Refusals, "failed", env)
@@ -324,7 +319,7 @@ LEMMA EndsOfStarted ==
         <4> QED
           BY <1>0, <4>1 DEF End, Outcome
       <3> QED
-        BY <1>3, <3>1, <3>2, <3>3, <3>4, <3>5, <3>6, <3>7, <3>8 DEF EffectKinds
+        BY <1>3, <3>1, <3>2, <3>4, <3>5, <3>6, <3>7, <3>8 DEF EffectKinds
     <2> QED
       BY <2>3
   <1> QED

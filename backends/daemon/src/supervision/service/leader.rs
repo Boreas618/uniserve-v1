@@ -76,7 +76,6 @@ fn places(request: &Request) -> bool {
     )
 }
 
-
 impl LeaderService {
     /// One round: takes everything that arrived and acts on it.
     pub(super) fn round(&mut self) -> anyhow::Result<()> {
@@ -1543,6 +1542,7 @@ fn target_host(request: &Request) -> Option<&str> {
         Some(request::Kind::Usage(query)) => Some(query.host.as_str()),
         Some(request::Kind::KeepWeights(keep)) => Some(keep.host.as_str()),
         Some(request::Kind::ThrottleTransfers(throttle)) => Some(throttle.host.as_str()),
+        Some(request::Kind::ExpirePending(expire)) => Some(expire.host.as_str()),
         Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
         Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
         Some(request::Kind::Spans(query)) => Some(query.host.as_str()),

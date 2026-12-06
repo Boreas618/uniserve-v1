@@ -194,8 +194,7 @@ impl Command {
             | EngineCommand::Rollback { update, .. } => Some(update),
             EngineCommand::Promote { .. }
             | EngineCommand::Drain { .. }
-            | EngineCommand::Grow { .. }
-            | EngineCommand::Room { .. } => None,
+            | EngineCommand::Grow { .. } => None,
         };
         let effect = Effect::Command {
             host: self.host,
@@ -518,48 +517,6 @@ impl Program {
     }
 }
 
-impl Room {
-    pub fn update(&self) -> u64 {
-        self.update
-    }
-
-    pub fn host(&self) -> &str {
-        &self.host
-    }
-
-    pub fn launch(&self) -> u64 {
-        self.launch
-    }
-
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub fn devices(&self) -> &[([u8; 16], u64)] {
-        &self.devices
-    }
-
-    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
-        let effect = Effect::Room {
-            update: self.update,
-            host: self.host,
-            launch: self.launch,
-            id: self.id,
-        };
-        Done::of(self.ticket, effect, outcome, now_ns)
-    }
-
-    /// The leader made the room: a recovery's, from the closed epochs it retained.
-    pub fn made(self, now_ns: u64) -> Input {
-        self.done(Outcome::Done, now_ns)
-    }
-
-    /// The leader refused the room, or could not make it, for `reason`.
-    pub fn refused(self, reason: String, now_ns: u64) -> Input {
-        self.done(Outcome::Failed(reason), now_ns)
-    }
-}
-
 /// Why a relaunch stated started at the launch it replaces is no start.
 fn fmt_restated_launch(launch: u64) -> String {
     format!(
@@ -642,12 +599,6 @@ impl Restart {
 }
 
 impl Program {
-    pub fn ticket(&self) -> Ticket {
-        self.ticket
-    }
-}
-
-impl Room {
     pub fn ticket(&self) -> Ticket {
         self.ticket
     }

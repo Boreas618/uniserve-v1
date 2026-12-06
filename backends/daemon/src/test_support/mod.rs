@@ -113,8 +113,8 @@ pub(crate) type Describe =
 
 /// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
-/// for its launch number, with the error `stop` returns, if any, holds every claim it is asked
-/// for ([`Self::claims`]) and publishes every epoch it is asked to ([`Self::publications`]). It
+/// for its launch number, with the error `stop` returns, if any, answers every claim it is asked
+/// for and publishes every epoch it is asked to ([`Self::publications`]). It
 /// copies the source of every launch, describes a target's launch as the test states
 /// ([`Self::describing`]; [`Self::serve`] fails every description) and records each spawn it is
 /// asked for ([`Self::spawns`]), which it refuses: no engine process starts.
@@ -123,7 +123,6 @@ pub(crate) struct Supervision {
     pub(crate) processes: ProcessSocket,
     /// The process socket's endpoint, as an engine control names it.
     pub(crate) endpoint: service::Endpoint,
-    claims: Arc<std::sync::Mutex<Vec<proto::process::Claim>>>,
     spawns: Arc<std::sync::Mutex<Vec<u64>>>,
     publications: Arc<std::sync::Mutex<Vec<proto::process::PublishEpochs>>>,
     _directory: tempfile::TempDir,
@@ -147,8 +146,6 @@ impl Supervision {
         let directory = tempfile::tempdir().expect("a directory for the process socket");
         let path = directory.path().join("processes.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("a process socket");
-        let claims = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let held = Arc::clone(&claims);
         let spawns = Arc::new(std::sync::Mutex::new(Vec::new()));
         let spawned = Arc::clone(&spawns);
         let publications = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -193,8 +190,7 @@ impl Supervision {
                                 }
                                 Err(error) => responded.error = error,
                             },
-                            Some(request::Kind::Claim(claim)) => {
-                                service::lock(&held).push(claim);
+                            Some(request::Kind::Claim(_)) => {
                                 responded.kind =
                                     Some(reply::Kind::Claimed(proto::process::Claimed::default()));
                             }
@@ -224,6 +220,11 @@ impl Supervision {
                                     proto::process::EpochsPublished {},
                                 ));
                             }
+                            Some(request::Kind::ExpirePending(_)) => {
+                                responded.kind = Some(reply::Kind::PendingExpired(
+                                    proto::process::PendingExpired { expired: 0 },
+                                ));
+                            }
                             _ => {
                                 responded.error =
                                     "the test serves stops, claims and publications alone"
@@ -243,16 +244,10 @@ impl Supervision {
         Self {
             processes: ProcessSocket::new(service::Endpoint::unix(&path), "test".to_owned()),
             endpoint: service::Endpoint::unix(&path),
-            claims,
             spawns,
             publications,
             _directory: directory,
         }
-    }
-
-    /// Every claim the socket was asked for, in order.
-    pub(crate) fn claims(&self) -> Vec<proto::process::Claim> {
-        service::lock(&self.claims).clone()
     }
 
     /// The launch number of every engine process the socket was asked to spawn, in order.
@@ -605,7 +600,9 @@ fn scripted_units(
                     // response streams there.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
-                    })) if handle.input.starts_with(COMPUTE) || handle.input.starts_with(STREAM) => {
+                    })) if handle.input.starts_with(COMPUTE)
+                        || handle.input.starts_with(STREAM) =>
+                    {
                         let streamed = handle.input.starts_with(STREAM);
                         let handled = wire::HandledBytes {
                             consumed: if streamed { STREAM } else { COMPUTE }.len() as u64,

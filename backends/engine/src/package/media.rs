@@ -20,14 +20,14 @@ use std::num::NonZeroUsize;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use hlse::objects::MediaObject;
+use hlse::{Error, Result};
 use media::codec::{Rgb24Frames, encode_audio_track, encode_video_unit};
 use media::mux::Container;
 use media::probe::{decoded_track, probe_container, probe_image, readable};
 use media::read::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
 use media::resample::lanczos_resize;
 use serde_json::json;
-use hlse::objects::MediaObject;
-use hlse::{Error, Result};
 use service::span::{self, Stage};
 
 /// The bound the deployment puts on media probes (`media_config.probe_timeout`,
@@ -228,7 +228,9 @@ impl MediaObject for HostMedia {
                 }))
                 .map_err(Error::from)
             }
-            other => Err(Error::new(format!("unsupported media probe kind `{other}`"))),
+            other => Err(Error::new(format!(
+                "unsupported media probe kind `{other}`"
+            ))),
         }
     }
 
@@ -388,8 +390,8 @@ impl MediaObject for HostMedia {
         let first = units
             .first()
             .ok_or_else(|| Error::new("mux_mp4 requires at least one encoded video unit"))?;
-        let mut container =
-            Container::open(first, frame_rate, audio_rate).map_err(|err| Error::new(err.to_string()))?;
+        let mut container = Container::open(first, frame_rate, audio_rate)
+            .map_err(|err| Error::new(err.to_string()))?;
         let mut offset = 0i64;
         for unit in units {
             offset = container
@@ -502,11 +504,7 @@ pub(crate) fn condition_decoding(
                 .iter()
                 .flat_map(|sample| sample.to_le_bytes())
                 .collect();
-            Ok((
-                out,
-                hlse::tensor::DType::F32,
-                vec![2, transform.samples],
-            ))
+            Ok((out, hlse::tensor::DType::F32, vec![2, transform.samples]))
         }
         (decoding, decode) => Err(Error::new(format!(
             "condition {index} decodes as {decode:?}, which holds no {decoding:?}"

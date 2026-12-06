@@ -115,9 +115,11 @@ impl Publisher {
     }
 
     /// A device publisher on `device` owning a dedicated `copy_stream`, `E_ready`/`E_published`
-    /// events, and an [`SmCopier`] locked to `batched_sm_copy` (`pdl: false`).
+    /// events, and an [`SmCopier`] locked to `batched_sm_copy` (`pdl: false`), with its device
+    /// descriptor ring allocated from `device`'s ledger-accounted private VMM region.
     pub(crate) fn new(device: DeviceId) -> Result<Self> {
-        let copier = SmCopier::with_ring_bytes(device, PUBLISHER_RING_BYTES)?;
+        let ring = platform::private::allocate(device, PUBLISHER_RING_BYTES)?;
+        let copier = SmCopier::with_device_ring(device, ring.lease())?;
         let copy_stream = Stream::new(device)?;
         let e_ready = Event::new(EventFlags::default());
         let e_published = Event::new(EventFlags::default());

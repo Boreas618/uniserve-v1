@@ -37,9 +37,6 @@ enum ReplyKind {
     Places,
     Reach,
     DeviceRooms,
-    WarmRooms,
-    UpdateRooms,
-    ProcessUse,
     LoweredLimits,
     WeightsUpdated,
     ServingOrder,
@@ -51,25 +48,24 @@ impl ReplyKind {
         match operation {
             DataOperation::ReleaseSegments { .. } => Self::Devices,
             DataOperation::CreateSegments { .. }
+            | DataOperation::ImportSegments { .. }
             | DataOperation::SegmentTables { .. }
             | DataOperation::Sleep => Self::Tables,
             DataOperation::Places { .. } => Self::Places,
             DataOperation::FittingSegments { .. } => Self::Reach,
             DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
-            DataOperation::WarmRooms { .. } => Self::WarmRooms,
-            DataOperation::UpdateRoom { .. } => Self::UpdateRooms,
-            DataOperation::ProcessUse => Self::ProcessUse,
             DataOperation::LoweredLimits { .. } => Self::LoweredLimits,
             DataOperation::SetFractions { .. }
             | DataOperation::SuspendGraphs
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing
-            | DataOperation::ChargeProcess { .. }
             | DataOperation::InstantiateGraphs
             | DataOperation::LoadModules { .. }
             | DataOperation::Reclaim
             | DataOperation::StartShadowMember(_)
-            | DataOperation::EndShadowMember { .. } => Self::Unit,
+            | DataOperation::EndShadowMember { .. }
+            | DataOperation::AttachHost { .. }
+            | DataOperation::DetachHost { .. } => Self::Unit,
             DataOperation::AwaitModules { .. } => Self::Bool,
             DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
             DataOperation::ServingOrder => Self::ServingOrder,
@@ -101,15 +97,6 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::DeviceRooms => service::msgpack::decode(bytes)
                 .map(OperatedReply::DeviceRooms)
-                .map_err(decode_err),
-            Self::WarmRooms => service::msgpack::decode(bytes)
-                .map(OperatedReply::WarmRooms)
-                .map_err(decode_err),
-            Self::UpdateRooms => service::msgpack::decode(bytes)
-                .map(OperatedReply::UpdateRooms)
-                .map_err(decode_err),
-            Self::ProcessUse => service::msgpack::decode(bytes)
-                .map(OperatedReply::ProcessUse)
                 .map_err(decode_err),
             Self::LoweredLimits => service::msgpack::decode(bytes)
                 .map(OperatedReply::LoweredLimits)

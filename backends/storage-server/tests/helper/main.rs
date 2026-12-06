@@ -75,6 +75,14 @@ enum HelperRole {
     /// with the entry it starts its children with (`child --channel FD`).
     #[command(name = "stand-in-transfer")]
     StandInTransfer {
+        /// Optional GPU UUIDs (hex) for which the stand-in reports [`GRANULARITY`] in
+        /// `Request::Measured.granularities`.
+        #[arg(long)]
+        gpu: Vec<String>,
+        /// Optional Unix socket path to hand off the raw `Role::Transfer` channel fd to a test
+        /// driver after consuming the initial launch frame.
+        #[arg(long)]
+        handoff: Option<PathBuf>,
         #[command(subcommand)]
         entry: ChildEntry,
     },
@@ -141,12 +149,26 @@ fn main() -> anyhow::Result<()> {
             open,
         } => engine(&socket, epoch, &claim, &open),
         HelperRole::StandInTransfer {
+            gpu,
+            handoff,
             entry: ChildEntry::Child { channel },
         } => {
             // SAFETY: the server that started this process made the channel and placed it at
             // this descriptor for it; nothing else in this process owns the descriptor.
             let channel = unsafe { OwnedFd::from_raw_fd(channel) };
-            stand_in_transfer(channel)
+            if let Some(socket) = handoff {
+                return handoff_transfer_channel(channel, &socket);
+            }
+            let gpus: Vec<[u8; 16]> = gpu
+                .iter()
+                .map(|hex| {
+                    let bytes = unhex(hex)?;
+                    bytes
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("GPU UUID must be 16 bytes"))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            stand_in_transfer(channel, gpus)
         }
     }
 }
@@ -165,12 +187,27 @@ impl service::Message for Launch {
     }
 }
 
+/// Consumes the server's initial launch frame on `channel` and passes the raw `Role::Transfer`
+/// socket fd over `socket` so a test can drive the Transfer Server protocol directly.
+fn handoff_transfer_channel(channel: OwnedFd, socket: &std::path::Path) -> anyhow::Result<()> {
+    let mut connection = service::Connection::new(UnixStream::from(channel))?;
+    connection
+        .recv::<Launch>(Duration::MAX)?
+        .ok_or_else(|| anyhow::anyhow!("the server closed the channel before the launch"))?;
+    let mut peer = service::Connection::new(UnixStream::connect(socket)?)?;
+    peer.send_with(&Launch, &[connection.as_fd()])?;
+    // Keep this child process alive until the test closes `peer` so the server does not observe
+    // premature child exit while the test drives the handed-off channel.
+    let _ = peer.recv::<Launch>(Duration::MAX);
+    Ok(())
+}
+
 /// The stand-in Transfer Server on `channel`, until the server closes the channel: says hello as
 /// the Transfer Server, answers each [`Event::Allocate`] with a memfd of the size asked for
 /// rounded up to [`GRANULARITY`], reporting that size, and copies each task's moves between the
 /// allocations the server gave it, all of which are host memory here, reporting each task
 /// complete once its bytes were copied.
-fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
+fn stand_in_transfer(channel: OwnedFd, gpus: Vec<[u8; 16]>) -> anyhow::Result<()> {
     use ::storage::protocol::{Allocation, Request as ServerRequest, TaskStatus};
 
     let mut connection = service::Connection::new(UnixStream::from(channel))?;
@@ -195,6 +232,7 @@ fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
         platform: None,
         pools: Vec::new(),
         rows: Vec::new(),
+        granularities: gpus.into_iter().map(|uuid| (uuid, GRANULARITY)).collect(),
     };
     client.submit(&measured, &[])?;
     let mut allocations: std::collections::BTreeMap<Allocation, OwnedFd> =
@@ -281,6 +319,12 @@ fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
                     status: Some(status),
                 };
                 client.submit(&report, &[])?;
+            }
+            Event::StoragesReleased { storages } => {
+                for storage in &storages {
+                    allocations.remove(&Allocation::Storage { storage: *storage });
+                }
+                client.submit(&ServerRequest::Released { storages }, &[])?;
             }
             _ => {}
         }

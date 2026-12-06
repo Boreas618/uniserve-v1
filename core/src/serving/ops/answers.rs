@@ -18,6 +18,9 @@ impl Serving {
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
             spec_same_answers(*old(self), *final(self)),
+            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==>
+                (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
+                    == old(self).entries@[s].unwrap().shortage_wait,
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
@@ -30,7 +33,10 @@ impl Serving {
                 // A request whose withdrawn reservation the pool has not answered takes no step
                 // until it does: its next reservation would name the same positions. A request a
                 // lending drain holds is asked nothing more ([`Serving::hold`]).
-                let free = e.handoff.is_none() && e.unanswered.is_none() && !e.lend_due;
+                let free = e.handoff.is_none()
+                    && e.unanswered.is_none()
+                    && !e.lend_due
+                    && !e.shortage_wait;
                 let eligible = !ended && !e.reserved && !open && free;
                 (e.id, e.prompt, eligible, e.asked_at)
             },
@@ -64,6 +70,9 @@ impl Serving {
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
             spec_same_answers(*old(self), *final(self)),
+            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==>
+                (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
+                    == old(self).entries@[s].unwrap().shortage_wait,
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
         let ghost pre = *self;
@@ -116,16 +125,16 @@ impl Serving {
             RequestState::Running => true,
             _ => false,
         };
-        let (answers, ended, asked_at, awaits, due) = match &self.entries[slot] {
+        let (answers, ended, asked_at, awaits, due, parked) = match &self.entries[slot] {
             Some(e) => {
                 let answers = match e.question {
                     Some(q) => q == asked,
                     None => false,
                 };
                 let ended = e.ended.is_some();
-                (answers && e.id == request, ended, e.asked_at, e.unanswered.is_some(), e.lend_due)
+                (answers && e.id == request, ended, e.asked_at, e.unanswered.is_some(), e.lend_due, e.shortage_wait)
             },
-            None => (false, true, (0, 0), false, false),
+            None => (false, true, (0, 0), false, false, false),
         };
         if !answers || (!ended && !runs) {
             self.refuse();
@@ -181,10 +190,19 @@ impl Serving {
             },
         };
         // A request a lending drain holds computes nothing more here: an answer asked before the
-        // drain's deadline states no positions.
+        // drain's deadline states no positions. A request parked on a shortage saves its stated
+        // demand for restoration on wake while keeping zero scheduler demand.
         let pending: u32 = if due { 0 } else { pending };
-
-        self.demand(request, pending);
+        if parked {
+            let ghost before = *self;
+            self.set_deferred_pending(slot, pending);
+            proof {
+                lemma_same_marks(before, *self, Set::empty());
+            }
+            self.demand(request, 0);
+        } else {
+            self.demand(request, pending);
+        }
     }
 
     /// States `pending` positions for the next step of the running request `request` to the
@@ -197,6 +215,14 @@ impl Serving {
             final(self).spec_inv(),
             final(self).entries@ == old(self).entries@,
             final(self).contexts == old(self).contexts,
+            final(self).ids == old(self).ids,
+            forall|x: RequestId| x != request ==> final(self).spec_scheduled(x) == old(self).spec_scheduled(x),
+            (old(self).ids.map_view().dom().contains(request)
+                && old(self).entries@[old(self).ids.map_view()[request] as int] is Some
+                && old(self).entries@[old(self).ids.map_view()[request] as int].unwrap().ended is None
+                && old(self).contexts.reqs@[old(self).ids.map_view()[request] as int].state == RequestState::Running)
+                ==> (final(self).spec_scheduled(request) is Some
+                    && final(self).spec_scheduled(request).unwrap().0 == pending),
     {
         let slot = match self.slot_of(request) {
             Some(slot) => slot,

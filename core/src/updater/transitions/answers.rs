@@ -143,7 +143,7 @@ impl Phases {
             self.forget(ticket);
         }
         if self.recovering() {
-            // A recovery takes the ends of its own starts, rooms and publications; the retention
+            // A recovery takes the ends of its own starts and publications; the retention
             // in flight takes its own; any other end is of an effect of an update that ended, and
             // nothing of the recovery depends on it.
             proof { self.lemma_wf_implies_spec_inv(); }
@@ -161,18 +161,6 @@ impl Phases {
                 }
                 Effect::Stop { launch } if self.retains(ticket) => {
                     self.retention_stopped(ticket, launch, outcome);
-                }
-                Effect::Room {
-                    update,
-                    host,
-                    launch,
-                    id,
-                } => {
-                    let made = match outcome {
-                        Outcome::Done => Ok(()),
-                        other => Err(outcome_reason(other)),
-                    };
-                    self.recovery_room_made(update, host, launch, id, made);
                 }
                 _ => {}
             }
@@ -224,18 +212,6 @@ impl Phases {
                 }
                 other => self.handle_relaunched(launch, Err(outcome_reason(other)), Vec::new(), now_ns),
             },
-            Effect::Room {
-                update,
-                host,
-                launch,
-                id,
-            } => {
-                let made = match outcome {
-                    Outcome::Done => Ok(()),
-                    other => Err(outcome_reason(other)),
-                };
-                self.handle_room_made(update, host, launch, id, made, now_ns);
-            }
             Effect::Program { .. } => self.program_done(ticket, outcome, now_ns),
             Effect::Restart { .. } => {
                 // A start every one of which a recovery awaits before it settles: none ends

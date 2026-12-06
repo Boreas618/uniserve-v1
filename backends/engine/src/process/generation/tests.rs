@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Options, Plan, commit, measure_for_room, reclaim_at_boundary, reclaim_local, relaunched,
-    rollback, room, superseded, switch, unreached,
+    Options, Plan, commit, generation_sources, measure, reclaim_at_boundary, reclaim_local,
+    relaunched, rollback, serving_kernels, superseded, switch, unreached,
 };
 use crate::batch::Numerics;
 use crate::modules::kernels::Keys;
@@ -367,11 +367,11 @@ impl crate::runner::Runner for SourceCheckRunner {
     }
 }
 
-/// Measuring update room for a generation that reshapes runners and adds a new kernel source file
+/// Measuring a generation that reshapes runners and adds a new kernel source file
 /// must key `Runner::measure` against the update's stated kernel sources rather than the serving
 /// epoch's narrower source table.
 #[test]
-fn room_measurement_exposes_new_kernel_sources_from_stated_package() {
+fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
     let old_text = "// existing kernel source";
     let new_text = "// newly added kernel source";
     let old_digest = compile::digest(old_text.as_bytes());
@@ -446,13 +446,14 @@ fn room_measurement_exposes_new_kernel_sources_from_stated_package() {
         Vec::new(),
     );
 
-    let rooms = room(&[Arc::clone(&worker)], &binding, (false, Some(&options))).unwrap();
-    assert!(rooms.is_empty());
-    let shapes = measure_for_room(
+    let held = serving_kernels(&[Arc::clone(&worker)]).unwrap();
+    let sources = generation_sources(&options.stated, held.first()).unwrap();
+    let shapes = measure(
         &[Arc::clone(&worker)],
         &binding,
-        &options.stated,
+        Some(&held),
         &options.runners,
+        sources.as_ref(),
     )
     .unwrap();
     assert_eq!(shapes.len(), 1);

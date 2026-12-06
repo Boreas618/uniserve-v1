@@ -47,7 +47,10 @@
 (*   "PinMovable"    a principal that does not hold the lease does not     *)
 (*                   name the block it pins;                               *)
 (*   "PinMoving"     a principal pins a block a page of which another      *)
-(*                   principal's workers move.                             *)
+(*                   principal's workers move;                             *)
+(*   "StaleCarriedAfterLease" retiring a move source after lease handover  *)
+(*                   notifies only the new lessee, leaving the previous    *)
+(*                   mover's carried mapping stale when the offset reuses. *)
 (*                                                                         *)
 (* A principal pins a live block (a prefix hit of a key another session,  *)
 (* or itself, published): its tables name the block's pages, and the     *)
@@ -74,9 +77,11 @@ VARIABLES lessee,     \* the principal whose allocator answers, or NONE before a
           names,      \* per block, the principals whose tables name its pages, as the ledger keeps them
           asker,      \* the principal whose step asked the open question
           answerer,   \* the principal whose allocator answers the open question
-          pinned      \* per principal, the <<block, place>> pairs its tables name for blocks it pins
+          pinned,     \* per principal, the <<block, place>> pairs its tables name for blocks it pins
+          carried,    \* per principal, move source places carried in its tables awaiting retirement
+          retMover    \* retired move sources whose mover must be notified upon deallocation
 
-leaseVars == <<lessee, opened, ownerOf, named, names, asker, answerer, pinned>>
+leaseVars == <<lessee, opened, ownerOf, named, names, asker, answerer, pinned, carried, retMover>>
 allVars == <<vars, leaseVars>>
 
 LTypeOK ==
@@ -87,6 +92,11 @@ LTypeOK ==
     /\ names \in [Blocks -> SUBSET Principals]
     /\ asker \in Principals \cup {NONE}
     /\ answerer \in Principals \cup {NONE}
+    /\ \A p \in Principals : \A pl \in carried[p] :
+         pl.arena \in Arenas /\ pl.off \in 0 .. Cells - 1 /\ pl.len \in Lengths
+    /\ \A m \in retMover :
+         m.place.arena \in Arenas /\ m.place.off \in 0 .. Cells - 1
+           /\ m.place.len \in Lengths /\ m.mover \in Principals
 
 LInit ==
     /\ Init
@@ -98,6 +108,21 @@ LInit ==
     /\ asker = NONE
     /\ answerer = NONE
     /\ pinned = [p \in Principals |-> {}]
+    /\ carried = [p \in Principals |-> {}]
+    /\ retMover = {}
+
+(* Retires carried move-source notifications when `dealloc` places return. *)
+(* Under the design, both the current lessee and every open previous mover *)
+(* recorded in `retMover` clear their carried entry (`pages.rs:843`).      *)
+(* Under `"StaleCarriedAfterLease"`, only the current lessee is notified.  *)
+RetireCarried(dealloc) ==
+    /\ carried' = [p \in Principals |->
+         IF p = lessee
+         THEN carried[p] \ dealloc
+         ELSE IF "StaleCarriedAfterLease" \in Hazards
+         THEN carried[p]
+         ELSE carried[p] \ {m.place : m \in {x \in retMover : x.mover = p /\ x.place \in dealloc}}]
+    /\ retMover' = {m \in retMover : m.place \notin dealloc}
 
 (* A principal's own blocks: their ranges are the ones its ledger checks  *)
 (* an offset against when it has a ledger of its own ("SecondLedger").     *)
@@ -162,7 +187,7 @@ Open(p) ==
        THEN Handover(p)
        ELSE UNCHANGED <<lessee, names, question, asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named, pinned, copying>>
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named, pinned, copying, carried, retMover>>
 
 (* `Lease`: an open principal that maps the arena takes the lease (a      *)
 (* promotion), from a lessee whose session is open or closed.              *)
@@ -171,7 +196,7 @@ Lease(p) ==
     /\ p # lessee
     /\ Handover(p)
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named, pinned, copying>>
+    /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, opened, ownerOf, named, pinned, copying, carried, retMover>>
 
 (* A session closes: it lets go of every block it owns or pins, and each  *)
 (* block it held the last reference to is released under the last batch   *)
@@ -216,6 +241,8 @@ Close(p) ==
           /\ names' = [b \in Blocks |-> IF b \in last THEN {} ELSE names[b] \ {p}]
     /\ named' = [named EXCEPT ![p] = {}]
     /\ pinned' = [pinned EXCEPT ![p] = {}]
+    /\ carried' = [carried EXCEPT ![p] = {}]
+    /\ retMover' = {m \in retMover : m.mover # p}
     /\ asker' = IF asker = p THEN NONE ELSE asker
     /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, answerer, copying>>
 
@@ -235,7 +262,7 @@ LStep(p) ==
                         THEN Named(question'.block, p)
                         ELSE names
        ELSE UNCHANGED <<asker, answerer, names>>
-    /\ UNCHANGED <<lessee, opened, ownerOf, named, pinned>>
+    /\ UNCHANGED <<lessee, opened, ownerOf, named, pinned, carried, retMover>>
 
 (* The allocator of the principal the open question was asked of answers  *)
 (* it, while that principal's session is open. Its offsets are checked     *)
@@ -275,7 +302,7 @@ LAnswer ==
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
                     /\ UNCHANGED <<asker, answerer>>
-    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, names, pinned, copying>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, names, pinned, copying, carried, retMover>>
 
 (* The lessee's allocator answers the open `migrate` question with at most *)
 (* one move of a live page that does not move, of a block that is not     *)
@@ -315,7 +342,7 @@ LMigrated ==
                                     pages |-> question.pages, flight |-> nextId]
                     /\ UNCHANGED <<asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, names, pinned, copying>>
+    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, names, pinned, copying, carried, retMover>>
 
 (* A move ends: the workers of the principal that carries it, whose       *)
 (* session is open, report its end by its number, and repoint their own  *)
@@ -333,9 +360,13 @@ LFinish ==
                         arrived == IF f.to # Tier /\ moved # {} THEN {<<f.block, f.to>>} ELSE {}
                     IN (s \ moved) \cup arrived
             IN IF src \in held'[f.from.arena]
-               THEN UNCHANGED <<named, pinned>>
+               THEN UNCHANGED <<named, pinned, carried, retMover>>
                ELSE /\ named' = [named EXCEPT ![f.by] = repoint(@)]
                     /\ pinned' = [pinned EXCEPT ![f.by] = repoint(@)]
+                    /\ IF f.to # Tier /\ f.to \notin freed'
+                       THEN /\ carried' = [carried EXCEPT ![f.by] = @ \cup {f.from}]
+                            /\ retMover' = retMover \cup {[place |-> f.from, mover |-> f.by]}
+                       ELSE UNCHANGED <<carried, retMover>>
     /\ UNCHANGED <<lessee, opened, ownerOf, names, asker, answerer>>
 
 (* The principal that owns a block lets it go, whoever holds the lease:   *)
@@ -355,7 +386,7 @@ LRelease ==
             ELSE UNCHANGED <<held, flights, names>>
     /\ freed' = {}
     /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer, pinned,
-                   copying>>
+                   copying, carried, retMover>>
 
 (* Principal `q` pins a live block that the owner or a pin still holds:   *)
 (* its tables name the block's pages as they are. A principal that does   *)
@@ -372,7 +403,7 @@ Pin(q) ==
          /\ names' = IF q # lessee /\ "PinMovable" \notin Hazards THEN Named(b, q) ELSE names
     /\ freed' = {}
     /\ UNCHANGED <<held, completed, writers, flights, question, nextId, size, reached,
-                   lessee, opened, ownerOf, named, asker, answerer, copying>>
+                   lessee, opened, ownerOf, named, asker, answerer, copying, carried, retMover>>
 
 (* Principal `q` lets a block it pins go: its tables name it no more. The *)
 (* block's pages are released, and its names go, when no owner and no     *)
@@ -388,7 +419,7 @@ Unpin(q) ==
             ELSE UNCHANGED <<held, flights, names>>
     /\ freed' = {}
     /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, ownerOf, named,
-                   asker, answerer, copying>>
+                   asker, answerer, copying, carried, retMover>>
 
 (* A batch ends: every retired range whose readers' stamp it reaches      *)
 (* returns; with no question open and an open lessee, the lessee's        *)
@@ -399,8 +430,10 @@ LAdvance ==
     /\ "UnawaitedCopy" \in Hazards \/ \A c \in copying : c.at > completed + 1
     /\ completed' = completed + 1
     /\ LET due(r) == r.hold.kind = "retired" /\ r.hold.at <= completed + 1
+           dealloc == UNION {{PlaceOf(a, r) : r \in {x \in held[a] : due(x)}} : a \in Arenas}
        IN /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
-          /\ freed' = UNION {{PlaceOf(a, r) : r \in {x \in held[a] : due(x)}} : a \in Arenas}
+          /\ freed' = dealloc
+          /\ RetireCarried(dealloc)
     /\ IF IsIdle /\ nextId <= MaxId /\ lessee \in opened
        THEN /\ question' = [kind |-> "migrate", id |-> nextId, block |-> NONE, pages |-> <<>>]
             /\ nextId' = nextId + 1
@@ -423,7 +456,8 @@ LCopied ==
 (* the retired ranges whose readers' stamp is reached return (`Return`).   *)
 LReturn ==
     /\ Return
-    /\ UNCHANGED leaseVars
+    /\ RetireCarried(freed')
+    /\ UNCHANGED <<lessee, opened, ownerOf, named, names, asker, answerer, pinned>>
 
 (* The pool is resumed from its image (a Storage Server's exec): the       *)
 (* tokens of the moves in flight are held again, each for the principal   *)
@@ -479,4 +513,10 @@ AnsweredByLessee ==
 (* block that was not fixed.                                               *)
 NoFixedMove ==
     [][\A f \in flights' : f.id \notin {g.id : g \in flights} => ~Fixed(f.block)]_allVars
+
+(* NoStaleCarryReuse: no open principal holds a live placed page at an     *)
+(* offset whose earlier carried move entry has not yet been retired for    *)
+(* that principal (`pages.rs:843` notifies previous mover before reuse).   *)
+NoStaleCarryReuse ==
+    \A p \in opened : \A x \in named[p] : x[2] \notin carried[p]
 =============================================================================

@@ -315,7 +315,10 @@ impl MainProcess {
         if trace != 0 {
             service::span::begin(service::span::Stage::Enqueue, trace);
         }
-        if inbox.send(Message::AddRequest(input, window, media)).is_err() {
+        if inbox
+            .send(Message::AddRequest(input, window, media))
+            .is_err()
+        {
             let message = format!("scheduler {scheduler} is gone");
             return self.reject(front, id, RejectionKind::Overloaded, message);
         }
@@ -899,7 +902,7 @@ mod tests {
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
             shares_regions: None,
-            lend: None,
+            relist_predecessor: Arc::new(Mutex::new(None)),
             transfers: Arc::new(Mutex::new(None)),
         });
         (main, mailbox, output)

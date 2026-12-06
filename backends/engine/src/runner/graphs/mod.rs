@@ -181,10 +181,11 @@ impl Profiles {
     }
 
     /// The bytes of the region a runner of `inputs` bytes of input tensors takes for these
-    /// profiles: one alignment unit for an unaligned start, the input tensors, and the furthest
-    /// byte any bucket's forward reached (`Graphs::peak`).
+    /// profiles: the input tensors (rounded to alignment) and the furthest byte any bucket's
+    /// forward reached (`Graphs::peak`). Every region base is VMM granularity-aligned, so no extra
+    /// origin alignment margin is needed.
     pub fn region_bytes(&self, inputs: u64) -> u64 {
-        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + self.peak
+        inputs.next_multiple_of(ALIGNMENT) + self.peak
     }
 }
 
@@ -640,7 +641,7 @@ impl Graphs {
         let region = match region {
             Some(region) => region,
             None => {
-                let bytes = ALIGNMENT + inputs.next_multiple_of(ALIGNMENT);
+                let bytes = inputs.next_multiple_of(ALIGNMENT).max(ALIGNMENT);
                 Arc::new(update::PlanningRegion::growing(
                     device,
                     usize::try_from(bytes)
@@ -724,7 +725,7 @@ impl Graphs {
             .max()
             .unwrap_or(0);
 
-        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + reached
+        self.inputs.next_multiple_of(ALIGNMENT) + reached
     }
 
     /// The bytes of the planning region these graphs hold ([`Graphs::planning`]); zero while
@@ -747,7 +748,7 @@ impl Graphs {
             return true;
         }
 
-        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + peak <= self.planning_bytes()
+        self.inputs.next_multiple_of(ALIGNMENT) + peak <= self.planning_bytes()
     }
 
     /// Graphs of another shape of the runner, in these graphs' place (`Runner::reshape`): a
@@ -836,10 +837,15 @@ impl Graphs {
         Ok(graphs)
     }
 
-    /// Attaches a local-group spin barrier so every local rank of a TP group enters
-    /// `cuGraphLaunch` together.
+    /// Attaches a local-group launch barrier so every local rank of a TP group enters
+    /// `cuGraphLaunch` together under the process-wide collective submission gate.
     pub(crate) fn set_launch_barrier(&self, barrier: Arc<LaunchBarrier>) {
         *self.launch_barrier.borrow_mut() = Some(barrier);
+    }
+
+    /// Returns the local-group launch barrier attached to these graphs, if any.
+    pub(crate) fn launch_barrier(&self) -> Option<Arc<LaunchBarrier>> {
+        self.launch_barrier.borrow().clone()
     }
 
     /// Graphs that hold no device, serving `kernels`, for a forward instance of another shape of

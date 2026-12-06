@@ -67,13 +67,17 @@ MC_Window NoStalled NoFullGroup
 # The scheduler driver's shortage-relief and host-tier store-pacing protocols
 # (`model/ShortageRelief.tla`, `model/StorePacing.tla`): configurations,
 # hazards, witnesses, and `FairSpec` finality (`Progress`).
-driver_design="MC_Relief:8 MC_Pacing:16 MC_PacingSmall:4"
+driver_design="MC_Relief:8 MC_DualRelief:4 MC_Pacing:16 MC_PacingSmall:4"
 driver_hazards="
 MC_Relief NoCredit NoFalsePreempt
 MC_Relief NoDeduct CreditConservative
 MC_Relief DoubleCountYield CreditConservative
 MC_Relief OversizeEvict EvictChunked
 MC_Relief KeepUnheld NoDupEvict
+MC_DualRelief EvictRoCacheOnRwShortage DualArenaReliefIsolation
+MC_DualRelief CreditRoEvictToRw DualArenaReliefIsolation
+MC_DualRelief PreemptZeroPageVictim NoZeroPagePreemption
+MC_DualRelief SpinOnZeroPlaced NoZeroPlacedBusySpin
 MC_Pacing UnpacedStore BudgetBounded
 MC_Pacing OversizeWave CarrierAndWaveBounded
 MC_Pacing LeakOnSkip InFlightExact
@@ -82,6 +86,7 @@ MC_Pacing CarrierStorm CarrierAndWaveBounded
 "
 driver_witnesses="
 MC_Relief NoCreditHit NoMultiChunkEvict NoYieldPreempt NoAllDone
+MC_DualRelief NoDualPreempt NoParkAndWake NoWithheldDue NoDecodeDone
 MC_Pacing NoMultiWave NoBehindStore NoCoalescedCarrier NoReoffer NoAllStored
 "
 
@@ -160,7 +165,9 @@ for part in $parts; do
             for entry in $driver_design; do
                 config=${entry%:*}; workers=${entry#*:}
                 TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g LIVE=1 tlc_expect "$results" "$config FairSpec" "$config" none
-            done ;;
+            done
+            TLC_WORKERS=4 TLC_HEAP=8g LIVE=1 HAZARDS=StarveDecodeBehindGrowingShortage \
+                tlc_expect "$results" "MC_DualRelief FairSpec StarveDecodeBehindGrowingShortage" MC_DualRelief Progress ;;
         verus)
             # verus.sh exits zero only on a results line with functions verified and no error.
             if out=$(./verus.sh 2>&1); then

@@ -816,6 +816,8 @@ impl BufferPool {
         }
         let mut forward: Vec<Output> = Vec::new();
         while outputs.len() > 0
+            invariant
+                self.sessions.wf(),
             decreases outputs@.len(),
         {
             match outputs.remove(0) {
@@ -823,24 +825,37 @@ impl BufferPool {
                 arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate { ledger: queue, question: q })),
                 arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, inner: m })),
                 arena::Output::Deallocate(d) => {
-                    let pages = d.into_pages();
-                    let mut arenas: Vec<u8> = Vec::new();
-                    let mut pi: usize = 0;
-                    while pi < pages.len()
-                        invariant
-                            0 <= pi <= pages@.len(),
-                        decreases pages@.len() - pi,
-                    {
-                        let a = pages[pi].arena;
-                        if a <= 255 && !contains_u8(arenas.as_slice(), a as u8) {
-                            arenas.push(a as u8);
-                        }
-                        pi = pi + 1;
+                    let (pages, mover) = d.into_parts();
+                    match mover {
+                        Some(prev) => {
+                            // Notify an open previous mover (`prev != lessee`) strictly before the
+                            // lessee's `Deallocate` so its worker tables retire carried-move
+                            // entries before the lessee can reallocate these pages
+                            // (`NoStaleCarryReuse`).
+                            if (prev.0 != lessee.0 || prev.1 != lessee.1) && self.sessions_find(prev.0).is_some() {
+                                forward.push(Output::Freed { queue: prev, pages });
+                            }
+                        },
+                        None => {
+                            let mut arenas: Vec<u8> = Vec::new();
+                            let mut pi: usize = 0;
+                            while pi < pages.len()
+                                invariant
+                                    0 <= pi <= pages@.len(),
+                                decreases pages@.len() - pi,
+                            {
+                                let a = pages[pi].arena;
+                                if a <= 255 && !contains_u8(arenas.as_slice(), a as u8) {
+                                    arenas.push(a as u8);
+                                }
+                                pi = pi + 1;
+                            }
+                            if arenas.len() > 0 {
+                                effects.push(Effect::Freed { arenas });
+                            }
+                            forward.push(Output::Freed { queue: lessee, pages });
+                        },
                     }
-                    if arenas.len() > 0 {
-                        effects.push(Effect::Freed { arenas });
-                    }
-                    forward.push(Output::Freed { queue: lessee, pages });
                 }
                 arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.counted() }),
                 arena::Output::Fixed(f) => {
@@ -923,6 +938,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).sessions == old(self).sessions,
             final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -943,6 +959,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
                 self.groups == old(self).groups,
                 self.sessions == old(self).sessions,
                 self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -970,6 +987,7 @@ impl BufferPool {
                             keeps_outputs(*old(self), *self),
                             self.now == old(self).now,
                             self.regions@.len() == old(self).regions@.len(),
+                            super::regions_units_le(old(self).regions@, self.regions@),
                             self.groups == old(self).groups,
                             self.sessions == old(self).sessions,
                             self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -1011,6 +1029,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
@@ -1070,6 +1089,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
                 self.groups == old(self).groups,
                 self.owners == old(self).owners,
                 self.copies == old(self).copies,
@@ -1269,6 +1289,7 @@ impl BufferPool {
     }
 
     /// Records `pages` as the pages of paged block `bid`, and indexes them.
+    #[verifier::spinoff_prover]
     fn set_block_pages(&mut self, bid: BlockId, pages: &Vec<Page>)
         requires
             old(self).inv(),
@@ -1380,7 +1401,7 @@ impl BufferPool {
             final(self).ghost_commit@ == old(self).ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
@@ -1471,6 +1492,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).sessions == old(self).sessions,
             final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -1491,6 +1513,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
                 self.groups == old(self).groups,
                 self.sessions == old(self).sessions,
                 self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -1587,6 +1610,7 @@ impl BufferPool {
                                 keeps_outputs(*old(self), *self),
                                 self.now == old(self).now,
                                 self.regions@.len() == old(self).regions@.len(),
+                                super::regions_units_le(old(self).regions@, self.regions@),
                                 self.groups == old(self).groups,
                                 self.sessions == old(self).sessions,
                                 self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -1643,6 +1667,7 @@ impl BufferPool {
                         keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
+                        super::regions_units_le(old(self).regions@, self.regions@),
                         self.groups == old(self).groups,
                         self.sessions == old(self).sessions,
                         self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
@@ -1722,6 +1747,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
@@ -2418,21 +2444,42 @@ impl BufferPool {
         }
     }
 
+    /// First ledger index `>= from` holding arena `region`, if any.
+    pub(crate) open spec fn first_arena_ledger_spec(&self, region: u8, from: int) -> Option<int>
+        decreases self.ledgers.vals_spec().len() - from,
+    {
+        if from < 0 || from >= self.ledgers.vals_spec().len() {
+            None
+        } else if self.ledgers.vals_spec()[from].holds_arena_spec(region as u32) {
+            Some(from)
+        } else {
+            self.first_arena_ledger_spec(region, from + 1)
+        }
+    }
+
     /// The ledger that holds arena region `region`, if any.
     pub(crate) fn arena_ledger(&self, region: u8) -> (res: Option<usize>)
         requires
             self.inv(),
         ensures
             match res {
-                Some(idx) => idx < self.ledgers.keys_spec().len(),
-                None => true,
+                Some(idx) => {
+                    &&& idx < self.ledgers.keys_spec().len()
+                    &&& self.first_arena_ledger_spec(region, 0) == Some(idx as int)
+                    &&& self.ledgers.vals_spec()[idx as int].holds_arena_spec(region as u32)
+                },
+                None => self.first_arena_ledger_spec(region, 0) is None,
             },
     {
+        proof {
+            self.ledgers.lemma_wf_lens();
+        }
         let mut i: usize = 0;
         while i < self.ledgers.len()
             invariant
                 self.inv(),
-                0 <= i,
+                0 <= i <= self.ledgers.keys_spec().len(),
+                self.first_arena_ledger_spec(region, 0) == self.first_arena_ledger_spec(region, i as int),
             decreases self.ledgers.keys_spec().len() - i,
         {
             if self.ledgers.val_at(i).holds_arena(region as u32) {
@@ -2469,6 +2516,9 @@ impl BufferPool {
                 None => true,
             },
     {
+        proof {
+            self.ledgers.lemma_wf_lens();
+        }
         let mut i: usize = 0;
         while i < self.ledgers.len()
             invariant
@@ -2578,9 +2628,34 @@ impl BufferPool {
         Ok(Some(Completion::Done))
     }
 
+    /// Spec predicate: page location `loc` lies in `arena` and extends strictly past `bytes`.
+    pub(crate) open spec fn page_reaches_past_spec(loc: Location, arena: u32, bytes: u64) -> bool {
+        match loc {
+            Location::Page(page) => page.arena == arena && (page.offset as int + page.bytes as int > bytes as int),
+            Location::Tier(_) => false,
+        }
+    }
+
+    /// Spec predicate: paged block `id` has at least one page in `arena` reaching strictly past
+    /// `bytes`.
+    pub open(crate) spec fn block_reaches_past_spec(&self, id: BlockId, arena: u32, bytes: u64) -> bool {
+        (id as int) < self.blocks@.len()
+            && match self.blocks@[id as int] {
+                Some(block) => match block.paged {
+                    Some(paged) => exists|i: int| 0 <= i < paged.pages@.len()
+                        && Self::page_reaches_past_spec(#[trigger] paged.pages@[i], arena, bytes),
+                    None => false,
+                },
+                None => false,
+            }
+    }
+
     /// Whether paged block `id` has a page in arena `arena` that reaches past the arena's first
     /// `bytes` bytes.
-    fn reaches_past(&self, id: BlockId, arena: u32, bytes: u64) -> bool {
+    pub(crate) fn reaches_past(&self, id: BlockId, arena: u32, bytes: u64) -> (yes: bool)
+        ensures
+            yes == self.block_reaches_past_spec(id, arena, bytes),
+    {
         if id >= self.blocks.len() {
             return false;
         }
@@ -2593,12 +2668,21 @@ impl BufferPool {
         };
         let mut i: usize = 0;
         while i < paged.pages.len()
+            invariant
+                (id as int) < self.blocks@.len(),
+                self.blocks@[id as int] is Some,
+                self.blocks@[id as int].unwrap().paged == Some(*paged),
+                0 <= i <= paged.pages@.len(),
+                forall|k: int| 0 <= k < i ==> !Self::page_reaches_past_spec(#[trigger] paged.pages@[k], arena, bytes),
             decreases paged.pages@.len() - i,
         {
             match paged.pages[i] {
                 Location::Page(page) => {
-                    // `offset + bytes > end`, stated without the sum's overflow.
-                    if page.arena == arena && (page.offset >= bytes || page.bytes > bytes - page.offset) {
+                    if page.arena == arena && (page.offset as u128) + (page.bytes as u128) > (bytes as u128) {
+                        proof {
+                            assert(self.blocks@[id as int].unwrap().paged.unwrap().pages@[i as int] == paged.pages@[i as int]);
+                            assert(Self::page_reaches_past_spec(self.blocks@[id as int].unwrap().paged.unwrap().pages@[i as int], arena, bytes));
+                        }
                         return true;
                     }
                 },
@@ -3201,6 +3285,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
     {
         let mut past: Vec<(Key, u8)> = Vec::new();
         let mut i: usize = 0;
@@ -3238,6 +3323,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
                 0 <= k <= past@.len(),
             decreases past@.len() - k,
         {
@@ -3248,10 +3334,11 @@ impl BufferPool {
 
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
     /// It grows as far as its memory space's quota (plus its dual-arena peer's free quota)
-    /// holds; an arena of a ledger shrinks only once no page reaches past the new end, any other
-    /// region gives up its free units past it. A shrink of an arena first evicts the cached blocks
-    /// past the new end that nothing but the cache holds ([`Self::evict_past`]). The response
-    /// states the bytes it takes now. Only the queue pair whose ledger holds an arena resizes it.
+    /// holds, capped by [`Self::active_peer_cap`] (`NoAllocPastPeerMapped`); an arena of a ledger
+    /// shrinks only once no page reaches past the new end, any other region gives up its free
+    /// units past it. A shrink of an arena first evicts the cached blocks past the new end that
+    /// nothing but the cache holds ([`Self::evict_past`]). The response states the bytes it takes
+    /// now. Only the queue pair whose ledger holds an arena resizes it.
     pub(crate) fn resize(&mut self, queue: QueueId, arena: u32, bytes: u64) -> (res: Taken)
         requires
             old(self).inv(),
@@ -3263,6 +3350,18 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            arena <= 255
+                && (arena as int) < old(self).regions@.len()
+                && old(self).region_segmented_spec(arena as u8)
+                ==> forall|peer: ClientId|
+                    #[trigger] old(self).mapped.dom_spec().contains((peer, arena as u8))
+                    && old(self).peer_active_writer_spec(queue.0, peer)
+                    ==> (
+                        final(self).regions@[arena as int].units_spec()
+                            <= old(self).regions@[arena as int].units_spec()
+                        || final(self).regions@[arena as int].units_spec()
+                            <= old(self).peer_effective_mapped_spec(peer, arena as u8)
+                    ),
     {
         if arena > 255 || (arena as usize) >= self.regions.len() {
             return Err(Cause::Class);
@@ -3284,21 +3383,28 @@ impl BufferPool {
         }
         let now = self.regions[region as usize].units();
         if wanted > now {
-            let delta = wanted - now;
-            let mut grown = self.grow_region_from_quota(region, delta);
-            if grown < delta {
-                if let Some(peer) = self.dual_peer(region) {
-                    let extra = self.grow_dual_from_peer(region, peer, delta - grown);
-                    grown = grown + extra;
+            let peer_cap = self.active_peer_cap(queue.0, region);
+            let eff_wanted = match peer_cap {
+                Some(cap) if cap < wanted => cap,
+                _ => wanted,
+            };
+            if eff_wanted > now {
+                let delta = eff_wanted - now;
+                let mut grown = self.grow_region_from_quota(region, delta);
+                if grown < delta {
+                    if let Some(peer) = self.dual_peer(region) {
+                        let extra = self.grow_dual_from_peer(region, peer, delta - grown);
+                        grown = grown + extra;
+                    }
                 }
-            }
-            if owner.is_some() {
-                let bytes_now = self.arena_bytes(region);
-                let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: bytes_now });
-                self.apply(effects);
-            }
-            if grown > 0 {
-                self.retry_unpublished(region);
+                if owner.is_some() {
+                    let bytes_now = self.arena_bytes(region);
+                    let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: bytes_now });
+                    self.apply(effects);
+                }
+                if grown > 0 {
+                    self.retry_unpublished(region);
+                }
             }
         } else if wanted < now {
             if owner.is_some() {
@@ -3904,6 +4010,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
             final(self).groups == old(self).groups,
             final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
             forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
@@ -3935,6 +4042,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
                 self.groups == old(self).groups,
                 self.owners.dom_spec() =~= old(self).owners.dom_spec(),
                 forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
@@ -3973,6 +4081,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
     {
         if self.groups.len() > 0 {
             let (client, group) = *self.groups.key_at(0);
@@ -4008,6 +4117,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
                 0 <= k <= words@.len(),
             decreases words@.len() - k,
         {
@@ -4074,7 +4184,7 @@ impl BufferPool {
             final(self).ghost_commit@ == old(self).ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
@@ -4154,7 +4264,7 @@ impl BufferPool {
                 self.ghost_commit@ == old(self).ghost_commit@,
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
                 self.owners == old(self).owners,
                 self.copies == old(self).copies,

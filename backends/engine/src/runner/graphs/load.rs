@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ops::moe::ExpertLoad;
-use platform::{Behind, DeviceAllocation, PinnedBuffer, Stream};
+use platform::private::{self, PrivateAllocation};
+use platform::{Behind, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -31,7 +32,7 @@ pub(super) struct Counters {
     /// Each routed layer's module path and its experts, in the order of the runs.
     layers: Vec<(String, usize)>,
     /// The counters on the device, `Σ experts` I64.
-    device: Arc<DeviceAllocation>,
+    device: PrivateAllocation,
     /// Where a read copies them.
     host: Arc<PinnedBuffer>,
     /// The read's copy issued that no take has consumed yet, behind its point.
@@ -71,7 +72,7 @@ impl Counters {
         let total: usize = layers.iter().map(|(_, experts)| experts).sum();
         let bytes = total * COUNTER;
 
-        let device = Arc::new(DeviceAllocation::linear(stream.device(), bytes)?);
+        let device = private::allocate(stream.device(), bytes)?;
         // The stream orders the fill before every forward that adds into the counters.
         drop(platform::fill_u8(&device.lease(), 0, stream)?);
         let host = Arc::new(PinnedBuffer::new(stream.device(), bytes)?);

@@ -192,6 +192,7 @@ message Request {
     SpansQuery spans = 16;
     CopySource copy_source = 17;
     Describe describe = 18;
+    ExpirePending expire_pending = 19;
   }
 }
 
@@ -216,6 +217,7 @@ message Reply {
     NodeSpans spans = 17;
     SourceCopied source_copied = 18;
     Described described = 20;
+    PendingExpired pending_expired = 21;
   }
   // The node the request went to was lost before it replied: whether it acted
   // on the request is unknown, and `error` says why.
@@ -479,6 +481,19 @@ message ThrottleTransfers {
 
 message TransfersThrottled {}
 
+// Expire all pending queued reclaim requests of `(deployment, epoch)` at this
+// node's Storage Server (`Request::ExpirePending`), lifting any active reclaim
+// bounds on serving engines when an update is rolled back or abandoned.
+message ExpirePending {
+  string host = 1;
+  string deployment = 2;
+  uint64 epoch = 3;
+}
+
+message PendingExpired {
+  uint64 expired = 1;
+}
+
 // Have the deployment's Storage Server on a node serve with `storage` from
 // now on, as the deployment states its settings anew: a server that serves
 // takes the settings it reads when it acts at once, and is restarted in place
@@ -591,8 +606,8 @@ message Event {
 // with the report named beside it, and a phase of the daemon's update ends
 // only on those acknowledgements.
 message Command {
-  reserved 8;
-  reserved "serve";
+  reserved 8, 10;
+  reserved "serve", "room";
   oneof kind {
     // Make the next generation ready beside the serving one: verify its kernels
     // in the engine's resident shadow sandbox, resolve and load the modules,
@@ -634,10 +649,6 @@ message Command {
     // and has its schedulers grow their regions into them. Responded by
     // nothing; a target promoted with `grow` takes each one as it comes.
     Grow grow = 9;
-    // The response to the target's `RoomWanted` of the same `id`: the serving
-    // engines made the room, or `refused` states why they could not, and the
-    // update is abandoned.
-    Room room = 10;
     // The responses to a package's outbound connection asks of the same `id`
     // (`Dial`, `Send`, `Receive`, `Hangup`), each sent on a link whose agreed
     // version is `proto::CONNECTIONS` or later.
@@ -745,13 +756,6 @@ message Pause {
 }
 
 message Grow {}
-
-message Room {
-  // The `RoomWanted` this responds.
-  uint64 id = 1;
-  // Why the room could not be made; empty when it was.
-  string refused = 2;
-}
 
 // Dial `address`, an entry of the deployment's `server_config.egress`
 // (`<host>:<port>` or `unix:<path>`), waiting at most `timeout_ms` for the
@@ -869,6 +873,8 @@ message Unlistened {
 // What an engine tells its daemon, unasked: the acknowledgement of a command,
 // the lifecycle state it reached, or a failure it observed.
 message Report {
+  reserved 15;
+  reserved "room_wanted";
   oneof kind {
     // `Prepare` succeeded: generation `generation` is ready for the switch.
     Prepared prepared = 1;
@@ -914,8 +920,6 @@ message Report {
     // the scheduler node's main process. The daemon sends `Grow` to the
     // scheduler node of each target engine with ranks on that host.
     Shrunk shrunk = 14;
-    // A target's start lacks room in its GPUs' quotas and waits for `Room`.
-    RoomWanted room_wanted = 15;
     // A package's outbound connection asks (`hlse::base::connect`,
     // `connection_write`, `connection_read`, `connection_close`), which the
     // leader daemon carries out over its connections (`server_config.egress`)
@@ -1024,22 +1028,6 @@ message Parked {
   // with its predecessor's and did not refuse it (a refusal fails the start).
   // Stated by the target's scheduler node; empty from a peer.
   repeated string uncompared = 5;
-}
-
-// A target's start lacks room in its GPUs' quotas: for each GPU, the bytes
-// the quota must hold beside everything it reserves for the start to go on.
-// The start waits for the `Room` of the same `id`.
-message RoomWanted {
-  // Numbers the asks of one engine, which its `Room` responds name.
-  uint64 id = 1;
-  repeated GpuRoom devices = 2;
-}
-
-// The room one GPU's quota must hold.
-message GpuRoom {
-  // The GPU's identity (its UUID's 16 bytes).
-  bytes gpu = 1;
-  uint64 bytes = 2;
 }
 
 // A serving engine's readiness.

@@ -32,11 +32,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Segments};
+use storage::runtime::{
+    Completion, GroupId, HostAttachment, Open, Opened, Request, RequestId, Segments,
+};
 
 use crate::batch::{Batch, BatchOutput, Capacity, ErrorCode};
 use crate::memory::pool::info::{CacheTable, SegmentReach};
-use crate::memory::room::{DeviceRoom, ProcessUse, Room, UpdateRoom, WeightsUpdated};
+use crate::memory::room::{Room, WeightsUpdated};
 use crate::worker::capture::Key;
 
 /// Engine-to-worker request envelope.
@@ -223,6 +225,14 @@ pub enum DataOperation {
         region: u8,
         to: Option<u32>,
     },
+    /// Zero-copy imports existing shared predecessor segments of device region `region` up to
+    /// segment `to` on the ranks of `groups` without allocating or zeroing. Responds to each such
+    /// rank's segment table of the region.
+    ImportSegments {
+        groups: Vec<GroupId>,
+        region: u8,
+        to: u32,
+    },
     /// Responds to the segment table of device region `region` of every rank of `groups`.
     SegmentTables { groups: Vec<GroupId>, region: u8 },
     /// Responds to where each rank of `groups` (of every group for `None`) keeps its part of its
@@ -237,10 +247,6 @@ pub enum DataOperation {
     /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
     DeviceRooms { groups: Vec<GroupId>, region: u8 },
-    /// Responds to the room each GPU of the ranks that hold `regions` (each region's worker groups
-    /// and number) must hold for the process's warm process beside its own segments past each
-    /// region's first (`WeightBinding::warm_rooms`).
-    WarmRooms { regions: Vec<(Vec<GroupId>, u8)> },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -249,12 +255,6 @@ pub enum DataOperation {
     RestoreGraphs,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
-    /// Responds what the peer's process holds on each GPU of its ranks beside what its
-    /// `StorageTag::Process` reservation charges there (`WeightBinding::process_use`).
-    ProcessUse,
-    /// Reserves, on each GPU of the peer's ranks that `processes` names by its identity, the bytes
-    /// it states as the process's `StorageTag::Process` (`WeightBinding::charge_process`).
-    ChargeProcess { processes: BTreeMap<[u8; 16], u64> },
     /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
     InstantiateGraphs,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
@@ -272,23 +272,15 @@ pub enum DataOperation {
     /// Reclaims evicted GPU module images and retired page-locked buffers on the peer and flushes
     /// deferred CUDA frees; invoked only while the scheduler node holds a quiescent batch boundary.
     Reclaim,
-    /// Responds what a generation update that replaces `operators` asks of every rank's device
-    /// of the peer (`crate::process::binding::UpdateRoom`), its runners measured under
-    /// `options`, the generation's graph options where they differ from the serving ones.
-    UpdateRoom {
-        options: Option<proto::config::GraphOptions>,
-    },
     /// Responds to the bytes the part of each GPU's quota limit of the peer that its KV cache may
     /// fill falls by under `fractions`, every rank's share of its GPU by the rank's number
     /// (`WeightBinding::lowered_limits`).
     LoweredLimits {
         fractions: std::collections::BTreeMap<u32, f64>,
     },
-    /// Takes `fractions` as every rank's share of its GPU and `lent` as the fraction an epoch
-    /// update lends the quota beside it (`WeightBinding::set_fractions`).
+    /// Takes `fractions` as every rank's share of its GPU (`WeightBinding::set_fractions`).
     SetFractions {
         fractions: std::collections::BTreeMap<u32, f64>,
-        lent: f64,
     },
     /// Starts the member of the scheduler node's shadow sandbox `0.instance` on the peer's host,
     /// after ending the one it held (`crate::process::shadow::ShadowMember::start`).
@@ -296,6 +288,15 @@ pub enum DataOperation {
     /// Ends the member of the scheduler node's shadow sandbox `instance` on the peer's host, when
     /// the peer holds it (`crate::process::shadow::ShadowMember::end`).
     EndShadowMember { instance: u64 },
+    /// Attaches temporary switch-time host regions on a peer's Storage Server and maps each local
+    /// rank's parts (`WeightBinding::attach_temporary_host_parts`).
+    AttachHost {
+        attachments: Vec<HostAttachment>,
+        entries: Vec<(u8, String, u64, u8)>,
+    },
+    /// Detaches temporary switch-time host regions from a peer's ranks and Storage Server
+    /// (`WeightBinding::detach_temporary_host_parts`).
+    DetachHost { names: Vec<String> },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
@@ -396,7 +397,7 @@ pub(crate) struct AdapterReport {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
-    /// `RestoreGraphs`, `ReserveServing`, `ChargeProcess`, `LoadModules`, `Reclaim`,
+    /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`,
     /// `StartShadowMember`, `EndShadowMember`).
     Unit,
     /// Boolean reply (`AwaitModules`).
@@ -412,12 +413,6 @@ pub(crate) enum OperatedReply {
     Reach(Option<SegmentReach>),
     /// Per-rank GPU UUID, room, and unit bytes (`DeviceRooms`).
     DeviceRooms(Vec<([u8; 16], Room, u64)>),
-    /// Per-GPU required room for warm startup (`WarmRooms`).
-    WarmRooms(Vec<DeviceRoom>),
-    /// Per-rank generation update room measurements (`UpdateRoom`).
-    UpdateRooms(Vec<UpdateRoom>),
-    /// Per-GPU process measurement beside its reservation (`ProcessUse`).
-    ProcessUse(Vec<ProcessUse>),
     /// Per-GPU quota limit reduction in bytes (`LoweredLimits`).
     LoweredLimits(BTreeMap<[u8; 16], u64>),
     /// Per-rank expert commit reports (`CommitExperts`).
@@ -439,9 +434,6 @@ impl OperatedReply {
             Self::Places(_) => "places",
             Self::Reach(_) => "reach",
             Self::DeviceRooms(_) => "device_rooms",
-            Self::WarmRooms(_) => "warm_rooms",
-            Self::UpdateRooms(_) => "update_rooms",
-            Self::ProcessUse(_) => "process_use",
             Self::LoweredLimits(_) => "lowered_limits",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
@@ -867,6 +859,11 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 5,
                 to: None,
+            },
+            DataOperation::ImportSegments {
+                groups: groups.clone(),
+                region: 5,
+                to: 4,
             },
             DataOperation::SegmentTables {
                 groups: groups.clone(),

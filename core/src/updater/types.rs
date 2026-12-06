@@ -298,10 +298,6 @@ pub enum EngineReport {
     Shrunk {
         host: String,
     },
-    RoomWanted {
-        id: u64,
-        devices: Vec<([u8; 16], u64)>,
-    },
     Fault(Failure),
 }
 
@@ -367,10 +363,6 @@ pub enum EngineCommand {
     /// The engine grows into what an update's release freed; `update` names that update.
     Grow {
         update: u64,
-    },
-    Room {
-        id: u64,
-        refused: String,
     },
 }
 
@@ -523,23 +515,6 @@ pub struct Program {
     pub(super) restore: bool,
 }
 
-/// Decide the room engine `launch` on `host`, started or prepared by update `update`, asked for
-/// in its GPUs' quotas with ask `id`, naming each GPU's identity and the bytes its quota must
-/// hold: the leader makes a recovery's from the closed epochs it retained and refuses every other,
-/// since no serving engine gives back its KV cache for an update. Only [`Updater`] constructs
-/// one; its result is [`Room::made`] or [`Room::refused`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-#[derive(Debug, PartialEq, Eq)]
-#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
-pub struct Room {
-    pub(super) ticket: Ticket,
-    pub(super) update: u64,
-    pub(super) host: String,
-    pub(super) launch: u64,
-    pub(super) id: u64,
-    pub(super) devices: Vec<([u8; 16], u64)>,
-}
-
 /// The effect a [`Done`] reports the end of, as the output it consumed named it.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
@@ -548,7 +523,7 @@ pub enum Effect {
     Spawn { index: usize, host: String, launch: u64 },
     /// A command that did not reach its engine; `update` names the update of a generation
     /// command (prepare, switch, commit, rollback), `None` for a command of no update's
-    /// generation (promote, drain, grow, room).
+    /// generation (promote, drain, grow).
     Command { host: String, launch: u64, update: Option<u64> },
     Stop { launch: u64 },
     Claim { host: String, epoch: u64 },
@@ -556,7 +531,6 @@ pub enum Effect {
     KeepWeights { host: String, epoch: u64 },
     Relaunch { launch: u64 },
     Revoke { launch: u64 },
-    Room { update: u64, host: String, launch: u64, id: u64 },
     Program { launch: u64, restore: bool },
     Restart { replica: u64 },
 }
@@ -705,7 +679,7 @@ pub struct UpdateSnapshot {
 
 /// Every action [`Updater`] asks its backend to perform. Each effect on the deployment is a type
 /// only the updater constructs ([`Spawn`], [`Command`], [`Stop`], [`Claim`], [`Publish`],
-/// [`KeepWeights`], [`Relaunch`], [`Room`], [`CopySource`], [`Program`], [`Restart`]); the rest
+/// [`KeepWeights`], [`Relaunch`], [`CopySource`], [`Program`], [`Restart`]); the rest
 /// are records and notices the backend keeps.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
@@ -745,7 +719,6 @@ pub enum Output {
     KeepWeights(KeepWeights),
     Relaunch(Relaunch),
     Revoke(Revoke),
-    AskRoom(Room),
     Program(Program),
     Restart(Restart),
     /// Notify that update `update` entered `stage`.
@@ -1435,7 +1408,9 @@ impl Updater {
                 kind: "programs",
                 pending: effects
                     .iter()
-                    .map(|(ticket, index, restore)| pending(*ticket, model_index(*index), *restore, 0))
+                    .map(|(ticket, index, restore)| {
+                        pending(*ticket, model_index(*index), *restore, 0)
+                    })
                     .collect(),
                 ..empty
             },
@@ -1473,4 +1448,3 @@ impl Updater {
         })
     }
 }
-

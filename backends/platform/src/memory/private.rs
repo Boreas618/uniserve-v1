@@ -176,6 +176,10 @@ struct DeviceEntry {
     /// Exact physical bytes mapped via `PrivateRegion` and `PrivateReservation(Counted)` that
     /// NVML attributes to this process and `created_bytes` does not count.
     nvml_counted_bytes: AtomicU64,
+    /// Last exact settled `StorageTag::Process` total on this device (updated inside
+    /// `MeasuredWindow` settlement so worker, capture, and retarget threads share one
+    /// authoritative figure).
+    process_bytes: AtomicU64,
     /// Serializes cumulative private VMM budget updates and holds the registered
     /// [`StorageAccounting`] backend for `device`.
     accounting: Mutex<AccountingState>,
@@ -188,6 +192,7 @@ impl DeviceEntry {
         Self {
             active_windows: AtomicUsize::new(0),
             nvml_counted_bytes: AtomicU64::new(0),
+            process_bytes: AtomicU64::new(0),
             accounting: Mutex::new(AccountingState {
                 total_bytes: 0,
                 token: 0,
@@ -259,6 +264,47 @@ pub fn register(device: DeviceId, backend: Arc<dyn StorageAccounting>) -> Result
     Ok(AccountingGuard { device, token })
 }
 
+/// Registers `device`'s [`StorageAccounting`] backend only if no backend is currently active on
+/// `device` in this process.
+///
+/// When multiple ranks of one engine process share a GPU, only the first rank installs accounting
+/// and owns [`StorageTag::Private`] / [`StorageTag::Process`] reporting for that GPU; subsequent
+/// ranks receive `Ok(None)` without opening redundant Storage Server connections or overwriting
+/// active accounting.
+pub fn register_if_unregistered<F>(
+    device: DeviceId,
+    make_backend: F,
+) -> Result<Option<AccountingGuard>>
+where
+    F: FnOnce() -> Result<Arc<dyn StorageAccounting>>,
+{
+    let entry = entry_for(device);
+    let mut state = lock(&entry.accounting);
+    if state.backend.is_some() {
+        return Ok(None);
+    }
+    let backend = make_backend()?;
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if state.total_bytes > 0 {
+        backend.charge(device, state.total_bytes)?;
+    }
+    state.token = token;
+    state.backend = Some(backend);
+    Ok(Some(AccountingGuard { device, token }))
+}
+
+/// Requests reclaiming at least `bytes` on `device` via its registered [`StorageAccounting`]
+/// backend.
+///
+/// Returns `Ok(false)` when no backend is registered or all reclaim targets are exhausted.
+pub fn request_reclaim(device: DeviceId, bytes: u64) -> Result<bool> {
+    let backend = lock(&entry_for(device).accounting).backend.clone();
+    match backend {
+        Some(backend) => backend.reclaim(device, bytes),
+        None => Ok(false),
+    }
+}
+
 /// Acquires the process-local exclusive device window lock for `device` (without contacting the
 /// Storage Server). Used around local `cuMemCreate` calls so they never race an active
 /// [`MeasuredWindow`] on the same device.
@@ -301,8 +347,21 @@ pub fn reserved_bytes(device: DeviceId) -> u64 {
     lock(&entry_for(device).accounting).total_bytes
 }
 
-/// RAII reservation of `bytes` in `device`'s cumulative private budget (`StorageTag::Private` or
-/// `StorageTag::Sanitizer`).
+/// Last settled [`StorageTag::Process`] total tracked for `device`.
+pub fn process_bytes(device: DeviceId) -> u64 {
+    entry_for(device).process_bytes.load(Ordering::Acquire)
+}
+
+/// Updates the tracked [`StorageTag::Process`] total for `device` (called when settling an exact
+/// NVML measurement across the process).
+pub fn set_process_bytes(device: DeviceId, bytes: u64) {
+    entry_for(device)
+        .process_bytes
+        .store(bytes, Ordering::Release);
+}
+
+/// RAII reservation of `bytes` in `device`'s cumulative private budget ([`StorageTag::Private`] or
+/// [`StorageTag::Sanitizer`]).
 ///
 /// Created via [`reserve`] **before** calling `cuMemCreate`, activated via
 /// [`Self::mark_nvml_live`] once physical pages are created, and dropped **after** `cuMemRelease`
@@ -701,6 +760,9 @@ impl MeasuredWindow {
             _ => 0,
         };
         let new_bytes = self.prior_bytes.saturating_add_signed(delta);
+        if self.tag == StorageTag::Process {
+            set_process_bytes(self.device, new_bytes);
+        }
         self.settled = true;
         let result = if let Some(ref backend) = self.backend {
             backend.end_window(self.device, self.tag, new_bytes)
@@ -715,6 +777,9 @@ impl MeasuredWindow {
     /// exits the window cleanly.
     pub fn settle_total(mut self, total_bytes: u64) -> Result<()> {
         let _ = crate::reclaim::flush();
+        if self.tag == StorageTag::Process {
+            set_process_bytes(self.device, total_bytes);
+        }
         self.settled = true;
         let result = if let Some(ref backend) = self.backend {
             backend.end_window(self.device, self.tag, total_bytes)
@@ -749,11 +814,71 @@ impl Drop for MeasuredWindow {
             }
             _ => self.prior_bytes,
         };
+        if self.tag == StorageTag::Process {
+            set_process_bytes(self.device, adjusted);
+        }
         if let Some(ref backend) = self.backend {
             let _ = backend.end_window(self.device, self.tag, adjusted);
         }
         self.finish_local();
     }
+}
+
+/// Samples current driver-attributed bytes on `device` inside an exclusive [`MeasuredWindow`] and
+/// settles `tag` (and `process_bytes(device)` when `tag == StorageTag::Process`) to that exact
+/// baseline.
+///
+/// Called immediately after registering a device's accounting backend when a primary context may
+/// already have been retained before registration (e.g., startup context preload), so subsequent
+/// delta measurements (`Communicator::init_nccl`, module loads, graph instantiation) add onto the
+/// true live driver baseline rather than zero.
+pub fn settle_initial_driver_bytes(device: DeviceId, tag: StorageTag) -> Result<u64> {
+    let window = MeasuredWindow::enter(device, tag, 0)?;
+    let initial = sample_driver_bytes(device)?.unwrap_or(0);
+    window.settle_total(initial)?;
+    Ok(initial)
+}
+
+/// Runs `op` inside `device`'s exclusive [`MeasuredWindow`] for [`StorageTag::Process`], settling
+/// the exact measured NVML delta into the device's shared `process_bytes` total and retrying on
+/// CUDA OOM with doubling reclaim requests. Returns `(output, positive_measured_delta_bytes)`.
+pub fn measure_process_with_oom_retry<T, F>(
+    device: DeviceId,
+    initial_reclaim_bytes: u64,
+    mut op: F,
+) -> Result<(T, u64)>
+where
+    F: FnMut() -> Result<T>,
+{
+    let mut reclaim_bytes = initial_reclaim_bytes.max(1);
+    for attempt in 0..MAX_OOM_ATTEMPTS {
+        let prior = process_bytes(device);
+        let window = MeasuredWindow::enter(device, StorageTag::Process, prior)?;
+        match op() {
+            Ok(value) => {
+                let (_settled, delta) = window.settle()?;
+                let added = u64::try_from(delta).unwrap_or(0);
+                return Ok((value, added));
+            }
+            Err(err) if err.is_out_of_memory() && attempt + 1 < MAX_OOM_ATTEMPTS => {
+                drop(window);
+                let backend = lock(&entry_for(device).accounting).backend.clone();
+                let Some(backend) = backend else {
+                    return Err(err);
+                };
+                if !backend.reclaim(device, reclaim_bytes)? {
+                    return Err(err);
+                }
+                let _ = crate::reclaim::flush();
+                reclaim_bytes = reclaim_bytes.saturating_mul(2);
+            }
+            Err(err) => {
+                drop(window);
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("MAX_OOM_ATTEMPTS > 0")
 }
 
 /// Runs `op` inside a per-GPU [`MeasuredWindow`], settling the exact measured delta on success

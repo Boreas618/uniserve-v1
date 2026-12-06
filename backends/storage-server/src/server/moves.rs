@@ -90,6 +90,80 @@ impl Server {
         epoch: u64,
         to_host: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
+        self.begin_move_inner((id, request), deployment, epoch, to_host, None)
+    }
+
+    /// Inner implementation of [`Self::begin_move`]. When resolving a FIFO head
+    /// [`RestoreWaiter`](super::reclaim::RestoreWaiter) entry on `dequeued_from`, that GPU's own
+    /// head entry is not treated as a blocking queue ahead of itself.
+    pub(super) fn begin_move_inner(
+        &mut self,
+        (id, request): (ClientId, u64),
+        deployment: &str,
+        epoch: u64,
+        to_host: bool,
+        dequeued_from: Option<hlse_core::device_storage::LocationId>,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        // When restoring host-offloaded weights back to GPUs (`!to_host`), compute each target
+        // GPU's exact hardware-granularity-aligned demand first and reclaim older epochs' KV cache
+        // through `ReclaimQueue` rather than refusing immediately on `QuotaExceeded`/`DeviceExceeded`.
+        if !to_host && let Some(dep_id) = self.names.find_deployment(deployment) {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut per_gpu_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64> =
+                BTreeMap::new();
+            for ((_, loc), tensor) in self.ledger.list_tensors() {
+                if *loc < super::ledger::GPUS {
+                    continue;
+                }
+                if !tensor
+                    .retainers
+                    .iter()
+                    .any(|&(d, _, ep)| d == dep_id && ep == epoch)
+                {
+                    continue;
+                }
+                if !seen.insert(tensor.storage) {
+                    continue;
+                }
+                if let Some(storage) = self.ledger.storage(tensor.storage)
+                    && let Some(origin) = storage.origin
+                    && origin < super::ledger::GPUS
+                {
+                    let gran = self
+                        .names
+                        .gpu(origin)
+                        .map_or(1, |gpu| self.gpu_granularity(gpu));
+                    let aligned = storage.size.max(1).next_multiple_of(gran);
+                    let entry = per_gpu_bytes.entry(origin).or_insert(0);
+                    *entry = entry.saturating_add(aligned);
+                }
+            }
+            let owner = hlse_core::device_storage::WindowOwner::Proc(id);
+            let caller_dep_epoch = Some((dep_id, epoch));
+            for (&loc, &needed_bytes) in &per_gpu_bytes {
+                let shortfall =
+                    self.compute_shortfall(caller_dep_epoch, loc, needed_bytes, true, None);
+                let must_queue = Some(loc) != dequeued_from && self.must_queue_on(loc, owner);
+                if (shortfall > 0 || must_queue)
+                    && Some(loc) != dequeued_from
+                    && let Some(held) = self.try_enqueue_admission(
+                        (id, request),
+                        owner,
+                        caller_dep_epoch,
+                        loc,
+                        (needed_bytes, true),
+                        Box::new(super::reclaim::RestoreWaiter {
+                            location: loc,
+                            deployment: deployment.to_owned(),
+                            epoch,
+                            needed_bytes,
+                        }),
+                    )
+                {
+                    return Ok(held);
+                }
+            }
+        }
         let tag = self.moves.next;
         self.moves.next += 1;
         let input = if to_host {

@@ -769,11 +769,6 @@ LEMMA SpawnAskR ==
   PROVE  WorldR(SpawnAsk(w, launch), b) /\ U(SpawnAsk(w, launch)) = U(w) /\ SpawnAsk(w, launch).d.active = w.d.active
   BY AskR DEF SpawnAsk, GenCmd
 
-LEMMA RefuseRoomR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, NEW r
-  PROVE  WorldR(RefuseRoom(w, launch, r), b) /\ RefuseRoom(w, launch, r).d = w.d
-  BY SendR DEF RefuseRoom, GenCmd
-
 
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
@@ -3602,10 +3597,7 @@ LEMMA GenerationReportR ==
              v == [u.nodes EXCEPT ![i].gen = r.g]
   <1>0. Hazards = {}
     BY Assumptions DEF Design
-  \* An engine's ask for room is asked of the leader, no generation command, or refused.
-  <1>r. CASE r.k = "room_wanted"
-    BY <1>r, AskR, RefuseRoomR DEF GenerationReport, GenCmd
-  <1>a. CASE r.k # "room_wanted" /\ (u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n))
+  <1>a. CASE u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n)
     BY <1>0, <1>a DEF GenerationReport
   \* Past that case, a report of the update's own commands names the update.
   <1>c. r.k = "rolled_back" /\ ~(r.k \in UpdateReports /\ r.n # u.n) => r.n = u.n
@@ -3669,15 +3661,15 @@ LEMMA GenerationReportR ==
     <2> QED
       BY <2>1, FailsOnR, AbandonR DEF U
   \* Past that case, a report of a preparation or rollback names the update.
-  <1>8. CASE r.k # "room_wanted" /\ ~(u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n))
+  <1>8. CASE ~(u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n))
     <2>1. r.k \in {"prepared", "rolled_back"} => r.n = u.n
       BY <1>8 DEF UpdateReports
-    <2>2. ~u.program.on /\ r.k # "room_wanted"
+    <2>2. ~u.program.on
       BY <1>8
     <2> QED
       BY <1>0, <2>1, <2>2, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF GenerationReport
   <1> QED
-    BY <1>r, <1>a, <1>8
+    BY <1>a, <1>8
 
 LEMMA TargetReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW j, NEW r, U(w).form = "epoch"
@@ -3735,11 +3727,9 @@ LEMMA TargetReportR ==
       BY DEF UFields
     <2> QED
       BY <2>1, FailsOnR, RollBackR DEF GenOn, GenForm, U
-  <1>10. \A m : m.k = "ask_room" => WorldR(Ask(w, m), b)
-    BY AskR
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, <1>8a, <1>9, <1>10, RefuseRoomR, AbandonR DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, <1>8a, <1>9, AbandonR DEF TargetReport, t, v
 
 LEMMA PreviousReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW i, NEW r, U(w).form = "epoch"
@@ -3814,7 +3804,7 @@ LEMMA ReportArrivedR ==
     BY DEF NodeOf
   <1> HIDE DEF at
   <1> QED
-    BY <1>3, <1>4, <1>5, RefuseRoomR DEF ReportArrived, at
+    BY <1>3, <1>4, <1>5 DEF ReportArrived, at
 
 LEMMA HelloR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW host, NEW launch, NEW build
@@ -4135,44 +4125,10 @@ LEMMA EventsR ==
   <1> QED
     BY <1>3 DEF Events
 
-LEMMA RecoveryRoomR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW e
-  PROVE  WorldR(RecoveryRoom(w, e), b)
-  BY AskR, RefuseRoomR DEF RecoveryRoom, GenCmd
-
 LEMMA AdvanceUpdaterR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW es, EventsOK(es), \A j \in 1..Len(es) : EvFact(es[j], b)
   PROVE  WorldR(AdvanceUpdater(w, es), b)
-  <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
-             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
-  <1>1. IsSeq(es)
-    BY DEF EventsOK
-  <1>2. \A acc : \A j \in 1..Len(es) : WorldR(acc, b) => WorldR(Op(acc, es[j]), b)
-    BY RefuseRoomR
-  \* The folds' invariant as a predicate of one argument, opaque to the instantiation of `FoldInv`.
-  <1> DEFINE FoldP(x) == WorldR(x, b)
-  <1>3. WorldR(Fold(es, w, Op), b)
-    <2>1. FoldP(w) /\ \A acc : \A j \in 1..Len(es) : FoldP(acc) => FoldP(Op(acc, es[j]))
-      BY <1>2 DEF FoldP
-    <2> HIDE DEF Op, FoldP
-    <2>2. FoldP(Fold(es, w, Op))
-      BY ONLY <1>1, <2>1, FoldInv, IsaM("blast")
-    <2> QED
-      BY <2>2 DEF FoldP
-  <1>2a. \A acc : \A j \in 1..Len(es) : WorldR(acc, b) => WorldR(RecoveryOp(acc, es[j]), b)
-    BY RecoveryRoomR
-  <1>3a. WorldR(Fold(es, w, RecoveryOp), b)
-    <2>1. FoldP(w) /\ \A acc : \A j \in 1..Len(es) : FoldP(acc) => FoldP(RecoveryOp(acc, es[j]))
-      BY <1>2a DEF FoldP
-    <2> HIDE DEF RecoveryOp, FoldP
-    <2>2. FoldP(Fold(es, w, RecoveryOp))
-      BY ONLY <1>1, <2>1, FoldInv, IsaM("blast")
-    <2> QED
-      BY <2>2 DEF FoldP
-  <1>4. WorldR(Settle(Progress(ResolveStops(Events(w, es), 0))), b)
-    BY EventsR, ResolveStopsR, ProgressR, SettleR
-  <1> QED
-    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
+  BY EventsR, ResolveStopsR, ProgressR, SettleR DEF AdvanceUpdater
 
 LEMMA ClaimPreparedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase \in {"preparing", "abandoned"}
@@ -5015,24 +4971,6 @@ LEMMA RelaunchedR ==
   <1> QED
     BY <1>t, <1>a, <1>b
 
-LEMMA RoomMadeR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW e, NEW outcome
-  PROVE  WorldR(RoomMade(w, e, outcome), b)
-  <1> DEFINE w1 == Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> ~(outcome.k = "done")])
-  \* The answer to a target's ask is no generation command; the update keeps preparing.
-  <1>1. WorldR(w1, b) /\ w1.d = w.d /\ U(w1) = U(w)
-    BY SendR, USameD
-  <1>2. U(w).phase = "preparing" => WorldR(Abandon(w1), b)
-    BY <1>1, AbandonR
-  <1> HIDE DEF w1
-  <1> QED
-    BY <1>1, <1>2, SettleR DEF RoomMade, w1
-
-LEMMA RecoveryRoomMadeR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW e, NEW outcome
-  PROVE  WorldR(RecoveryRoomMade(w, e, outcome), b)
-  BY SendR DEF RecoveryRoomMade, GenCmd
-
 LEMMA RevocationDoneR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, NEW outcome, outcome.k = "done" => Dead(launch)
   PROVE  WorldR(RevocationDone(w, launch, outcome), b)
@@ -5092,8 +5030,8 @@ LEMMA HandleDoneR ==
   <1>6. WorldR(Reply(w0, t, e, o), b)
     BY <1>1, ReplyR
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
-       RetentionKeptR, RetentionStoppedR, RoomMadeR, ProgramDoneR
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, RecoveryRestartDoneR, RecoveryPublishedR,
+       RetentionKeptR, RetentionStoppedR, ProgramDoneR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==

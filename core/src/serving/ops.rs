@@ -33,7 +33,8 @@ use crate::contexts::{
     spec_learned, spec_load, spec_move, spec_pick, spec_pick_enabled, spec_placed,
     spec_placed_count, spec_preempt, spec_ran_count, spec_reclaim, spec_replace,
     spec_replace_enabled, spec_reserve, spec_same_record, spec_short, spec_store, spec_stutter,
-    spec_tier_learned, spec_trim, spec_upper, spec_withdraw, spec_withdraw_enabled,
+    spec_tier_evict, spec_tier_learned, spec_trim, spec_upper, spec_withdraw,
+    spec_withdraw_enabled,
 };
 use crate::decision::{Candidates, Pick};
 use crate::requests::RequestRecord;
@@ -55,6 +56,10 @@ mod end;
 mod loss;
 mod migration;
 mod preemption;
+
+pub use preemption::{
+    cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+};
 
 // The parts' specification items and lemmas, which the other parts use; erased outside Verus.
 #[cfg(verus_keep_ghost)]
@@ -419,6 +424,9 @@ impl Serving {
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
             spec_same_answers(*old(self), *final(self)),
+            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==>
+                (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
+                    == old(self).entries@[s].unwrap().shortage_wait,
     {
         match self.take_entry(slot) {
             Some(mut e) => {
@@ -517,6 +525,30 @@ impl Serving {
         match self.take_entry(slot) {
             Some(mut e) => {
                 e.handoff = handoff;
+                if handoff.is_none() || matches!(handoff, Some(Handoff::Import)) {
+                    e.import_submitted = false;
+                    e.shortage_wait = false;
+                }
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+
+    /// Saves `pending` on the shortage-parked entry in `slot` for restoration on wake.
+    fn set_deferred_pending(&mut self, slot: usize, pending: u32)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.deferred_pending = pending;
                 self.put_entry(slot, Some(e));
             },
             None => {},
@@ -648,6 +680,7 @@ impl Machine for Serving {
             Input::Arrived(arrival) => self.arrive(arrival),
             Input::Listed(listed) => self.listed(listed),
             Input::Catalogued(catalogue) => self.catalogued(catalogue),
+            Input::ForgetTier { digests } => self.forget_tier(digests),
             Input::Lend { request } => self.lend(request),
             Input::Lent(lent) => self.lent(lent),
             Input::Imported(imported) => self.imported(imported),
@@ -674,6 +707,9 @@ impl Machine for Serving {
             Input::Stored(stored) => self.stored(stored),
             Input::Prefetch { group, digests } => self.prefetch(group, digests),
             Input::Loaded(loaded) => self.loaded(loaded),
+            Input::DeferShortage { request } => self.defer_shortage(request),
+            Input::WakeShortage { group } => self.wake_shortage(group),
+            Input::ImportSubmitted { request } => self.import_submitted(request),
         }
         // The pending answer launches once every reservation it keeps is placed, whichever
         // input made it so: the pool's placement of its last one, or the end of a request whose

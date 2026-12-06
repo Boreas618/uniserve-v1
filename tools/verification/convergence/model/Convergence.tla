@@ -15,8 +15,8 @@
 (* - Effects: every effect the updater asks for queues at the node that    *)
 (*   carries it out (copies, spawns, stops, claims, publications,          *)
 (*   retentions of weights, and the relaunches and restarts that start an  *)
-(*   engine there, by host, in the order asked) or at the leader (rooms    *)
-(*   and programs, and the revocation of a target whose stop ended         *)
+(*   engine there, by host, in the order asked) or at the leader          *)
+(*   (programs, and the revocation of a target whose stop ended           *)
 (*   without proof, once no replica routes to its epoch: its requests end  *)
 (*   and it serves nothing more); each performs the one at the head of its *)
 (*   queue, and its end queues to the daemon, which takes it as an input   *)
@@ -211,8 +211,8 @@ Init ==
 (* its engine, an effect at its executor, the routed epoch changes, and a *)
 (* retention's end is the leader's.                                       *)
 (***************************************************************************)
-CommandKinds == {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow", "room"}
-EffectKinds == {"copy", "spawn", "stop", "claim", "publish", "keep", "relaunch", "ask_room", "program", "restart",
+CommandKinds == {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow"}
+EffectKinds == {"copy", "spawn", "stop", "claim", "publish", "keep", "relaunch", "program", "restart",
                 "revoke"}
 
 \* The leader's service routes every request that names a host to that host's node, which acts on
@@ -462,8 +462,6 @@ EndsOf(m, env) ==
                    \cup (IF [k |-> "relaunch", launch |-> m.launch] \in Refusals
                          THEN {End(Unstarted(m.launch), env)} ELSE {})
               ELSE {End(Unstarted(m.launch), env)}
-         [] m.k = "ask_room" ->
-              IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "room", launch |-> m.launch] \in Refusals, "failed", env)
          [] m.k = "program" ->
               IF ~alive THEN IfEnd(TRUE, "failed", env)
               ELSE IfEnd(TRUE, "done", env)
@@ -485,7 +483,6 @@ EffectOf(m) ==
       [] m.k = "publish" -> [k |-> "publish", host |-> m.host, epoch |-> m.epoch]
       [] m.k = "keep" -> [k |-> "keep", host |-> m.host, epoch |-> m.epoch]
       [] m.k = "relaunch" -> [k |-> "relaunch", launch |-> m.launch]
-      [] m.k = "ask_room" -> [k |-> "room", update |-> m.update, host |-> m.host, launch |-> m.launch, id |-> m.id]
       [] m.k = "program" -> [k |-> "program", launch |-> m.launch, restore |-> m.restore]
       [] m.k = "restart" -> [k |-> "restart", replica |-> m.replica]
       [] m.k = "revoke" -> [k |-> "revoke", launch |-> m.launch]
@@ -501,7 +498,7 @@ Perform(x) ==
                    route, served, role, misread, late, rolled>>
 
 \* The update a command names when it is a generation command (prepare, switch, commit, rollback):
-\* its end names that update; 0 for a command of no update's generation (promote, drain, grow, room).
+\* its end names that update; 0 for a command of no update's generation (promote, drain, grow).
 GenCmdKinds == {"prepare", "switch", "commit", "rollback"}
 CmdUpdate(m) == IF m.k \in GenCmdKinds THEN m.n ELSE 0
 

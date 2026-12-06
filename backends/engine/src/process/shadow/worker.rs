@@ -48,10 +48,6 @@ use super::{
     write_frame,
 };
 
-/// What a rank's region holds beside a candidate's peak, so a candidate whose forwards allocate a
-/// little more computes in a region of the same size.
-const REGION_HEADROOM: usize = 32 * 1024 * 1024;
-
 /// One rank of the sandbox.
 struct ShadowRank {
     model_runner: ModelRunner,
@@ -81,6 +77,9 @@ struct ShadowRank {
     /// The baseline's outputs; `None` for a rank that computes no logits (a pipeline stage
     /// before the last, a dedicated expert rank).
     baseline: Option<SuiteOutputs>,
+    /// RAII guard keeping this shadow device's `StorageTag::Sanitizer` accounting backend and
+    /// exclusive measurement window registered while the rank lives.
+    _private: Option<Arc<platform::private::AccountingGuard>>,
 }
 
 /// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
@@ -186,7 +185,7 @@ fn remodel_rank(
     let (range, region) = match peak <= rank.region_bytes {
         true => (None, None),
         false => {
-            let bytes = (peak + REGION_HEADROOM).next_multiple_of(2 * 1024 * 1024);
+            let bytes = peak;
             let region = Storage::linear(rank.device, bytes).map_err(|error| {
                 Failure::poisoned(format!("allocating the candidate's region: {error}"))
             })?;
@@ -1343,6 +1342,7 @@ impl Session {
                 differences: false,
                 watch: progress.watch(rank_number),
                 baseline: None,
+                _private: rank.private,
             });
         }
 
@@ -1385,8 +1385,26 @@ impl Session {
         for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
             rank.baseline = baseline;
         }
+        self.settle_shadow_memory();
         let held = grant.held();
         Ok((began.elapsed().saturating_sub(held), held))
+    }
+
+    /// Re-measures and settles each shadow rank's exact driver-owned NVML bytes (e.g. cuBLASLt
+    /// handles/workspaces lazily created on the first forward) into `Item::Shadow`.
+    fn settle_shadow_memory(&self) {
+        for rank in &self.ranks {
+            if let Err(error) = platform::private::settle_initial_driver_bytes(
+                rank.device,
+                platform::private::StorageTag::Sanitizer,
+            ) {
+                tracing::debug!(
+                    device = %rank.device,
+                    %error,
+                    "settling shadow process NVML bytes after probe forward failed"
+                );
+            }
+        }
     }
 
     /// Verifies the candidate `generation` of graph options `stated` against the serving
@@ -1475,6 +1493,7 @@ impl Session {
             judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
         }
         let forward_ms = began.elapsed().as_millis() as u64;
+        self.settle_shadow_memory();
 
         // The probe rows' choices are the first suite's of the first rank that computes logits,
         // on whichever host it lies.

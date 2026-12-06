@@ -1518,6 +1518,115 @@ impl Serving {
             k += 1;
         }
     }
+
+    /// Whether planned row `p` has its reservation placed in `Contexts`.
+    pub(crate) open spec fn spec_row_placed(&self, p: Planned) -> bool {
+        0 <= p.row.slot < self.contexts.reqs@.len()
+            && self.contexts.reqs@[p.row.slot as int].steps@.len() > 0
+            && self.contexts.reqs@[p.row.slot as int].steps@.last().placed
+    }
+
+    /// Whether the open answer holds at least one placed row.
+    pub open(crate) spec fn spec_has_placed_open_row(&self) -> bool {
+        match self.pending {
+            Some(pending) => exists|i: int|
+                0 <= i < pending.1@.len() && self.spec_row_placed(#[trigger] pending.1@[i]),
+            None => false,
+        }
+    }
+
+    /// Whether the open answer holds at least one unplaced row.
+    pub open(crate) spec fn spec_has_unplaced_open_row(&self) -> bool {
+        match self.pending {
+            Some(pending) => exists|i: int|
+                0 <= i < pending.1@.len() && !self.spec_row_placed(#[trigger] pending.1@[i]),
+            None => false,
+        }
+    }
+
+    /// Whether the open answer has at least one placed row and at least one unplaced row eligible
+    /// for [`Input::Defer`] (`NoZeroPlacedBusySpin`).
+    pub fn has_deferrable_withheld(&self) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res == (self.spec_has_placed_open_row() && self.spec_has_unplaced_open_row()),
+            !self.spec_has_placed_open_row() ==> !res,
+    {
+        let planned = match &self.pending {
+            Some((_, planned)) => planned,
+            None => return false,
+        };
+        let mut has_placed = false;
+        let mut has_unplaced = false;
+        let mut i: usize = 0;
+        while i < planned.len()
+            invariant
+                i <= planned@.len(),
+                has_placed <==> exists|k: int|
+                    0 <= k < i && self.spec_row_placed(#[trigger] planned@[k]),
+                has_unplaced <==> exists|k: int|
+                    0 <= k < i && !self.spec_row_placed(#[trigger] planned@[k]),
+            decreases planned@.len() - i,
+        {
+            let slot = planned[i].row.slot;
+            let placed = if slot < self.contexts.reqs.len() {
+                let steps = &self.contexts.reqs[slot].steps;
+                steps.len() > 0 && steps[steps.len() - 1].placed
+            } else {
+                false
+            };
+            if placed {
+                has_placed = true;
+                proof {
+                    assert(self.spec_row_placed(planned@[i as int]));
+                }
+            } else {
+                has_unplaced = true;
+                proof {
+                    assert(!self.spec_row_placed(planned@[i as int]));
+                }
+            }
+            i += 1;
+        }
+        has_placed && has_unplaced
+    }
+
+    /// Authoritative deadline (`asked_at + bound`) when withheld rows of the open answer are due
+    /// to be deferred (`Input::Defer`). Returns `None` when paused, when no timestamp was recorded,
+    /// or when zero rows of the open answer are placed (`NoZeroPlacedBusySpin`), preventing a
+    /// scheduler busy-spin on `Some(now)`.
+    pub fn withheld_due_at(
+        &self,
+        paused: bool,
+        asked_at: Option<u64>,
+        bound: u64,
+    ) -> (due: Option<u64>)
+        requires
+            self.wf(),
+        ensures
+            paused ==> due is None,
+            asked_at is None ==> due is None,
+            !self.spec_has_placed_open_row() ==> due is None,
+            due is Some ==> (self.spec_has_placed_open_row() && self.spec_has_unplaced_open_row()),
+    {
+        if paused {
+            return None;
+        }
+        let asked = match asked_at {
+            Some(ts) => ts,
+            None => return None,
+        };
+        if !self.has_deferrable_withheld() {
+            return None;
+        }
+        let due = if bound > u64::MAX - asked {
+            u64::MAX
+        } else {
+            asked + bound
+        };
+        Some(due)
+    }
 }
 
 } // verus!

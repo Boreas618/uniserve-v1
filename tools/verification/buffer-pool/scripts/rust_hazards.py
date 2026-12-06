@@ -222,6 +222,85 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="StaleCarriedAfterLease",
+            expected_prop="NoStaleCarryReuse",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="                            if (prev.0 != lessee.0 || prev.1 != lessee.1) && self.sessions_find(prev.0).is_some() {",
+                    new="                            if false && (prev.0 != lessee.0 || prev.1 != lessee.1) && self.sessions_find(prev.0).is_some() {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="UncappedSharedResizePastPeerMapped",
+            expected_prop="ActiveWriterCapExact",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="""            let eff_wanted = match peer_cap {
+                Some(cap) if cap < wanted => cap,
+                _ => wanted,
+            };""",
+                    new="""            let _ = peer_cap;
+            let eff_wanted = wanted;""",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="DeadlockedDrainedLenderCap",
+            expected_prop="DrainedLenderUnblocksSuccessor",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="""        if peer_epoch < caller_epoch
+            && self.session_has_lend(peer)
+            && !self.session_has_unlent_owner(peer)""",
+                    new="""        if false
+            && peer_epoch < caller_epoch
+            && self.session_has_lend(peer)
+            && !self.session_has_unlent_owner(peer)""",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="ReclaimBelowReach",
+            expected_prop="TailReclaimSafe",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/state.rs",
+                    old="""    if target_bytes >= running_reach_bytes {
+        target_bytes
+    } else {
+        running_reach_bytes
+    }""",
+                    new="""    let _ = running_reach_bytes;
+    target_bytes""",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="ReclaimRwBeforeRoUnpinned",
+            expected_prop="TailReclaimSafe",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/state.rs",
+                    old="""    let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
+    let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
+    if a0 != b0 {
+        !a0
+    } else if a.retained != b.retained {
+        a.retained""",
+                    new="""    let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
+    let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
+    if a0 != b0 {
+        !a0
+    } else if a.retained != b.retained {
+        !a.retained""",
+                ),
+            ),
+        ),
     ),
 )
 

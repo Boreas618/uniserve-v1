@@ -180,6 +180,13 @@ pub enum Output {
     /// break its invariants, and answers or ends of nothing it asked
     /// (`hlse_allocator_refusals_total`).
     Refused { queue: QueueId, count: u64 },
+    /// The active-writer peer cap on `region` for open session `client` rose or disappeared
+    /// (because a peer closed, finished lending every live owner, or granted segments).
+    RegionCapLifted {
+        client: ClientId,
+        region: u8,
+        cap_units: Option<u32>,
+    },
 }
 
 /// The abstraction of a [`BufferPool`] that its machine steps are stated over.

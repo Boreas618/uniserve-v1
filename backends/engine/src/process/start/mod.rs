@@ -76,14 +76,13 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
     Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved,
-    beside, bind, capacities, group_numbers, layout, lent, load_ranks, open_ranks, served, spawn,
+    beside, bind, capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn,
     standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
 use crate::executor::{Executor, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
-use crate::memory::room::RoomAsk;
 use crate::parallel::{Rendezvous, SERVING};
 use crate::process::binding::{Target as LoadTarget, WeightBinding};
 use crate::process::shadow::ShadowMember;
@@ -151,10 +150,10 @@ pub struct Engine {
     /// (`Parked.shares_regions`). `None` on a peer, which opens no session: its world's scheduler
     /// node states it.
     pub(crate) shares_regions: Option<bool>,
-    /// On the scheduler node of an epoch update's target, the lend it holds from its start until
-    /// its first grow after the commit (`epoch::Lend`), which the main process takes over once
-    /// the start ended. `None` for every other start, on a peer, and once taken.
-    pub(crate) lend: Option<epoch::Lend>,
+    /// On the scheduler node of an epoch update's target, the predecessor epoch whose retirement
+    /// triggers a catalogue relist (`Message::Relist`) so shared-region blocks published during
+    /// the predecessor's drain become visible. `None` for every other start and on a peer.
+    pub(crate) relist_predecessor: Arc<Mutex<Option<u64>>>,
     /// On the scheduler node of an epoch update's target, the transfer session it holds from its
     /// start until its predecessor's storage is retired (`epoch::Transfers`): a grow on the
     /// operations thread closes it then and clears it. `None` for every other start and on a
@@ -400,7 +399,7 @@ impl Engine {
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
             shares_regions: None,
-            lend: None,
+            relist_predecessor: Arc::new(Mutex::new(None)),
             transfers: Arc::new(Mutex::new(None)),
         })
     }
@@ -463,7 +462,7 @@ impl Engine {
             served: _,
             numerics: _,
             shares_regions: _,
-            lend: _,
+            relist_predecessor: _,
             transfers: _,
         } = self;
         let mut result: Result<()> = Ok(());
@@ -584,12 +583,6 @@ pub(crate) type Loading = (
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
 /// `meta`: nothing is allocated, no kernel is resolved, and the generation served holds none.
 ///
-/// Where a rank's start lacks room in its GPU's quota (a weight publication the quota refuses,
-/// its division's fewest bytes, its warm process) it asks `room`, which the leader decides
-/// (`crate::memory::room::RoomAsk`): a recovery's start is given the room from the closed epochs
-/// it retained, and an update's target, which starts beside the serving epoch in the device
-/// memory the update lent the quota, is refused, since no epoch gives back its cache for a start.
-///
 /// # Errors
 ///
 /// What the package, a rank's load or opening, the session, a warm-up, a scheduler or the
@@ -601,7 +594,6 @@ pub(crate) fn start(
     storage: &crate::memory::client::StorageLaunch,
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
-    room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
     // Every generation the start makes, from resolution on, keys its packages' kernels by the
     // kernel sources the launch records.
@@ -648,14 +640,25 @@ pub(crate) fn start(
     let model_runner = ModelRunner::of(launch, Some((&schedule.0, schedule.1.as_ref())))?;
 
     // Join preloaded contexts and keep them retained through `load_ranks` so each rank's
-    // communicator setup finds its device context already warm.
+    // communicator setup finds its device context already warm. On a full GPU (e.g., an epoch
+    // switch before `RequestReclaim` can run), defer OOM to `load_ranks` Step 1 where context
+    // retain runs inside a `MeasuredWindow` with OOM reclaim retry.
     let mut _preloaded_contexts = Vec::with_capacity(ctx_preload.len());
     for handle in ctx_preload {
-        let ctx = handle
+        match handle
             .join()
             .map_err(|_| anyhow::anyhow!("CUDA primary context preload panicked"))?
-            .context("preloading CUDA primary context")?;
-        _preloaded_contexts.push(ctx);
+        {
+            Ok(ctx) => _preloaded_contexts.push(ctx),
+            Err(err) if err.is_out_of_memory() => {
+                tracing::info!(
+                    %err,
+                    "CUDA primary context preload hit OOM before registration; deferring to \
+                     measured Step-1 retain with reclaim retry"
+                );
+            }
+            Err(err) => return Err(err).context("preloading CUDA primary context"),
+        }
     }
 
     // The built-in kernels as the base every generation resolves its calls in, keyed for the
@@ -714,7 +717,6 @@ pub(crate) fn start(
         Backing::Serving {
             storage,
             kernels: &resolve,
-            room: &room,
         }
     };
     let mut ranks = load_ranks(model_runner.ranks()?, backing, launch, meeting)?;
@@ -836,34 +838,20 @@ pub(crate) fn start(
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
     // Every start but a standby settles its memory now, before it reports `Parked`, so its
     // promotion admits at once: its graphs are instantiated before the KV cache takes the quota
-    // past its fewest segments, its warm processes are reserved, and the rest of the cache is
-    // created (`epoch::settle_warm`). An epoch update's target settles beside its serving
-    // predecessor, in the device memory the leader lent the quota for the update, and holds that
-    // lend until its first grow after the commit (`epoch::Lend`). A standby keeps what it maps of
-    // its predecessor and settles nothing.
+    // past its fewest segments, its warm processes are reserved, deferred shared predecessor
+    // segments are zero-copy imported, and the rest of the cache is created (`epoch::settle_warm`).
+    // A standby keeps what it maps of its predecessor and settles nothing.
     let arena = launch
         .engine_config
         .kv_cache
         .arena_bytes
         .map(NonZeroU64::get);
-    let lend = if standby(launch) {
-        None
+    if !standby(launch) {
+        epoch::settle_warm(&mut head, &binding, arena)?;
     } else {
-        let predecessor = beside(launch);
-        epoch::settle_warm(
-            &mut head,
-            &binding,
-            (room.as_ref(), predecessor.is_none()),
-            arena,
-        )?;
-        match predecessor {
-            Some(predecessor) if lent(launch) > 0.0 => Some(epoch::Lend {
-                predecessor,
-                fractions: super::reports::device_fractions(&launch.engine_config)?,
-            }),
-            _ => None,
-        }
-    };
+        epoch::sync_mapped_tables(&mut head, &binding)?;
+    }
+    let relist_predecessor = beside(launch);
 
     // The always-on counters, once the ranks are warm: every stream a runner computes on is
     // `device`, and every one the copies of a rank's blocks move on is `copy`. A graph's launch
@@ -933,7 +921,7 @@ pub(crate) fn start(
     engine.streams = Arc::new(streams);
     engine.head = Some(head);
     engine.shares_regions = shares_regions;
-    engine.lend = lend;
+    engine.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
     engine.transfers = Arc::new(Mutex::new(transfers));
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
@@ -1176,15 +1164,18 @@ fn start_peer(
         storage.clone(),
         first_rank,
     ));
+    let hosts = Arc::new(Mutex::new(hosts));
     let operate = operations::operator(
         (Arc::clone(&binding), workers.clone()),
-        (Arc::clone(&peer_modules), Arc::clone(&shadow_member)),
+        (
+            Arc::clone(&peer_modules),
+            Arc::clone(&shadow_member),
+            Arc::clone(&hosts),
+        ),
         Arc::clone(&tuning),
-        launch.engine_config.clone(),
     );
     let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
 
-    let hosts = Mutex::new(hosts);
     let session: Box<dyn FnOnce() -> Result<()> + Send> =
         Box::new(move || service::lock(&hosts).close());
     let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
@@ -1223,7 +1214,7 @@ fn start_peer(
         binding,
         head: None,
         shares_regions: None,
-        lend: None,
+        relist_predecessor: Arc::new(Mutex::new(None)),
         transfers: Arc::new(Mutex::new(None)),
         remotes: Vec::new(),
         upstream: Some(upstream),

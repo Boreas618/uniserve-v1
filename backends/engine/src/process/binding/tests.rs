@@ -86,44 +86,9 @@ fn table(held: u32) -> CacheTable {
     }
 }
 
-/// An update's room is the quota's room with both parts of the standing update room its
-/// device's ranks reserved, within what the device has free beside the graphs part (which the
-/// driver holds for instantiations, so the device's free bytes do not count it); an update
-/// that passes the room lacks the difference, which the KV cache never gives.
+/// `Room::of` reflects exact quota reservations without any speculative headroom.
 #[test]
-fn an_update_takes_only_its_standing_room_and_the_quota_s() {
-    const MIB: u64 = 1 << 20;
-    let room = Room {
-        quota: 30 * MIB,
-        quota_deficit: 0,
-        free: 8 * 1024 * MIB,
-        elsewhere: 0,
-    };
-
-    // 40 MiB of graphs and 20 MiB of storage beside 30 MiB of quota room fit 90 MiB.
-    let fits = UpdateRoom::of([0; 16], 90 * MIB, &room, (40 * MIB, 20 * MIB));
-    assert_eq!((fits.room, fits.lacking()), (90 * MIB, 0));
-
-    // Without the standing room, 60 MiB of the same update lie past the quota's room.
-    let lacks = UpdateRoom::of([0; 16], 90 * MIB, &room, (0, 0));
-    assert_eq!((lacks.room, lacks.lacking()), (30 * MIB, 60 * MIB));
-
-    // A device with 50 MiB free holds the graphs part, which the driver holds, beside them: the
-    // room is 90 MiB, not the 50 MiB the device states free.
-    let tight = Room {
-        free: 50 * MIB,
-        ..room
-    };
-    let bounded = UpdateRoom::of([0; 16], 100 * MIB, &tight, (40 * MIB, 20 * MIB));
-    assert_eq!((bounded.room, bounded.lacking()), (90 * MIB, 10 * MIB));
-}
-
-/// The room a grow creates segments in leaves the Transfer Server's context, which the server
-/// reserves again before its next task on the GPU, whether it holds it now or not: segments of
-/// one allocation granularity a column fill the quota to within one of them, so a room that counted an idle
-/// context as free would have the quota refuse the context afterwards.
-#[test]
-fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
+fn a_device_s_room_reflects_exact_quota_reservations() {
     const GIB: u64 = 1 << 30;
     let reservation = |tag, bytes| storage::protocol::Reservation {
         tag,
@@ -139,14 +104,11 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
         limit: Some(70 * GIB),
         reservations,
         host_link_bytes_per_second: None,
-        transfer_context: GIB,
-        transfer_staging: 0,
     };
 
-    // 60 GiB of weights: the 1 GiB context leaves 9 GiB of the quota's other 10 whether it is
-    // idle or held, when it is among the reservations and counted once.
+    // 60 GiB of weights leaves 10 GiB when TransferContext is not held, and 9 GiB once held.
     let idle = quota(vec![reservation(StorageTag::Weights, 60 * GIB)]);
-    assert_eq!(Room::of(&idle, 100 * GIB, 1).quota, 9 * GIB);
+    assert_eq!(Room::of(&idle, 100 * GIB, 1).quota, 10 * GIB);
     let held = quota(vec![
         reservation(StorageTag::Weights, 60 * GIB),
         reservation(StorageTag::TransferContext, GIB),
@@ -161,9 +123,12 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
     };
     assert_eq!(Room::of(&unlimited, 8 * GIB, 1).quota, 8 * GIB);
 
-    // When the usage and the Transfer Server's headroom exceed the quota limit, `holds` must require `given_back`
-    // to clear the deficit on top of the requested room.
-    let over_limit = quota(vec![reservation(StorageTag::Weights, 70 * GIB)]);
+    // When actual usage exceeds the quota limit, `holds` requires `given_back` to clear the
+    // deficit on top of the requested room.
+    let over_limit = quota(vec![
+        reservation(StorageTag::Weights, 70 * GIB),
+        reservation(StorageTag::TransferContext, GIB),
+    ]);
     let over_room = Room::of(&over_limit, 100 * GIB, 1);
     assert_eq!(over_room.quota, 0);
     assert_eq!(over_room.quota_deficit, GIB);

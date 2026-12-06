@@ -10,8 +10,8 @@
 //! Every effect on the deployment is a value only the updater constructs: starting an engine
 //! ([`Spawn`], [`Relaunch`], [`Restart`]), stopping one ([`Stop`]), commanding one ([`Command`],
 //! a rollback among its commands), claiming and reclaiming storage ([`Claim`], [`KeepWeights`]),
-//! publishing an epoch ([`Publish`]), copying a module's source ([`CopySource`]), asking for
-//! room ([`Room`]) and replacing an engine's host program ([`Program`]). Their fields are private
+//! publishing an epoch ([`Publish`]), copying a module's source ([`CopySource`]), and
+//! replacing an engine's host program ([`Program`]). Their fields are private
 //! and they have no public constructor, so a backend carries out what the updater asked for and
 //! nothing else. None is `Clone`, and every report of how one
 //! ended is made by consuming it ([`Stop::exited`], [`Stop::unknown`], [`Spawn::started`],
@@ -187,7 +187,6 @@
 //!   - C2 (`OneGeneration`, `HeldGraphs`, `NoNewAfterRollback`, `ReleasedAfterCommit`),
 //!   - C3 (`Faithful`, `Holding`),
 //!   - E1–E4 (`RoleOnly`, `SwitchMovesNoBlock`, `KeptEpoch`, `OneAtATime`).
-
 
 mod effects;
 mod helpers;

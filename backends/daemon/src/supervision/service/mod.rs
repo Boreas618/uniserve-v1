@@ -45,10 +45,11 @@ use proto::process::refusal::Reason;
 use proto::process::{
     self, Downstream, Event, Exited, Forwarded, FromMember, HandoverDone, HandoverPart,
     HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, LeaderExec, MemberExec,
-    MemberExecCommit, MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown, Redirect,
-    Refusal, Released, Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped,
-    StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
-    Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
+    MemberExecCommit, MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown,
+    PendingExpired, Redirect, Refusal, Released, Renewal, Replied, Reply, Request, SourceCopied,
+    Spawned, Stopped, StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved,
+    Upstream, UsageReport, Welcome, downstream, event, from_member, hello, reply, request,
+    to_member, upstream,
 };
 use service::{Connection, Listener, SocketHandoff, Waker};
 
@@ -301,6 +302,14 @@ impl Local {
                 match self.claims.throttle(&throttle.deployment, throttle.halve) {
                     Ok(()) => {
                         reply.kind = Some(reply::Kind::TransfersThrottled(TransfersThrottled {}));
+                    }
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            Some(request::Kind::ExpirePending(expire)) => {
+                match self.claims.expire_pending(&expire.deployment, expire.epoch) {
+                    Ok(expired) => {
+                        reply.kind = Some(reply::Kind::PendingExpired(PendingExpired { expired }));
                     }
                     Err(error) => reply.error = format!("{error:#}"),
                 }
@@ -1338,7 +1347,6 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
         service.wait(stop)?;
     }
 }
-
 
 /// Runs a member's service until the leader's connection closes, its lease runs out, or
 /// `stop`. Returns what it served when `stop` asks for an exec's handoff, itself when that

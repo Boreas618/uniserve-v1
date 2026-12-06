@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use hlse_core::serving::{End, Input, RowOutcome};
-use proto::request::{
-    Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason,
-};
+use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
 use storage::runtime;
 
 use crate::batch::{Batch, BatchOutput, CallStatus, ErrorCode};
@@ -21,7 +19,11 @@ impl Scheduler {
     /// Applies a batch's output: each row's outcome joins its launched step's, a failed call's
     /// error is kept for its request's terminal, and once every part of the step returned the
     /// machine takes the step's end. A batch's error fails each of its rows.
-    pub(in crate::scheduler) fn update(&mut self, batch: Batch, output: Result<BatchOutput, Error>) {
+    pub(in crate::scheduler) fn update(
+        &mut self,
+        batch: Batch,
+        output: Result<BatchOutput, Error>,
+    ) {
         if let Some(index) = self.group_index(batch.group) {
             let group = &mut self.groups[index];
             group.in_flight = group.in_flight.saturating_sub(1);
@@ -32,6 +34,9 @@ impl Scheduler {
         // A batch that completed may be the stamp a kept block's release waited for.
         self.asked_idle.clear();
         self.evict_kept();
+        if self.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0) {
+            self.give_back();
+        }
         let Some((key, positions)) = self.batches.remove(&batch.id) else {
             // A carrier of copies alone: what its workers observed is all its output holds.
             if let Ok(output) = &output {
