@@ -375,7 +375,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/daemon/src/leader/migration.rs",
+                rel_path="backends/daemon/src/leader/wal.rs",
                 snippet="""            if let Some(seeds) = kept.and_then(|kept| kept.prefix_seeds) {
                 request.cache.state_seeds = seeds;
                 request.cache.write = false;
