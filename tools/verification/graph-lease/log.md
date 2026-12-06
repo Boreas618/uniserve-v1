@@ -15,3 +15,22 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - Hazards (3/3): `MissingLease` violates `NoUnmappedUse` in 4 states, `IgnoreLeases` in 4, `EarlyDrop` in 7.
   - Witnesses (3/3 violated): `NoRetiringWhileLeased` in 3 states, `NoDropBeforeLastReplay` in 4, `NoRemapAfterGraph` in 5.
   - Liveness: `RetiredReleased` holds under `FairSpec` without symmetry (2 branches over 79,984 states of the behaviour graph).
+
+## 2. Four-domain upgrade, TLAPS unbounded proof, Verus proof, bidirectional replay & 11 dual-side hazards (`prove.sh` + `suite.sh`), 2026-12-06
+
+- **Model & Code:** Upgraded `GraphLease.tla` covering graph leases + retarget inheritance, dual-generation hot-first/lazy-cold bucket lifecycle, capture-thread coordination + lease drain + `Renew` preemption, and two-tier bipartite driver gate + lock-order acyclicity; new unbounded proof `proof/GraphLeaseProof.tla`; in-place Verus implementation in `core/src/graph_lease/{mod,lifecycle,capture,gate}.rs`; bidirectional TLC -> Rust replay (`tlc_drive.py` + `driver.rs`); 11 dual-side single-guard Rust mutations (`rust_hazards.py` + `harness.rs`).
+- **Prediction:**
+  - SANY parses all modules (`GraphLease`, `GraphLeaseProof`, `MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, `MC_Gate`) with 0 errors.
+  - TLAPS proves `Init => IndInv`, `IndInv /\ [Next]_vars => IndInv'`, and `IndInv => Safety` for all arbitrary constant sets with 0 failed obligations.
+  - TLC completes exhaustively without symmetry across all 4 configs (`MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, `MC_Gate`), violates all 11 hazards on their exact target safety properties, violates all 9 non-vacuity witnesses, and satisfies all `FairSpec` liveness properties (`RetiredReleased`, `RenewEventually`, `DrainedEventually`, `GateProgress`).
+  - Verus verifies `core/src/graph_lease/{gate,capture,lifecycle}.rs` with 0 errors at `--rlimit 5` across Z3 seeds `7`, `13`, `29` and under whole-crate `verus_core.sh`.
+  - Bidirectional TLC -> Rust replay records 0 mismatches across all 4 configs and all 34 actions; Rust mutation suite passes baseline and catches all 11/11 single-guard mutations on their exact properties.
+- **Outcome:** As predicted:
+  - TLAPS (`prove.sh`): `GraphLeaseProof: [INFO]: All 515 obligations proved.`
+  - TLC design (4/4 `ok`): `MC_GraphLease` 60,180 distinct states; `MC_Lifecycle` 2,920 distinct; `MC_Capture` 9,308 distinct; `MC_Gate` 204 distinct.
+  - TLC hazards (11/11 `ok`): `MissingLease` (4), `EarlyDrop` (7), `IgnoreLeases` (4), `RetargetDropsLease` (3), `UnexaminedLeakedAtCommit` (6), `UnexaminedUsedAsTrial` (5), `StaleBackgroundInstall` (5), `DrainBeforeWorkDropped` (3), `ColdCaptureBlocksRenew` (4), `GateMutualExclusionBroken` (3), `LockOrderInversion` (3).
+  - TLC witnesses (9/9 `ok`): `NoRetiringWhileLeased`, `NoDropBeforeLastReplay`, `NoRemapAfterGraph`, `NoRetargetWitness`, `NoUnexaminedCommitWitness`, `NoUnexaminedTrialWitness`, `NoDrainedWitness`, `NoRenewWitness`, `NoValidNestingWitness`.
+  - TLC liveness (3/3 `ok`, symmetry-free `FairSpec`): `MC_GraphLease`, `MC_Capture`, `MC_Gate`.
+  - Verus (`verus.sh` `--rlimit 5`, Z3 seeds `7 / 13 / 29`): `166 verified, 0 errors` across all 3 seeds; whole-crate `verus_core.sh`: `5112 verified, 0 errors` (Audit 1/2 pass, 0 new rlimits).
+  - Bidirectional TLC -> Rust (`tlc_drive.py`): 4/4 configs, 120 traces, 2,794 steps, 34 actions, `0 mismatches`.
+  - Rust mutation hazards (`rust_hazards.py`): baseline `ok` + 11/11 single-guard mutations `ok`.

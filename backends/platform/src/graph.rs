@@ -414,6 +414,9 @@ pub struct Capture {
     // Keeps the context current on this thread for the capture's lifetime,
     // and makes the capture thread-bound.
     _context: DeviceGuard,
+    // Keeps active stream captures mutually exclusive with native planning and
+    // library loads until `cuStreamEndCapture` finishes in `end()` or `Drop`.
+    _capture_gate: crate::driver_gate::CaptureGuard,
 }
 
 /// `CUstreamCaptureMode`: how a capture interacts with CUDA calls from other
@@ -449,6 +452,7 @@ impl Capture {
     pub fn begin(stream: &Stream, mode: CaptureMode) -> Result<Self> {
         let context = PrimaryContext::retain(stream.device())?;
         let guard = context.enter()?;
+        let capture_gate = crate::driver_gate::enter_capture();
         let driver = driver::driver()?;
         driver.check(
             // SAFETY: the stream is live and not capturing, by this type's
@@ -472,6 +476,7 @@ impl Capture {
             }),
             ended: false,
             _context: guard,
+            _capture_gate: capture_gate,
         })
     }
 

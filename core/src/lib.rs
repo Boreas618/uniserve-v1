@@ -43,6 +43,8 @@ pub mod storage;
 pub mod transfer_plan;
 pub mod updater;
 
+pub mod graph_lease;
+
 pub use buffer_pool::BufferPool;
 pub use connections::Connections;
 pub use contexts::Contexts;

@@ -1,0 +1,2222 @@
+//! Dual-generation hot-first / lazy-cold graph lifecycle and region-lease state machine
+//! (`GraphLifecycle`).
+//!
+//! Formally unifies:
+//! 1. **Graph region-lease & stream retirement** (`GraphLease.tla`):
+//!    - Mapped/owned/retiring/unmapped direct address ranges (`ranges`);
+//!    - Captured graphs (`graphs`, `graph_names`, `graph_leases`) and in-order stream queue
+//!      (`stream_queue`: `Replay` and `Point` items);
+//!    - In-place retargeting (`retarget`) inheriting the full range-lease set of the source graph;
+//!    - Inductive proof of `NoUnmappedUse` and `RetargetLeaseInherited`.
+//! 2. **Dual-generation hot-first / lazy-cold bucket lifecycle** (`runner/graphs/update.rs`):
+//!    - `Phase::{Steady, Preparing, Trial}`, `serving`, `next_gen`, `kept_gen`;
+//!    - `examined`, `pending`, `switched`, `held`, and `unexamined` cold buckets captured on-demand
+//!      under `serving`/`kept` after preparation began;
+//!    - Inductive proofs of `UnexaminedNeverServedAsTrial`, `UnexaminedEvictedOnCommit`,
+//!      `UnexaminedPreservedOnRollback`, `PendingEmptyBeforeCommit`, and `IdempotentInstall`.
+
+use vstd::prelude::*;
+
+use crate::collections::{DenseMap, FifoQueue};
+use crate::graph_lease::capture::{BucketId, GenId};
+use crate::machine::Machine;
+
+verus! {
+
+/// Directly addressed device memory range identifier.
+pub type RangeId = u64;
+
+/// Unique captured-graph handle identifier within a [`GraphLifecycle`] instance.
+pub type GraphId = u64;
+
+/// Lifecycle phase of a generation update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// One generation serves and no update is in flight.
+    Steady,
+    /// `next_gen` is being prepared beside `serving`.
+    Preparing,
+    /// `serving` (the newly switched generation) serves on trial while `kept_gen` is retained.
+    Trial,
+}
+
+/// Lifecycle state of an individual captured graph handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphState {
+    /// Installed and eligible to replay.
+    Live,
+    /// Evicted/superseded; waiting for its stream observation point before returning leases.
+    Dropped,
+    /// Observation point passed and all range leases returned.
+    Gone,
+}
+
+/// Mapping state of one directly addressed range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeRecord {
+    /// Whether the range's addresses are currently mapped on the device.
+    pub mapped: bool,
+    /// Monotonic mapping generation incremented on each remap.
+    pub epoch: u64,
+    /// Whether the owner still keeps the range (`false` = retiring until unmapped).
+    pub owned: bool,
+}
+
+/// Metadata of one captured graph handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphRecord {
+    pub state: GraphState,
+    /// Whether at least one replay of this graph was enqueued on the stream.
+    pub launched: bool,
+    /// Whether the stream point recorded at drop has been observed (or none was needed).
+    pub observed: bool,
+}
+
+/// Kind of item queued on the execution stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamItemKind {
+    Replay,
+    Point,
+}
+
+/// One item in the FIFO execution stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamItem {
+    pub kind: StreamItemKind,
+    pub graph: GraphId,
+}
+
+/// Outcome of installing a background or on-demand graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// Newly installed graph assigned `graph_id` (or `None` for an unchanged bucket marker).
+    Installed(Option<GraphId>),
+    /// Idempotent no-op because `(bucket, generation)` was already installed.
+    AlreadyInstalled,
+}
+
+/// Linear eviction plan returned by [`GraphLifecycle::commit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitPlan {
+    /// `(bucket, generation)` entries removed from the active table (both superseded and
+    /// unexamined cold buckets of older generations).
+    pub evict: Vec<(BucketId, GenId)>,
+}
+
+/// Linear rollback plan returned by [`GraphLifecycle::rollback`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackPlan {
+    /// The generation serving after rollback (`kept` when rolling back from `Trial`).
+    pub restored_serving: GenId,
+    /// `(bucket, generation)` entries of the rolled-back generation removed from the active table.
+    pub evict: Vec<(BucketId, GenId)>,
+}
+
+/// Error returned when a [`GraphLifecycle`] transition violates a contract precondition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleError {
+    UpdateInFlight,
+    SameGeneration,
+    WrongGeneration,
+    NotPreparing,
+    NotTrial,
+    NotInFlight,
+    PendingNotEmpty,
+    BucketNotPending,
+    BucketPending,
+    WarmupMissingGraph,
+    RangeNotAvailable,
+    RangeNotRetiring,
+    RangeStillLeased,
+    RangeStillMapped,
+    GraphNotLive,
+    GraphNotDropped,
+    GraphPointUnobserved,
+    SourceGraphMissing,
+    StreamEmpty,
+    Overflow,
+}
+
+/// Inputs to [`GraphLifecycle`] as a [`Machine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleInput {
+    MapRange { range: RangeId },
+    GiveBackRange { range: RangeId },
+    ReleaseRange { range: RangeId },
+    RemapRange { range: RangeId },
+    Prepare { next: GenId, buckets: Vec<BucketId> },
+    PrepareShape { next: GenId },
+    InstallBackground {
+        bucket: BucketId,
+        generation: GenId,
+        has_graph: bool,
+        ranges: Vec<RangeId>,
+    },
+    InstallOnDemand {
+        bucket: BucketId,
+        generation: GenId,
+        ranges: Vec<RangeId>,
+    },
+    Retarget {
+        bucket: BucketId,
+        next: GenId,
+    },
+    SwitchBuckets {
+        generation: GenId,
+        buckets: Vec<BucketId>,
+    },
+    Switch { generation: GenId },
+    Commit { generation: GenId },
+    Rollback { generation: GenId },
+    Launch { bucket: BucketId, stamp: Option<GenId> },
+    LaunchGraph { graph: GraphId },
+    DropGraph { graph: GraphId },
+    PassStream,
+    ReturnLeases { graph: GraphId },
+}
+
+/// Outputs emitted by [`GraphLifecycle`] as a [`Machine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleOutput {
+    Ok,
+    Installed(InstallOutcome),
+    Retargeted(GraphId),
+    Launched(GraphId),
+    Committed(CommitPlan),
+    RolledBack(RollbackPlan),
+    Refused(LifecycleError),
+}
+
+/// Authoritative dual-generation graph lifecycle and region-lease state machine.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GraphLifecycle {
+    /// Currently serving generation.
+    pub serving: GenId,
+    /// Current update phase.
+    pub phase: Phase,
+    /// Generation being prepared (`Some` iff `phase == Phase::Preparing`).
+    pub next_gen: Option<GenId>,
+    /// Generation replaced when entering trial (`Some` iff `phase == Phase::Trial`).
+    pub kept_gen: Option<GenId>,
+    /// Buckets examined by the in-flight preparation (`Preparing` only).
+    pub examined: DenseMap<BucketId, bool>,
+    /// Examined buckets whose capture/retarget result has not yet been installed.
+    pub pending: DenseMap<BucketId, bool>,
+    /// Examined buckets switched ahead during `Preparing`.
+    pub switched: DenseMap<BucketId, bool>,
+    /// Examined buckets still held on `kept_gen` during `Trial`.
+    pub held: DenseMap<BucketId, bool>,
+    /// Cold buckets captured on-demand under `serving`/`kept` after preparation began and never
+    /// examined for the preparing/trial generation.
+    pub unexamined: DenseMap<BucketId, bool>,
+    /// Active installed graphs: `(bucket, generation) -> GraphId`.
+    pub active: DenseMap<(BucketId, GenId), GraphId>,
+    /// Monotonic counter allocating unique [`GraphId`] values.
+    pub next_graph_id: GraphId,
+    /// Direct address ranges tracked for graph leases.
+    pub ranges: DenseMap<RangeId, RangeRecord>,
+    /// All created graph handles by [`GraphId`].
+    pub graphs: DenseMap<GraphId, GraphRecord>,
+    /// Ranges addressed by each graph: `(graph, range) -> range_epoch_at_capture`.
+    pub graph_names: DenseMap<(GraphId, RangeId), u64>,
+    /// Live leases held by each graph: `(graph, range) -> true`.
+    pub graph_leases: DenseMap<(GraphId, RangeId), bool>,
+    /// Execution stream carrying queued replays and drop observation points.
+    pub stream_queue: Vec<StreamItem>,
+    /// FIFO output queue for [`Machine::next`].
+    pub outputs: FifoQueue<LifecycleOutput>,
+}
+
+impl GraphLifecycle {
+    /// Spec helper: generation `bucket` computes at under optional batch `stamp`.
+    pub closed spec fn spec_computes_at(&self, bucket: BucketId, stamp: Option<GenId>) -> GenId {
+        let base = match self.phase {
+            Phase::Preparing => {
+                match self.next_gen {
+                    Some(next) => if self.switched.dom_spec().contains(bucket) {
+                        next
+                    } else {
+                        self.serving
+                    },
+                    None => self.serving,
+                }
+            }
+            Phase::Trial => {
+                match self.kept_gen {
+                    Some(kept) => if self.held.dom_spec().contains(bucket) {
+                        kept
+                    } else {
+                        self.serving
+                    },
+                    None => self.serving,
+                }
+            }
+            Phase::Steady => self.serving,
+        };
+        match stamp {
+            Some(s) => if s < base { s } else { base },
+            None => base,
+        }
+    }
+
+    /// Spec predicate (`Addressable(g)` in `GraphLease.tla`): every range addressed by graph `gid`
+    /// is currently mapped at the exact mapping epoch recorded when `gid` was captured.
+    pub closed spec fn spec_addressable(&self, gid: GraphId) -> bool {
+        forall|r: RangeId|
+            #![trigger self.graph_names.dom_spec().contains((gid, r))]
+            self.graph_names.dom_spec().contains((gid, r)) ==> {
+                &&& self.ranges.dom_spec().contains(r)
+                &&& self.ranges.map_view()[r].mapped
+                &&& self.ranges.map_view()[r].epoch == self.graph_names.map_view()[(gid, r)]
+            }
+    }
+
+    /// Spec safety property (`NoUnmappedUse` in `GraphLease.tla`): every live graph and every
+    /// queued replay addresses only mapped ranges at their captured mapping epoch.
+    pub closed spec fn spec_no_unmapped_use(&self) -> bool {
+        &&& forall|gid: GraphId|
+            #![trigger self.graphs.dom_spec().contains(gid)]
+            self.graphs.dom_spec().contains(gid)
+                && self.graphs.map_view()[gid].state == GraphState::Live
+                ==> self.spec_addressable(gid)
+        &&& forall|i: int|
+            0 <= i < self.stream_queue@.len()
+                && (#[trigger] self.stream_queue@[i]).kind == StreamItemKind::Replay
+                ==> self.spec_addressable(self.stream_queue@[i].graph)
+    }
+
+    /// Spec inductive invariant linking graph states, leases, ranges, and stream queue.
+    pub closed spec fn spec_lease_inv(&self) -> bool {
+        // Every graph ID is below `next_graph_id`.
+        &&& forall|gid: GraphId|
+            #![trigger self.graphs.dom_spec().contains(gid)]
+            self.graphs.dom_spec().contains(gid) ==> gid < self.next_graph_id
+        // Every named or leased graph exists in `graphs`.
+        &&& forall|gid: GraphId, r: RangeId|
+            #![trigger self.graph_names.dom_spec().contains((gid, r))]
+            self.graph_names.dom_spec().contains((gid, r)) ==> self.graphs.dom_spec().contains(gid)
+        &&& forall|gid: GraphId, r: RangeId|
+            #![trigger self.graph_leases.dom_spec().contains((gid, r))]
+            self.graph_leases.dom_spec().contains((gid, r)) ==> self.graphs.dom_spec().contains(gid)
+        // Every live or unobserved-dropped graph leases every range it addresses.
+        &&& forall|gid: GraphId, r: RangeId|
+            #![trigger self.graph_names.dom_spec().contains((gid, r))]
+            self.graph_names.dom_spec().contains((gid, r)) ==> (
+                match self.graphs.map_view()[gid].state {
+                    GraphState::Live => self.graph_leases.dom_spec().contains((gid, r)),
+                    GraphState::Dropped => !self.graphs.map_view()[gid].observed
+                        ==> self.graph_leases.dom_spec().contains((gid, r)),
+                    GraphState::Gone => true,
+                }
+            )
+        // Every leased range is currently mapped and matches any named epoch of that graph.
+        &&& forall|gid: GraphId, r: RangeId|
+            #![trigger self.graph_leases.dom_spec().contains((gid, r))]
+            self.graph_leases.dom_spec().contains((gid, r)) ==> {
+                &&& self.ranges.dom_spec().contains(r)
+                &&& self.ranges.map_view()[r].mapped
+                &&& (self.graph_names.dom_spec().contains((gid, r))
+                    ==> self.ranges.map_view()[r].epoch == self.graph_names.map_view()[(gid, r)])
+            }
+        // Stream queue items refer to existing launched graphs; replays belong to live or
+        // unobserved dropped graphs; points belong to unobserved dropped graphs and follow all
+        // items of that graph (no later replay or duplicate point for the same graph).
+        &&& forall|i: int|
+            0 <= i < self.stream_queue@.len() ==> {
+                let it = #[trigger] self.stream_queue@[i];
+                &&& self.graphs.dom_spec().contains(it.graph)
+                &&& self.graphs.map_view()[it.graph].launched
+                &&& (it.kind == StreamItemKind::Replay ==> (
+                    self.graphs.map_view()[it.graph].state == GraphState::Live
+                        || (self.graphs.map_view()[it.graph].state == GraphState::Dropped
+                            && !self.graphs.map_view()[it.graph].observed)
+                ))
+                &&& (it.kind == StreamItemKind::Point ==> (
+                    self.graphs.map_view()[it.graph].state == GraphState::Dropped
+                        && !self.graphs.map_view()[it.graph].observed
+                ))
+            }
+        &&& forall|i: int, j: int|
+            #![trigger self.stream_queue@[i], self.stream_queue@[j]]
+            0 <= i < j < self.stream_queue@.len()
+                && self.stream_queue@[i].kind == StreamItemKind::Point
+                ==> self.stream_queue@[j].graph != self.stream_queue@[i].graph
+    }
+
+    /// Spec inductive invariant for active graph table and generation phase sets.
+    pub closed spec fn spec_update_inv(&self) -> bool {
+        // Every active `(bucket, gen)` maps to a `Live` graph ID, injectively.
+        &&& forall|b: BucketId, g: GenId|
+            #![trigger self.active.dom_spec().contains((b, g))]
+            self.active.dom_spec().contains((b, g)) ==> {
+                let gid = self.active.map_view()[(b, g)];
+                &&& self.graphs.dom_spec().contains(gid)
+                &&& self.graphs.map_view()[gid].state == GraphState::Live
+            }
+        &&& forall|k1: (BucketId, GenId), k2: (BucketId, GenId)|
+            #![trigger self.active.dom_spec().contains(k1), self.active.dom_spec().contains(k2)]
+            self.active.dom_spec().contains(k1)
+                && self.active.dom_spec().contains(k2)
+                && k1 != k2
+                ==> self.active.map_view()[k1] != self.active.map_view()[k2]
+        // Phase-specific structural invariants.
+        &&& match self.phase {
+            Phase::Steady => {
+                &&& self.next_gen.is_none()
+                &&& self.kept_gen.is_none()
+                &&& self.examined.dom_spec().is_empty()
+                &&& self.pending.dom_spec().is_empty()
+                &&& self.switched.dom_spec().is_empty()
+                &&& self.held.dom_spec().is_empty()
+                &&& self.unexamined.dom_spec().is_empty()
+            }
+            Phase::Preparing => {
+                &&& match self.next_gen {
+                    Some(n) => n != self.serving,
+                    None => false,
+                }
+                &&& self.kept_gen.is_none()
+                &&& self.held.dom_spec().is_empty()
+                &&& forall|b: BucketId|
+                    #![trigger self.pending.dom_spec().contains(b)]
+                    self.pending.dom_spec().contains(b) ==> self.examined.dom_spec().contains(b)
+                &&& forall|b: BucketId|
+                    #![trigger self.switched.dom_spec().contains(b)]
+                    self.switched.dom_spec().contains(b) ==> (
+                        self.examined.dom_spec().contains(b)
+                            && !self.pending.dom_spec().contains(b)
+                    )
+                &&& forall|b: BucketId|
+                    #![trigger self.unexamined.dom_spec().contains(b)]
+                    self.unexamined.dom_spec().contains(b) ==> !self.examined.dom_spec().contains(b)
+            }
+            Phase::Trial => {
+                &&& self.next_gen.is_none()
+                &&& match self.kept_gen {
+                    Some(k) => k != self.serving,
+                    None => false,
+                }
+                &&& self.examined.dom_spec().is_empty()
+                &&& self.switched.dom_spec().is_empty()
+                &&& forall|b: BucketId|
+                    #![trigger self.pending.dom_spec().contains(b)]
+                    self.pending.dom_spec().contains(b) ==> self.held.dom_spec().contains(b)
+                &&& forall|b: BucketId|
+                    #![trigger self.unexamined.dom_spec().contains(b)]
+                    self.unexamined.dom_spec().contains(b) ==> !self.held.dom_spec().contains(b)
+            }
+        }
+    }
+
+    /// Proof that the inductive invariant implies `NoUnmappedUse`.
+    pub proof fn lemma_inv_implies_no_unmapped_use(&self)
+        requires
+            self.inv(),
+        ensures
+            self.spec_no_unmapped_use(),
+    {
+        assert forall|gid: GraphId|
+            self.graphs.dom_spec().contains(gid)
+                && self.graphs.map_view()[gid].state == GraphState::Live
+            implies self.spec_addressable(gid) by {
+            assert forall|r: RangeId|
+                self.graph_names.dom_spec().contains((gid, r)) implies {
+                    &&& self.ranges.dom_spec().contains(r)
+                    &&& self.ranges.map_view()[r].mapped
+                    &&& self.ranges.map_view()[r].epoch == self.graph_names.map_view()[(gid, r)]
+                } by {
+                assert(self.graph_leases.dom_spec().contains((gid, r)));
+            };
+        };
+        assert forall|i: int|
+            0 <= i < self.stream_queue@.len()
+                && self.stream_queue@[i].kind == StreamItemKind::Replay
+            implies self.spec_addressable(self.stream_queue@[i].graph) by {
+            let gid = self.stream_queue@[i].graph;
+            assert forall|r: RangeId|
+                self.graph_names.dom_spec().contains((gid, r)) implies {
+                    &&& self.ranges.dom_spec().contains(r)
+                    &&& self.ranges.map_view()[r].mapped
+                    &&& self.ranges.map_view()[r].epoch == self.graph_names.map_view()[(gid, r)]
+                } by {
+                assert(self.graph_leases.dom_spec().contains((gid, r)));
+            };
+        };
+    }
+
+    /// Creates a steady [`GraphLifecycle`] starting at serving generation `serving`.
+    pub fn new(serving: GenId) -> (res: Self)
+        ensures
+            res.inv(),
+            res.serving == serving,
+            res.phase == Phase::Steady,
+    {
+        Self {
+            serving,
+            phase: Phase::Steady,
+            next_gen: None,
+            kept_gen: None,
+            examined: DenseMap::new(),
+            pending: DenseMap::new(),
+            switched: DenseMap::new(),
+            held: DenseMap::new(),
+            unexamined: DenseMap::new(),
+            active: DenseMap::new(),
+            next_graph_id: 1,
+            ranges: DenseMap::new(),
+            graphs: DenseMap::new(),
+            graph_names: DenseMap::new(),
+            graph_leases: DenseMap::new(),
+            stream_queue: Vec::new(),
+            outputs: FifoQueue::new(),
+        }
+    }
+
+    // ---- Range lifecycle (GraphLease.tla: Map / GiveBack / Release / Remap) ----
+
+    /// Registers an initially mapped and owned range at epoch 0.
+    pub fn map_range(&mut self, range: RangeId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.ranges.contains_key(&range) {
+            return Err(LifecycleError::RangeStillMapped);
+        }
+        let _ = self.ranges.insert(
+            range,
+            RangeRecord {
+                mapped: true,
+                epoch: 0,
+                owned: true,
+            },
+        );
+        Ok(())
+    }
+
+    /// Owner gives back `range`; it enters the retiring state until all graph leases return.
+    pub fn give_back_range(&mut self, range: RangeId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let Some(rec) = self.ranges.get(&range) else {
+            return Err(LifecycleError::RangeNotAvailable);
+        };
+        if !rec.mapped || !rec.owned {
+            return Err(LifecycleError::RangeNotAvailable);
+        }
+        let updated = RangeRecord {
+            mapped: true,
+            epoch: rec.epoch,
+            owned: false,
+        };
+        let _ = self.ranges.insert(range, updated);
+        Ok(())
+    }
+
+    /// Whether any graph currently holds a live lease on `range`.
+    pub fn is_range_leased(&self, range: RangeId) -> (res: bool)
+        requires
+            self.graph_leases.wf(),
+        ensures
+            res <==> exists|gid: GraphId| self.graph_leases.dom_spec().contains((gid, range)),
+    {
+        let n = self.graph_leases.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.graph_leases.wf(),
+                n == self.graph_leases.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int| 0 <= j < i ==> self.graph_leases.keys_spec()[j].1 != range,
+            decreases n - i,
+        {
+            let entry = *self.graph_leases.key_at(i);
+            if entry.1 == range {
+                proof {
+                    assert(self.graph_leases.keys_spec()[i as int] == (entry.0, range));
+                    assert(self.graph_leases.dom_spec().contains((entry.0, range)));
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|gid: GraphId| !self.graph_leases.dom_spec().contains((gid, range)) by {
+                if self.graph_leases.dom_spec().contains((gid, range)) {
+                    let idx = choose|j: int|
+                        0 <= j < self.graph_leases.keys_spec().len()
+                            && self.graph_leases.keys_spec()[j] == (gid, range);
+                    assert(self.graph_leases.keys_spec()[idx].1 != range);
+                }
+            };
+        }
+        false
+    }
+
+    /// Unmaps a retiring range once no graph holds a lease of it (`Release` in `GraphLease.tla`).
+    pub fn release_range(&mut self, range: RangeId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let Some(rec) = self.ranges.get(&range) else {
+            return Err(LifecycleError::RangeNotRetiring);
+        };
+        if !rec.mapped || rec.owned {
+            return Err(LifecycleError::RangeNotRetiring);
+        }
+        // Guard (`IgnoreLeases`): never unmap while any graph holds a lease of this range.
+        if self.is_range_leased(range) {
+            return Err(LifecycleError::RangeStillLeased);
+        }
+        let updated = RangeRecord {
+            mapped: false,
+            epoch: rec.epoch,
+            owned: false,
+        };
+        let _ = self.ranges.insert(range, updated);
+        Ok(())
+    }
+
+    /// Remaps a previously unmapped range at `epoch + 1` for a new owner (`Remap`).
+    pub fn remap_range(&mut self, range: RangeId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let Some(rec) = self.ranges.get(&range) else {
+            return Err(LifecycleError::RangeNotAvailable);
+        };
+        if rec.mapped {
+            return Err(LifecycleError::RangeStillMapped);
+        }
+        if rec.epoch == u64::MAX {
+            return Err(LifecycleError::Overflow);
+        }
+        let updated = RangeRecord {
+            mapped: true,
+            epoch: rec.epoch + 1,
+            owned: true,
+        };
+        let _ = self.ranges.insert(range, updated);
+        Ok(())
+    }
+
+    // ---- Internal graph allocation, drop, and lease helpers ----
+
+    /// Checks that every range in `ranges` is currently mapped and owned.
+    fn ranges_available(&self, ranges: &[RangeId]) -> (res: bool)
+        requires
+            self.ranges.wf(),
+        ensures
+            res <==> forall|i: int|
+                0 <= i < ranges@.len() ==> {
+                    let r = #[trigger] ranges@[i];
+                    self.ranges.dom_spec().contains(r)
+                        && self.ranges.map_view()[r].mapped
+                        && self.ranges.map_view()[r].owned
+                },
+    {
+        let mut i: usize = 0;
+        while i < ranges.len()
+            invariant
+                self.ranges.wf(),
+                0 <= i <= ranges@.len(),
+                forall|j: int|
+                    0 <= j < i ==> {
+                        let r = #[trigger] ranges@[j];
+                        self.ranges.dom_spec().contains(r)
+                            && self.ranges.map_view()[r].mapped
+                            && self.ranges.map_view()[r].owned
+                    },
+            decreases ranges@.len() - i,
+        {
+            let r = ranges[i];
+            match self.ranges.get(&r) {
+                Some(rec) if rec.mapped && rec.owned => {}
+                _ => return false,
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    /// Allocates a new `Live` graph ID recording names and leases for every range in `ranges`.
+    fn create_live_graph(&mut self, ranges: &[RangeId]) -> (res: Result<GraphId, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).serving == old(self).serving,
+            final(self).phase == old(self).phase,
+            final(self).next_gen == old(self).next_gen,
+            final(self).kept_gen == old(self).kept_gen,
+            final(self).examined == old(self).examined,
+            final(self).pending == old(self).pending,
+            final(self).switched == old(self).switched,
+            final(self).held == old(self).held,
+            final(self).unexamined == old(self).unexamined,
+            final(self).active == old(self).active,
+            match res {
+                Ok(gid) => {
+                    &&& gid == old(self).next_graph_id
+                    &&& !old(self).graphs.dom_spec().contains(gid)
+                    &&& final(self).graphs.dom_spec().contains(gid)
+                    &&& final(self).graphs.map_view()[gid].state == GraphState::Live
+                    &&& forall|k: (BucketId, GenId)|
+                        final(self).active.dom_spec().contains(k)
+                            ==> final(self).active.map_view()[k] != gid
+                }
+                Err(_) => *final(self) == *old(self),
+            },
+    {
+        if self.next_graph_id == u64::MAX {
+            return Err(LifecycleError::Overflow);
+        }
+        if !self.ranges_available(ranges) {
+            return Err(LifecycleError::RangeNotAvailable);
+        }
+        let gid = self.next_graph_id;
+        proof {
+            assert forall|k: (BucketId, GenId)|
+                self.active.dom_spec().contains(k) implies self.active.map_view()[k] != gid by {
+                let (b, g) = k;
+                assert(self.active.dom_spec().contains((b, g)));
+                let existing = self.active.map_view()[(b, g)];
+                assert(self.graphs.dom_spec().contains(existing));
+                assert(existing < self.next_graph_id);
+            };
+        }
+        self.next_graph_id = self.next_graph_id + 1;
+        let _ = self.graphs.insert(
+            gid,
+            GraphRecord {
+                state: GraphState::Live,
+                launched: false,
+                observed: false,
+            },
+        );
+        let mut i: usize = 0;
+        while i < ranges.len()
+            invariant
+                self.inv(),
+                self.serving == old(self).serving,
+                self.phase == old(self).phase,
+                self.next_gen == old(self).next_gen,
+                self.kept_gen == old(self).kept_gen,
+                self.examined == old(self).examined,
+                self.pending == old(self).pending,
+                self.switched == old(self).switched,
+                self.held == old(self).held,
+                self.unexamined == old(self).unexamined,
+                self.active == old(self).active,
+                self.ranges == old(self).ranges,
+                gid == old(self).next_graph_id,
+                !old(self).graphs.dom_spec().contains(gid),
+                self.graphs.dom_spec().contains(gid),
+                self.graphs.map_view()[gid].state == GraphState::Live,
+                0 <= i <= ranges@.len(),
+                forall|j: int|
+                    0 <= j < ranges@.len() ==> {
+                        let r = #[trigger] ranges@[j];
+                        self.ranges.dom_spec().contains(r)
+                            && self.ranges.map_view()[r].mapped
+                            && self.ranges.map_view()[r].owned
+                    },
+            decreases ranges@.len() - i,
+        {
+            let r = ranges[i];
+            let Some(&rec) = self.ranges.get(&r) else {
+                return Err(LifecycleError::RangeNotAvailable);
+            };
+            let _ = self.graph_names.insert((gid, r), rec.epoch);
+            // Guard (`MissingLease`): every range addressed by the captured graph must be leased.
+            let _ = self.graph_leases.insert((gid, r), true);
+            i = i + 1;
+        }
+        Ok(gid)
+    }
+
+    /// Transitions a `Live` graph handle to `Dropped`, recording a stream observation point if
+    /// it was ever launched, or marking it observed immediately if never launched.
+    fn drop_graph_inner(&mut self, gid: GraphId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+            forall|k: (BucketId, GenId)|
+                old(self).active.dom_spec().contains(k) ==> old(self).active.map_view()[k] != gid,
+        ensures
+            final(self).inv(),
+            final(self).serving == old(self).serving,
+            final(self).phase == old(self).phase,
+            final(self).next_gen == old(self).next_gen,
+            final(self).kept_gen == old(self).kept_gen,
+            final(self).examined == old(self).examined,
+            final(self).pending == old(self).pending,
+            final(self).switched == old(self).switched,
+            final(self).held == old(self).held,
+            final(self).unexamined == old(self).unexamined,
+            final(self).active == old(self).active,
+            final(self).ranges == old(self).ranges,
+            final(self).graph_names == old(self).graph_names,
+            final(self).graph_leases == old(self).graph_leases,
+            forall|g2: GraphId|
+                g2 != gid ==> (
+                    final(self).graphs.dom_spec().contains(g2)
+                        <==> old(self).graphs.dom_spec().contains(g2)
+                ) && (
+                    old(self).graphs.dom_spec().contains(g2)
+                        ==> final(self).graphs.map_view()[g2] == old(self).graphs.map_view()[g2]
+                ),
+    {
+        let Some(rec) = self.graphs.get(&gid) else {
+            return Err(LifecycleError::GraphNotLive);
+        };
+        if !matches!(rec.state, GraphState::Live) {
+            return Err(LifecycleError::GraphNotLive);
+        }
+        let launched = rec.launched;
+        if launched {
+            let _ = self.graphs.insert(
+                gid,
+                GraphRecord {
+                    state: GraphState::Dropped,
+                    launched: true,
+                    observed: false,
+                },
+            );
+            let ghost prev_q = self.stream_queue@;
+            self.stream_queue.push(StreamItem {
+                kind: StreamItemKind::Point,
+                graph: gid,
+            });
+            proof {
+                assert forall|i: int| 0 <= i < prev_q.len() implies
+                    !(prev_q[i].kind == StreamItemKind::Point && prev_q[i].graph == gid) by {
+                    if prev_q[i].kind == StreamItemKind::Point && prev_q[i].graph == gid {
+                        assert(old(self).graphs.map_view()[gid].state == GraphState::Dropped);
+                    }
+                };
+            }
+        } else {
+            let _ = self.graphs.insert(
+                gid,
+                GraphRecord {
+                    state: GraphState::Dropped,
+                    launched: false,
+                    observed: true,
+                },
+            );
+            proof {
+                assert forall|i: int| 0 <= i < self.stream_queue@.len() implies
+                    self.stream_queue@[i].graph != gid by {
+                    if self.stream_queue@[i].graph == gid {
+                        assert(old(self).graphs.map_view()[gid].launched);
+                    }
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops a standalone `Live` graph that is not referenced by `active` (or removes it from
+    /// `active` first before dropping).
+    pub fn drop_graph(&mut self, gid: GraphId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let mut rem: Vec<(BucketId, GenId)> = Vec::new();
+        let n = self.active.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                n == self.active.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i && self.active.vals_spec()[j] == gid
+                        ==> rem@.contains(#[trigger] self.active.keys_spec()[j]),
+            decreases n - i,
+        {
+            let k = *self.active.key_at(i);
+            let v = *self.active.val_at(i);
+            let ghost prev_rem = rem@;
+            if v == gid {
+                rem.push(k);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && self.active.vals_spec()[j] == gid
+                        implies rem@.contains(#[trigger] self.active.keys_spec()[j]) by {
+                        let x = self.active.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev_rem.len() && prev_rem[m] == x;
+                        assert(rem@[m] == x);
+                    };
+                    assert(rem@[prev_rem.len() as int] == k);
+                }
+            }
+            i = i + 1;
+        }
+        let mut ri: usize = 0;
+        while ri < rem.len()
+            invariant
+                self.inv(),
+                0 <= ri <= rem@.len(),
+                forall|j: int| 0 <= j < ri ==> !self.active.dom_spec().contains(#[trigger] rem@[j]),
+                forall|k: (BucketId, GenId)|
+                    self.active.dom_spec().contains(k) ==> (
+                        old(self).active.dom_spec().contains(k)
+                            && self.active.map_view()[k] == old(self).active.map_view()[k]
+                    ),
+                forall|j: int|
+                    0 <= j < old(self).active.keys_spec().len()
+                        && old(self).active.vals_spec()[j] == gid
+                        ==> rem@.contains(#[trigger] old(self).active.keys_spec()[j]),
+            decreases rem@.len() - ri,
+        {
+            let k = rem[ri];
+            let _ = self.active.remove(&k);
+            ri = ri + 1;
+        }
+        proof {
+            assert forall|k: (BucketId, GenId)|
+                self.active.dom_spec().contains(k) implies self.active.map_view()[k] != gid by {
+                if self.active.map_view()[k] == gid {
+                    let idx = choose|j: int|
+                        0 <= j < old(self).active.keys_spec().len()
+                            && old(self).active.keys_spec()[j] == k;
+                    old(self).active.lemma_map_view_at(idx);
+                    assert(old(self).active.vals_spec()[idx] == gid);
+                    assert(rem@.contains(k));
+                    let rj = choose|j: int| 0 <= j < rem@.len() && rem@[j] == k;
+                    assert(!self.active.dom_spec().contains(rem@[rj]));
+                }
+            };
+        }
+        self.drop_graph_inner(gid)
+    }
+
+    /// Enqueues a replay of `gid` onto the execution stream (`Launch` in `GraphLease.tla`).
+    pub fn launch_graph(&mut self, gid: GraphId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let Some(rec) = self.graphs.get(&gid) else {
+            return Err(LifecycleError::GraphNotLive);
+        };
+        if !matches!(rec.state, GraphState::Live) {
+            return Err(LifecycleError::GraphNotLive);
+        }
+        let _ = self.graphs.insert(
+            gid,
+            GraphRecord {
+                state: GraphState::Live,
+                launched: true,
+                observed: rec.observed,
+            },
+        );
+        let ghost prev_q = self.stream_queue@;
+        self.stream_queue.push(StreamItem {
+            kind: StreamItemKind::Replay,
+            graph: gid,
+        });
+        proof {
+            assert forall|i: int| 0 <= i < prev_q.len() implies
+                !(prev_q[i].kind == StreamItemKind::Point && prev_q[i].graph == gid) by {
+                if prev_q[i].kind == StreamItemKind::Point && prev_q[i].graph == gid {
+                    assert(old(self).graphs.map_view()[gid].state == GraphState::Dropped);
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Advances the execution stream by passing the front item (`Pass` in `GraphLease.tla`).
+    pub fn pass_stream(&mut self) -> (res: Result<StreamItem, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.stream_queue.is_empty() {
+            return Err(LifecycleError::StreamEmpty);
+        }
+        let ghost prev_q = self.stream_queue@;
+        let item = self.stream_queue.remove(0);
+        if matches!(item.kind, StreamItemKind::Point) {
+            let Some(&rec) = self.graphs.get(&item.graph) else {
+                return Err(LifecycleError::GraphNotLive);
+            };
+            let _ = self.graphs.insert(
+                item.graph,
+                GraphRecord {
+                    state: rec.state,
+                    launched: rec.launched,
+                    observed: true,
+                },
+            );
+            proof {
+                assert(prev_q[0] == item);
+                assert forall|i: int| 0 <= i < self.stream_queue@.len() implies
+                    self.stream_queue@[i].graph != item.graph by {
+                    assert(self.stream_queue@[i] == prev_q[i + 1]);
+                    assert(prev_q[i + 1].graph != prev_q[0].graph);
+                };
+            }
+        }
+        Ok(item)
+    }
+
+    /// Returns all range leases held by dropped graph `gid` once its observation point passed
+    /// (`Return` in `GraphLease.tla`).
+    pub fn return_leases(&mut self, gid: GraphId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let Some(rec) = self.graphs.get(&gid) else {
+            return Err(LifecycleError::GraphNotDropped);
+        };
+        if !matches!(rec.state, GraphState::Dropped) {
+            return Err(LifecycleError::GraphNotDropped);
+        }
+        // Guard (`EarlyDrop`): leases may return only after the drop's stream point is observed.
+        if !rec.observed {
+            return Err(LifecycleError::GraphPointUnobserved);
+        }
+        let _ = self.graphs.insert(
+            gid,
+            GraphRecord {
+                state: GraphState::Gone,
+                launched: rec.launched,
+                observed: true,
+            },
+        );
+        let mut rem: Vec<(GraphId, RangeId)> = Vec::new();
+        let n = self.graph_leases.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                self.graphs.dom_spec().contains(gid),
+                self.graphs.map_view()[gid].state == GraphState::Gone,
+                n == self.graph_leases.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int| 0 <= j < rem@.len() ==> rem@[j].0 == gid,
+            decreases n - i,
+        {
+            let k = *self.graph_leases.key_at(i);
+            if k.0 == gid {
+                rem.push(k);
+            }
+            i = i + 1;
+        }
+        let mut ri: usize = 0;
+        while ri < rem.len()
+            invariant
+                self.inv(),
+                self.graphs.dom_spec().contains(gid),
+                self.graphs.map_view()[gid].state == GraphState::Gone,
+                0 <= ri <= rem@.len(),
+                forall|j: int| 0 <= j < rem@.len() ==> rem@[j].0 == gid,
+            decreases rem@.len() - ri,
+        {
+            let k = rem[ri];
+            let _ = self.graph_leases.remove(&k);
+            ri = ri + 1;
+        }
+        Ok(())
+    }
+
+    // ---- Dual-generation bucket selection & hot-first / lazy-cold transitions ----
+
+    /// Generation a step of `bucket` stamped with optional kernel generation `stamp` computes at.
+    pub fn computes_at(&self, bucket: BucketId, stamp: Option<GenId>) -> (res: GenId)
+        requires
+            self.inv(),
+        ensures
+            res == self.spec_computes_at(bucket, stamp),
+    {
+        let mut top = self.serving;
+        match self.phase {
+            Phase::Preparing => {
+                if let Some(next) = self.next_gen {
+                    if self.switched.contains_key(&bucket) {
+                        top = next;
+                    }
+                }
+            }
+            Phase::Trial => {
+                if let Some(kept) = self.kept_gen {
+                    if self.held.contains_key(&bucket) {
+                        top = kept;
+                    }
+                }
+            }
+            Phase::Steady => {}
+        }
+        match stamp {
+            Some(s) => if s < top { s } else { top },
+            None => top,
+        }
+    }
+
+    /// Newest active generation at or below `top` holding a graph for `bucket`.
+    pub fn served_gen(&self, bucket: BucketId, top: GenId) -> (res: Option<GenId>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(g) => {
+                    &&& g <= top
+                    &&& self.active.dom_spec().contains((bucket, g))
+                    &&& forall|g2: GenId|
+                        self.active.dom_spec().contains((bucket, g2)) && g2 <= top ==> g2 <= g
+                }
+                None => forall|g2: GenId|
+                    !(self.active.dom_spec().contains((bucket, g2)) && g2 <= top),
+            },
+    {
+        let mut best: Option<GenId> = None;
+        let n = self.active.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                n == self.active.keys_spec().len(),
+                0 <= i <= n,
+                match best {
+                    Some(g) => {
+                        &&& g <= top
+                        &&& self.active.dom_spec().contains((bucket, g))
+                        &&& forall|j: int|
+                            0 <= j < i
+                                && self.active.keys_spec()[j].0 == bucket
+                                && self.active.keys_spec()[j].1 <= top
+                                ==> self.active.keys_spec()[j].1 <= g
+                    }
+                    None => forall|j: int|
+                        0 <= j < i ==> !(self.active.keys_spec()[j].0 == bucket
+                            && self.active.keys_spec()[j].1 <= top),
+                },
+            decreases n - i,
+        {
+            let entry = *self.active.key_at(i);
+            if entry.0 == bucket && entry.1 <= top {
+                let replace = match best {
+                    Some(cur) => entry.1 > cur,
+                    None => true,
+                };
+                if replace {
+                    proof {
+                        assert(self.active.keys_spec().contains((bucket, entry.1)));
+                    }
+                    best = Some(entry.1);
+                }
+            }
+            i = i + 1;
+        }
+        proof {
+            match best {
+                Some(g) => {
+                    assert forall|g2: GenId|
+                        self.active.dom_spec().contains((bucket, g2)) && g2 <= top implies g2 <= g by {
+                        let idx = choose|j: int|
+                            0 <= j < self.active.keys_spec().len()
+                                && self.active.keys_spec()[j] == (bucket, g2);
+                        assert(self.active.keys_spec()[idx].1 <= g);
+                    };
+                }
+                None => {
+                    assert forall|g2: GenId|
+                        !(self.active.dom_spec().contains((bucket, g2)) && g2 <= top) by {
+                        if self.active.dom_spec().contains((bucket, g2)) && g2 <= top {
+                            let idx = choose|j: int|
+                                0 <= j < self.active.keys_spec().len()
+                                    && self.active.keys_spec()[j] == (bucket, g2);
+                            assert(!(self.active.keys_spec()[idx].0 == bucket
+                                && self.active.keys_spec()[idx].1 <= top));
+                        }
+                    };
+                }
+            }
+        }
+        best
+    }
+
+    /// Generation whose graph a step of `bucket` stamped with `stamp` replays, or `None` if an
+    /// on-demand capture is needed first.
+    ///
+    /// Proves `UnexaminedNeverServedAsTrial`: during `Trial`, when `computes_at == serving` and
+    /// `bucket` is in `unexamined`, only a graph freshly captured for `serving` is eligible — the
+    /// unexamined `kept` graph is never served as if it belonged to `serving`.
+    pub fn chosen(&self, bucket: BucketId, stamp: Option<GenId>) -> (res: Option<GenId>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(g) => g <= self.spec_computes_at(bucket, stamp)
+                    && self.active.dom_spec().contains((bucket, g)),
+                None => true,
+            },
+            (self.phase == Phase::Trial
+                && self.spec_computes_at(bucket, stamp) == self.serving
+                && self.unexamined.dom_spec().contains(bucket)) ==> match res {
+                Some(g) => g == self.serving,
+                None => true,
+            },
+    {
+        let top = self.computes_at(bucket, stamp);
+        // Guard (`UnexaminedUsedAsTrial`): an unexamined cold bucket captured under `kept` after
+        // Prepare began must not be served as a valid graph of the trial generation.
+        if matches!(self.phase, Phase::Trial)
+            && top == self.serving
+            && self.unexamined.contains_key(&bucket)
+        {
+            return if self.active.contains_key(&(bucket, top)) {
+                Some(top)
+            } else {
+                None
+            };
+        }
+        self.served_gen(bucket, top)
+    }
+
+    /// Returns the generation that must be captured on demand before `bucket` can replay under
+    /// `stamp`, or `None` when a valid graph is already installed.
+    pub fn needs_capture(&self, bucket: BucketId, stamp: Option<GenId>) -> (res: Option<GenId>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(g) => g == self.spec_computes_at(bucket, stamp),
+                None => true,
+            },
+    {
+        if self.chosen(bucket, stamp).is_some() {
+            None
+        } else {
+            Some(self.computes_at(bucket, stamp))
+        }
+    }
+
+    /// Enqueues a replay of whichever graph [`Self::chosen`] selects for `(bucket, stamp)`.
+    pub fn launch_bucket(
+        &mut self,
+        bucket: BucketId,
+        stamp: Option<GenId>,
+    ) -> (res: Result<GraphId, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let Some(g) = self.chosen(bucket, stamp) else {
+            return Err(LifecycleError::GraphNotLive);
+        };
+        let Some(&gid) = self.active.get(&(bucket, g)) else {
+            return Err(LifecycleError::GraphNotLive);
+        };
+        self.launch_graph(gid)?;
+        Ok(gid)
+    }
+
+    /// Begins preparing generation `next` over `buckets`.
+    pub fn prepare(&mut self, next: GenId, buckets: &[BucketId]) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            res.is_ok() ==> (
+                final(self).phase == Phase::Preparing
+                    && final(self).next_gen == Some(next)
+                    && next != old(self).serving
+            ),
+    {
+        if !matches!(self.phase, Phase::Steady) {
+            return Err(LifecycleError::UpdateInFlight);
+        }
+        if self.serving == next {
+            return Err(LifecycleError::SameGeneration);
+        }
+        self.phase = Phase::Preparing;
+        self.next_gen = Some(next);
+        self.kept_gen = None;
+        let mut i: usize = 0;
+        while i < buckets.len()
+            invariant
+                self.inv(),
+                self.phase == Phase::Preparing,
+                self.next_gen == Some(next),
+                self.serving == old(self).serving,
+                next != old(self).serving,
+                self.switched.dom_spec().is_empty(),
+                self.unexamined.dom_spec().is_empty(),
+                0 <= i <= buckets@.len(),
+            decreases buckets@.len() - i,
+        {
+            let b = buckets[i];
+            let _ = self.examined.insert(b, true);
+            let _ = self.pending.insert(b, true);
+            i = i + 1;
+        }
+        Ok(())
+    }
+
+    /// Begins preparing a shape-replacing generation `next` with zero examined buckets on these
+    /// graphs.
+    pub fn prepare_shape(&mut self, next: GenId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        self.prepare(next, &[])
+    }
+
+    /// Installs a background capture result for `(bucket, number)` (`has_graph == false` marks
+    /// an examined bucket that keeps its existing graph). Idempotent if already installed on
+    /// demand (`IdempotentInstall`).
+    pub fn install_background(
+        &mut self,
+        bucket: BucketId,
+        number: GenId,
+        has_graph: bool,
+        ranges: &[RangeId],
+    ) -> (res: Result<InstallOutcome, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        let serving = self.serving;
+        let already = self.active.contains_key(&(bucket, number));
+        match self.phase {
+            Phase::Preparing => {
+                if self.next_gen != Some(number) {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                if !self.pending.contains_key(&bucket) {
+                    if already {
+                        return Ok(InstallOutcome::AlreadyInstalled);
+                    }
+                    return Err(LifecycleError::BucketNotPending);
+                }
+            }
+            Phase::Trial => {
+                if serving != number {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                if !self.pending.contains_key(&bucket) {
+                    if already {
+                        return Ok(InstallOutcome::AlreadyInstalled);
+                    }
+                    return Err(LifecycleError::BucketNotPending);
+                }
+            }
+            Phase::Steady => {
+                if serving != number {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                if !has_graph {
+                    return Err(LifecycleError::WarmupMissingGraph);
+                }
+                if already {
+                    return Ok(InstallOutcome::AlreadyInstalled);
+                }
+            }
+        }
+
+        // Validate and create graph handle before consuming `pending` so a refused range leaves
+        // state completely unchanged.
+        let gid = if has_graph && !already {
+            Some(self.create_live_graph(ranges)?)
+        } else {
+            None
+        };
+        if !matches!(self.phase, Phase::Steady) {
+            let _ = self.pending.remove(&bucket);
+        }
+        if let Some(id) = gid {
+            let _ = self.active.insert((bucket, number), id);
+        }
+        Ok(InstallOutcome::Installed(gid))
+    }
+
+    /// Installs a cold bucket captured on demand for `number` (`Steady`, `Preparing`, or `Trial`).
+    /// Idempotent if `(bucket, number)` is already installed (`IdempotentInstall`).
+    pub fn install_on_demand(
+        &mut self,
+        bucket: BucketId,
+        number: GenId,
+        ranges: &[RangeId],
+    ) -> (res: Result<InstallOutcome, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.active.contains_key(&(bucket, number)) {
+            return Ok(InstallOutcome::AlreadyInstalled);
+        }
+        let serving = self.serving;
+        let allowed = match self.phase {
+            Phase::Steady => serving == number,
+            Phase::Preparing => serving == number || self.next_gen == Some(number),
+            Phase::Trial => serving == number || self.kept_gen == Some(number),
+        };
+        if !allowed {
+            return Err(LifecycleError::WrongGeneration);
+        }
+        let gid = self.create_live_graph(ranges)?;
+        match self.phase {
+            Phase::Steady => {}
+            Phase::Preparing => {
+                if serving == number {
+                    if !self.examined.contains_key(&bucket) {
+                        let _ = self.unexamined.insert(bucket, true);
+                    }
+                } else {
+                    let _ = self.pending.remove(&bucket);
+                }
+            }
+            Phase::Trial => {
+                if serving == number {
+                    let _ = self.pending.remove(&bucket);
+                    let _ = self.held.remove(&bucket);
+                    let _ = self.unexamined.remove(&bucket);
+                }
+            }
+        }
+        let _ = self.active.insert((bucket, number), gid);
+        Ok(InstallOutcome::Installed(Some(gid)))
+    }
+
+    /// Creates a fresh `Live` graph retargeted from live graph `src_gid`, inheriting every
+    /// addressed range and live range lease (`RetargetLeaseInherited`).
+    pub fn retarget_graph(&mut self, src_gid: GraphId) -> (res: Result<GraphId, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).serving == old(self).serving,
+            final(self).phase == old(self).phase,
+            final(self).next_gen == old(self).next_gen,
+            final(self).kept_gen == old(self).kept_gen,
+            final(self).examined == old(self).examined,
+            final(self).pending == old(self).pending,
+            final(self).switched == old(self).switched,
+            final(self).held == old(self).held,
+            final(self).unexamined == old(self).unexamined,
+            final(self).active == old(self).active,
+            match res {
+                Ok(dst_gid) => {
+                    &&& dst_gid == old(self).next_graph_id
+                    &&& !old(self).graphs.dom_spec().contains(dst_gid)
+                    &&& final(self).graphs.dom_spec().contains(dst_gid)
+                    &&& final(self).graphs.map_view()[dst_gid].state == GraphState::Live
+                    &&& forall|k: (BucketId, GenId)|
+                        final(self).active.dom_spec().contains(k)
+                            ==> final(self).active.map_view()[k] != dst_gid
+                    &&& forall|r: RangeId|
+                        final(self).graph_names.dom_spec().contains((dst_gid, r))
+                            ==> final(self).graph_leases.dom_spec().contains((dst_gid, r))
+                }
+                Err(_) => *final(self) == *old(self),
+            },
+    {
+        let Some(src_rec) = self.graphs.get(&src_gid) else {
+            return Err(LifecycleError::SourceGraphMissing);
+        };
+        if !matches!(src_rec.state, GraphState::Live) {
+            return Err(LifecycleError::GraphNotLive);
+        }
+        if self.next_graph_id == u64::MAX {
+            return Err(LifecycleError::Overflow);
+        }
+
+        // Collect all `(range, epoch)` pairs addressed by `src_gid`.
+        let mut inherited: Vec<(RangeId, u64)> = Vec::new();
+        let n = self.graph_names.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                n == self.graph_names.keys_spec().len(),
+                0 <= i <= n,
+                self.graphs.dom_spec().contains(src_gid),
+                self.graphs.map_view()[src_gid].state == GraphState::Live,
+                forall|j: int|
+                    0 <= j < inherited@.len() ==> {
+                        let pair = #[trigger] inherited@[j];
+                        &&& self.graph_names.dom_spec().contains((src_gid, pair.0))
+                        &&& self.graph_names.map_view()[(src_gid, pair.0)] == pair.1
+                        &&& self.ranges.dom_spec().contains(pair.0)
+                        &&& self.ranges.map_view()[pair.0].mapped
+                        &&& self.ranges.map_view()[pair.0].epoch == pair.1
+                    },
+            decreases n - i,
+        {
+            let k = *self.graph_names.key_at(i);
+            if k.0 == src_gid {
+                let ep = *self.graph_names.val_at(i);
+                proof {
+                    self.graph_names.lemma_map_view_at(i as int);
+                    assert(self.graph_leases.dom_spec().contains((src_gid, k.1)));
+                }
+                inherited.push((k.1, ep));
+            }
+            i = i + 1;
+        }
+
+        let dst_gid = self.next_graph_id;
+        proof {
+            assert forall|k: (BucketId, GenId)|
+                self.active.dom_spec().contains(k) implies self.active.map_view()[k] != dst_gid by {
+                let (b, g) = k;
+                assert(self.active.dom_spec().contains((b, g)));
+                let existing = self.active.map_view()[(b, g)];
+                assert(self.graphs.dom_spec().contains(existing));
+                assert(existing < self.next_graph_id);
+            };
+        }
+        self.next_graph_id = self.next_graph_id + 1;
+        let _ = self.graphs.insert(
+            dst_gid,
+            GraphRecord {
+                state: GraphState::Live,
+                launched: false,
+                observed: false,
+            },
+        );
+        let mut j: usize = 0;
+        while j < inherited.len()
+            invariant
+                self.inv(),
+                self.serving == old(self).serving,
+                self.phase == old(self).phase,
+                self.next_gen == old(self).next_gen,
+                self.kept_gen == old(self).kept_gen,
+                self.examined == old(self).examined,
+                self.pending == old(self).pending,
+                self.switched == old(self).switched,
+                self.held == old(self).held,
+                self.unexamined == old(self).unexamined,
+                self.active == old(self).active,
+                dst_gid == old(self).next_graph_id,
+                !old(self).graphs.dom_spec().contains(dst_gid),
+                self.graphs.dom_spec().contains(dst_gid),
+                self.graphs.map_view()[dst_gid].state == GraphState::Live,
+                forall|k: (BucketId, GenId)|
+                    self.active.dom_spec().contains(k) ==> self.active.map_view()[k] != dst_gid,
+                0 <= j <= inherited@.len(),
+                forall|m: int|
+                    0 <= m < inherited@.len() ==> {
+                        let pair = #[trigger] inherited@[m];
+                        &&& self.ranges.dom_spec().contains(pair.0)
+                        &&& self.ranges.map_view()[pair.0].mapped
+                        &&& self.ranges.map_view()[pair.0].epoch == pair.1
+                    },
+            decreases inherited@.len() - j,
+        {
+            let (r, ep) = inherited[j];
+            let _ = self.graph_names.insert((dst_gid, r), ep);
+            // Guard (`RetargetDropsLease`): retargeted graph MUST inherit every lease from source.
+            let _ = self.graph_leases.insert((dst_gid, r), true);
+            j = j + 1;
+        }
+        Ok(dst_gid)
+    }
+
+    /// Creates an in-place retargeted graph for `(bucket, next)` inheriting every addressed range
+    /// and live range lease of `bucket`'s currently served graph (`RetargetLeaseInherited`).
+    pub fn retarget(&mut self, bucket: BucketId, next: GenId) -> (res: Result<GraphId, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            match res {
+                Ok(dst_gid) => {
+                    &&& final(self).active.dom_spec().contains((bucket, next))
+                    &&& final(self).active.map_view()[(bucket, next)] == dst_gid
+                    &&& final(self).graphs.dom_spec().contains(dst_gid)
+                    &&& final(self).graphs.map_view()[dst_gid].state == GraphState::Live
+                    &&& forall|r: RangeId|
+                        final(self).graph_names.dom_spec().contains((dst_gid, r))
+                            ==> final(self).graph_leases.dom_spec().contains((dst_gid, r))
+                }
+                Err(_) => *final(self) == *old(self),
+            },
+    {
+        if !matches!(self.phase, Phase::Preparing) || self.next_gen != Some(next) {
+            return Err(LifecycleError::NotPreparing);
+        }
+        if self.active.contains_key(&(bucket, next)) {
+            return Err(LifecycleError::BucketNotPending);
+        }
+        if !self.pending.contains_key(&bucket) {
+            return Err(LifecycleError::BucketNotPending);
+        }
+        let Some(src_gen) = self.served_gen(bucket, self.serving) else {
+            return Err(LifecycleError::SourceGraphMissing);
+        };
+        let Some(&src_gid) = self.active.get(&(bucket, src_gen)) else {
+            return Err(LifecycleError::SourceGraphMissing);
+        };
+        let dst_gid = self.retarget_graph(src_gid)?;
+        let _ = self.pending.remove(&bucket);
+        let _ = self.active.insert((bucket, next), dst_gid);
+        Ok(dst_gid)
+    }
+
+    /// Switches `buckets` to `number` ahead of the remaining buckets (during `Preparing`) or
+    /// releases them from `held` (during `Trial`). Refuses if any target bucket is still pending.
+    pub fn switch_buckets(
+        &mut self,
+        number: GenId,
+        buckets: &[BucketId],
+    ) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        match self.phase {
+            Phase::Preparing => {
+                if self.next_gen != Some(number) {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                // Check all buckets before mutating so an error leaves state untouched.
+                let mut ci: usize = 0;
+                while ci < buckets.len()
+                    invariant
+                        self.inv(),
+                        0 <= ci <= buckets@.len(),
+                        forall|j: int|
+                            0 <= j < ci ==> !(self.examined.dom_spec().contains(buckets@[j])
+                                && self.pending.dom_spec().contains(buckets@[j])),
+                    decreases buckets@.len() - ci,
+                {
+                    let b = buckets[ci];
+                    if self.examined.contains_key(&b) && self.pending.contains_key(&b) {
+                        return Err(LifecycleError::BucketPending);
+                    }
+                    ci = ci + 1;
+                }
+                let mut i: usize = 0;
+                while i < buckets.len()
+                    invariant
+                        self.inv(),
+                        self.phase == Phase::Preparing,
+                        0 <= i <= buckets@.len(),
+                        forall|j: int|
+                            0 <= j < buckets@.len() ==> !(self.examined.dom_spec().contains(
+                                buckets@[j],
+                            ) && self.pending.dom_spec().contains(buckets@[j])),
+                    decreases buckets@.len() - i,
+                {
+                    let b = buckets[i];
+                    if self.examined.contains_key(&b) {
+                        let _ = self.switched.insert(b, true);
+                    }
+                    i = i + 1;
+                }
+                Ok(())
+            }
+            Phase::Trial => {
+                if self.serving != number {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                let mut ci: usize = 0;
+                while ci < buckets.len()
+                    invariant
+                        self.inv(),
+                        0 <= ci <= buckets@.len(),
+                        forall|j: int|
+                            0 <= j < ci ==> !(self.held.dom_spec().contains(buckets@[j])
+                                && self.pending.dom_spec().contains(buckets@[j])),
+                    decreases buckets@.len() - ci,
+                {
+                    let b = buckets[ci];
+                    if self.held.contains_key(&b) && self.pending.contains_key(&b) {
+                        return Err(LifecycleError::BucketPending);
+                    }
+                    ci = ci + 1;
+                }
+                let mut i: usize = 0;
+                while i < buckets.len()
+                    invariant
+                        self.inv(),
+                        self.phase == Phase::Trial,
+                        0 <= i <= buckets@.len(),
+                        forall|j: int|
+                            0 <= j < buckets@.len() ==> !(self.held.dom_spec().contains(buckets@[j])
+                                && self.pending.dom_spec().contains(buckets@[j])),
+                    decreases buckets@.len() - i,
+                {
+                    let b = buckets[i];
+                    if self.held.contains_key(&b) {
+                        let _ = self.held.remove(&b);
+                    }
+                    i = i + 1;
+                }
+                Ok(())
+            }
+            Phase::Steady => Err(LifecycleError::NotInFlight),
+        }
+    }
+
+    /// Switches to the prepared generation `number` whole, entering `Trial` while retaining
+    /// `kept` and all `kept` graphs (`ReleaseAtSwitch` protection: no `kept` graph is dropped).
+    pub fn switch(&mut self, number: GenId) -> (res: Result<(), LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            res.is_ok() ==> (
+                final(self).phase == Phase::Trial
+                    && final(self).serving == number
+                    && final(self).kept_gen == Some(old(self).serving)
+                    && final(self).active == old(self).active
+                    && final(self).graphs == old(self).graphs
+            ),
+    {
+        if !matches!(self.phase, Phase::Preparing) || self.next_gen != Some(number) {
+            return Err(LifecycleError::NotPreparing);
+        }
+        let mut next_held: DenseMap<BucketId, bool> = DenseMap::new();
+        let n = self.examined.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                self.phase == Phase::Preparing,
+                next_held.wf(),
+                n == self.examined.keys_spec().len(),
+                0 <= i <= n,
+                forall|b: BucketId|
+                    next_held.dom_spec().contains(b) ==> (
+                        self.examined.dom_spec().contains(b)
+                            && !self.switched.dom_spec().contains(b)
+                    ),
+                forall|j: int|
+                    0 <= j < i && !self.switched.dom_spec().contains(self.examined.keys_spec()[j])
+                        ==> next_held.dom_spec().contains(self.examined.keys_spec()[j]),
+            decreases n - i,
+        {
+            let b = *self.examined.key_at(i);
+            if !self.switched.contains_key(&b) {
+                let _ = next_held.insert(b, true);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|b: BucketId|
+                self.pending.dom_spec().contains(b) implies next_held.dom_spec().contains(b) by {
+                assert(self.examined.dom_spec().contains(b));
+                assert(!self.switched.dom_spec().contains(b));
+                let idx = choose|j: int|
+                    0 <= j < self.examined.keys_spec().len() && self.examined.keys_spec()[j] == b;
+                assert(next_held.dom_spec().contains(self.examined.keys_spec()[idx]));
+            };
+            assert forall|b: BucketId|
+                self.unexamined.dom_spec().contains(b) implies !next_held.dom_spec().contains(b) by {
+                assert(!self.examined.dom_spec().contains(b));
+            };
+        }
+        let kept = self.serving;
+        self.serving = number;
+        self.phase = Phase::Trial;
+        self.next_gen = None;
+        self.kept_gen = Some(kept);
+        self.examined.clear();
+        self.switched.clear();
+        self.held = next_held;
+        Ok(())
+    }
+
+    /// Whether `active` holds a newer generation `g2 > gen` for `bucket`.
+    fn has_newer_graph(&self, bucket: BucketId, gen_id: GenId) -> (res: bool)
+        requires
+            self.active.wf(),
+        ensures
+            res <==> exists|g2: GenId|
+                self.active.dom_spec().contains((bucket, g2)) && g2 > gen_id,
+    {
+        let n = self.active.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.active.wf(),
+                n == self.active.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i ==> !(self.active.keys_spec()[j].0 == bucket
+                        && self.active.keys_spec()[j].1 > gen_id),
+            decreases n - i,
+        {
+            let entry = *self.active.key_at(i);
+            if entry.0 == bucket && entry.1 > gen_id {
+                proof {
+                    assert(self.active.keys_spec()[i as int] == (bucket, entry.1));
+                    assert(self.active.dom_spec().contains((bucket, entry.1)));
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|g2: GenId|
+                !(self.active.dom_spec().contains((bucket, g2)) && g2 > gen_id) by {
+                if self.active.dom_spec().contains((bucket, g2)) && g2 > gen_id {
+                    let idx = choose|j: int|
+                        0 <= j < self.active.keys_spec().len()
+                            && self.active.keys_spec()[j] == (bucket, g2);
+                    assert(!(self.active.keys_spec()[idx].0 == bucket
+                        && self.active.keys_spec()[idx].1 > gen_id));
+                }
+            };
+        }
+        false
+    }
+
+    /// Commits the trial of generation `number`.
+    ///
+    /// Proves:
+    /// - `PendingEmptyBeforeCommit`: refuses if any bucket is still pending;
+    /// - `UnexaminedEvictedOnCommit`: evicts every `(bucket, g)` where `bucket` was captured
+    ///   on-demand under `kept` after Prepare began (`bucket in unexamined`) and `g != number`,
+    ///   as well as every graph superseded by a newer generation for the same bucket.
+    pub fn commit(&mut self, number: GenId) -> (res: Result<CommitPlan, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            res.is_ok() ==> (
+                old(self).phase == Phase::Trial
+                    && old(self).serving == number
+                    && old(self).pending.dom_spec().is_empty()
+                    && final(self).phase == Phase::Steady
+                    && final(self).serving == number
+                    && forall|b: BucketId, g: GenId|
+                        old(self).unexamined.dom_spec().contains(b) && g != number
+                            ==> !final(self).active.dom_spec().contains((b, g))
+            ),
+    {
+        if !matches!(self.phase, Phase::Trial) || self.serving != number {
+            return Err(LifecycleError::NotTrial);
+        }
+        // Guard (`PendingEmptyBeforeCommit`): all examined buckets must be installed before commit.
+        if !self.pending.is_empty() {
+            return Err(LifecycleError::PendingNotEmpty);
+        }
+        proof {
+            assert(self.pending.dom_spec() =~= Set::empty());
+        }
+
+        // Collect all keys to evict: superseded older graphs AND unexamined older-gen graphs.
+        let mut evict: Vec<(BucketId, GenId)> = Vec::new();
+        let n = self.active.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                self.phase == Phase::Trial,
+                self.serving == number,
+                n == self.active.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i ==> {
+                        let k = #[trigger] self.active.keys_spec()[j];
+                        (self.unexamined.dom_spec().contains(k.0) && k.1 != number)
+                            ==> evict@.contains(k)
+                    },
+            decreases n - i,
+        {
+            let k = *self.active.key_at(i);
+            let superseded = self.has_newer_graph(k.0, k.1);
+            // Guard (`UnexaminedLeakedAtCommit`): evict unexamined cold buckets of older gens.
+            let stale_unexamined = self.unexamined.contains_key(&k.0) && k.1 != number;
+            let ghost prev_ev = evict@;
+            if superseded || stale_unexamined {
+                evict.push(k);
+                proof {
+                    assert forall|j: int| 0 <= j < i implies {
+                        let key = #[trigger] self.active.keys_spec()[j];
+                        (self.unexamined.dom_spec().contains(key.0) && key.1 != number)
+                            ==> evict@.contains(key)
+                    } by {
+                        let key = self.active.keys_spec()[j];
+                        if self.unexamined.dom_spec().contains(key.0) && key.1 != number {
+                            let m = choose|m: int| 0 <= m < prev_ev.len() && prev_ev[m] == key;
+                            assert(evict@[m] == key);
+                        }
+                    };
+                    assert(evict@[prev_ev.len() as int] == k);
+                }
+            }
+            i = i + 1;
+        }
+
+        // Remove each evicted key from `active` and transition its `GraphId` to `Dropped`.
+        let mut ei: usize = 0;
+        while ei < evict.len()
+            invariant
+                self.inv(),
+                self.phase == Phase::Trial,
+                self.serving == number,
+                self.unexamined == old(self).unexamined,
+                0 <= ei <= evict@.len(),
+                forall|j: int|
+                    0 <= j < ei ==> !self.active.dom_spec().contains(evict@[j]),
+                forall|k: (BucketId, GenId)|
+                    self.active.dom_spec().contains(k) ==> old(self).active.dom_spec().contains(k),
+                forall|j: int|
+                    0 <= j < old(self).active.keys_spec().len() ==> {
+                        let k = #[trigger] old(self).active.keys_spec()[j];
+                        (old(self).unexamined.dom_spec().contains(k.0) && k.1 != number)
+                            ==> evict@.contains(k)
+                    },
+            decreases evict@.len() - ei,
+        {
+            let k = evict[ei];
+            if let Some(gid) = self.active.remove(&k) {
+                proof {
+                    assert forall|other: (BucketId, GenId)|
+                        self.active.dom_spec().contains(other)
+                        implies self.active.map_view()[other] != gid by {
+                        assert(other != k);
+                    };
+                }
+                let _ = self.drop_graph_inner(gid);
+            }
+            ei = ei + 1;
+        }
+
+        proof {
+            assert forall|b: BucketId, g: GenId|
+                old(self).unexamined.dom_spec().contains(b) && g != number
+                implies !self.active.dom_spec().contains((b, g)) by {
+                if self.active.dom_spec().contains((b, g)) {
+                    assert(old(self).active.dom_spec().contains((b, g)));
+                    let idx = choose|j: int|
+                        0 <= j < old(self).active.keys_spec().len()
+                            && old(self).active.keys_spec()[j] == (b, g);
+                    assert(evict@.contains((b, g)));
+                    let ej = choose|j: int| 0 <= j < evict@.len() && evict@[j] == (b, g);
+                    assert(!self.active.dom_spec().contains(evict@[ej]));
+                }
+            };
+        }
+
+        self.phase = Phase::Steady;
+        self.next_gen = None;
+        self.kept_gen = None;
+        self.examined.clear();
+        self.pending.clear();
+        self.switched.clear();
+        self.held.clear();
+        self.unexamined.clear();
+        Ok(CommitPlan { evict })
+    }
+
+    /// Rolls back generation `number` (either `Preparing { next == number }` or
+    /// `Trial { serving == number }`).
+    ///
+    /// Proves `UnexaminedPreservedOnRollback`: every graph of `kept` (including cold buckets
+    /// captured on-demand into `unexamined`) remains intact and `Live` in `active`.
+    pub fn rollback(&mut self, number: GenId) -> (res: Result<RollbackPlan, LifecycleError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            res.is_ok() ==> (
+                final(self).phase == Phase::Steady
+                    && forall|b: BucketId| !final(self).active.dom_spec().contains((b, number))
+                    && forall|b: BucketId, g: GenId|
+                        old(self).active.dom_spec().contains((b, g)) && g != number
+                            ==> final(self).active.dom_spec().contains((b, g))
+            ),
+    {
+        let restored_serving = match self.phase {
+            Phase::Preparing => {
+                if self.next_gen != Some(number) {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                self.serving
+            }
+            Phase::Trial => {
+                if self.serving != number {
+                    return Err(LifecycleError::WrongGeneration);
+                }
+                match self.kept_gen {
+                    Some(k) => k,
+                    None => return Err(LifecycleError::NotTrial),
+                }
+            }
+            Phase::Steady => return Err(LifecycleError::NotInFlight),
+        };
+
+        let mut evict: Vec<(BucketId, GenId)> = Vec::new();
+        let n = self.active.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                n == self.active.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i && (#[trigger] self.active.keys_spec()[j]).1 == number
+                        ==> evict@.contains(self.active.keys_spec()[j]),
+                forall|j: int|
+                    0 <= j < evict@.len() ==> evict@[j].1 == number,
+            decreases n - i,
+        {
+            let k = *self.active.key_at(i);
+            let ghost prev_ev = evict@;
+            if k.1 == number {
+                evict.push(k);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && (#[trigger] self.active.keys_spec()[j]).1 == number
+                        implies evict@.contains(self.active.keys_spec()[j]) by {
+                        let key = self.active.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev_ev.len() && prev_ev[m] == key;
+                        assert(evict@[m] == key);
+                    };
+                    assert(evict@[prev_ev.len() as int] == k);
+                }
+            }
+            i = i + 1;
+        }
+
+        let mut ei: usize = 0;
+        while ei < evict.len()
+            invariant
+                self.inv(),
+                0 <= ei <= evict@.len(),
+                forall|j: int| 0 <= j < evict@.len() ==> evict@[j].1 == number,
+                forall|j: int| 0 <= j < ei ==> !self.active.dom_spec().contains(evict@[j]),
+                forall|b: BucketId, g: GenId|
+                    old(self).active.dom_spec().contains((b, g)) && g != number
+                        ==> self.active.dom_spec().contains((b, g)),
+                forall|k: (BucketId, GenId)|
+                    self.active.dom_spec().contains(k) ==> old(self).active.dom_spec().contains(k),
+                forall|j: int|
+                    0 <= j < old(self).active.keys_spec().len()
+                        && old(self).active.keys_spec()[j].1 == number
+                        ==> evict@.contains(old(self).active.keys_spec()[j]),
+            decreases evict@.len() - ei,
+        {
+            let k = evict[ei];
+            if let Some(gid) = self.active.remove(&k) {
+                proof {
+                    assert forall|other: (BucketId, GenId)|
+                        self.active.dom_spec().contains(other)
+                        implies self.active.map_view()[other] != gid by {
+                        assert(other != k);
+                    };
+                }
+                let _ = self.drop_graph_inner(gid);
+            }
+            ei = ei + 1;
+        }
+
+        proof {
+            assert forall|b: BucketId| !self.active.dom_spec().contains((b, number)) by {
+                if self.active.dom_spec().contains((b, number)) {
+                    assert(old(self).active.dom_spec().contains((b, number)));
+                    let idx = choose|j: int|
+                        0 <= j < old(self).active.keys_spec().len()
+                            && old(self).active.keys_spec()[j] == (b, number);
+                    assert(evict@.contains((b, number)));
+                    let ej = choose|j: int| 0 <= j < evict@.len() && evict@[j] == (b, number);
+                    assert(!self.active.dom_spec().contains(evict@[ej]));
+                }
+            };
+        }
+
+        self.serving = restored_serving;
+        self.phase = Phase::Steady;
+        self.next_gen = None;
+        self.kept_gen = None;
+        self.examined.clear();
+        self.pending.clear();
+        self.switched.clear();
+        self.held.clear();
+        self.unexamined.clear();
+        Ok(RollbackPlan {
+            restored_serving,
+            evict,
+        })
+    }
+
+    /// Pending bucket IDs of the in-flight preparation or trial.
+    pub fn pending_buckets(&self) -> (res: Vec<BucketId>)
+        requires
+            self.inv(),
+    {
+        let mut out: Vec<BucketId> = Vec::new();
+        let n = self.pending.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.pending.wf(),
+                n == self.pending.keys_spec().len(),
+                0 <= i <= n,
+            decreases n - i,
+        {
+            out.push(*self.pending.key_at(i));
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Whether any unexamined cold bucket captured during preparation has not yet been replaced
+    /// during `Trial`.
+    pub fn has_unexamined(&self) -> (res: bool)
+        requires
+            self.inv(),
+    {
+        matches!(self.phase, Phase::Trial) && !self.unexamined.is_empty()
+    }
+
+    /// Steps one [`LifecycleInput`] synchronously and returns its [`LifecycleOutput`].
+    pub fn step(&mut self, input: LifecycleInput) -> (out: LifecycleOutput)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        match input {
+            LifecycleInput::MapRange { range } => match self.map_range(range) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::GiveBackRange { range } => match self.give_back_range(range) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::ReleaseRange { range } => match self.release_range(range) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::RemapRange { range } => match self.remap_range(range) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::Prepare { next, buckets } => match self.prepare(next, buckets.as_slice()) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::PrepareShape { next } => match self.prepare_shape(next) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::InstallBackground {
+                bucket,
+                generation,
+                has_graph,
+                ranges,
+            } => match self.install_background(bucket, generation, has_graph, ranges.as_slice()) {
+                Ok(outcome) => LifecycleOutput::Installed(outcome),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::InstallOnDemand {
+                bucket,
+                generation,
+                ranges,
+            } => match self.install_on_demand(bucket, generation, ranges.as_slice()) {
+                Ok(outcome) => LifecycleOutput::Installed(outcome),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::Retarget { bucket, next } => match self.retarget(bucket, next) {
+                Ok(gid) => LifecycleOutput::Retargeted(gid),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::SwitchBuckets { generation, buckets } => {
+                match self.switch_buckets(generation, buckets.as_slice()) {
+                    Ok(()) => LifecycleOutput::Ok,
+                    Err(e) => LifecycleOutput::Refused(e),
+                }
+            }
+            LifecycleInput::Switch { generation } => match self.switch(generation) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::Commit { generation } => match self.commit(generation) {
+                Ok(plan) => LifecycleOutput::Committed(plan),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::Rollback { generation } => match self.rollback(generation) {
+                Ok(plan) => LifecycleOutput::RolledBack(plan),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::Launch { bucket, stamp } => match self.launch_bucket(bucket, stamp) {
+                Ok(gid) => LifecycleOutput::Launched(gid),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::LaunchGraph { graph } => match self.launch_graph(graph) {
+                Ok(()) => LifecycleOutput::Launched(graph),
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::DropGraph { graph } => match self.drop_graph(graph) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::PassStream => match self.pass_stream() {
+                Ok(_) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+            LifecycleInput::ReturnLeases { graph } => match self.return_leases(graph) {
+                Ok(()) => LifecycleOutput::Ok,
+                Err(e) => LifecycleOutput::Refused(e),
+            },
+        }
+    }
+}
+
+impl Machine for GraphLifecycle {
+    type Input = LifecycleInput;
+    type Output = LifecycleOutput;
+
+    closed spec fn inv(&self) -> bool {
+        &&& self.examined.wf()
+        &&& self.pending.wf()
+        &&& self.switched.wf()
+        &&& self.held.wf()
+        &&& self.unexamined.wf()
+        &&& self.active.wf()
+        &&& self.ranges.wf()
+        &&& self.graphs.wf()
+        &&& self.graph_names.wf()
+        &&& self.graph_leases.wf()
+        &&& self.outputs.wf()
+        &&& self.spec_lease_inv()
+        &&& self.spec_update_inv()
+    }
+
+    closed spec fn spec_step(pre: Self, post: Self, _input: Self::Input) -> bool {
+        pre.inv() && post.inv()
+    }
+
+    fn take(&mut self, input: Self::Input) {
+        let out = self.step(input);
+        self.outputs.push_back(out);
+    }
+
+    fn next(&mut self) -> Option<Self::Output> {
+        self.outputs.pop_front()
+    }
+}
+
+} // verus!

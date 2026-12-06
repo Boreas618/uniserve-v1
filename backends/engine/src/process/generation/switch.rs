@@ -197,6 +197,7 @@ pub(crate) fn switch(
         return switch_whole(
             schedulers,
             ranks,
+            workers,
             served,
             (generation, schedule),
             limits,
@@ -290,6 +291,7 @@ pub(crate) fn switch(
 fn switch_whole(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
+    workers: &[Arc<Worker>],
     served: &Generations,
     (generation, schedule): (u64, &(registry::Module, Option<registry::Module>)),
     (next, kept): (&Arc<GraphLimits>, &Arc<GraphLimits>),
@@ -306,13 +308,22 @@ fn switch_whole(
         }
     };
 
-    // Every rank's buckets are captured before the boundary, which holds the schedulers for the
-    // switch alone.
+    // Wait only for the foreground hot bucket set (already awaited by `ready_first` before
+    // `Prepared`) so switching does not block behind cold buckets continuing in the background;
+    // any cold bucket needed before background capture reaches it is captured on demand.
     let ready = match route {
-        Some(route) => ended(
-            vec![route.ready(generation, None)],
-            &format!("capturing the buckets of generation {generation}"),
-        ),
+        Some(route) => match switch_groups(workers, generation) {
+            Some((groups, before)) => {
+                let what = format!("capturing the hot buckets of generation {generation}");
+                groups[..before].iter().try_for_each(|group| {
+                    ended(vec![route.ready(generation, Some(group.clone()))], &what)
+                })
+            }
+            None => ended(
+                vec![route.ready(generation, None)],
+                &format!("capturing the buckets of generation {generation}"),
+            ),
+        },
         None => Ok(()),
     };
     if let Err(failure) = ready {
@@ -382,19 +393,27 @@ fn switch_whole(
     Ok(())
 }
 
-/// The groups of buckets generation `generation` switches, in order ([`SWITCHED_TOGETHER`] at a
-/// time), and how many of the first groups switch before its trial begins: the hottest group, and
-/// every group of a bucket no kept graph serves, which come first, since the generation's runner
-/// policy may replay such a bucket from its switch on. `None` when no worker of this process
-/// prepares the generation.
+/// The groups of buckets generation `generation` switches, in order: `groups[0]` holds the
+/// compact foreground hot set (`fresh`, clamped to `1..=order.len()`), which switches before the
+/// trial begins (`before = 1`), and the remaining cold buckets follow in chunks of
+/// [`SWITCHED_TOGETHER`] during the trial. `None` when no worker of this process prepares the
+/// generation.
 fn switch_groups(workers: &[Arc<Worker>], generation: u64) -> Option<(Vec<Vec<Key>>, usize)> {
-    let (order, fresh) = workers.iter().find_map(|worker| worker.order(generation))?;
-    let groups: Vec<Vec<Key>> = order
-        .chunks(SWITCHED_TOGETHER)
-        .map(<[Key]>::to_vec)
-        .collect();
-    let before = fresh.div_ceil(SWITCHED_TOGETHER).max(1).min(groups.len());
-    Some((groups, before))
+    let (order, foreground) = workers
+        .iter()
+        .find_map(|worker| worker.foreground(generation))?;
+    if order.is_empty() {
+        return Some((Vec::new(), 0));
+    }
+    let first = foreground.max(1).min(order.len());
+    let mut groups = Vec::with_capacity(1 + order[first..].len().div_ceil(SWITCHED_TOGETHER));
+    groups.push(order[..first].to_vec());
+    groups.extend(
+        order[first..]
+            .chunks(SWITCHED_TOGETHER)
+            .map(<[Key]>::to_vec),
+    );
+    Some((groups, 1))
 }
 
 /// Waits until every rank of `route` installed the groups of buckets generation `generation`

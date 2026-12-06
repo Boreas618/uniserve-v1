@@ -985,6 +985,20 @@ impl WeightBinding {
         }
 
         *reserved = reservations;
+        drop(reserved);
+
+        // Kick off non-blocking background capture of remaining cold startup buckets now that hot
+        // graphs are instantiated and baseline warm device storage has been settled.
+        let workers: Vec<Arc<Worker>> = self
+            .ranks
+            .iter()
+            .filter_map(|rank| lock(rank).worker.upgrade())
+            .collect();
+        for worker in workers {
+            if let Err(error) = worker.warm_up_cold() {
+                tracing::warn!(%error, "could not queue background cold warm-up captures");
+            }
+        }
         Ok(())
     }
 

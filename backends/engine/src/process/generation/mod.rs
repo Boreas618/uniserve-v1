@@ -956,12 +956,22 @@ fn regions(
     options: &Options,
     (shapes, models): (&Shapes, Vec<Option<crate::runner::model::Model>>),
 ) -> Result<Vec<Option<Arc<Reshape>>>> {
+    let same_mods = same_modules(&options.stated, &options.serving).unwrap_or(false);
+    let speculative_changed = options.stated.num_draft_tokens != options.serving.num_draft_tokens
+        || options.stated.rejection_sample_method != options.serving.rejection_sample_method
+        || options.stated.draft_sample_method != options.serving.draft_sample_method
+        || options.stated.synthetic_acceptance_length
+            != options.serving.synthetic_acceptance_length
+        || options.stated.drafter != options.serving.drafter;
+
     let mut reshapes = Vec::with_capacity(workers.len());
     for ((worker, measured), model) in workers.iter().zip(shapes).zip(models) {
         let mut regions = Vec::with_capacity(measured.len());
+        let mut profiles = Vec::with_capacity(measured.len());
         for (index, shape) in measured.iter().enumerate() {
             let Some(shape) = shape else {
                 regions.push((None, 0, 0));
+                profiles.push(None);
                 continue;
             };
             let region = if shape.peak > shape.region {
@@ -984,11 +994,15 @@ fn regions(
                 None
             };
             regions.push((region, shape.values, shape.planning));
+            profiles.push(Some(shape.profiles.clone()));
         }
+        let force_replan = model.is_some() || !same_mods || speculative_changed;
         reshapes.push(Some(Arc::new(Reshape {
             options: options.runners.clone(),
             model,
             regions,
+            profiles,
+            force_replan,
             recapture: options.recapture,
         })));
     }

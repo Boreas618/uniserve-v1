@@ -198,6 +198,14 @@ pub trait Runner: Forward {
         true
     }
 
+    /// Returns any `(bucket, target_generation)` pairs required to replay `batch` that are not
+    /// yet installed in this runner's graphs (for example, cold buckets still queued for
+    /// background warm-up or a reshaped generation's uncaptured cold buckets). Empty once all
+    /// buckets are installed or for runners that handle lazy capture internally.
+    fn missing_buckets(&self, _batch: &Batch) -> Vec<(Bucket, u64)> {
+        Vec::new()
+    }
+
     /// The collective groups this runner communicates over, whose communicators its worker
     /// destroys once the runner, its capture instances and the graphs they captured are gone
     /// ([`Worker`](crate::worker::Worker)): its graphs' groups ([`Graphs::groups`]) by default.

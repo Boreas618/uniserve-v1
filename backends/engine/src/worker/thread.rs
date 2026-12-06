@@ -24,7 +24,7 @@ use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
 use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::{Graph, Retargeted};
+use crate::runner::graphs::Retargeted;
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
@@ -53,11 +53,9 @@ pub(super) struct Thread {
     kernels: BTreeMap<u64, Arc<Generation>>,
     /// The capture thread, which the worker hands warm-up's and each generation's buckets.
     capturer: Capturer,
-    /// What the capture thread made ready, as the worker installs it.
+    /// What the capture thread made ready, as the worker installs it (wrapping the verified
+    /// `CaptureCoordinator`).
     readiness: Arc<Readiness>,
-    /// The flag of each generation passed to the capture thread, which a rollback sets so the
-    /// thread examines no further bucket of it.
-    cancelled: BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     counters: Arc<Counters>,
     /// The context's sticky error, once one was seen: every launch after it fails, so the
     /// worker issues nothing more and fails each job with this error.
@@ -141,7 +139,6 @@ impl Thread {
             kernels,
             capturer,
             readiness,
-            cancelled: BTreeMap::new(),
             counters,
             sticky: None,
             fault,
@@ -568,16 +565,16 @@ impl Thread {
                 self.capture()?;
                 Ok(done)
             }
+            Job::CaptureCold => {
+                self.capture_cold()?;
+                Ok(done)
+            }
             Job::Prepare(next, change) => {
                 self.prepare(&next, change)?;
                 Ok(done)
             }
-            Job::Captured {
-                generation,
-                key,
-                result,
-            } => {
-                self.captured(generation, key, result)?;
+            Job::Captured { generation, key } => {
+                self.captured(generation, key)?;
                 Ok(done)
             }
             Job::SwitchBuckets(number, keys) => {
@@ -705,6 +702,16 @@ impl Thread {
         // Every forward of the batch replays graphs of at most the generation its scheduler
         // stamped it with.
         self.runners[index].graphs().stamp(batch.kernels);
+
+        // If a batch hits a cold bucket whose background capture has not yet finished, capture it
+        // on demand on this rank's capture thread before entering `start()` / `execute()` so all
+        // TP ranks enter `Graphs::replay` and `LaunchBarrier` in lockstep without eager fallback.
+        if forwards(&batch)
+            && !empty(&batch)
+            && let Err(error) = self.ensure_captured(index, &batch)
+        {
+            return Err(self.failed(error, sequence, copies.copies));
+        }
 
         // A numbered batch whose work runs on beyond its runner's call (host work on a thread
         // pool, or a step the device computes while the worker issues the next) leaves the worker
@@ -1186,6 +1193,41 @@ impl Thread {
     ///
     /// Every bucket was planned by the rank's load, before any worker of the process started, so
     /// the capture thread captures them without a planning walk.
+    /// Synchronously captures any uncaptured cold bucket(s) required to replay `batch` on
+    /// runner `index` by checking the capture stash or issuing a high-priority `CaptureNow`
+    /// request to this rank's capture thread.
+    fn ensure_captured(&mut self, index: usize, batch: &Batch) -> Result<()> {
+        let missing = self.runners[index].missing_buckets(batch);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let serving_gen = self.serving().ok();
+        for (bucket, target_gen) in missing {
+            let kernels = self.kernels.get(&target_gen).cloned().ok_or_else(|| {
+                Error::Invariant(format!(
+                    "on-demand capture for bucket {bucket} names generation {target_gen}, which \
+                     the worker does not hold"
+                ))
+            })?;
+            let serving = serving_gen
+                .as_ref()
+                .filter(|s| s.number() != target_gen)
+                .cloned();
+            let key = (index, bucket.clone());
+            let graph =
+                self.capturer
+                    .capture_now(target_gen, kernels, serving, key.clone(), false)?;
+            self.runners[index]
+                .graphs()
+                .install_on_demand(&bucket, target_gen, graph)?;
+            self.readiness.ready(target_gen, key);
+        }
+        Ok(())
+    }
+
+    /// Warms up: hands the minimal foreground hot startup buckets of each runner to the capture
+    /// thread under the serving generation. Remaining cold buckets are queued asynchronously by
+    /// [`Thread::capture_cold`] once warm instantiation and quota reservation complete.
     fn capture(&mut self) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
@@ -1200,10 +1242,10 @@ impl Thread {
         let mut buckets = Vec::new();
         for (index, runner) in self.runners.iter().enumerate() {
             let captured = runner.graphs().buckets();
+            let all = runner.buckets();
+            let hot = crate::runner::buckets::hot_startup_buckets(&all);
             buckets.extend(
-                runner
-                    .buckets()
-                    .into_iter()
+                hot.into_iter()
                     .filter(|bucket| !captured.contains(bucket))
                     .map(|bucket| ((index, bucket), None)),
             );
@@ -1223,21 +1265,71 @@ impl Thread {
             }
         }
 
+        let hot_len = buckets.len();
         self.queue.note(format!(
-            "warming up: {} buckets passed to the capture thread",
-            buckets.len()
+            "warming up: {hot_len} hot buckets passed to the capture thread"
         ));
         let buckets = buckets
             .into_iter()
             .map(|(key, held)| (key, held, true))
             .collect();
-        self.hand_with_extra(
+        self.hand_with_retargets(
             kernels,
             None,
             buckets,
+            Vec::new(),
             (capture::Instances::new(), extra_capturers, false),
+            (hot_len, false),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
+    }
+
+    /// Queues all remaining uncaptured cold buckets of the serving generation asynchronously onto
+    /// the capture thread (without pre-instantiating them and without touching readiness waiters).
+    /// Cold buckets are ordered in rank-sharded stripes so peer ranks share GEMM selection tuning.
+    fn capture_cold(&mut self) -> Result<()> {
+        let kernels = self.serving()?;
+        let number = kernels.number();
+        let ranks = self.sequences.ranks();
+
+        let mut buckets = Vec::new();
+        for (index, runner) in self.runners.iter().enumerate() {
+            let captured = runner.graphs().buckets();
+            let remaining: Vec<Bucket> = runner
+                .buckets()
+                .into_iter()
+                .filter(|bucket| !captured.contains(bucket))
+                .collect();
+            let ordered = crate::runner::buckets::rank_sharded_order(&remaining, self.rank, ranks);
+            buckets.extend(
+                ordered
+                    .into_iter()
+                    .map(|bucket| ((index, bucket), None, true)),
+            );
+        }
+        if buckets.is_empty() {
+            return Ok(());
+        }
+
+        tracing::info!(
+            device = ?self.device,
+            generation = number,
+            cold_buckets = buckets.len(),
+            "queuing remaining cold buckets for non-blocking background capture"
+        );
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.capturer.submit(Work {
+            kernels,
+            serving: None,
+            buckets,
+            retargets: Vec::new(),
+            instances: capture::Instances::new(),
+            extra_capturers: BTreeMap::new(),
+            recapture: false,
+            force_replan: false,
+            resident: BTreeMap::new(),
+            cancelled,
+        })
     }
 
     /// Begins the preparation of `next` on every runner and hands its buckets to the capture
@@ -1255,6 +1347,10 @@ impl Thread {
     ///   that profiled them; every other bucket keeps its graph.
     fn prepare(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
         let number = next.number();
+        // Cancel any still-running background cold capture of an older serving generation through
+        // `CaptureCoordinator` so it stops before this generation's preparation starts and cannot
+        // install stale graphs later.
+        self.capturer.cancel_background_older_than(number);
         let serving = self.serving()?;
 
         let (reshape, mut replacement) = match change {
@@ -1267,37 +1363,47 @@ impl Thread {
             || replacement
                 .as_ref()
                 .is_some_and(|replacement| replacement.recapture);
+        let force_replan = reshape.as_deref().is_none_or(|r| r.force_replan);
 
         // The device prepares a generation on all of its runners or on none: a runner that
         // refuses it ends the preparation of the runners before it.
-        let mut buckets = Vec::new();
+        let mut hot_buckets = Vec::new();
+        let mut cold_buckets = Vec::new();
+        let mut retargets = Vec::new();
         let mut instances = capture::Instances::new();
+        let mut foreground_retargets = 0_usize;
         for index in 0..self.runners.len() {
             let remodel = replacement.as_mut().map(|replacement| {
                 let profiled = replacement.runners.get_mut(index).and_then(Option::take);
                 (&replacement.model, profiled)
             });
-            let prepared = self.prepare_runner(index, next, reshape.as_deref(), remodel);
-            let (sent, shaped) = match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    for earlier in &mut self.runners[..=index] {
-                        earlier.rollback_model(number);
-                        let given_back = earlier
-                            .rollback_shape(number)
-                            .and_then(|_| earlier.graphs().rollback(number));
-                        if let Err(error) = given_back {
-                            tracing::debug!(
-                                %error,
-                                generation = number,
-                                "a refused preparation left nothing to end"
-                            );
+            let prepared = self.prepare_runner(index, next, reshape.as_deref(), remodel, recapture);
+            let (mut sent, runner_retargets, shaped, runner_hot_sent, runner_hot_retargets) =
+                match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        for earlier in &mut self.runners[..=index] {
+                            earlier.rollback_model(number);
+                            let given_back = earlier
+                                .rollback_shape(number)
+                                .and_then(|_| earlier.graphs().rollback(number));
+                            if let Err(error) = given_back {
+                                tracing::debug!(
+                                    %error,
+                                    generation = number,
+                                    "a refused preparation left nothing to end"
+                                );
+                            }
                         }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
-            buckets.extend(sent);
+                };
+            let split = runner_hot_sent.min(sent.len());
+            let rest = sent.split_off(split);
+            hot_buckets.extend(sent);
+            cold_buckets.extend(rest);
+            retargets.extend(runner_retargets);
+            foreground_retargets += runner_hot_retargets;
             if let Some(shaped) = shaped {
                 instances.insert(index, shaped);
             }
@@ -1317,22 +1423,40 @@ impl Thread {
 
         self.kernels.insert(number, Arc::clone(next));
 
-        // The buckets no serving graph serves come first, every runner's, the most replayed
-        // after them in each runner's order: they switch before the generation serves whole.
-        buckets.sort_by_key(|(_, held, _)| held.is_some());
+        // Keep all foreground hot buckets ahead of background cold buckets; within each tier,
+        // buckets with no serving graph come first.
+        hot_buckets.sort_by_key(|(_, held, _)| held.is_some());
+        cold_buckets.sort_by_key(|(_, held, _)| held.is_some());
+        let foreground = if retargets.is_empty() {
+            hot_buckets.len()
+        } else if hot_buckets.is_empty() {
+            foreground_retargets.max(1).min(retargets.len())
+        } else {
+            // Retargets run before captures in `order` (at ~1 ms each across the background pool),
+            // so covering them plus `hot_buckets` guarantees every hot captured bucket is ready
+            // before `Prepared` and `Switch`.
+            retargets.len() + hot_buckets.len()
+        };
+        let mut buckets = hot_buckets;
+        buckets.extend(cold_buckets);
 
         tracing::info!(
             device = ?self.device,
             generation = number,
             buckets = buckets.len(),
+            retargets = retargets.len(),
+            foreground,
+            force_replan,
             instances = instances.len(),
             "a generation's buckets were passed to the capture thread"
         );
-        self.hand(
+        self.hand_with_retargets(
             Arc::clone(next),
             Some(serving),
             buckets,
-            (instances, recapture),
+            retargets,
+            (instances, BTreeMap::new(), recapture),
+            (foreground, force_replan),
         )
     }
 
@@ -1379,7 +1503,9 @@ impl Thread {
         let mut buckets = Vec::new();
         let mut retargets = Vec::new();
         let mut copies = Vec::with_capacity(self.runners.len());
+        let mut foreground = 0_usize;
         for (index, (mut held, captured, copied)) in planned.into_iter().enumerate() {
+            let uses = self.runners[index].graphs().uses_snapshot();
             let begun = (|| -> Result<(Vec<Bucket>, Retargets)> {
                 let graphs = self.runners[index].graphs();
                 let all: Vec<Bucket> = copied.iter().chain(captured.iter()).cloned().collect();
@@ -1411,6 +1537,20 @@ impl Thread {
                     return Err(error);
                 }
             };
+            let runner_total = runner_retargets.len() + order.len();
+            if runner_total > 0 {
+                let active = runner_retargets
+                    .iter()
+                    .filter(|((_, b), _)| uses.get(b).copied().unwrap_or(0) > 0)
+                    .count()
+                    + order
+                        .iter()
+                        .filter(|b| uses.get(*b).copied().unwrap_or(0) > 0)
+                        .count();
+                foreground += active
+                    .clamp(1, crate::runner::buckets::HOT_UPDATE_CAP)
+                    .min(runner_total);
+            }
             copies.push(runner_retargets.len());
             retargets.extend(runner_retargets);
             buckets.extend(order.into_iter().map(|bucket| {
@@ -1426,6 +1566,7 @@ impl Thread {
             generation = number,
             copied = ?copies,
             captured = buckets.len(),
+            foreground,
             "a generation of other kernel sources queued background graph retargets"
         );
         self.hand_with_retargets(
@@ -1434,29 +1575,40 @@ impl Thread {
             buckets,
             retargets,
             (capture::Instances::new(), BTreeMap::new(), false),
+            (foreground, false),
         )
     }
 
-    /// Begins `next` on runner `index` ([`Thread::prepare`]): the buckets it hands the capture
-    /// thread, and when it prepared a shape under `reshape` or computes with the model of
-    /// `remodel` (with what profiling the runner with it found), the forward instances the
-    /// capture thread captures its buckets over.
+    /// Begins `next` on runner `index` ([`Thread::prepare`]): returns the buckets to capture,
+    /// any ABI-compatible `Graph::with_functions` retarget plans, optional shaped/model forward
+    /// instances for the capture thread, and `(hot_captures, hot_retargets)` foreground counts.
+    #[expect(clippy::type_complexity)]
     fn prepare_runner(
         &mut self,
         index: usize,
         next: &Arc<Generation>,
         reshape: Option<&Reshape>,
         remodel: Option<(&crate::runner::model::Model, Option<Profiled>)>,
-    ) -> Result<(Vec<capture::Handed>, Option<capture::Pair>)> {
+        recapture: bool,
+    ) -> Result<(
+        Vec<capture::Handed>,
+        Retargets,
+        Option<capture::Pair>,
+        usize,
+        usize,
+    )> {
         let number = next.number();
+        let rank = self.rank;
+        let ranks = self.sequences.ranks();
         let runner = self
             .runners
             .get_mut(index)
             .ok_or_else(|| Error::Invariant(format!("the worker holds no runner {index}")))?;
 
         // A runner the generation's model concerns computes the generation with it, in its own
-        // graphs: the buckets the model changes are captured again beside them over the instances
-        // that profiled them, and the others keep their graphs.
+        // graphs: changed buckets with identical fingerprints/copies and ABI-compatible cubin
+        // replacements use zero-recapture `Graph::with_functions` retargeting; remaining changed
+        // buckets are captured again over the instances that profiled them.
         if let Some((model, Some(profiled))) = remodel {
             if !runner.prepare_model(number, model)? {
                 return Err(Error::Invariant(format!(
@@ -1464,20 +1616,62 @@ impl Thread {
                      compute with it"
                 )));
             }
-            let changed: BTreeMap<Bucket, Option<crate::runner::graphs::Launches>> =
+            let uses = runner.graphs().uses_snapshot();
+            let mut changed: BTreeMap<Bucket, Option<crate::runner::graphs::Launches>> =
                 profiled.changed.into_iter().collect();
+            let retarget_maps = profiled.retarget_maps;
             let order = runner
                 .graphs()
                 .prepare(changed.keys().cloned().collect(), Arc::clone(next))?;
-            let mut changed = changed;
-            let sent = order
-                .into_iter()
-                .map(|bucket| {
-                    let held = changed.remove(&bucket).flatten();
-                    ((index, bucket), held, true)
-                })
-                .collect();
-            return Ok((sent, Some(profiled.instances)));
+            let graphs = runner.graphs();
+            let mut sent = Vec::new();
+            let mut retargets = Vec::new();
+            for bucket in order {
+                if !recapture
+                    && let Some(replaced) = retarget_maps.get(&bucket)
+                    && matches!(
+                        graphs.retargets(&bucket, next, replaced),
+                        Ok(Retargeted::Nodes(_))
+                    )
+                    && let Ok(plan) = graphs.plan_retarget(number, &bucket, replaced)
+                {
+                    changed.remove(&bucket);
+                    retargets.push(((index, bucket), plan));
+                    continue;
+                }
+                let held = changed.remove(&bucket).flatten();
+                sent.push(((index, bucket), held, true));
+            }
+            let unserved_sent = sent.iter().filter(|(_, held, _)| held.is_none()).count();
+            let active_sent = sent
+                .iter()
+                .filter(|((_, b), _, _)| uses.get(b).copied().unwrap_or(0) > 0)
+                .count();
+            let hot_sent = if sent.is_empty() {
+                0
+            } else {
+                unserved_sent
+                    .max(active_sent.clamp(1, crate::runner::buckets::HOT_UPDATE_CAP))
+                    .min(sent.len())
+            };
+            let active_retargets = retargets
+                .iter()
+                .filter(|((_, b), _)| uses.get(b).copied().unwrap_or(0) > 0)
+                .count();
+            let hot_retargets = if retargets.is_empty() {
+                0
+            } else {
+                active_retargets
+                    .clamp(1, crate::runner::buckets::HOT_UPDATE_CAP)
+                    .min(retargets.len())
+            };
+            return Ok((
+                sent,
+                retargets,
+                Some(profiled.instances),
+                hot_sent,
+                hot_retargets,
+            ));
         }
 
         let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
@@ -1493,6 +1687,7 @@ impl Thread {
         if !shaped {
             // Every bucket the runner serves from a graph is examined under the generation.
             let graphs = runner.graphs();
+            let uses = graphs.uses_snapshot();
             let mut held: BTreeMap<Bucket, crate::runner::graphs::Launches> = graphs
                 .held()
                 .into_iter()
@@ -1504,6 +1699,17 @@ impl Thread {
                 .filter(|bucket| held.contains_key(bucket))
                 .collect();
             let order = graphs.prepare(captured, Arc::clone(next))?;
+            let active = order
+                .iter()
+                .filter(|bucket| uses.get(*bucket).copied().unwrap_or(0) > 0)
+                .count();
+            let hot_sent = if order.is_empty() {
+                0
+            } else {
+                active
+                    .clamp(1, crate::runner::buckets::HOT_UPDATE_CAP)
+                    .min(order.len())
+            };
             let sent = order
                 .into_iter()
                 .map(|bucket| {
@@ -1511,52 +1717,36 @@ impl Thread {
                     ((index, bucket), launches, false)
                 })
                 .collect();
-            return Ok((sent, None));
+            return Ok((sent, Vec::new(), None, hot_sent, 0));
         }
 
         // The serving graphs hold the generation beside their own until the switch to the shape;
-        // the shape's graphs take its captures, none of which they hold yet.
+        // the shape's graphs adopt the profiles already measured by `Worker::measure` so capture
+        // skips redundant meta-forward examinations, and only the compact hot set blocks `Prepared`
+        // and `Switch` while cold buckets continue in the background.
+        let uses = runner.graphs().uses_snapshot();
         runner.graphs().prepare_shape(Arc::clone(next))?;
         let (_, graphs) = runner
             .reshaped()
             .ok_or(Error::State("a runner that reshaped holds no shape"))?;
+        let adopted_profiles = reshape
+            .and_then(|reshape| reshape.profiles.get(index))
+            .and_then(Option::as_ref);
+        if let Some(profiles) = adopted_profiles {
+            graphs.adopt_profiles(profiles);
+        }
         let capture = runner.reshaped_capturer(graphs.beside()?)?;
         // The shape's graphs hold the planning region its measure sized (`Graphs::over`).
-        let planning = runner.reshaped_capturer(graphs.planning(&capture.buckets())?)?;
-        let sent = capture
-            .buckets()
+        let all_buckets = capture.buckets();
+        let planning = runner.reshaped_capturer(graphs.planning(&all_buckets)?)?;
+        let (ordered, hot_count) =
+            crate::runner::buckets::order_for_update(&all_buckets, &uses, rank, ranks, true);
+        let examined = adopted_profiles.is_some();
+        let sent = ordered
             .into_iter()
-            .map(|bucket| ((index, bucket), None, false))
+            .map(|bucket| ((index, bucket), None, examined))
             .collect();
-        Ok((sent, Some((capture, planning))))
-    }
-
-    /// Hands `buckets` of generation `kernels` to the capture thread, beside `serving`, and
-    /// states the order the generation's readiness counts them in.
-    fn hand(
-        &mut self,
-        kernels: Arc<Generation>,
-        serving: Option<Arc<Generation>>,
-        buckets: Vec<capture::Handed>,
-        (instances, recapture): (capture::Instances, bool),
-    ) -> Result<()> {
-        self.hand_with_extra(
-            kernels,
-            serving,
-            buckets,
-            (instances, BTreeMap::new(), recapture),
-        )
-    }
-
-    /// [`Self::hand`] with the extra capture instances of a warm-up.
-    fn hand_with_extra(
-        &mut self,
-        kernels: Arc<Generation>,
-        serving: Option<Arc<Generation>>,
-        buckets: Vec<capture::Handed>,
-        extra: CaptureExtras,
-    ) -> Result<()> {
-        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra)
+        Ok((sent, Vec::new(), Some((capture, planning)), hot_count, 0))
     }
 
     fn hand_with_retargets(
@@ -1566,11 +1756,15 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): CaptureExtras,
+        (foreground, force_replan): (usize, bool),
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.cancelled.insert(number, Arc::clone(&cancelled));
-        // A bucket handed with no launches of a serving graph has none: it comes first.
+        let order: Vec<Key> = retargets
+            .iter()
+            .map(|(key, _)| key.clone())
+            .chain(buckets.iter().map(|(key, _, _)| key.clone()))
+            .collect();
         let fresh = if retargets.is_empty() {
             buckets
                 .iter()
@@ -1579,16 +1773,12 @@ impl Thread {
         } else {
             0
         };
-        let order: Vec<Key> = retargets
-            .iter()
-            .map(|(key, _)| key.clone())
-            .chain(buckets.iter().map(|(key, _, _)| key.clone()))
-            .collect();
-        self.readiness.begin(number, order, fresh);
+        let foreground = foreground.min(order.len());
+        self.readiness.begin(number, order, fresh, foreground);
 
         // The serving generation's resident set: every bucket whose serving graph is
-        // instantiated. Their graphs of the generation are instantiated on the capture thread,
-        // before they serve.
+        // instantiated. Only these buckets are pre-instantiated beside serving; cold uninstantiated
+        // buckets stay uninstantiated until first replay.
         let resident: BTreeMap<Key, u64> = self
             .runners
             .iter()
@@ -1610,36 +1800,44 @@ impl Thread {
             instances,
             extra_capturers,
             recapture,
+            force_replan,
             resident,
             cancelled,
         })
     }
 
-    /// Installs what the capture thread made of `key` for generation `number`, and states the
-    /// bucket ready. A failed capture fails the generation's readiness; a result of a
-    /// generation rolled back meanwhile is dropped.
-    fn captured(&mut self, number: u64, key: Key, result: Result<Option<Graph>>) -> Result<()> {
+    /// Installs what the capture thread stashed for `key` of generation `number` after
+    /// `CaptureCoordinator::take_for_install` approves it, and states the bucket ready. A failed
+    /// capture fails the generation's readiness; a result of a cancelled generation or one already
+    /// installed on demand is skipped.
+    fn captured(&mut self, number: u64, key: Key) -> Result<()> {
         let (index, bucket) = key.clone();
-        let rolled_back = self
-            .cancelled
-            .get(&number)
-            .is_none_or(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire));
-        if rolled_back {
-            return Ok(());
-        }
+        let graph = match self.readiness.take_for_install(number, &key) {
+            Ok(Some(graph)) => graph,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(
+                    device = ?self.device,
+                    runner = index,
+                    %bucket,
+                    generation = number,
+                    %error,
+                    "a bucket's capture failed; the generation is not ready"
+                );
+                return Err(error);
+            }
+        };
 
-        let installed = result.and_then(|graph| {
-            let runner = self.runners.get(index).ok_or_else(|| {
-                Error::Invariant(format!("the capture thread names runner {index}"))
-            })?;
-            // A bucket of a shape the generation prepared is installed in the shape's graphs.
-            match runner.reshaped() {
+        let installed = self
+            .runners
+            .get(index)
+            .ok_or_else(|| Error::Invariant(format!("the capture thread names runner {index}")))
+            .and_then(|runner| match runner.reshaped() {
                 Some((shaped, graphs)) if shaped == number => {
                     graphs.install(&bucket, number, graph)
                 }
                 _ => runner.graphs().install(&bucket, number, graph),
-            }
-        });
+            });
         match installed {
             Ok(()) => {
                 self.readiness.ready(number, key);
@@ -1730,7 +1928,6 @@ impl Thread {
 
         if committed.is_ok() {
             self.kernels.retain(|held, _| *held >= number);
-            self.cancelled.retain(|held, _| *held > number);
             self.readiness.forget(number);
         }
         self.queue.set_functions(self.served_functions());
@@ -1770,7 +1967,7 @@ impl Thread {
             runner.capturer(graphs.beside()?)?,
             runner.capturer(super::planning(runner.as_ref())?)?,
         );
-        self.capturer.renew(index, instances)?;
+        self.capturer.renew(index, number, instances)?;
         Ok(())
     }
 
@@ -1782,11 +1979,23 @@ impl Thread {
         if !self.kernels.contains_key(&number) {
             return Ok(());
         }
-        if let Some(cancelled) = self.cancelled.remove(&number) {
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        // Only retire and drain `number` on the capture thread when at least one runner has an
+        // uncommitted update (preparing or trial) for `number`. A rollback targeting an already
+        // committed steady generation is refused by the runners below without retiring it.
+        let rollbackable = self.runners.iter().any(|runner| {
+            runner
+                .reshaped()
+                .is_some_and(|(shaped, _)| shaped == number)
+                || runner.graphs().is_rollbackable(number)
+        });
+        if rollbackable {
+            // Cancel, retire, and drain any background work and stashed graphs of `number` on the
+            // capture thread through `CaptureCoordinator` so all region leases held by rolled-back
+            // `Work::instances` drop before `WeightBinding::release_regions(number)`.
+            let _ = self.capturer.cancel_and_drain(number);
+            self.readiness
+                .fail(number, format!("generation {number} was rolled back"));
         }
-        self.readiness
-            .fail(number, format!("generation {number} was rolled back"));
 
         // A runner that switched to the generation's shape serves the kept one again; one that
         // prepared a shape gives it back, and its serving graphs end the generation beside them.
