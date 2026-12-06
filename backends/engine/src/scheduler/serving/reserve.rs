@@ -345,7 +345,7 @@ impl Scheduler {
                     // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
                     // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
                     // or shift the frontier `ro -> rw` instead.
-                    self.request_arena_expansion(rw, lack_bytes, false);
+                    self.request_arena_expansion(rw, lack_bytes, false, 0);
                 }
             }
             if !evict_wanted.is_empty() {
@@ -382,13 +382,13 @@ impl Scheduler {
             if rw_free < low {
                 let lack = low.saturating_sub(rw_free);
                 if self.free_pool_bytes(rw, ro) > 0 {
-                    self.request_arena_expansion(rw, lack, false);
+                    self.request_arena_expansion(rw, lack, false, 0);
                 } else if self.allocator.bytes(ro) > 0 {
                     let (ro_held, ro_size) = self.allocator.usage(ro);
                     let has_unheld = (0..self.contexts.len())
                         .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
                     if ro_size > ro_held || has_unheld {
-                        self.request_arena_expansion(rw, lack, false);
+                        self.request_arena_expansion(rw, lack, false, 0);
                     }
                 }
             }
@@ -439,7 +439,7 @@ impl Scheduler {
                     let step_lack = ro_wanted_bytes.get(&ro).copied().unwrap_or(0);
                     let lack = step_lack.max(low.saturating_sub(ro_free));
                     if lack > 0 {
-                        self.request_arena_expansion(ro, lack, false);
+                        self.request_arena_expansion(ro, lack, false, 0);
                     }
                 }
             }
@@ -462,29 +462,31 @@ impl Scheduler {
             // Step 2 (steady state, `free_pool == 0`): recycle cold unheld cached blocks in `ro`
             // via pure in-place LRU eviction (zero VMM calls).
             let evicted = self.evict_in(index, &ro_wanted, &ro_classes, completed);
-            // Step 3: only if `ro` has no unheld cached blocks left to evict AND `rw` sits above
-            // its high-watermark hysteresis band (leaving `2 * low` free even after donating a
-            // full coarse batch), shift the frontier `rw -> ro`.
+            // Step 3: only if `ro` has neither unheld cached blocks nor in-flight returning frees
+            // (100% pinned by active requests) AND `rw` sits above its high-watermark hysteresis
+            // band (enforced by verified `DualExpandPolicy`), shift the frontier `rw -> ro`.
             if evicted == 0 {
-                let (rw_held, rw_size) = self.allocator.usage(rw);
-                let rw_keep =
-                    rw_held.saturating_add(rw_reserve_bytes.get(&rw).copied().unwrap_or(0));
-                let low = self.dual_low_watermark_bytes(rw);
-                let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-                let batch_bytes = self.dual_expand_batch_units(rw).saturating_mul(part);
-                let rw_high = rw_keep
-                    .saturating_add(low.saturating_mul(2))
-                    .saturating_add(batch_bytes);
-                if rw_size > rw_high {
-                    self.request_arena_expansion(ro, lack_bytes, false);
-                }
+                let ro_reclaimable = self.immutable_has_reclaimable(index, ro, &returning);
+                let rw_reserve = rw_reserve_bytes.get(&rw).copied().unwrap_or(0);
+                self.request_arena_expansion(ro, lack_bytes, ro_reclaimable, rw_reserve);
             }
         }
     }
 
+    /// Whether immutable arena `ro` on group `index` still has cold unheld cached blocks or
+    /// already-dispatched evictions returning to `ro` (so `ro` must recycle in place instead of
+    /// stealing physical segments from `rw`).
+    fn immutable_has_reclaimable(&self, index: usize, ro: u32, returning: &Places) -> bool {
+        let ro_returning = returning.bytes().get(&ro).copied().unwrap_or(0) > 0;
+        let ro_unheld = (0..self.contexts.len())
+            .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
+        ro_returning || ro_unheld
+    }
+
     /// Reactively relieves a failed publish `Allocate` in immutable arena `ro` (when `free_pool`
     /// is empty) by evicting cold unheld cached blocks in `ro`, falling back to cross-frontier
-    /// migration from `rw` when `ro` holds no unheld cached blocks and `rw` has spare segments.
+    /// migration from `rw` only when `ro` holds zero unheld cached blocks and zero returning frees
+    /// (verified `DualExpandPolicy` enforces `ro_reclaimable` and `rw_high` hysteresis).
     pub(super) fn relieve_immutable_publish(&mut self, ro: u32, missing_bytes: u64) {
         let Some((rw, ro_arena)) = self.dual_pair(ro) else {
             return;
@@ -493,11 +495,12 @@ impl Scheduler {
             return;
         }
         if self.free_pool_bytes(rw, ro) > 0 {
-            self.request_arena_expansion(ro, missing_bytes, true);
+            self.request_arena_expansion(ro, missing_bytes, false, 0);
             return;
         }
         self.blocks.seed();
         let mut total_evicted: u64 = 0;
+        let mut any_ro_reclaimable = false;
         for index in 0..self.groups.len() {
             let completed = match self.groups.get(index) {
                 Some(group) => group.submitted.saturating_sub(u64::from(group.in_flight)),
@@ -521,6 +524,9 @@ impl Scheduler {
                 wanted.add_all(&class.places, blocks);
             }
             let returning = self.reserve.returning(index, completed);
+            if self.immutable_has_reclaimable(index, ro, &returning) {
+                any_ro_reclaimable = true;
+            }
             let wanted = wanted.beyond(&returning);
             if !wanted.is_empty() {
                 total_evicted = total_evicted.saturating_add(self.evict_in(
@@ -532,11 +538,7 @@ impl Scheduler {
             }
         }
         if total_evicted == 0 {
-            let (rw_held, rw_size) = self.allocator.usage(rw);
-            let low = self.dual_low_watermark_bytes(rw);
-            if rw_size > rw_held.saturating_add(low) {
-                self.request_arena_expansion(ro, missing_bytes, true);
-            }
+            self.request_arena_expansion(ro, missing_bytes, any_ro_reclaimable, 0);
         }
     }
 

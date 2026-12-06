@@ -1,13 +1,15 @@
 ----------------------------- MODULE MC_Ownership -----------------------------
-(* Two VMM chunks and two leases: exhaustive TLC check of the unified backend
-   resource ownership spine (`ResourceOwnership.tla`), its 7 hazards, and its
-   non-vacuity witnesses. *)
+(* Two data VMM chunks, one GuardPage chunk, and two leases: exhaustive TLC
+   check of the unified backend resource ownership spine plus batched
+   `DualMapping` VMM transitions (`ResourceOwnership.tla`), its 9 hazards,
+   and its non-vacuity witnesses. *)
 EXTENDS ResourceOwnership, TLC
 
-CONSTANTS c1, c2, l1, l2
+CONSTANTS c1, c2, g1, l1, l2
 
-MCChunks == {c1, c2}
+MCChunks == {c1, c2, g1}
+MCGuardChunks == {g1}
 MCLeases == {l1, l2}
 
-Sym == Permutations(MCChunks) \cup Permutations(MCLeases)
+Sym == Permutations({c1, c2}) \cup Permutations(MCLeases)
 =============================================================================

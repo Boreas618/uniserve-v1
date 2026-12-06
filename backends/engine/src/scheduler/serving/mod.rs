@@ -1055,9 +1055,34 @@ impl Scheduler {
             return;
         };
         // The shared blocks it still held may have lost their last holder.
-        for key in entry.shared.values() {
-            if let Some(block) = self.blocks.id_of(key) {
-                self.blocks.release(block);
+        let mut unheld_shared = false;
+        {
+            let contexts = self.serving.contexts();
+            for key in entry.shared.values() {
+                if let Some(block) = self.blocks.id_of(key) {
+                    self.blocks.release(block);
+                    if home
+                        .is_some_and(|h| contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0)
+                    {
+                        unheld_shared = true;
+                    }
+                }
+            }
+        }
+        if unheld_shared && let Some(home) = home {
+            let mut ro_arenas = Vec::new();
+            if let Some(group) = self.groups.get(home) {
+                for &class in &self.contexts {
+                    if let Some(&reg) = group.regions(class).first()
+                        && let Some((_, ro)) = self.dual_pair(self.arena(reg))
+                        && !ro_arenas.contains(&ro)
+                    {
+                        ro_arenas.push(ro);
+                    }
+                }
+            }
+            for ro in ro_arenas {
+                self.expand_donor_freed(ro);
             }
         }
         // A load under way into the owner, or waiting to start, ends with it: the machine
@@ -1748,7 +1773,7 @@ impl Scheduler {
                             } else if self.free_pool_bytes(rw, ro) > 0
                                 || self.allocator.bytes(ro) > 0
                             {
-                                self.request_arena_expansion(rw, missing_bytes, true);
+                                self.request_arena_expansion(rw, missing_bytes, false, 0);
                             }
                         }
                     }
@@ -1757,6 +1782,22 @@ impl Scheduler {
             }
             Completion::Freed { pages } => {
                 let answers = self.allocator.freed(&pages);
+                // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so
+                // a pinned `rw` donor wakes deterministically. (`ro` frees only occur from
+                // evicting already-unheld cached blocks and cannot unpin a running holder; `ro`
+                // wakes in `release_cells`/`forget` when a running request actually unholds shared
+                // blocks.)
+                let mut freed_arenas = Vec::new();
+                for page in &pages {
+                    if self
+                        .dual_pair(page.arena)
+                        .is_some_and(|(rw, _)| page.arena == rw)
+                        && !freed_arenas.contains(&page.arena)
+                    {
+                        freed_arenas.push(page.arena);
+                        self.expand_donor_freed(page.arena);
+                    }
+                }
                 // The freed places count in the allocator's room from now on, so the page
                 // reserve's evictions on their way back count them no more.
                 self.reserve

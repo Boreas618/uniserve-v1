@@ -8114,7 +8114,7 @@ impl Arenas {
     }
 
     /// Closes the open question, and asks for the demands that waited first, if any: active step
-    /// demands take priority over queued publish relocations.
+    /// demands take priority over queued publish relocations on the normal hot path.
     fn finish_question(&mut self)
         requires
             old(self).outputs.wf(),
@@ -8160,6 +8160,7 @@ impl Arenas {
             let ghost mid = self.view();
             self.ask(demands, false);
             proof {
+                assert(mid.pending_publishes =~= pre.pending_publishes);
                 assert(mid == (ArenasView {
                     question: Question::Idle,
                     pending: pre.pending.subrange(1, pre.pending.len() as int),
@@ -8174,6 +8175,80 @@ impl Arenas {
                 assert(mid == (ArenasView {
                     question: Question::Idle,
                     pending_publishes: pre.pending_publishes.subrange(1, pre.pending_publishes.len() as int),
+                    ..pre
+                }));
+            }
+        } else {
+            proof {
+                assert(self.view().pending =~= pre.pending);
+                assert(self.view().pending_publishes =~= pre.pending_publishes);
+            }
+        }
+    }
+
+    /// Closes an allocation question that ended in `Output::Shortage`, draining queued publish
+    /// relocations ahead of waiting step demands so committed blocks free `MutableArena` instead
+    /// of starving behind retrying `Grow` allocations.
+    fn finish_question_prefer_publish(&mut self)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
+        ensures
+            final(self).names == old(self).names,
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
+            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() == 0 ==> final(self).view() == (ArenasView {
+                question: Question::Idle,
+                ..old(self).view()
+            }),
+            old(self).view().pending_publishes.len() > 0 && old(self).next_id < u64::MAX ==> {
+                &&& asked_publish(old(self).view(), final(self).view(), old(self).view().pending_publishes[0]@)
+                &&& final(self).view().pending == old(self).view().pending
+                &&& final(self).view().pending_publishes == old(self).view().pending_publishes.subrange(
+                    1,
+                    old(self).view().pending_publishes.len() as int,
+                )
+            },
+            old(self).view().pending_publishes.len() > 0 && old(self).next_id == u64::MAX ==> exhausted(
+                old(self).view(),
+                final(self).view(),
+            ),
+            old(self).view().pending_publishes.len() == 0 && old(self).view().pending.len() > 0 && old(self).next_id < u64::MAX ==> {
+                &&& asked_allocate(old(self).view(), final(self).view(), old(self).view().pending[0]@, false)
+                &&& final(self).view().pending == old(self).view().pending.subrange(
+                    1,
+                    old(self).view().pending.len() as int,
+                )
+                &&& final(self).view().pending_publishes == old(self).view().pending_publishes
+            },
+            old(self).view().pending_publishes.len() == 0 && old(self).view().pending.len() > 0 && old(self).next_id == u64::MAX ==> exhausted(
+                old(self).view(),
+                final(self).view(),
+            ),
+    {
+        let ghost pre = self.view();
+        self.question = Question::Idle;
+        if let Some(demands) = self.pending_publishes.pop_front() {
+            let ghost mid = self.view();
+            self.ask_publish(demands);
+            proof {
+                assert(mid.pending =~= pre.pending);
+                assert(mid == (ArenasView {
+                    question: Question::Idle,
+                    pending_publishes: pre.pending_publishes.subrange(1, pre.pending_publishes.len() as int),
+                    ..pre
+                }));
+            }
+        } else if let Some(demands) = self.pending.pop_front() {
+            let ghost mid = self.view();
+            self.ask(demands, false);
+            proof {
+                assert(mid.pending_publishes =~= pre.pending_publishes);
+                assert(mid == (ArenasView {
+                    question: Question::Idle,
+                    pending: pre.pending.subrange(1, pre.pending.len() as int),
                     ..pre
                 }));
             }
@@ -10014,7 +10089,7 @@ impl Arenas {
             };
         }
         if retry.len() == 0 {
-            self.finish_question();
+            self.finish_question_prefer_publish();
         } else {
             self.question = Question::Waiting { retry, flights: accepted, retirements: Vec::new() };
             let ghost s2 = self.view();
@@ -10588,7 +10663,7 @@ impl Arenas {
         } else {
             self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: retry }));
             let ghost o1 = self.view();
-            self.finish_question();
+            self.finish_question_prefer_publish();
             proof {
                 assert(o1.outputs.last() == self.view().outputs[o.outputs.len() as int]);
             }
@@ -10901,6 +10976,7 @@ impl Arenas {
         }
         self.state_fixity(move_fixed, true, Ghost(c));
         let ghost cf = self.view();
+        let had_unstarted = candidates_dealloc.len() > 0;
         if dealloc_pages.len() > 0 {
             self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, mover: None, pages: dealloc_pages }));
         }
@@ -10925,7 +11001,13 @@ impl Arenas {
                 }
             };
         }
-        self.finish_question();
+        if had_unstarted {
+            // A publish demand whose source moved during compaction could not start: drain the
+            // refreshed publish right behind it before a retrying `Step` triggers another move.
+            self.finish_question_prefer_publish();
+        } else {
+            self.finish_question();
+        }
         proof {
             let post = self.view();
             let input = Input::Answered(ans);

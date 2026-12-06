@@ -47,4 +47,15 @@ NoRegrownRead ==
 \* A stream lost with work it never passed.
 NoLostWork == \A s \in lost : passed[s] = Len(items[s])
 
+\* A TableSlot was read under a reader lease and later safely overwritten after that lease returned.
+NoTableRewriteAfterReturn ==
+    ~\E r, u \in UseIds :
+        /\ r < u
+        /\ uses[u].range \in TableSlot
+        /\ uses[u].range = uses[r].range
+        /\ ~uses[r].write
+        /\ uses[u].write
+        /\ uses[r].lease # uses[u].lease
+        /\ UsePassed(r)
+
 =============================================================================

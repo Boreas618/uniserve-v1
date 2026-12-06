@@ -158,8 +158,8 @@ impl Publisher {
         }
     }
 
-    /// Exposes the underlying [`SmCopier`] for `"trial"` mode evacuation/restore copies so both
-    /// `"always"` publish and `"trial"` evacuation share the exact same SM copy kernel and ring.
+    /// Exposes the underlying [`SmCopier`] for intra-GPU copy-on-publish and page-move batches so
+    /// every dual-arena device copy shares the same SM copy kernel and descriptor staging.
     pub(crate) fn copier_mut(&mut self) -> Option<&mut SmCopier> {
         self.device.as_mut().map(|dev| &mut dev.copier)
     }
@@ -206,6 +206,13 @@ impl Publisher {
         }
         dev.copier.reclaim_completed()?;
         Ok(())
+    }
+
+    /// Non-blocking check: advances completed in-flight publish batches and returns whether zero
+    /// publish operations remain in flight.
+    pub(crate) fn is_drained(&mut self) -> Result<bool> {
+        self.poll_published(u64::MAX)?;
+        Ok(self.device.as_ref().is_none_or(|d| d.in_flight.is_empty()))
     }
 
     /// Drains every in-flight publish batch (e.g. before shrinking/migrating `ImmutableArena`).
@@ -333,11 +340,22 @@ impl Publisher {
                 {
                     continue;
                 }
-                for layer in 0..appended.layers {
-                    let layer_off = appended.layer_offset(layer);
-                    let src_idx = (src_off + layer_off) / appended.align;
-                    let dst_idx = (dst_off + layer_off) / appended.align;
-                    meta.push_sm_move(&mut batch, dst_idx, src_idx)?;
+                if appended.bytes == appended.align && appended.layers > 0 {
+                    let src_idx = src_off / appended.align;
+                    let dst_idx = dst_off / appended.align;
+                    meta.push_sm_move_range(
+                        &mut batch,
+                        dst_idx,
+                        src_idx,
+                        u64::from(appended.layers),
+                    )?;
+                } else {
+                    for layer in 0..appended.layers {
+                        let layer_off = appended.layer_offset(layer);
+                        let src_idx = (src_off + layer_off) / appended.align;
+                        let dst_idx = (dst_off + layer_off) / appended.align;
+                        meta.push_sm_move(&mut batch, dst_idx, src_idx)?;
+                    }
                 }
             }
         }

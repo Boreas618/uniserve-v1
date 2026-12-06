@@ -544,10 +544,7 @@ mod tests {
                 config.kv_cache_config.arena_bytes = std::num::NonZeroU64::new(8 << 30)
             }),
             ("kv_cache_config.write_protection", |config: &mut Config| {
-                config.kv_cache_config.write_protection = proto::config::WriteProtection::Trial
-            }),
-            ("kv_cache_config.mutable_fraction", |config: &mut Config| {
-                config.kv_cache_config.mutable_fraction = 0.25
+                config.kv_cache_config.write_protection = proto::config::WriteProtection::Off
             }),
             // A process subscribes to CUPTI for its counters only as it starts.
             ("profiling_config.counters", |config: &mut Config| {

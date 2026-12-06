@@ -399,10 +399,8 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
 
     let created = open_ranks(&mut successors, &successor_open, &successor_opened).unwrap();
     assert_eq!(created.len(), 2);
-    let (target_ro, target_rw) = crate::memory::pool::initial_dual_split(
-        NUMBERING,
-        successor.engine_config.kv_cache.mutable_fraction,
-    );
+    let (target_ro, target_rw) =
+        crate::memory::pool::initial_dual_seed(NUMBERING, (0, 0), NUMBERING);
     let past_rw: Vec<(u64, u32)> = created[0]
         .1
         .iter()

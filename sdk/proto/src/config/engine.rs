@@ -638,7 +638,6 @@ impl EngineConfig {
             prefetch_timeout_per_ki_token: _,
             lease: _,
             write_protection,
-            mutable_fraction,
             checkpoint_interval: _,
         } = kv_cache;
         let DeviceConfig {
@@ -684,7 +683,6 @@ impl EngineConfig {
                 host_gib: *host_gib,
                 mooncake: mooncake.as_ref(),
                 write_protection: *write_protection,
-                mutable_fraction: *mutable_fraction,
             },
             compile,
             expert_parallel: *expert_parallel,
@@ -762,7 +760,6 @@ pub struct KvCacheBuildPart<'a> {
     pub host_gib: Option<NonZeroU64>,
     pub mooncake: Option<&'a storage::connector::Settings>,
     pub write_protection: WriteProtection,
-    pub mutable_fraction: f64,
 }
 
 /// The part of an [`EngineConfig`] that makes an epoch's build ([`EngineConfig::build_part`]),
@@ -1454,8 +1451,8 @@ mod tests {
             Some(crate::reload::Effect::Step)
         );
 
-        // Epoch-shaping fields (e.g. standby, write_protection, mutable_fraction) still require
-        // an epoch and change BuildPart.
+        // Epoch-shaping fields (e.g. standby, write_protection) still require an epoch and change
+        // BuildPart.
         let mut standby = base.clone();
         standby.worker.standby = true;
         assert!(base.requires_epoch(&standby));
@@ -1464,23 +1461,11 @@ mod tests {
             standby.build_part().identity()
         );
 
-        let mut trial_wp = base.clone();
-        trial_wp.kv_cache.write_protection = WriteProtection::Trial;
-        assert!(base.requires_epoch(&trial_wp));
-        assert_ne!(
-            base.build_part().identity(),
-            trial_wp.build_part().identity()
-        );
-        assert_ne!(base.layout().identity(), trial_wp.layout().identity());
-
-        let mut larger_mut = base.clone();
-        larger_mut.kv_cache.mutable_fraction = 0.25;
-        assert!(base.requires_epoch(&larger_mut));
-        assert_ne!(
-            base.build_part().identity(),
-            larger_mut.build_part().identity()
-        );
-        assert_eq!(base.layout().identity(), larger_mut.layout().identity());
+        let mut off_wp = base.clone();
+        off_wp.kv_cache.write_protection = WriteProtection::Off;
+        assert!(base.requires_epoch(&off_wp));
+        assert_ne!(base.build_part().identity(), off_wp.build_part().identity());
+        assert_ne!(base.layout().identity(), off_wp.layout().identity());
 
         // Generation options do not require an epoch and leave BuildPart unchanged.
         let mut generation = base.clone();
@@ -1529,7 +1514,6 @@ mod tests {
         let kv_cache = json["engine_config"]["kv_cache"].as_object().unwrap();
         assert!(!kv_cache.contains_key("dtypes"), "{json}");
         assert!(!kv_cache.contains_key("write_protection"), "{json}");
-        assert!(!kv_cache.contains_key("mutable_fraction"), "{json}");
         assert!(!kv_cache.contains_key("checkpoint_interval"), "{json}");
 
         let decoded: EngineArgs = serde_json::from_value(json).unwrap();

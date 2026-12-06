@@ -258,7 +258,7 @@ impl SplitPerPageArray {
     }
 
     /// Kernel-facing contiguous `[indices]` tensor: indices `< immut_mapped_indices` are hardware
-    /// `ReadOnly`, any gap `[immut_mapped_indices, mutable_index_base)` is an unmapped `GuardHole`,
+    /// `ReadOnly`, any gap `[immut_mapped_indices, mutable_index_base)` is an unmapped `GuardPage`,
     /// and indices `>= mutable_index_base` are hardware `ReadWrite`, flanked by guards.
     fn tensor(&self, dtype: DType) -> Result<Tensor> {
         let bytes = (self.indices * self.elem_bytes) as u64;
@@ -361,46 +361,68 @@ impl SplitPerPageArray {
         Ok(issued)
     }
 
-    /// Resolves source and destination leases for copying one entry `source -> target`, returning
-    /// [`EntryDst::Write`] whenever `target` lies inside the hardware-RO immutable prefix.
-    fn resolve_copy(&self, target: u64, source: u64) -> Result<(EntryDst, Lease)> {
+    /// Resolves source and destination leases for copying `count` contiguous entries
+    /// `source..source + count -> target..target + count`, returning [`EntryDst::Write`] whenever
+    /// `target` lies inside the hardware-RO immutable prefix.
+    fn resolve_copy_range(
+        &self,
+        target: u64,
+        source: u64,
+        count: u64,
+    ) -> Result<(EntryDst, Lease)> {
+        if count == 0 {
+            return Err(Error::Invalid(
+                "per-page range copy requires count > 0".into(),
+            ));
+        }
         let immut = self.immut_mapped_indices as u64;
         let mut_base = self.mutable_index_base as u64;
         let limit = self.indices as u64;
-        if source >= limit
-            || target >= limit
-            || (source >= immut && source < mut_base)
-            || (target >= immut && target < mut_base)
-        {
+        let in_immut = |start: u64| start.checked_add(count).is_some_and(|end| end <= immut);
+        let in_mut = |start: u64| {
+            start >= mut_base && start.checked_add(count).is_some_and(|end| end <= limit)
+        };
+        if !(in_immut(source) || in_mut(source)) || !(in_immut(target) || in_mut(target)) {
             return Err(Error::Invalid(format!(
-                "per-page copy {source} -> {target} addresses unmapped index \
-                 (immut < {immut}, mut >= {mut_base}, limit {limit})"
+                "per-page range copy {source}..{} -> {target}..{} addresses unmapped index \
+                 (immut < {immut}, mut >= {mut_base}, limit {limit})",
+                source.saturating_add(count),
+                target.saturating_add(count),
             )));
         }
 
         let width = self.elem_bytes as u64;
+        let bytes = count
+            .checked_mul(width)
+            .ok_or_else(|| Error::Invalid("per-page range copy bytes overflow u64".into()))?;
         let src_lease = self
             .mapping
             .kernel_lease()
-            .slice(self.base_offset as u64 + source * width, width)?;
-        let dst = if target < immut {
+            .slice(self.base_offset as u64 + source * width, bytes)?;
+        let dst = if in_immut(target) {
             EntryDst::Write(
                 self.mapping
                     .segment_write_lease(1)?
-                    .slice(target * width, width)?,
+                    .slice(target * width, bytes)?,
             )
         } else {
             EntryDst::Lease(
                 self.mapping
                     .segment_ro_lease(self.mut_segment)?
-                    .slice((target - mut_base) * width, width)?,
+                    .slice((target - mut_base) * width, bytes)?,
             )
         };
         Ok((dst, src_lease))
     }
 
-    fn copy_entry(&self, batch: &mut CopyBatch, target: u64, source: u64) -> Result<()> {
-        let (dst, src) = self.resolve_copy(target, source)?;
+    fn copy_range(
+        &self,
+        batch: &mut CopyBatch,
+        target: u64,
+        source: u64,
+        count: u64,
+    ) -> Result<()> {
+        let (dst, src) = self.resolve_copy_range(target, source, count)?;
         match dst {
             EntryDst::Write(write) => batch.push_write(write, src)?,
             EntryDst::Lease(lease) => batch.push(lease, src)?,
@@ -408,8 +430,14 @@ impl SplitPerPageArray {
         Ok(())
     }
 
-    fn copy_entry_sm(&self, batch: &mut SmCopyBatch, target: u64, source: u64) -> Result<()> {
-        let (dst, src) = self.resolve_copy(target, source)?;
+    fn copy_range_sm(
+        &self,
+        batch: &mut SmCopyBatch,
+        target: u64,
+        source: u64,
+        count: u64,
+    ) -> Result<()> {
+        let (dst, src) = self.resolve_copy_range(target, source, count)?;
         match dst {
             EntryDst::Write(write) => batch.push_write(write, src)?,
             EntryDst::Lease(lease) => batch.push(lease, src)?,
@@ -750,29 +778,92 @@ impl PerPage {
         }
     }
 
-    /// Pushes per-page metadata copies for a page move (`source` -> `target`) onto `batch`.
-    pub(crate) fn push_move(&self, batch: &mut CopyBatch, target: u64, source: u64) -> Result<()> {
+    /// Pushes coalesced per-page metadata copies for `count` contiguous pages
+    /// (`source..source + count` -> `target..target + count`) onto `batch`.
+    pub(crate) fn push_move_range(
+        &self,
+        batch: &mut CopyBatch,
+        target: u64,
+        source: u64,
+        count: u64,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
         match &self.backing {
             PerPageBacking::Meta => Ok(()),
             PerPageBacking::Shared {
                 written, scales, ..
             } => {
                 batch.push(
-                    written.lease().slice(target, 1)?,
-                    written.lease().slice(source, 1)?,
+                    written.lease().slice(target, count)?,
+                    written.lease().slice(source, count)?,
                 )?;
+                let scale_bytes = count
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Invalid("scale range copy bytes overflow u64".into()))?;
                 for scale in scales.iter().flatten() {
                     batch.push(
-                        scale.lease().slice(4 * target, 4)?,
-                        scale.lease().slice(4 * source, 4)?,
+                        scale.lease().slice(4 * target, scale_bytes)?,
+                        scale.lease().slice(4 * source, scale_bytes)?,
                     )?;
                 }
                 Ok(())
             }
             PerPageBacking::Split { written, scales } => {
-                written.copy_entry(batch, target, source)?;
+                written.copy_range(batch, target, source, count)?;
                 for arr in scales.iter().flatten() {
-                    arr.copy_entry(batch, target, source)?;
+                    arr.copy_range(batch, target, source, count)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Pushes per-page metadata copies for a page move (`source` -> `target`) onto `batch`.
+    #[cfg(test)]
+    pub(crate) fn push_move(&self, batch: &mut CopyBatch, target: u64, source: u64) -> Result<()> {
+        self.push_move_range(batch, target, source, 1)
+    }
+
+    /// Pushes coalesced per-page metadata copies for `count` contiguous pages
+    /// (`source..source + count` -> `target..target + count`) onto a shared [`SmCopyBatch`] so
+    /// `Publisher` and `move_pages` carry `written` flags and FP8 `scales` in one descriptor per
+    /// multi-layer KV block (`pdl = false`).
+    pub(crate) fn push_sm_move_range(
+        &self,
+        batch: &mut SmCopyBatch,
+        target: u64,
+        source: u64,
+        count: u64,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        match &self.backing {
+            PerPageBacking::Meta => Ok(()),
+            PerPageBacking::Shared {
+                written, scales, ..
+            } => {
+                batch.push(
+                    written.lease().slice(target, count)?,
+                    written.lease().slice(source, count)?,
+                )?;
+                let scale_bytes = count
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Invalid("scale range copy bytes overflow u64".into()))?;
+                for scale in scales.iter().flatten() {
+                    batch.push(
+                        scale.lease().slice(4 * target, scale_bytes)?,
+                        scale.lease().slice(4 * source, scale_bytes)?,
+                    )?;
+                }
+                Ok(())
+            }
+            PerPageBacking::Split { written, scales } => {
+                written.copy_range_sm(batch, target, source, count)?;
+                for arr in scales.iter().flatten() {
+                    arr.copy_range_sm(batch, target, source, count)?;
                 }
                 Ok(())
             }
@@ -788,31 +879,7 @@ impl PerPage {
         target: u64,
         source: u64,
     ) -> Result<()> {
-        match &self.backing {
-            PerPageBacking::Meta => Ok(()),
-            PerPageBacking::Shared {
-                written, scales, ..
-            } => {
-                batch.push(
-                    written.lease().slice(target, 1)?,
-                    written.lease().slice(source, 1)?,
-                )?;
-                for scale in scales.iter().flatten() {
-                    batch.push(
-                        scale.lease().slice(4 * target, 4)?,
-                        scale.lease().slice(4 * source, 4)?,
-                    )?;
-                }
-                Ok(())
-            }
-            PerPageBacking::Split { written, scales } => {
-                written.copy_entry_sm(batch, target, source)?;
-                for arr in scales.iter().flatten() {
-                    arr.copy_entry_sm(batch, target, source)?;
-                }
-                Ok(())
-            }
-        }
+        self.push_sm_move_range(batch, target, source, 1)
     }
 }
 
@@ -1031,7 +1098,7 @@ mod tests {
                 virtual_indices: g + 512,
             }
         );
-        // written (immut g + mut g) + keys scales (immut g + mut g, gap is 0 B GuardHole!) +
+        // written (immut g + mut g) + keys scales (immut g + mut g, gap is 0 B GuardPage!) +
         // values scales (immut g + mut g) = 6 * g exact physical bytes.
         assert_eq!(state.mapped_bytes(), 6 * g);
 

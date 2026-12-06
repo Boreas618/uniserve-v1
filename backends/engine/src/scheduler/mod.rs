@@ -50,6 +50,8 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use hlse_core::Machine as _;
+use hlse_core::buffer_pool::expand::low_watermark_units;
+use hlse_core::buffer_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
 use hlse_core::scheduler::Budget as CoreBudget;
 use hlse_core::serving::{Grow, Input, Serving};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
@@ -167,6 +169,9 @@ pub enum Message {
     /// region is numbered `u8`, so admission, room accounting, and metrics see full physical
     /// capacity even while segments remain unmapped in the shared free pool.
     PoolCapacity(u8, u32),
+    /// Reports the open session count naming device region `u8` (`sessions > 1` blocks
+    /// cross-frontier dual-arena segment migration via [`DualExpandPolicy`]).
+    RegionSessions(u8, u32),
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past:
     /// from now on the bound is its quota, within which its pages are placed and its requests
     /// admitted, and `Resize { region, units }` is asked of the buffer pool as the places past
@@ -226,27 +231,6 @@ const CATALOGUE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long the loop sleeps at most while a drain is under way, so that the machine's tick reaches
 /// the drain's deadline in time.
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
-
-/// Maximum wait for an engine-side dual-arena expansion (`Output::ExpandArena`) before shortage
-/// relief falls back to ordinary preemption if the donor could not yield tail segments.
-const EXPAND_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Minimum cooldown between opposite-direction cross-frontier shifts (`ro -> rw` followed by
-/// `rw -> ro`, or vice versa) during proactive maintenance, preventing frontier thrashing in
-/// steady state. Urgent shortages bypass this cooldown.
-const FRONTIER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Lookahead low-watermark floor (in units) for dual-arena proactive expansion so background VMM
-/// mapping overlaps inference well before `free == 0`.
-const DUAL_LOW_WATERMARK_MIN_UNITS: u64 = 8;
-
-/// Coarse expansion batch floor (in units) for `Output::ExpandArena` on production-sized pools
-/// so each VMM round-trip amortizes across many segments instead of single-segment trickles.
-const DUAL_EXPAND_BATCH_MIN_UNITS: u64 = 16;
-
-/// Upper cap (in units) on the proactive lookahead watermark and coarse expansion batch so large
-/// pools pre-map in generous coalesced batches without over-reserving idle headroom.
-const DUAL_EXPAND_CAP_UNITS: u64 = 256;
 
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
@@ -612,9 +596,13 @@ pub struct Scheduler {
     /// warnings in `Completion::Evicted`.
     aside_warned: Option<(Instant, usize, u64)>,
     /// Groups with mapped moves or copies that still need a batch submission to carry them out:
-    /// cleared as soon as any batch is submitted to the group's executor, or satisfied with a
-    /// single empty carrier batch when no batch forms and the group has queue room.
-    pending_carriers: HashSet<runtime::GroupId>,
+    /// maps each group to `urgent_copy` (`true` when a `Clone`/`Load`/`Store` copy is queued,
+    /// `false` when only `Completion::Move` slices such as copy-on-publish or compaction are
+    /// queued). Cleared as soon as any batch is submitted to the group's executor. Move-only
+    /// carriers defer while `in_flight > 0` (unless `front_waits`) so real batches piggyback
+    /// publish moves without stealing `queue_depth` slots; copy carriers emit whenever
+    /// `in_flight < depth`.
+    pending_carriers: HashMap<runtime::GroupId, bool>,
     /// The session layout's classes.
     layout_classes: Vec<runtime::Class>,
     /// The positions of a block of the appended contexts.
@@ -648,15 +636,10 @@ pub struct Scheduler {
     /// hold yet and holds at that size waits; once no growth is outstanding the arena reaches
     /// what it holds, and a context past it is refused for size or ends at capacity.
     growth: HashMap<u32, u64>,
-    /// Total physical bytes (`ro + rw + free`) backing each dual-arena pool, keyed by its mutable
-    /// (`rw`) arena number (`Message::PoolCapacity`).
-    pool_bytes: HashMap<u32, u64>,
-    /// In-flight `Output::ExpandArena` requests keyed by target arena number and submission time;
-    /// cleared once `Resized` arrives for that arena or after [`EXPAND_WAIT`].
-    expanding: HashMap<u32, Instant>,
-    /// Last cross-frontier shift (`free_pool == 0`) per dual-arena pair (keyed by `rw` arena),
-    /// storing `(target_arena, shifted_at)` to enforce bidirectional hysteresis cooldown.
-    last_frontier_shift: HashMap<u32, (u32, Instant)>,
+    /// Verified dual-arena expansion policy (`[MutableArena, ImmutableArena]`): tracks shared
+    /// physical pool capacity, single-session gating, drain suppression, event-driven pinned-donor
+    /// backoff, and cross-frontier hysteresis with zero shadow maps or wall-clock timers.
+    expand: DualExpandPolicy,
     /// Each `Resize` the pool has not answered, in the order submitted, by arena, asked bytes, and
     /// what its `Resized` is owed to: the pool answers an arena's resizes in that order.
     resizing: Vec<(u32, u64, Owed)>,
@@ -864,7 +847,7 @@ impl Scheduler {
                 })
             })
             .collect();
-        let part_bytes = layout
+        let part_bytes: HashMap<u32, u64> = layout
             .regions
             .iter()
             .enumerate()
@@ -900,6 +883,34 @@ impl Scheduler {
         let index = u32::try_from(rank).unwrap_or(u32::MAX);
         let kv_events =
             Some(tuning.load().kv_events.clone()).filter(|config| config.endpoint.is_some());
+        let mut expand = DualExpandPolicy::new();
+        for group in &workers {
+            for &class in &contexts {
+                let regs = group.regions(class);
+                if regs.len() == 2 {
+                    let rw = number(regs[0]);
+                    let ro = number(regs[1]);
+                    if rw != ro && expand.dual_pair(rw).is_none() && expand.dual_pair(ro).is_none()
+                    {
+                        let rw_part = part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+                        let ro_part = part_bytes.get(&ro).copied().unwrap_or(0).max(1);
+                        let rw_mapped =
+                            u32::try_from(allocator.bytes(rw) / rw_part).unwrap_or(u32::MAX);
+                        let ro_mapped =
+                            u32::try_from(allocator.bytes(ro) / ro_part).unwrap_or(u32::MAX);
+                        let pool_units = rw_mapped.saturating_add(ro_mapped);
+                        expand.take(ExpandInput::RegisterPair {
+                            rw_arena: rw,
+                            ro_arena: ro,
+                            rw_mapped,
+                            ro_mapped,
+                            pool_units,
+                        });
+                        while expand.next().is_some() {}
+                    }
+                }
+            }
+        }
         let mut scheduler = Self {
             config,
             stated: given,
@@ -969,7 +980,7 @@ impl Scheduler {
             shortages: std::collections::HashSet::new(),
             shortage_warned: HashMap::new(),
             aside_warned: None,
-            pending_carriers: HashSet::new(),
+            pending_carriers: HashMap::new(),
             layout_classes: layout.classes.clone(),
             block_size,
             chains: chains::Chains::new(),
@@ -1003,9 +1014,7 @@ impl Scheduler {
             part_bytes,
             numbered_bytes,
             growth: HashMap::new(),
-            pool_bytes: HashMap::new(),
-            expanding: HashMap::new(),
-            last_frontier_shift: HashMap::new(),
+            expand,
             resizing: Vec::new(),
             bounds: Vec::new(),
             schedule,
@@ -1177,7 +1186,7 @@ impl Scheduler {
             // return; when a group with queued moves is idle and has no uncarried slice, the next
             // step starts them immediately.
             let idle_moves = self.pair.moving_groups().any(|group| {
-                !self.pending_carriers.contains(&group)
+                !self.pending_carriers.contains_key(&group)
                     && self.group_index(group).is_some_and(|index| {
                         self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                     })
@@ -1238,6 +1247,7 @@ impl Scheduler {
                     lent_evicted: HashSet::new(),
                     lent_shrunk: false,
                 });
+                self.expand_take(ExpandInput::SetDraining { draining: true });
                 self.end_waiting(cause);
                 // The drain ends every bound: the epoch's memory is given back or handed on.
                 self.end_bounds(None);
@@ -1304,10 +1314,16 @@ impl Scheduler {
                 }
             }
             Message::PoolCapacity(region, units) => {
-                let arena = u32::from(region);
-                let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
-                self.pool_bytes
-                    .insert(arena, u64::from(units).saturating_mul(part));
+                self.expand_take(ExpandInput::SetPoolCapacity {
+                    rw_arena: u32::from(region),
+                    pool_units: units,
+                });
+            }
+            Message::RegionSessions(region, sessions) => {
+                self.expand_take(ExpandInput::SetSessions {
+                    arena: u32::from(region),
+                    sessions,
+                });
             }
             // Before a region gives memory back, every cached block the write policy has not
             // stored yet goes to the host tier; the reply waits for those stores.
@@ -1515,9 +1531,11 @@ impl Scheduler {
         let moving =
             self.pair
                 .start_moves(self.executor.as_ref(), self.budget.copy_budget, |group| {
-                    !pending_carriers.contains(&group)
+                    !pending_carriers.contains_key(&group)
                 });
-        self.pending_carriers.extend(moving);
+        for group in moving {
+            self.pending_carriers.entry(group).or_insert(false);
+        }
 
         let submitted = self.submitted();
         self.release_stale_holders();
@@ -1544,21 +1562,36 @@ impl Scheduler {
         }
         let formed = self.submitted() > submitted;
 
-        // Groups with mapped moves or copies that did not submit a batch this step receive one
-        // empty carrier batch when they have queue room; busy groups carry them with their next
-        // real batch once an in-flight batch returns.
-        let carry_groups: Vec<runtime::GroupId> = self
-            .pending_carriers
-            .iter()
-            .copied()
-            .filter(|&group| {
-                self.group_index(group).is_some_and(|index| {
-                    let depth = u32::try_from(self.groups[index].config.queue_depth.max(1))
-                        .unwrap_or(u32::MAX);
-                    self.groups[index].in_flight < depth
+        // Groups with mapped moves or copies that did not submit a batch this step receive an
+        // empty carrier batch when:
+        // - `urgent_copy` (`Clone`/`Load`/`Store` copy) and `in_flight < depth`; OR
+        // - move-only (`Publish`/compaction `Completion::Move`) and either `in_flight == 0` or
+        //   the front queued batch is blocked on an unanswered copy (`front_waits`) with room.
+        // Keeping slot #2 free for real decode batches while `in_flight > 0` lets copy-on-publish
+        // moves piggyback on the next real batch without collapsing `queue_depth` pipelining into
+        // synchronous empty-batch drains; once a group goes idle (`in_flight == 0`), an empty
+        // carrier runs immediately with zero deadlock.
+        let carry_groups: Vec<runtime::GroupId> =
+            self.pending_carriers
+                .iter()
+                .filter_map(|(&group, &urgent_copy)| {
+                    let index = self.group_index(group)?;
+                    let group_state = &self.groups[index];
+                    let depth =
+                        u32::try_from(group_state.config.queue_depth.max(1)).unwrap_or(u32::MAX);
+                    let should_carry = if urgent_copy {
+                        group_state.in_flight < depth
+                    } else {
+                        let front_waits = group_state.queued.front().is_some_and(|queued| {
+                            queued.requests.iter().any(|id| {
+                                self.cache.get(id).is_some_and(|entry| entry.unanswered > 0)
+                            })
+                        });
+                        group_state.in_flight == 0 || (group_state.in_flight < depth && front_waits)
+                    };
+                    should_carry.then_some(group)
                 })
-            })
-            .collect();
+                .collect();
         for group in carry_groups {
             self.carry(group);
         }
@@ -1691,6 +1724,7 @@ impl Scheduler {
         }
         self.paused = false;
         self.draining = None;
+        self.expand_take(ExpandInput::SetDraining { draining: false });
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.deferred_places) {
             self.take(grow.placed());
@@ -1799,6 +1833,7 @@ impl Scheduler {
             }
         }
         if let Some(drain) = self.draining.take() {
+            self.expand_take(ExpandInput::SetDraining { draining: false });
             self.paused = true;
             let _ = drain.reply.send(());
         }
@@ -2009,26 +2044,27 @@ impl Scheduler {
         arenas
     }
 
+    /// Feeds one control input into the verified [`DualExpandPolicy`] and drains any refusal
+    /// diagnostics.
+    pub(in crate::scheduler) fn expand_take(&mut self, input: ExpandInput) {
+        self.expand.take(input);
+        while self.expand.next().is_some() {}
+    }
+
+    /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
+    /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
+    pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
+        self.expand_take(ExpandInput::DonorFreed { arena });
+    }
+
     /// Returns `Some((rw, ro))` when `arena` is either half of a dual-arena context class
     /// (`[rw, ro]`) on any worker group of this scheduler, or `None` for single-arena classes.
     pub(in crate::scheduler) fn dual_pair(&self, arena: u32) -> Option<(u32, u32)> {
-        for group in &self.groups {
-            for &class in &self.contexts {
-                let regs = group.regions(class);
-                if regs.len() == 2 {
-                    let rw = self.arena(regs[0]);
-                    let ro = self.arena(regs[1]);
-                    if rw != ro && (arena == rw || arena == ro) {
-                        return Some((rw, ro));
-                    }
-                }
-            }
-        }
-        None
+        self.expand.dual_pair(arena)
     }
 
     /// Joint `(held_bytes, capacity_bytes)` across `arena` and its dual-arena partner (if any),
-    /// including unmapped segments held in the shared physical pool (`pool_bytes`).
+    /// including unmapped segments held in the shared physical pool.
     pub(in crate::scheduler) fn joint_usage(&self, arena: u32) -> (u64, u64) {
         let Some((rw, ro)) = self.dual_pair(arena) else {
             return self.allocator.usage(arena);
@@ -2036,125 +2072,77 @@ impl Scheduler {
         let (rw_held, rw_size) = self.allocator.usage(rw);
         let (ro_held, ro_size) = self.allocator.usage(ro);
         let mapped = rw_size.saturating_add(ro_size);
-        let total = self.pool_bytes.get(&rw).copied().unwrap_or(0).max(mapped);
+        let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let total = self
+            .expand
+            .pool_units(rw)
+            .map_or(0, |units| u64::from(units).saturating_mul(part))
+            .max(mapped);
         (rw_held.saturating_add(ro_held), total)
     }
 
     /// Unmapped physical bytes remaining in the shared pool of dual-arena pair `(rw, ro)`.
-    pub(in crate::scheduler) fn free_pool_bytes(&self, rw: u32, ro: u32) -> u64 {
-        let mapped = self
-            .allocator
-            .bytes(rw)
-            .saturating_add(self.allocator.bytes(ro));
-        self.pool_bytes
-            .get(&rw)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(mapped)
+    pub(in crate::scheduler) fn free_pool_bytes(&self, rw: u32, _ro: u32) -> u64 {
+        let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        u64::from(self.expand.free_units(rw)).saturating_mul(part)
     }
 
-    /// Whether an `Output::ExpandArena` request for `arena` is still within [`EXPAND_WAIT`].
-    pub(in crate::scheduler) fn expanding_active(&self, arena: u32) -> bool {
-        self.expanding
-            .get(&arena)
-            .is_some_and(|&at| self.clock.now().saturating_duration_since(at) < EXPAND_WAIT)
-    }
-
-    /// Proactive lookahead low-watermark (in bytes) for dual-arena pair keyed by `rw`: `4%` of
-    /// the shared pool (clamped to `8..=256` units, scaled down for tiny pools).
+    /// Proactive lookahead low-watermark (in bytes) for dual-arena pair keyed by `rw`, computed by
+    /// the verified [`low_watermark_units`] formula.
     pub(in crate::scheduler) fn dual_low_watermark_bytes(&self, rw: u32) -> u64 {
         let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        let (_, total_bytes) = self.joint_usage(rw);
-        let pool_units = total_bytes / part;
-        if pool_units == 0 {
-            return 0;
-        }
-        let four_pct = pool_units / 25;
-        let low_units = four_pct
-            .clamp(DUAL_LOW_WATERMARK_MIN_UNITS, DUAL_EXPAND_CAP_UNITS)
-            .min((pool_units / 6).max(1));
-        low_units.saturating_mul(part)
+        let pool_units = self.expand.pool_units(rw).unwrap_or(0);
+        u64::from(low_watermark_units(pool_units)).saturating_mul(part)
     }
 
-    /// Coarse expansion batch size (in units) for `Output::ExpandArena` on dual-arena pair keyed
-    /// by `rw`: `4%` of the shared pool (clamped to `16..=256` units, scaled down for tiny pools).
-    pub(in crate::scheduler) fn dual_expand_batch_units(&self, rw: u32) -> u64 {
-        let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        let (_, total_bytes) = self.joint_usage(rw);
-        let pool_units = total_bytes / part;
-        if pool_units == 0 {
-            return 1;
-        }
-        let four_pct = pool_units / 25;
-        four_pct
-            .clamp(DUAL_EXPAND_BATCH_MIN_UNITS, DUAL_EXPAND_CAP_UNITS)
-            .min((pool_units / 4).max(1))
-    }
-
-    /// Whether a proactive cross-frontier shift toward `target` is inside [`FRONTIER_COOLDOWN`]
-    /// following a recent shift in the opposite direction (`donor`).
-    fn frontier_in_cooldown(&self, rw: u32, target: u32) -> bool {
-        self.last_frontier_shift
-            .get(&rw)
-            .is_some_and(|&(last_target, at)| {
-                last_target != target
-                    && self.clock.now().saturating_duration_since(at) < FRONTIER_COOLDOWN
-            })
-    }
-
-    /// Emits `Output::ExpandArena` to grow dual-arena `target` by a coarse batch covering at least
-    /// `missing_bytes` when no expansion or resize is already in flight and room exists in the
-    /// free pool or donor. Non-urgent cross-frontier shifts (`free_pool == 0`) respect
-    /// [`FRONTIER_COOLDOWN`] hysteresis to keep steady-state VMM calls at zero.
+    /// Delegates dual-arena expansion admission and coarse batch sizing to the verified
+    /// [`DualExpandPolicy`] and emits `Output::ExpandArena` iff it outputs `ExpandOutput::Expand`.
     pub(in crate::scheduler) fn request_arena_expansion(
         &mut self,
         target: u32,
         missing_bytes: u64,
-        urgent: bool,
+        ro_has_reclaimable: bool,
+        rw_reserve_bytes: u64,
     ) -> bool {
-        let Some((rw, ro)) = self.dual_pair(target) else {
+        let Some((rw, _)) = self.dual_pair(target) else {
             return false;
         };
-        let donor = if target == rw { ro } else { rw };
-        if self.expanding_active(target) || self.resizing(target) || self.resizing(donor) {
-            return false;
-        }
-        let free_pool = self.free_pool_bytes(rw, ro);
-        let donor_bytes = self.allocator.bytes(donor);
-        if free_pool == 0 && donor_bytes == 0 {
-            return false;
-        }
-        if free_pool == 0 && !urgent && self.frontier_in_cooldown(rw, target) {
-            return false;
-        }
-        let part = self.part_bytes.get(&target).copied().unwrap_or(0).max(1);
-        let needed = missing_bytes.div_ceil(part).max(1);
-        let batch = self.dual_expand_batch_units(rw);
-        let total_avail = (free_pool.saturating_add(donor_bytes) / part).max(1);
-        let raw_units = if free_pool > 0 {
-            let free_units = (free_pool / part).max(1);
-            // Expand by at least a coarse batch from unmapped free segments without pulling from
-            // `donor` unless `needed` itself exceeds `free_pool`.
-            needed.max(batch.min(free_units)).min(total_avail)
-        } else {
-            let donor_units = (donor_bytes / part).max(1);
-            needed.max(batch.min(donor_units)).min(donor_units)
-        };
-        let units = u32::try_from(raw_units.max(1)).unwrap_or(u32::MAX);
-        let (Ok(target_u8), Ok(donor_u8)) = (u8::try_from(target), u8::try_from(donor)) else {
-            return false;
-        };
-        let now = self.clock.now();
-        self.expanding.insert(target, now);
-        if free_pool == 0 {
-            self.last_frontier_shift.insert(rw, (target, now));
-        }
-        self.emit(Output::ExpandArena {
-            target: target_u8,
-            donor: donor_u8,
-            units,
+        let target_part = self.part_bytes.get(&target).copied().unwrap_or(0).max(1);
+        let missing_units =
+            u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
+        let rw_part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let (rw_held, _) = self.allocator.usage(rw);
+        let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
+        let rw_reserve_units =
+            u32::try_from(rw_reserve_bytes.div_ceil(rw_part)).unwrap_or(u32::MAX);
+
+        self.expand.take(ExpandInput::RequestExpand {
+            target_arena: target,
+            missing_units,
+            ro_has_reclaimable,
+            rw_held_units,
+            rw_reserve_units,
         });
-        true
+        let mut emitted = false;
+        while let Some(out) = self.expand.next() {
+            if let ExpandOutput::Expand {
+                target_arena,
+                donor_arena,
+                units,
+                ..
+            } = out
+                && let (Ok(target_u8), Ok(donor_u8)) =
+                    (u8::try_from(target_arena), u8::try_from(donor_arena))
+            {
+                self.emit(Output::ExpandArena {
+                    target: target_u8,
+                    donor: donor_u8,
+                    units,
+                });
+                emitted = true;
+            }
+        }
+        emitted
     }
 
     /// The arena the buffer pool numbers the layout's region `region` (a group's region of a
@@ -2381,6 +2369,10 @@ impl Scheduler {
     fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
         self.pair.submit(runtime::Request::Resize { arena, bytes });
         self.resizing.push((arena, bytes, owed));
+        self.expand_take(ExpandInput::SetResizing {
+            arena,
+            resizing: true,
+        });
     }
 
     /// Whether a `Resize` of `arena` is still unanswered.
@@ -2394,17 +2386,28 @@ impl Scheduler {
     /// drain gives memory back. `given` is the bytes the allocator was given before the answer.
     /// Every `Resized` states the arena's bytes to its bound, which it may have reached.
     fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
-        self.expanding.remove(&arena);
-        if bytes > given {
-            self.wake_short_imports();
-        }
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
+        let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
         let owed = self
             .resizing
             .iter()
             .position(|(known, ..)| *known == arena)
             .map(|position| self.resizing.remove(position).2);
+        let still_resizing = self.resizing(arena);
+        let was_expanding = self.expand.is_expanding(arena);
+        self.expand_take(ExpandInput::SetResizing {
+            arena,
+            resizing: still_resizing,
+        });
+        self.expand_take(ExpandInput::Resized {
+            arena,
+            units,
+            given_units,
+        });
+        if bytes > given || (was_expanding && !self.expand.is_expanding(arena)) {
+            self.wake_short_imports();
+        }
         match owed {
             Some(Owed::Reply(reply, asked)) => {
                 let _ = reply.send(units);

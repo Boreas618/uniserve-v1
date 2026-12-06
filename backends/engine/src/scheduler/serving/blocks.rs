@@ -850,7 +850,10 @@ impl Scheduler {
         };
         let mut cells: Vec<(usize, usize)> = release.cells().clone();
         cells.sort_unstable();
+        let home = self.homes.get(&id).copied();
+        let mut unheld_shared = false;
         if let Some(entry) = self.cache.get_mut(&id) {
+            let contexts = self.serving.contexts();
             for cell in &cells {
                 // A shared block whose cell leaves may have lost its last holder: it enters the
                 // eviction order the reserve and the relief read.
@@ -858,7 +861,28 @@ impl Scheduler {
                     && let Some(block) = self.blocks.id_of(&key)
                 {
                     self.blocks.release(block);
+                    if home
+                        .is_some_and(|h| contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0)
+                    {
+                        unheld_shared = true;
+                    }
                 }
+            }
+        }
+        if unheld_shared && let Some(home) = home {
+            let mut ro_arenas = Vec::new();
+            if let Some(group) = self.groups.get(home) {
+                for &class in &self.contexts {
+                    if let Some(&reg) = group.regions(class).first()
+                        && let Some((_, ro)) = self.dual_pair(self.arena(reg))
+                        && !ro_arenas.contains(&ro)
+                    {
+                        ro_arenas.push(ro);
+                    }
+                }
+            }
+            for ro in ro_arenas {
+                self.expand_donor_freed(ro);
             }
         }
         // The checkpoints the machine releases leave the request's strays; a preempted request

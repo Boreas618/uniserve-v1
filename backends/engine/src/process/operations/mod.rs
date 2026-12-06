@@ -102,7 +102,7 @@ pub(crate) fn wake(
     epoch::create_fitting(&mut lock(head), binding, None, None)?;
 
     // The regions are grown first, so the first request admitted finds its units.
-    let reached = epoch::grow_regions(schedulers, head)?;
+    let reached = epoch::grow_regions(schedulers, head, binding)?;
     resume(schedulers);
     Ok(reached)
 }

@@ -234,6 +234,7 @@ impl Scheduler {
             mapping: BTreeSet::new(),
             keeping: None,
         });
+        self.sync_expand_bound(arena);
     }
 
     /// Bounds the allocator of arena `arena` to `bytes` for a `Message::Bound` answered on
@@ -252,6 +253,7 @@ impl Scheduler {
             mapping,
             keeping: None,
         });
+        self.sync_expand_bound(arena);
         self.approach_bounds(Some(&[]));
     }
 
@@ -352,6 +354,7 @@ impl Scheduler {
             return;
         };
         let bound = self.bounds.remove(position);
+        self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
@@ -422,6 +425,7 @@ impl Scheduler {
             return;
         }
         let bound = self.bounds.remove(position);
+        self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
@@ -443,6 +447,7 @@ impl Scheduler {
             .partition(expired);
         self.bounds = kept;
         for bound in expired {
+            self.sync_expand_bound(bound.arena);
             // Only a bound with a deadline expires, and each such bound has a reply.
             let Some(reply) = bound.reply else {
                 continue;
@@ -472,6 +477,7 @@ impl Scheduler {
             .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
         self.bounds = kept;
         for bound in ended {
+            self.sync_expand_bound(bound.arena);
             self.allocator.bound(bound.arena, None);
             let (_, holds) = self.allocator.usage(bound.arena);
             if let Some(reply) = bound.reply {
@@ -512,6 +518,13 @@ impl Scheduler {
     /// The earliest deadline of a bound still owed.
     pub(in crate::scheduler) fn bounds_due(&self) -> Option<Instant> {
         self.bounds.iter().filter_map(|bound| bound.deadline).min()
+    }
+
+    /// Synchronizes whether `arena` currently holds any active `Bound` into
+    /// [`hlse_core::buffer_pool::DualExpandPolicy`].
+    fn sync_expand_bound(&mut self, arena: u32) {
+        let bounded = self.bounds.iter().any(|bound| bound.arena == arena);
+        self.expand_take(hlse_core::buffer_pool::ExpandInput::SetBounded { arena, bounded });
     }
 
     /// The owner of every running request the scheduler holds, with its request. A preempted

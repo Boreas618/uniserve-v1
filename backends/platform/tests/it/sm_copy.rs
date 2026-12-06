@@ -12,7 +12,7 @@ use platform::{
 
 /// Exercises vectorized 16-byte aligned copies, unaligned byte-fallback copies, cross-stream
 /// `E_ready`/`E_published` ordering, caller-supplied VMM descriptor rings, and `WriteLease`
-/// publication into a `DualReadOnly` segment separated from `ReadWrite` storage by a `GuardHole`.
+/// publication into a `DualReadOnly` segment separated from `ReadWrite` storage by a `GuardPage`.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_capture() {
@@ -20,7 +20,7 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
     let device = DeviceId(0);
     let gran = DualMapping::granularity(device).expect("granularity");
 
-    // Layout mirrors Layer 3: [ImmutableArena (2 segs RO) | GuardHole | MutableArena (2 segs RW) | Ring (1 seg RW)].
+    // Layout mirrors Layer 3: [ImmutableArena (2 segs RO) | GuardPage | MutableArena (2 segs RW) | Ring (1 seg RW)].
     let mut mapping = DualMapping::reserve(
         device,
         &[

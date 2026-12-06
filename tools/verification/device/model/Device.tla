@@ -66,6 +66,9 @@ CONSTANTS
     NoRank,     \* the rank of a use no batch numbers (a host-tier copy, a capture)
     Ranges,     \* named ranges of memory
     Direct,     \* the directly addressed ranges, which leases protect
+    ReadOnly,   \* read-only mapped ranges (weights, ImmutableArena RO alias)
+    Guard,      \* unmapped guard-page VA holes (never mapped, never used)
+    TableSlot,  \* TableRing slot ranges (cannot overwrite while another lease is live)
     MaxBatch,   \* the largest batch number
     MaxUses,    \* bound on uses issued
     MaxPoints,  \* bound on points recorded
@@ -79,7 +82,8 @@ CONSTANTS
     MaxGrow,    \* bound on the mappings of a unit
     Hazards     \* active hazard names ({} for the design)
 
-ASSUME Direct \subseteq Ranges /\ NoRank \notin Ranks /\ NoUnit \notin Units
+ASSUME Direct \subseteq Ranges /\ ReadOnly \subseteq Ranges /\ Guard \subseteq Direct
+       /\ TableSlot \subseteq Direct /\ NoRank \notin Ranks /\ NoUnit \notin Units
        /\ EntryStream \in [Entries -> Streams]
 
 VARIABLES
@@ -177,6 +181,10 @@ Issue(s, r, b, x, w, f, m, l, E) ==
     /\ \A e \in E : EntryStream[e] = s
     /\ Len(items[s]) < MaxItems
     /\ f => w
+    \* Guard-page isolation, which the hazard MapGuardPage leaves out.
+    /\ x \notin Guard \/ "MapGuardPage" \in Hazards
+    \* Hardware read-only alias protection, which WriteToReadOnlyAlias leaves out.
+    /\ ~(w /\ x \in ReadOnly) \/ "WriteToReadOnlyAlias" \in Hazards
     /\ \/ r = NoRank /\ b = 0
        \/ r \in Ranks /\ b \in 1..MaxBatch /\ b > reported[r]
     /\ IF x \in Direct
@@ -184,6 +192,10 @@ Issue(s, r, b, x, w, f, m, l, E) ==
                /\ leases[l].live
                /\ leases[l].range = x
           ELSE l = 0
+    \* TableRing slot overwrite protection, which TableOverwriteWhileLeased leaves out.
+    /\ (w /\ x \in TableSlot) =>
+         \/ "TableOverwriteWhileLeased" \in Hazards
+         \/ \A l2 \in LeaseIds : (l2 # l /\ leases[l2].range = x) => ~leases[l2].live
     \* The contents rule, which the hazard ReadUnwritten leaves out.
     /\ w \/ written[x] # 0 \/ "ReadUnwritten" \in Hazards
     \* The order rule, which the hazard UnorderedReuse leaves out.
@@ -305,6 +317,7 @@ Return(l) ==
 (* Map: the owner maps direct range x again. ReissueLive gives out a retiring range's address. *)
 Map(x) ==
     /\ x \in Direct
+    /\ x \notin Guard \/ "MapGuardPage" \in Hazards
     /\ mapping[x] = "free" \/ ("ReissueLive" \in Hazards /\ mapping[x] = "retiring")
     /\ epoch[x] < MaxEpoch
     /\ mapping' = [mapping EXCEPT ![x] = "owned"]

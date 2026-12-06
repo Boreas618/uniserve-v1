@@ -21,6 +21,7 @@
 pub mod arena;
 mod bridge;
 mod copies;
+pub mod expand;
 mod holds;
 pub mod image;
 mod lends;
@@ -59,6 +60,7 @@ use crate::storage::{
 pub use crate::storage::Class;
 
 pub use arena::ArenaState;
+pub use expand::{DualExpandPolicy, DualSide, ExpandInput, ExpandOutput, ExpandRule};
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 pub use state::{TailReclaimEntry, TailReclaimPlan, reclaimable_tail_order, safe_reclaim_bound};

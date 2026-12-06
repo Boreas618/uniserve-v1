@@ -78,6 +78,19 @@ NoUninitRead ==
 
 NoStaleEntry == ~fault
 
+NoWriteToReadOnlyAlias ==
+    \A u \in UseIds : uses[u].range \in ReadOnly => ~uses[u].write
+
+GuardPageIsolation ==
+    /\ \A x \in Guard : mapping[x] = "free"
+    /\ \A u \in UseIds : uses[u].range \notin Guard
+
+NoTableOverwriteWhileLeased ==
+    \A r, u \in UseIds :
+        (r < u /\ uses[u].range \in TableSlot /\ uses[u].range = uses[r].range
+         /\ uses[u].write /\ uses[r].lease # uses[u].lease)
+            => UsePassed(r)
+
 Truth == \A t \in Streams : observed[t] <= passed[t]
 
 CompletionRule ==
@@ -95,7 +108,15 @@ LeaseRule ==
           leases[l].live => /\ mapping[leases[l].range] # "free"
                             /\ epoch[leases[l].range] = leases[l].epoch
 
-Device == NoUnmappedUse /\ ReportCovers /\ NoRace /\ NoUninitRead /\ NoStaleEntry
+Device ==
+    /\ NoUnmappedUse
+    /\ ReportCovers
+    /\ NoRace
+    /\ NoUninitRead
+    /\ NoStaleEntry
+    /\ NoWriteToReadOnlyAlias
+    /\ GuardPageIsolation
+    /\ NoTableOverwriteWhileLeased
 Rules == Truth /\ CompletionRule /\ LeaseRule
 
 =============================================================================

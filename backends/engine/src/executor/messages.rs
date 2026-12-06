@@ -247,6 +247,27 @@ pub enum DataOperation {
     /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
     DeviceRooms { groups: Vec<GroupId>, region: u8 },
+    /// Responds with dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)`
+    /// for the arena owning `region` across `groups`, or `None` outside `"always"` mode.
+    DualPoolUnits { groups: Vec<GroupId>, region: u8 },
+    /// Cold-start working-buffer pre-mapping for the dual-arena pool owning `region` across
+    /// `groups` (one batched `map_parked_range` per subregion before serving begins).
+    PremapDualBuffers { groups: Vec<GroupId>, region: u8 },
+    /// Maps `count` physical segments from the dual-arena free pool into `region`'s subregion
+    /// across every rank of `groups` in one batched VMM call (zero `fill_u8`, zero stream wait).
+    MapFreeSegments {
+        groups: Vec<GroupId>,
+        region: u8,
+        count: u32,
+    },
+    /// Migrates `count` physical segments across the dual-arena frontier into `target_region`
+    /// across every rank of `groups` off the worker step loop (non-blocking lease drain + one
+    /// batched `move_segments_range`, zero `fill_u8`, zero stream wait).
+    MigrateDualSegments {
+        groups: Vec<GroupId>,
+        target_region: u8,
+        count: u32,
+    },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -419,6 +440,8 @@ pub(crate) enum OperatedReply {
     WeightsUpdated(Vec<WeightsUpdated>),
     /// Per-rank served weight load order (`ServingOrder`).
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
+    /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across ranks.
+    DualPool(Option<(u32, u32, u32, u32)>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -437,6 +460,7 @@ impl OperatedReply {
             Self::LoweredLimits(_) => "lowered_limits",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
+            Self::DualPool(_) => "dual_pool",
             Self::Rank(_) => "rank",
         }
     }
@@ -877,7 +901,28 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 5,
             },
-            DataOperation::DeviceRooms { groups, region: 5 },
+            DataOperation::DeviceRooms {
+                groups: groups.clone(),
+                region: 5,
+            },
+            DataOperation::DualPoolUnits {
+                groups: groups.clone(),
+                region: 5,
+            },
+            DataOperation::PremapDualBuffers {
+                groups: groups.clone(),
+                region: 5,
+            },
+            DataOperation::MapFreeSegments {
+                groups: groups.clone(),
+                region: 5,
+                count: 2,
+            },
+            DataOperation::MigrateDualSegments {
+                groups,
+                target_region: 6,
+                count: 2,
+            },
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,

@@ -34,7 +34,10 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
 
+use hlse_core::dual_pool::{TableRingInput, TableRingModel, TableRingOutput, TableSync};
+use hlse_core::machine::Machine;
 use platform::{
     Behind, CopyBatch, Device, DeviceId, DualMapping, Function, Issued, LaunchConfig, Lease,
     Library, PinnedBuffer, SegmentKind, Stream, WriteLease,
@@ -417,17 +420,15 @@ pub struct StepDescView {
     pub token_pages: Option<Tensor>,
 }
 
-/// Page-locked host ring and mirrored device staging ring that apply table and `StepDesc` writes
-/// strictly through base-private [`WriteLease`] handles in stream order without issuing hundreds
-/// of per-range `cuMemcpyAsync` calls or host-ended `cuMemcpyBatchAsync_v2`.
+/// Device-mapped page-locked host ring (`CU_MEMHOSTALLOC_DEVICEMAP`) that applies table and
+/// `StepDesc` writes strictly through base-private [`WriteLease`] handles in stream order without
+/// copy-engine H2D handoffs on the compute stream for sparse or small updates.
 ///
-/// Both buffers share the same `[start, end)` ring offsets and [`held`]: a region returns only
-/// once the stream is observed past the point recorded after its copy (and scatter launch), and
-/// the held [`Behind`] keeps the host ring, device ring, and base-private [`WriteLease`] alive
-/// until that point. A write that finds no free region waits for the oldest held point.
+/// A region returns only once the stream is observed past the point recorded after its copy or
+/// scatter launch, and the held [`Behind`] keeps the host ring and base-private [`WriteLease`]
+/// alive until that point. A write that finds no free region waits for the oldest held point.
 struct Staging {
     memory: Arc<PinnedBuffer>,
-    device: platform::private::PrivateAllocation,
     scatter: Function,
     /// Where the next region begins (rounded up to 8-byte alignment before allocation).
     head: usize,
@@ -437,8 +438,8 @@ struct Staging {
 }
 
 impl Staging {
-    /// A mirrored host/device ring of `bytes` bytes on `device`, with the `scatter_u32` kernel
-    /// loaded in `device`'s primary context.
+    /// A device-mapped pinned host ring of `bytes` bytes on `device`, with the `scatter_u32`
+    /// kernel loaded in `device`'s primary context.
     fn new(device: DeviceId, bytes: usize) -> Result<Self> {
         if bytes < std::mem::size_of::<WordWrite>() {
             return Err(Error::Invalid(format!(
@@ -451,7 +452,6 @@ impl Staging {
         let scatter = library.kernel("scatter_u32")?;
         Ok(Self {
             memory: Arc::new(PinnedBuffer::new(device, bytes)?),
-            device: platform::private::allocate(device, bytes)?,
             scatter,
             head: 0,
             held: VecDeque::new(),
@@ -577,7 +577,9 @@ impl Staging {
         Ok(())
     }
 
-    /// Scatters `writes` into a plain linear `Lease` (`write_protection = "off"`).
+    /// Scatters `writes` into a plain linear `Lease` (`write_protection = "off"`), reading
+    /// `(offset, value)` pairs zero-copy from device-mapped pinned host memory with no copy-engine
+    /// H2D handoff on `stream`.
     fn scatter_linear(
         &mut self,
         table_dst: &Lease,
@@ -587,7 +589,6 @@ impl Staging {
         let bytes = std::mem::size_of_val(writes);
         let start = self.region(bytes)?;
         let ring = self.memory.lease();
-        let dev_ring = self.device.lease();
         // SAFETY: `[start, start + bytes)` lies inside the unleased region returned by `region`.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -596,12 +597,9 @@ impl Staging {
                 bytes,
             );
         }
-        let mut batch = CopyBatch::new();
-        batch.push(
-            dev_ring.slice(start as u64, bytes as u64)?,
-            ring.slice(start as u64, bytes as u64)?,
-        )?;
-        let mut issued = batch.submit(stream)?;
+        fence(Ordering::Release);
+        let mut issued = Issued::new(stream);
+        issued.hold(ring.slice(start as u64, bytes as u64)?);
         issued.hold(table_dst.clone());
 
         let count = u32::try_from(writes.len())
@@ -609,7 +607,7 @@ impl Staging {
         let threads = 256_u32;
         let grid = count.div_ceil(threads);
         let mut dst = table_dst.address();
-        let mut pairs = self.device.address() + start as u64;
+        let mut pairs = self.memory.device_address() + start as u64;
         let mut n = count;
         let mut params: [*mut c_void; 3] = [
             std::ptr::from_mut(&mut dst).cast(),
@@ -619,7 +617,7 @@ impl Staging {
         let mut config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
         config.pdl = false;
         // SAFETY: `params` matches `scatter_u32(u64 dst, u64 pairs, u32 count)`, `dst` is the
-        // linear table storage (leased above), and the stream orders the launch after the copy.
+        // linear table storage (leased above), and `pairs` lies in the device-mapped pinned ring.
         unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
 
         let done = issued.behind()?;
@@ -639,10 +637,10 @@ impl Staging {
         self.copy_bytes(table_rw, offset, bytemuck::cast_slice(words), stream)
     }
 
-    /// Scatters `writes` into base-private `table_rw` on `stream` with one contiguous `CopyBatch`
-    /// into the mirrored device staging ring followed by one `scatter_u32` launch
-    /// (`LaunchConfig::pdl = false`). `writes.len() * 8` must fit the ring and every `offset` in
-    /// `writes` must be unique.
+    /// Scatters `writes` into base-private `table_rw` on `stream` with one `scatter_u32` launch
+    /// (`LaunchConfig::pdl = false`) reading `(offset, value)` pairs zero-copy from device-mapped
+    /// pinned host memory. `writes.len() * 8` must fit the ring and every `offset` in `writes`
+    /// must be unique.
     fn scatter(
         &mut self,
         table_rw: &WriteLease,
@@ -652,7 +650,6 @@ impl Staging {
         let bytes = std::mem::size_of_val(writes);
         let start = self.region(bytes)?;
         let ring = self.memory.lease();
-        let dev_ring = self.device.lease();
         // SAFETY: `[start, start + bytes)` lies inside the unleased region returned by `region`.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -661,14 +658,11 @@ impl Staging {
                 bytes,
             );
         }
-        let mut batch = CopyBatch::new();
-        batch.push(
-            dev_ring.slice(start as u64, bytes as u64)?,
-            ring.slice(start as u64, bytes as u64)?,
-        )?;
-        let mut issued = batch.submit(stream)?;
-        // Hold `table_rw`'s write lease alongside the host and device staging leases until the
-        // scatter kernel below passes the stream point.
+        fence(Ordering::Release);
+        let mut issued = Issued::new(stream);
+        // Hold the pinned host staging slice and `table_rw`'s write lease until `stream` passes
+        // the `scatter_u32` launch below.
+        issued.hold(ring.slice(start as u64, bytes as u64)?);
         issued.hold_write(table_rw.clone());
 
         let count = u32::try_from(writes.len())
@@ -682,7 +676,7 @@ impl Staging {
         // SAFETY: address stays exclusively inside `scatter_u32` launch params and never enters
         // `ops::Tensor` or `Handles<ObjectEntry>`.
         let mut dst = unsafe { table_rw.launch_address() };
-        let mut pairs = self.device.address() + start as u64;
+        let mut pairs = self.memory.device_address() + start as u64;
         let mut n = count;
         let mut params: [*mut c_void; 3] = [
             std::ptr::from_mut(&mut dst).cast(),
@@ -693,9 +687,8 @@ impl Staging {
         let mut config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
         config.pdl = false;
         // SAFETY: `params` matches `scatter_u32(u64 dst, u64 pairs, u32 count)`, `dst` is the
-        // slot's base-private `table_rw` (leased above), `pairs` holds `count` valid unique
-        // `(offset, value)` entries in the leased device staging region, and the stream orders
-        // the launch after the copy above.
+        // slot's base-private `table_rw` (leased above), and `pairs` holds `count` valid unique
+        // `(offset, value)` entries in the device-mapped pinned host ring held by `issued`.
         unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
 
         let done = issued.behind()?;
@@ -704,23 +697,22 @@ impl Staging {
     }
 }
 
-/// Per-slot synchronization and [`Behind`] read-lease tracking inside [`TableRing`].
+/// Per-slot physical [`Behind`] read-lease handles inside [`TableRing`]; slot generation, cursor,
+/// and lease-count decisions are owned exclusively by [`TableRingModel`].
 struct RingSlot {
-    /// Host `PageTables` generation last written into this slot.
-    synced_gen: u64,
     /// Outstanding read leases recorded behind GPU work reading this slot's `table_ro`.
     /// This slot is not overwritten until every lease here has completed.
     read_leases: Vec<Behind>,
 }
 
 /// Hardware write-protected `N = queue_depth + 1` slot ring for `PageTables` and merged per-step
-/// [`StepDescView`]s.
+/// [`StepDescView`]s, driven directly by the Verus-verified [`TableRingModel`].
 ///
 /// Layout inside `mapping` (`2 * depth + 1` segments):
 /// `[Guard(g), DualReadOnly(slot_bytes), Guard(g), DualReadOnly(slot_bytes), Guard(g), ...]`.
 ///
 /// Every slot's `table_ro` is hardware `Protection::ReadOnly` and flanked before and after by
-/// unmapped `GuardHole` segments. Base writes flow strictly through the private `rw_lease(slot)`
+/// unmapped `GuardPage` segments. Base writes flow strictly through the private `rw_lease(slot)`
 /// returning a [`WriteLease`], and slot reuse drains every attached [`Behind`] read lease first.
 pub(crate) struct TableRing {
     device: DeviceId,
@@ -728,7 +720,7 @@ pub(crate) struct TableRing {
     step_desc_offset: usize,
     step_desc: StepDescLayout,
     slots: Vec<RingSlot>,
-    active: usize,
+    model: TableRingModel,
 }
 
 impl TableRing {
@@ -780,10 +772,14 @@ impl TableRing {
 
         let slots = (0..depth)
             .map(|_| RingSlot {
-                synced_gen: 0,
                 read_leases: Vec::new(),
             })
             .collect();
+        let mut model = TableRingModel::new(depth, MAX_HISTORY_ENTRIES);
+        // Acquire initial slot 0 at generation 0 so `active_slot()` starts at 0 and `cursor`
+        // points to `1 % depth` for the first `acquire_next()`.
+        model.take(TableRingInput::AcquireNext);
+        let _ = model.next();
 
         Ok(Self {
             device,
@@ -791,7 +787,7 @@ impl TableRing {
             step_desc_offset,
             step_desc,
             slots,
-            active: 0,
+            model,
         })
     }
 
@@ -800,21 +796,22 @@ impl TableRing {
     }
 
     fn check_slot(&self, slot: usize) -> Result<()> {
-        if slot >= self.slots.len() {
+        if slot >= self.model.depth() {
             return Err(Error::Invalid(format!(
                 "TableRing slot {slot} out of range (depth {})",
-                self.slots.len()
+                self.model.depth()
             )));
         }
         Ok(())
     }
 
     pub(crate) fn depth(&self) -> usize {
-        self.slots.len()
+        self.model.depth()
     }
 
     pub(crate) fn active_slot(&self) -> usize {
-        self.active
+        let depth = self.model.depth();
+        (self.model.cursor() + depth - 1) % depth
     }
 
     /// Exact physical GPU bytes mapped by this `TableRing` (zero estimation).
@@ -869,27 +866,40 @@ impl TableRing {
     }
 
     /// Attaches an externally recorded [`Behind`] read lease to `slot`, pruning already-completed
-    /// leases.
+    /// leases and stepping [`TableRingModel`].
     pub(crate) fn attach_read_lease(&mut self, slot: usize, behind: Behind) -> Result<()> {
         self.check_slot(slot)?;
         let _ = self.poll_slot(slot)?;
+        self.model.take(TableRingInput::GrantReadLease { slot });
+        if let Some(TableRingOutput::Refused { rule }) = self.model.next() {
+            return Err(Error::Invariant(format!(
+                "TableRingModel refused GrantReadLease({slot}): {rule:?}"
+            )));
+        }
         self.slots[slot].read_leases.push(behind);
         Ok(())
     }
 
-    /// Polls completed [`Behind`] leases on `slot` and returns whether any reader is still
-    /// in flight.
+    /// Polls completed [`Behind`] leases on `slot`, returning them to [`TableRingModel`], and
+    /// returns whether any reader is still in flight.
     fn poll_slot(&mut self, slot: usize) -> Result<bool> {
         self.check_slot(slot)?;
         let leases = &mut self.slots[slot].read_leases;
+        let mut completed = 0usize;
         let mut remaining = Vec::with_capacity(leases.len());
         for mut behind in leases.drain(..) {
-            if !behind.poll()? {
+            if behind.poll()? {
+                completed += 1;
+            } else {
                 remaining.push(behind);
             }
         }
         *leases = remaining;
-        Ok(!leases.is_empty())
+        for _ in 0..completed {
+            self.model.take(TableRingInput::ReturnReadLease { slot });
+            let _ = self.model.next();
+        }
+        Ok(self.model.slot_leases(slot) > 0)
     }
 
     /// Returns whether `slot` still has an in-flight read lease.
@@ -904,33 +914,67 @@ impl TableRing {
         let leases = std::mem::take(&mut self.slots[slot].read_leases);
         for behind in leases {
             behind.wait()?;
+            self.model.take(TableRingInput::ReturnReadLease { slot });
+            let _ = self.model.next();
         }
         Ok(())
     }
 
-    /// Advances to the next ring slot `(active + 1) % depth`, draining its [`Behind`] read leases
-    /// before returning it for base writes.
-    fn acquire_next(&mut self) -> Result<usize> {
-        let next = (self.active + 1) % self.slots.len();
+    /// Advances host generation inside [`TableRingModel`] by one coalesced delta batch and
+    /// returns the new generation.
+    fn record_host_delta(&mut self) -> Result<u64> {
+        self.model.take(TableRingInput::HostDelta);
+        if let Some(TableRingOutput::Refused { rule }) = self.model.next() {
+            return Err(Error::Invariant(format!(
+                "TableRingModel refused HostDelta: {rule:?}"
+            )));
+        }
+        Ok(self.model.host_gen())
+    }
+
+    /// Records a bounded delta-history overflow inside [`TableRingModel`] so lagging slots
+    /// fall back to [`TableSync::FullRebuild`].
+    fn record_host_overflow(&mut self) {
+        self.model.take(TableRingInput::HostOverflow);
+        let _ = self.model.next();
+    }
+
+    /// Drains the next cursor slot's [`Behind`] read leases, then asks [`TableRingModel`] to
+    /// acquire it and state the exact [`TableSync`] plan.
+    fn acquire_next(&mut self) -> Result<(usize, TableSync)> {
+        let next = self.model.cursor();
         self.drain_slot(next)?;
-        self.active = next;
-        Ok(next)
+        self.model.take(TableRingInput::AcquireNext);
+        match self.model.next() {
+            Some(TableRingOutput::Acquired { slot, sync }) => Ok((slot, sync)),
+            Some(TableRingOutput::Refused { rule }) => Err(Error::Invariant(format!(
+                "TableRingModel refused AcquireNext({next}) after drain: {rule:?}"
+            ))),
+            None => Err(Error::Invariant(
+                "TableRingModel produced no output for AcquireNext".into(),
+            )),
+        }
     }
 
-    fn slot_gen(&self, slot: usize) -> u64 {
-        self.slots[slot].synced_gen
-    }
-
-    fn set_slot_gen(&mut self, slot: usize, generation: u64) {
-        self.slots[slot].synced_gen = generation;
+    /// Drains the currently active slot's [`Behind`] read leases, then asks [`TableRingModel`]
+    /// to synchronize it in place without advancing the cursor.
+    fn sync_active(&mut self) -> Result<(usize, TableSync)> {
+        let slot = self.active_slot();
+        self.drain_slot(slot)?;
+        self.model.take(TableRingInput::SyncSlot { slot });
+        match self.model.next() {
+            Some(TableRingOutput::Acquired { slot, sync }) => Ok((slot, sync)),
+            Some(TableRingOutput::Refused { rule }) => Err(Error::Invariant(format!(
+                "TableRingModel refused SyncSlot({slot}) after drain: {rule:?}"
+            ))),
+            None => Err(Error::Invariant(
+                "TableRingModel produced no output for SyncSlot".into(),
+            )),
+        }
     }
 
     fn min_synced_gen(&self) -> u64 {
-        self.slots
-            .iter()
-            .map(|slot| slot.synced_gen)
-            .min()
-            .unwrap_or(0)
+        self.model.min_slot_gen()
     }
 
     /// Builds hardware-RO [`StepDescView`] tensors over `slot`'s `table_ro` for `(rows, tokens)`.
@@ -1029,6 +1073,19 @@ struct Block {
     offsets: Vec<u64>,
 }
 
+/// Upper bound on retained `TableRing` delta batches in host memory.
+///
+/// Matches [`TableRingModel`]'s `history_cap`. Capping both batch count and retained word count
+/// (`history_words * 2 <= total_words`) guarantees bounded host RAM and fast lookup on every step;
+/// any lagged slot that later becomes active via `advance_slot` catches up via
+/// [`TableSync::FullRebuild`].
+const MAX_HISTORY_ENTRIES: usize = 64;
+
+/// Maximum capacity retained by a recycled `WordWrite` delta buffer across steps so steady-state
+/// `TableRing` updates avoid per-step heap allocations without pinning huge transient admission
+/// buffers indefinitely.
+const MAX_RECYCLED_HISTORY_CAP: usize = 4096;
+
 /// The device tables and [`TableRing`]: see the module documentation.
 pub struct PageTables {
     slots: usize,
@@ -1043,6 +1100,10 @@ pub struct PageTables {
     state: Vec<u32>,
     /// `[fields]`: every layer field's alignment.
     aligns: Vec<u32>,
+    /// Precomputed base word offset inside a device table slot for each logical table:
+    /// `0..appended` (appended page tables), `appended..2*appended` (writable bits), and
+    /// `2*appended` (state table). Constant for the lifetime of `PageTables`.
+    table_word_offsets: Vec<usize>,
     /// Hardware write-protected `TableRing` (`None` for meta tables or `write_protection = "off"`).
     ring: Option<TableRing>,
     /// Unprotected linear device storage when `write_protection = "off"` (disables table
@@ -1050,11 +1111,19 @@ pub struct PageTables {
     linear: Option<Arc<Storage>>,
     /// Where writes to device tables are staged (`None` for meta tables).
     staging: Option<Staging>,
-    /// Monotonic host mutation counter (`0` at open, incremented on every non-empty `apply`).
-    generation: u64,
-    /// Bounded delta log `(generation, deduped WordWrites)` kept only for generations still
-    /// needed by lagging `TableRing` slots (`gen > ring.min_synced_gen()`).
+    /// Bounded delta log `(generation, deduped WordWrites)` kept only for recent generations still
+    /// needed by lagging `TableRing` slots (window governed by [`TableRingModel`]).
     history: VecDeque<(u64, Vec<WordWrite>)>,
+    /// Total `WordWrite` count currently retained across `history`.
+    history_words: usize,
+    /// Reusable validated-write staging buffer for [`Self::apply_host`].
+    scratch_writes: Vec<(usize, usize, u32)>,
+    /// Reusable coalesced update buffer for linear writes and multi-generation slot catch-up.
+    scratch_updates: Vec<WordWrite>,
+    /// Reusable contiguous word payload buffer for contiguous copies and snapshot fallbacks.
+    scratch_words: Vec<u32>,
+    /// Recycled `Vec<WordWrite>` popped from `history` during [`Self::prune_history`].
+    recycled_history: Option<Vec<WordWrite>>,
 }
 
 impl PageTables {
@@ -1099,7 +1168,7 @@ impl PageTables {
         let (slots, width) = (slots as usize, width as usize);
         let rows = slots + 1;
 
-        let appended = layout
+        let appended: Vec<Appended> = layout
             .appended()
             .map(|(class, appended)| Appended {
                 class,
@@ -1130,6 +1199,15 @@ impl PageTables {
             .iter()
             .map(|page| u32::try_from(page.align).unwrap_or(u32::MAX))
             .collect();
+        let count = appended.len();
+        let mut table_word_offsets = vec![0_usize; 2 * count + 1];
+        for index in 0..count {
+            let pages_at = pages_offset(&appended, slots, width, index);
+            let writable_at = pages_at + appended[index].layers * rows * width * 4;
+            table_word_offsets[index] = pages_at / 4;
+            table_word_offsets[count + index] = writable_at / 4;
+        }
+        table_word_offsets[2 * count] = pages_offset(&appended, slots, width, count) / 4;
 
         Ok(Self {
             slots,
@@ -1139,11 +1217,16 @@ impl PageTables {
             overwritten,
             state: vec![NO_PAGE; rows * fields * (width + 1)],
             aligns,
+            table_word_offsets,
             ring: None,
             linear: None,
             staging: None,
-            generation: 0,
             history: VecDeque::new(),
+            history_words: 0,
+            scratch_writes: Vec::new(),
+            scratch_updates: Vec::new(),
+            scratch_words: Vec::new(),
+            recycled_history: None,
         })
     }
 
@@ -1301,15 +1384,26 @@ impl PageTables {
         (self.aligns_offset() + self.aligns.len() * 4) / 4
     }
 
-    /// Full host mirror flattened into one contiguous `[total_words]` slice for snapshot fallback.
-    fn host_snapshot_words(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.total_words());
+    /// Flattens the full host mirror into `out` (reusing its allocation) for snapshot fallback.
+    fn fill_host_snapshot_words(&self, out: &mut Vec<u32>) {
+        out.clear();
+        let needed = self.total_words();
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
         for appended in &self.appended {
             out.extend_from_slice(&appended.pages);
             out.extend_from_slice(&appended.writable);
         }
         out.extend_from_slice(&self.state);
         out.extend_from_slice(&self.aligns);
+    }
+
+    /// Full host mirror flattened into one contiguous `[total_words]` slice for test assertions.
+    #[cfg(test)]
+    fn host_snapshot_words(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.total_words());
+        self.fill_host_snapshot_words(&mut out);
         out
     }
 
@@ -1466,24 +1560,32 @@ impl PageTables {
     }
 
     /// Advances to the next [`TableRing`] slot (draining its [`Behind`] read leases), optionally
-    /// applies `changes` to the host tables, and catches the new slot up to the current host
-    /// generation in a single coalesced copy or scatter launch on `stream`.
+    /// applies `changes` to the host tables, and executes the exact [`TableSync`] plan emitted by
+    /// [`TableRingModel`] on `stream`.
     pub fn advance_slot(&mut self, changes: &[Change], stream: &Stream) -> Result<usize> {
-        let next = {
-            let ring = self
-                .ring
-                .as_mut()
-                .ok_or(Error::State("meta PageTables hold no TableRing"))?;
-            ring.acquire_next()?
-        };
-        let mut updates = self.apply_host(changes, true)?;
+        if self.ring.is_none() {
+            return Err(Error::State("meta PageTables hold no TableRing"));
+        }
+        let mut updates = self.recycled_history.take().unwrap_or_default();
+        self.apply_host(changes, true, &mut updates)?;
         if !updates.is_empty() {
             coalesce_writes(&mut updates);
-            self.generation += 1;
-            self.history.push_back((self.generation, updates));
+            let generation = self
+                .ring
+                .as_mut()
+                .ok_or(Error::State("meta PageTables hold no TableRing"))?
+                .record_host_delta()?;
+            self.record_history(generation, updates);
+        } else {
+            self.recycle_history_buf(updates);
         }
-        self.sync_active_slot(stream)?;
-        Ok(next)
+        let (slot, sync) = self
+            .ring
+            .as_mut()
+            .ok_or(Error::State("meta PageTables hold no TableRing"))?
+            .acquire_next()?;
+        self.execute_slot_sync(slot, sync, stream)?;
+        Ok(slot)
     }
 
     /// Stages all 10 merged [`StepDescData`] fields into the active [`TableRing`] slot's
@@ -1517,47 +1619,101 @@ impl PageTables {
                 "device tables are written on a stream exactly when they are on a device".into(),
             ));
         }
-        let mut updates = self.apply_host(changes, device_present)?;
-        if updates.is_empty() {
+        if !device_present {
+            let mut empty = Vec::new();
+            self.apply_host(changes, false, &mut empty)?;
             return Ok(());
         }
-        self.generation += 1;
-        if let Some(stream) = stream {
+        if self.ring.is_some() {
+            let mut updates = self.recycled_history.take().unwrap_or_default();
+            self.apply_host(changes, true, &mut updates)?;
+            if updates.is_empty() {
+                self.recycle_history_buf(updates);
+                return Ok(());
+            }
             coalesce_writes(&mut updates);
-            if self.ring.is_some() {
-                self.history.push_back((self.generation, updates));
-                self.sync_active_slot(stream)?;
-            } else if let (Some(linear), Some(staging)) = (&self.linear, &mut self.staging) {
-                let dst = linear.lease();
-                let first = updates[0].offset;
-                let last = updates[updates.len() - 1].offset;
-                let contiguous = (last - first) as usize + 1 == updates.len();
-                if contiguous {
-                    let words: Vec<u32> = updates.iter().map(|write| write.value).collect();
-                    staging.copy_bytes_linear(
-                        &dst,
-                        u64::from(first) * 4,
-                        bytemuck::cast_slice(&words),
-                        stream,
-                    )?;
-                } else {
-                    let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
-                    for chunk in updates.chunks(limit) {
-                        staging.scatter_linear(&dst, chunk, stream)?;
+            let generation = self
+                .ring
+                .as_mut()
+                .ok_or(Error::State("meta PageTables hold no TableRing"))?
+                .record_host_delta()?;
+            self.record_history(generation, updates);
+            if let Some(stream) = stream {
+                let (slot, sync) = self
+                    .ring
+                    .as_mut()
+                    .ok_or(Error::State("meta PageTables hold no TableRing"))?
+                    .sync_active()?;
+                self.execute_slot_sync(slot, sync, stream)?;
+            }
+            return Ok(());
+        }
+
+        let mut updates = std::mem::take(&mut self.scratch_updates);
+        let apply_result = self.apply_host(changes, true, &mut updates);
+        if let Err(error) = apply_result {
+            self.scratch_updates = updates;
+            return Err(error);
+        }
+        if updates.is_empty() {
+            self.scratch_updates = updates;
+            return Ok(());
+        }
+        coalesce_writes(&mut updates);
+        let write_result = if let (Some(stream), Some(linear), Some(staging)) =
+            (stream, &self.linear, &mut self.staging)
+        {
+            let dst = linear.lease();
+            let first = updates[0].offset;
+            let last = updates[updates.len() - 1].offset;
+            // Small contiguous runs (<= 256 words) stay on zero-copy `scatter_linear` to avoid a
+            // Compute <-> Copy Engine handoff on the compute stream.
+            let contiguous = updates.len() > 256 && (last - first) as usize + 1 == updates.len();
+            if contiguous {
+                self.scratch_words.clear();
+                self.scratch_words
+                    .extend(updates.iter().map(|write| write.value));
+                staging.copy_bytes_linear(
+                    &dst,
+                    u64::from(first) * 4,
+                    bytemuck::cast_slice(&self.scratch_words),
+                    stream,
+                )
+            } else {
+                let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
+                let mut res = Ok(());
+                for chunk in updates.chunks(limit) {
+                    res = staging.scatter_linear(&dst, chunk, stream);
+                    if res.is_err() {
+                        break;
                     }
                 }
+                res
             }
-        }
-        Ok(())
+        } else {
+            Ok(())
+        };
+        self.scratch_updates = updates;
+        write_result
     }
 
-    /// Validates and applies `changes` to the host tables, returning raw `(word_offset, value)`
-    /// writes when `collect_updates` is true.
-    fn apply_host(&mut self, changes: &[Change], collect_updates: bool) -> Result<Vec<WordWrite>> {
+    /// Validates and applies `changes` to the host tables, filling `updates` with raw
+    /// `(word_offset, value)` writes when `collect_updates` is true without per-step allocations.
+    fn apply_host(
+        &mut self,
+        changes: &[Change],
+        collect_updates: bool,
+        updates: &mut Vec<WordWrite>,
+    ) -> Result<()> {
+        updates.clear();
+        self.scratch_writes.clear();
         // Every write as `(table, word, value)`: table `i < appended` its page table, `appended +
         // i` its writable bits, `2 · appended` the state table.
         let count = self.appended.len();
-        let mut writes = Vec::new();
+        let rows = self.slots + 1;
+        let width = self.width;
+        let columns = self.columns;
+        let fields = self.aligns.len();
         for change in changes {
             let refusal = |reason: String| {
                 Error::Invalid(format!(
@@ -1573,22 +1729,20 @@ impl PageTables {
 
             if let Ok(index) = self.appended_index(change.class) {
                 let appended = &self.appended[index];
-                if position >= self.width {
-                    return Err(refusal(format!("a row holds {} blocks", self.width)));
+                if position >= width {
+                    return Err(refusal(format!("a row holds {width} blocks")));
                 }
-                let entries = indices(
+                push_validated_entries(
                     change.pages.as_deref(),
                     (appended.block, &appended.offsets),
                     |_| appended.align,
+                    &mut self.scratch_writes,
+                    |layer, entry| (index, (layer * rows + row) * width + position, entry),
                 )
                 .map_err(refusal)?;
-                let rows = self.slots + 1;
-                for (layer, entry) in entries.into_iter().enumerate() {
-                    let word = (layer * rows + row) * self.width + position;
-                    writes.push((index, word, entry));
-                }
                 let writable = u32::from(change.pages.is_some() && change.writable);
-                writes.push((count + index, row * self.width + position, writable));
+                self.scratch_writes
+                    .push((count + index, row * width + position, writable));
                 continue;
             }
 
@@ -1599,11 +1753,8 @@ impl PageTables {
             else {
                 return Err(refusal("the arena holds no such class".to_owned()));
             };
-            if position >= self.columns {
-                return Err(refusal(format!(
-                    "a state row holds {} columns",
-                    self.columns
-                )));
+            if position >= columns {
+                return Err(refusal(format!("a state row holds {columns} columns")));
             }
             // Column 0 holds the slot's live recurrent state; columns `>= 1` in the device state
             // table are read exclusively by `prepare_inputs` to pick a writable checkpoint target
@@ -1616,37 +1767,26 @@ impl PageTables {
             } else {
                 change.pages.as_deref()
             };
-            let entries = indices(state_pages, (block.bytes, &block.offsets), |field| {
-                block.aligns[field]
-            })
+            push_validated_entries(
+                state_pages,
+                (block.bytes, &block.offsets),
+                |field| block.aligns[field],
+                &mut self.scratch_writes,
+                |field, entry| {
+                    (
+                        2 * count,
+                        (row * columns + position) * fields + first + field,
+                        entry,
+                    )
+                },
+            )
             .map_err(refusal)?;
-            let fields = self.aligns.len();
-            for (field, entry) in entries.into_iter().enumerate() {
-                let word = (row * self.columns + position) * fields + first + field;
-                writes.push((2 * count, word, entry));
-            }
         }
 
-        let mut table_word_offsets = Vec::new();
-        if collect_updates {
-            table_word_offsets.resize(2 * count + 1, 0_usize);
-            for index in 0..count {
-                let pages_at = pages_offset(&self.appended, self.slots, self.width, index);
-                let writable_at =
-                    pages_at + self.appended[index].layers * (self.slots + 1) * self.width * 4;
-                table_word_offsets[index] = pages_at / 4;
-                table_word_offsets[count + index] = writable_at / 4;
-            }
-            table_word_offsets[2 * count] =
-                pages_offset(&self.appended, self.slots, self.width, count) / 4;
+        if collect_updates && updates.capacity() < self.scratch_writes.len() {
+            updates.reserve(self.scratch_writes.len() - updates.len());
         }
-
-        let mut updates = if collect_updates {
-            Vec::with_capacity(writes.len())
-        } else {
-            Vec::new()
-        };
-        for (table, word, value) in writes {
+        for &(table, word, value) in &self.scratch_writes {
             let host = match table {
                 index if index < count => &mut self.appended[index].pages,
                 index if index < 2 * count => &mut self.appended[index - count].writable,
@@ -1654,89 +1794,154 @@ impl PageTables {
             };
             host[word] = value;
             if collect_updates {
-                let offset = u32::try_from(table_word_offsets[table] + word).map_err(|_| {
-                    Error::Invalid("device table word offset exceeds 32-bit scatter range".into())
-                })?;
+                let offset =
+                    u32::try_from(self.table_word_offsets[table] + word).map_err(|_| {
+                        Error::Invalid(
+                            "device table word offset exceeds 32-bit scatter range".into(),
+                        )
+                    })?;
                 updates.push(WordWrite { offset, value });
             }
         }
-        Ok(updates)
+        Ok(())
     }
 
-    /// Synchronizes the active [`TableRing`] slot from its `synced_gen` up to `self.generation`
-    /// through its base-private `table_rw` [`WriteLease`], draining any read leases on that slot
-    /// first and pruning retired history entries.
-    fn sync_active_slot(&mut self, stream: &Stream) -> Result<()> {
-        let total_words = self.total_words();
-        let target_gen = self.generation;
-        let (slot, slot_gen) = {
-            let ring = self
-                .ring
-                .as_ref()
-                .ok_or(Error::State("meta PageTables hold no TableRing"))?;
-            let slot = ring.active_slot();
-            (slot, ring.slot_gen(slot))
-        };
-        if slot_gen == target_gen {
-            return Ok(());
+    /// Retains one bounded-capacity `Vec<WordWrite>` for reuse by the next `apply` call.
+    fn recycle_history_buf(&mut self, mut buf: Vec<WordWrite>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_HISTORY_CAP {
+            return;
         }
-
-        // Gather coalesced deltas for `(slot_gen, target_gen]` when history covers them intact;
-        // otherwise fall back to a contiguous full host snapshot copy.
-        let history_covers = self
-            .history
-            .front()
-            .is_some_and(|&(first_gen, _)| first_gen <= slot_gen + 1);
-        let mut updates = Vec::new();
-        let use_snapshot = if !history_covers {
-            true
-        } else {
-            for &(entry_gen, ref batch) in &self.history {
-                if entry_gen > slot_gen {
-                    updates.extend_from_slice(batch);
-                }
-            }
-            coalesce_writes(&mut updates);
-            updates.len() * 2 > total_words
-        };
-
-        let snapshot = use_snapshot.then(|| self.host_snapshot_words());
-
-        let (ring, staging) = match (self.ring.as_mut(), self.staging.as_mut()) {
-            (Some(ring), Some(staging)) => (ring, staging),
-            _ => {
-                return Err(Error::State("meta PageTables hold no TableRing"));
-            }
-        };
-        ring.drain_slot(slot)?;
-        let table_rw = ring.rw_lease(slot)?;
-
-        if let Some(words) = snapshot {
-            staging.copy_contiguous(&table_rw, 0, &words, stream)?;
-        } else if !updates.is_empty() {
-            let first = updates[0].offset;
-            let last = updates[updates.len() - 1].offset;
-            let contiguous = (last - first) as usize + 1 == updates.len();
-            if contiguous {
-                let words: Vec<u32> = updates.iter().map(|write| write.value).collect();
-                staging.copy_contiguous(&table_rw, u64::from(first) * 4, &words, stream)?;
-            } else {
-                let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
-                for chunk in updates.chunks(limit) {
-                    staging.scatter(&table_rw, chunk, stream)?;
-                }
-            }
-        }
-
-        ring.set_slot_gen(slot, target_gen);
-        let min_gen = ring.min_synced_gen();
-        while self
-            .history
-            .front()
-            .is_some_and(|&(entry_gen, _)| entry_gen <= min_gen)
+        buf.clear();
+        if self
+            .recycled_history
+            .as_ref()
+            .is_none_or(|held| buf.capacity() > held.capacity())
         {
-            self.history.pop_front();
+            self.recycled_history = Some(buf);
         }
+    }
+
+    /// Appends one coalesced generation delta batch to `self.history`.
+    fn record_history(&mut self, generation: u64, updates: Vec<WordWrite>) {
+        self.history_words = self.history_words.saturating_add(updates.len());
+        self.history.push_back((generation, updates));
+    }
+
+    /// Prunes delta history entries that every `TableRing` slot has already synchronized
+    /// (`entry_gen <= min_gen`) OR that exceed [`MAX_HISTORY_ENTRIES`] or half the full table size
+    /// (`history_words * 2 > total_words`). When word-budget pruning drops entries still needed by
+    /// a lagging slot, notifies [`TableRingModel`] via [`TableRingInput::HostOverflow`] so the
+    /// lagging slot rebuilds cleanly from a full host snapshot.
+    fn prune_history(&mut self, min_gen: u64, total_words: usize) {
+        let mut word_overflow = false;
+        while let Some(&(entry_gen, _)) = self.history.front() {
+            let retired = entry_gen <= min_gen;
+            let over_entries = self.history.len() > MAX_HISTORY_ENTRIES;
+            let over_words = self.history_words.saturating_mul(2) > total_words;
+            if !retired && !over_entries && !over_words {
+                break;
+            }
+            if over_words && !retired && !over_entries {
+                word_overflow = true;
+            }
+            if let Some((_, batch)) = self.history.pop_front() {
+                self.history_words = self.history_words.saturating_sub(batch.len());
+                self.recycle_history_buf(batch);
+            }
+        }
+        if word_overflow {
+            while let Some((_, batch)) = self.history.pop_front() {
+                self.history_words = self.history_words.saturating_sub(batch.len());
+                self.recycle_history_buf(batch);
+            }
+            if let Some(ring) = self.ring.as_mut() {
+                ring.record_host_overflow();
+            }
+        }
+    }
+
+    /// Executes the exact [`TableSync`] command emitted by [`TableRingModel`] for `slot` through
+    /// its base-private `table_rw` [`WriteLease`], then prunes retired or excess history entries.
+    fn execute_slot_sync(&mut self, slot: usize, sync: TableSync, stream: &Stream) -> Result<()> {
+        let total_words = self.total_words();
+        let (use_snapshot, single_entry_index) = match sync {
+            TableSync::UpToDate => (false, None),
+            TableSync::FullRebuild { .. } => (true, None),
+            TableSync::ReplayDelta { from_gen, .. } => {
+                let start = self
+                    .history
+                    .partition_point(|&(entry_gen, _)| entry_gen <= from_gen);
+                let pending = self.history.len().saturating_sub(start);
+                if pending == 0 {
+                    // Window matched `from_gen` with zero delta words.
+                    (false, None)
+                } else if pending == 1 {
+                    // Steady-state single-generation update: borrow the already-sorted and
+                    // deduplicated history entry in place with zero copy or allocation.
+                    let snap = self.history[start].1.len() * 2 > total_words;
+                    (snap, (!snap).then_some(start))
+                } else {
+                    self.scratch_updates.clear();
+                    for (_, batch) in self.history.range(start..) {
+                        self.scratch_updates.extend_from_slice(batch);
+                    }
+                    coalesce_writes(&mut self.scratch_updates);
+                    (self.scratch_updates.len() * 2 > total_words, None)
+                }
+            }
+        };
+
+        if use_snapshot {
+            let mut snapshot = std::mem::take(&mut self.scratch_words);
+            self.fill_host_snapshot_words(&mut snapshot);
+            self.scratch_words = snapshot;
+        }
+
+        if sync != TableSync::UpToDate {
+            let (ring, staging) = match (self.ring.as_mut(), self.staging.as_mut()) {
+                (Some(ring), Some(staging)) => (ring, staging),
+                _ => {
+                    return Err(Error::State("meta PageTables hold no TableRing"));
+                }
+            };
+            let table_rw = ring.rw_lease(slot)?;
+
+            if use_snapshot {
+                staging.copy_contiguous(&table_rw, 0, &self.scratch_words, stream)?;
+            } else {
+                let updates: &[WordWrite] = match single_entry_index {
+                    Some(idx) => &self.history[idx].1,
+                    None => &self.scratch_updates,
+                };
+                if !updates.is_empty() {
+                    let first = updates[0].offset;
+                    let last = updates[updates.len() - 1].offset;
+                    // Small contiguous runs (<= 256 words) stay on zero-copy `scatter` so they
+                    // avoid a Compute <-> Copy Engine H2D handoff on the compute stream.
+                    let contiguous =
+                        updates.len() > 256 && (last - first) as usize + 1 == updates.len();
+                    if contiguous {
+                        self.scratch_words.clear();
+                        self.scratch_words
+                            .extend(updates.iter().map(|write| write.value));
+                        staging.copy_contiguous(
+                            &table_rw,
+                            u64::from(first) * 4,
+                            &self.scratch_words,
+                            stream,
+                        )?;
+                    } else {
+                        let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
+                        for chunk in updates.chunks(limit) {
+                            staging.scatter(&table_rw, chunk, stream)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let min_gen = self.ring.as_ref().map_or(0, TableRing::min_synced_gen);
+        self.prune_history(min_gen, total_words);
         Ok(())
     }
 }
@@ -1771,16 +1976,21 @@ fn pages_offset(appended: &[Appended], slots: usize, width: usize, index: usize)
         .sum()
 }
 
-/// The table entries of the pages of one block, `pages` as the buffer pool placed it: one range
-/// of `bytes`, page `i` at `offsets[i]` in it and at alignment `align(i)`; [`NO_PAGE`] each for
-/// no block.
-fn indices(
+/// Validates the pages of one block (`pages` as the buffer pool placed it: one range of `bytes`,
+/// page `i` at `offsets[i]` in it and at alignment `align(i)`; [`NO_PAGE`] each for no block) and
+/// appends each entry directly into `out` via `make_write(index, entry)` without allocating.
+fn push_validated_entries(
     pages: Option<&[Page]>,
     (bytes, offsets): (u64, &[u64]),
     align: impl Fn(usize) -> u64,
-) -> std::result::Result<Vec<u32>, String> {
+    out: &mut Vec<(usize, usize, u32)>,
+    mut make_write: impl FnMut(usize, u32) -> (usize, usize, u32),
+) -> std::result::Result<(), String> {
     let Some(pages) = pages else {
-        return Ok(vec![NO_PAGE; offsets.len()]);
+        for index in 0..offsets.len() {
+            out.push(make_write(index, NO_PAGE));
+        }
+        return Ok(());
     };
     let [block] = pages else {
         return Err(format!("{} pages for a block of one", pages.len()));
@@ -1792,22 +2002,23 @@ fn indices(
         ));
     }
 
-    offsets
-        .iter()
-        .enumerate()
-        .map(|(index, &offset)| {
-            let align = align(index);
-            let at = block.offset + offset;
-            let entry = at / align.max(1);
-            match u32::try_from(entry) {
-                Ok(entry) if at.is_multiple_of(align) && entry != NO_PAGE => Ok(entry),
-                _ => Err(format!(
+    for (index, &offset) in offsets.iter().enumerate() {
+        let align = align(index);
+        let at = block.offset + offset;
+        let entry = at / align.max(1);
+        match u32::try_from(entry) {
+            Ok(entry) if at.is_multiple_of(align) && entry != NO_PAGE => {
+                out.push(make_write(index, entry));
+            }
+            _ => {
+                return Err(format!(
                     "its page at byte {at} does not lie at a multiple of its alignment {align} a \
                      table entry counts"
-                )),
+                ));
             }
-        })
-        .collect()
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2553,8 +2764,8 @@ mod tests {
 
     /// Hardware fault-isolation test for `TableRing`:
     /// - kernel write to `table_ro` (`PageTables` or `StepDesc`) faults with 700;
-    /// - kernel write to the leading or trailing `GuardHole` flanking a slot faults with 700;
-    /// - kernel read from a flanking `GuardHole` faults with 700.
+    /// - kernel write to the leading or trailing `GuardPage` flanking a slot faults with 700;
+    /// - kernel read from a flanking `GuardPage` faults with 700.
     #[test]
     #[ignore = "requires a CUDA device"]
     fn table_ring_hardware_fault_isolation() {
@@ -2585,7 +2796,7 @@ mod tests {
                 .expect_err("write to StepDesc table_ro must fault"),
                 "write_guard_before" => {
                     launch_write_u32(device, &stream, ring.guard_before_address(1), 0x1234)
-                        .expect_err("write to leading GuardHole must fault")
+                        .expect_err("write to leading GuardPage must fault")
                 }
                 "read_guard_after" => {
                     let scratch = platform::DeviceAllocation::linear(device, 64).unwrap();
@@ -2595,7 +2806,7 @@ mod tests {
                         ring.guard_after_address(1),
                         scratch.address(),
                     )
-                    .expect_err("read from trailing GuardHole must fault")
+                    .expect_err("read from trailing GuardPage must fault")
                 }
                 other => panic!("unexpected mode {other}"),
             };
@@ -2660,5 +2871,43 @@ mod tests {
         assert_eq!(tables.host_state()[0], 3);
         assert_eq!(tables.host_state()[1], NO_PAGE);
         assert_eq!(tables.host_state()[2], NO_PAGE);
+    }
+
+    #[test]
+    fn delta_history_stays_bounded_by_entries_and_words() {
+        let mut tables = PageTables::meta(&layout(), 2, 4).unwrap();
+        let total_words = 128;
+        let steps = (MAX_HISTORY_ENTRIES as u64) + 32;
+        for step in 1..=steps {
+            tables.record_history(
+                step,
+                vec![WordWrite {
+                    offset: step as u32,
+                    value: (step * 7) as u32,
+                }],
+            );
+            tables.prune_history(0, total_words);
+            assert!(tables.history.len() <= MAX_HISTORY_ENTRIES);
+            assert!(tables.history_words * 2 <= total_words);
+        }
+        assert_eq!(tables.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(
+            tables.history.front().map(|&(g, _)| g),
+            Some(steps - MAX_HISTORY_ENTRIES as u64 + 1)
+        );
+        // Word-budget overflow clears retained deltas so a lagging slot falls back to full rebuild.
+        tables.record_history(
+            steps + 1,
+            vec![
+                WordWrite {
+                    offset: 0,
+                    value: 1,
+                };
+                total_words
+            ],
+        );
+        tables.prune_history(0, total_words);
+        assert!(tables.history.is_empty());
+        assert_eq!(tables.history_words, 0);
     }
 }

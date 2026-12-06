@@ -88,7 +88,7 @@ pub use memory::lease::{
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, GuardHole, HandleType, PhysicalAllocation, Protection, SegmentKind,
+    DualMapping, GuardPage, HandleType, PhysicalAllocation, Protection, SegmentKind,
     SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
@@ -137,7 +137,7 @@ mod tests {
         shared::<PinnedBuffer>();
         shared::<HostRegistration>();
         shared::<DualMapping>();
-        shared::<GuardHole>();
+        shared::<GuardPage>();
         shared::<WriteLease>();
         shared::<Nvml>();
         movable::<nccl::Communicator>();

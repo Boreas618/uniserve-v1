@@ -693,7 +693,6 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         step: Default::default(),
         queue_depth: 2,
         write_protection: proto::config::WriteProtection::Off,
-        mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
     };
 
     // The serving epoch's rank creates the region's memory; the target's maps it from the
@@ -798,7 +797,6 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
         step: Default::default(),
         queue_depth: 2,
         write_protection: proto::config::WriteProtection::Off,
-        mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
     };
     let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
@@ -885,7 +883,6 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         step: Default::default(),
         queue_depth: 2,
         write_protection: proto::config::WriteProtection::Off,
-        mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
     };
     let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
@@ -988,7 +985,6 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
         step: Default::default(),
         queue_depth: 2,
         write_protection: WriteProtection::Always,
-        mutable_fraction: 0.25,
     };
 
     let client1 =

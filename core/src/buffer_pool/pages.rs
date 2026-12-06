@@ -1416,6 +1416,7 @@ impl BufferPool {
             return;
         }
         let ghost pre_blocks = self.blocks@;
+        let mut republish: Option<u8> = None;
         let mut slot = self.blocks[bid].take();
         if let Some(mut b) = slot {
             if let Some(mut paged) = b.paged {
@@ -1433,6 +1434,15 @@ impl BufferPool {
                     }
                     if let Location::Page(q) = to {
                         let _ = self.places.insert((q.arena, q.offset), bid as u64);
+                        // If compaction moved a cached non-trial block within `rw` while its
+                        // initial `Publish` used the old source offset, re-queue publish from the
+                        // new offset so the block never stays stranded in `rw`.
+                        if b.cached.is_some()
+                            && self.made_by(paged.ledger.0).is_none()
+                            && q.arena == paged.arena as u32
+                        {
+                            republish = b.class;
+                        }
                     }
                 }
                 b.paged = Some(paged);
@@ -1476,6 +1486,9 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.copies.vals_spec(),
             );
+        }
+        if let Some(class) = republish {
+            self.publish_block_if_dual(OwnerId(0), class, 0, bid);
         }
     }
 

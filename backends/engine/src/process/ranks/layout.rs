@@ -274,7 +274,7 @@ pub fn text_layout(
                 });
                 Some(idx)
             }
-            proto::config::WriteProtection::Trial | proto::config::WriteProtection::Off => None,
+            proto::config::WriteProtection::Off => None,
         };
 
         for id in listed {

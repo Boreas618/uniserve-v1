@@ -33,9 +33,17 @@ def _dev(old: str, new: str, count: int = 1) -> rh.Mutation:
     return rh.Mutation("core/src/device.rs", old, new, count)
 
 
+def _dual(old: str, new: str, count: int = 1) -> rh.Mutation:
+    return rh.Mutation("core/src/dual_pool.rs", old, new, count)
+
+
+def _exp(old: str, new: str, count: int = 1) -> rh.Mutation:
+    return rh.Mutation("core/src/buffer_pool/expand.rs", old, new, count)
+
+
 DEVICE_MODEL = rh.ModelSpec(
     name="device",
-    roots=("device",),
+    roots=("device", "dual_pool", "buffer_pool"),
     harness_rs=HARNESS_RS,
     hazards=(
         rh.HazardSpec(
@@ -173,6 +181,99 @@ DEVICE_MODEL = rh.ModelSpec(
                 _dev(
                     "if self.tbl_refs[u] != 0 || self.dtbl_refs[u] != 0 {",
                     "if self.tbl_refs[u] != 0 {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="WriteToReadOnlyAlias",
+            expected_prop=r"NoWriteToReadOnlyAlias",
+            mutations=(
+                _dev(
+                    "if w && self.ranges[x].read_only {",
+                    "if false && w && self.ranges[x].read_only {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="MapGuardPage",
+            expected_prop=r"GuardPageIsolation",
+            mutations=(
+                _dev(
+                    "if range.guard {",
+                    "if false && range.guard {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="TableOverwriteWhileLeased",
+            expected_prop=r"NoTableOverwriteWhileLeased",
+            mutations=(
+                _dev(
+                    "if self.has_other_live_lease(x, my_lease) {",
+                    "if false && self.has_other_live_lease(x, my_lease) {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="SlideGuardBeforeObserved",
+            expected_prop=r"SlideGuardAfterObserved",
+            mutations=(
+                _dual(
+                    "if !p.lease_drained "
+                    "|| (needs_publish_drain(p.kind) && !p.publish_drained) {",
+                    "if false && (!p.lease_drained "
+                    "|| (needs_publish_drain(p.kind) "
+                    "&& !p.publish_drained)) {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="DropForeignHandleOnDetach",
+            expected_prop=r"OwnerExactDetach",
+            mutations=(
+                _dual(
+                    "if !tail_is_owned {",
+                    "if false && !tail_is_owned {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="ExpandWhileShared",
+            expected_prop=r"ExpandSingleSession",
+            mutations=(
+                _exp(
+                    "if p.rw_sessions > 1 || p.ro_sessions > 1 {",
+                    "if false && (p.rw_sessions > 1 || p.ro_sessions > 1) {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="ExpandDuringDrain",
+            expected_prop=r"NoExpandDuringDrain",
+            mutations=(
+                _exp(
+                    "if self.draining {",
+                    "if false && self.draining {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="RwToRoStealWhileRoReclaimable",
+            expected_prop=r"NoRwToRoStealWhileRoReclaimable",
+            mutations=(
+                _exp(
+                    "if ro_has_reclaimable {",
+                    "if false && ro_has_reclaimable {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="SpinOnPinnedDonor",
+            expected_prop=r"NoPinnedDonorSpin",
+            mutations=(
+                _exp(
+                    "if donor_pinned {",
+                    "if false && donor_pinned {",
                 ),
             ),
         ),

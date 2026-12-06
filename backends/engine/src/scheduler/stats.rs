@@ -432,7 +432,7 @@ impl Scheduler {
 
     /// The pages of `arenas` held and their capacity, in units of each arena's part bytes.
     /// Dual-arena pairs `[rw, ro]` share one physical pool and are counted once at their joint
-    /// held bytes and total physical capacity (including unmapped segments in `pool_bytes`).
+    /// held bytes and total physical capacity (including unmapped segments in the shared pool).
     fn pages(&self, arenas: &[u32]) -> Pages {
         let mut pages = Pages::default();
         let mut counted_rw: Vec<u32> = Vec::new();

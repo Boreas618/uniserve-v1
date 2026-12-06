@@ -19,8 +19,9 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
 
-use super::{memcpy_async, require_batch_stream, require_same_length, trace_copy_ends};
+use super::{require_batch_stream, require_same_length, trace_copy_ends};
 use crate::memory::lease::{Behind, Issued, Lease, Memory, WriteLease};
 use crate::{
     Device, DeviceAllocation, DeviceId, Error, Event, Function, LaunchConfig, Library,
@@ -51,6 +52,12 @@ const MAX_TARGET_CTAS: u32 = 1024;
 /// Default capacity of [`SmCopier`]'s mirrored pinned/device descriptor staging ring (256 KiB,
 /// holding 10,922 [`SmCopyDesc`] entries).
 pub const DEFAULT_SM_COPY_RING_BYTES: usize = 256 << 10;
+
+/// Maximum byte span per emitted [`SmCopyDesc`] slice when staging heterogeneous batches (e.g.
+/// `15.35 MiB` recurrent checkpoints alongside 1-byte per-page flags). Slicing large entries into
+/// 256 KiB (16-byte-aligned) descriptors guarantees balanced CTA work across all SMs instead of
+/// starving large copies when tiny metadata entries share the same batch.
+const SM_COPY_SLICE_BYTES: u64 = 256 << 10;
 
 /// One device-to-device byte-range copy descriptor consumed by `batched_sm_copy`.
 #[repr(C, align(8))]
@@ -170,16 +177,39 @@ impl SmCopyBatch {
     }
 }
 
+/// Bytes copied by one thread block in a single 16-byte vectorized pass (`256 * 16 = 4 KiB`).
+/// Launching more than `ceil(max_slice_bytes / BYTES_PER_CTA_PASS)` blocks per descriptor leaves
+/// the excess CTAs completely idle on the vectorized fast path.
+const BYTES_PER_CTA_PASS: u64 = (THREADS_PER_BLOCK as u64) * 16;
+
 /// Computes the launch configuration and `blocks_per_desc` for `count` descriptors targeting
 /// `target_ctas` total thread blocks, with `pdl` unconditionally disabled.
 pub(crate) fn sm_copy_launch_config(count: u32, target_ctas: u32) -> Result<(LaunchConfig, u32)> {
+    sm_copy_launch_config_capped(count, target_ctas, None)
+}
+
+/// Computes the launch configuration for `count` descriptors whose largest slice is
+/// `max_slice_bytes` bytes, capping `blocks_per_desc` so excess CTAs are never launched idle on
+/// small slices (e.g. a single KV block or per-page metadata flags), with `pdl` unconditionally
+/// disabled.
+pub(crate) fn sm_copy_launch_config_capped(
+    count: u32,
+    target_ctas: u32,
+    max_slice_bytes: Option<u64>,
+) -> Result<(LaunchConfig, u32)> {
     if count == 0 {
         return Err(Error::invalid(
             "batched SM copy requires at least one entry",
         ));
     }
     let target = target_ctas.max(1);
-    let blocks_per_desc = target.div_ceil(count).max(1);
+    let mut blocks_per_desc = target.div_ceil(count).max(1);
+    if let Some(max_bytes) = max_slice_bytes {
+        let useful = u32::try_from(max_bytes.div_ceil(BYTES_PER_CTA_PASS))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        blocks_per_desc = blocks_per_desc.min(useful);
+    }
     let grid_x = count
         .checked_mul(blocks_per_desc)
         .ok_or_else(|| Error::invalid("batched SM copy grid dimension overflows u32"))?;
@@ -210,16 +240,19 @@ const fn target_ctas_for_sms(multiprocessors: u32) -> u32 {
 /// Reusable per-device staging copier executing [`SmCopyBatch`]es on a caller-specified stream
 /// without per-batch allocations.
 ///
-/// Descriptors are written into a mirrored page-locked host ring and copied to a mirrored device
-/// ring in stream order immediately ahead of the `batched_sm_copy` kernel launch. Each staged
-/// slice is reclaimed lazily once its [`Behind`] stream point has passed, so back-to-back batches
-/// never overwrite descriptors still being read by earlier launches.
+/// Descriptors are written into a device-mapped page-locked host ring (`CU_MEMHOSTALLOC_DEVICEMAP`)
+/// and read directly by `batched_sm_copy` with zero `cuMemcpyAsync` H2D copy-engine handoffs on
+/// the compute stream. Each staged slice is reclaimed lazily once its [`Behind`] stream point has
+/// passed, so back-to-back batches never overwrite descriptors still being read by earlier
+/// launches.
 pub struct SmCopier {
     device: DeviceId,
     kernel: Function,
     target_ctas: u32,
     host_ring: Arc<PinnedBuffer>,
-    device_ring: Lease,
+    /// Retained for callers constructing [`SmCopier::with_device_ring`] (lifetime/capacity
+    /// contract); dynamic launches read descriptors zero-copy from `host_ring.device_address()`.
+    _device_ring: Lease,
     head: usize,
     held: VecDeque<(usize, usize, Behind)>,
 }
@@ -277,7 +310,7 @@ impl SmCopier {
             kernel,
             target_ctas,
             host_ring,
-            device_ring,
+            _device_ring: device_ring,
             head: 0,
             held: VecDeque::new(),
         })
@@ -391,54 +424,61 @@ impl SmCopier {
         }
 
         let max_descs = self.max_descriptors_per_launch().max(1);
-        for chunk in batch.entries.chunks(max_descs) {
-            let descs: Vec<SmCopyDesc> = chunk
-                .iter()
-                .map(|(to, from)| SmCopyDesc {
-                    dst: to.address(),
-                    src: from.address(),
-                    bytes: to.bytes(),
-                })
-                .collect();
-            let desc_bytes = std::mem::size_of_val(descs.as_slice());
+        let mut total_descs = 0usize;
+        for (to, from) in &batch.entries {
+            trace_copy_ends(stream, to, from, true)?;
+            issued.hold(to.clone());
+            issued.hold(from.clone());
+            total_descs = total_descs.saturating_add(
+                usize::try_from(to.bytes().div_ceil(SM_COPY_SLICE_BYTES)).unwrap_or(usize::MAX),
+            );
+        }
+
+        let mut remaining_descs = total_descs;
+        let mut entry_idx = 0usize;
+        let mut entry_off = 0u64;
+        while remaining_descs > 0 {
+            let chunk_len = remaining_descs.min(max_descs);
+            let desc_bytes = chunk_len * std::mem::size_of::<SmCopyDesc>();
             let start = self.reserve_ring(desc_bytes)?;
             let host_lease = self.host_ring.lease();
-            let dev_lease = self.device_ring.clone();
 
-            // SAFETY: `[start, start + desc_bytes)` is unleased inside `self.host_ring` as
-            // verified by `reserve_ring`.
+            let mut max_span = 0u64;
+            // Write sliced descriptors directly into the aligned device-mapped pinned host ring
+            // (0 per-step heap allocations and 0 copy-engine H2D handoffs on `stream`).
+            // SAFETY: `[start, start + desc_bytes)` is unleased inside `self.host_ring` and
+            // `start` is aligned to `align_of::<SmCopyDesc>()` as guaranteed by `reserve_ring`.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    descs.as_ptr().cast::<u8>(),
-                    self.host_ring.as_ptr().add(start),
-                    desc_bytes,
-                );
+                let dst = self.host_ring.as_ptr().add(start).cast::<SmCopyDesc>();
+                let mut written = 0usize;
+                while written < chunk_len {
+                    let (to, from) = &batch.entries[entry_idx];
+                    let total = to.bytes();
+                    let span = (total - entry_off).min(SM_COPY_SLICE_BYTES);
+                    max_span = max_span.max(span);
+                    dst.add(written).write(SmCopyDesc {
+                        dst: to.address() + entry_off,
+                        src: from.address() + entry_off,
+                        bytes: span,
+                    });
+                    written += 1;
+                    entry_off += span;
+                    if entry_off >= total {
+                        entry_idx += 1;
+                        entry_off = 0;
+                    }
+                }
             }
+            fence(Ordering::Release);
 
             let mut staging_issued = Issued::new(stream);
-            // SAFETY: both slices lie inside `host_ring` and `device_ring`, which are held by
-            // `staging_issued` until the stream passes both the copy and the kernel launch.
-            unsafe {
-                memcpy_async(
-                    self.device_ring.address() + start as u64,
-                    self.host_ring.address() + start as u64,
-                    desc_bytes,
-                    stream,
-                )?;
-            }
             staging_issued.hold(host_lease.slice(start as u64, desc_bytes as u64)?);
-            staging_issued.hold(dev_lease.slice(start as u64, desc_bytes as u64)?);
 
-            for (to, from) in chunk {
-                trace_copy_ends(stream, to, from, true)?;
-                issued.hold(to.clone());
-                issued.hold(from.clone());
-            }
-
-            let count = u32::try_from(descs.len())
+            let count = u32::try_from(chunk_len)
                 .map_err(|_| Error::invalid("SM copy descriptor count exceeds u32"))?;
-            let (config, mut blocks_per_desc) = sm_copy_launch_config(count, self.target_ctas)?;
-            let mut descs_ptr = self.device_ring.address() + start as u64;
+            let (config, mut blocks_per_desc) =
+                sm_copy_launch_config_capped(count, self.target_ctas, Some(max_span))?;
+            let mut descs_ptr = self.host_ring.device_address() + start as u64;
             let mut n = count;
             let mut params: [*mut c_void; 3] = [
                 std::ptr::from_mut(&mut descs_ptr).cast(),
@@ -446,14 +486,16 @@ impl SmCopier {
                 std::ptr::from_mut(&mut blocks_per_desc).cast(),
             ];
             // SAFETY: `params` matches `batched_sm_copy(u64 descs, u32 count, u32 blocks_per_desc)`,
-            // `descs_ptr` points to `count` valid `SmCopyDesc` entries copied on `stream` above,
-            // staging leases are held in `staging_issued`, and every operand lease is held in
-            // `issued`. `config.pdl` is false so no cross-alias rw -> ro PDL overlap can occur.
+            // `descs_ptr` points to `count` valid `SmCopyDesc` entries in device-mapped pinned
+            // host memory (`CU_MEMHOSTALLOC_DEVICEMAP`, held by `staging_issued`), and every
+            // operand lease is held in `issued`. `config.pdl` is false so no cross-alias rw -> ro
+            // PDL overlap can occur.
             unsafe { self.kernel.launch_ex(stream, &config, &mut params) }?;
 
             let staging_done = staging_issued.behind()?;
             self.held
                 .push_back((start, start + desc_bytes, staging_done));
+            remaining_descs -= chunk_len;
         }
 
         if let Some(published) = published {
@@ -567,8 +609,8 @@ mod tests {
     fn batched_sm_copy_ptx_declares_expected_entry() {
         let ptx = std::str::from_utf8(BATCHED_SM_COPY_PTX).expect("embedded PTX is UTF-8");
         assert!(ptx.contains(".visible .entry batched_sm_copy("));
-        assert!(ptx.contains("ld.global.v4.u32"));
-        assert!(ptx.contains("st.global.v4.u32"));
+        assert!(ptx.contains("ld.global.cs.v4.u32"));
+        assert!(ptx.contains("st.global.cs.v4.u32"));
     }
 
     #[test]
@@ -660,6 +702,18 @@ mod tests {
         let (cfg, bpd) = sm_copy_launch_config(1000, target).unwrap();
         assert_eq!(bpd, 1);
         assert_eq!(cfg.grid, [1000, 1, 1]);
+        assert!(!cfg.pdl);
+
+        // Capped launch avoids launching idle CTAs for small slices (256 KiB -> at most 64 CTAs).
+        let (cfg, bpd) = sm_copy_launch_config_capped(3, target, Some(256 << 10)).unwrap();
+        assert_eq!(bpd, 64);
+        assert_eq!(cfg.grid, [192, 1, 1]);
+        assert!(!cfg.pdl);
+
+        // Tiny metadata-only batch (10 B) launches 1 CTA/desc instead of 608.
+        let (cfg, bpd) = sm_copy_launch_config_capped(2, target, Some(10)).unwrap();
+        assert_eq!(bpd, 1);
+        assert_eq!(cfg.grid, [2, 1, 1]);
         assert!(!cfg.pdl);
 
         // Zero entries rejected.

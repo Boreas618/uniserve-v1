@@ -65,8 +65,8 @@ impl Interfaces {
     ///
     /// Fails when the kernel does not list them.
     pub fn of_host() -> anyhow::Result<Self> {
-        let list = IfAddrs::list()
-            .context("listing the addresses of this host's network interfaces")?;
+        let list =
+            IfAddrs::list().context("listing the addresses of this host's network interfaces")?;
         let mut addresses = Vec::new();
         let mut entry = list.head();
         while !entry.is_null() {

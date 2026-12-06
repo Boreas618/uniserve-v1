@@ -136,6 +136,9 @@ MCSteps == <<
     NoRank = {ranks}
     Ranges = {{{", ".join(str(x) for x in range(len(direct)))}}}
     Direct = {{{direct_set}}}
+    ReadOnly = {{}}
+    Guard = {{}}
+    TableSlot = {{}}
     MaxBatch = {batch}
     MaxUses = {issues + 1}
     MaxPoints = {records + 1}

@@ -1,12 +1,15 @@
 ------------------------- MODULE ResourceOwnership -------------------------
 (* Formal model of HLSE's unified backend resource ownership spine
-   (`artifacts/ownership/code-quality/OWNERSHIP-ARCHITECTURE.md`):
+   (`artifacts/ownership/code-quality/OWNERSHIP-ARCHITECTURE.md`) and
+   batched `DualMapping` VMM transitions:
 
    1. Owned-at-Birth VMM Handles & Transactional Multi-Step Transitions
       (`OwnedAllocationHandle`, `ReservedAddress`, `MappedChunk`,
-      `SegmentedMapping`, `VirtualPool`): driver allocation/mapping state
-      stays synchronized with host tracking and quota across arbitrary
-      mid-transition driver failures and rollbacks.
+      `SegmentedMapping`, `VirtualPool`, `DualMapping`): driver
+      allocation/mapping/parked state stays synchronized with host tracking
+      and quota across arbitrary mid-transition driver failures, rollbacks,
+      batched `park_range`, `map_parked_range`, `move_segments_range`,
+      `release_parked_indices`, and `GuardPage` isolation.
    2. Backing-Coupled `Lender::keeping(Arc<Backing>)`, Non-Destructive
       `Communicator::try_destroy(self) -> Result<(), (Self, Error)>`, and
       `Pending<T>` drop-parking (`reclaim::park`): live leases and in-flight
@@ -19,15 +22,17 @@
 EXTENDS FiniteSets, Integers
 
 CONSTANTS
-    Chunks,     \* finite set of VMM chunk addresses
-    Leases,     \* finite set of lease identities
-    Hazards     \* subset of named defect switches (empty for the design)
+    Chunks,      \* finite set of VMM chunk addresses (including GuardChunks)
+    GuardChunks, \* subset of Chunks reserved as unmapped GuardPage holes
+    Leases,      \* finite set of lease identities
+    Hazards      \* subset of named defect switches (empty for the design)
 
 VARIABLES
-    (* --- VMM Transactional State --- *)
+    (* --- VMM Transactional & DualMapping Batched State --- *)
     drvAlloc,       \* count of live CUmemGenericAllocationHandles at CUDA driver
     drvMapped,      \* subset of Chunks currently mapped at CUDA driver
     hostMapped,     \* subset of Chunks host tracking believes are mapped
+    parked,         \* count of unmapped handles parked in DualMapping::parked
     hostQuota,      \* quota units currently charged on host
     tx,             \* "idle" | "alloc_done" | "map_done" | "unmap_done"
     txChunk,        \* chunk currently undergoing a multi-step transition
@@ -41,12 +46,13 @@ VARIABLES
     inFlight,       \* subset of Leases referenced by in-flight GPU work
     droppedEarly,   \* TRUE if a Pending<T> dropped a lease while its GPU work was in flight
     everRolledBack, \* witness flag: a partial map rolled back cleanly
-    everParkedDrain \* witness flag: owner dropped while leased, then backing freed after drain
+    everParkedDrain,\* witness flag: owner dropped while leased, then backing freed after drain
+    everBatchMoved  \* witness flag: batched move_segments_range shifted mapped chunks cleanly
 
 vars == <<
-    drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
+    drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
     ownerAlive, backingAlive, backingLeaked, leases, inFlight, droppedEarly,
-    everRolledBack, everParkedDrain
+    everRolledBack, everParkedDrain, everBatchMoved
 >>
 
 H(name) == name \in Hazards
@@ -59,9 +65,10 @@ Init ==
     /\ drvAlloc = 0
     /\ drvMapped = {}
     /\ hostMapped = {}
+    /\ parked = 0
     /\ hostQuota = 0
     /\ tx = "idle"
-    /\ txChunk = CHOOSE c \in Chunks : TRUE
+    /\ txChunk = CHOOSE c \in Chunks \ GuardChunks : TRUE
     /\ doubleUnmap = FALSE
     /\ ownerAlive = TRUE
     /\ backingAlive = TRUE
@@ -71,23 +78,26 @@ Init ==
     /\ droppedEarly = FALSE
     /\ everRolledBack = FALSE
     /\ everParkedDrain = FALSE
+    /\ everBatchMoved = FALSE
 
 (* ========================================================================= *)
-(* Part 1: VMM Transactional Map / Rollback / Release (MappedChunk, Pool)    *)
+(* Part 1: VMM Transactional Map / Rollback / Release & Batched DualMapping  *)
 (* ========================================================================= *)
 
-(* Step 1a: Begin mapping an unmapped chunk: cuMemCreate succeeds -> OwnedAllocationHandle. *)
+(* Step 1a: Begin mapping an unmapped non-guard chunk: cuMemCreate -> OwnedAllocationHandle. *)
 VmmBeginAlloc(c) ==
     /\ tx = "idle"
     /\ c \in Chunks \ hostMapped
+    /\ c \notin GuardChunks \/ H("MoveIntoGuard")
     /\ c \notin drvMapped
+    /\ drvAlloc < Cardinality(Chunks)
     /\ drvAlloc' = drvAlloc + 1
     /\ hostQuota' = hostQuota + 1
     /\ tx' = "alloc_done"
     /\ txChunk' = c
-    /\ UNCHANGED <<drvMapped, hostMapped, doubleUnmap,
+    /\ UNCHANGED <<drvMapped, hostMapped, parked, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everRolledBack, everParkedDrain>>
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* Step 1b: cuMemMap fails -> OwnedAllocationHandle drops (cuMemRelease) and quota restores.
    Hazard BareHandleLeak omits OwnedAllocationHandle drop, leaking CUmemGenericAllocationHandle. *)
@@ -99,27 +109,27 @@ VmmAllocFailRollback ==
     /\ hostQuota' = hostQuota - 1
     /\ tx' = "idle"
     /\ everRolledBack' = TRUE
-    /\ UNCHANGED <<drvMapped, hostMapped, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvMapped, hostMapped, parked, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everParkedDrain>>
+                   droppedEarly, everParkedDrain, everBatchMoved>>
 
 (* Step 1c: cuMemMap succeeds -> MappedChunk guard holds mapped VA + handle. *)
 VmmMapOk ==
     /\ tx = "alloc_done"
     /\ drvMapped' = drvMapped \cup {txChunk}
     /\ tx' = "map_done"
-    /\ UNCHANGED <<drvAlloc, hostMapped, hostQuota, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvAlloc, hostMapped, parked, hostQuota, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everRolledBack, everParkedDrain>>
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* Step 1d: grant/remap succeeds -> MappedChunk::commit records hostMapped atomically. *)
 VmmMapCommit ==
     /\ tx = "map_done"
     /\ hostMapped' = hostMapped \cup {txChunk}
     /\ tx' = "idle"
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostQuota, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvAlloc, drvMapped, parked, hostQuota, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everRolledBack, everParkedDrain>>
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* Step 1e: grant/remap fails after cuMemMap -> MappedChunk drops (unmap + release + quota).
    Hazard PartialMapNoRollback omits the RAII rollback, leaking the driver mapping & handle. *)
@@ -133,9 +143,9 @@ VmmMapFailRollback ==
             /\ hostQuota' = hostQuota - 1
     /\ tx' = "idle"
     /\ everRolledBack' = TRUE
-    /\ UNCHANGED <<hostMapped, txChunk, doubleUnmap,
+    /\ UNCHANGED <<hostMapped, parked, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everParkedDrain>>
+                   droppedEarly, everParkedDrain, everBatchMoved>>
 
 (* Step 1f: Release / suspend a host-tracked chunk: cuMemUnmap may fail BEFORE mutation, or
    succeed and move to unmap_done.
@@ -147,9 +157,9 @@ VmmUnmapFail(c) ==
        THEN /\ hostMapped' = hostMapped \ {c}
             /\ hostQuota' = hostQuota - 1
        ELSE UNCHANGED <<hostMapped, hostQuota>>
-    /\ UNCHANGED <<drvAlloc, drvMapped, tx, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvAlloc, drvMapped, parked, tx, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everRolledBack, everParkedDrain>>
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 VmmUnmapOk(c) ==
     /\ tx = "idle"
@@ -161,9 +171,9 @@ VmmUnmapOk(c) ==
             /\ UNCHANGED drvMapped
     /\ tx' = "unmap_done"
     /\ txChunk' = c
-    /\ UNCHANGED <<drvAlloc, hostMapped, hostQuota,
+    /\ UNCHANGED <<drvAlloc, hostMapped, parked, hostQuota,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everRolledBack, everParkedDrain>>
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* Step 1g: cuMemRelease succeeds after cuMemUnmap -> host tracking & quota update. *)
 VmmReleaseOk ==
@@ -172,13 +182,12 @@ VmmReleaseOk ==
     /\ hostMapped' = hostMapped \ {txChunk}
     /\ hostQuota' = IF hostQuota > 0 THEN hostQuota - 1 ELSE 0
     /\ tx' = "idle"
-    /\ UNCHANGED <<drvMapped, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvMapped, parked, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
-                   droppedEarly, everRolledBack, everParkedDrain>>
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* Step 1h: cuMemRelease fails after cuMemUnmap ALREADY succeeded:
-   Design updates hostMapped & hostQuota immediately because cuMemUnmap already unmapped it
-   (and OwnedAllocationHandle/driver already released or cannot be double-unmapped).
+   Design updates hostMapped & hostQuota immediately because cuMemUnmap already unmapped it.
    Hazard DropAfterUnmapError propagates `?` before updating hostMapped, inviting double-unmap. *)
 VmmReleaseFailAfterUnmap ==
     /\ tx = "unmap_done"
@@ -189,35 +198,85 @@ VmmReleaseFailAfterUnmap ==
             /\ hostMapped' = hostMapped \ {txChunk}
             /\ hostQuota' = IF hostQuota > 0 THEN hostQuota - 1 ELSE 0
     /\ tx' = "idle"
-    /\ UNCHANGED <<drvMapped, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvMapped, parked, txChunk, doubleUnmap,
+                   ownerAlive, backingAlive, backingLeaked, leases, inFlight,
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
+
+(* Step 1i: Batched DualMapping::park_range(S): unmap a non-empty subset S and park handles.
+   Hazard ParkLoseHandle forgets to record the unmapped handles in `parked` (leaking handles). *)
+VmmParkRange(S) ==
+    /\ tx = "idle"
+    /\ S \subseteq hostMapped
+    /\ S # {}
+    /\ drvMapped' = drvMapped \ S
+    /\ hostMapped' = hostMapped \ S
+    /\ parked' = IF H("ParkLoseHandle") THEN parked ELSE parked + Cardinality(S)
+    /\ UNCHANGED <<drvAlloc, hostQuota, tx, txChunk, doubleUnmap,
+                   ownerAlive, backingAlive, backingLeaked, leases, inFlight,
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
+
+(* Step 1j: Batched DualMapping::map_parked_range(S): map parked handles into non-guard VAs.
+   Hazard MoveIntoGuard permits mapping into GuardChunks. *)
+VmmMapParkedRange(S) ==
+    /\ tx = "idle"
+    /\ S \subseteq Chunks \ hostMapped
+    /\ S \cap GuardChunks = {} \/ H("MoveIntoGuard")
+    /\ S # {}
+    /\ Cardinality(S) <= parked
+    /\ drvMapped' = drvMapped \cup S
+    /\ hostMapped' = hostMapped \cup S
+    /\ parked' = parked - Cardinality(S)
+    /\ UNCHANGED <<drvAlloc, hostQuota, tx, txChunk, doubleUnmap,
+                   ownerAlive, backingAlive, backingLeaked, leases, inFlight,
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
+
+(* Step 1k: Batched DualMapping::move_segments_range(Src, Dst): unmap Src and remap to Dst
+   without releasing physical handles or touching GuardChunks. *)
+VmmMoveRange(Src, Dst) ==
+    /\ tx = "idle"
+    /\ Src \subseteq hostMapped
+    /\ Src # {}
+    /\ Dst \subseteq Chunks \ hostMapped
+    /\ Dst \cap GuardChunks = {} \/ H("MoveIntoGuard")
+    /\ Cardinality(Src) = Cardinality(Dst)
+    /\ drvMapped' = (drvMapped \ Src) \cup Dst
+    /\ hostMapped' = (hostMapped \ Src) \cup Dst
+    /\ everBatchMoved' = TRUE
+    /\ UNCHANGED <<drvAlloc, parked, hostQuota, tx, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, inFlight,
                    droppedEarly, everRolledBack, everParkedDrain>>
+
+(* Step 1l: Batched DualMapping::release_parked_indices: release k parked handles cleanly. *)
+VmmReleaseParked(k) ==
+    /\ tx = "idle"
+    /\ k \in 1..parked
+    /\ parked' = parked - k
+    /\ drvAlloc' = drvAlloc - k
+    /\ hostQuota' = hostQuota - k
+    /\ UNCHANGED <<drvMapped, hostMapped, tx, txChunk, doubleUnmap,
+                   ownerAlive, backingAlive, backingLeaked, leases, inFlight,
+                   droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* ========================================================================= *)
 (* Part 2: Lender::keeping, try_destroy, and Pending<T> Drop-Parking         *)
 (* ========================================================================= *)
 
-(* Mint a Lease from the live owner and launch GPU work holding it (`Pending<T>`). *)
 GrantAndLaunch(l) ==
     /\ ownerAlive
     /\ l \in Leases \ leases
     /\ leases' = leases \cup {l}
     /\ inFlight' = inFlight \cup {l}
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, droppedEarly,
-                   everRolledBack, everParkedDrain>>
+                   everRolledBack, everParkedDrain, everBatchMoved>>
 
-(* GPU passes work for lease l (observed by caller or `reclaim::park`). *)
 GpuPass(l) ==
     /\ l \in inFlight
     /\ inFlight' = inFlight \ {l}
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
                    ownerAlive, backingAlive, backingLeaked, leases, droppedEarly,
-                   everRolledBack, everParkedDrain>>
+                   everRolledBack, everParkedDrain, everBatchMoved>>
 
-(* Drop a Pending<T> before GPU passes l:
-   Design parks l behind its CUDA Point (`reclaim::park`), so l remains in `leases` until
-   GpuPass(l). Hazard EarlyLeaseDrop drops l immediately while GPU work is still in flight. *)
 DropPendingEarly(l) ==
     /\ l \in inFlight
     /\ IF H("EarlyLeaseDrop")
@@ -227,11 +286,9 @@ DropPendingEarly(l) ==
                                THEN FALSE ELSE backingAlive
             /\ UNCHANGED everParkedDrain
        ELSE UNCHANGED <<leases, droppedEarly, backingAlive, everParkedDrain>>
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
-                   ownerAlive, backingLeaked, inFlight, everRolledBack>>
+    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
+                   ownerAlive, backingLeaked, inFlight, everRolledBack, everBatchMoved>>
 
-(* Lease l returns once its GPU work passed. If owner already dropped and l was the last lease,
-   Lender::keeping drops the backing cleanly (unless ManuallyDropLeak permanently suppressed it). *)
 ReturnLease(l) ==
     /\ l \in leases \ inFlight
     /\ leases' = leases \ {l}
@@ -239,12 +296,10 @@ ReturnLease(l) ==
        THEN /\ backingAlive' = FALSE
             /\ everParkedDrain' = TRUE
        ELSE /\ UNCHANGED <<backingAlive, everParkedDrain>>
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
-                   ownerAlive, backingLeaked, inFlight, droppedEarly, everRolledBack>>
+    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
+                   ownerAlive, backingLeaked, inFlight, droppedEarly,
+                   everRolledBack, everBatchMoved>>
 
-(* Non-destructive Communicator::try_destroy(self) -> Result<(), (Self, Error)>:
-   Succeeds only when `leases = {}` (idle); otherwise returns `(self, Err)` leaving ownerAlive
-   and backingAlive intact. Hazard DestructiveDestroy consumes self and frees backing anyway. *)
 TryDestroy ==
     /\ ownerAlive
     /\ IF leases = {}
@@ -254,14 +309,10 @@ TryDestroy ==
             THEN /\ ownerAlive' = FALSE
                  /\ backingAlive' = FALSE
             ELSE UNCHANGED <<ownerAlive, backingAlive>>
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
+    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
                    backingLeaked, leases, inFlight, droppedEarly,
-                   everRolledBack, everParkedDrain>>
+                   everRolledBack, everParkedDrain, everBatchMoved>>
 
-(* Owner handle drops (e.g. error unwind, GraphPool/Scratch retirement, SymmetricHeap drop):
-   - Design (`Lender::keeping`): backing stays alive iff `leases # {}` (last Lease drops it).
-   - Hazard `DetachedLender`: backing drops immediately even while `leases # {}` (UAF!).
-   - Hazard `ManuallyDropLeak`: if `leases # {}`, permanently leaks backing even after drain. *)
 OwnerDrop ==
     /\ ownerAlive
     /\ ownerAlive' = FALSE
@@ -275,8 +326,8 @@ OwnerDrop ==
                  THEN /\ UNCHANGED backingAlive
                       /\ backingLeaked' = TRUE
                  ELSE UNCHANGED <<backingAlive, backingLeaked>>
-    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, hostQuota, tx, txChunk, doubleUnmap,
-                   leases, inFlight, droppedEarly, everRolledBack, everParkedDrain>>
+    /\ UNCHANGED <<drvAlloc, drvMapped, hostMapped, parked, hostQuota, tx, txChunk, doubleUnmap,
+                   leases, inFlight, droppedEarly, everRolledBack, everParkedDrain, everBatchMoved>>
 
 (* ========================================================================= *)
 (* Next-State Relation & Specification                                       *)
@@ -286,6 +337,9 @@ Next ==
     \/ \E c \in Chunks : VmmBeginAlloc(c) \/ VmmUnmapFail(c) \/ VmmUnmapOk(c)
     \/ VmmAllocFailRollback \/ VmmMapOk \/ VmmMapCommit \/ VmmMapFailRollback
     \/ VmmReleaseOk \/ VmmReleaseFailAfterUnmap
+    \/ \E S \in SUBSET Chunks : VmmParkRange(S) \/ VmmMapParkedRange(S)
+    \/ \E Src \in SUBSET Chunks, Dst \in SUBSET Chunks : VmmMoveRange(Src, Dst)
+    \/ \E k \in 1..Cardinality(Chunks) : VmmReleaseParked(k)
     \/ \E l \in Leases : GrantAndLaunch(l) \/ GpuPass(l) \/ DropPendingEarly(l) \/ ReturnLease(l)
     \/ TryDestroy \/ OwnerDrop
 
@@ -299,6 +353,7 @@ TypeOK ==
     /\ drvAlloc \in 0..(Cardinality(Chunks) + 1)
     /\ drvMapped \subseteq Chunks
     /\ hostMapped \subseteq Chunks
+    /\ parked \in 0..Cardinality(Chunks)
     /\ hostQuota \in 0..(Cardinality(Chunks) + 1)
     /\ tx \in {"idle", "alloc_done", "map_done", "unmap_done"}
     /\ txChunk \in Chunks
@@ -311,16 +366,20 @@ TypeOK ==
     /\ droppedEarly \in BOOLEAN
     /\ everRolledBack \in BOOLEAN
     /\ everParkedDrain \in BOOLEAN
+    /\ everBatchMoved \in BOOLEAN
 
-(* VMM transactional invariants (checked at quiescent transaction boundaries). *)
+(* VMM transactional & DualMapping invariants (checked at quiescent boundaries). *)
 DriverHostStateSync ==
-    tx = "idle" => (hostMapped = drvMapped /\ hostQuota = Cardinality(drvMapped))
+    tx = "idle" => (hostMapped = drvMapped /\ hostQuota = Cardinality(drvMapped) + parked)
 
 NoHandleLeak ==
-    tx = "idle" => drvAlloc = Cardinality(drvMapped)
+    tx = "idle" => drvAlloc = Cardinality(drvMapped) + parked
 
 NoDoubleUnmap ==
     ~doubleUnmap
+
+NoGuardChunkMapped ==
+    drvMapped \cap GuardChunks = {} /\ hostMapped \cap GuardChunks = {}
 
 (* Lender::keeping + try_destroy + Pending<T> invariants. *)
 NoBackingUAF ==
@@ -335,5 +394,6 @@ InFlightLeased ==
 (* Non-vacuity witnesses (each asserted false so TLC produces a reaching trace). *)
 NoRollbackWitness == ~everRolledBack
 NoParkedDrainWitness == ~everParkedDrain
+NoBatchMoveWitness == ~everBatchMoved
 
 =============================================================================

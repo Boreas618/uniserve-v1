@@ -1489,3 +1489,243 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     );
     assert!(harness.detach_switch_host("switch-host-2"));
 }
+
+/// When `free_pool == 0` and `ro` is full of unheld cached blocks (including while prior LRU
+/// evictions are still returning), concurrent publishes into `ro` must recycle `ro` in place
+/// rather than stealing segments from `rw` (`Output::ExpandArena { target: ro, donor: rw }`).
+#[test]
+fn dual_arena_immutable_publish_never_steals_rw_while_ro_has_unheld_blocks() {
+    let mut harness = Deployment::tokens()
+        .kv_units(32)
+        .dual_arena(32)
+        .kv_limit(64)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, 64));
+
+    // Fill `ro` completely with unheld cached blocks via distinct sequential prompts.
+    for seq in 1u64..=10 {
+        let id = harness.submit(token(seq, 16, 4));
+        harness.settle(200);
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        harness.run(12);
+    }
+
+    // Burst concurrent distinct prompts so multiple publish allocations hit full `ro` back-to-back
+    // while prior `ro` evictions are still returning (`wanted.beyond(&returning)` empty).
+    let burst_start = harness.outputs().len();
+    let burst: Vec<_> = (20u64..=27)
+        .map(|seq| harness.submit(token(seq, 16, 8)))
+        .collect();
+    harness.settle(600);
+    for &id in &burst {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "burst req {id:?}: {:?}",
+            harness.terminal(id)
+        );
+    }
+
+    let rw_to_ro_expands: Vec<_> = harness.outputs()[burst_start..]
+        .iter()
+        .filter(|out| {
+            matches!(
+                out,
+                Output::ExpandArena { target, donor, .. } if *target == ro && *donor == rw
+            )
+        })
+        .collect();
+    assert!(
+        rw_to_ro_expands.is_empty(),
+        "ro with unheld/returning cached blocks must never steal from rw, got: {rw_to_ro_expands:?}"
+    );
+}
+
+/// When `rw` hits a shortage and `ExpandArena { target: rw, donor: ro }` returns unchanged
+/// capacity (simulating a donor tail pinned by running requests), the verified `DualExpandPolicy`
+/// marks `ro` pinned deterministically without wall-clock timers, falls back to preemption, and
+/// completes every request without livelock.
+#[test]
+fn dual_arena_pinned_donor_waits_for_donor_freed_without_livelock() {
+    let mut harness = Deployment::tokens()
+        .kv_units(4)
+        .dual_arena(32)
+        .kv_limit(36)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, 36));
+
+    let mut seen_outputs = harness.outputs().len();
+    let mut answer_pinned_expand = |harness: &mut Harness| -> usize {
+        let all_outputs = harness.outputs();
+        let pending: Vec<(u8, u8)> = all_outputs[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena { target, donor, .. } => Some((*target, *donor)),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = all_outputs.len();
+        let mut attempts = 0usize;
+        for (target, donor) in pending {
+            if target == rw && donor == ro {
+                attempts += 1;
+                // Simulate `epoch::expand_arena` finding `freed_segs == 0` (donor tail pinned by
+                // running requests) and replying with unchanged `Resize(rw, 4)`.
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(rw, 4, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let _ = rx.try_recv();
+            }
+        }
+        attempts
+    };
+
+    // Populate `ro` with unheld cached blocks first so `ro` has prefix-cache pressure.
+    for seq in 1u64..=6 {
+        let id = harness.submit(token(seq, 12, 2));
+        for _ in 0..200 {
+            harness.step();
+            let _ = answer_pinned_expand(&mut harness);
+            if harness.terminal(id).is_some() && harness.held() == 0 {
+                break;
+            }
+        }
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        harness.run(12);
+    }
+
+    // Submit 8 concurrent requests whose live pages exceed `rw = 4` simultaneously (zero clock
+    // advance required: deterministic event-driven backoff via `DualExpandPolicy`).
+    let mut rw_expand_attempts = 0usize;
+    let ids: Vec<_> = (10u64..=17)
+        .map(|seq| harness.submit(token(seq, 12, 8)))
+        .collect();
+
+    let mut total_steps = 0usize;
+    for _ in 0..1200 {
+        total_steps += 1;
+        harness.step();
+        rw_expand_attempts += answer_pinned_expand(&mut harness);
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "pinned-donor req {id:?} must finish via preemption without livelock: {:?}",
+            harness.terminal(id)
+        );
+    }
+    assert!(
+        (1..=24).contains(&rw_expand_attempts) && rw_expand_attempts * 4 < total_steps,
+        "expected bounded event-driven ExpandArena attempts without per-step spin \
+         (attempts={rw_expand_attempts}, steps={total_steps})"
+    );
+}
+
+/// While a dual-arena deployment is draining (`Message::Drain`, including rolling-wave lending
+/// drains during a cross-layout switch), the scheduler must never emit `Output::ExpandArena` even
+/// when unmapped free-pool segments exist or running requests are decoding and publishing blocks.
+#[test]
+fn dual_arena_drain_suppresses_expand_arena() {
+    let mut harness = Deployment::tokens()
+        .kv_units(8)
+        .dual_arena(8)
+        .kv_limit(64)
+        .build();
+    let rw = harness.region("kv-0");
+    harness.apply(Message::PoolCapacity(rw, 64));
+
+    let req1 = harness.submit(token(1, 16, 12));
+    let req2 = harness.submit(token(2, 16, 12));
+    harness.run_until(50, |h| {
+        !h.tokens(req1).is_empty() && !h.tokens(req2).is_empty()
+    });
+
+    // Begin draining with shrink while `free_pool = 48` units remain unmapped: active decode steps
+    // and publish moves must emit strictly zero `Output::ExpandArena`.
+    let drain_start = harness.outputs().len();
+    let drain_done = harness.drain_to(Instant::now() + Duration::from_secs(10), true);
+    harness.run_until(400, |_| !drain_done.is_empty());
+    assert!(
+        drain_done.try_recv().is_ok(),
+        "dual-arena drain did not complete"
+    );
+
+    let expands_during_drain: Vec<_> = harness.outputs()[drain_start..]
+        .iter()
+        .filter(|out| matches!(out, Output::ExpandArena { .. }))
+        .collect();
+    assert!(
+        expands_during_drain.is_empty(),
+        "draining dual-arena scheduler must emit zero ExpandArena requests, got: {expands_during_drain:?}"
+    );
+}
+
+/// Under `ExpandSingleSession`, while another open session shares `ro` (`RegionSessions(ro, 2)`),
+/// the scheduler must emit strictly zero cross-frontier `Output::ExpandArena` shifts (`free == 0`),
+/// and must resume shifting as soon as `RegionSessions(ro, 1)` restores exclusive ownership.
+#[test]
+fn dual_arena_shared_session_blocks_cross_frontier_shift() {
+    let mut harness = Deployment::tokens()
+        .kv_units(4)
+        .dual_arena(32)
+        .kv_limit(36)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, 36));
+    harness.apply(Message::RegionSessions(ro, 2));
+
+    // Pressure `rw` with concurrent prompts while `ro` is shared across 2 sessions: every request
+    // must still finish cleanly (via preemption) with strictly zero `ExpandArena` emitted.
+    let shared_start = harness.outputs().len();
+    let wave1: Vec<_> = (1u64..=4)
+        .map(|seq| harness.submit(token(seq, 12, 4)))
+        .collect();
+    harness.settle(600);
+    for &id in &wave1 {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+    }
+    let expands_while_shared: Vec<_> = harness.outputs()[shared_start..]
+        .iter()
+        .filter(|out| matches!(out, Output::ExpandArena { .. }))
+        .collect();
+    assert!(
+        expands_while_shared.is_empty(),
+        "shared dual-arena session must emit zero cross-frontier ExpandArena, got: {expands_while_shared:?}"
+    );
+
+    // Once exclusive ownership returns (`RegionSessions(ro, 1)`), `rw` pressure emits a
+    // cross-frontier `ExpandArena { target: rw, donor: ro }`.
+    harness.apply(Message::RegionSessions(ro, 1));
+    let sole_start = harness.outputs().len();
+    let wave2: Vec<_> = (10u64..=15)
+        .map(|seq| harness.submit(token(seq, 12, 4)))
+        .collect();
+    let mut saw_shift = false;
+    for _ in 0..400 {
+        harness.step();
+        if harness.outputs()[sole_start..].iter().any(|out| {
+            matches!(
+                out,
+                Output::ExpandArena { target, donor, .. } if *target == rw && *donor == ro
+            )
+        }) {
+            saw_shift = true;
+            break;
+        }
+        if wave2.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+    assert!(
+        saw_shift,
+        "after RegionSessions(ro, 1), rw pressure must resume emitting cross-frontier ExpandArena"
+    );
+}

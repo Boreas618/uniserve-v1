@@ -58,3 +58,124 @@ formulas = ["NoStaleEntry"]
 violated_by = ["GiveBackUncleared", "UnmapEarly"]
 status = "verified_in_place_checked"
 configurations = ["MC_Tables"]
+
+[[property]]
+id = "NoWriteToReadOnlyAlias"
+file = "DeviceSafety.tla"
+name = "Read-only mapped aliases are never written"
+kind = "safety"
+statement = """No use issued to the device writes to a range marked read-only (ImmutableArena RO alias, weights, immutable tables)."""
+formulas = ["NoWriteToReadOnlyAlias"]
+violated_by = ["WriteToReadOnlyAlias"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualArena"]
+
+[[property]]
+id = "GuardPageIsolation"
+file = "DeviceSafety.tla"
+name = "Guard pages remain permanently unmapped and unused"
+kind = "safety"
+statement = """Every guard-page range remains unmapped (free) and no device use or batched VMM mapping touches it."""
+formulas = ["GuardPageIsolation", "NoGuardChunkMapped"]
+violated_by = ["MapGuardPage", "MoveIntoGuard"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualArena", "MC_Ownership", "MC_DualPool"]
+
+[[property]]
+id = "NoTableOverwriteWhileLeased"
+file = "DeviceSafety.tla"
+name = "A TableRing slot is never overwritten while another lease is live"
+kind = "safety"
+statement = """Any write to a TableSlot range under lease l occurs only after every prior use of that slot under any other lease has passed on the device."""
+formulas = ["NoTableOverwriteWhileLeased"]
+violated_by = ["TableOverwriteWhileLeased"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualArena"]
+
+[[property]]
+id = "DualPoolConservation"
+file = "DualPool.tla"
+name = "DualPool physical segment conservation"
+kind = "safety"
+statement = """Total physical handles across ro_slots, rw_slots, and free_slots never exceed pool capacity Cap and are conserved across map, park, and migrate transitions."""
+formulas = ["DualPoolConservation"]
+violated_by = ["ParkLoseHandle"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool", "MC_Ownership"]
+
+[[property]]
+id = "SlideGuardAfterObserved"
+file = "DualPool.tla"
+name = "Two-phase dual-arena retire remaps only after lease and publish drain"
+kind = "safety"
+statement = """CompleteRetire executes VMM range remapping only after all launch leases and required Publisher copies covering the retiring segments have been observed drained."""
+formulas = ["SlideGuardAfterObserved"]
+violated_by = ["SlideGuardBeforeObserved"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool"]
+
+[[property]]
+id = "OwnerExactDetach"
+file = "DualPool.tla"
+name = "Symmetrical detach never drops peer-owned physical handles"
+kind = "safety"
+statement = """Detaching a dual-arena subregion parks any borrowed peer-owned tail handles into free_slots and releases only handles owned by that subregion."""
+formulas = ["OwnerExactDetach"]
+violated_by = ["DropForeignHandleOnDetach"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool"]
+
+[[property]]
+id = "ExpandSingleSession"
+file = "DualPool.tla"
+name = "Cross-frontier expansion requires a single open session"
+kind = "safety"
+statement = """Cross-frontier segment migration is admitted only when at most one session shares the dual-arena pair."""
+formulas = ["ExpandSingleSession"]
+violated_by = ["ExpandWhileShared"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool"]
+
+[[property]]
+id = "NoExpandDuringDrain"
+file = "DualPool.tla"
+name = "Dual-arena expansion is suppressed during scheduler drain"
+kind = "safety"
+statement = """No dual-arena expansion is emitted while scheduler drain mode is active."""
+formulas = ["NoExpandDuringDrain"]
+violated_by = ["ExpandDuringDrain"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool"]
+
+[[property]]
+id = "NoRwToRoStealWhileRoReclaimable"
+file = "DualPool.tla"
+name = "RW-to-RO migration never steals while RO holds reclaimable blocks"
+kind = "safety"
+statement = """Cross-frontier RwToRo expansion is refused while ImmutableArena still holds unheld cached blocks or returning evictions."""
+formulas = ["NoRwToRoStealWhileRoReclaimable"]
+violated_by = ["RwToRoStealWhileRoReclaimable"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool"]
+
+[[property]]
+id = "NoPinnedDonorSpin"
+file = "DualPool.tla"
+name = "Pinned donor does not spin without an explicit DonorFreed wake"
+kind = "safety"
+statement = """Once a cross-frontier donor returns unchanged, further cross-frontier expansion from that donor is refused until a concrete DonorFreed or pool growth event clears the pinned bit."""
+formulas = ["NoPinnedDonorSpin"]
+violated_by = ["SpinOnPinnedDonor"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool"]
+
+[[property]]
+id = "PendingRetireCompletes"
+file = "DualPool.tla"
+name = "Every pending dual-arena retire eventually completes"
+kind = "liveness"
+statement = """Under weak fairness of drain observation and retire completion, every pending two-phase retire or expansion flight eventually finishes."""
+formulas = ["PendingRetireCompletes", "ExpandFlightCompletes"]
+violated_by = []
+status = "verified_in_place_checked"
+configurations = ["MC_DualPoolLive"]
