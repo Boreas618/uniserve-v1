@@ -1634,6 +1634,29 @@ impl Scheduler {
                     }
                 };
                 super::spans::answered(question, &demands, read);
+                // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
+                // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
+                // or cross-frontier migration immediately.
+                if !migrate && answers.is_ok() {
+                    let unplaced: Vec<(u32, u64)> = self
+                        .allocator
+                        .unplaced_by_arena()
+                        .iter()
+                        .filter(|&(_, &bytes)| bytes > 0)
+                        .map(|(&arena, &bytes)| (arena, bytes))
+                        .collect();
+                    for (arena, missing_bytes) in unplaced {
+                        if let Some((rw, ro)) = self.dual_pair(arena) {
+                            if arena == ro {
+                                self.relieve_immutable_publish(ro, missing_bytes);
+                            } else if self.free_pool_bytes(rw, ro) > 0
+                                || self.allocator.bytes(ro) > 0
+                            {
+                                self.request_arena_expansion(rw, missing_bytes, true);
+                            }
+                        }
+                    }
+                }
                 answers
             }
             Completion::Freed { pages } => {

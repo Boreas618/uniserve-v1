@@ -225,6 +225,10 @@ pub enum Output {
     NumericalFault(BatchId, Vec<RequestId>),
     /// A region, by its number, and its units after a shrink of a drain.
     Shrunk(u8, u32),
+    /// Requests the engine to expand dual-arena region `target` by at least `units` units from
+    /// its shared physical pool (`map_free` while unmapped pool segments remain, or shrinking
+    /// `donor` via `Message::Bound` and migrating segments `donor -> target` once full).
+    ExpandArena { target: u8, donor: u8, units: u32 },
     /// The scheduler holds no request (`true`): none waits, runs or is kept until its end is
     /// forgotten; or it holds one again (`false`). Sent at the end of the step that changed it,
     /// so the engine reads each change once, in order with the events before it.

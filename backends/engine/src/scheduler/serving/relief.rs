@@ -113,8 +113,9 @@ impl Scheduler {
     fn arena_blocks(&self, index: usize, group: &super::super::WorkerGroup, arena: u32) -> u64 {
         let contexts = self.serving.contexts();
 
-        // The arena's room and the pages its overwritten contexts take whatever the length.
-        let (held, size) = self.allocator.usage(arena);
+        // The arena's joint room (across `[rw, ro]` + unmapped shared pool when dual-arena) and
+        // the pages its overwritten contexts take whatever the length.
+        let (held, size) = self.joint_usage(arena);
         let mut room = size.saturating_sub(held);
         let mut fixed: u64 = 0;
         for (context, &class) in self.contexts.iter().enumerate() {
@@ -404,6 +405,32 @@ impl Scheduler {
         let lack = step.short_of(&room);
         let target = wanted.short_of(&room);
 
+        // In dual-arena mode (`[rw, ro]`), request expansion from the shared free pool or donor
+        // arena whenever `rw` runs short of the target pages before preempting running requests.
+        let unheld_bytes: u64 = self
+            .contexts
+            .iter()
+            .enumerate()
+            .filter_map(|(ctx, &class)| {
+                let count = self.serving.contexts().unheld_named_count(index, ctx) as u64;
+                let shape = self.layout_classes.get(usize::from(class))?;
+                let bytes: u64 = shape.pages.iter().map(|(b, _)| *b).sum();
+                Some(count.saturating_mul(bytes))
+            })
+            .fold(0, u64::saturating_add);
+        for (arena, bytes) in target.bytes() {
+            if let Some((rw, ro)) = self.dual_pair(arena)
+                && arena == rw
+            {
+                let free_pool = self.free_pool_bytes(rw, ro);
+                let (ro_held, ro_size) = self.allocator.usage(ro);
+                let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
+                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) {
+                    self.request_arena_expansion(rw, bytes, true);
+                }
+            }
+        }
+
         // The group's loads under way: each request loading there, the places its placed pages
         // hold and whether it gives way already ([`Scheduler::yield_load`]).
         let block_places = self.block_places(index);
@@ -490,6 +517,22 @@ impl Scheduler {
             let Some(places) = self.class_places(index, class) else {
                 continue;
             };
+            // In dual-arena mode (`[rw, ro]`), committed cached blocks live in `ro`, not `rw`.
+            // While `free_pool` holds unmapped segments or an active `rw` expansion can pull free
+            // unallocated segments from `ro`, avoid destroying `ro`'s prefix cache.
+            let skip_for_expansion = self
+                .groups
+                .get(index)
+                .and_then(|g| g.regions(class).first().copied())
+                .and_then(|r| self.dual_pair(self.arena(r)))
+                .is_some_and(|(rw, ro)| {
+                    let (ro_held, ro_size) = self.allocator.usage(ro);
+                    self.free_pool_bytes(rw, ro) > 0
+                        || (self.expanding_active(rw) && ro_size > ro_held)
+                });
+            if skip_for_expansion {
+                continue;
+            }
             let needed = places
                 .iter()
                 .map(|(size, &pages)| target.get(size).div_ceil(pages.max(1)))
@@ -662,19 +705,23 @@ impl Scheduler {
         self.flush_evicts();
     }
 
+    /// The pages of one block of class `class` on group `index` placed in explicit arena `arena`.
+    pub(super) fn class_places_in(&self, class: u8, arena: u32) -> Option<Places> {
+        let shape = self.layout_classes.get(usize::from(class))?;
+        let mut places = Places::default();
+        for &(bytes, align) in &shape.pages {
+            places.add((arena, bytes, align), 1);
+        }
+        Some(places)
+    }
+
     /// The pages of one block of class `class` on group `index`, per page size: each of the
     /// class's page shapes in the arena its pages of the group lie in. `None` for a class the
     /// group places nowhere.
     pub(super) fn class_places(&self, index: usize, class: u8) -> Option<Places> {
         let group = self.groups.get(index)?;
         let region = *group.regions(class).first()?;
-        let shape = self.layout_classes.get(usize::from(class))?;
-        let arena = self.arena(region);
-        let mut places = Places::default();
-        for &(bytes, align) in &shape.pages {
-            places.add((arena, bytes, align), 1);
-        }
-        Some(places)
+        self.class_places_in(class, self.arena(region))
     }
 
     /// The pages per size of one block of positions of every appended context on group
@@ -1086,7 +1133,7 @@ impl Scheduler {
     pub(super) fn free_holds(&self, index: usize, top: usize, writes: bool) -> bool {
         self.needs(index, top, writes).is_some_and(|needs| {
             needs.into_iter().all(|(arena, need)| {
-                let (held, bytes) = self.allocator.usage(arena);
+                let (held, bytes) = self.joint_usage(arena);
                 need <= bytes.saturating_sub(held)
             })
         })
@@ -1166,7 +1213,8 @@ impl Scheduler {
         })
     }
 
-    /// The bytes arena `arena` reaches: what it holds now, or, while it has growth outstanding
+    /// The bytes arena `arena` reaches: what it holds now (jointly across `[rw, ro]` plus any
+    /// unmapped shared pool segments for dual-arena pairs), or, while it has growth outstanding
     /// (`Message::Growing`), what that growth brings it to when that is more. Growth is finite and
     /// known: the engine creating segments, or the memory of the deployment's other epochs
     /// returning to the quota as they drain; an arena below its numbering with none, as after a
@@ -1174,12 +1222,27 @@ impl Scheduler {
     /// lowers what the arena places pages within, not what it reaches: no request is refused for
     /// size, or ended at capacity, for a bound that its own pages may still be holding off.
     fn reach(&self, arena: u32) -> u64 {
+        if let Some((rw, ro)) = self.dual_pair(arena) {
+            let mapped = self
+                .allocator
+                .bytes(rw)
+                .saturating_add(self.allocator.bytes(ro));
+            let pool = self.pool_bytes.get(&rw).copied().unwrap_or(0).max(mapped);
+            let growing = self
+                .growth
+                .get(&rw)
+                .copied()
+                .unwrap_or(0)
+                .max(self.growth.get(&ro).copied().unwrap_or(0));
+            return pool.max(growing);
+        }
         let held = self.allocator.bytes(arena);
         self.growth.get(&arena).copied().unwrap_or(held).max(held)
     }
 
     /// Whether an arena of group `index` holds fewer bytes now than it reaches through growth
-    /// outstanding ([`Scheduler::reach`]): a request it cannot hold now waits for the room.
+    /// outstanding ([`Scheduler::reach`]) or an active dual-arena expansion: a request it cannot
+    /// hold now waits for the room.
     fn below_reach(&self, index: usize) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
@@ -1187,7 +1250,16 @@ impl Scheduler {
         self.contexts.iter().any(|&class| {
             group.regions(class).first().is_some_and(|&region| {
                 let arena = self.arena(region);
-                self.allocator.bytes(arena) < self.reach(arena)
+                if let Some((rw, ro)) = self.dual_pair(arena) {
+                    let mapped = self
+                        .allocator
+                        .bytes(rw)
+                        .saturating_add(self.allocator.bytes(ro));
+                    mapped < self.reach(rw)
+                        || (self.pool_bytes.contains_key(&rw) && self.expanding_active(rw))
+                } else {
+                    self.allocator.bytes(arena) < self.reach(arena)
+                }
             })
         })
     }
