@@ -84,8 +84,8 @@ pub use self::blocks::Blocks;
 use self::host::HostTier;
 use self::host_pages::HostParts;
 pub use self::layout::{CacheLayout, Stored};
-pub use self::per_page::{KernelPageIndexCaps, PerPageStrategy, SCALE_REPLACE_FLAG, StepScales};
-use self::per_page::{PerPage, ScaleReducer, Taken};
+pub use self::per_page::PerPageLayout;
+use self::per_page::{PerPage, Taken};
 use self::publisher::Publisher;
 pub use self::publisher::{PublishOp, PublishResult};
 pub(crate) use self::segments::PlaneSegment;
@@ -311,9 +311,6 @@ pub struct KvCacheMemory {
     step: StepPages,
     tables: PageTables,
     per_page: Vec<PerPage>,
-    /// Loaded `reduce_scales_f32` micro-kernel when any appended class uses
-    /// [`PerPageStrategy::Compact`] with E4M3 scales.
-    scale_reducer: Option<ScaleReducer>,
     /// Stream-ordered `MutableArena -> ImmutableArena` publisher (and shared `SmCopier` for
     /// `"trial"` evacuation).
     publisher: Publisher,
@@ -392,7 +389,6 @@ impl KvCacheMemory {
             step,
             tables,
             per_page,
-            scale_reducer: None,
             publisher: Publisher::none(),
             workspace: None,
             regions: None,
@@ -487,14 +483,6 @@ impl KvCacheMemory {
             stream,
         };
         let per_page = per_page_states(&config.layout, arena.appended_bytes(), Some(&taken))?;
-        let scale_reducer = if per_page
-            .iter()
-            .any(|state| state.is_compact() && state.has_scaled_parts())
-        {
-            Some(ScaleReducer::new(device)?)
-        } else {
-            None
-        };
         let publisher = match config.write_protection {
             WriteProtection::Off => Publisher::none(),
             WriteProtection::Always | WriteProtection::Trial => Publisher::new(device)?,
@@ -513,7 +501,6 @@ impl KvCacheMemory {
             step,
             tables,
             per_page,
-            scale_reducer,
             publisher,
             workspace,
             regions: None,
@@ -963,12 +950,9 @@ impl KvCacheMemory {
             .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
     }
 
-    /// The written flags, scales, and compact read-only flag of appended class `class` as a
-    /// forward is lent them.
-    fn per_page_tensors(&self, class: u8) -> Result<(Tensor, Vec<Option<Tensor>>, bool)> {
-        let per_page = self.per_page(class)?;
-        let (written, scales) = per_page.tensors()?;
-        Ok((written, scales, per_page.is_compact()))
+    /// The written flags and scales of appended class `class` as a forward is lent them.
+    fn per_page_tensors(&self, class: u8) -> Result<(Tensor, Vec<Option<Tensor>>)> {
+        self.per_page(class)?.tensors()
     }
 
     /// The rank's hardware write-protected [`PageTables`] (`TableRing` + merged `StepDesc`).
@@ -982,9 +966,9 @@ impl KvCacheMemory {
         &mut self.tables
     }
 
-    /// The internally auto-selected per-page metadata strategy for appended class `class`.
-    pub fn per_page_strategy(&self, class: u8) -> Result<PerPageStrategy> {
-        Ok(self.per_page(class)?.strategy())
+    /// The 2 MiB VMM-aligned per-page metadata layout for appended class `class`.
+    pub fn per_page_layout(&self, class: u8) -> Result<PerPageLayout> {
+        Ok(self.per_page(class)?.layout())
     }
 
     /// Exact mapped physical GPU bytes across all appended classes' per-page metadata.
@@ -993,8 +977,8 @@ impl KvCacheMemory {
     }
 
     /// Marks `[first, first + count)` written (`1u8`) in appended class `class`'s per-page state
-    /// through the base-private `WriteLease` (used at publish in `HighVirtualAligned` immutable
-    /// segments and in `Compact` mode).
+    /// through the base-private `WriteLease` (for immutable pages) or RW `Lease` (for mutable
+    /// pages).
     pub fn mark_pages_written(
         &self,
         class: u8,
@@ -1003,32 +987,6 @@ impl KvCacheMemory {
         stream: &Stream,
     ) -> Result<Issued> {
         self.per_page(class)?.mark_written(first, count, stream)
-    }
-
-    /// Reduces compact per-step E4M3 scales into global `pool_scales` (`table_rw`) via
-    /// `reduce_scales_f32` (`pdl = false`).
-    pub fn reduce_step_scales(
-        &mut self,
-        class: u8,
-        part: usize,
-        step_indices: &Lease,
-        step_scales: &Lease,
-        count: u32,
-        stream: &Stream,
-    ) -> Result<Issued> {
-        let device = self.arena.device_id().ok_or(Error::State(
-            "meta arena holds no device for compact scale reduction",
-        ))?;
-        let reducer = match &self.scale_reducer {
-            Some(reducer) => reducer,
-            None => self.scale_reducer.insert(ScaleReducer::new(device)?),
-        };
-        let per_page = self
-            .per_page
-            .iter()
-            .find(|state| state.class == class)
-            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))?;
-        per_page.reduce_compact_scales(part, reducer, step_indices, step_scales, count, stream)
     }
 
     /// Appended class `class` as a forward is lent it ([`Blocks`]): its page tables
@@ -2188,16 +2146,15 @@ fn per_page_states(
     bytes: u64,
     taken: Option<&Taken<'_>>,
 ) -> Result<Vec<PerPage>> {
-    let caps = KernelPageIndexCaps::builtin_default();
     layout
         .appended()
         .map(|(class, appended)| {
             let indices = (bytes / appended.align) as usize;
             match taken {
                 Some(taken) => {
-                    PerPage::open_shared(class, appended, layout.positions, indices, caps, taken)
+                    PerPage::open_shared(class, appended, layout.positions, indices, taken)
                 }
-                None => PerPage::new(class, appended, layout.positions, (0, indices), caps, None),
+                None => PerPage::new(class, appended, layout.positions, (0, indices), None),
             }
         })
         .collect()
@@ -2441,8 +2398,8 @@ mod tests {
         assert_eq!(cache.tables().mapped_bytes(), 3 * g);
         assert_eq!(cache.per_page_mapped_bytes(), g);
         assert!(matches!(
-            cache.per_page_strategy(0).unwrap(),
-            super::PerPageStrategy::HighVirtualAligned {
+            cache.per_page_layout(0).unwrap(),
+            super::PerPageLayout {
                 immut_pages: 0,
                 mutable_index_base: 0,
                 ..
@@ -2450,7 +2407,6 @@ mod tests {
         ));
 
         let blocks = cache.blocks(0).unwrap();
-        assert!(!blocks.written_read_only);
         let (_, written, _) = blocks.field(0, "values").unwrap();
         let w_op = ops::operand(&written).unwrap();
         let w_lease = w_op.lease().unwrap();

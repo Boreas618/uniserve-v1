@@ -1,33 +1,17 @@
-//! Internal auto-selected per-page metadata (`Pages.written` and `Pages.scales`) for appended
-//! KV cache classes.
+//! 2 MiB VMM-aligned per-page metadata (`Pages.written` and `Pages.scales`) for appended KV cache
+//! classes.
 //!
-//! Two hardware write-protected representations exist, chosen strictly internally without exposing
-//! any configuration knob:
-//!
-//! 1. **High virtual page numbers aligned to 2 MiB VMM page-table boundaries**
-//!    ([`PerPageStrategy::HighVirtualAligned`], preferred): when all registered kernels are 64-bit
-//!    page-index safe, do not allocate scratch proportional to virtual `blocks.shape[0]`, and the
-//!    aligned virtual index count fits within kernel and table bounds. Immutable page indices
-//!    `[0, immut_pages)` reside in a [`SegmentKind::DualReadOnly`] segment (hardware RO to
-//!    kernels, writable by the base via [`WriteLease`]); any unbacked gap up to
-//!    `mutable_index_base` is a zero-byte [`SegmentKind::Guard`] hole; and mutable indices
-//!    `[mutable_index_base, virtual_indices)` reside in a [`SegmentKind::ReadWrite`] segment,
-//!    flanked by leading and trailing [`SegmentKind::Guard`] holes. Zero kernel interface changes
-//!    are needed.
-//! 2. **Compact page IDs** ([`PerPageStrategy::Compact`], automatic fallback): when high virtual
-//!    page numbers cannot be used. Kernel write access to `Pages.written` and `pool_scales` is
-//!    removed (both live in a [`SegmentKind::DualReadOnly`] `table_ro` mapping flanked by
-//!    [`SegmentKind::Guard`] holes, lent with `Access::Read`). The base updates `written` via
-//!    `table_rw` ([`WriteLease`]) at publish and reset; per-step `step_scales` are reduced into
-//!    `table_rw` by the base `reduce_scales_f32` micro-kernel (`reduce_scales.ptx`,
-//!    `LaunchConfig::pdl = false`).
+//! Immutable page indices `[0, immut_pages)` reside in a [`SegmentKind::DualReadOnly`] segment
+//! (hardware RO to kernels, writable only by the base via [`WriteLease`]); any unbacked gap up to
+//! `mutable_index_base` is a zero-byte [`SegmentKind::Guard`] hole; and mutable indices
+//! `[mutable_index_base, virtual_indices)` reside in a [`SegmentKind::ReadWrite`] segment,
+//! flanked by leading and trailing [`SegmentKind::Guard`] holes. Zero kernel interface changes
+//! are required.
 
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use platform::{
-    CopyBatch, Device, DeviceId, DualMapping, Function, Issued, LaunchConfig, Lease, Library,
-    SegmentKind, SmCopyBatch, Stream, WriteLease,
+    CopyBatch, DeviceId, DualMapping, Issued, Lease, SegmentKind, SmCopyBatch, Stream, WriteLease,
 };
 use tensor::{DType, Tensor};
 
@@ -41,304 +25,105 @@ use crate::memory::exclusive::{ExclusiveConfig, ExclusiveStorage};
 /// Neutral FP8 E4M3 scale (`1.0f32`) as raw bits for 32-bit fills.
 pub(crate) const UNIT_SCALE: u32 = 1.0_f32.to_bits();
 
-/// Bit 31 flag on a compact `step_indices` entry requesting an exact store (initial write to a
-/// freshly placed page, preserving scales `< 1.0f32`) instead of monotonic `atomicMax`.
-pub const SCALE_REPLACE_FLAG: u32 = 1 << 31;
-
-/// Alignment of packed sub-arrays inside [`CompactPerPageArray`].
-const ARRAY_ALIGN: usize = 256;
-
-/// Minimal base PTX micro-kernel reducing per-step positive E4M3 page scales into `table_rw`.
-pub(crate) const REDUCE_SCALES_PTX: &[u8] = include_bytes!("reduce_scales.ptx");
-
-/// Internal capability summary of the registered kernels that index into `Pages.blocks`,
-/// `Pages.written`, and `Pages.scales`.
+/// 2 MiB VMM-aligned per-page metadata layout for one appended KV class.
+///
+/// Alignment invariant: for U8 `written` (1 byte/page) and F32 `scales` (4 bytes/page), aligning
+/// `mutable_index_base` to `granularity` (2 MiB on GB200) places the immutable/mutable boundary
+/// on an exact 2 MiB VMM page-table boundary in `written` and an exact 8 MiB (= 4 × 2 MiB)
+/// boundary in `scales`. When `immut_pages == 0`, `mutable_index_base == 0` and
+/// `virtual_indices == mut_pages`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KernelPageIndexCaps {
-    /// Registered attention, KV-write, and commit kernels use 64-bit index arithmetic when
-    /// computing page offsets.
-    pub index_64bit_safe: bool,
-    /// No registered kernel sizes temporary scratch or workspace proportional to virtual
-    /// `blocks.shape[0]`.
-    pub scratch_independent_of_blocks_dim0: bool,
-    /// Maximum virtual `blocks.shape[0] * positions` accepted by registered fast-path kernels
-    /// (e.g. `i32::MAX` for `fused_attention.cu`'s `num_pages * page <= i32::MAX` check).
-    pub max_virtual_slots: u64,
+pub struct PerPageLayout {
+    /// Number of physical immutable page indices mapped in the RO prefix (`<= mutable_index_base`).
+    pub immut_pages: usize,
+    /// First mutable page index (`0` when `immut_pages == 0`, otherwise a positive multiple of
+    /// VMM granularity).
+    pub mutable_index_base: usize,
+    /// Total virtual page indices exposed on `written` and `scales` tensors.
+    pub virtual_indices: usize,
 }
 
-impl KernelPageIndexCaps {
-    /// Capabilities verified across HLSE's builtin attention, KV-write, and commit kernels
-    /// (`packages/kernels/builtin-kernels/src/attention.rs` and `progress.rs`).
-    pub const fn builtin_default() -> Self {
-        Self {
-            index_64bit_safe: true,
-            scratch_independent_of_blocks_dim0: true,
-            max_virtual_slots: i32::MAX as u64,
-        }
-    }
-}
-
-/// Internally auto-selected representation of per-page `written` flags and E4M3 `scales`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PerPageStrategy {
-    /// Preferred path: immutable indices `[0, immut_pages)` lie in a hardware RO [`DualMapping`]
-    /// aligned to 2 MiB page-table boundaries, with mutable indices starting at
-    /// `mutable_index_base` in an RW segment.
+impl PerPageLayout {
+    /// Computes the 2 MiB VMM-aligned layout for `(immut_pages, mut_pages)`.
     ///
-    /// When `immut_pages == 0` (single mutable arena), `mutable_index_base == 0` and
-    /// `virtual_indices == mut_pages`.
-    HighVirtualAligned {
-        /// Number of physical immutable page indices mapped in the RO prefix (`<= mutable_index_base`).
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `granularity == 0` or if the aligned virtual index space
+    /// reaches `NO_PAGE` (`u32::MAX`), exceeds kernel virtual slot bounds (`i32::MAX`), or
+    /// overflows signed `i64` byte offsets.
+    pub(crate) fn new(
         immut_pages: usize,
-        /// First mutable page index (`0` when `immut_pages == 0`, otherwise a positive multiple of
-        /// `granularity` so both 1-byte `written` and 4-byte `scales` align to 2 MiB boundaries).
-        mutable_index_base: usize,
-        /// Total virtual page indices exposed on `written` and `scales` tensors.
-        virtual_indices: usize,
-    },
-    /// Automatic fallback path: compact page IDs `0..total_indices`, hardware RO `written`
-    /// maintained by base via `table_rw` at publish/reset, global `pool_scales` in `table_ro`,
-    /// and per-step `step_scales` reduced into `table_rw` via `reduce_scales_f32`.
-    Compact {
-        /// Total compact page indices (`immut_pages + mut_pages`).
-        total_indices: usize,
-        /// Indices `< immutable_bound` belong to `ImmutableArena` and are skipped by step scale
-        /// reduction.
-        immutable_bound: usize,
-    },
-}
+        mut_pages: usize,
+        align: u64,
+        positions: u32,
+        granularity: usize,
+    ) -> Result<Self> {
+        if granularity == 0 {
+            return Err(Error::Invalid(
+                "per-page VMM granularity must be non-zero".into(),
+            ));
+        }
 
-impl PerPageStrategy {
+        let mutable_index_base = if immut_pages == 0 {
+            0
+        } else {
+            immut_pages
+                .checked_next_multiple_of(granularity)
+                .ok_or_else(|| Error::Invalid("immutable per-page alignment overflows".into()))?
+        };
+        let virtual_indices = mutable_index_base
+            .checked_add(mut_pages)
+            .ok_or_else(|| Error::Invalid("virtual per-page index count overflows".into()))?;
+
+        let v_u64 = virtual_indices as u64;
+        if v_u64 >= u64::from(NO_PAGE) {
+            return Err(Error::Invalid(format!(
+                "virtual per-page index count {virtual_indices} reaches NO_PAGE"
+            )));
+        }
+        if v_u64
+            .checked_mul(u64::from(positions.max(1)))
+            .is_none_or(|slots| slots > i32::MAX as u64)
+        {
+            return Err(Error::Invalid(format!(
+                "virtual per-page slots ({virtual_indices} * {}) exceed i32::MAX",
+                positions.max(1)
+            )));
+        }
+        if v_u64
+            .checked_mul(align.max(1))
+            .is_none_or(|bytes| bytes > i64::MAX as u64)
+        {
+            return Err(Error::Invalid(format!(
+                "virtual per-page byte span ({virtual_indices} * {}) exceeds i64::MAX",
+                align.max(1)
+            )));
+        }
+
+        Ok(Self {
+            immut_pages,
+            mutable_index_base,
+            virtual_indices,
+        })
+    }
+
     /// Total index length exposed on the per-page tensors.
     pub const fn indices(self) -> usize {
-        match self {
-            Self::HighVirtualAligned {
-                virtual_indices, ..
-            } => virtual_indices,
-            Self::Compact { total_indices, .. } => total_indices,
-        }
-    }
-
-    /// Whether kernel write access to `Pages.written` and global `pool_scales` is removed.
-    pub const fn is_compact(self) -> bool {
-        matches!(self, Self::Compact { .. })
+        self.virtual_indices
     }
 
     /// First mutable page index (`0` when no immutable partition is present).
     pub const fn mutable_base(self) -> usize {
-        match self {
-            Self::HighVirtualAligned {
-                mutable_index_base, ..
-            } => mutable_index_base,
-            Self::Compact {
-                immutable_bound, ..
-            } => immutable_bound,
-        }
+        self.mutable_index_base
     }
 }
 
-/// Internally selects between [`PerPageStrategy::HighVirtualAligned`] (preferred) and
-/// [`PerPageStrategy::Compact`] (automatic fallback) without exposing any configuration knob.
-///
-/// Alignment invariant: for U8 `written` (1 byte/page) and F32 `scales` (4 bytes/page), aligning
-/// `mutable_index_base` to `granularity` (2,097,152 on GB200) places the immutable/mutable
-/// boundary on an exact 2 MiB VMM page-table boundary in `written` and an exact 8 MiB (= 4 × 2
-/// MiB) boundary in `scales`.
-pub(crate) fn select_per_page_strategy(
-    immut_pages: usize,
-    mut_pages: usize,
-    align: u64,
-    positions: u32,
-    granularity: usize,
-    caps: KernelPageIndexCaps,
-) -> PerPageStrategy {
-    let compact = PerPageStrategy::Compact {
-        total_indices: immut_pages.saturating_add(mut_pages),
-        immutable_bound: immut_pages,
-    };
-
-    if !caps.index_64bit_safe || !caps.scratch_independent_of_blocks_dim0 || granularity == 0 {
-        return compact;
-    }
-
-    let mutable_index_base = if immut_pages == 0 {
-        0
-    } else {
-        let Some(aligned) = immut_pages.checked_next_multiple_of(granularity) else {
-            return compact;
-        };
-        aligned
-    };
-
-    let Some(virtual_indices) = mutable_index_base.checked_add(mut_pages) else {
-        return compact;
-    };
-
-    // Virtual page index must stay strictly below `NO_PAGE` (`u32::MAX`), fit kernel virtual slot
-    // limits (`virtual_indices * positions <= max_virtual_slots`), and keep 64-bit arena byte
-    // addressing (`virtual_indices * align`) within signed `i64` byte offsets.
-    let v_u64 = virtual_indices as u64;
-    if v_u64 >= u64::from(NO_PAGE) {
-        return compact;
-    }
-    if v_u64
-        .checked_mul(u64::from(positions.max(1)))
-        .is_none_or(|slots| slots > caps.max_virtual_slots)
-    {
-        return compact;
-    }
-    if v_u64
-        .checked_mul(align.max(1))
-        .is_none_or(|bytes| bytes > i64::MAX as u64)
-    {
-        return compact;
-    }
-
-    PerPageStrategy::HighVirtualAligned {
-        immut_pages,
-        mutable_index_base,
-        virtual_indices,
-    }
+enum EntryDst {
+    Write(WriteLease),
+    Lease(Lease),
 }
 
-/// Loaded `reduce_scales_f32` micro-kernel for compact-mode step scale reduction into `table_rw`.
-pub(crate) struct ScaleReducer {
-    kernel: Function,
-}
-
-impl ScaleReducer {
-    /// Loads `reduce_scales_f32` in `device`'s primary context.
-    pub(crate) fn new(device: DeviceId) -> Result<Self> {
-        let handle = Device::new(device)?;
-        let library = Library::load(&handle, REDUCE_SCALES_PTX)?;
-        let kernel = library.kernel("reduce_scales_f32")?;
-        Ok(Self { kernel })
-    }
-
-    /// Reduces `count` per-step `(page_index | optional SCALE_REPLACE_FLAG, scale)` entries from
-    /// `step_indices` (`[>= count]` U32) and `step_scales` (`[>= count]` F32) into
-    /// `pool_scales_rw` (`[pool_pages]` F32 in `table_rw`) on `stream`, skipping any index
-    /// `< immut_bound` or `>= pool_pages`, and ignoring `0`, negative, Inf, and NaN values.
-    ///
-    /// Enforces `LaunchConfig::pdl = false` so writes into `table_rw` never PDL-overlap with reads
-    /// from `table_ro`. Returns [`Issued`] holding all three leases past the launch.
-    pub(crate) fn reduce(
-        &self,
-        pool_scales_rw: &WriteLease,
-        (step_indices, step_scales): (&Lease, &Lease),
-        (count, immut_bound, pool_pages): (u32, u32, u32),
-        stream: &Stream,
-    ) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
-        if count == 0 {
-            return Ok(issued);
-        }
-        if pool_pages >= SCALE_REPLACE_FLAG {
-            return Err(Error::Invalid(format!(
-                "compact pool_pages {pool_pages} overlaps SCALE_REPLACE_FLAG"
-            )));
-        }
-        let needed_bytes = u64::from(count) * 4;
-        if step_indices.bytes() < needed_bytes || step_scales.bytes() < needed_bytes {
-            return Err(Error::Invalid(format!(
-                "step scale buffers ({} B indices, {} B scales) are smaller than {count} entries",
-                step_indices.bytes(),
-                step_scales.bytes()
-            )));
-        }
-        if pool_scales_rw.bytes() < u64::from(pool_pages) * 4 {
-            return Err(Error::Invalid(format!(
-                "pool_scales_rw ({} B) is smaller than {pool_pages} f32 entries",
-                pool_scales_rw.bytes()
-            )));
-        }
-
-        let threads = 256_u32;
-        let grid = count.div_ceil(threads);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "base micro-kernel reduce_scales_f32 writes pool_scales via table_rw WriteLease"
-        )]
-        // SAFETY: address stays exclusively inside `reduce_scales_f32` launch params and never
-        // enters `ops::Tensor` or `Handles<ObjectEntry>`.
-        let mut dst = unsafe { pool_scales_rw.launch_address() };
-        let mut idx_ptr = step_indices.address();
-        let mut val_ptr = step_scales.address();
-        let mut n = count;
-        let mut min_mut = immut_bound;
-        let mut max_pages = pool_pages;
-        let mut params: [*mut c_void; 6] = [
-            std::ptr::from_mut(&mut dst).cast(),
-            std::ptr::from_mut(&mut idx_ptr).cast(),
-            std::ptr::from_mut(&mut val_ptr).cast(),
-            std::ptr::from_mut(&mut n).cast(),
-            std::ptr::from_mut(&mut min_mut).cast(),
-            std::ptr::from_mut(&mut max_pages).cast(),
-        ];
-
-        // Unconditionally `pdl: false` to forbid cross-alias `rw -> ro` PDL overlap.
-        let mut config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
-        config.pdl = false;
-
-        issued.hold_write(pool_scales_rw.clone());
-        issued.hold(step_indices.clone());
-        issued.hold(step_scales.clone());
-
-        // SAFETY: `params` matches `reduce_scales_f32(u64, u64, u64, u32, u32, u32)`, bounds are
-        // validated above and inside the kernel, and `issued` holds all three leases past the
-        // launch on `stream`.
-        unsafe { self.kernel.launch_ex(stream, &config, &mut params) }?;
-        Ok(issued)
-    }
-}
-
-/// Per-step mutable scratch holding compact `(page_index, proposed_scale)` outputs before
-/// [`ScaleReducer::reduce`] folds them into `table_rw`.
-pub struct StepScales {
-    indices: Arc<Storage>,
-    scales: Arc<Storage>,
-    capacity: u32,
-}
-
-impl StepScales {
-    /// Allocates device scratch for up to `capacity` per-step scale updates.
-    pub fn new(device: DeviceId, capacity: u32) -> Result<Self> {
-        let cap = capacity.max(1);
-        let bytes = (cap as usize) * 4;
-        Ok(Self {
-            indices: Storage::linear(device, bytes)?,
-            scales: Storage::linear(device, bytes)?,
-            capacity: cap,
-        })
-    }
-
-    pub fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
-    pub fn indices_lease(&self) -> Lease {
-        self.indices.lease()
-    }
-
-    pub fn scales_lease(&self) -> Lease {
-        self.scales.lease()
-    }
-
-    /// Kernel-facing `[count]` U32 page-index scratch tensor.
-    pub fn indices_tensor(&self, count: usize) -> Result<Tensor> {
-        // SAFETY: `StepScales` owns `self.indices` and its tensor holds its lease.
-        unsafe { self.indices.external(0, &[count], DType::U32) }
-    }
-
-    /// Kernel-facing `[count]` F32 proposed-scale scratch tensor.
-    pub fn scales_tensor(&self, count: usize) -> Result<Tensor> {
-        // SAFETY: `StepScales` owns `self.scales` and its tensor holds its lease.
-        unsafe { self.scales.external(0, &[count], DType::F32) }
-    }
-}
-
-/// Backing storage of one per-page array (`written` U8 or one E4M3 `scales` F32 array) under
-/// [`PerPageStrategy::HighVirtualAligned`].
+/// Backing storage of one per-page array (`written` U8 or one E4M3 `scales` F32 array).
 ///
 /// Layout inside `mapping`:
 /// - When `immut_pages > 0` and `immut_mapped_bytes < mutable_index_base * elem_bytes`:
@@ -371,15 +156,14 @@ struct SplitPerPageArray {
 impl SplitPerPageArray {
     fn open(
         device: DeviceId,
-        immut_pages: usize,
-        mutable_index_base: usize,
-        virtual_indices: usize,
+        layout: PerPageLayout,
         elem_bytes: usize,
         fill_word: u32,
         stream: &Stream,
     ) -> Result<Self> {
         let g = DualMapping::granularity(device)?;
-        let immut_va_bytes = mutable_index_base
+        let immut_va_bytes = layout
+            .mutable_index_base
             .checked_mul(elem_bytes)
             .ok_or_else(|| Error::Invalid("immutable per-page byte span overflows".into()))?;
         if immut_va_bytes > 0 && !immut_va_bytes.is_multiple_of(g) {
@@ -388,8 +172,9 @@ impl SplitPerPageArray {
                  granularity"
             )));
         }
-        let immut_mapped_bytes = if immut_pages > 0 {
-            immut_pages
+        let immut_mapped_bytes = if layout.immut_pages > 0 {
+            layout
+                .immut_pages
                 .checked_mul(elem_bytes)
                 .ok_or_else(|| Error::Invalid("immutable mapped byte length overflows".into()))?
                 .next_multiple_of(g)
@@ -402,25 +187,27 @@ impl SplitPerPageArray {
             )));
         }
         let gap_bytes = immut_va_bytes - immut_mapped_bytes;
-        let mut_indices = virtual_indices.saturating_sub(mutable_index_base);
+        let mut_indices = layout
+            .virtual_indices
+            .saturating_sub(layout.mutable_index_base);
         let mut_bytes = mut_indices
             .saturating_mul(elem_bytes)
             .max(elem_bytes)
             .next_multiple_of(g);
 
-        let mut layout = Vec::with_capacity(5);
-        layout.push((g, SegmentKind::Guard));
+        let mut segments = Vec::with_capacity(5);
+        segments.push((g, SegmentKind::Guard));
         if immut_mapped_bytes > 0 {
-            layout.push((immut_mapped_bytes, SegmentKind::DualReadOnly));
+            segments.push((immut_mapped_bytes, SegmentKind::DualReadOnly));
             if gap_bytes > 0 {
-                layout.push((gap_bytes, SegmentKind::Guard));
+                segments.push((gap_bytes, SegmentKind::Guard));
             }
         }
-        let mut_segment = layout.len();
-        layout.push((mut_bytes, SegmentKind::ReadWrite));
-        layout.push((g, SegmentKind::Guard));
+        let mut_segment = segments.len();
+        segments.push((mut_bytes, SegmentKind::ReadWrite));
+        segments.push((g, SegmentKind::Guard));
 
-        let mut mapping = DualMapping::reserve(device, &layout, &[])?;
+        let mut mapping = DualMapping::reserve(device, &segments, &[])?;
         if immut_mapped_bytes > 0 {
             mapping.create_segment_local(1)?;
         }
@@ -458,9 +245,9 @@ impl SplitPerPageArray {
             mapping,
             base_offset,
             immut_mapped_indices: immut_mapped_bytes / elem_bytes,
-            mutable_index_base,
+            mutable_index_base: layout.mutable_index_base,
             elem_bytes,
-            indices: virtual_indices,
+            indices: layout.virtual_indices,
             mut_segment,
         })
     }
@@ -574,10 +361,9 @@ impl SplitPerPageArray {
         Ok(issued)
     }
 
-    /// Copies one entry from page `source` to page `target`, handling any combination of
-    /// immutable/mutable source and destination (`WriteLease` used whenever `target` lies inside
-    /// the hardware-RO immutable prefix).
-    fn copy_entry(&self, batch: &mut CopyBatch, target: u64, source: u64) -> Result<()> {
+    /// Resolves source and destination leases for copying one entry `source -> target`, returning
+    /// [`EntryDst::Write`] whenever `target` lies inside the hardware-RO immutable prefix.
+    fn resolve_copy(&self, target: u64, source: u64) -> Result<(EntryDst, Lease)> {
         let immut = self.immut_mapped_indices as u64;
         let mut_base = self.mutable_index_base as u64;
         let limit = self.indices as u64;
@@ -587,7 +373,8 @@ impl SplitPerPageArray {
             || (target >= immut && target < mut_base)
         {
             return Err(Error::Invalid(format!(
-                "per-page copy {source} -> {target} addresses unmapped index (immut < {immut}, mut >= {mut_base}, limit {limit})"
+                "per-page copy {source} -> {target} addresses unmapped index \
+                 (immut < {immut}, mut >= {mut_base}, limit {limit})"
             )));
         }
 
@@ -596,322 +383,42 @@ impl SplitPerPageArray {
             .mapping
             .kernel_lease()
             .slice(self.base_offset as u64 + source * width, width)?;
-        if target < immut {
-            let dst_write = self
-                .mapping
-                .segment_write_lease(1)?
-                .slice(target * width, width)?;
-            batch.push_write(dst_write, src_lease)?;
+        let dst = if target < immut {
+            EntryDst::Write(
+                self.mapping
+                    .segment_write_lease(1)?
+                    .slice(target * width, width)?,
+            )
         } else {
-            let dst_lease = self
-                .mapping
-                .segment_ro_lease(self.mut_segment)?
-                .slice((target - mut_base) * width, width)?;
-            batch.push(dst_lease, src_lease)?;
-        }
-        Ok(())
+            EntryDst::Lease(
+                self.mapping
+                    .segment_ro_lease(self.mut_segment)?
+                    .slice((target - mut_base) * width, width)?,
+            )
+        };
+        Ok((dst, src_lease))
     }
 
-    fn copy_entry_sm(&self, batch: &mut SmCopyBatch, target: u64, source: u64) -> Result<()> {
-        let immut = self.immut_mapped_indices as u64;
-        let mut_base = self.mutable_index_base as u64;
-        let limit = self.indices as u64;
-        if source >= limit
-            || target >= limit
-            || (source >= immut && source < mut_base)
-            || (target >= immut && target < mut_base)
-        {
-            return Err(Error::Invalid(format!(
-                "per-page SM copy {source} -> {target} addresses unmapped index (immut < {immut}, mut >= {mut_base}, limit {limit})"
-            )));
-        }
-
-        let width = self.elem_bytes as u64;
-        let src_lease = self
-            .mapping
-            .kernel_lease()
-            .slice(self.base_offset as u64 + source * width, width)?;
-        if target < immut {
-            let dst_write = self
-                .mapping
-                .segment_write_lease(1)?
-                .slice(target * width, width)?;
-            batch.push_write(dst_write, src_lease)?;
-        } else {
-            let dst_lease = self
-                .mapping
-                .segment_ro_lease(self.mut_segment)?
-                .slice((target - mut_base) * width, width)?;
-            batch.push(dst_lease, src_lease)?;
-        }
-        Ok(())
-    }
-}
-
-/// Hardware-RO `DualMapping` (`table_ro` / `table_rw`) holding compact `written` flags and per-part
-/// global `pool_scales` for one appended class under [`PerPageStrategy::Compact`].
-///
-/// Layout inside `mapping`: `[Guard(g), DualReadOnly(mapped_bytes), Guard(g)]`.
-/// Kernels see only `segment_ro_lease(1)` (`table_ro`, hardware `ReadOnly`, lent `Access::Read`).
-/// Only the base writes `segment_write_lease(1)` (`table_rw`) at publish/reset and via
-/// [`ScaleReducer`] (`reduce_scales.ptx`, `pdl = false`).
-struct CompactPerPageArray {
-    device: DeviceId,
-    mapping: Arc<DualMapping>,
-    total_indices: usize,
-    immutable_bound: usize,
-    /// Byte offset of each part's `[total_indices]` F32 `pool_scales` inside segment 1 (`None` for
-    /// non-E4M3 parts). `written` (`[total_indices]` U8) always begins at byte offset `0`.
-    scale_offsets: Vec<Option<usize>>,
-}
-
-impl CompactPerPageArray {
-    fn open(
-        device: DeviceId,
-        total_indices: usize,
-        immutable_bound: usize,
-        scaled_parts: &[bool],
-        stream: &Stream,
-    ) -> Result<Self> {
-        let g = DualMapping::granularity(device)?;
-        let written_bytes = total_indices.max(1);
-        let mut cursor = written_bytes.next_multiple_of(ARRAY_ALIGN);
-        let scales_bytes = total_indices
-            .checked_mul(4)
-            .ok_or_else(|| Error::Invalid("compact pool_scales byte length overflows".into()))?;
-        let mut scale_offsets = Vec::with_capacity(scaled_parts.len());
-        for &scaled in scaled_parts {
-            if scaled {
-                scale_offsets.push(Some(cursor));
-                cursor = cursor
-                    .checked_add(scales_bytes.max(4).next_multiple_of(ARRAY_ALIGN))
-                    .ok_or_else(|| Error::Invalid("compact per-page layout overflows".into()))?;
-            } else {
-                scale_offsets.push(None);
-            }
-        }
-        let mapped_bytes = cursor.max(ARRAY_ALIGN).next_multiple_of(g);
-
-        let mut mapping = DualMapping::reserve(
-            device,
-            &[
-                (g, SegmentKind::Guard),
-                (mapped_bytes, SegmentKind::DualReadOnly),
-                (g, SegmentKind::Guard),
-            ],
-            &[],
-        )?;
-        mapping.create_segment_local(1)?;
-        let mapping = Arc::new(mapping);
-
-        // Initialize written = 0 and every pool_scales = UNIT_SCALE via base-private WriteLease.
-        let rw = mapping.segment_write_lease(1)?;
-        let mut issued = Issued::new(stream);
-        if total_indices > 0 {
-            issued.join(platform::write_fill_u8(
-                &rw.slice(0, total_indices as u64)?,
-                0,
-                stream,
-            )?)?;
-            for offset in scale_offsets.iter().flatten().copied() {
-                issued.join(platform::write_fill_u32(
-                    &rw.slice(offset as u64, scales_bytes as u64)?,
-                    UNIT_SCALE,
-                    stream,
-                )?)?;
-            }
-        }
-        drop(issued);
-
-        Ok(Self {
-            device,
-            mapping,
-            total_indices,
-            immutable_bound,
-            scale_offsets,
-        })
-    }
-
-    /// Exact mapped physical bytes backing this compact array (zero estimation).
-    fn mapped_bytes(&self) -> usize {
-        self.mapping.mapped_bytes()
-    }
-
-    /// Kernel-facing hardware-RO `(written, pool_scales)` tensors (`table_ro`).
-    fn tensors(&self) -> Result<(Tensor, Vec<Option<Tensor>>)> {
-        let ro = self.mapping.segment_ro_lease(1)?;
-        let dev = ops::cuda(self.device.0 as usize);
-        let written_slice = ro.slice(0, self.total_indices as u64)?;
-        // SAFETY: `written_slice` is a hardware-RO slice over `mapping` segment 1.
-        let written =
-            unsafe { ops::external(&written_slice, &[self.total_indices], DType::U8, &dev) }?;
-
-        let scales_bytes = (self.total_indices * 4) as u64;
-        let scales = self
-            .scale_offsets
-            .iter()
-            .map(|offset| match offset {
-                Some(off) => {
-                    let slice = ro.slice(*off as u64, scales_bytes)?;
-                    // SAFETY: `slice` is a hardware-RO slice over `mapping` segment 1.
-                    Ok(Some(unsafe {
-                        ops::external(&slice, &[self.total_indices], DType::F32, &dev)
-                    }?))
-                }
-                None => Ok(None),
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok((written, scales))
-    }
-
-    /// Resets `[first, first + count)` via base-private `table_rw` (`written = 0`, `scales = 1.0`).
-    fn reset_run(&self, first: usize, count: usize, stream: &Stream) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
-        if count == 0 {
-            return Ok(issued);
-        }
-        let end = first
-            .checked_add(count)
-            .ok_or_else(|| Error::Invalid("compact per-page reset overflows".into()))?;
-        if end > self.total_indices {
-            return Err(Error::Invalid(format!(
-                "compact per-page reset [{first}, {end}) exceeds {} indices",
-                self.total_indices
-            )));
-        }
-        let rw = self.mapping.segment_write_lease(1)?;
-        issued.join(platform::write_fill_u8(
-            &rw.slice(first as u64, count as u64)?,
-            0,
-            stream,
-        )?)?;
-        for offset in self.scale_offsets.iter().flatten().copied() {
-            let at = offset as u64 + (first * 4) as u64;
-            issued.join(platform::write_fill_u32(
-                &rw.slice(at, (count * 4) as u64)?,
-                UNIT_SCALE,
-                stream,
-            )?)?;
-        }
-        Ok(issued)
-    }
-
-    /// Marks `[first, first + count)` written (`1u8`) via base-private `table_rw` (maintained at
-    /// publish).
-    fn mark_written(&self, first: usize, count: usize, stream: &Stream) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
-        if count == 0 {
-            return Ok(issued);
-        }
-        let end = first
-            .checked_add(count)
-            .ok_or_else(|| Error::Invalid("compact mark_written range overflows".into()))?;
-        if end > self.total_indices {
-            return Err(Error::Invalid(format!(
-                "compact mark_written [{first}, {end}) exceeds {} indices",
-                self.total_indices
-            )));
-        }
-        let rw = self.mapping.segment_write_lease(1)?;
-        issued.join(platform::write_fill_u8(
-            &rw.slice(first as u64, count as u64)?,
-            1,
-            stream,
-        )?)?;
-        Ok(issued)
-    }
-
-    /// Copies compact `written` and `pool_scales` entries from `source` (`table_ro`) to `target`
-    /// (`table_rw`) via `CopyBatch::push_write`.
     fn copy_entry(&self, batch: &mut CopyBatch, target: u64, source: u64) -> Result<()> {
-        let limit = self.total_indices as u64;
-        if source >= limit || target >= limit {
-            return Err(Error::Invalid(format!(
-                "compact per-page copy {source} -> {target} exceeds {limit} indices"
-            )));
-        }
-        let ro = self.mapping.segment_ro_lease(1)?;
-        let rw = self.mapping.segment_write_lease(1)?;
-        batch.push_write(rw.slice(target, 1)?, ro.slice(source, 1)?)?;
-        for offset in self.scale_offsets.iter().flatten().copied() {
-            let base = offset as u64;
-            batch.push_write(
-                rw.slice(base + target * 4, 4)?,
-                ro.slice(base + source * 4, 4)?,
-            )?;
+        let (dst, src) = self.resolve_copy(target, source)?;
+        match dst {
+            EntryDst::Write(write) => batch.push_write(write, src)?,
+            EntryDst::Lease(lease) => batch.push(lease, src)?,
         }
         Ok(())
     }
 
     fn copy_entry_sm(&self, batch: &mut SmCopyBatch, target: u64, source: u64) -> Result<()> {
-        let limit = self.total_indices as u64;
-        if source >= limit || target >= limit {
-            return Err(Error::Invalid(format!(
-                "compact per-page SM copy {source} -> {target} exceeds {limit} indices"
-            )));
-        }
-        let ro = self.mapping.segment_ro_lease(1)?;
-        let rw = self.mapping.segment_write_lease(1)?;
-        batch.push_write(rw.slice(target, 1)?, ro.slice(source, 1)?)?;
-        for offset in self.scale_offsets.iter().flatten().copied() {
-            let base = offset as u64;
-            batch.push_write(
-                rw.slice(base + target * 4, 4)?,
-                ro.slice(base + source * 4, 4)?,
-            )?;
+        let (dst, src) = self.resolve_copy(target, source)?;
+        match dst {
+            EntryDst::Write(write) => batch.push_write(write, src)?,
+            EntryDst::Lease(lease) => batch.push(lease, src)?,
         }
         Ok(())
     }
-
-    /// Reduces per-step `step_scales` for `part` into global `pool_scales` in `table_rw` via
-    /// [`ScaleReducer`] (`reduce_scales.ptx`, `pdl = false`), skipping immutable pages
-    /// (`< immutable_bound`) and out-of-bounds/non-finite entries.
-    fn reduce_scales(
-        &self,
-        part: usize,
-        reducer: &ScaleReducer,
-        step_indices: &Lease,
-        step_scales: &Lease,
-        count: u32,
-        stream: &Stream,
-    ) -> Result<Issued> {
-        let offset = self
-            .scale_offsets
-            .get(part)
-            .copied()
-            .flatten()
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "part {part} has no E4M3 pool_scales in compact per-page storage"
-                ))
-            })?;
-        let pool_pages = u32::try_from(self.total_indices)
-            .map_err(|_| Error::Invalid("compact pool_pages exceeds u32".into()))?;
-        let immut_bound = u32::try_from(self.immutable_bound)
-            .map_err(|_| Error::Invalid("compact immutable_bound exceeds u32".into()))?;
-        let rw = self
-            .mapping
-            .segment_write_lease(1)?
-            .slice(offset as u64, (self.total_indices * 4) as u64)?;
-        reducer.reduce(
-            &rw,
-            (step_indices, step_scales),
-            (count, immut_bound, pool_pages),
-            stream,
-        )
-    }
-
-    /// Returns the base-private `table_ro` lease for testing fault isolation.
-    #[cfg(test)]
-    fn ro_lease(&self) -> Result<Lease> {
-        Ok(self.mapping.segment_ro_lease(1)?)
-    }
 }
 
-/// What an arena on a device takes its per-page state with: its device and the peers that address
-/// it, the epoch that keys its region's memory (`None` for storage the rank's own epoch keys), the
-/// rank's storage owner, and the stream the state is initialized on.
+/// Device and Storage Server ownership parameters when opening shared per-page metadata.
 pub(crate) struct Taken<'a> {
     pub(crate) device: DeviceId,
     pub(crate) peers: &'a [DeviceId],
@@ -933,19 +440,17 @@ enum PerPageBacking {
         written: Arc<Storage>,
         scales: Vec<Option<Arc<Storage>>>,
     },
-    /// Preferred 2 MiB-aligned split `[DualReadOnly(immut) | (Guard) | ReadWrite(mut)]`.
+    /// 2 MiB-aligned split `[DualReadOnly(immut) | (Guard) | ReadWrite(mut)]`.
     Split {
         written: SplitPerPageArray,
         scales: Vec<Option<SplitPerPageArray>>,
     },
-    /// Automatic fallback: compact hardware-RO `DualMapping` (`table_ro` / `table_rw`).
-    Compact(CompactPerPageArray),
 }
 
 /// One appended class's per-page state (`written` flags and per-part E4M3 `scales`).
 pub(crate) struct PerPage {
     pub(crate) class: u8,
-    pub(crate) strategy: PerPageStrategy,
+    pub(crate) layout: PerPageLayout,
     pub(crate) align: u64,
     /// The key each scale plane is retained under at the Storage Server and its GPU, in the
     /// parts' order; `None` for a part of no scales or a plane local to the process.
@@ -955,88 +460,47 @@ pub(crate) struct PerPage {
 }
 
 impl PerPage {
-    /// Creates per-page state for appended class `class` over `immut_pages` immutable pages and
-    /// `mut_pages` mutable pages, automatically choosing [`PerPageStrategy::HighVirtualAligned`]
-    /// or [`PerPageStrategy::Compact`].
+    /// Creates 2 MiB VMM-aligned per-page state for appended class `class` over `immut_pages`
+    /// immutable pages and `mut_pages` mutable pages.
     pub(crate) fn new(
         class: u8,
         appended: &Appended,
         positions: u32,
         (immut_pages, mut_pages): (usize, usize),
-        caps: KernelPageIndexCaps,
         device: Option<(DeviceId, &Stream)>,
     ) -> Result<Self> {
         let granularity = match device {
             Some((dev, _)) => DualMapping::granularity(dev)?,
             None => MAX_ALIGN as usize,
         };
-        let strategy = select_per_page_strategy(
+        let layout = PerPageLayout::new(
             immut_pages,
             mut_pages,
             appended.align,
             positions,
             granularity,
-            caps,
-        );
+        )?;
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
-        let backing = match (strategy, device) {
-            (
-                PerPageStrategy::HighVirtualAligned {
-                    immut_pages,
-                    mutable_index_base,
-                    virtual_indices,
-                },
-                Some((dev, stream)),
-            ) => {
-                let written = SplitPerPageArray::open(
-                    dev,
-                    immut_pages,
-                    mutable_index_base,
-                    virtual_indices,
-                    1,
-                    0,
-                    stream,
-                )?;
+        let backing = match device {
+            Some((dev, stream)) => {
+                let written = SplitPerPageArray::open(dev, layout, 1, 0, stream)?;
                 let scales = scaled_parts
                     .iter()
                     .map(|&scaled| {
                         scaled
-                            .then(|| {
-                                SplitPerPageArray::open(
-                                    dev,
-                                    immut_pages,
-                                    mutable_index_base,
-                                    virtual_indices,
-                                    4,
-                                    UNIT_SCALE,
-                                    stream,
-                                )
-                            })
+                            .then(|| SplitPerPageArray::open(dev, layout, 4, UNIT_SCALE, stream))
                             .transpose()
                     })
                     .collect::<Result<Vec<_>>>()?;
                 PerPageBacking::Split { written, scales }
             }
-            (
-                PerPageStrategy::Compact {
-                    total_indices,
-                    immutable_bound,
-                },
-                Some((dev, stream)),
-            ) => PerPageBacking::Compact(CompactPerPageArray::open(
-                dev,
-                total_indices,
-                immutable_bound,
-                &scaled_parts,
-                stream,
-            )?),
-            (_, None) => PerPageBacking::Meta,
+            None => PerPageBacking::Meta,
         };
 
         Ok(Self {
             class,
-            strategy,
+            layout,
             align: appended.align,
             scale_keys: vec![None; appended.parts.len()],
             scaled_parts,
@@ -1053,7 +517,6 @@ impl PerPage {
         appended: &Appended,
         positions: u32,
         indices: usize,
-        caps: KernelPageIndexCaps,
         taken: &Taken<'_>,
     ) -> Result<Self> {
         let probe_name = format!("{ARENA}.written/{class}");
@@ -1070,14 +533,12 @@ impl PerPage {
                 appended,
                 positions,
                 (0, indices),
-                caps,
                 Some((taken.device, taken.stream)),
             );
         }
 
         let granularity = DualMapping::granularity(taken.device)?;
-        let strategy =
-            select_per_page_strategy(0, indices, appended.align, positions, granularity, caps);
+        let layout = PerPageLayout::new(0, indices, appended.align, positions, granularity)?;
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
         // The fills span each storage's `indices` entries; the caller drains the stream before a
@@ -1123,7 +584,7 @@ impl PerPage {
 
         Ok(Self {
             class,
-            strategy,
+            layout,
             align: appended.align,
             scale_keys,
             scaled_parts,
@@ -1137,19 +598,11 @@ impl PerPage {
     }
 
     pub(crate) fn indices(&self) -> usize {
-        self.strategy.indices()
+        self.layout.indices()
     }
 
-    pub(crate) fn strategy(&self) -> PerPageStrategy {
-        self.strategy
-    }
-
-    pub(crate) fn is_compact(&self) -> bool {
-        self.strategy.is_compact()
-    }
-
-    pub(crate) fn has_scaled_parts(&self) -> bool {
-        self.scaled_parts.iter().any(|&scaled| scaled)
+    pub(crate) fn layout(&self) -> PerPageLayout {
+        self.layout
     }
 
     /// Exact physical bytes mapped for this class's per-page metadata (zero estimation).
@@ -1167,16 +620,11 @@ impl PerPage {
                         .map(SplitPerPageArray::mapped_bytes)
                         .sum::<usize>()
             }
-            PerPageBacking::Compact(compact) => compact.mapped_bytes(),
         }
     }
 
-    /// Kernel-facing `(written, scales)` tensors.
-    ///
-    /// - Under [`PerPageStrategy::HighVirtualAligned`]: `[0, immut_pages)` is hardware RO,
-    ///   `[mutable_index_base, virtual_indices)` is hardware RW.
-    /// - Under [`PerPageStrategy::Compact`]: whole `written` and `pool_scales` live in hardware RO
-    ///   `table_ro` and are lent `Access::Read`.
+    /// Kernel-facing `(written, scales)` tensors: `[0, immut_pages)` is hardware RO,
+    /// `[mutable_index_base, virtual_indices)` is hardware RW.
     pub(crate) fn tensors(&self) -> Result<(Tensor, Vec<Option<Tensor>>)> {
         match &self.backing {
             PerPageBacking::Meta => {
@@ -1233,12 +681,11 @@ impl PerPage {
                     .collect::<Result<Vec<_>>>()?;
                 Ok((written, scales))
             }
-            PerPageBacking::Compact(compact) => compact.tensors(),
         }
     }
 
-    /// Resets `[first, first + count)` (`written = 0`, `scales = 1.0f32`), routing immutable or
-    /// compact ranges through base-private [`WriteLease`].
+    /// Resets `[first, first + count)` (`written = 0`, `scales = 1.0f32`), routing immutable
+    /// ranges through base-private [`WriteLease`].
     pub(crate) fn reset_run(&self, first: usize, count: usize, stream: &Stream) -> Result<Issued> {
         match &self.backing {
             PerPageBacking::Meta => Ok(Issued::new(stream)),
@@ -1264,7 +711,6 @@ impl PerPage {
                 }
                 Ok(issued)
             }
-            PerPageBacking::Compact(compact) => compact.reset_run(first, count, stream),
         }
     }
 
@@ -1280,12 +726,11 @@ impl PerPage {
                 }
                 Ok(issued)
             }
-            PerPageBacking::Compact(compact) => compact.reset_run(0, compact.total_indices, stream),
         }
     }
 
-    /// Marks `[first, first + count)` written (`1u8`) via base-private [`WriteLease`] (used by
-    /// base publish paths in both `HighVirtualAligned` immutable prefix and `Compact` mode).
+    /// Marks `[first, first + count)` written (`1u8`) via base-private [`WriteLease`] for
+    /// immutable pages or RW [`Lease`] for mutable pages.
     pub(crate) fn mark_written(
         &self,
         first: usize,
@@ -1302,7 +747,6 @@ impl PerPage {
                 Ok(platform::fill_u8(&flags, 1, stream)?)
             }
             PerPageBacking::Split { written, .. } => written.fill_run(first, count, 1, stream),
-            PerPageBacking::Compact(compact) => compact.mark_written(first, count, stream),
         }
     }
 
@@ -1332,13 +776,12 @@ impl PerPage {
                 }
                 Ok(())
             }
-            PerPageBacking::Compact(compact) => compact.copy_entry(batch, target, source),
         }
     }
 
     /// Pushes per-page metadata copies (`source` -> `target`) onto a shared [`SmCopyBatch`] so
-    /// `Publisher` and `"trial"` evacuation carry `written` flags and FP8 `scales` in the same
-    /// batched SM copy launch (`pdl = false`).
+    /// `Publisher` carries `written` flags and FP8 `scales` in the same batched SM copy launch
+    /// (`pdl = false`).
     pub(crate) fn push_sm_move(
         &self,
         batch: &mut SmCopyBatch,
@@ -1369,124 +812,49 @@ impl PerPage {
                 }
                 Ok(())
             }
-            PerPageBacking::Compact(compact) => compact.copy_entry_sm(batch, target, source),
-        }
-    }
-
-    /// Reduces per-step E4M3 scales into global `pool_scales` (`table_rw`) in `Compact` mode.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] if called on a non-compact or non-device `PerPage`, or if `part`
-    /// is not E4M3-scaled.
-    pub(crate) fn reduce_compact_scales(
-        &self,
-        part: usize,
-        reducer: &ScaleReducer,
-        step_indices: &Lease,
-        step_scales: &Lease,
-        count: u32,
-        stream: &Stream,
-    ) -> Result<Issued> {
-        let PerPageBacking::Compact(compact) = &self.backing else {
-            return Err(Error::Invalid(
-                "reduce_compact_scales applies only to device Compact per-page storage".into(),
-            ));
-        };
-        compact.reduce_scales(part, reducer, step_indices, step_scales, count, stream)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn compact_ro_lease(&self) -> Option<Lease> {
-        match &self.backing {
-            PerPageBacking::Compact(compact) => compact.ro_lease().ok(),
-            _ => None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+
+    use platform::{Device, LaunchConfig, Library};
+
     use super::*;
 
     #[test]
-    fn selector_prefers_high_virtual_aligned_when_kernels_and_bounds_allow() {
+    fn layout_aligns_mutable_base_to_vmm_granularity_and_validates_bounds() {
         let g = 2 << 20;
-        let caps = KernelPageIndexCaps::builtin_default();
 
-        // Single mutable arena (immut_pages == 0): mutable_index_base == 0, no inflation.
+        // Single mutable arena (`immut_pages == 0`): `mutable_index_base == 0`, no inflation.
         assert_eq!(
-            select_per_page_strategy(0, 8192, 65536, 64, g, caps),
-            PerPageStrategy::HighVirtualAligned {
+            PerPageLayout::new(0, 8192, 65536, 64, g).unwrap(),
+            PerPageLayout {
                 immut_pages: 0,
                 mutable_index_base: 0,
                 virtual_indices: 8192,
             }
         );
 
-        // Dual arena (Qwen3.6 scale: 120,000 immut pages + 20,000 mut pages, page=64, align=64K):
-        // aligns immutable/mutable boundary to 2 MiB (`2_097_152`), virtual slots = 2,117,152 * 64
-        // = 135,497,728 << i32::MAX -> prefers HighVirtualAligned.
+        // Dual arena (120,000 immut + 20,000 mut, page=64, align=64K): aligns immutable/mutable
+        // boundary to 2 MiB (`2_097_152`), virtual slots = 2,117,152 * 64 << i32::MAX.
+        let layout = PerPageLayout::new(120_000, 20_000, 65536, 64, g).unwrap();
         assert_eq!(
-            select_per_page_strategy(120_000, 20_000, 65536, 64, g, caps),
-            PerPageStrategy::HighVirtualAligned {
+            layout,
+            PerPageLayout {
                 immut_pages: 120_000,
                 mutable_index_base: g,
                 virtual_indices: g + 20_000,
             }
         );
-    }
+        assert_eq!(layout.indices(), g + 20_000);
+        assert_eq!(layout.mutable_base(), g);
 
-    #[test]
-    fn selector_auto_falls_back_to_compact_when_kernel_caps_or_bounds_forbid() {
-        let g = 2 << 20;
-        let caps = KernelPageIndexCaps::builtin_default();
-
-        // Non-64-bit page-index kernel -> auto-fallback to Compact.
-        let unsafe_idx = KernelPageIndexCaps {
-            index_64bit_safe: false,
-            ..caps
-        };
-        assert_eq!(
-            select_per_page_strategy(4096, 1024, 65536, 64, g, unsafe_idx),
-            PerPageStrategy::Compact {
-                total_indices: 5120,
-                immutable_bound: 4096,
-            }
-        );
-
-        // Kernel sizing scratch by virtual blocks.shape[0] -> auto-fallback to Compact.
-        let scratch_dep = KernelPageIndexCaps {
-            scratch_independent_of_blocks_dim0: false,
-            ..caps
-        };
-        assert_eq!(
-            select_per_page_strategy(4096, 1024, 65536, 64, g, scratch_dep),
-            PerPageStrategy::Compact {
-                total_indices: 5120,
-                immutable_bound: 4096,
-            }
-        );
-
-        // Virtual slots exceeding max_virtual_slots (e.g. positions = 2048 so 2M * 2048 > i32::MAX)
-        // -> auto-fallback to Compact.
-        assert_eq!(
-            select_per_page_strategy(4096, 1024, 65536, 2048, g, caps),
-            PerPageStrategy::Compact {
-                total_indices: 5120,
-                immutable_bound: 4096,
-            }
-        );
-    }
-
-    #[test]
-    fn reduce_scales_ptx_declares_expected_entry_and_guards() {
-        let ptx = std::str::from_utf8(REDUCE_SCALES_PTX).expect("valid UTF-8 PTX");
-        assert!(ptx.contains(".visible .entry reduce_scales_f32("));
-        assert!(ptx.contains("param_immut_bound"));
-        assert!(ptx.contains("param_pool_pages"));
-        assert!(ptx.contains("atom.global.max.u32"));
-        assert!(ptx.contains("st.global.u32"));
+        // Zero granularity or slot overflow beyond i32::MAX fails cleanly.
+        assert!(PerPageLayout::new(1, 1, 65536, 64, 0).is_err());
+        assert!(PerPageLayout::new(4096, 1024, 65536, 2048, g).is_err());
     }
 
     const WRITE_PTX: &[u8] = b"\
@@ -1618,7 +986,6 @@ mod tests {
                 &appended,
                 layout.positions,
                 (1024, 512),
-                KernelPageIndexCaps::builtin_default(),
                 Some((device, &stream)),
             )
             .unwrap();
@@ -1635,8 +1002,6 @@ mod tests {
                         .expect_err("kernel write to immutable scales must fault")
                 }
                 "write_scales_guard_gap" => {
-                    // For 1024 immut pages, scales maps 1 * g bytes (= g/4 indices) and places a
-                    // GuardHole between index g/4 and mutable_index_base (= g).
                     let gap_index = (g / 4 + 16) as u64;
                     launch_write_u32(device, &stream, s_addr + gap_index * 4, 2.0_f32.to_bits())
                         .expect_err("kernel write to scales guard gap must fault")
@@ -1653,15 +1018,14 @@ mod tests {
             &appended,
             layout.positions,
             (1024, 512),
-            KernelPageIndexCaps::builtin_default(),
             Some((device, &stream)),
         )
         .unwrap();
         stream.synchronize().unwrap();
 
         assert_eq!(
-            state.strategy(),
-            PerPageStrategy::HighVirtualAligned {
+            state.layout(),
+            PerPageLayout {
                 immut_pages: 1024,
                 mutable_index_base: g,
                 virtual_indices: g + 512,
@@ -1746,184 +1110,6 @@ mod tests {
             "write_immut_scales",
             "write_scales_guard_gap",
         ] {
-            run_child(TEST_NAME, MODE_ENV, mode);
-        }
-    }
-
-    #[test]
-    #[ignore = "requires a CUDA device"]
-    fn compact_fallback_enforces_ro_written_and_reduces_step_scales_on_gpu() {
-        const MODE_ENV: &str = "HLSE_PER_PAGE_COMPACT_FAULT_MODE";
-        const TEST_NAME: &str = "memory::pool::per_page::tests::compact_fallback_enforces_ro_written_and_reduces_step_scales_on_gpu";
-        let (layout, appended) = scaled_appended();
-        let device = DeviceId(0);
-        let g = DualMapping::granularity(device).unwrap();
-        let compact_caps = KernelPageIndexCaps {
-            index_64bit_safe: false,
-            ..KernelPageIndexCaps::builtin_default()
-        };
-
-        if let Ok(mode) = std::env::var(MODE_ENV) {
-            let stream = Stream::new(device).unwrap();
-            let state = PerPage::new(
-                0,
-                &appended,
-                layout.positions,
-                (16, 32),
-                compact_caps,
-                Some((device, &stream)),
-            )
-            .unwrap();
-            stream.synchronize().unwrap();
-            let (written, scales) = state.tensors().unwrap();
-            let k_scales = scales[0].as_ref().unwrap();
-            let err = match mode.as_str() {
-                "write_compact_written" => launch_write_u8(
-                    device,
-                    &stream,
-                    ops::operand(&written).unwrap().address() + 20,
-                    1,
-                )
-                .expect_err("kernel write to compact table_ro written must fault"),
-                "write_compact_scales" => launch_write_u32(
-                    device,
-                    &stream,
-                    ops::operand(k_scales).unwrap().address() + 20 * 4,
-                    2.0_f32.to_bits(),
-                )
-                .expect_err("kernel write to compact table_ro pool_scales must fault"),
-                other => panic!("unexpected mode {other}"),
-            };
-            assert_illegal_address(err, &mode);
-            return;
-        }
-
-        let stream = Stream::new(device).unwrap();
-        let state = PerPage::new(
-            0,
-            &appended,
-            layout.positions,
-            (16, 32),
-            compact_caps,
-            Some((device, &stream)),
-        )
-        .unwrap();
-        stream.synchronize().unwrap();
-
-        assert_eq!(
-            state.strategy(),
-            PerPageStrategy::Compact {
-                total_indices: 48,
-                immutable_bound: 16,
-            }
-        );
-        assert!(state.is_compact());
-        assert_eq!(state.mapped_bytes(), g);
-        assert!(state.compact_ro_lease().is_some());
-
-        // Base updates `written` via `table_rw`.
-        drop(state.mark_written(4, 3, &stream).unwrap());
-        stream.synchronize().unwrap();
-        let (written, scales) = state.tensors().unwrap();
-        let w_op = ops::operand(&written).unwrap();
-        let w_lease = w_op.lease().unwrap();
-        let mut flags = [0_u8; 8];
-        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
-        assert_eq!(flags, [0, 0, 0, 0, 1, 1, 1, 0]);
-
-        // Exercise ScaleReducer (`reduce_scales.ptx`) across valid growth, fresh-page replace
-        // `< 1.0f32`, immutable-bound skipping, OOB skipping, and 0/neg/Inf/NaN filtering.
-        let reducer = ScaleReducer::new(device).unwrap();
-        let step = StepScales::new(device, 16).unwrap();
-        let indices: Vec<u32> = vec![
-            5,                       // immutable (< 16) -> ignored
-            5 | SCALE_REPLACE_FLAG,  // immutable with replace -> ignored
-            48,                      // OOB (>= 48) -> ignored
-            NO_PAGE,                 // OOB -> ignored
-            16,                      // zero -> ignored
-            16,                      // negative -> ignored
-            16,                      // +Inf -> ignored
-            16,                      // NaN -> ignored
-            17,                      // mutable grow 2.25
-            17,                      // mutable grow 4.50 (wins max)
-            17,                      // mutable grow 3.00 (loses max)
-            18 | SCALE_REPLACE_FLAG, // fresh page exact store 0.03125 (< 1.0)
-        ];
-        let vals: Vec<f32> = vec![
-            99.0,
-            0.25,
-            50.0,
-            50.0,
-            0.0,
-            -5.0,
-            f32::INFINITY,
-            f32::NAN,
-            2.25,
-            4.50,
-            3.00,
-            0.03125,
-        ];
-        assert_eq!(indices.len(), vals.len());
-        platform::copy_from_host(
-            &step
-                .indices_lease()
-                .slice(0, (indices.len() * 4) as u64)
-                .unwrap(),
-            bytemuck::cast_slice(&indices),
-            &stream,
-        )
-        .unwrap()
-        .wait()
-        .unwrap();
-        platform::copy_from_host(
-            &step
-                .scales_lease()
-                .slice(0, (vals.len() * 4) as u64)
-                .unwrap(),
-            bytemuck::cast_slice(&vals),
-            &stream,
-        )
-        .unwrap()
-        .wait()
-        .unwrap();
-
-        state
-            .reduce_compact_scales(
-                0,
-                &reducer,
-                &step.indices_lease(),
-                &step.scales_lease(),
-                indices.len() as u32,
-                &stream,
-            )
-            .unwrap()
-            .wait()
-            .unwrap();
-
-        let k_scales = scales[0].as_ref().unwrap();
-        let s_op = ops::operand(k_scales).unwrap();
-        let s_lease = s_op.lease().unwrap();
-        let mut host_scales = vec![0.0_f32; 48];
-        platform::copy_to_host(
-            bytemuck::cast_slice_mut(&mut host_scales),
-            &s_lease.slice(0, 48 * 4).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        assert_eq!(host_scales[5], 1.0_f32, "immutable page scale untouched");
-        assert_eq!(host_scales[16], 1.0_f32, "0/neg/Inf/NaN inputs ignored");
-        assert_eq!(host_scales[17], 4.5_f32, "monotonic atomicMax kept 4.5");
-        assert_eq!(
-            host_scales[18], 0.03125_f32,
-            "SCALE_REPLACE_FLAG preserved < 1.0 initial page scale"
-        );
-        for (i, &s) in host_scales.iter().enumerate() {
-            if i != 17 && i != 18 {
-                assert_eq!(s, 1.0_f32, "unexpected scale change at index {i}");
-            }
-        }
-
-        for mode in ["write_compact_written", "write_compact_scales"] {
             run_child(TEST_NAME, MODE_ENV, mode);
         }
     }
