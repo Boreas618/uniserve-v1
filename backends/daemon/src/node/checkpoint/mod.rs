@@ -1,43 +1,44 @@
-//! A daemon's succession: handing a running daemon's listeners, OS connections and their
-//! shared-memory buffers (`ConnectionsHandoff`), engines, storage server and supervision state to
-//! a successor process of the next image while the deployment serves, and going on with them
-//! there ([`succession`]).
+//! A daemon's succession: checkpointing a running daemon's listeners, OS connections and their
+//! shared-memory buffers (`ConnectionsSnapshot`), engines, storage server and supervision state to
+//! a successor process of the next image while the deployment serves, and restoring them there
+//! ([`succession`]).
 //!
 //! The successor checks what it would go on with before anything crosses, takes the storage
 //! server over while the daemon serves on, and takes the rest at one boundary at which the
 //! deployment stops for as long as the daemon's state takes to cross. The daemon goes on serving
 //! with everything it held whenever the successor does not serve.
 
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use builder::sysroot::Named;
 use serde::{Deserialize, Serialize};
-use service::SocketHandoff;
+use service::{Checkpointable as _, FdTable};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::{AdminConfig, Config, Stated};
-use crate::connections::listener::{Listener, ListenerHandoff};
+use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::Ready;
-use crate::connections::{ConnectionManager, ConnectionsHandoff};
+use crate::connections::{ConnectionManager, ConnectionsSnapshot};
 use crate::engine::control::{EngineControl, WorldControls};
 use crate::leader::{Adapter, Leader};
 use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
 use crate::supervision::processes::LaunchRecord;
-use crate::supervision::{self, Daemon, ServiceHandoff};
+use crate::supervision::{self, Daemon, ServiceSnapshot};
 use crate::updates::{Updater, spawn_advancer};
 
-pub(crate) use super::handover::{
-    FORMATS, HandoverPayload, HandoverReplica, adopt_handover_replicas, build_adopted_leader,
-    decode_and_validate_handover, encode_handover, restore_handover_jobs, serialize_handover_jobs,
+pub(crate) use super::switchover::{
+    FORMATS, SwitchoverPayload, SwitchoverReplica, adopt_switchover_replicas, build_adopted_leader,
+    decode_and_validate_switchover, encode_switchover, restore_switchover_jobs,
+    serialize_switchover_jobs,
 };
+use super::switchover::{ReplicaSnapshot, adopt_replicas, read_config, replica_options};
 #[cfg(test)]
-use super::handover::{HandoverJob, adopted_epoch, resolved_adopted_processes};
-use super::handover::{ReplicaHandoff, adopt_replicas, read_config, replica_options};
+use super::switchover::{SwitchoverJob, adopted_epoch, resolved_adopted_processes};
 pub use succession::OPTION;
 use succession::{OrRefuse as _, Predecessor, Refusal, Sent, Successor};
 
@@ -148,7 +149,7 @@ mod vec_bytes {
 /// daemon's succession so the successor takes over the engine request stream and finishes
 /// writing to the inherited client connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StreamHandoff {
+pub(crate) struct StreamSnapshot {
     pub(crate) conn_id: u64,
     /// When the response's request arrived, in nanoseconds since the Unix epoch: the `arrival`
     /// of the `request` events of its choices, which the next image records when they end.
@@ -175,7 +176,7 @@ pub(crate) struct StreamHandoff {
     /// Every choice of a response of several, in index order, each with its own engine stream;
     /// empty for a response of one, whose stream the fields above state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) choices: Vec<super::choices::ChoiceHandoff>,
+    pub(crate) choices: Vec<super::choices::ChoiceSnapshot>,
 }
 
 /// Pauses active response streams at the succession's boundary once inbound accepts have drained
@@ -185,7 +186,7 @@ pub(crate) trait StreamPauser: Send + Sync {
     fn pause<'a>(
         self: Arc<Self>,
         connections: &'a Arc<ConnectionManager>,
-    ) -> futures::future::BoxFuture<'a, (Vec<StreamHandoff>, Box<dyn Send + Sync>)>;
+    ) -> futures::future::BoxFuture<'a, (Vec<StreamSnapshot>, Box<dyn Send + Sync>)>;
 }
 
 /// Plain snapshot of the live node state passed into [`exec`].
@@ -195,7 +196,8 @@ pub(crate) struct ExecContext {
     pub(crate) instance: PathBuf,
     pub(crate) connections: Arc<ConnectionManager>,
     pub(crate) active_streams: Arc<dyn StreamPauser>,
-    pub(crate) listeners: [(ListenerHandoff, Vec<OwnedFd>); 3],
+    pub(crate) listeners: [ListenerSnapshot; 3],
+    pub(crate) fds: FdTable,
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
     pub(crate) stated: Stated,
@@ -213,7 +215,7 @@ pub(crate) struct Resumed {
     pub(crate) ready: Ready,
     pub(crate) leader: Arc<Leader>,
     pub(crate) connections: Arc<ConnectionManager>,
-    pub(crate) streams: Vec<StreamHandoff>,
+    pub(crate) streams: Vec<StreamSnapshot>,
     pub(crate) daemon: Daemon,
     pub(crate) listener: Listener,
     pub(crate) admin: Listener,
@@ -343,10 +345,10 @@ pub(crate) struct MemberProposal {
     host: String,
 }
 
-/// What a member daemon hands its successor at its boundary, beside the descriptors it names by
-/// their index in the boundary's frame.
+/// What a member daemon checkpoints for its successor at its boundary, beside the descriptors
+/// indexed in the boundary's [`FdTable`].
 #[derive(Debug, Serialize, Deserialize)]
-struct MemberHandoff {
+struct MemberCheckpoint {
     deployment: String,
     host: String,
     rank: u32,
@@ -355,9 +357,8 @@ struct MemberHandoff {
     address: Option<std::net::IpAddr>,
     instance: PathBuf,
     versions: service::Versions,
-    service: ServiceHandoff,
-    service_descriptors: Vec<usize>,
-    command: Indexed<(ListenerHandoff, usize)>,
+    service: ServiceSnapshot,
+    command: ListenerSnapshot,
     exec_id: u64,
     previous: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,11 +369,11 @@ struct MemberHandoff {
     previous_build: Option<String>,
 }
 
-/// What a leader daemon hands its successor at its boundary, beside the descriptors it names by
-/// their index in the boundary's frame. The configuration it serves with is the proposal's
+/// What a leader daemon checkpoints for its successor at its boundary, beside the descriptors
+/// indexed in the boundary's [`FdTable`]. The configuration it serves with is the proposal's
 /// ([`LeaderProposal`]), which the successor read before.
 #[derive(Debug, Serialize, Deserialize)]
-struct Handoff {
+struct LeaderCheckpoint {
     stated: Vec<String>,
     api_key: Option<String>,
     processes: String,
@@ -384,27 +385,24 @@ struct Handoff {
     spoken: Vec<u32>,
     /// The version of the storage protocol the node's claim agreed on at the boundary.
     storage: Option<u32>,
-    requests: Indexed<String>,
-    replicas: Vec<ReplicaHandoff>,
+    requests: service::ListenerSnapshot,
+    replicas: Vec<ReplicaSnapshot>,
     adapters: std::collections::BTreeMap<String, Adapter>,
-    service: ServiceHandoff,
-    service_descriptors: Vec<usize>,
-    listener: Indexed<(ListenerHandoff, usize)>,
-    admin: Indexed<(ListenerHandoff, usize)>,
-    command: Indexed<(ListenerHandoff, usize)>,
+    service: ServiceSnapshot,
+    /// Outer [`FdTable`] slot indices belonging to `service`'s inner [`FdTable`].
+    service_fds: Vec<usize>,
+    listener: ListenerSnapshot,
+    admin: ListenerSnapshot,
+    command: ListenerSnapshot,
     commanded: Option<usize>,
-    connections: ConnectionsHandoff,
-    /// Three descriptor indices `(socket_fd, rx_memfd, tx_memfd)` per connection in
-    /// `connections.connections`. Buffered socket payloads live exclusively in the inherited
-    /// `rx_memfd` and `tx_memfd` files rather than being duplicated in `connections.machine`.
-    connection_fds: Vec<[usize; 3]>,
-    streams: Vec<StreamHandoff>,
+    connections: ConnectionsSnapshot,
+    streams: Vec<StreamSnapshot>,
     /// The leader's job records, in creation order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    jobs: Vec<JobHandoff>,
+    jobs: Vec<JobSnapshot>,
     then: Option<Change>,
-    /// The submission the successor reads and applies ([`Next::Apply`]); a handoff that states
-    /// none hands over a revision this daemon began, in `then`, or nothing to converge.
+    /// The submission the successor reads and applies ([`Next::Apply`]); a checkpoint that states
+    /// none carries a revision this daemon began, in `then`, or nothing to converge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submitted: Option<Submitted>,
     admissions_paused: bool,
@@ -426,37 +424,35 @@ struct Handoff {
     launches: Vec<LaunchRecord>,
 }
 
-/// One job record as a boundary hands it over ([`crate::leader::jobs::SavedJob`]): the record, the
-/// media it holds by the index of its shared memory's descriptor, and where a running job's
-/// stream stopped.
+/// One job record as a boundary checkpoints it ([`crate::leader::jobs::SavedJob`]): the record,
+/// the media it holds by its [`FdTable`] descriptor slot, and where a running job's stream
+/// stopped.
 #[derive(Debug, Serialize, Deserialize)]
-struct JobHandoff {
+struct JobSnapshot {
     /// The record, as the request interface's `JobRecord` message.
     #[serde(with = "serde_bytes")]
     record: Vec<u8>,
     #[serde(default)]
-    media: Option<MediaHandoff>,
+    media: Option<MediaSnapshot>,
     #[serde(default)]
     started_ns: Option<u64>,
     #[serde(default)]
     stream: Option<crate::leader::jobs::ResumeToken>,
 }
 
-/// A medium handed over by descriptor: its media type, its descriptor's index and its length.
+/// A medium checkpointed by descriptor: its media type, its [`FdTable`] slot, and its length.
 #[derive(Debug, Serialize, Deserialize)]
-struct MediaHandoff {
+struct MediaSnapshot {
     content_type: String,
-    at: usize,
+    fd: usize,
     length: u64,
 }
 
-/// The job records `kept` as the successor reads them, each medium's shared memory passed by a
-/// descriptor of its own in `descriptors`: the descriptor the medium maps, or, for bytes no
-/// descriptor holds, a sealed copy of them.
-fn hand_jobs(
+/// Checkpoints `kept` job records, pushing each medium's shared-memory descriptor into `fds`.
+fn checkpoint_jobs(
     kept: Vec<crate::leader::jobs::SavedJob>,
-    descriptors: &mut Descriptors,
-) -> anyhow::Result<Vec<JobHandoff>> {
+    fds: &mut FdTable,
+) -> anyhow::Result<Vec<JobSnapshot>> {
     use proto::request::ArtifactMedia as _;
 
     kept.into_iter()
@@ -474,15 +470,15 @@ fn hand_jobs(
                         }),
                     }
                     .context("passing a job's media to the successor")?;
-                    Some(MediaHandoff {
+                    Some(MediaSnapshot {
                         content_type: media.content_type,
-                        at: descriptors.push(descriptor),
+                        fd: fds.push(descriptor),
                         length: bytes.len() as u64,
                     })
                 }
                 None => None,
             };
-            Ok(JobHandoff {
+            Ok(JobSnapshot {
                 record: prost::Message::encode_to_vec(&job.record),
                 media,
                 started_ns: job.started_ns,
@@ -492,20 +488,19 @@ fn hand_jobs(
         .collect()
 }
 
-/// The job records `handed` as the predecessor kept them, each medium mapped from its
-/// descriptor in `taken`.
-fn taken_jobs(
-    handed: Vec<JobHandoff>,
-    taken: &mut [Option<OwnedFd>],
+/// Restores checkpointed job records from `jobs`, mapping each medium from its descriptor in `fds`.
+fn restore_jobs(
+    jobs: Vec<JobSnapshot>,
+    fds: &mut FdTable,
 ) -> anyhow::Result<Vec<crate::leader::jobs::SavedJob>> {
-    handed
-        .into_iter()
+    jobs.into_iter()
         .map(|job| {
             let record: proto::request::wire::JobRecord =
-                prost::Message::decode(&job.record[..]).context("reading a handed job record")?;
+                prost::Message::decode(&job.record[..])
+                    .context("reading a checkpointed job record")?;
             let media = match job.media {
                 Some(media) => {
-                    let descriptor = take(taken, media.at)?;
+                    let descriptor = fds.take(media.fd)?;
                     let mapped = proto::media::MappedMedia::map(descriptor, media.length)
                         .with_context(|| format!("mapping the media of job `{}`", record.id))?;
                     Some(crate::leader::jobs::Media {
@@ -533,7 +528,7 @@ impl JobsPaused {
         Self(Some(leader))
     }
 
-    /// Disarms job resumption once a leader handover has been taken by the target host.
+    /// Disarms job resumption once a leader switchover has been taken by the target host.
     pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
@@ -545,58 +540,6 @@ impl Drop for JobsPaused {
             crate::leader::jobs::resume(&leader);
         }
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Indexed<T> {
-    value: T,
-    at: usize,
-}
-
-/// The descriptors a boundary hands over, by their index in the handoff, each taken back when
-/// the successor does not serve.
-#[derive(Default)]
-struct Descriptors(Vec<Option<OwnedFd>>);
-
-impl Descriptors {
-    fn push(&mut self, descriptor: OwnedFd) -> usize {
-        self.0.push(Some(descriptor));
-        self.0.len() - 1
-    }
-
-    fn extend(&mut self, descriptors: Vec<OwnedFd>) -> Vec<usize> {
-        descriptors
-            .into_iter()
-            .map(|descriptor| self.push(descriptor))
-            .collect()
-    }
-
-    /// The descriptor at `index`, taken back when the successor did not serve.
-    fn take(&mut self, index: usize) -> Option<OwnedFd> {
-        self.0.get_mut(index).and_then(Option::take)
-    }
-
-    /// Every descriptor in index order, as the boundary's frame carries them. Each index holds
-    /// one until the successor's answer.
-    fn borrowed(&self) -> anyhow::Result<Vec<BorrowedFd<'_>>> {
-        self.0
-            .iter()
-            .enumerate()
-            .map(|(index, descriptor)| {
-                descriptor
-                    .as_ref()
-                    .map(AsFd::as_fd)
-                    .with_context(|| format!("the boundary's descriptor {index} was taken"))
-            })
-            .collect()
-    }
-}
-
-fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> {
-    taken
-        .get_mut(index)
-        .and_then(Option::take)
-        .with_context(|| format!("the handoff lacks its descriptor {index}"))
 }
 
 /// Passes the deployment captured in `ctx` on to a successor process of `target`'s image, and
@@ -642,7 +585,8 @@ pub(crate) async fn exec(
         instance,
         connections,
         active_streams,
-        listeners,
+        listeners: [client_listener, admin_listener, command_listener],
+        mut fds,
         leader,
         daemon,
         stated,
@@ -650,7 +594,7 @@ pub(crate) async fn exec(
 
     // What the successor would go on with, which it checks while the deployment serves.
     let own_sysroot = Named::of_process()?;
-    let engines = leader.engine_handoff()?;
+    let engines = leader.engine_snapshot()?;
     let serving = engines[0].config.clone();
     let node = crate::config::leader_host(&serving);
     let options = config.unwrap_or_else(|| serving.clone());
@@ -672,17 +616,17 @@ pub(crate) async fn exec(
         tokio::task::spawn_blocking(move || -> anyhow::Result<Successor> {
             let mut successor = Successor::start(&image, sysroot.as_ref())?;
             successor.propose(proposal)?;
-            let told = successor.hand_storage(|channel| {
+            let told = successor.switch_storage(|channel| {
                 service::lock(&daemon)
                     .as_ref()
                     .context("the daemon's service is not running")?
-                    .hand_storage(channel)
+                    .switch_storage(channel)
             })?;
             if let Some(told) = told {
-                let handing = std::time::Instant::now();
-                successor.storage_handed(told.recv())?;
+                let switching = std::time::Instant::now();
+                successor.storage_switched(told.recv())?;
                 info!(
-                    elapsed_ms = handing.elapsed().as_millis() as u64,
+                    elapsed_ms = switching.elapsed().as_millis() as u64,
                     "the storage server passed itself on while the deployment served"
                 );
             }
@@ -715,9 +659,9 @@ pub(crate) async fn exec(
     let _jobs_paused = JobsPaused::new(Arc::clone(&leader));
     let pause_ms = stopped.elapsed().as_secs_f64() * 1e3;
 
-    // What can fail without having handed anything over.
+    // What can fail without having checkpointed anything.
     let prepared = (|| {
-        let engines = leader.engine_handoff()?;
+        let engines = leader.engine_snapshot()?;
         let processes = service::lock(&daemon)
             .as_ref()
             .and_then(Daemon::address)
@@ -730,16 +674,10 @@ pub(crate) async fn exec(
             .iter()
             .map(|replica| crate::config::printed(&replica.config))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let requests_descriptor = control.duplicate_requests()?;
-        anyhow::Ok((
-            engines,
-            processes,
-            control,
-            replica_configs,
-            requests_descriptor,
-        ))
+        let requests = control.checkpoint_requests(&mut fds)?;
+        anyhow::Ok((engines, processes, control, replica_configs, requests))
     })();
-    let (engines, processes, control, replica_configs, requests_descriptor) = match prepared {
+    let (engines, processes, control, replica_configs, requests) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return Err(abandon(successor, &daemon, &node, error)),
     };
@@ -748,75 +686,58 @@ pub(crate) async fn exec(
     }
 
     let t_connections = std::time::Instant::now();
-    let mut descriptors = Descriptors::default();
-    let (connections_handoff, conn_fd_triples, _held) = match connections.hand_over().await {
-        Ok(handed) => handed,
+    let (connections_snapshot, _held) = match connections.checkpoint(&mut fds).await {
+        Ok(checkpointed) => checkpointed,
         Err(error) => {
             let error = anyhow::Error::new(error)
-                .context("handing over live connections and shared-memory buffers");
+                .context("checkpointing live connections and shared-memory buffers");
             return Err(abandon(successor, &daemon, &node, error));
         }
     };
-    let connection_fds: Vec<[usize; 3]> = conn_fd_triples
-        .into_iter()
-        .map(|(sock, rx, tx)| {
-            [
-                descriptors.push(sock),
-                descriptors.push(rx),
-                descriptors.push(tx),
-            ]
-        })
-        .collect();
-    let jobs = match hand_jobs(jobs, &mut descriptors) {
+    let jobs = match checkpoint_jobs(jobs, &mut fds) {
         Ok(jobs) => jobs,
         Err(error) => return Err(abandon(successor, &daemon, &node, error)),
     };
 
     // The engines' control connections: each is given back to its client unless the successor
     // serves.
-    let (replicas, controlled) = match hand_controls(&engines, replica_configs, &mut descriptors) {
-        Ok(handed) => handed,
+    let (replicas, controlled) = match checkpoint_controls(&engines, replica_configs, &mut fds) {
+        Ok(checkpointed) => checkpointed,
         Err(error) => return Err(abandon(successor, &daemon, &node, error)),
     };
     let connections_ms = t_connections.elapsed().as_secs_f64() * 1e3;
 
     let t_service = std::time::Instant::now();
-    let service_handover = service::lock(&daemon)
+    let service_checkpoint = service::lock(&daemon)
         .as_mut()
         .context("the daemon's service is not running")
-        .and_then(Daemon::hand_over);
-    let (service, service_descriptors) = match service_handover {
-        Ok(handed) => handed,
+        .and_then(Daemon::checkpoint);
+    let (service, service_fd_table) = match service_checkpoint {
+        Ok(checkpointed) => checkpointed,
         Err(error) => {
-            give_back_controls(&mut descriptors, &replicas, controlled);
+            give_back_controls(&mut fds, &replicas, controlled);
             return Err(abandon(successor, &daemon, &node, error));
         }
     };
     let service_ms = t_service.elapsed().as_secs_f64() * 1e3;
-    let service_descriptors = descriptors.extend(service_descriptors);
-    let [client, admin, command] = listeners;
-    let mut listener = |(handoff, fds): (ListenerHandoff, Vec<OwnedFd>)| {
-        let count = fds.len();
-        let at = descriptors.0.len();
-        descriptors.extend(fds);
-        Indexed {
-            value: (handoff, count),
-            at,
+    let service_fds = match service_fd_table.into_fds() {
+        Ok(raw) => fds.extend(raw),
+        Err(error) => {
+            give_back_controls(&mut fds, &replicas, controlled);
+            return Err(abandon(
+                successor,
+                &daemon,
+                &node,
+                anyhow::Error::new(error).context("collecting service checkpoint descriptors"),
+            ));
         }
     };
-    let listener_at = listener(client);
-    let admin_at = listener(admin);
-    let command_at = listener(command);
-    let commanded = commanded.map(|fd| descriptors.push(fd));
-    let requests = Indexed {
-        value: control.request_address().to_owned(),
-        at: descriptors.push(requests_descriptor),
-    };
+    let commanded = commanded.map(|fd| fds.push(fd));
     let (previous, previous_sysroot, previous_build) = match previous {
-        Some(prev) => (Some(descriptors.push(prev.image)), prev.sysroot, prev.build),
+        Some(prev) => (Some(fds.push(prev.image)), prev.sysroot, prev.build),
         None => (None, None, None),
     };
-    let handoff = Handoff {
+    let checkpoint = LeaderCheckpoint {
         stated: stated.paths(),
         api_key: options.server_config.api_key.clone(),
         processes,
@@ -829,13 +750,12 @@ pub(crate) async fn exec(
         replicas,
         adapters: leader.adapters_snapshot(),
         service,
-        service_descriptors,
-        listener: listener_at,
-        admin: admin_at,
-        command: command_at,
+        service_fds,
+        listener: client_listener,
+        admin: admin_listener,
+        command: command_listener,
         commanded,
-        connections: connections_handoff,
-        connection_fds,
+        connections: connections_snapshot,
         streams,
         jobs,
         then,
@@ -849,21 +769,22 @@ pub(crate) async fn exec(
     };
     // The engines dial the request socket again once the successor goes on; the dial waits in
     // its backlog until the successor accepts it.
+    let request_address = control.request_address();
     for replica in &engines {
         if let Some(client) = &replica.client {
-            client.attach(&handoff.requests.value);
+            client.attach(request_address);
         }
     }
     let t_encode = std::time::Instant::now();
-    let mut handoff_bytes = 0usize;
+    let mut checkpoint_bytes = 0usize;
     let mut encode_ms = 0.0_f64;
     let mut cross_ms = 0.0_f64;
-    let crossed = service::msgpack::encode(&handoff)
-        .context("encoding the handoff")
+    let crossed = service::msgpack::encode(&checkpoint)
+        .context("encoding the checkpoint")
         .and_then(|encoded| {
-            handoff_bytes = encoded.len();
+            checkpoint_bytes = encoded.len();
             encode_ms = t_encode.elapsed().as_secs_f64() * 1e3;
-            Ok((encoded, descriptors.borrowed()?))
+            Ok((encoded, fds.borrowed()?))
         })
         .map_err(|error| Refusal {
             error,
@@ -884,7 +805,7 @@ pub(crate) async fn exec(
                 service_ms,
                 encode_ms,
                 cross_ms,
-                handoff_bytes,
+                checkpoint_bytes,
                 "the successor serves the deployment"
             );
             if let Err(error) = successor.pass() {
@@ -896,14 +817,7 @@ pub(crate) async fn exec(
             // A boundary that never left leaves the storage server in the successor, which gives
             // it back once told this daemon goes on.
             let storage = storage.map(|s| *s).or_else(|| successor.abandon(&node));
-            take_back(
-                &daemon,
-                &serving,
-                handoff,
-                &mut descriptors,
-                controlled,
-                storage,
-            );
+            take_back(&daemon, &serving, checkpoint, &mut fds, controlled, storage);
             Err(error)
         }
     }
@@ -913,7 +827,7 @@ pub(crate) async fn exec(
 /// daemon's service keeps (`Daemon::spoken`) and those of `engines`' request links.
 fn spoken_versions(
     daemon: &Mutex<Option<Daemon>>,
-    engines: &[crate::leader::replica::EngineHandoff],
+    engines: &[crate::leader::replica::EngineSnapshot],
 ) -> Vec<u32> {
     let spoken = service::lock(daemon)
         .as_ref()
@@ -963,36 +877,37 @@ fn abandon(
     error
 }
 
-/// Takes back, after a successor that did not serve, what the boundary handed over in
-/// `handoff`: the engines' control connections (`controlled`) and the daemon's service, whose
-/// thread goes on from its handoff on the host `serving` names with `storage`, the storage
-/// server the successor handed back. A service that cannot go on is logged.
+/// Takes back, after a successor that did not serve, what the boundary checkpointed in
+/// `checkpoint`: the engines' control connections (`controlled`) and the daemon's service, whose
+/// thread goes on from its checkpoint on the host `serving` names with `storage`, the storage
+/// server the successor returned. A service that cannot go on is logged.
 fn take_back(
     daemon: &Mutex<Option<Daemon>>,
     serving: &Config,
-    handoff: Handoff,
-    descriptors: &mut Descriptors,
+    checkpoint: LeaderCheckpoint,
+    fds: &mut FdTable,
     controlled: Controlled,
     storage: Option<storage_server::Storage>,
 ) {
-    let Handoff {
+    let LeaderCheckpoint {
         service,
-        service_descriptors,
+        service_fds,
         replicas,
         ..
-    } = handoff;
-    give_back_controls(descriptors, &replicas, controlled);
+    } = checkpoint;
+    give_back_controls(fds, &replicas, controlled);
 
-    let service_fds: Option<Vec<OwnedFd>> = service_descriptors
-        .iter()
-        .map(|&at| descriptors.take(at))
-        .collect();
+    let service_fds = service_fds
+        .into_iter()
+        .map(|slot| fds.take(slot))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map(FdTable::from_fds);
     let host = crate::config::leader_host(serving);
     let taken_back = match (service::lock(daemon).as_mut(), service_fds) {
-        (Some(daemon), Some(fds)) => daemon.take_back(host, service, fds, storage),
-        _ => Err(anyhow::anyhow!(
-            "the daemon's service handoff lacks its descriptors"
-        )),
+        (Some(daemon), Ok(service_fds)) => daemon.take_back(host, service, service_fds, storage),
+        (_, Err(error)) => Err(anyhow::Error::new(error)
+            .context("the daemon's service checkpoint lacks its descriptors")),
+        (None, _) => Err(anyhow::anyhow!("the daemon's service is not running")),
     };
     if let Err(again) = taken_back {
         warn!("the daemon's service did not go on after its successor did not serve: {again:#}");
@@ -1002,14 +917,9 @@ fn take_back(
 /// The clients whose engines' control connections an exec took, by their replica's index.
 type Controlled = Vec<(usize, Arc<crate::engine::client::EngineClient>)>;
 
-/// A control connection as a handoff states it: its descriptor's index, whether it is a Unix
-/// socket, and the bytes it received and did not read yet.
-type ControlHandoff = (usize, bool, Vec<u8>);
-
-/// The engines whose control connections an exec hands over: the replica handoffs of `engines`
-/// (with their printed configurations `configs`), each control connection's descriptor pushed
-/// onto `descriptors`, and the clients whose connections were taken, which
-/// [`give_back_controls`] returns them to when the exec does not replace the image.
+/// Checkpoints the engines' control connections into `fds`, returning each replica's
+/// [`ReplicaSnapshot`] and the clients whose connections were taken, which [`give_back_controls`]
+/// returns them to when the exec does not replace the image.
 ///
 /// Every engine of a replica's world goes over under its own connection, the scheduler's and each
 /// peer's: the node that runs an engine ends it when the connection that asked for its launch
@@ -1017,17 +927,17 @@ type ControlHandoff = (usize, bool, Vec<u8>);
 ///
 /// # Errors
 ///
-/// A control connection that cannot be handed over, or has frames still to write; every
+/// A control connection that cannot be checkpointed, or has frames still to write; every
 /// connection taken before it is given back first.
-fn hand_controls(
-    engines: &[crate::leader::replica::EngineHandoff],
+fn checkpoint_controls(
+    engines: &[crate::leader::replica::EngineSnapshot],
     configs: Vec<String>,
-    descriptors: &mut Descriptors,
-) -> anyhow::Result<(Vec<ReplicaHandoff>, Controlled)> {
+    fds: &mut FdTable,
+) -> anyhow::Result<(Vec<ReplicaSnapshot>, Controlled)> {
     let mut controlled = Vec::new();
     let mut replicas = Vec::new();
     for (index, (replica, config)) in engines.iter().zip(configs).enumerate() {
-        let mut handoff = ReplicaHandoff {
+        let mut snapshot = ReplicaSnapshot {
             control: None,
             peer_controls: Vec::new(),
             engine: replica.engine,
@@ -1044,15 +954,15 @@ fn hand_controls(
         let taken = match replica.client.as_ref() {
             Some(client) => {
                 controlled.push((index, Arc::clone(client)));
-                take_world_controls(client, &mut handoff, descriptors)
+                take_world_controls(client, &mut snapshot, fds)
             }
             None => Ok(()),
         };
-        // The handoff states what was taken even when a later connection failed, so that every
+        // The snapshot states what was taken even when a later connection failed, so that every
         // connection taken so far is given back before the exec gives up.
-        replicas.push(handoff);
+        replicas.push(snapshot);
         if let Err(error) = taken {
-            give_back_controls(descriptors, &replicas, controlled);
+            give_back_controls(fds, &replicas, controlled);
             return Err(error);
         }
     }
@@ -1060,75 +970,63 @@ fn hand_controls(
 }
 
 /// Takes the control connections of `client`'s world, the scheduler's then each peer's, into
-/// `handoff`, stopping at the first that cannot pass on.
+/// `snapshot`, stopping at the first that cannot checkpoint.
 fn take_world_controls(
     client: &crate::engine::client::EngineClient,
-    handoff: &mut ReplicaHandoff,
-    descriptors: &mut Descriptors,
+    snapshot: &mut ReplicaSnapshot,
+    fds: &mut FdTable,
 ) -> anyhow::Result<()> {
-    handoff.control = take_control(client, descriptors)?;
+    snapshot.control = take_control(client, fds)?;
     for peer in client.peers() {
-        let control = take_control(peer, descriptors)?;
-        handoff.peer_controls.push(control);
+        let control = take_control(peer, fds)?;
+        snapshot.peer_controls.push(control);
     }
     Ok(())
 }
 
-/// Takes one engine's control connection for the exec, its descriptor pushed onto `descriptors`;
+/// Takes one engine's control connection for the exec, pushing its descriptor into `fds`;
 /// `None` when `client` holds none (an engine whose process another connection supervises).
 fn take_control(
     client: &crate::engine::client::EngineClient,
-    descriptors: &mut Descriptors,
-) -> anyhow::Result<Option<ControlHandoff>> {
+    fds: &mut FdTable,
+) -> anyhow::Result<Option<service::ConnectionSnapshot>> {
     let Some(control) = client.take_control() else {
         return Ok(None);
     };
-    if !control.passes_on() {
+    if !control.can_checkpoint() {
         client.restore_control(control);
-        anyhow::bail!("an engine's control connection has frames to write: it is not handed over");
+        anyhow::bail!("an engine's control connection has frames to write: it cannot checkpoint");
     }
-    let control = control.hand_over().map_err(|error| {
-        anyhow::Error::new(error).context("handing over an engine's control connection")
+    let snapshot = control.checkpoint(fds).map_err(|error| {
+        anyhow::Error::new(error).context("checkpointing an engine's control connection")
     })?;
-    let at = descriptors.push(control.descriptor);
-    Ok(Some((at, control.unix, control.received)))
+    Ok(Some(snapshot))
 }
 
 /// Gives each engine's control connection the exec took back to its client, the scheduler's and
 /// each peer's: its process lives under it again.
-fn give_back_controls(
-    descriptors: &mut Descriptors,
-    replicas: &[ReplicaHandoff],
-    controlled: Controlled,
-) {
+fn give_back_controls(fds: &mut FdTable, replicas: &[ReplicaSnapshot], controlled: Controlled) {
     for (index, client) in controlled {
         let Some(replica) = replicas.get(index) else {
             continue;
         };
-        give_back_control(descriptors, &client, replica.control.as_ref());
+        give_back_control(fds, &client, replica.control.as_ref());
         for (peer, control) in client.peers().iter().zip(&replica.peer_controls) {
-            give_back_control(descriptors, peer, control.as_ref());
+            give_back_control(fds, peer, control.as_ref());
         }
     }
 }
 
 /// Gives the control connection `control` states back to `client`.
 fn give_back_control(
-    descriptors: &mut Descriptors,
+    fds: &mut FdTable,
     client: &crate::engine::client::EngineClient,
-    control: Option<&ControlHandoff>,
+    control: Option<&service::ConnectionSnapshot>,
 ) {
-    let Some((at, unix, received)) = control.cloned() else {
+    let Some(snapshot) = control.cloned() else {
         return;
     };
-    let Some(descriptor) = descriptors.take(at) else {
-        return;
-    };
-    match service::Connection::resume(SocketHandoff {
-        descriptor,
-        unix,
-        received,
-    }) {
+    match service::Connection::restore(snapshot, fds, &()) {
         Ok(connection) => client.restore_control(connection),
         Err(error) => warn!(%error, "an engine's control connection could not be given back"),
     }
@@ -1158,7 +1056,7 @@ pub(crate) fn exec_member(
         deployment,
         identity,
         instance,
-        mut command,
+        command,
         mut state,
     } = ctx;
     let failed = |state, command, error| {
@@ -1207,13 +1105,13 @@ pub(crate) fn exec_member(
 
     // The storage server passes itself on while the member's lease goes on: its service loop
     // has ended for the exec.
-    let told = successor.hand_storage(|channel| state.local.claims.hand_storage(channel));
-    let handed = match told {
-        Ok(Some(told)) => successor.storage_handed(state.beating(move || told.recv())),
+    let told = successor.switch_storage(|channel| state.local.claims.switch_storage(channel));
+    let switched = match told {
+        Ok(Some(told)) => successor.storage_switched(state.beating(move || told.recv())),
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    if let Err(error) = handed {
+    if let Err(error) = switched {
         return failed(state, command, error);
     }
     // From here on the storage server may serve in the successor: a member that stops before the
@@ -1224,19 +1122,20 @@ pub(crate) fn exec_member(
         }
     };
 
-    let (cmd_handoff, cmd_fds) = match command.hand_over() {
-        Ok(handed) => handed,
+    let mut fds = FdTable::new();
+    let command_snapshot = match command.checkpoint_ref(&mut fds) {
+        Ok(snap) => snap,
         Err(error) => {
             abandon(successor, &mut state);
             let error =
-                anyhow::Error::new(error).context("handing over the member command listener");
+                anyhow::Error::new(error).context("checkpointing the member command listener");
             return failed(state, command, error);
         }
     };
-    let (service, service_fds) = match state.hand_over() {
-        Ok(handed) => handed,
+    let service = match state.checkpoint(&mut fds) {
+        Ok(snap) => snap,
         Err(failure) => {
-            // A service that handed nothing over is given back the storage server; one whose
+            // A service that checkpointed nothing is given back the storage server; one whose
             // leader connection failed after its local part crossed holds nothing to go on with.
             let storage = successor.abandon(&node);
             let state = failure.state.map(|mut state| {
@@ -1252,15 +1151,8 @@ pub(crate) fn exec_member(
             }));
         }
     };
-    let mut descriptors = Descriptors::default();
-    let service_descriptors = descriptors.extend(service_fds);
-    let command_at = Indexed {
-        value: (cmd_handoff, cmd_fds.len()),
-        at: descriptors.0.len(),
-    };
-    descriptors.extend(cmd_fds);
-    let previous = previous.map(|fd| descriptors.push(fd));
-    let handoff = MemberHandoff {
+    let previous = previous.map(|fd| fds.push(fd));
+    let checkpoint = MemberCheckpoint {
         deployment,
         host: identity.host.clone(),
         rank: identity.rank,
@@ -1270,17 +1162,16 @@ pub(crate) fn exec_member(
         instance,
         versions: proto::ENGINE_INTERFACE,
         service,
-        service_descriptors,
-        command: command_at,
+        command: command_snapshot,
         exec_id,
         previous,
         sysroot: previous_sysroot,
         previous_build,
     };
     let stopped = std::time::Instant::now();
-    let crossed = service::msgpack::encode(&handoff)
-        .context("encoding the member handoff")
-        .and_then(|encoded| Ok((encoded, descriptors.borrowed()?)))
+    let crossed = service::msgpack::encode(&checkpoint)
+        .context("encoding the member checkpoint")
+        .and_then(|encoded| Ok((encoded, fds.borrowed()?)))
         .map_err(|error| Refusal {
             error,
             storage: None,
@@ -1303,17 +1194,14 @@ pub(crate) fn exec_member(
             storage.map(|s| *s).or_else(|| successor.abandon(&node)),
         ),
     };
-    // The successor did not serve: the member's service goes on from its own handoff.
-    let service_fds: Option<Vec<OwnedFd>> = handoff
-        .service_descriptors
-        .iter()
-        .map(|&at| descriptors.take(at))
-        .collect();
-    let restored = service_fds
-        .context("the member service handoff lacks its descriptors")
-        .and_then(|fds| {
-            supervision::MemberState::adopt(identity.host, handoff.service, fds, storage, None)
-        });
+    // The successor did not serve: the member's service goes on from its own checkpoint.
+    let restored = supervision::MemberState::restore(
+        identity.host,
+        checkpoint.service,
+        &mut fds,
+        storage,
+        None,
+    );
     match restored {
         Ok(state) => failed(state, command, error),
         Err(restore_err) => Err(Box::new(MemberExecFailure {
@@ -1386,25 +1274,23 @@ pub(crate) async fn succeed(
                 "this process accepts the deployment"
             );
             let node = crate::config::leader_host(&config);
-            let Sent::Boundary {
-                handoff,
-                descriptors,
-            } = predecessor.wait(&node).or_refuse(&mut predecessor)
+            let Sent::Boundary { checkpoint, fds } =
+                predecessor.wait(&node).or_refuse(&mut predecessor)
             else {
                 predecessor.refuse(&anyhow::anyhow!("the predecessor goes on serving"));
             };
             let boundary = std::time::Instant::now();
-            let handoff_bytes = handoff.len();
-            let handoff: Handoff = service::msgpack::decode_lenient(&handoff)
-                .context("decoding the handoff")
+            let checkpoint_bytes = checkpoint.len();
+            let checkpoint: LeaderCheckpoint = service::msgpack::decode_lenient(&checkpoint)
+                .context("decoding the checkpoint")
                 .or_refuse(&mut predecessor);
             let decode_ms = boundary.elapsed().as_secs_f64() * 1e3;
-            accepts_boundary(&handoff, &proposal).or_refuse(&mut predecessor);
+            accepts_boundary(&checkpoint, &proposal).or_refuse(&mut predecessor);
             let storage = predecessor.take_storage();
             let resumed = Box::pin(restore(
-                handoff,
+                checkpoint,
                 config,
-                descriptors,
+                fds,
                 shutdown,
                 moved,
                 storage,
@@ -1414,8 +1300,8 @@ pub(crate) async fn succeed(
             info!(
                 restore_ms = boundary.elapsed().as_millis() as u64,
                 decode_ms,
-                handoff_bytes,
-                "this process serves the deployment the boundary handed over"
+                checkpoint_bytes,
+                "this process serves the deployment the boundary checkpointed"
             );
             predecessor.serve();
             Ok(ResumedNode::Leader(Box::new(resumed)))
@@ -1423,24 +1309,21 @@ pub(crate) async fn succeed(
         Proposal::Member(proposal) => {
             let config = accepts_member(&proposal).or_refuse(&mut predecessor);
             predecessor.accept().or_refuse(&mut predecessor);
-            let Sent::Boundary {
-                handoff,
-                descriptors,
-            } = predecessor.wait(&proposal.host).or_refuse(&mut predecessor)
+            let Sent::Boundary { checkpoint, fds } =
+                predecessor.wait(&proposal.host).or_refuse(&mut predecessor)
             else {
                 predecessor.refuse(&anyhow::anyhow!("the predecessor goes on serving"));
             };
             let boundary = std::time::Instant::now();
-            let handoff: MemberHandoff = service::msgpack::decode_lenient(&handoff)
-                .context("decoding the member handoff")
+            let checkpoint: MemberCheckpoint = service::msgpack::decode_lenient(&checkpoint)
+                .context("decoding the member checkpoint")
                 .or_refuse(&mut predecessor);
             let storage = predecessor.take_storage();
-            let mut restored =
-                restore_member(handoff, config, descriptors, storage, &mut predecessor);
+            let mut restored = restore_member(checkpoint, config, fds, storage, &mut predecessor);
             info!(
                 exec_id = restored.exec_id,
                 restore_ms = boundary.elapsed().as_millis() as u64,
-                "this process serves the member the boundary handed over"
+                "this process serves the member the boundary checkpointed"
             );
             predecessor.serve();
             if let Err(error) =
@@ -1515,18 +1398,17 @@ struct RestoredMember {
     exec_id: u64,
 }
 
-/// Goes on with the member `handoff` passed on, with the descriptors its boundary carried, the
-/// configuration its proposal stated, and `storage`, the storage server it passed on before.
+/// Restores the member checkpointed in `checkpoint` with its descriptor table `fds`, the
+/// configuration its proposal stated, and `storage`, the storage server switched over before.
 /// Every failure refuses the succession ([`Predecessor::refuse`]).
 fn restore_member(
-    handoff: MemberHandoff,
+    checkpoint: MemberCheckpoint,
     config: Config,
-    descriptors: Vec<OwnedFd>,
+    mut fds: FdTable,
     storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
     predecessor: &mut Predecessor,
 ) -> RestoredMember {
-    let mut taken: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
-    let MemberHandoff {
+    let MemberCheckpoint {
         deployment,
         host,
         rank,
@@ -1536,13 +1418,12 @@ fn restore_member(
         instance,
         versions,
         service,
-        service_descriptors,
         command,
         exec_id,
         previous,
         sysroot,
         previous_build,
-    } = handoff;
+    } = checkpoint;
     let join = join
         .map(|endpoint| {
             endpoint
@@ -1559,8 +1440,8 @@ fn restore_member(
         address,
     };
     let previous = previous
-        .map(|at| {
-            take(&mut taken, at)
+        .map(|slot| {
+            fds.take(slot)
                 .map(|image| Previous::new(image, sysroot, previous_build, versions))
         })
         .transpose()
@@ -1571,24 +1452,18 @@ fn restore_member(
         .transpose()
         .context("duplicating the previous member executable for supervision")
         .or_refuse(predecessor);
-    let command = resume_listener(command, &mut taken)
-        .context("resuming the member command socket")
-        .and_then(|listener| crate::connections::command::Listener::resume(listener, &deployment))
+    let command = crate::connections::command::Listener::restore(command, &mut fds, &deployment)
+        .context("restoring the member command socket")
         .or_refuse(predecessor);
-    let service_fds: Vec<OwnedFd> = service_descriptors
-        .into_iter()
-        .map(|at| take(&mut taken, at))
-        .collect::<anyhow::Result<_>>()
-        .or_refuse(predecessor);
-    let state = supervision::MemberState::adopt(
+    let state = supervision::MemberState::restore(
         host,
         service,
-        service_fds,
+        &mut fds,
         storage.map(|(storage, _)| storage),
         supervisor_previous,
     )
     .or_refuse(predecessor);
-    let instance = service::Instance::resume(instance);
+    let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
     let mut ready = Ready::new(None, instance.path());
     ready.report(service::State::Serving);
     RestoredMember {
@@ -1617,7 +1492,7 @@ fn restore_member(
 ///
 /// Fails when the first host resolves to no address, or a socket cannot be bound.
 fn bind_network(
-    service: &ServiceHandoff,
+    service: &ServiceSnapshot,
     config: &Config,
 ) -> anyhow::Result<Option<(supervision::Network, service::Endpoint)>> {
     if !service.leads_alone() {
@@ -1705,12 +1580,15 @@ fn resolves(index: usize, replica: &str, config: &Config) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Checks what changed in the boundary's `handoff` since the `proposal`: versions connections
+/// Checks what changed in the boundary's `checkpoint` since the `proposal`: versions connections
 /// agreed on since, and replicas whose configuration the proposal did not state.
-fn accepts_boundary(handoff: &Handoff, proposal: &LeaderProposal) -> anyhow::Result<()> {
-    speaks_spoken(&handoff.spoken)?;
-    speaks_storage(handoff.storage)?;
-    for (index, replica) in handoff.replicas.iter().enumerate() {
+fn accepts_boundary(
+    checkpoint: &LeaderCheckpoint,
+    proposal: &LeaderProposal,
+) -> anyhow::Result<()> {
+    speaks_spoken(&checkpoint.spoken)?;
+    speaks_storage(checkpoint.storage)?;
+    for (index, replica) in checkpoint.replicas.iter().enumerate() {
         if !proposal.replicas.contains(&replica.config) {
             resolves(index, &replica.config, &read_config(&proposal.config)?)?;
         }
@@ -1718,19 +1596,18 @@ fn accepts_boundary(handoff: &Handoff, proposal: &LeaderProposal) -> anyhow::Res
     Ok(())
 }
 
-/// Goes on with what `handoff` passed on, with the descriptors its boundary carried, the
-/// configuration its proposal stated, the client listener this image bound at a new address
-/// (`moved`), and `storage`, the storage server the predecessor passed on before, with the
-/// highest epoch its ledger names of each deployment. Every failure refuses the succession
-/// ([`Predecessor::refuse`]).
+/// Restores what `checkpoint` captured, with its descriptor table `fds`, the configuration its
+/// proposal stated, the client listener this image bound at a new address (`moved`), and
+/// `storage`, the storage server switched over before, with the highest epoch its ledger names of
+/// each deployment. Every failure refuses the succession ([`Predecessor::refuse`]).
 #[expect(
     clippy::too_many_lines,
-    reason = "one restore of every part a boundary hands over, in the order each needs the last"
+    reason = "one restore of every part a boundary checkpoints, in the order each needs the last"
 )]
 async fn restore(
-    handoff: Handoff,
+    checkpoint: LeaderCheckpoint,
     mut config: Config,
-    descriptors: Vec<OwnedFd>,
+    mut fds: FdTable,
     shutdown: &CancellationToken,
     moved: Option<Listener>,
     storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
@@ -1738,8 +1615,7 @@ async fn restore(
 ) -> Resumed {
     let began = std::time::Instant::now();
     let elapsed_ms = || began.elapsed().as_millis() as u64;
-    let mut taken: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
-    let Handoff {
+    let LeaderCheckpoint {
         stated,
         api_key,
         processes,
@@ -1749,13 +1625,12 @@ async fn restore(
         replicas,
         adapters,
         service,
-        service_descriptors,
+        service_fds,
         listener,
         admin,
         command,
         commanded,
         connections,
-        connection_fds,
         streams,
         jobs,
         then,
@@ -1768,11 +1643,11 @@ async fn restore(
         highest_epoch,
         launches,
         ..
-    } = handoff;
+    } = checkpoint;
     // The sockets of a leader that begins to lead several nodes are bound before anything is
     // taken over.
     let network = bind_network(&service, &config).or_refuse(predecessor);
-    let jobs = taken_jobs(jobs, &mut taken).or_refuse(predecessor);
+    let jobs = restore_jobs(jobs, &mut fds).or_refuse(predecessor);
     let next = match (then, submitted) {
         (_, Some(submitted)) => Next::Apply(submitted),
         (Some(change), None) => Next::Converge(change),
@@ -1789,7 +1664,7 @@ async fn restore(
     // The image whose daemon passed the deployment on is held while a change it was passed on
     // for may still roll back to it; one passed on to serve is not.
     let previous = previous
-        .map(|at| take(&mut taken, at))
+        .map(|slot| fds.take(slot))
         .transpose()
         .or_refuse(predecessor)
         .and_then(|image| {
@@ -1803,16 +1678,15 @@ async fn restore(
         .or_refuse(predecessor);
 
     let listener_resumed =
-        resume_client_listener(listener, moved, &mut taken).or_refuse(predecessor);
-    let admin = resume_listener(admin, &mut taken)
-        .context("resuming the admin socket")
+        restore_client_listener(listener, moved, &mut fds).or_refuse(predecessor);
+    let admin = Listener::restore(admin, &mut fds, &())
+        .context("restoring the admin socket")
         .or_refuse(predecessor);
-    let command = resume_listener(command, &mut taken)
-        .context("resuming the command's socket")
-        .and_then(|listener| crate::connections::command::Listener::resume(listener, &deployment))
+    let command = crate::connections::command::Listener::restore(command, &mut fds, &deployment)
+        .context("restoring the command's socket")
         .or_refuse(predecessor);
     let commanded = commanded
-        .map(|at| take(&mut taken, at))
+        .map(|slot| fds.take(slot))
         .transpose()
         .or_refuse(predecessor);
     // A leader that leads several nodes from now on serves its process socket on its address,
@@ -1831,19 +1705,16 @@ async fn restore(
     let processes = network.as_ref().map_or(processes, |network| {
         network.processes.endpoint().to_string()
     });
-    let control = take(&mut taken, requests.at)
-        .and_then(|requests_fd| {
-            EngineControl::resume(
-                requests_fd,
-                &requests.value,
-                processes.clone(),
-                crate::config::leader_host(&config),
-                deployment.clone(),
-            )
-        })
-        .or_refuse(predecessor);
+    let control = EngineControl::restore(
+        requests,
+        &mut fds,
+        processes.clone(),
+        crate::config::leader_host(&config),
+        deployment.clone(),
+    )
+    .or_refuse(predecessor);
 
-    let mut replicas = resume_controls(replicas, &mut taken).or_refuse(predecessor);
+    let mut replicas = restore_controls(replicas, &mut fds).or_refuse(predecessor);
     let leader_host = crate::config::leader_host(&config);
     if network.is_some() || !config.hosts.is_empty() {
         // When a single-node deployment grows to several nodes (or retries after an earlier
@@ -1855,10 +1726,11 @@ async fn restore(
             rename_single_node_launch(&mut replica.served, &config.hosts, &leader_host);
         }
     }
-    let service_fds = service_descriptors
+    let service_fds = service_fds
         .into_iter()
-        .map(|at| take(&mut taken, at))
-        .collect::<anyhow::Result<Vec<_>>>()
+        .map(|slot| fds.take(slot))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map(FdTable::from_fds)
         .or_refuse(predecessor);
     let adopted_pids: std::collections::BTreeMap<u64, u32> = replicas
         .iter()
@@ -1905,12 +1777,12 @@ async fn restore(
     .context("creating the observation store")
     .and_then(|store| Ok(Recorder::new(store, revisions.current()?.unwrap_or(0))))
     .or_refuse(predecessor);
-    let daemon = Daemon::resume(
+    let daemon = Daemon::restore(
         leader_host,
         Some(processes.clone()),
         supervision::AdoptedService {
-            state: service,
-            descriptors: service_fds,
+            snapshot: service,
+            fds: service_fds,
             storage,
             previous: supervisor_previous,
         },
@@ -1918,7 +1790,7 @@ async fn restore(
         network,
         adopted_launches,
     )
-    .context("resuming the node's daemon service")
+    .context("restoring the node's daemon service")
     .or_refuse(predecessor);
     info!(
         elapsed_ms = elapsed_ms(),
@@ -1956,7 +1828,7 @@ async fn restore(
     )
     .or_refuse(predecessor);
 
-    let instance = service::Instance::resume(instance);
+    let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
     let mut ready = Ready::new(None, instance.path());
     let endpoint = listener_resumed.endpoint().or_refuse(predecessor);
     ready.set_endpoints(
@@ -1965,27 +1837,16 @@ async fn restore(
         join,
     );
 
-    let conn_fds = connection_fds
-        .into_iter()
-        .map(|[socket, rx, tx]| {
-            Ok((
-                take(&mut taken, socket)?,
-                take(&mut taken, rx)?,
-                take(&mut taken, tx)?,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()
-        .or_refuse(predecessor);
-    let conn_count = conn_fds.len();
+    let conn_count = connections.connections.len();
     let connections =
-        ConnectionManager::resume(connections, conn_fds, shutdown.clone()).or_refuse(predecessor);
+        ConnectionManager::restore(connections, &mut fds, shutdown.clone()).or_refuse(predecessor);
     info!(
         pid = std::process::id(),
         build = proto::BUILD,
         connections = conn_count,
         streams = streams.len(),
         elapsed_ms = elapsed_ms(),
-        "this process goes on with the deployment the boundary handed over"
+        "this process goes on with the deployment the boundary checkpointed"
     );
 
     Resumed {
@@ -2009,21 +1870,22 @@ async fn restore(
     }
 }
 
-/// The client listener the boundary handed over; or `moved`, the one this image bound at the
-/// address its options state, in its place, closing the handed-over one.
-fn resume_client_listener(
-    listener: Indexed<(ListenerHandoff, usize)>,
+/// The client listener the boundary checkpointed; or `moved`, the one this image bound at the
+/// address its options state, in its place, closing the checkpointed one.
+fn restore_client_listener(
+    listener: ListenerSnapshot,
     moved: Option<Listener>,
-    taken: &mut [Option<OwnedFd>],
+    fds: &mut FdTable,
 ) -> anyhow::Result<Listener> {
-    let resumed = resume_listener(listener, taken).context("resuming the client listener")?;
-    Ok(moved.unwrap_or(resumed))
+    let restored =
+        Listener::restore(listener, fds, &()).context("restoring the client listener")?;
+    Ok(moved.unwrap_or(restored))
 }
 
 /// The client listener bound at the address the configuration `config` states, when it states
-/// another than `bound_at`, the one the predecessor hands over; `None` when they are the same.
+/// another than `bound_at`, the one the predecessor passed on; `None` when they are the same.
 ///
-/// The handed-over listener stays open while this one binds, so an address that overlaps it,
+/// The passed-on listener stays open while this one binds, so an address that overlaps it,
 /// such as the same port on another host address, cannot be bound and refuses the succession:
 /// such a move takes two updates, through a port no listener holds.
 ///
@@ -2051,43 +1913,39 @@ async fn bind_moved_client_listener(
     Ok(Some(moved))
 }
 
-/// Each replica the boundary handed over with its engines' control connections, the scheduler's
-/// and each peer's, resumed from the descriptors `taken`; none for an engine whose connection was
-/// not handed over.
-fn resume_controls(
-    replicas: Vec<ReplicaHandoff>,
-    taken: &mut [Option<OwnedFd>],
-) -> anyhow::Result<Vec<(ReplicaHandoff, WorldControls)>> {
-    let mut resume = |control: &Option<ControlHandoff>| {
+/// Each replica the boundary checkpointed with its engines' control connections, the scheduler's
+/// and each peer's, restored from `fds`; none for an engine whose connection was not checkpointed.
+fn restore_controls(
+    replicas: Vec<ReplicaSnapshot>,
+    fds: &mut FdTable,
+) -> anyhow::Result<Vec<(ReplicaSnapshot, WorldControls)>> {
+    let mut restore_conn = |control: &Option<service::ConnectionSnapshot>| {
         control
             .as_ref()
-            .map(|(at, unix, received)| {
-                service::Connection::resume(SocketHandoff {
-                    descriptor: take(taken, *at)?,
-                    unix: *unix,
-                    received: received.clone(),
-                })
-                .context("resuming an engine's control connection")
+            .cloned()
+            .map(|snap| {
+                service::Connection::restore(snap, fds, &())
+                    .context("restoring an engine's control connection")
             })
             .transpose()
     };
     replicas
         .into_iter()
         .map(|replica| {
-            let head = resume(&replica.control)?;
+            let head = restore_conn(&replica.control)?;
             let peers = replica
                 .peer_controls
                 .iter()
-                .map(&mut resume)
+                .map(&mut restore_conn)
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Ok((replica, WorldControls { head, peers }))
         })
         .collect()
 }
 
-/// Infers the previous daemon's engine build from adopted replicas when resuming a handoff written
-/// by an older daemon that did not record `previous_build`.
-fn inferred_previous_build(replicas: &[ReplicaHandoff], current_build: &str) -> Option<String> {
+/// Infers the previous daemon's engine build from adopted replicas when resuming a checkpoint
+/// written by an older daemon that did not record `previous_build`.
+fn inferred_previous_build(replicas: &[ReplicaSnapshot], current_build: &str) -> Option<String> {
     replicas
         .iter()
         .map(|replica| replica.served.engine_config.executable.as_str())
@@ -2127,23 +1985,6 @@ fn rename_single_node_launch(
             }
         }
     }
-}
-
-fn resume_listener(
-    indexed: Indexed<(ListenerHandoff, usize)>,
-    taken: &mut [Option<OwnedFd>],
-) -> anyhow::Result<Listener> {
-    let Indexed {
-        value: (handoff, count),
-        at,
-    } = indexed;
-    let mut next = at..at + count;
-    Listener::resume(handoff, &mut || {
-        let index = next
-            .next()
-            .context("the listener's handoff lacks a descriptor")?;
-        take(taken, index)
-    })
 }
 
 mod succession;

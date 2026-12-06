@@ -149,9 +149,13 @@ fn a_unix_listener_removes_its_path_unless_adopted() {
     drop(listener);
     assert!(!path.exists());
 
-    let (descriptor, bound) = Listener::bind(&endpoint).unwrap().hand_over();
+    let mut fds = FdTable::new();
+    let snap = Listener::bind(&endpoint)
+        .unwrap()
+        .checkpoint(&mut fds)
+        .unwrap();
     assert!(path.exists());
-    let resumed = Listener::resume(descriptor, &bound).unwrap();
+    let resumed = Listener::restore(snap, &mut fds, &()).unwrap();
     assert_eq!(resumed.endpoint(), &endpoint);
     let mut near = Connection::connect(&endpoint).unwrap();
     let mut far = accept(&resumed);
@@ -363,17 +367,21 @@ fn a_failed_connection_passes_on_without_its_unwritten_frames() {
     let (mut connection, peer) = with_raw_peer();
     restrict_send_buffer(&connection);
     connection.send(&line(1 << 20)).unwrap();
-    assert!(!connection.passes_on(), "the frame is not written out yet");
+    assert!(
+        !connection.can_checkpoint(),
+        "the frame is not written out yet"
+    );
 
     // The peer closes with nothing read: its socket resets the connection.
     drop(peer);
     connection
         .flush()
         .expect_err("a flush to a peer that is gone fails");
-    let handed = connection
-        .hand_over()
+    let mut fds = FdTable::new();
+    let snap = connection
+        .checkpoint(&mut fds)
         .expect("a failed connection has nothing left to write");
-    let mut resumed = Connection::resume(handed).unwrap();
+    let mut resumed = Connection::restore(snap, &mut fds, &()).unwrap();
     receive::<Line>(&mut resumed).expect_err("the resumed connection finds the failure");
 }
 
@@ -550,7 +558,9 @@ fn an_adopted_connection_goes_on_with_what_it_received() {
         Line("first".into())
     );
 
-    let mut resumed = Connection::resume(receiver.hand_over().unwrap()).unwrap();
+    let mut fds = FdTable::new();
+    let snap = receiver.checkpoint(&mut fds).unwrap();
+    let mut resumed = Connection::restore(snap, &mut fds, &()).unwrap();
     assert_eq!(
         receive::<Line>(&mut resumed).unwrap(),
         Line("second".into())
@@ -568,7 +578,10 @@ fn an_adopted_connection_goes_on_with_what_it_received() {
         resumed.recv::<Line>(Duration::from_millis(100)).unwrap(),
         None
     );
-    let refused = resumed.hand_over().err().expect("a held descriptor stays");
+    let mut fds = FdTable::new();
+    let refused = resumed
+        .checkpoint(&mut fds)
+        .expect_err("a held descriptor stays");
     assert_eq!(refused.kind(), ErrorKind::WouldBlock);
 }
 
@@ -608,7 +621,9 @@ fn a_selective_take_leaves_the_other_frames_in_order() {
     );
     assert!(receiver.try_take(beat).unwrap().is_empty());
 
-    let mut resumed = Connection::resume(receiver.hand_over().unwrap()).unwrap();
+    let mut fds = FdTable::new();
+    let snap = receiver.checkpoint(&mut fds).unwrap();
+    let mut resumed = Connection::restore(snap, &mut fds, &()).unwrap();
     (&left)
         .write_all(&partial[frame::HEADER_BYTES + 2..])
         .unwrap();

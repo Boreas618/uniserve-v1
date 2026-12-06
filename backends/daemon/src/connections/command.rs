@@ -133,22 +133,26 @@ impl Listener {
         Ok(Self { listener, path })
     }
 
-    /// Goes on with the socket of `deployment` the process's previous image passed on.
-    pub(crate) fn resume(
-        listener: super::listener::Listener,
+    /// Restores the command socket of `deployment` from its [`super::listener::ListenerSnapshot`].
+    pub(crate) fn restore(
+        snap: super::listener::ListenerSnapshot,
+        fds: &mut service::FdTable,
         deployment: &str,
     ) -> anyhow::Result<Self> {
+        let listener =
+            <super::listener::Listener as service::Checkpointable>::restore(snap, fds, &())?;
         Ok(Self {
             listener,
             path: socket(deployment)?,
         })
     }
 
-    /// Duplicates of the listening socket and what the next image needs of it.
-    pub(crate) fn hand_over(
-        &mut self,
-    ) -> std::io::Result<(super::listener::ListenerHandoff, Vec<OwnedFd>)> {
-        self.listener.hand_over()
+    /// Captures a non-destructive [`super::listener::ListenerSnapshot`] into `fds`.
+    pub(crate) fn checkpoint_ref(
+        &self,
+        fds: &mut service::FdTable,
+    ) -> std::io::Result<super::listener::ListenerSnapshot> {
+        self.listener.checkpoint_ref(fds)
     }
 
     /// Accepts the next connection.

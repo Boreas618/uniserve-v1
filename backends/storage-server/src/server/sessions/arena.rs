@@ -34,7 +34,7 @@ use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank as ManifestRank, Req
 use storage::protocol::{ArenaClass, Region, Span};
 
 use super::Calibration;
-use super::handoff::{self, Rank, RunIndex};
+use super::placement::{self, Rank, RunIndex};
 use crate::buffer_pool::NamedPage;
 
 /// The entries a logical tensor of an appended class holds: a request's positions are numbered
@@ -154,7 +154,7 @@ pub(super) fn plan(
         if let Region::Tensor { key, .. } = &span.destination
             && let Some(endpoint) = remote.get(key)
         {
-            span.destination = handoff::region_at(Some(endpoint), span.destination, transport);
+            span.destination = placement::region_at(Some(endpoint), span.destination, transport);
         }
         placed.push(span);
     }
@@ -187,7 +187,7 @@ pub(super) fn plan(
         }
     }
     Ok(Plan {
-        spans: handoff::merge(placed),
+        spans: placement::merge(placed),
         moved: manifest
             .copies
             .iter()

@@ -1061,7 +1061,7 @@ impl Migration {
 }
 
 /// What a request's events carry across a daemon exec beside the engine stream they read and the
-/// request's record ([`RequestEvents::hand_over`], [`Migrator::take_over`]): the pending
+/// request's record ([`RequestEvents::checkpoint`], [`Migrator::take_over`]): the pending
 /// migration, consumer progress, migration count, and authoritative [`RecoveryCursor`]. Every
 /// field defaults to what an image that wrote none of them meant.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1123,8 +1123,8 @@ impl Continuity {
     }
 }
 
-/// A request's events as an exec hands them to the next image ([`RequestEvents::hand_over`]).
-pub(crate) struct Handed {
+/// A request's events checkpointed for the next daemon image ([`RequestEvents::checkpoint`]).
+pub(crate) struct RequestSnapshot {
     /// The engine's identity of the request whose stream the next image takes over; `None` while
     /// a migration is pending, whose continuation the next image submits instead.
     pub(crate) engine_request: Option<RequestId>,
@@ -1603,11 +1603,12 @@ impl RequestEvents {
         self.close(StreamCancelCause::DroppedStream);
     }
 
-    /// Detaches the request for a daemon exec and states what the next image goes on from
-    /// ([`Migrator::take_over`]): the engine stream it takes over, at the events the consumer
-    /// took, the request's record, and what its events carry (including [`RecoveryCursor`]);
-    /// `None` for a request that ended, or that an engine dropped before admitting it.
-    pub(crate) fn hand_over(&mut self) -> Option<Handed> {
+    /// Checkpoints and detaches the request for a daemon exec, returning what the next image goes
+    /// on from ([`Migrator::take_over`]): the engine stream it takes over, at the events the
+    /// consumer took, the request's record, and what its events carry (including
+    /// [`RecoveryCursor`]); `None` for a request that ended, or that an engine dropped before
+    /// admitting it.
+    pub(crate) fn checkpoint(&mut self) -> Option<RequestSnapshot> {
         if !self.open {
             return None;
         }
@@ -1629,7 +1630,7 @@ impl RequestEvents {
             let recovery = Some(entry.cursor.clone());
             (record, recovery)
         };
-        let handed = Handed {
+        let snapshot = RequestSnapshot {
             engine_request,
             consumed: self.stream.as_ref().map_or(0, EventStream::consumed),
             record,
@@ -1650,8 +1651,8 @@ impl RequestEvents {
             wal.unregister_entry(self.wal_id, &self.entry);
         }
         if let Some(stream) = &mut self.stream {
-            stream.hand_over();
+            stream.detach();
         }
-        Some(handed)
+        Some(snapshot)
     }
 }

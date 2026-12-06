@@ -13,10 +13,12 @@
 //! and owns from then on ([`Listener::resume`]).
 
 use std::io::{ErrorKind, Result};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use service::FdTable;
+use service::host::{SocketLock, SocketLockSnapshot};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio_util::either::Either;
 use tracing::trace;
@@ -53,16 +55,21 @@ impl std::fmt::Debug for LockedSocket {
     }
 }
 
-/// What the next image needs of a listener besides its descriptors: whether it is a Unix
-/// socket, that socket's path, and how the image owns its file.
+/// How a checkpointed Unix listener owns its socket file.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ListenerHandoff {
-    /// The Unix socket's path; `None` for a TCP listener.
-    unix: Option<PathBuf>,
-    /// Whether the socket's file is owned by the rename that bound it ([`Listener::bind_over`])
-    /// rather than through its lock.
-    #[serde(default)]
-    renamed: bool,
+enum UnixListenerOwner {
+    /// Owned through a [`SocketLock`] whose descriptor is stored in the [`FdTable`].
+    Lock(SocketLockSnapshot),
+    /// Owned by the rename that bound it ([`Listener::bind_over`]).
+    Renamed(PathBuf),
+}
+
+/// Serializable snapshot of [`Listener`] crossing a daemon checkpoint/restore boundary, referencing
+/// its socket (and optional lock) descriptor slots inside [`FdTable`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ListenerSnapshot {
+    fd: usize,
+    unix: Option<UnixListenerOwner>,
 }
 
 /// The filesystem entry of a Unix-domain socket this process renamed onto its path, removed
@@ -183,16 +190,14 @@ impl Listener {
         }
     }
 
-    /// Duplicates of the listening socket and what the next image needs beside it.
-    pub(crate) fn hand_over(&mut self) -> Result<(ListenerHandoff, Vec<OwnedFd>)> {
+    /// Captures a non-destructive [`ListenerSnapshot`], pushing duplicated listening socket (and
+    /// lock, when locked) descriptors into `fds`.
+    pub(crate) fn checkpoint_ref(&self, fds: &mut FdTable) -> Result<ListenerSnapshot> {
         match self {
-            Self::Tcp(listener) => Ok((
-                ListenerHandoff {
-                    unix: None,
-                    renamed: false,
-                },
-                vec![listener.as_fd().try_clone_to_owned()?],
-            )),
+            Self::Tcp(listener) => {
+                let fd = fds.push(listener.as_fd().try_clone_to_owned()?);
+                Ok(ListenerSnapshot { fd, unix: None })
+            }
             Self::Unix { listener, owner } => {
                 let path = match owner {
                     Some(Owner::Renamed { _file: file }) => file.path.clone(),
@@ -204,62 +209,21 @@ impl Listener {
                             std::io::Error::new(ErrorKind::InvalidInput, "an unnamed Unix socket")
                         })?,
                 };
-                let mut descriptors = vec![listener.as_fd().try_clone_to_owned()?];
-                let renamed = match owner {
+                let fd = fds.push(listener.as_fd().try_clone_to_owned()?);
+                let unix_owner = match owner {
                     Some(Owner::Lock(LockedSocket(lock))) => {
-                        descriptors.push(lock.duplicate()?);
-                        false
+                        let lock_fd = fds.push(lock.duplicate()?);
+                        UnixListenerOwner::Lock(SocketLockSnapshot {
+                            fd: lock_fd,
+                            socket: path,
+                        })
                     }
-                    Some(Owner::Renamed { .. }) | None => true,
+                    Some(Owner::Renamed { .. }) | None => UnixListenerOwner::Renamed(path),
                 };
-                Ok((
-                    ListenerHandoff {
-                        unix: Some(path),
-                        renamed,
-                    },
-                    descriptors,
-                ))
-            }
-        }
-    }
-
-    /// Accepts on a listening socket the process's previous image passed on.
-    pub(crate) fn resume(
-        handoff: ListenerHandoff,
-        next: &mut impl FnMut() -> anyhow::Result<OwnedFd>,
-    ) -> anyhow::Result<Self> {
-        let socket = next()?;
-        match handoff.unix {
-            Some(path) if handoff.renamed => {
-                let listener = std::os::unix::net::UnixListener::from(socket);
-                listener.set_nonblocking(true)?;
-                let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-                    anyhow::anyhow!("reading the socket {}: {error}", path.display())
-                })?;
-                Ok(Self::Unix {
-                    listener: UnixListener::from_std(listener)?,
-                    owner: Some(Owner::Renamed {
-                        _file: SocketFile {
-                            path,
-                            device: metadata.dev(),
-                            inode: metadata.ino(),
-                        },
-                    }),
+                Ok(ListenerSnapshot {
+                    fd,
+                    unix: Some(unix_owner),
                 })
-            }
-            Some(path) => {
-                let listener = std::os::unix::net::UnixListener::from(socket);
-                listener.set_nonblocking(true)?;
-                let lock = service::host::SocketLock::resume(next()?, path);
-                Ok(Self::Unix {
-                    listener: UnixListener::from_std(listener)?,
-                    owner: Some(Owner::Lock(LockedSocket(lock))),
-                })
-            }
-            None => {
-                let listener = std::net::TcpListener::from(socket);
-                listener.set_nonblocking(true)?;
-                Ok(Self::Tcp(TcpListener::from_std(listener)?))
             }
         }
     }
@@ -279,8 +243,60 @@ impl Listener {
     }
 }
 
+impl service::Checkpointable for Listener {
+    type Snapshot = ListenerSnapshot;
+    type Context = ();
+    type Error = anyhow::Error;
+
+    fn checkpoint(self, fds: &mut FdTable) -> anyhow::Result<ListenerSnapshot> {
+        let snap = self.checkpoint_ref(fds)?;
+        // Leave the socket file and lock intact for the successor that restores `snap`.
+        let _ = std::mem::ManuallyDrop::new(self);
+        Ok(snap)
+    }
+
+    fn restore(snap: ListenerSnapshot, fds: &mut FdTable, _ctx: &()) -> anyhow::Result<Self> {
+        let socket = fds.take(snap.fd)?;
+        match snap.unix {
+            Some(UnixListenerOwner::Renamed(path)) => {
+                let listener = std::os::unix::net::UnixListener::from(socket);
+                listener.set_nonblocking(true)?;
+                let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                    anyhow::anyhow!("reading the socket {}: {error}", path.display())
+                })?;
+                Ok(Self::Unix {
+                    listener: UnixListener::from_std(listener)?,
+                    owner: Some(Owner::Renamed {
+                        _file: SocketFile {
+                            path,
+                            device: metadata.dev(),
+                            inode: metadata.ino(),
+                        },
+                    }),
+                })
+            }
+            Some(UnixListenerOwner::Lock(lock_snap)) => {
+                let listener = std::os::unix::net::UnixListener::from(socket);
+                listener.set_nonblocking(true)?;
+                let lock = SocketLock::restore(lock_snap, fds, &())?;
+                Ok(Self::Unix {
+                    listener: UnixListener::from_std(listener)?,
+                    owner: Some(Owner::Lock(LockedSocket(lock))),
+                })
+            }
+            None => {
+                let listener = std::net::TcpListener::from(socket);
+                listener.set_nonblocking(true)?;
+                Ok(Self::Tcp(TcpListener::from_std(listener)?))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use service::{Checkpointable as _, FdTable};
+
     use super::Listener;
     use crate::config::AdminConfig;
 
@@ -364,16 +380,10 @@ mod tests {
     async fn a_renamed_socket_crosses_the_exec_at_its_path() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("admin.sock");
-        let mut previous = Listener::bind_over(&path, 0o600).unwrap();
-        let (handoff, descriptors) = previous.hand_over().unwrap();
-        let _previous = std::mem::ManuallyDrop::new(previous);
-        let mut descriptors = descriptors.into_iter();
-        let next = Listener::resume(handoff, &mut || {
-            descriptors
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("a descriptor"))
-        })
-        .unwrap();
+        let previous = Listener::bind_over(&path, 0o600).unwrap();
+        let mut fds = FdTable::new();
+        let snap = previous.checkpoint(&mut fds).unwrap();
+        let next = Listener::restore(snap, &mut fds, &()).unwrap();
         std::os::unix::net::UnixStream::connect(&path).unwrap();
         drop(next);
         assert!(!path.exists());
@@ -383,18 +393,12 @@ mod tests {
     async fn an_adopted_socket_stays_owned_by_the_next_image() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("hlse.sock");
-        let mut previous = Listener::bind(&uds(&path)).await.unwrap();
+        let previous = Listener::bind(&uds(&path)).await.unwrap();
 
-        let (handoff, descriptors) = previous.hand_over().unwrap();
-        let _previous = std::mem::ManuallyDrop::new(previous);
+        let mut fds = FdTable::new();
+        let snap = previous.checkpoint(&mut fds).unwrap();
         assert!(path.exists());
-        let mut descriptors = descriptors.into_iter();
-        let next = Listener::resume(handoff, &mut || {
-            descriptors
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("a descriptor"))
-        })
-        .unwrap();
+        let next = Listener::restore(snap, &mut fds, &()).unwrap();
         assert!(Listener::bind(&uds(&path)).await.is_err());
         std::os::unix::net::UnixStream::connect(&path).unwrap();
 

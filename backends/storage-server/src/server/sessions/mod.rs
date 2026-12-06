@@ -89,9 +89,9 @@
 //!   across its execs.
 
 mod arena;
-mod handoff;
 mod hosts;
 mod imports;
+mod placement;
 mod polling;
 pub(in crate::server) use polling::Grant;
 use polling::Notice;
@@ -100,7 +100,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -119,8 +119,8 @@ use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::Secrets;
 use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
-use handoff::{PartHost, Place, one_of_each, part_shape, unit_key};
 use hosts::Here;
+use placement::{PartHost, Place, one_of_each, part_shape, unit_key};
 use polling::HostPart;
 
 #[cfg(doc)]
@@ -181,10 +181,10 @@ pub(super) struct RemoteTransfers(Vec<(String, Vec<(Span, Here)>)>);
 pub(super) type LocalPages = (u64, Vec<(Key, u32)>, Vec<usize>);
 
 /// The placed device-region runs as a pre-copied ledger snapshot carries them.
-pub(in crate::server) type Places = Vec<(Place, handoff::Rank)>;
+pub(in crate::server) type Places = Vec<(Place, placement::Rank)>;
 
-/// The indexed map of placed device-region runs prepared before the handover boundary.
-pub(in crate::server) type PlacesMap = BTreeMap<Place, handoff::Rank>;
+/// The indexed map of placed device-region runs prepared before the switchover boundary.
+pub(in crate::server) type PlacesMap = BTreeMap<Place, placement::Rank>;
 
 /// Local child-process work a buffer pool notice asks the server's main loop to execute.
 pub(super) enum Dispatch {
@@ -257,7 +257,7 @@ pub(crate) struct Sessions {
     /// Storage Server of its host when it is another host, at which its runs'
     /// tensors are retained, the runs, and for a KV region how the rank lays
     /// its part of a unit out.
-    places: BTreeMap<Place, handoff::Rank>,
+    places: BTreeMap<Place, placement::Rank>,
     /// Incremented whenever `places` changes, so a handover's ledger pre-copy detects stale
     /// snapshots before placing the boundary.
     places_version: u64,
@@ -362,19 +362,19 @@ impl Running {
     }
 }
 
-/// What the sessions are as a two-process handover passes them at the boundary: what the
+/// Serializable snapshot of [`Sessions`] crossing a server switchover boundary: what the
 /// pools' thread holds beside each pool, whose pool the successor reached from its snapshot and
-/// log ([`polling::Boundary`]), the number of queue pairs, whose descriptors travel apart, and
-/// what the main loop keeps, with the version of the runtime interface each session agreed on.
-/// No task runs then.
+/// log ([`polling::Boundary`]), the [`service::FdTable`] slot indices of every queue pair's
+/// descriptors, and what the main loop keeps, with the version of the runtime interface each
+/// session agreed on. No task runs then.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct SessionsHandoff {
+pub(crate) struct SessionsSnapshot {
     pools: Vec<(String, polling::Boundary)>,
-    /// The queue pairs, whose descriptors travel apart,
-    /// [`storage::QueueDescriptors::COUNT`] per queue pair.
-    pub(crate) queues: usize,
+    /// Slot indices in the boundary's [`service::FdTable`] for every queue pair's descriptors
+    /// ([`storage::QueueDescriptors::COUNT`] per queue pair).
+    pub(crate) queue_fds: Vec<usize>,
     /// The open sessions. A session whose opener's connection closed is not among them: a
-    /// handover waits until every such session closed, since the server's follow of its
+    /// switchover waits until every such session closed, since the server's follow of its
     /// engine's processes does not cross it.
     open: Vec<(Engine, (ClientId, PoolSession))>,
     hosts: Vec<((String, String), HostRegion)>,
@@ -396,9 +396,9 @@ pub(crate) struct SessionsHandoff {
     retiring: Vec<(String, String)>,
 }
 
-/// The buffer pools' thread of a handover's successor before the boundary: it restores the
+/// The buffer pools' thread of a switchover's successor before the boundary: it restores the
 /// predecessor's pools from their snapshots and replays their logs as they arrive, and serves
-/// them once the sessions take it over ([`Sessions::take_over`]).
+/// them once the sessions restore over it ([`Sessions::restore`]).
 pub(crate) struct Restoring {
     thread: polling::Thread,
 }
@@ -541,7 +541,7 @@ impl Sessions {
     }
 
     /// The units of its region the page `page` of `deployment` covers, as the region's ranks
-    /// place them ([`handoff::Rank`]): its first unit and its count, of the bytes of one rank's
+    /// place them ([`placement::Rank`]): its first unit and its count, of the bytes of one rank's
     /// part of a unit. A page that does not start and end on a unit's boundary covers no whole
     /// units, and the ranks place no bytes of it apart from its neighbours'.
     ///
@@ -549,7 +549,7 @@ impl Sessions {
     ///
     /// A region no session of the deployment stated, or a page that covers no whole units.
     pub(super) fn units(&self, deployment: &str, page: &NamedPage) -> Result<NamedRun, String> {
-        handoff::units(&self.part_bytes, deployment, page)
+        placement::units(&self.part_bytes, deployment, page)
     }
 
     /// The tensor byte ranges, on this host, of the pages `pages` of `deployment`'s regions in
@@ -562,7 +562,7 @@ impl Sessions {
         memories: &[String],
         pages: &[NamedPage],
     ) -> Vec<(Key, storage::Location, u64, u64)> {
-        handoff::run_bytes(&self.part_bytes, &self.places, deployment, memories, pages)
+        placement::run_bytes(&self.part_bytes, &self.places, deployment, memories, pages)
     }
 
     /// The head published `epoch` of `deployment`: its update is committed,
@@ -669,18 +669,21 @@ impl Sessions {
         self.thread.call(move |pools| pools.snapshot(outbox))?
     }
 
-    /// Places the boundary of a handover once no pool task runs on a child or another host,
+    /// Places the boundary of a switchover once no pool task runs on a child or another host,
     /// no part of one is lost here or on a lost child, and the pools' thread has no task
     /// outstanding but the quarantined ones: the thread stops serving in the same call
-    /// ([`polling::Pools::boundary`]). Returns the sessions as the successor takes them, with
-    /// the queue pairs' descriptors; `None` while a task runs, the pools serving on. The
+    /// ([`polling::Pools::boundary`]). Returns the sessions snapshot with queue descriptors
+    /// registered in `fds`; `None` while a task runs, the pools serving on. The
     /// sessions stay this server's until the successor serves them ([`Self::retire`]) or
     /// refuses them ([`Self::resume_serving`]).
     ///
     /// # Errors
     ///
     /// Fails when the pools' thread ended or a pool's boundary cannot be placed.
-    pub(crate) fn boundary(&self) -> io::Result<Option<(SessionsHandoff, Vec<OwnedFd>)>> {
+    pub(crate) fn boundary(
+        &self,
+        fds: &mut service::FdTable,
+    ) -> io::Result<Option<SessionsSnapshot>> {
         if !self.lost.is_empty() || !self.lost_here.is_empty() || !self.running.is_empty() {
             return Ok(None);
         }
@@ -691,9 +694,10 @@ impl Sessions {
         else {
             return Ok(None);
         };
-        let handoff = SessionsHandoff {
+        let queue_fds = descriptors.into_iter().map(|fd| fds.push(fd)).collect();
+        let snap = SessionsSnapshot {
             pools,
-            queues: descriptors.len() / storage::QueueDescriptors::COUNT,
+            queue_fds,
             open: self
                 .open
                 .iter()
@@ -740,10 +744,10 @@ impl Sessions {
             unnamed: self.unnamed.clone(),
             retiring: self.retiring.iter().cloned().collect(),
         };
-        Ok(Some((handoff, descriptors)))
+        Ok(Some(snap))
     }
 
-    /// The handover that carried the pools ended before a boundary: their snapshots and logs
+    /// The switchover that carried the pools ended before a boundary: their snapshots and logs
     /// leave no more.
     pub(crate) fn end_precopy(&self) {
         self.thread.send(polling::Pools::end_precopy);
@@ -764,34 +768,40 @@ impl Sessions {
         self.thread.call(polling::Pools::retire)
     }
 
-    /// The versions of the runtime interface the sessions agreed on: each one a handover's
+    /// The versions of the runtime interface the sessions agreed on: each one a switchover's
     /// successor must speak to go on with them.
     pub(crate) fn versions(&self) -> BTreeSet<u32> {
         self.versions.values().copied().collect()
     }
 
-    /// The sessions a predecessor handed over at the boundary, served by `restoring`, the
-    /// thread that restored the predecessor's pools, from the queue pairs of `queues`.
+    /// Restores [`Sessions`] from a predecessor's [`SessionsSnapshot`] at the boundary, pulling
+    /// queue pair descriptors from `fds` and taking over `restoring`.
     ///
     /// # Errors
     ///
-    /// Fails when the thread cannot take the pools over ([`polling::Pools::take_over`]).
-    pub(crate) fn take_over(
-        handoff: SessionsHandoff,
+    /// Fails when a queue descriptor slot is invalid or the thread cannot take the pools over
+    /// ([`polling::Pools::take_over`]).
+    pub(crate) fn restore(
+        snap: SessionsSnapshot,
+        fds: &mut service::FdTable,
         places: PlacesMap,
         restoring: Restoring,
-        queues: Vec<OwnedFd>,
         settings: &ServerSettings,
     ) -> io::Result<Self> {
-        let pools = handoff.pools;
+        let queues = snap
+            .queue_fds
+            .into_iter()
+            .map(|slot| fds.take(slot))
+            .collect::<io::Result<Vec<_>>>()?;
+        let pools = snap.pools;
         restoring
             .thread
             .call(move |thread| thread.take_over(pools, queues))??;
         let mut sessions = Self::with(restoring.thread, settings)?;
-        sessions.open = handoff.open.into_iter().collect();
-        sessions.hosts = handoff.hosts.into_iter().collect();
-        sessions.part_bytes = handoff.part_bytes.into_iter().collect();
-        sessions.parts = handoff.parts.into_iter().collect();
+        sessions.open = snap.open.into_iter().collect();
+        sessions.hosts = snap.hosts.into_iter().collect();
+        sessions.part_bytes = snap.part_bytes.into_iter().collect();
+        sessions.parts = snap.parts.into_iter().collect();
         sessions.next_pool = sessions
             .parts
             .values()
@@ -799,19 +809,19 @@ impl Sessions {
             .max()
             .unwrap_or(1);
         sessions.places = places;
-        sessions.remote = handoff.remote.into_iter().collect();
-        sessions.next = handoff.next;
-        sessions.rolled = handoff.rolled.into_iter().collect();
-        sessions.versions = handoff.versions.into_iter().collect();
-        sessions.quarantined = handoff
+        sessions.remote = snap.remote.into_iter().collect();
+        sessions.next = snap.next;
+        sessions.rolled = snap.rolled.into_iter().collect();
+        sessions.versions = snap.versions.into_iter().collect();
+        sessions.quarantined = snap
             .quarantined
             .into_iter()
             .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
             .collect();
-        sessions.secrets = Secrets::of(handoff.secrets);
-        sessions.host_names = handoff.host_names.into_iter().collect();
-        sessions.unnamed = handoff.unnamed;
-        sessions.retiring = handoff.retiring.into_iter().collect();
+        sessions.secrets = Secrets::of(snap.secrets);
+        sessions.host_names = snap.host_names.into_iter().collect();
+        sessions.unnamed = snap.unnamed;
+        sessions.retiring = snap.retiring.into_iter().collect();
         Ok(sessions)
     }
 
@@ -1202,7 +1212,7 @@ impl Sessions {
             memory.to_owned(),
             part,
         );
-        let rank = handoff::Rank {
+        let rank = placement::Rank {
             endpoint: None,
             runs: runs.to_vec(),
             layout,
@@ -1248,7 +1258,7 @@ impl Sessions {
             memory.to_owned(),
             part,
         );
-        let rank = handoff::Rank {
+        let rank = placement::Rank {
             endpoint: Some(endpoint.to_owned()),
             runs: runs.to_vec(),
             layout,
@@ -2007,8 +2017,8 @@ impl Sessions {
         epoch: Option<u64>,
         region: &str,
         memory: &str,
-    ) -> BTreeMap<u32, &handoff::Rank> {
-        handoff::ranks(&self.places, deployment, epoch, region, memory)
+    ) -> BTreeMap<u32, &placement::Rank> {
+        placement::ranks(&self.places, deployment, epoch, region, memory)
     }
 
     /// A pool's task starts: a transfer goes to the Transfer Servers of the
@@ -2031,7 +2041,7 @@ impl Sessions {
         let running = Running::new(session.clone(), task, keys);
         self.running.insert(number, running);
         let started = if copies.iter().all(|copy| copy.key.is_none()) {
-            handoff::transfer_blocks(
+            placement::transfer_blocks(
                 &self.part_bytes,
                 &self.places,
                 &session.0,

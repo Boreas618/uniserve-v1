@@ -31,8 +31,8 @@ use storage::runtime::OwnerId;
 use storage::{Client, Result};
 
 use super::arena;
-use super::handoff::Rank;
 use super::hosts::Here;
+use super::placement::Rank;
 use super::polling::{Notice, Notifier};
 use super::{Calibration, Dispatch, PoolTask, Running, Session, Sessions};
 use crate::ClientId;

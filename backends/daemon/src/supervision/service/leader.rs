@@ -44,7 +44,7 @@ pub(crate) fn serve_leader(
             held: Vec::new(),
             directing: Vec::new(),
             updater,
-            handover: None,
+            switchover: None,
             next_member_exec: 1,
             member_exec: None,
         },
@@ -95,14 +95,14 @@ impl LeaderService {
         // from now on learns them, so the next epoch may run ranks there.
         if let Some(joins) = &mut self.joins {
             for member in joins.admit(&self.members)? {
-                self.check_rejoin_handover(&member);
+                self.check_rejoin_switchover(&member);
                 self.nodes.push(member.node());
                 self.nodes.sort_by_key(|node| node.node_rank);
                 self.members.push(member);
             }
         }
-        // Planned leader handover commands from the leader node orchestration.
-        self.serve_handover_ops();
+        // Planned leader switchover commands from the leader node orchestration.
+        self.serve_switchover_ops();
         // The requests that awaited a node that joined now go to it; those whose wait ended are
         // refused.
         self.serve_held();
@@ -349,8 +349,8 @@ impl LeaderService {
         let mut lost = Vec::new();
         let mut replies = Vec::new();
         let mut exits = Vec::new();
-        let mut handover_replies = Vec::new();
-        let mut handover_dones = Vec::new();
+        let mut switchover_replies = Vec::new();
+        let mut switchover_dones = Vec::new();
         let mut member_exec_replies = Vec::new();
         for member in &mut self.members {
             loop {
@@ -395,12 +395,12 @@ impl LeaderService {
                     Ok(Some(FromMember {
                         kind: Some(from_member::Kind::HandoverReply(reply)),
                     })) => {
-                        handover_replies.push((member.host.clone(), reply));
+                        switchover_replies.push((member.host.clone(), reply));
                     }
                     Ok(Some(FromMember {
                         kind: Some(from_member::Kind::HandoverDone(done)),
                     })) => {
-                        handover_dones.push((member.host.clone(), done));
+                        switchover_dones.push((member.host.clone(), done));
                     }
                     Ok(Some(FromMember {
                         kind: Some(from_member::Kind::MemberExecReply(reply)),
@@ -421,11 +421,11 @@ impl LeaderService {
                 }
             }
         }
-        for (host, reply) in handover_replies {
-            self.on_handover_reply(&host, reply);
+        for (host, reply) in switchover_replies {
+            self.on_switchover_reply(&host, reply);
         }
-        for (host, done) in handover_dones {
-            self.on_handover_done(&host, done);
+        for (host, done) in switchover_dones {
+            self.on_switchover_done(&host, done);
         }
         for (host, reply) in member_exec_replies {
             self.on_member_exec_reply(&host, reply);
@@ -538,9 +538,9 @@ impl LeaderService {
             .filter(|member| lost.contains(&member.node_rank))
             .map(|member| member.host.clone())
             .collect();
-        if let Some(ActiveHandover::Taken {
+        if let Some(ActiveSwitchover::Taken {
             target, finished, ..
-        }) = &mut self.handover
+        }) = &mut self.switchover
             && lost_hosts.iter().any(|host| host == target)
         {
             *finished = true;
@@ -660,7 +660,7 @@ impl LeaderService {
             self.local.supervisor.next_look(),
             self.next_expiry(),
             held,
-            self.handover_deadline(),
+            self.switchover_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -670,19 +670,20 @@ impl LeaderService {
         Ok(())
     }
 
-    /// Processes handover commands from the leader node orchestration.
-    pub(super) fn serve_handover_ops(&mut self) {
-        while let Ok(op) = self.updater.handover.try_recv() {
+    /// Processes planned leader switchover and member-exec commands from the leader node
+    /// orchestration.
+    pub(super) fn serve_switchover_ops(&mut self) {
+        while let Ok(op) = self.updater.switchover.try_recv() {
             match op {
-                HandoverOp::Check { target, reply } => {
+                SwitchoverOp::Check { target, reply } => {
                     let result = match self.members.iter().find(|member| member.host == target) {
-                        Some(member) if member.version >= proto::HANDOVER => Ok(HandoverTarget {
+                        Some(member) if member.version >= proto::HANDOVER => Ok(SwitchoverTarget {
                             address: member.address.clone(),
                             peer_secret: self.local.claims.current_peer_secret().map(|s| s.0),
                         }),
                         Some(member) => Err(anyhow::anyhow!(
                             "target node {target} speaks engine interface v{}, which predates \
-                             planned leader handover (v{})",
+                             planned leader switchover (v{})",
                             member.version,
                             proto::HANDOVER
                         )),
@@ -692,7 +693,7 @@ impl LeaderService {
                     };
                     let _ = reply.send(result);
                 }
-                HandoverOp::Send {
+                SwitchoverOp::Send {
                     target,
                     revision,
                     state,
@@ -726,8 +727,8 @@ impl LeaderService {
                             }
                         }
                     } else {
-                        let _ = reply.send(HandoverOutcome::Refused(format!(
-                            "target node {target} disconnected before handover state was sent"
+                        let _ = reply.send(SwitchoverOutcome::Refused(format!(
+                            "target node {target} disconnected before switchover state was sent"
                         )));
                         continue;
                     }
@@ -736,16 +737,16 @@ impl LeaderService {
                             target,
                             revision,
                             %error,
-                            "sending handover payload failed; staying in handing state until target answers or rejoins"
+                            "sending switchover payload failed; staying in switching state until target answers or rejoins"
                         );
                     }
-                    self.handover = Some(ActiveHandover::AwaitingReply {
+                    self.switchover = Some(ActiveSwitchover::AwaitingReply {
                         target,
                         revision,
                         reply,
                     });
                 }
-                HandoverOp::Finish {
+                SwitchoverOp::Finish {
                     target,
                     revision,
                     new_join,
@@ -772,8 +773,8 @@ impl LeaderService {
                     }
                     let target_connected = self.members.iter().any(|m| m.host == target);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    match &mut self.handover {
-                        Some(ActiveHandover::Taken {
+                    match &mut self.switchover {
+                        Some(ActiveSwitchover::Taken {
                             revision: rev,
                             done: slot,
                             finished,
@@ -785,7 +786,7 @@ impl LeaderService {
                             *slot = Some((done, deadline));
                         }
                         _ => {
-                            self.handover = Some(ActiveHandover::Taken {
+                            self.switchover = Some(ActiveSwitchover::Taken {
                                 target,
                                 revision,
                                 done: Some((done, deadline)),
@@ -794,16 +795,16 @@ impl LeaderService {
                         }
                     }
                 }
-                HandoverOp::Cancel => {
-                    self.handover = None;
+                SwitchoverOp::Cancel => {
+                    self.switchover = None;
                 }
-                HandoverOp::HandStorage { channel, reply } => {
-                    let _ = reply.send(self.local.claims.hand_storage(channel));
+                SwitchoverOp::SwitchStorage { channel, reply } => {
+                    let _ = reply.send(self.local.claims.switch_storage(channel));
                 }
-                HandoverOp::TakeStorageBack(storage) => {
+                SwitchoverOp::TakeStorageBack(storage) => {
                     self.local.claims.take_storage_back(*storage);
                 }
-                HandoverOp::MemberExec {
+                SwitchoverOp::MemberExec {
                     image,
                     digest,
                     has_sysroot,
@@ -877,7 +878,7 @@ impl LeaderService {
                         });
                     }
                 }
-                HandoverOp::MemberExecRollback { hosts, reply } => {
+                SwitchoverOp::MemberExecRollback { hosts, reply } => {
                     let id = self.next_member_exec;
                     self.next_member_exec = self.next_member_exec.saturating_add(1);
                     let mut pending = std::collections::BTreeSet::new();
@@ -926,7 +927,7 @@ impl LeaderService {
                         });
                     }
                 }
-                HandoverOp::MemberExecCommit => {
+                SwitchoverOp::MemberExecCommit => {
                     self.local.supervisor.clear_previous();
                     for member in &mut self.members {
                         if !member.supports_exec {
@@ -939,7 +940,7 @@ impl LeaderService {
                         });
                     }
                 }
-                HandoverOp::MemberExecCancel => {
+                SwitchoverOp::MemberExecCancel => {
                     self.member_exec = None;
                 }
             }
@@ -979,10 +980,10 @@ impl LeaderService {
         }
     }
 
-    fn on_handover_reply(&mut self, host: &str, reply: HandoverReply) {
+    fn on_switchover_reply(&mut self, host: &str, reply: HandoverReply) {
         let matches = matches!(
-            &self.handover,
-            Some(ActiveHandover::AwaitingReply {
+            &self.switchover,
+            Some(ActiveSwitchover::AwaitingReply {
                 target,
                 revision,
                 ..
@@ -991,43 +992,43 @@ impl LeaderService {
         if !matches {
             return;
         }
-        let Some(ActiveHandover::AwaitingReply {
+        let Some(ActiveSwitchover::AwaitingReply {
             target,
             revision,
             reply: tx,
-        }) = self.handover.take()
+        }) = self.switchover.take()
         else {
             return;
         };
         if reply.taken {
-            self.handover = Some(ActiveHandover::Taken {
+            self.switchover = Some(ActiveSwitchover::Taken {
                 target,
                 revision,
                 done: None,
                 finished: false,
             });
-            let _ = tx.send(HandoverOutcome::Taken {
+            let _ = tx.send(SwitchoverOutcome::Taken {
                 requests: reply.requests,
                 process: reply.process,
                 join: (!reply.join.is_empty()).then_some(reply.join),
             });
         } else {
             let reason = if reply.error.is_empty() {
-                format!("target node {target} refused the leader handover")
+                format!("target node {target} refused the leader switchover")
             } else {
                 reply.error
             };
-            let _ = tx.send(HandoverOutcome::Refused(reason));
+            let _ = tx.send(SwitchoverOutcome::Refused(reason));
         }
     }
 
-    fn on_handover_done(&mut self, host: &str, done: HandoverDone) {
-        if let Some(ActiveHandover::Taken {
+    fn on_switchover_done(&mut self, host: &str, done: HandoverDone) {
+        if let Some(ActiveSwitchover::Taken {
             target,
             revision,
             finished,
             ..
-        }) = &mut self.handover
+        }) = &mut self.switchover
             && target == host
             && *revision == done.revision
         {
@@ -1035,53 +1036,53 @@ impl LeaderService {
         }
     }
 
-    /// If a handover target crashed and restarted as a member without taking the handed revision,
+    /// If a switchover target crashed and restarted as a member without taking the revision,
     /// `Leadership.tla::Resume` allows the leader to roll back and resume leading.
-    fn check_rejoin_handover(&mut self, member: &Membership) {
+    fn check_rejoin_switchover(&mut self, member: &Membership) {
         let should_resume = matches!(
-            &self.handover,
-            Some(ActiveHandover::AwaitingReply { target, revision, .. })
+            &self.switchover,
+            Some(ActiveSwitchover::AwaitingReply { target, revision, .. })
                 if *target == member.host
-                    && !matches!(member.rejoin_handover, Some((rev, true, _)) if rev == *revision)
+                    && !matches!(member.rejoin_switchover, Some((rev, true, _)) if rev == *revision)
         );
         if !should_resume {
             return;
         }
-        let Some(ActiveHandover::AwaitingReply {
+        let Some(ActiveSwitchover::AwaitingReply {
             target,
             revision,
             reply,
-        }) = self.handover.take()
+        }) = self.switchover.take()
         else {
             return;
         };
-        let reason = match &member.rejoin_handover {
+        let reason = match &member.rejoin_switchover {
             Some((rev, false, refused)) if *rev == revision && !refused.is_empty() => {
                 refused.clone()
             }
             _ => format!(
-                "target node {target} restarted as a member without taking handover revision {revision}"
+                "target node {target} restarted as a member without taking switchover revision {revision}"
             ),
         };
-        let _ = reply.send(HandoverOutcome::Refused(reason));
+        let _ = reply.send(SwitchoverOutcome::Refused(reason));
     }
 
-    fn handover_deadline(&self) -> Option<std::time::Duration> {
-        let Some(ActiveHandover::Taken {
+    fn switchover_deadline(&self) -> Option<std::time::Duration> {
+        let Some(ActiveSwitchover::Taken {
             done: Some((_, deadline)),
             finished: false,
             ..
-        }) = &self.handover
+        }) = &self.switchover
         else {
             return None;
         };
         Some(deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
-    pub(super) fn take_finished_handover(&mut self) -> Option<Sender<anyhow::Result<()>>> {
+    pub(super) fn take_finished_switchover(&mut self) -> Option<Sender<anyhow::Result<()>>> {
         let ready = matches!(
-            &self.handover,
-            Some(ActiveHandover::Taken {
+            &self.switchover,
+            Some(ActiveSwitchover::Taken {
                 done: Some((_, deadline)),
                 finished,
                 ..
@@ -1090,10 +1091,10 @@ impl LeaderService {
         if !ready {
             return None;
         }
-        let Some(ActiveHandover::Taken {
+        let Some(ActiveSwitchover::Taken {
             done: Some((tx, _)),
             ..
-        }) = self.handover.take()
+        }) = self.switchover.take()
         else {
             return None;
         };

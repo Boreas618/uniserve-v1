@@ -536,13 +536,14 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
 
     let gpus =
         crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
-    let mut supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin.clone());
+    let supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin.clone());
     let current_build = supervisor.build.clone();
     let old_build = "2.0.0+oldbuild00000000";
     let unknown_build = "2.0.0+otherbuild000000";
 
-    // Hand over and adopt with the previous executable and sysroot retained.
-    let (handoff, descriptors) = supervisor.hand_over().unwrap();
+    // Checkpoint and restore with the previous executable and sysroot retained.
+    let mut fds = ::service::FdTable::new();
+    let snap = ::service::Checkpointable::checkpoint(supervisor, &mut fds).unwrap();
     let previous = PreviousImage {
         build: Some(old_build.to_owned()),
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
@@ -551,7 +552,9 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
         ))),
     };
     let mut supervisor =
-        Supervisor::adopt("n0".to_owned(), handoff, descriptors, Some(previous)).unwrap();
+        <Supervisor as ::service::Checkpointable>::restore(snap, &mut fds, &"n0".to_owned())
+            .unwrap()
+            .with_previous(Some(previous));
     supervisor.image = current_bin.clone();
 
     // 1. Old-epoch launch runs the previous image with the previous sysroot.

@@ -128,38 +128,38 @@ fn lend() -> Lend {
     }
 }
 
-/// The events the next image of a daemon exec goes on with: `events` handed over as a
-/// response's choice crosses the exec, encoded and decoded as the handoff carries it
-/// (`node::choices::ChoiceHandoff`), and taken over on `leader`'s replica `replica`.
+/// The events the next image of a daemon exec goes on with: `events` checkpointed as a
+/// response's choice crosses the exec, encoded and decoded as the checkpoint carries it
+/// (`node::choices::ChoiceSnapshot`), and taken over on `leader`'s replica `replica`.
 fn across_exec(
     leader: &crate::leader::Leader,
     replica: usize,
     events: &mut RequestEvents,
 ) -> RequestEvents {
-    use crate::node::choices::ChoiceHandoff;
+    use crate::node::choices::ChoiceSnapshot;
 
-    let handed = events.hand_over().expect("an open request is handed over");
-    let handoff = ChoiceHandoff {
+    let saved = events.checkpoint().expect("an open request checkpoints");
+    let snapshot = ChoiceSnapshot {
         replica,
-        engine_request: handed.engine_request.map_or(0, |id| id.0),
-        consumed: handed.consumed,
-        record: handed.record,
+        engine_request: saved.engine_request.map_or(0, |id| id.0),
+        consumed: saved.consumed,
+        record: saved.record,
         ended: false,
-        continuity: handed.continuity,
+        continuity: saved.continuity,
     };
-    let encoded = service::msgpack::encode(&handoff).unwrap();
-    let handoff: ChoiceHandoff = service::msgpack::decode_lenient(&encoded).unwrap();
-    let record = handoff
+    let encoded = service::msgpack::encode(&snapshot).unwrap();
+    let snapshot: ChoiceSnapshot = service::msgpack::decode_lenient(&encoded).unwrap();
+    let record = snapshot
         .record
         .as_deref()
         .map(|bytes| Request::from_wire(prost::Message::decode(bytes).unwrap()).unwrap());
     leader
         .take_over(
-            handoff.replica,
-            RequestId(handoff.engine_request),
-            handoff.consumed,
+            snapshot.replica,
+            RequestId(snapshot.engine_request),
+            snapshot.consumed,
             record,
-            &handoff.continuity,
+            &snapshot.continuity,
         )
         .unwrap()
 }

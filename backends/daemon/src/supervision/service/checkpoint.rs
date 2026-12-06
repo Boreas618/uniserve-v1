@@ -1,39 +1,40 @@
-//! Supervision service handoff serialization, connection passing, and exec resumption.
+//! Supervision service checkpoint/restore serialization and exec resumption.
+
+use ::service::{ConnectionSnapshot, FdTable, ListenerSnapshot};
 
 use super::*;
 
-/// What a daemon's service hands its next image across an exec: its state,
-/// beside the descriptors that travel with it in the order the fields name
-/// them.
+/// Serializable snapshot of the daemon's supervision service crossing a checkpoint/restore
+/// boundary, indexing all socket, pidfd, reservation, GPU-lock, and claim descriptors in
+/// [`FdTable`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ServiceHandoff {
+pub(crate) enum ServiceSnapshot {
     Leader {
         /// The leader's node as this image names it, which earlier builds name the resumed
         /// leader by. This build names it as the configuration the next image serves with does
-        /// ([`resume`]): the same name, unless the change the exec serves made the node the
+        /// ([`restore`]): the same name, unless the change the exec serves made the node the
         /// leader of several, whose entry of `hosts` names it from then on.
         host: String,
         /// The earlier single-node host name of an adopted engine when this leader grew from one
         /// node to several (`Shrunk` report normalization).
         #[serde(default)]
         previous_host: Option<String>,
-        /// The process socket's endpoint; its descriptor comes first.
-        listener: ::service::Endpoint,
-        /// The members' endpoint, when the deployment names one; its descriptor follows the
-        /// process socket's. A node whose hello is still awaited joins again.
-        joins: Option<::service::Endpoint>,
-        /// Each connection of the process socket, after the listeners.
-        peers: Vec<PeerHandoff>,
+        /// The process socket's listener snapshot.
+        listener: ListenerSnapshot,
+        /// The members' join listener snapshot, when the deployment accepts other nodes.
+        joins: Option<ListenerSnapshot>,
+        /// Each connection of the process socket.
+        peers: Vec<PeerSnapshot>,
         next_connection: u64,
-        /// Each member's connection, after the peers'.
-        members: Vec<MemberHandoff>,
+        /// Each member's connection.
+        members: Vec<MemberSnapshot>,
         /// The deployment's nodes (`proto::process::Node`, encoded).
         nodes: Vec<Vec<u8>>,
         /// Each pending stop: its asker and request, its reply so far (encoded) and the members
         /// that have not replied.
         stops: Vec<(Asker, u64, Vec<u8>, Vec<u32>)>,
         /// The pending stops this node has not replied to yet, by asker and request: their
-        /// processes are ending in the supervisor's handoff.
+        /// processes are ending in the supervisor's snapshot.
         #[serde(default)]
         stopping: Vec<(Asker, u64)>,
         /// The launches of the nodes the leader lost ([`InDoubt`]).
@@ -42,31 +43,31 @@ pub(crate) enum ServiceHandoff {
         /// What each pending stop names and the leases of lost nodes it awaits, by asker and
         /// request ([`PendingStop`]).
         #[serde(default)]
-        stop_leases: Vec<StopLeaseHandoff>,
+        stop_leases: Vec<StopLeaseSnapshot>,
         /// The lease the members that join from now on run their processes under; the next
-        /// image grants its own (`Daemon::resume`), and a failed exec goes on with this one.
+        /// image grants its own (`Daemon::restore`), and a failed exec goes on with this one.
         #[serde(default = "super::super::lease::default_node_lease")]
         node_lease: std::time::Duration,
-        /// The claims' and processes' descriptors follow the members'.
-        local: Box<LocalHandoff>,
+        /// The node's local claims and supervised processes.
+        local: Box<LocalSnapshot>,
     },
     Member {
-        /// The leader's connection, whose descriptor comes first.
-        leader: ConnectionHandoff,
+        /// The leader's connection snapshot.
+        leader: ConnectionSnapshot,
         /// The version of the engine interface the leader's connection agreed on at the join.
         version: u32,
         /// The lease the member runs its processes under, as it stands ([`Lease`]); `None` for a
         /// member that holds none.
         #[serde(default)]
         lease: Option<Lease>,
-        local: Box<LocalHandoff>,
+        local: Box<LocalSnapshot>,
     },
 }
 
 /// What a pending stop names and the leases of lost nodes it awaits, beside its reply in the
-/// leader's handoff.
+/// leader's snapshot.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StopLeaseHandoff {
+pub(crate) struct StopLeaseSnapshot {
     asker: Asker,
     request: u64,
     group: String,
@@ -75,7 +76,7 @@ pub(crate) struct StopLeaseHandoff {
     fenced: Vec<u64>,
 }
 
-impl ServiceHandoff {
+impl ServiceSnapshot {
     /// Whether the service is a leader's that accepts no other node: one started as the only
     /// node of its deployment, whose next image binds its [`super::super::Network`] when the
     /// configuration it serves with lists several.
@@ -88,9 +89,8 @@ impl ServiceHandoff {
     pub(crate) fn join_port(&self) -> Option<u16> {
         match self {
             Self::Leader {
-                joins: Some(endpoint),
-                ..
-            } => endpoint.port(),
+                joins: Some(joins), ..
+            } => joins.endpoint.port(),
             _ => None,
         }
     }
@@ -111,52 +111,26 @@ impl ServiceHandoff {
     }
 }
 
-/// A connection's state, its descriptor travelling apart.
+/// A connection of the process socket captured in [`ServiceSnapshot`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ConnectionHandoff {
-    unix: bool,
-    #[serde(with = "serde_bytes")]
-    received: Vec<u8>,
-}
-
-impl ConnectionHandoff {
-    pub(super) fn of(connection: &SocketHandoff) -> Self {
-        Self {
-            unix: connection.unix,
-            received: connection.received.clone(),
-        }
-    }
-
-    pub(super) fn resume(self, descriptor: OwnedFd) -> anyhow::Result<Connection> {
-        Ok(Connection::resume(SocketHandoff {
-            descriptor,
-            unix: self.unix,
-            received: self.received,
-        })?)
-    }
-}
-
-/// A connection of the process socket, its descriptor travelling apart: its identity and the role
-/// its hello gave it, which the next image keeps.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PeerHandoff {
+pub(crate) struct PeerSnapshot {
     id: u64,
     role: Role,
     /// The version of the engine interface the connection agreed on, which the next image goes
     /// on speaking on it.
     version: u32,
-    connection: ConnectionHandoff,
+    connection: ConnectionSnapshot,
 }
 
-/// A member's connection, its descriptor travelling apart.
+/// A member's connection captured in [`ServiceSnapshot`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct MemberHandoff {
+pub(crate) struct MemberSnapshot {
     node_rank: u32,
     host: String,
     address: String,
     /// The version of the engine interface the member's join agreed on.
     version: u32,
-    connection: ConnectionHandoff,
+    connection: ConnectionSnapshot,
     /// The launches it started and has not reported ended.
     #[serde(default)]
     started: Vec<InDoubt>,
@@ -165,7 +139,7 @@ pub(crate) struct MemberHandoff {
     lease: Option<std::time::Duration>,
     #[serde(default)]
     heard: u64,
-    /// The leader's floor for the member's expiry from the exec it stated before this handoff
+    /// The leader's floor for the member's expiry from the exec it stated before this checkpoint
     /// ([`Membership::held`]).
     #[serde(default)]
     held: u64,
@@ -173,51 +147,51 @@ pub(crate) struct MemberHandoff {
     supports_exec: bool,
 }
 
-/// The handoff of the supervisor's processes and the node's claims.
+/// Snapshot of this node's supervised processes and storage claims.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct LocalHandoff {
-    pub(super) claims: claims::Handoff,
-    pub(super) claim_descriptors: usize,
-    pub(super) processes: ProcessesHandoff,
-    pub(super) process_descriptors: usize,
+pub(crate) struct LocalSnapshot {
+    pub(super) claims: claims::ClaimsSnapshot,
+    pub(super) processes: SupervisorSnapshot,
     pub(super) address: Option<IpAddr>,
 }
 
 impl LeaderService {
-    /// Whether every connection of the service can pass on now: none has frames left to write or
-    /// descriptors left to take.
-    pub(super) fn passes_on(&self) -> bool {
-        self.peers.values().all(|peer| peer.connection.passes_on())
+    /// Whether every connection of the service can checkpoint now: none has frames left to write
+    /// or descriptors left to take.
+    pub(super) fn can_checkpoint(&self) -> bool {
+        self.peers
+            .values()
+            .all(|peer| peer.connection.can_checkpoint())
             && self
                 .members
                 .iter()
-                .all(|member| member.connection.passes_on())
+                .all(|member| member.connection.can_checkpoint())
     }
 
-    /// The handoff of everything the service holds, with the updater's ends it held, which a
-    /// failed exec gives back to it ([`crate::supervision::Daemon::take_back`]).
+    /// Checkpoints everything the service holds into a [`FdTable`], alongside the updater's ends
+    /// so a failed exec can restore them ([`crate::supervision::Daemon::take_back`]).
     ///
     /// # Errors
     ///
     /// Gives the service back unchanged with why (the inner `Err`) when a descriptor of its
-    /// processes or claims cannot be made: that part is handed over first, and changes nothing
-    /// when it fails. The connections hand over afterwards, which fails (the outer `Err`) only
-    /// for a connection with frames to write, which the handoff began only without
-    /// ([`Self::passes_on`]).
-    pub(super) fn hand_over(mut self) -> anyhow::Result<Result<Passed, (Box<Self>, anyhow::Error)>> {
-        let mut local_descriptors = Vec::new();
-        match self.local.hand_over(&mut local_descriptors) {
-            Ok(local) => self.pass_connections(local, local_descriptors).map(Ok),
+    /// processes or claims cannot be made. The connections checkpoint afterwards, which fails
+    /// (the outer `Err`) only for a connection with frames to write, which the checkpoint began
+    /// only without ([`Self::can_checkpoint`]).
+    pub(super) fn checkpoint(
+        mut self,
+    ) -> anyhow::Result<Result<Passed, (Box<Self>, anyhow::Error)>> {
+        let mut fds = FdTable::new();
+        match self.local.checkpoint_in_place(&mut fds) {
+            Ok(local) => self.checkpoint_connections(local, fds).map(Ok),
             Err(error) => Ok(Err((Box::new(self), error))),
         }
     }
 
-    /// Hands every connection of the service over after its local part `local`, whose
-    /// descriptors `local_descriptors` follow the connections'.
-    fn pass_connections(
+    /// Checkpoints every listener and connection of the service into `fds` alongside `local`.
+    fn checkpoint_connections(
         self,
-        local: LocalHandoff,
-        local_descriptors: Vec<OwnedFd>,
+        local: LocalSnapshot,
+        mut fds: FdTable,
     ) -> anyhow::Result<Passed> {
         let Self {
             host,
@@ -229,7 +203,7 @@ impl LeaderService {
             nodes,
             peers,
             next_connection,
-            // The links follow from the roles that are passed on.
+            // The links follow from the roles that are checkpointed.
             links: _,
             stops,
             pending: _,
@@ -240,36 +214,30 @@ impl LeaderService {
             // A held request is a step of a start this daemon asked for itself (its engine control
             // or its updater), which the exec ends with this image.
             held: _,
-            // Empty: the handoff of the local part refused while this node's Storage Server
+            // Empty: the checkpoint of the local part refused while this node's Storage Server
             // started, which these await.
             directing: _,
-            // The next image makes its own updater's ends when it resumes (`ProcessCommands`); an
+            // The next image makes its own updater's ends when it restores (`ProcessCommands`); an
             // exec that does not happen gives these back to the service.
             updater,
-            handover: _,
+            switchover: _,
             next_member_exec: _,
             member_exec: _,
         } = self;
-        let (listener_descriptor, endpoint) = listener.hand_over();
-        let mut descriptors = vec![listener_descriptor];
+        let listener = listener.checkpoint(&mut fds)?;
         let node_lease = joins
             .as_ref()
             .map_or_else(super::super::lease::default_node_lease, |joins| joins.lease);
-        let joins = joins.map(|joins| {
-            let (descriptor, endpoint) = joins.hand_over();
-            descriptors.push(descriptor);
-            endpoint
-        });
-        let mut peer_handoffs = Vec::with_capacity(peers.len());
+        let joins = joins.map(|joins| joins.checkpoint(&mut fds)).transpose()?;
+        let mut peer_snaps = Vec::with_capacity(peers.len());
         for (id, peer) in peers {
-            let connection = peer.connection.hand_over()?;
-            peer_handoffs.push(PeerHandoff {
+            let connection = peer.connection.checkpoint(&mut fds)?;
+            peer_snaps.push(PeerSnapshot {
                 id,
                 role: peer.role,
                 version: peer.version,
-                connection: ConnectionHandoff::of(&connection),
+                connection,
             });
-            descriptors.push(connection.descriptor);
         }
         // From here until the next image's service goes on, no heartbeat is renewed. Each member
         // that holds a lease and speaks `proto::LEADER_EXEC` is stated the exec first, and holds
@@ -280,7 +248,7 @@ impl LeaderService {
         let stated = super::super::lease::monotonic_ns();
         let deadline_ms =
             u64::try_from(super::super::lease::EXEC_DEADLINE.as_millis()).unwrap_or(u64::MAX);
-        let mut member_handoffs = Vec::with_capacity(members.len());
+        let mut member_snaps = Vec::with_capacity(members.len());
         for mut member in members {
             if let Some(lease) = member.lease
                 && member.version >= proto::LEADER_EXEC
@@ -300,69 +268,63 @@ impl LeaderService {
                     );
                 }
             }
-            let connection = member.connection.hand_over()?;
-            member_handoffs.push(MemberHandoff {
+            let connection = member.connection.checkpoint(&mut fds)?;
+            member_snaps.push(MemberSnapshot {
                 node_rank: member.node_rank,
                 host: member.host,
                 address: member.address,
                 version: member.version,
-                connection: ConnectionHandoff::of(&connection),
+                connection,
                 started: member.started,
                 lease: member.lease,
                 heard: member.heard,
                 held: member.held,
                 supports_exec: member.supports_exec,
             });
-            descriptors.push(connection.descriptor);
         }
-        // The claims' and processes' descriptors follow the members'.
-        descriptors.extend(local_descriptors);
-        let handoff = (
-            ServiceHandoff::Leader {
-                host,
-                previous_host,
-                listener: endpoint,
-                joins,
-                peers: peer_handoffs,
-                next_connection,
-                members: member_handoffs,
-                nodes: nodes.iter().map(prost::Message::encode_to_vec).collect(),
-                stopping: stops
-                    .iter()
-                    .filter(|(_, pending)| !pending.here)
-                    .map(|(key, _)| *key)
-                    .collect(),
-                stop_leases: stops
-                    .iter()
-                    .map(|((asker, request), pending)| StopLeaseHandoff {
-                        asker: *asker,
-                        request: *request,
-                        group: pending.group.clone(),
-                        generation: pending.generation,
-                        until: pending.until,
-                        fenced: pending.fenced.clone(),
-                    })
-                    .collect(),
-                stops: stops
-                    .into_iter()
-                    .map(|((asker, request), pending)| {
-                        (
-                            asker,
-                            request,
-                            pending.reply.encode_to_vec(),
-                            pending.awaiting,
-                        )
-                    })
-                    .collect(),
-                in_doubt,
-                node_lease,
-                local: Box::new(local),
-            },
-            descriptors,
-        );
+        let snapshot = ServiceSnapshot::Leader {
+            host,
+            previous_host,
+            listener,
+            joins,
+            peers: peer_snaps,
+            next_connection,
+            members: member_snaps,
+            nodes: nodes.iter().map(prost::Message::encode_to_vec).collect(),
+            stopping: stops
+                .iter()
+                .filter(|(_, pending)| !pending.here)
+                .map(|(key, _)| *key)
+                .collect(),
+            stop_leases: stops
+                .iter()
+                .map(|((asker, request), pending)| StopLeaseSnapshot {
+                    asker: *asker,
+                    request: *request,
+                    group: pending.group.clone(),
+                    generation: pending.generation,
+                    until: pending.until,
+                    fenced: pending.fenced.clone(),
+                })
+                .collect(),
+            stops: stops
+                .into_iter()
+                .map(|((asker, request), pending)| {
+                    (
+                        asker,
+                        request,
+                        pending.reply.encode_to_vec(),
+                        pending.awaiting,
+                    )
+                })
+                .collect(),
+            in_doubt,
+            node_lease,
+            local: Box::new(local),
+        };
         Ok(Passed {
-            handoff: handoff.0,
-            descriptors: handoff.1,
+            snapshot,
+            fds,
             updater: Some(updater),
         })
     }
@@ -372,12 +334,12 @@ impl LeaderService {
 pub(crate) enum Ended {
     /// It stopped, ending every process it supervised.
     Stopped,
-    /// It stopped for an exec, passing on everything it served.
+    /// It stopped for an exec, checkpointing everything it served.
     Passed(Box<Passed>),
-    /// Its handoff for an exec failed with nothing passed on: it is to go on serving.
+    /// Its checkpoint for an exec failed with nothing passed on: it is to go on serving.
     Refused(Refused),
-    /// A member daemon received a planned leader handover payload without stopping its processes.
-    Handover(Box<IncomingHandover>),
+    /// A member daemon received a planned leader switchover payload without stopping its processes.
+    Switchover(Box<IncomingSwitchover>),
     /// A member daemon received an in-place exec request from the leader.
     MemberExec(Box<IncomingMemberExec>),
     /// A member daemon received notice that its previous exec committed and may drop its backup.
@@ -386,7 +348,7 @@ pub(crate) enum Ended {
     MemberExecRollback { id: u64, state: Box<MemberState> },
 }
 
-/// A service whose handoff failed before it passed anything on: why, and the service itself,
+/// A service whose checkpoint failed before it passed anything on: why, and the service itself,
 /// which goes on serving every process and connection it held ([`Refused::serving`]).
 pub(crate) struct Refused {
     pub(crate) error: anyhow::Error,
@@ -396,25 +358,22 @@ pub(crate) struct Refused {
 /// A service ready to go on serving until the stop it is given.
 pub(crate) type Serving = Box<dyn FnOnce(&mut Stop) -> anyhow::Result<Ended> + Send>;
 
-/// What a service thread passes on when it stops for an exec: its handoff, the descriptors it
-/// names in order, and, on the leader, the updater's ends it held, which an exec that does not
-/// happen gives back to it.
+/// What a service thread produces when it stops for an exec: its [`ServiceSnapshot`], its
+/// [`FdTable`], and, on the leader, the updater's ends it held.
 pub(crate) struct Passed {
-    pub(crate) handoff: ServiceHandoff,
-    pub(crate) descriptors: Vec<OwnedFd>,
+    pub(crate) snapshot: ServiceSnapshot,
+    pub(crate) fds: FdTable,
     pub(crate) updater: Option<Updater>,
 }
 
-/// Goes on with the service the previous process passed on in `adopted` (its state, descriptors
-/// in the handoff's order, and the storage server passed on before it), until `stop`: on the
-/// leader with the updater's ends `updater`, naming its node `host`, as the configuration this
-/// image serves with does.
+/// Restores and runs the service checkpointed in `adopted` until `stop`: on the leader with
+/// `updater`, naming its node `host` as this image's configuration states.
 ///
 /// A leader given `network` ([`super::super::Network`]) accepted no other node and leads several from
 /// now on: it joins nodes at its join listener, serves its process socket on its address, the
 /// connections that already waited at the previous one becoming its connections, and its node is
 /// reached at that address. Every connection, process and claim it held goes on as it was.
-pub(crate) fn resume(
+pub(crate) fn restore(
     host: String,
     adopted: super::super::AdoptedService,
     updater: Updater,
@@ -423,24 +382,18 @@ pub(crate) fn resume(
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
     let super::super::AdoptedService {
-        state: handoff,
-        descriptors,
+        snapshot,
+        mut fds,
         storage,
         previous,
     } = adopted;
-    let mut descriptors = descriptors.into_iter();
-    let mut next = || {
-        descriptors
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("the service's handoff lacks a descriptor"))
-    };
-    match handoff {
-        ServiceHandoff::Leader {
+    match snapshot {
+        ServiceSnapshot::Leader {
             // The node's name follows the configuration this image serves with (`host`), which
             // an update that makes it the leader of several nodes changes to its entry of `hosts`.
             host: prev_host,
             previous_host,
-            listener: endpoint,
+            listener,
             joins,
             peers,
             next_connection,
@@ -453,11 +406,11 @@ pub(crate) fn resume(
             node_lease,
             local,
         } => {
-            let mut listener = Listener::resume(next()?, &endpoint)?;
+            let mut listener = Listener::restore(listener, &mut fds, &())?;
             let mut joins = joins
-                .map(|endpoint| {
+                .map(|joins_snap| {
                     anyhow::Ok(Joins::new(
-                        Listener::resume(next()?, &endpoint)?,
+                        Listener::restore(joins_snap, &mut fds, &())?,
                         node_lease,
                         super::super::JOIN_WAIT,
                         None,
@@ -466,14 +419,14 @@ pub(crate) fn resume(
                 .transpose()?;
             let mut adopted = HashMap::new();
             let mut links = Links::default();
-            for handoff in peers {
-                links.insert(handoff.role, handoff.id);
+            for peer in peers {
+                links.insert(peer.role, peer.id);
                 adopted.insert(
-                    handoff.id,
+                    peer.id,
                     Peer {
-                        connection: handoff.connection.resume(next()?)?,
-                        role: handoff.role,
-                        version: handoff.version,
+                        connection: Connection::restore(peer.connection, &mut fds, &())?,
+                        role: peer.role,
+                        version: peer.version,
                     },
                 );
             }
@@ -484,21 +437,20 @@ pub(crate) fn resume(
                     host: member.host,
                     address: member.address,
                     version: member.version,
-                    connection: member.connection.resume(next()?)?,
+                    connection: Connection::restore(member.connection, &mut fds, &())?,
                     forwarded: Vec::new(),
                     started: member.started,
                     lease: member.lease,
                     heard: member.heard,
                     held: member.held,
-                    rejoin_handover: None,
+                    rejoin_switchover: None,
                     supports_exec: member.supports_exec,
                 });
             }
-            let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let mut local = Local::adopt(
+            let mut local = Local::restore_from(
                 host.clone(),
                 *local,
-                &mut rest,
+                &mut fds,
                 &adopted_launches,
                 storage,
                 previous,
@@ -606,29 +558,22 @@ pub(crate) fn resume(
                     held: Vec::new(),
                     directing: Vec::new(),
                     updater,
-                    handover: None,
+                    switchover: None,
                     next_member_exec: 1,
                     member_exec: None,
                 },
                 stop,
             )
         }
-        ServiceHandoff::Member {
+        ServiceSnapshot::Member {
             leader,
             version,
             lease,
             local,
         } => {
-            let leader = leader.resume(next()?)?;
-            let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let local = Local::adopt(
-                host,
-                *local,
-                &mut rest,
-                &adopted_launches,
-                storage,
-                previous,
-            )?;
+            let leader = Connection::restore(leader, &mut fds, &())?;
+            let local =
+                Local::restore_from(host, *local, &mut fds, &adopted_launches, storage, previous)?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }

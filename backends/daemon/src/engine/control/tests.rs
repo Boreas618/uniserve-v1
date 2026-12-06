@@ -173,10 +173,12 @@ fn each_host_of_a_two_host_deployment_starts_from_its_first_rank_in_a_world_of_e
 fn a_control_resumed_beside_a_network_process_socket_takes_dials_at_both_request_sockets() {
     let directory = tempfile::tempdir().unwrap();
     let passed = service::Endpoint::unix(directory.path().join("requests.sock"));
-    let (descriptor, _) = Listener::bind(&passed).unwrap().hand_over();
-    let control = EngineControl::resume(
-        descriptor,
-        &passed.to_string(),
+    let mut fds = service::FdTable::new();
+    let snap =
+        service::Checkpointable::checkpoint(Listener::bind(&passed).unwrap(), &mut fds).unwrap();
+    let control = EngineControl::restore(
+        snap,
+        &mut fds,
         "127.0.0.1:9".to_owned(),
         "leader".to_owned(),
         "model".to_owned(),

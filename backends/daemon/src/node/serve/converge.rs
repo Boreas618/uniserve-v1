@@ -135,12 +135,12 @@ impl Node {
                     address,
                     force: true,
                 };
-                let target = handoff::Target {
+                let target = checkpoint::Target {
                     image,
                     sysroot: Some(sysroot),
-                    members: handoff::Members::Stay,
+                    members: checkpoint::Members::Stay,
                 };
-                Box::pin(handoff::exec(
+                Box::pin(checkpoint::exec(
                     ctx,
                     None,
                     Next::Apply(submitted),
@@ -158,13 +158,13 @@ impl Node {
         }
     }
 
-    /// Executes a planned leader handover from this leader to joined member `target`
-    /// (`Leadership.tla`, `Handover.tla`): applies any non-handover changes first (e.g., moving
+    /// Executes a planned leader switchover from this leader to joined member `target`
+    /// (`Leadership.tla`, `Handover.tla`): applies any non-switchover changes first (e.g., moving
     /// engines off this host in the same package), verifies `Quiescent` and `Moved`, persists
-    /// `handing.toml` and freezes acting, sends the handover payload, and either finishes
+    /// `handing.toml` and freezes acting, sends the switchover payload, and either finishes
     /// (`Attach` -> `OldStop` -> `OldEnd` -> remove state dir) on `Taken`, or clears `handing.toml`
     /// and rolls back on `Refused`.
-    pub(super) async fn handover_leadership(
+    pub(super) async fn switchover_leadership(
         &self,
         live: &LiveDeployment,
         (number, began): (u64, Instant),
@@ -247,7 +247,7 @@ impl Node {
             let checked = {
                 let daemon = service::lock(&live.daemon);
                 match daemon.as_ref() {
-                    Some(daemon) => daemon.handover_check(target),
+                    Some(daemon) => daemon.switchover_check(target),
                     None => Err(anyhow::anyhow!(
                         "this leader's daemon service is not running"
                     )),
@@ -283,7 +283,7 @@ impl Node {
             leader: Arc<Leader>,
             resume_admissions: bool,
             _streams_paused: Option<crate::node::responses::ActiveStreamsPauseGuard>,
-            _jobs_paused: Option<handoff::JobsPaused>,
+            _jobs_paused: Option<checkpoint::JobsPaused>,
         }
         impl Drop for FreezeGuards<'_> {
             fn drop(&mut self) {
@@ -315,10 +315,10 @@ impl Node {
             leader: Arc::clone(leader),
             resume_admissions: !was_paused,
             _streams_paused: Some(streams_paused),
-            _jobs_paused: Some(handoff::JobsPaused::new(Arc::clone(leader))),
+            _jobs_paused: Some(checkpoint::JobsPaused::new(Arc::clone(leader))),
         };
 
-        let engines = match leader.engine_handoff() {
+        let engines = match leader.engine_snapshot() {
             Ok(engines) => engines,
             Err(error) => return rollback(format!("{error:#}")).await,
         };
@@ -340,10 +340,10 @@ impl Node {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let replicas: Vec<handoff::HandoverReplica> = engines
+        let replicas: Vec<checkpoint::SwitchoverReplica> = engines
             .iter()
             .enumerate()
-            .map(|(index, replica)| handoff::HandoverReplica {
+            .map(|(index, replica)| checkpoint::SwitchoverReplica {
                 engine: replica.engine,
                 next_engine: replica.next_engine,
                 processes: replica.processes.clone(),
@@ -355,8 +355,8 @@ impl Node {
                 unavailable: replica.unavailable.clone(),
             })
             .collect();
-        let payload = handoff::HandoverPayload {
-            format: handoff::FORMATS.newest(),
+        let payload = checkpoint::SwitchoverPayload {
+            format: checkpoint::FORMATS.newest(),
             deployment: self.deployment.clone(),
             revision: number,
             elapsed_s: began.elapsed().as_secs_f64(),
@@ -367,13 +367,13 @@ impl Node {
             replicas,
             adapters: leader.adapters_snapshot(),
             admissions_paused: was_paused,
-            jobs: handoff::serialize_handover_jobs(kept_jobs),
+            jobs: checkpoint::serialize_switchover_jobs(kept_jobs),
             peer_secret: target_info.peer_secret,
             spoken,
             highest_epoch: leader.epochs().highest_epoch(),
             launches: leader.updater().launch_records(),
         };
-        let payload_bytes = match handoff::encode_handover(&payload) {
+        let payload_bytes = match checkpoint::encode_switchover(&payload) {
             Ok(bytes) => bytes,
             Err(error) => return rollback(format!("{error:#}")).await,
         };
@@ -404,7 +404,7 @@ impl Node {
             let daemon = daemon
                 .as_ref()
                 .context("this leader's daemon service is not running")?;
-            daemon.handover_send(&target_owned, number, payload_bytes)
+            daemon.switchover_send(&target_owned, number, payload_bytes)
         });
         let outcome = tokio::select! {
             result = &mut send_task => match result {
@@ -415,29 +415,29 @@ impl Node {
                 }
                 Err(error) => {
                     return Err(ChangeError::new(format!(
-                        "leader handover wait did not complete: {error}"
+                        "leader switchover wait did not complete: {error}"
                     )));
                 }
             },
             () = self.shutdown.cancelled() => {
                 if let Some(daemon) = service::lock(&live.daemon).as_ref() {
-                    daemon.handover_cancel();
+                    daemon.switchover_cancel();
                 }
                 return Err(ChangeError::new(
-                    "the leader stopped while handing leadership over; handing state kept on disk",
+                    "the leader stopped while switching leadership over; handing state kept on disk",
                 ));
             }
         };
 
         match outcome {
-            crate::supervision::HandoverOutcome::Refused(reason) => {
+            crate::supervision::SwitchoverOutcome::Refused(reason) => {
                 // `Leadership.tla::Resume`: target confirmed it did not take `number`.
                 let revisions = Arc::clone(&self.revisions);
                 let _ = revised(move || revisions.clear_handing()).await;
                 drop(guards);
                 rollback(reason).await
             }
-            crate::supervision::HandoverOutcome::Taken {
+            crate::supervision::SwitchoverOutcome::Taken {
                 requests,
                 process,
                 join,
@@ -480,7 +480,7 @@ impl Node {
                     let Some(daemon) = daemon.as_ref() else {
                         return Ok(());
                     };
-                    daemon.handover_finish(&target_owned, number, join, new_hosts)
+                    daemon.switchover_finish(&target_owned, number, join, new_hosts)
                 })
                 .await
                 .map_err(|error| {
@@ -615,12 +615,12 @@ impl Node {
                     });
                 match prepared {
                     Ok((ctx, image)) => {
-                        let target = handoff::Target {
+                        let target = checkpoint::Target {
                             image,
                             sysroot: None,
-                            members: handoff::Members::Stay,
+                            members: checkpoint::Members::Stay,
                         };
-                        Box::pin(handoff::exec(
+                        Box::pin(checkpoint::exec(
                             ctx,
                             Some(config),
                             Next::Converge(change),
@@ -656,7 +656,7 @@ impl Node {
         self: Arc<Self>,
         submitted: Submitted,
         commanded: Option<OwnedFd>,
-        previous: Option<handoff::Previous>,
+        previous: Option<checkpoint::Previous>,
     ) {
         // Keep a duplicated descriptor so if `apply_address` triggers a second exec (for example,
         // a new binary submission that also changes `hosts` or `storage_config`), the CLI's
@@ -759,7 +759,7 @@ impl Node {
     /// on to this one, with the current revision's configuration, after a change this image was
     /// passed it for did not converge. The successor goes on only once it accepted the proposal,
     /// and this daemon serves on should it not, so the deployment goes on either way.
-    pub(super) async fn execute_previous(&self, previous: handoff::Previous) {
+    pub(super) async fn execute_previous(&self, previous: checkpoint::Previous) {
         Box::pin(self.execute_previous_image(previous)).await;
         // The succession returns only when the successor did not serve, and this daemon serves
         // on: the engines lost while its launches were held start here.
@@ -787,7 +787,7 @@ impl Node {
 
     /// Passes the deployment back to a successor of `previous` ([`Self::execute_previous`]);
     /// returns only when the successor did not serve.
-    async fn execute_previous_image(&self, previous: handoff::Previous) {
+    async fn execute_previous_image(&self, previous: checkpoint::Previous) {
         let (previous, sysroot, _within) = previous.into_parts();
         let current = self
             .revisions
@@ -821,12 +821,12 @@ impl Node {
             .and_then(|own| Ok((self.exec_context(&live)?, own)));
         let executed = match prepared {
             Ok((ctx, own)) => {
-                let target = handoff::Target {
+                let target = checkpoint::Target {
                     image: previous,
                     sysroot,
-                    members: handoff::Members::RollBack(self.shutdown.clone()),
+                    members: checkpoint::Members::RollBack(self.shutdown.clone()),
                 };
-                Box::pin(handoff::exec(
+                Box::pin(checkpoint::exec(
                     ctx,
                     Some(current.config),
                     Next::Serve,

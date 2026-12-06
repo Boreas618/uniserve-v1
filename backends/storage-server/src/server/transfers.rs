@@ -161,11 +161,11 @@ pub(super) struct PendingPoolTransfer {
     pub(super) remote: super::sessions::RemoteTransfers,
 }
 
-/// The Transfer Server's state as a handover passes it to the successor, nothing of it in
-/// flight ([`Transfers::hand_over`]).
+/// The Transfer Server's state as a switchover checkpoint passes it to the successor, nothing of
+/// it in flight ([`Transfers::checkpoint_ref`]).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct TransfersHandoff {
-    process: crate::child::ProcessHandoff,
+pub(super) struct TransfersSnapshot {
+    process: crate::child::ProcessSnapshot,
     client: Option<ClientId>,
     next_task: u64,
     sessions: Vec<(u64, ClientId)>,
@@ -187,7 +187,7 @@ pub(super) struct TransfersHandoff {
     #[serde(default)]
     granularities: Vec<([u8; 16], u64)>,
     measured: bool,
-    exposures: exposures::ExposuresHandoff,
+    exposures: exposures::ExposuresSnapshot,
     totals: Vec<(String, Vec<TaskTotal>)>,
 }
 
@@ -400,25 +400,27 @@ impl Transfers {
             && self.exposures.quiescent()
     }
 
-    /// The current mutation version of `given`, tracked by a handover's pre-copy phase.
+    /// The current mutation version of `given`, tracked by a switchover's pre-copy phase.
     pub(in crate::server) fn given_version(&self) -> u64 {
         self.given_version
     }
 
-    /// A snapshot of every allocation given to the Transfer Server for a handover's pre-copy
+    /// A snapshot of every allocation given to the Transfer Server for a switchover's pre-copy
     /// phase.
     pub(in crate::server) fn given_snapshot(&self) -> Vec<Allocation> {
         self.given.iter().cloned().collect()
     }
 
-    /// The Transfer Server's state as a handover's successor takes it, once nothing of it is in
-    /// flight ([`Self::quiescent`]): its supervisor, its connected client, its sessions, what it
-    /// measured, the live exposures it registered, and the totals of what each deployment's tasks
-    /// copied. The allocations it was given travel ahead of the boundary in the pre-copied ledger
-    /// snapshot. The process goes on with its connection, its reservations and its registrations.
-    pub(super) fn hand_over(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> TransfersHandoff {
-        TransfersHandoff {
-            process: self.process.hand_over(pidfd),
+    /// Captures a non-destructive [`TransfersSnapshot`] for a switchover boundary once nothing of
+    /// the Transfer Server is in flight ([`Self::quiescent`]). The allocations it was given travel
+    /// ahead of the boundary in the pre-copied ledger snapshot. The process goes on with its
+    /// connection, its reservations and its registrations.
+    pub(super) fn checkpoint_ref(
+        &self,
+        pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize,
+    ) -> TransfersSnapshot {
+        TransfersSnapshot {
+            process: self.process.checkpoint_ref(pidfd),
             client: self.client,
             next_task: self.next_task,
             sessions: self
@@ -443,7 +445,7 @@ impl Transfers {
                 .map(|(&gpu, &gran)| (gpu, gran))
                 .collect(),
             measured: self.measured,
-            exposures: self.exposures.hand_over(),
+            exposures: self.exposures.checkpoint_ref(),
             totals: self
                 .totals
                 .keys()
@@ -452,44 +454,47 @@ impl Transfers {
         }
     }
 
-    /// The Transfer Server a predecessor handed over ([`Self::hand_over`]), its supervisor
-    /// waiting as `restart_after` states, the running process's pidfd given by `pidfd` from its
-    /// index.
+    /// Restores [`Transfers`] from a predecessor's [`TransfersSnapshot`] ([`Self::checkpoint_ref`]),
+    /// its supervisor waiting as `restart_after` states and the running process's pidfd resolved
+    /// by `pidfd`.
     ///
     /// # Errors
     ///
-    /// Fails as [`Process::take_over`] does.
-    pub(super) fn take_over(
-        handoff: TransfersHandoff,
+    /// Fails as [`Process::restore`] does.
+    pub(super) fn restore(
+        snap: TransfersSnapshot,
         given: BTreeSet<Allocation>,
         restart_after: crate::child::Backoff,
         pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
     ) -> std::io::Result<Self> {
-        let mut transfers = Self::new(Process::take_over(handoff.process, restart_after, pidfd)?);
-        transfers.client = handoff.client;
-        transfers.next_task = handoff.next_task;
-        transfers.sessions = handoff.sessions.into_iter().collect();
-        transfers.next_session = handoff.next_session;
+        let mut transfers = Self::new(Process::restore(snap.process, restart_after, pidfd)?);
+        transfers.client = snap.client;
+        transfers.next_task = snap.next_task;
+        transfers.sessions = snap.sessions.into_iter().collect();
+        transfers.next_session = snap.next_session;
         transfers.given = given;
-        transfers.mapped = handoff.mapped.into_iter().collect();
+        transfers.mapped = snap.mapped.into_iter().collect();
         for allocation in &transfers.given {
             if let Allocation::Storage { storage } = allocation {
                 transfers.mapped.insert(*storage);
             }
         }
-        transfers.links = handoff.links;
-        transfers.ends = handoff.ends;
-        transfers.reads = handoff.reads;
-        transfers.platform = handoff.platform;
-        transfers.pools = handoff.pools;
-        transfers.rows = handoff.rows;
-        transfers.task_ns = handoff.task_ns;
-        transfers.timed = handoff.timed;
-        transfers.contexts = handoff.contexts;
-        transfers.granularities = handoff.granularities.into_iter().collect();
-        transfers.measured = handoff.measured;
-        transfers.exposures = Exposures::take_over(handoff.exposures);
-        for (deployment, totals) in handoff.totals {
+        transfers.links = snap.links;
+        transfers.ends = snap.ends;
+        transfers.reads = snap.reads;
+        transfers.platform = snap.platform;
+        transfers.pools = snap.pools;
+        transfers.rows = snap.rows;
+        transfers.task_ns = snap.task_ns;
+        transfers.timed = snap.timed;
+        transfers.contexts = snap.contexts;
+        transfers.granularities = snap.granularities.into_iter().collect();
+        transfers.measured = snap.measured;
+        let mut empty_fds = service::FdTable::new();
+        transfers.exposures =
+            <Exposures as service::Checkpointable>::restore(snap.exposures, &mut empty_fds, &())
+                .unwrap_or_else(|e| match e {});
+        for (deployment, totals) in snap.totals {
             let entry = transfers.totals.entry(deployment).or_default();
             for total in totals {
                 entry[total.priority.rank()] = Total {

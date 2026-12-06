@@ -173,12 +173,10 @@ pub(super) struct Exposures {
     revocations: Vec<Revocation>,
 }
 
-/// The exposures as a handover passes them to the successor, none waiting for the Transfer
-/// Server ([`Exposures::quiescent`]): those registered and live, the number the next
-/// registration takes, and the peer connections the Transfer Server staged for, whose
-/// registrations and staging its process keeps.
+/// Serializable snapshot of live RDMA exposures crossing a server checkpoint/restore boundary
+/// once quiescent ([`Exposures::quiescent`]).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct ExposuresHandoff {
+pub(super) struct ExposuresSnapshot {
     next_registration: u64,
     live: Vec<(u64, Live)>,
     staged: Vec<ClientId>,
@@ -194,9 +192,9 @@ impl Exposures {
             && self.revocations.is_empty()
     }
 
-    /// The exposures as a handover's successor takes them ([`ExposuresHandoff`]).
-    pub(super) fn hand_over(&self) -> ExposuresHandoff {
-        ExposuresHandoff {
+    /// Captures a non-destructive [`ExposuresSnapshot`] for a switchover boundary.
+    pub(super) fn checkpoint_ref(&self) -> ExposuresSnapshot {
+        ExposuresSnapshot {
             next_registration: self.next_registration,
             live: self
                 .live
@@ -215,17 +213,32 @@ impl Exposures {
             staged: self.staged.iter().copied().collect(),
         }
     }
+}
 
-    /// The exposures a predecessor handed over ([`Self::hand_over`]).
-    pub(super) fn take_over(handoff: ExposuresHandoff) -> Self {
-        Self {
-            next_registration: handoff.next_registration,
-            live: handoff.live.into_iter().collect(),
-            staged: handoff.staged.into_iter().collect(),
-            ..Self::new()
-        }
+impl service::Checkpointable for Exposures {
+    type Snapshot = ExposuresSnapshot;
+    type Context = ();
+    type Error = std::convert::Infallible;
+
+    fn checkpoint(self, _fds: &mut service::FdTable) -> Result<ExposuresSnapshot, Self::Error> {
+        Ok(self.checkpoint_ref())
     }
 
+    fn restore(
+        snap: ExposuresSnapshot,
+        _fds: &mut service::FdTable,
+        _ctx: &(),
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            next_registration: snap.next_registration,
+            live: snap.live.into_iter().collect(),
+            staged: snap.staged.into_iter().collect(),
+            ..Self::new()
+        })
+    }
+}
+
+impl Exposures {
     pub(super) fn new() -> Self {
         Self {
             pending: BTreeMap::new(),

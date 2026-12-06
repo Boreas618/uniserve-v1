@@ -6,7 +6,7 @@
 //! stream still open, takes the first event any of them holds (starting after the choice it took
 //! from last, so no choice's events wait behind another's), and carries out a migration on the
 //! stream it met it on. A stop string, an acknowledgement or a cancellation concerns the choice
-//! whose events it formatted; an exec hands each open stream over ([`Choices::hand_over`]). Each
+//! whose events it formatted; an exec checkpoints each open stream ([`Choices::checkpoint`]). Each
 //! choice's engine request is recorded in the observation store once it ends
 //! ([`record::Request`]): every event a choice delivers passes through its record.
 
@@ -36,14 +36,14 @@ struct Choice {
     request: Option<record::Request>,
 }
 
-/// One choice of a response handed across the daemon's exec: where its engine stream goes on,
+/// One choice of a response checkpointed across the daemon's exec: where its engine stream goes on,
 /// or that it ended (`ended`), whose stream the next image takes over at none.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct ChoiceHandoff {
+pub(crate) struct ChoiceSnapshot {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
-    #[serde(default, with = "super::handoff::option_bytes")]
+    #[serde(default, with = "super::checkpoint::option_bytes")]
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) ended: bool,
     /// What the choice's events carry across the exec beside its stream and record.
@@ -122,37 +122,37 @@ impl Choices {
         }
     }
 
-    /// Detaches every open choice's stream for the next image of an exec, and states each
-    /// choice's handoff; `None` when no choice is open, the response having nothing to go on
+    /// Detaches every open choice's stream for the next image of an exec, and returns each
+    /// choice's snapshot; `None` when no choice is open, the response having nothing to go on
     /// with.
-    pub(crate) fn hand_over(&mut self) -> Option<Vec<ChoiceHandoff>> {
+    pub(crate) fn checkpoint(&mut self) -> Option<Vec<ChoiceSnapshot>> {
         let mut open = false;
-        let handoffs = self
+        let snapshots = self
             .choices
             .iter_mut()
             .map(|choice| {
-                let Some(handed) = choice.events.as_mut().and_then(RequestEvents::hand_over) else {
-                    return ChoiceHandoff {
+                let Some(saved) = choice.events.as_mut().and_then(RequestEvents::checkpoint) else {
+                    return ChoiceSnapshot {
                         replica: choice.replica,
                         ended: true,
-                        ..ChoiceHandoff::default()
+                        ..ChoiceSnapshot::default()
                     };
                 };
                 open = true;
                 if let Some(request) = &mut choice.request {
-                    request.hand_over();
+                    request.checkpoint();
                 }
-                ChoiceHandoff {
+                ChoiceSnapshot {
                     replica: choice.replica,
-                    engine_request: handed.engine_request.map_or(0, |id| id.0),
-                    consumed: handed.consumed,
-                    record: handed.record,
+                    engine_request: saved.engine_request.map_or(0, |id| id.0),
+                    consumed: saved.consumed,
+                    record: saved.record,
                     ended: false,
-                    continuity: handed.continuity,
+                    continuity: saved.continuity,
                 }
             })
             .collect();
-        open.then_some(handoffs)
+        open.then_some(snapshots)
     }
 
     /// `event` of choice `index` as the response reads it, the choice ended by a terminal one.
@@ -299,7 +299,7 @@ mod tests {
                 .all(|end| matches!(end, Some(Event::Finished { .. }))),
             "{ends:?}"
         );
-        assert!(choices.hand_over().is_none(), "no choice is left to hand over");
+        assert!(choices.checkpoint().is_none(), "no choice is left to checkpoint");
     }
 
     /// Each choice's engine request is recorded once when it ends, as `docs/admin.md` states the

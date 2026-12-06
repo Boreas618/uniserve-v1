@@ -557,12 +557,12 @@ pub(crate) async fn drive(
                     pause = None;
                     continue;
                 };
-                let stream = events.hand_over().map(|handed| ResumeToken {
+                let stream = events.checkpoint().map(|saved| ResumeToken {
                     replica,
-                    engine_request: handed.engine_request.map_or(0, |id| id.0),
-                    consumed: handed.consumed,
-                    record: handed.record,
-                    continuity: handed.continuity,
+                    engine_request: saved.engine_request.map_or(0, |id| id.0),
+                    consumed: saved.consumed,
+                    record: saved.record,
+                    continuity: saved.continuity,
                 });
                 match stream {
                     Some(stream) => {

@@ -17,7 +17,7 @@ use ::storage::{
     Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, Sharing, StorageRecord,
     TensorRecord,
 };
-use storage_server::{Children, Control, Handover, Program, Server};
+use storage_server::{Children, Control, Program, Server, Switchover};
 
 /// The helper executable a test's server runs its children from, logging warnings and errors
 /// alone beside the test's output.
@@ -206,11 +206,11 @@ impl Running {
     ) -> std::thread::JoinHandle<bool> {
         std::thread::spawn(move || {
             let (mut server, lock) = make();
-            let handed = server.run(&control, &lock).unwrap();
-            if handed {
-                drop(lock.hand_over());
+            let switched = server.run(&control, &lock).unwrap();
+            if switched {
+                drop(lock.disarm());
             }
-            handed
+            switched
         })
     }
 
@@ -224,7 +224,7 @@ impl Running {
         let successor =
             std::thread::spawn(move || Server::succeed(theirs, NODE.to_owned(), program));
         let (outcome, told) = std::sync::mpsc::channel();
-        self.control.hand_to(Handover {
+        self.control.switch_to(Switchover {
             channel: ours,
             settings: None,
             outcome,

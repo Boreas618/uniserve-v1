@@ -33,6 +33,7 @@ use rustix::fs::FlockOperation;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::checkpoint::{Checkpointable, FdTable};
 use crate::readiness::Readiness;
 
 /// The mode of a service's socket and lock files: its owner alone.
@@ -66,7 +67,7 @@ fn flock(file: &File, operation: FlockOperation) -> io::Result<bool> {
 }
 
 /// Removes a service's published readiness record and socket on drop unless disarmed by
-/// [`SocketLock::hand_over`].
+/// [`SocketLock::disarm`] or [`Checkpointable::checkpoint`].
 struct SocketCleanup(Option<PathBuf>);
 
 impl SocketCleanup {
@@ -103,6 +104,15 @@ pub struct SocketLock {
     file: File,
 }
 
+/// Serializable snapshot of a [`SocketLock`] crossing a process checkpoint/restore boundary.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SocketLockSnapshot {
+    /// Slot index of the lock file descriptor inside [`FdTable`].
+    pub fd: usize,
+    /// Socket path owned by this lock.
+    pub socket: PathBuf,
+}
+
 impl SocketLock {
     /// Publishes `record` as the service's entry (`NAME.ready`), replacing any earlier one at
     /// once: the record is written beside and renamed into place, so a reader never sees part of
@@ -115,30 +125,30 @@ impl SocketLock {
         let socket = self
             .cleanup
             .socket()
-            .ok_or_else(|| io::Error::other("socket lock already handed over"))?;
+            .ok_or_else(|| io::Error::other("socket lock already disarmed"))?;
         publish(socket, record)
     }
 
-    /// The lock's file, for a successor that goes on with the server to hold
-    /// ([`SocketLock::resume`]); this process leaves the socket and the record in place.
+    /// Disarms cleanup and returns the underlying lock descriptor without removing the socket or
+    /// readiness record, for callers retiring after a successor took ownership.
     ///
     /// Consuming `self` prevents the predecessor from publishing or reusing the lock after
-    /// handover:
+    /// retiring:
     ///
     /// ```compile_fail,E0382
     /// fn reuse(lock: service::host::SocketLock, record: &service::Readiness<u32>) {
-    ///     let _fd = lock.hand_over();
+    ///     let _fd = lock.disarm();
     ///     let _ = lock.publish(record);
     /// }
     /// ```
-    pub fn hand_over(self) -> OwnedFd {
+    pub fn disarm(self) -> OwnedFd {
         let Self { mut cleanup, file } = self;
         cleanup.disarm();
         OwnedFd::from(file)
     }
 
-    /// A duplicate of the lock's file, which holds the same lock: the next image of an exec
-    /// goes on with it ([`SocketLock::resume`]) while this one serves until the exec.
+    /// A duplicate of the lock's file, which holds the same lock: the next image restores it
+    /// while this one serves until cutover.
     ///
     /// # Errors
     ///
@@ -149,13 +159,34 @@ impl SocketLock {
         self.file.as_fd().try_clone_to_owned()
     }
 
-    /// Holds the lock a predecessor passed on for the socket at `socket`, which this process
-    /// removes when it stops.
-    pub fn resume(file: OwnedFd, socket: PathBuf) -> Self {
+    /// Reconstructs ownership of `socket` from an inherited lock descriptor `file`, which this
+    /// process removes when it stops.
+    pub fn from_fd(file: OwnedFd, socket: PathBuf) -> Self {
         Self {
             cleanup: SocketCleanup::new(socket),
             file: File::from(file),
         }
+    }
+}
+
+impl Checkpointable for SocketLock {
+    type Snapshot = SocketLockSnapshot;
+    type Context = ();
+    type Error = io::Error;
+
+    fn checkpoint(self, fds: &mut FdTable) -> io::Result<SocketLockSnapshot> {
+        let socket = self
+            .cleanup
+            .socket()
+            .ok_or_else(|| io::Error::other("socket lock already disarmed"))?
+            .to_path_buf();
+        let fd = fds.push(self.disarm());
+        Ok(SocketLockSnapshot { fd, socket })
+    }
+
+    fn restore(snap: SocketLockSnapshot, fds: &mut FdTable, _ctx: &()) -> io::Result<Self> {
+        let file = fds.take(snap.fd)?;
+        Ok(Self::from_fd(file, snap.socket))
     }
 }
 
@@ -488,10 +519,10 @@ mod tests {
         assert_eq!(waiting.join().unwrap(), published);
     }
 
-    /// Handing over a `SocketLock` leaves the socket and readiness record in place while keeping
-    /// the ownership lock held until the resumed successor drops it.
+    /// Checkpointing a `SocketLock` leaves the socket and readiness record in place while keeping
+    /// the ownership lock held until the restored successor drops it.
     #[test]
-    fn hand_over_preserves_socket_and_transfers_lock_to_successor() {
+    fn checkpoint_preserves_socket_and_transfers_lock_to_successor() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("service.sock");
         let Bound::Owner {
@@ -504,16 +535,17 @@ mod tests {
         let published = record(&socket);
         let lock = starting.finish(&published).unwrap();
 
-        let fd = lock.hand_over();
-        assert!(socket.exists(), "hand_over must leave the socket in place");
+        let mut fds = FdTable::new();
+        let snap = lock.checkpoint(&mut fds).unwrap();
+        assert!(socket.exists(), "checkpoint must leave the socket in place");
         assert_eq!(running::<u32>(&socket).unwrap(), Some(published));
 
-        let resumed = SocketLock::resume(fd, socket.clone());
+        let restored = SocketLock::restore(snap, &mut fds, &()).unwrap();
         assert!(
             own(&socket).unwrap().is_none(),
-            "resumed lock stays exclusive"
+            "restored lock stays exclusive"
         );
-        drop(resumed);
-        assert!(!socket.exists(), "dropping resumed lock removes socket");
+        drop(restored);
+        assert!(!socket.exists(), "dropping restored lock removes socket");
     }
 }

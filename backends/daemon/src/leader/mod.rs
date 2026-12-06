@@ -61,7 +61,7 @@ use crate::updates::{Transition, Updater};
 
 pub(crate) use self::prepare::{replica_id, stats_sink};
 pub use self::replica::AdapterSelection;
-pub(crate) use self::replica::{Adapter, EngineHandoff, Replica};
+pub(crate) use self::replica::{Adapter, EngineSnapshot, Replica};
 pub(crate) use self::replicas::{Quiescence, StatusChanges};
 pub(crate) use crate::updates::UpdateError;
 
@@ -356,8 +356,8 @@ impl Leader {
         self.replicas.quiesce().await
     }
 
-    /// Captures each replica's engine state for an exec handoff.
-    pub(crate) fn engine_handoff(&self) -> anyhow::Result<Vec<EngineHandoff>> {
+    /// Captures each replica's engine state for a checkpoint or switchover.
+    pub(crate) fn engine_snapshot(&self) -> anyhow::Result<Vec<EngineSnapshot>> {
         if let Some((number, phase)) = self.updates.in_flight() {
             anyhow::bail!(
                 "update {number} is {}: the daemon's exec waits until the update ends",
@@ -366,7 +366,7 @@ impl Leader {
         }
         self.replicas()
             .iter()
-            .map(|replica| replica.engine_handoff())
+            .map(|replica| replica.engine_snapshot())
             .collect()
     }
 

@@ -162,29 +162,35 @@ impl Client {
         self.version
     }
 
-    /// The connection's socket and the next request identity, for another
-    /// process to go on with ([`Client::resume`]) in the connection's agreed
-    /// version: the server knows the connection under the role it said hello
-    /// as.
-    fn handoff(self) -> Result<(OwnedFd, u64)> {
+    /// Checkpoints the connection's socket into `fds` and returns `(fd_slot, next_request_id)`
+    /// for restoration in the connection's agreed version.
+    fn checkpoint_fd(self, fds: &mut service::FdTable) -> Result<(usize, u64)> {
+        use service::Checkpointable as _;
+
         if !self.responses.is_empty() || !self.events.is_empty() {
             return Err(Error::Protocol(
-                "a connection with responses or events not taken cannot be passed on".into(),
+                "a connection with responses or events not taken cannot be checkpointed".into(),
             ));
         }
-        let handoff = self.connection.hand_over()?;
+        let snap = self.connection.checkpoint(fds)?;
         // Only the socket crosses: bytes received and not yet taken would be lost.
-        if !handoff.received.is_empty() {
+        if !snap.received.is_empty() {
             return Err(Error::Protocol(
-                "a connection with part of a message received cannot be passed on".into(),
+                "a connection with part of a message received cannot be checkpointed".into(),
             ));
         }
-        Ok((handoff.descriptor, self.next))
+        Ok((snap.fd, self.next))
     }
 
-    /// Goes on with a Unix connection on this host another process passed
-    /// on, which agreed on `version` at its hello.
-    fn resume(descriptor: OwnedFd, next: u64, version: u32) -> Result<Self> {
+    /// Restores a Unix connection on this host from `fd_slot` in `fds`, continuing at `next` in
+    /// protocol `version`.
+    fn restore_fd(
+        fd_slot: usize,
+        fds: &mut service::FdTable,
+        next: u64,
+        version: u32,
+    ) -> Result<Self> {
+        let descriptor = fds.take(fd_slot)?;
         Ok(Self {
             connection: Connection::new(UnixStream::from(descriptor))?,
             version,
@@ -1362,11 +1368,10 @@ pub struct ClaimClient {
     claimed: BTreeMap<(u64, Claimant), Vec<Scope>>,
 }
 
-/// A [`ClaimClient`]'s state as it crosses an exec of the daemon's process; the
-/// claiming connection's descriptor travels beside it, so the storage server
-/// sees the same head throughout.
+/// Serializable snapshot of a [`ClaimClient`] crossing a daemon checkpoint/restore boundary;
+/// its claiming socket descriptor lives in [`service::FdTable`] at slot [`ClaimSnapshot::fd`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClaimHandoff {
+pub struct ClaimSnapshot {
     pub deployment: String,
     pub claim: Option<Claim>,
     /// The scopes each claimant of each epoch claimed last, as a list,
@@ -1377,6 +1382,8 @@ pub struct ClaimHandoff {
     /// The version of the protocol the connection agreed on at its hello, which the process
     /// that goes on with it must speak.
     pub version: u32,
+    /// Slot index of the claiming connection descriptor in [`service::FdTable`].
+    pub fd: usize,
 }
 
 impl ClaimClient {
@@ -1539,38 +1546,32 @@ impl ClaimClient {
     pub fn version(&self) -> u32 {
         self.client.version()
     }
+}
 
-    /// Passes the claim to another process ([`ClaimClient::resume`]): its
-    /// state and the claiming connection's descriptor.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the connection has unread messages.
-    pub fn handoff(self) -> Result<(ClaimHandoff, OwnedFd)> {
+impl service::Checkpointable for ClaimClient {
+    type Snapshot = ClaimSnapshot;
+    type Context = ();
+    type Error = Error;
+
+    fn checkpoint(self, fds: &mut service::FdTable) -> Result<ClaimSnapshot> {
         let version = self.client.version();
-        let (descriptor, next) = self.client.handoff()?;
-        let handoff = ClaimHandoff {
+        let (fd, next) = self.client.checkpoint_fd(fds)?;
+        Ok(ClaimSnapshot {
             deployment: self.deployment,
             claim: self.claim,
             claimed: self.claimed.into_iter().collect(),
             next,
             version,
-        };
-        Ok((handoff, descriptor))
+            fd,
+        })
     }
 
-    /// Goes on with a claim another process passed on, over its
-    /// connection's descriptor.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the connection cannot be configured.
-    pub fn resume(handoff: ClaimHandoff, descriptor: OwnedFd) -> Result<Self> {
+    fn restore(snap: ClaimSnapshot, fds: &mut service::FdTable, _ctx: &()) -> Result<Self> {
         Ok(Self {
-            client: Client::resume(descriptor, handoff.next, handoff.version)?,
-            deployment: handoff.deployment,
-            claim: handoff.claim,
-            claimed: handoff.claimed.into_iter().collect(),
+            client: Client::restore_fd(snap.fd, fds, snap.next, snap.version)?,
+            deployment: snap.deployment,
+            claim: snap.claim,
+            claimed: snap.claimed.into_iter().collect(),
         })
     }
 }

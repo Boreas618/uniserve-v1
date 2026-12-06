@@ -510,13 +510,12 @@ pub(super) struct Process {
     ended: Option<String>,
 }
 
-/// A supervisor as a handover of the server passes it to the successor: the child goes on
-/// running, its process unchanged, and the successor supervises it from then on. The running
-/// process's pidfd travels apart, by its index among the handover's pidfds.
+/// Snapshot of a child process supervisor crossing a server checkpoint/restore boundary: the
+/// child keeps running and the successor supervises it via its pidfd slot index.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct ProcessHandoff {
+pub(super) struct ProcessSnapshot {
     launch: Option<Launch>,
-    /// The running process's id and its pidfd's index.
+    /// The running process's id and its pidfd slot index.
     running: Option<(u32, usize)>,
     failures: u32,
     /// Whether the running process said hello on its channel; the successor counts its
@@ -721,10 +720,13 @@ impl Process {
         self.ended = Some(how);
     }
 
-    /// The supervisor as a handover passes it to the successor, `pidfd` giving the running
-    /// process's pidfd its index among the pidfds the handover sends.
-    pub(super) fn hand_over(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> ProcessHandoff {
-        ProcessHandoff {
+    /// Captures a serializable [`ProcessSnapshot`], registering any running child's pidfd through
+    /// `pidfd`.
+    pub(super) fn checkpoint_ref(
+        &self,
+        pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize,
+    ) -> ProcessSnapshot {
+        ProcessSnapshot {
             launch: self.launch.clone(),
             running: self
                 .running
@@ -745,19 +747,18 @@ impl Process {
         self.restart.disarm();
     }
 
-    /// The supervisor a predecessor handed over ([`Self::hand_over`]), waiting as
-    /// `restart_after` states before a start again, the running process's pidfd given by
-    /// `pidfd` from its index. A child that runs no process starts when its wait left runs out.
+    /// Restores a child supervisor from [`ProcessSnapshot`], reattaching any running child's
+    /// pidfd via `pidfd`.
     ///
     /// # Errors
     ///
-    /// Fails when the pidfd's index is out of range or the restart timer cannot be created.
-    pub(super) fn take_over(
-        handoff: ProcessHandoff,
+    /// Fails when the pidfd slot is out of range or the restart timer cannot be created.
+    pub(super) fn restore(
+        snap: ProcessSnapshot,
         restart_after: Backoff,
         pidfd: impl FnOnce(usize) -> io::Result<Arc<OwnedFd>>,
     ) -> io::Result<Self> {
-        let running = match handoff.running {
+        let running = match snap.running {
             Some((pid, index)) => Some(Spawned {
                 pid,
                 pidfd: pidfd(index)?,
@@ -765,17 +766,17 @@ impl Process {
             None => None,
         };
         let restart = Timer::new()?;
-        if handoff.launch.is_some() && running.is_none() {
-            restart.arm(handoff.restart_in.unwrap_or(Duration::ZERO))?;
+        if snap.launch.is_some() && running.is_none() {
+            restart.arm(snap.restart_in.unwrap_or(Duration::ZERO))?;
         }
         Ok(Self {
-            launch: handoff.launch,
+            launch: snap.launch,
             restart_after,
             running,
             restart,
-            failures: handoff.failures,
-            connected_at: handoff.connected.then(Instant::now),
-            ended: handoff.ended,
+            failures: snap.failures,
+            connected_at: snap.connected.then(Instant::now),
+            ended: snap.ended,
         })
     }
 
@@ -941,7 +942,7 @@ pub(crate) mod tests {
 
         // The pidfd travels apart, by its index; here the only one.
         let mut passed = None;
-        let handoff = predecessor.hand_over(|pidfd| {
+        let snap = predecessor.checkpoint_ref(|pidfd| {
             passed = Some(Arc::clone(pidfd));
             0
         });
@@ -950,10 +951,10 @@ pub(crate) mod tests {
         let pidfd = passed.unwrap();
         assert!(
             !service::pidfd_exited(pidfd.as_fd()),
-            "the child ended at the handover"
+            "the child ended at the switchover"
         );
 
-        let mut successor = Process::take_over(handoff, backoff, |index| {
+        let mut successor = Process::restore(snap, backoff, |index| {
             assert_eq!(index, 0);
             Ok(Arc::clone(&pidfd))
         })

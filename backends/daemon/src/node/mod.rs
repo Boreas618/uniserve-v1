@@ -2,13 +2,13 @@
 //! listeners, policy convergence, status sampling, and the daemon's succession.
 
 mod bridge;
+pub(crate) mod checkpoint;
 pub(crate) mod choices;
 mod egress;
-pub(crate) mod handoff;
-mod handover;
 pub(crate) mod responses;
 pub(crate) mod serve;
 pub(crate) mod status;
+mod switchover;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +20,7 @@ pub mod succession {
 
     use tokio_util::sync::CancellationToken;
 
-    pub use super::handoff::OPTION;
+    pub use super::checkpoint::OPTION;
 
     /// Succeeds the daemon at the other end of `channel`, this process's end of the channel its
     /// predecessor started it with ([`OPTION`]), and serves the deployment it passes on until
@@ -32,16 +32,16 @@ pub mod succession {
     /// Fails when `channel` is not the predecessor's, or the deployment fails once this process
     /// serves it.
     pub async fn succeed(channel: OwnedFd, shutdown: CancellationToken) -> anyhow::Result<()> {
-        let resumed = super::handoff::succeed(channel, &shutdown).await?;
+        let resumed = super::checkpoint::succeed(channel, &shutdown).await?;
         // The shell runs the image the serving process runs, so the two speak one build's link.
-        tokio::task::spawn_blocking(super::handoff::follow_shell)
+        tokio::task::spawn_blocking(super::checkpoint::follow_shell)
             .await
             .map_err(|error| anyhow::anyhow!("the shell's follow panicked: {error}"))?;
         match resumed {
-            super::handoff::ResumedNode::Leader(resumed) => {
+            super::checkpoint::ResumedNode::Leader(resumed) => {
                 super::serve::run_resumed(*resumed, shutdown).await
             }
-            super::handoff::ResumedNode::Member(resumed) => {
+            super::checkpoint::ResumedNode::Member(resumed) => {
                 Box::pin(super::serve::run_resumed_member(*resumed, shutdown)).await
             }
         }

@@ -40,7 +40,7 @@
 //!
 //! Every interface between a deployment's processes is spoken in a window of versions
 //! ([`Versions`]), and the two peers of a connection agree at its hello on the newest version
-//! both speak. A value that another build wrote, such as the handoff of a hot restart, is read
+//! both speak. A value that another build wrote, such as the checkpoint of a hot restart, is read
 //! with the fields this build's types no longer name skipped ([`lenient`]).
 
 pub mod checkpoint;
@@ -68,8 +68,9 @@ mod versions;
 
 pub use checkpoint::{Checkpointable, FdTable};
 pub use connection::{
-    Cancel, Cancellation, Connection, Hangup, Listener, Liveness, Message, Socket, SocketHandoff,
-    Wake, Waker, poll_fd, readable_fd, receive_buffer_bytes, wait_ready, wait_until,
+    Cancel, Cancellation, Connection, ConnectionSnapshot, Hangup, Listener, ListenerSnapshot,
+    Liveness, Message, Socket, Wake, Waker, poll_fd, readable_fd, receive_buffer_bytes, wait_ready,
+    wait_until,
 };
 pub use directories::{
     cache_directory, data_directory, deployment, keep_kernel_source, kernel_source, source_copies,
