@@ -298,8 +298,246 @@ impl Scheduler {
         let returning = self.reserve.returning(index, completed);
         let wanted = need.beyond(&room).beyond(&returning);
         if !wanted.is_empty() {
-            self.evict_in(index, &wanted, &classes, completed);
+            let mut evict_wanted = Places::default();
+            for (&size @ (arena, _, _), &pages) in wanted.iter() {
+                let dual_rw_handled = self.dual_pair(arena).is_some_and(|(rw, ro)| {
+                    arena == rw
+                        && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
+                });
+                if !dual_rw_handled {
+                    evict_wanted.add(size, pages);
+                }
+            }
+            for (arena, lack_bytes) in wanted.bytes() {
+                if let Some((rw, ro)) = self.dual_pair(arena)
+                    && arena == rw
+                    && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
+                {
+                    // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
+                    // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
+                    // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
+                    // or shift the frontier `ro -> rw` instead.
+                    self.request_arena_expansion(rw, lack_bytes, false);
+                }
+            }
+            if !evict_wanted.is_empty() {
+                let _ = self.evict_in(index, &evict_wanted, &classes, completed);
+            }
         }
+
+        // Proactive lookahead for dual-arena `rw`: fire a coarse batch `ExpandArena` once `rw`
+        // free bytes fall below the lookahead low-watermark so background VMM mapping overlaps
+        // GPU compute well before `free == 0`.
+        let mut seen_rw = Vec::new();
+        for class in &classes {
+            let Some(rw_reg) = self
+                .groups
+                .get(index)
+                .and_then(|g| g.regions(class.class).first().copied())
+            else {
+                continue;
+            };
+            let rw = self.arena(rw_reg);
+            if seen_rw.contains(&rw) {
+                continue;
+            }
+            let Some((pair_rw, ro)) = self.dual_pair(rw) else {
+                continue;
+            };
+            if rw != pair_rw {
+                continue;
+            }
+            seen_rw.push(rw);
+            let (rw_held, rw_size) = self.allocator.usage(rw);
+            let rw_free = rw_size.saturating_sub(rw_held);
+            let low = self.dual_low_watermark_bytes(rw);
+            if rw_free < low {
+                let lack = low.saturating_sub(rw_free);
+                if self.free_pool_bytes(rw, ro) > 0 {
+                    self.request_arena_expansion(rw, lack, false);
+                } else if self.allocator.bytes(ro) > 0 {
+                    let (ro_held, ro_size) = self.allocator.usage(ro);
+                    let has_unheld = (0..self.contexts.len())
+                        .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
+                    if ro_size > ro_held || has_unheld {
+                        self.request_arena_expansion(rw, lack, false);
+                    }
+                }
+            }
+        }
+
+        // Proactive publish headroom for paired immutable arenas (`[rw, ro]`): keep at least one
+        // step of commit capacity in `ro` via the three-step ladder (free pool -> same-side LRU
+        // eviction in `ro` -> cross-frontier migration from spare `rw`).
+        self.refill_immutable(index, &need, completed);
+    }
+
+    /// Maintains publish headroom in any dual-arena immutable partner (`ro`) of group `index`.
+    fn refill_immutable(&mut self, index: usize, rw_need: &Places, completed: u64) {
+        let ro_classes = self.immutable_class_rooms(index);
+        if ro_classes.is_empty() {
+            return;
+        }
+        let mut ro_need = Places::default();
+        for class in &ro_classes {
+            ro_need.add_all(&class.places, class.demand);
+        }
+        let Some((ro_room, _)) = self.ask_room(&ro_need) else {
+            return;
+        };
+        let returning = self.reserve.returning(index, completed);
+        let ro_wanted = ro_need.beyond(&ro_room).beyond(&returning);
+        let ro_wanted_bytes = ro_wanted.bytes();
+
+        // Step 1 (proactive lookahead while `free_pool > 0`): pre-map coarse batches into `ro`
+        // once `ro_free < low_watermark` even before step publish headroom runs short.
+        let mut seen_ro = Vec::new();
+        for class in &ro_classes {
+            for (&(ro, _, _), _) in class.places.iter() {
+                if seen_ro.contains(&ro) {
+                    continue;
+                }
+                let Some((rw, ro_arena)) = self.dual_pair(ro) else {
+                    continue;
+                };
+                if ro != ro_arena {
+                    continue;
+                }
+                seen_ro.push(ro);
+                if self.free_pool_bytes(rw, ro) > 0 {
+                    let (ro_held, ro_size) = self.allocator.usage(ro);
+                    let ro_free = ro_size.saturating_sub(ro_held);
+                    let low = self.dual_low_watermark_bytes(rw);
+                    let step_lack = ro_wanted_bytes.get(&ro).copied().unwrap_or(0);
+                    let lack = step_lack.max(low.saturating_sub(ro_free));
+                    if lack > 0 {
+                        self.request_arena_expansion(ro, lack, false);
+                    }
+                }
+            }
+        }
+
+        if ro_wanted.is_empty() {
+            return;
+        }
+        let rw_reserve_bytes = rw_need.bytes();
+        for (ro, lack_bytes) in ro_wanted_bytes {
+            let Some((rw, ro_arena)) = self.dual_pair(ro) else {
+                continue;
+            };
+            if ro != ro_arena {
+                continue;
+            }
+            if self.free_pool_bytes(rw, ro) > 0 {
+                continue;
+            }
+            // Step 2 (steady state, `free_pool == 0`): recycle cold unheld cached blocks in `ro`
+            // via pure in-place LRU eviction (zero VMM calls).
+            let evicted = self.evict_in(index, &ro_wanted, &ro_classes, completed);
+            // Step 3: only if `ro` has no unheld cached blocks left to evict AND `rw` sits above
+            // its high-watermark hysteresis band (leaving `2 * low` free even after donating a
+            // full coarse batch), shift the frontier `rw -> ro`.
+            if evicted == 0 {
+                let (rw_held, rw_size) = self.allocator.usage(rw);
+                let rw_keep =
+                    rw_held.saturating_add(rw_reserve_bytes.get(&rw).copied().unwrap_or(0));
+                let low = self.dual_low_watermark_bytes(rw);
+                let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+                let batch_bytes = self.dual_expand_batch_units(rw).saturating_mul(part);
+                let rw_high = rw_keep
+                    .saturating_add(low.saturating_mul(2))
+                    .saturating_add(batch_bytes);
+                if rw_size > rw_high {
+                    self.request_arena_expansion(ro, lack_bytes, false);
+                }
+            }
+        }
+    }
+
+    /// Reactively relieves a failed publish `Allocate` in immutable arena `ro` (when `free_pool`
+    /// is empty) by evicting cold unheld cached blocks in `ro`, falling back to cross-frontier
+    /// migration from `rw` when `ro` holds no unheld cached blocks and `rw` has spare segments.
+    pub(super) fn relieve_immutable_publish(&mut self, ro: u32, missing_bytes: u64) {
+        let Some((rw, ro_arena)) = self.dual_pair(ro) else {
+            return;
+        };
+        if ro != ro_arena {
+            return;
+        }
+        if self.free_pool_bytes(rw, ro) > 0 {
+            self.request_arena_expansion(ro, missing_bytes, true);
+            return;
+        }
+        self.blocks.seed();
+        let mut total_evicted: u64 = 0;
+        for index in 0..self.groups.len() {
+            let completed = match self.groups.get(index) {
+                Some(group) => group.submitted.saturating_sub(u64::from(group.in_flight)),
+                None => continue,
+            };
+            let ro_classes = self.immutable_class_rooms(index);
+            if ro_classes.is_empty() {
+                continue;
+            }
+            let mut wanted = Places::default();
+            for class in &ro_classes {
+                let block_bytes: u64 = class
+                    .places
+                    .iter()
+                    .map(|(&(_, b, _), &n)| b.saturating_mul(n))
+                    .sum();
+                if block_bytes == 0 {
+                    continue;
+                }
+                let blocks = missing_bytes.div_ceil(block_bytes).max(1);
+                wanted.add_all(&class.places, blocks);
+            }
+            let returning = self.reserve.returning(index, completed);
+            let wanted = wanted.beyond(&returning);
+            if !wanted.is_empty() {
+                total_evicted = total_evicted.saturating_add(self.evict_in(
+                    index,
+                    &wanted,
+                    &ro_classes,
+                    completed,
+                ));
+            }
+        }
+        if total_evicted == 0 {
+            let (rw_held, rw_size) = self.allocator.usage(rw);
+            let low = self.dual_low_watermark_bytes(rw);
+            if rw_size > rw_held.saturating_add(low) {
+                self.request_arena_expansion(ro, missing_bytes, true);
+            }
+        }
+    }
+
+    /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`) for
+    /// one step of incoming commits.
+    fn immutable_class_rooms(&self, index: usize) -> Vec<ClassRoom> {
+        let Some(group) = self.groups.get(index) else {
+            return Vec::new();
+        };
+        let mut classes: Vec<u8> = self.contexts.clone();
+        classes.sort_unstable();
+        classes.dedup();
+        classes
+            .into_iter()
+            .filter_map(|class| {
+                let regs = group.regions(class);
+                if regs.len() != 2 {
+                    return None;
+                }
+                let ro = self.arena(regs[1]);
+                let places = self.class_places_in(class, ro)?;
+                let demand = (self.step_blocks(index, class) as u64).max(1);
+                (!places.is_empty()).then_some(ClassRoom {
+                    class,
+                    places,
+                    demand,
+                })
+            })
+            .collect()
     }
 
     /// The room of each size of `sizes` the allocator counts (`Allocator::room`), each asked up
@@ -365,7 +603,13 @@ impl Scheduler {
     /// of all, among the blocks of the classes holding pages of a size `wanted` counts, until
     /// their pages cover `wanted` ([`choose`]). Each class's order is read only as far as its
     /// pages of the wanted sizes reach, so the work follows the lack.
-    fn evict_in(&mut self, index: usize, wanted: &Places, classes: &[ClassRoom], completed: u64) {
+    fn evict_in(
+        &mut self,
+        index: usize,
+        wanted: &Places,
+        classes: &[ClassRoom],
+        completed: u64,
+    ) -> u64 {
         let contexts = self.serving.contexts();
         let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
 
@@ -403,7 +647,7 @@ impl Scheduler {
                 .map(|candidate| (candidate.block, candidate.places)),
         );
         if offered.is_empty() {
-            return;
+            return 0;
         }
 
         let granted = self.granted;
@@ -431,6 +675,7 @@ impl Scheduler {
             returned.add(size, pages);
         }
         self.reserve.evicted(index, completed, &returned);
+        evicted
     }
 
     /// The context classes group `index` places pages of, with their pages per size and the

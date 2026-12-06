@@ -290,13 +290,14 @@ impl Scheduler {
                 if unheld == 0 {
                     continue;
                 }
-                let Some(&region) = group.regions(class).first() else {
+                let regions = group.regions(class);
+                let Some(&region) = regions.first() else {
                     continue;
                 };
-                let arena = self.arena(region);
-                if !arenas.contains(&arena) {
+                if !regions.iter().any(|&r| arenas.contains(&self.arena(r))) {
                     continue;
                 }
+                let arena = self.arena(region);
                 let Some(shape) = self.layout_classes.get(usize::from(class)) else {
                     continue;
                 };
@@ -430,13 +431,27 @@ impl Scheduler {
     }
 
     /// The pages of `arenas` held and their capacity, in units of each arena's part bytes.
+    /// Dual-arena pairs `[rw, ro]` share one physical pool and are counted once at their joint
+    /// held bytes and total physical capacity (including unmapped segments in `pool_bytes`).
     fn pages(&self, arenas: &[u32]) -> Pages {
         let mut pages = Pages::default();
+        let mut counted_rw: Vec<u32> = Vec::new();
         for &arena in arenas {
-            let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
-            let (held, bytes) = self.allocator.usage(arena);
-            pages.capacity += bytes / part;
-            pages.used += held.div_ceil(part);
+            if let Some((rw, _)) = self.dual_pair(arena) {
+                if counted_rw.contains(&rw) {
+                    continue;
+                }
+                counted_rw.push(rw);
+                let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+                let (held, bytes) = self.joint_usage(rw);
+                pages.capacity += bytes / part;
+                pages.used += held.div_ceil(part);
+            } else {
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                let (held, bytes) = self.allocator.usage(arena);
+                pages.capacity += bytes / part;
+                pages.used += held.div_ceil(part);
+            }
         }
         pages
     }

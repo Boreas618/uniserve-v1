@@ -91,6 +91,8 @@ pub(crate) struct Deployment {
     drafts: u32,
     /// The KV units of each group's arena.
     kv_units: u32,
+    /// Optional immutable partner arena units (`[kv-g, kv-g-ro]`) for dual-arena `"always"` tests.
+    dual_ro_units: Option<u32>,
     /// The units each group's KV region may grow to, when more than [`Deployment::kv_units`]: the
     /// region's limit, which the first session to name it opens it with.
     kv_limit: u32,
@@ -166,6 +168,7 @@ impl Deployment {
             cache: vec![(ContextPolicy::append(), BLOCK)],
             drafts: 0,
             kv_units: 256,
+            dual_ro_units: None,
             kv_limit: 0,
             lease: proto::config::DEFAULT_LEASE,
             storage: None,
@@ -309,6 +312,13 @@ impl Deployment {
 
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
+        self
+    }
+
+    /// Configures each group's context classes with a paired immutable arena (`[kv-g, kv-g-ro]`)
+    /// initially holding `ro_units` units.
+    pub(crate) fn dual_arena(mut self, ro_units: u32) -> Self {
+        self.dual_ro_units = Some(ro_units);
         self
     }
 
@@ -555,9 +565,11 @@ impl Deployment {
             memory: String::new(),
         };
         let mut regions = Vec::new();
-        for index in 0..self.groups.len() {
+        let mut group_regions: Vec<(u8, u8, Option<u8>)> = Vec::with_capacity(self.groups.len());
+        for group_index in 0..self.groups.len() {
+            let kv_idx = index(regions.len());
             let mut kv = region(
-                format!("kv-{index}"),
+                format!("kv-{group_index}"),
                 Medium::Device,
                 KV_UNIT,
                 // A page's offset counts from the arena's first byte: an arena reserves no unit.
@@ -566,13 +578,28 @@ impl Deployment {
             );
             kv.limit = kv.limit.max(self.kv_limit);
             regions.push(kv);
+            let slots_idx = index(regions.len());
             regions.push(region(
-                format!("slots-{index}"),
+                format!("slots-{group_index}"),
                 Medium::Device,
                 1,
                 1,
                 self.slots,
             ));
+            let ro_idx = self.dual_ro_units.map(|ro_units| {
+                let r = index(regions.len());
+                let mut ro = region(
+                    format!("kv-{group_index}-ro"),
+                    Medium::Device,
+                    KV_UNIT,
+                    0,
+                    ro_units,
+                );
+                ro.limit = ro.limit.max(self.kv_limit);
+                regions.push(ro);
+                r
+            });
+            group_regions.push((kv_idx, slots_idx, ro_idx));
         }
         let latents = index(regions.len());
         regions.push(region(
@@ -637,10 +664,13 @@ impl Deployment {
 
         let groups = (0..self.groups.len())
             .map(|at| {
-                let kv = index(2 * at);
+                let (kv, slots, ro) = group_regions[at];
                 let per_class = (0..classes.len()).map(|class| {
                     if class < self.cache.len() {
-                        vec![kv]
+                        match ro {
+                            Some(ro) => vec![kv, ro],
+                            None => vec![kv],
+                        }
                     } else {
                         Vec::new()
                     }
@@ -648,7 +678,7 @@ impl Deployment {
                 runtime::Group {
                     id: group_id(at),
                     memory: format!("gpu-{at}"),
-                    slots: index(2 * at + 1),
+                    slots,
                     regions: per_class.collect(),
                     receives: Vec::new(),
                     parts: Vec::new(),

@@ -2802,6 +2802,19 @@ impl MainProcess {
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
+            Output::ExpandArena {
+                target,
+                donor,
+                units,
+            } => {
+                tracing::debug!(
+                    scheduler,
+                    target,
+                    donor,
+                    units,
+                    "scheduler requested dual-arena expansion"
+                );
+            }
             Output::Idle(idle) => self.scheduler_idle(scheduler, idle),
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");

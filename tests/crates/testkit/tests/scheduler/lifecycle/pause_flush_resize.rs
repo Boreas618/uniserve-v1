@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::{Bounded, Message};
+use engine::scheduler::{Bounded, Message, Output};
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
@@ -971,4 +971,255 @@ fn a_rollback_shrink_reaches_the_epoch_s_units_past_the_target_s_cached_blocks()
         );
         assert_eq!(serving.tokens(id).len(), generated);
     }
+}
+
+/// In dual-arena mode (`[kv-0, kv-0-ro]`), committed blocks publish asynchronously via
+/// `Completion::Move` into `kv-0-ro` and free `kv-0`, enabling sequential requests whose combined
+/// cached blocks exceed `kv-0` alone and serving prefix cache hits directly from `kv-0-ro`.
+#[test]
+fn dual_arena_publishes_committed_blocks_to_ro_frees_rw_and_hits_cache_from_ro() {
+    // `kv-0` (rw) holds 6 units while `kv-0-ro` (ro) holds 24 units (total 30 units).
+    let mut harness = Deployment::tokens()
+        .kv_units(6)
+        .dual_arena(24)
+        .kv_limit(30)
+        .build();
+    let rw = u32::from(harness.region("kv-0"));
+    let ro = u32::from(harness.region("kv-0-ro"));
+
+    // Run 3 distinct 16-token prompts (4 blocks each = 12 blocks total > rw's 6 units).
+    for seq in 1u64..=3 {
+        let id = harness.submit(token(seq, 16, 2));
+        harness.settle(200);
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "req {seq}: {:?}",
+            harness.terminal(id)
+        );
+    }
+    // Drain asynchronous background publish moves queued by the final request's commits.
+    harness.run(20);
+
+    // Verify `Move` completions relocated all 12 committed pages from `rw` into `ro`.
+    let moves_rw_to_ro = harness
+        .pool
+        .completions()
+        .iter()
+        .filter(|(_, _, completion)| {
+            matches!(
+                completion,
+                Completion::Move {
+                    page,
+                    to: storage::runtime::Location::Page(dst),
+                    ..
+                } if page.arena == rw && dst.arena == ro
+            )
+        })
+        .count();
+    assert!(
+        moves_rw_to_ro >= 12,
+        "expected >= 12 rw->ro publish moves, saw {moves_rw_to_ro}"
+    );
+
+    // A follow-up request sharing prompt 1 hits the prefix cache directly from `kv-0-ro`!
+    let skip = harness.batches().len();
+    let before_completions = harness.pool.completions().len();
+    let hit = harness.submit(sharing(10, 1, 16, 2));
+    harness.settle(200);
+    assert!(harness.finished_with(hit, FinishReason::MaxTokens));
+    let pinned_in_ro =
+        harness.pool.completions()[before_completions..]
+            .iter()
+            .any(|(_, _, completion)| {
+                matches!(
+                    completion,
+                    Completion::Pinned { blocks, .. }
+                        if !blocks.is_empty()
+                            && blocks.iter().flatten().all(|page| page.arena == ro)
+                )
+            });
+    assert!(pinned_in_ro, "prefix cache hit must pin pages from kv-0-ro");
+    let first_batch = harness
+        .batches()
+        .into_iter()
+        .skip(skip)
+        .find(|batch| batch.requests.contains(&hit))
+        .expect("a batch for the cached request");
+    let first_pos = crate::harness::row_positions(&first_batch, hit)[0];
+    assert!(
+        first_pos >= 12,
+        "expected prefix cache hit from ro (first_pos >= 12), got {first_pos}"
+    );
+}
+
+/// Under Option (A) (`kv-0` starts at a small seed, `kv-0-ro` starts at 0, and `PoolCapacity`
+/// states the full shared pool of `N` units), the scheduler admits a prompt exceeding `seed_rw`,
+/// emits `Output::ExpandArena` to grow `kv-0` and `kv-0-ro` lazily from the shared pool, and
+/// completes the request once the engine resizes the arenas.
+#[test]
+fn dual_arena_pool_capacity_admits_long_prompt_and_emits_expand_arena() {
+    let mut harness = Deployment::tokens()
+        .kv_units(4)
+        .dual_arena(0)
+        .kv_limit(24)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    // Grant the remaining 20 shared physical segments into `kv-0`'s space and declare total = 24.
+    harness.grant("kv-0", 1, 4, 20);
+    harness.apply(Message::PoolCapacity(rw, 24));
+
+    // A 36-token prompt needs 9 blocks (> seed rw = 4, <= shared pool 24): must NOT be refused.
+    let id = harness.submit(token(1, 36, 4));
+    let mut saw_expand_rw = false;
+    let mut saw_expand_ro = false;
+    let mut seen_outputs = harness.outputs().len();
+    let mut cur_rw: u32 = 4;
+    let mut cur_ro: u32 = 0;
+    for _ in 0..300 {
+        harness.step();
+        let all_outputs = harness.outputs();
+        let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                } => Some((*target, *donor, *units)),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = all_outputs.len();
+        for (target, _donor, units) in pending {
+            let free = 24u32.saturating_sub(cur_rw + cur_ro);
+            let add = units.min(free);
+            if add > 0 {
+                if target == rw {
+                    saw_expand_rw = true;
+                    cur_rw += add;
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(rw, cur_rw, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                    cur_rw = rx.try_recv().unwrap_or(cur_rw);
+                } else if target == ro {
+                    saw_expand_ro = true;
+                    cur_ro += add;
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(ro, cur_ro, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                    cur_ro = rx.try_recv().unwrap_or(cur_ro);
+                }
+            }
+        }
+        if harness.terminal(id).is_some() {
+            break;
+        }
+    }
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "long prompt failed: {:?}",
+        harness.terminal(id)
+    );
+    assert!(saw_expand_rw, "scheduler must emit ExpandArena for rw");
+    assert!(saw_expand_ro, "scheduler must emit ExpandArena for ro");
+    assert!(cur_rw + cur_ro <= 24);
+}
+
+/// Proactive lookahead fires coarse-batch `Output::ExpandArena` requests while free pool segments
+/// remain, and once the pool is fully mapped (`free_pool == 0`), steady-state traffic recycles
+/// cold cached blocks in `ro` via LRU eviction with strictly zero `ExpandArena` emissions.
+#[test]
+fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
+    // 64-unit shared pool: `rw = 16`, `ro = 16`, 32 unmapped free segments -> batch = 16 units,
+    // low watermark = 8 units.
+    let mut harness = Deployment::tokens()
+        .kv_units(16)
+        .dual_arena(16)
+        .kv_limit(64)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.grant("kv-0", 1, 16, 32);
+    harness.apply(Message::PoolCapacity(rw, 64));
+
+    let mut cur_rw: u32 = 16;
+    let mut cur_ro: u32 = 16;
+    let mut seen_outputs = harness.outputs().len();
+    let mut ramp_expansions: Vec<(u8, u32)> = Vec::new();
+
+    // Ramp phase: run distinct 16-token prompts (4 blocks each) until all 32 free segments are
+    // mapped into `ro` in coarse batches.
+    for seq in 1u64..=12 {
+        let id = harness.submit(token(seq, 16, 2));
+        for _ in 0..200 {
+            harness.step();
+            let all_outputs = harness.outputs();
+            let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+                .iter()
+                .filter_map(|out| match out {
+                    Output::ExpandArena {
+                        target,
+                        donor,
+                        units,
+                    } => Some((*target, *donor, *units)),
+                    _ => None,
+                })
+                .collect();
+            seen_outputs = all_outputs.len();
+            for (target, _donor, units) in pending {
+                ramp_expansions.push((target, units));
+                let free = 64u32.saturating_sub(cur_rw + cur_ro);
+                let add = units.min(free);
+                if add > 0 {
+                    if target == rw {
+                        cur_rw += add;
+                        let (tx, rx) = bounded(1);
+                        harness.apply(Message::Resize(rw, cur_rw, tx));
+                        harness.run_until(20, |_| !rx.is_empty());
+                        cur_rw = rx.try_recv().unwrap_or(cur_rw);
+                    } else if target == ro {
+                        cur_ro += add;
+                        let (tx, rx) = bounded(1);
+                        harness.apply(Message::Resize(ro, cur_ro, tx));
+                        harness.run_until(20, |_| !rx.is_empty());
+                        cur_ro = rx.try_recv().unwrap_or(cur_ro);
+                    }
+                }
+            }
+            if harness.terminal(id).is_some() && harness.held() == 0 {
+                break;
+            }
+        }
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        harness.run(12);
+    }
+    assert_eq!(
+        cur_rw + cur_ro,
+        64,
+        "free pool must be fully mapped after ramp (rw={cur_rw}, ro={cur_ro})"
+    );
+    assert!(
+        !ramp_expansions.is_empty() && ramp_expansions.iter().all(|&(_, u)| u >= 16),
+        "free-pool expansions must be coarse batches (>= 16 units): {ramp_expansions:?}"
+    );
+
+    // Steady state (`free_pool == 0`): drain any trailing outputs, then serve 6 more distinct
+    // prompts forcing LRU eviction in `ro` and verify strictly zero `ExpandArena` emissions.
+    harness.run(20);
+    let steady_start = harness.outputs().len();
+    for seq in 13u64..=18 {
+        let id = harness.submit(token(seq, 16, 2));
+        harness.settle(200);
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        harness.run(12);
+    }
+    let steady_expands: Vec<_> = harness.outputs()[steady_start..]
+        .iter()
+        .filter(|out| matches!(out, Output::ExpandArena { .. }))
+        .collect();
+    assert!(
+        steady_expands.is_empty(),
+        "steady state must emit zero ExpandArena requests (zero VMM calls), got: {steady_expands:?}"
+    );
 }

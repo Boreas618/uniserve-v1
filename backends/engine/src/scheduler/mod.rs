@@ -162,6 +162,10 @@ pub enum Message {
     /// it holds at those units, waits for the growth; `None` once no growth is outstanding, when
     /// such a request ends as one the region can never hold.
     Growing(u8, Option<u32>),
+    /// Sets the total physical units (`ro + rw + free`) backing the dual-arena pool whose mutable
+    /// region is numbered `u8`, so admission, room accounting, and metrics see full physical
+    /// capacity even while segments remain unmapped in the shared free pool.
+    PoolCapacity(u8, u32),
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past:
     /// from now on the bound is its quota, within which its pages are placed and its requests
     /// admitted, and `Resize { region, units }` is asked of the buffer pool as the places past
@@ -202,6 +206,27 @@ const CATALOGUE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long the loop sleeps at most while a drain is under way, so that the machine's tick reaches
 /// the drain's deadline in time.
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Maximum wait for an engine-side dual-arena expansion (`Output::ExpandArena`) before shortage
+/// relief falls back to ordinary preemption if the donor could not yield tail segments.
+const EXPAND_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Minimum cooldown between opposite-direction cross-frontier shifts (`ro -> rw` followed by
+/// `rw -> ro`, or vice versa) during proactive maintenance, preventing frontier thrashing in
+/// steady state. Urgent shortages bypass this cooldown.
+const FRONTIER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Lookahead low-watermark floor (in units) for dual-arena proactive expansion so background VMM
+/// mapping overlaps inference well before `free == 0`.
+const DUAL_LOW_WATERMARK_MIN_UNITS: u64 = 8;
+
+/// Coarse expansion batch floor (in units) for `Output::ExpandArena` on production-sized pools
+/// so each VMM round-trip amortizes across many segments instead of single-segment trickles.
+const DUAL_EXPAND_BATCH_MIN_UNITS: u64 = 16;
+
+/// Upper cap (in units) on the proactive lookahead watermark and coarse expansion batch so large
+/// pools pre-map in generous coalesced batches without over-reserving idle headroom.
+const DUAL_EXPAND_CAP_UNITS: u64 = 256;
 
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
@@ -558,6 +583,15 @@ pub struct Scheduler {
     /// hold yet and holds at that size waits; once no growth is outstanding the arena reaches
     /// what it holds, and a context past it is refused for size or ends at capacity.
     growth: HashMap<u32, u64>,
+    /// Total physical bytes (`ro + rw + free`) backing each dual-arena pool, keyed by its mutable
+    /// (`rw`) arena number (`Message::PoolCapacity`).
+    pool_bytes: HashMap<u32, u64>,
+    /// In-flight `Output::ExpandArena` requests keyed by target arena number and submission time;
+    /// cleared once `Resized` arrives for that arena or after [`EXPAND_WAIT`].
+    expanding: HashMap<u32, Instant>,
+    /// Last cross-frontier shift (`free_pool == 0`) per dual-arena pair (keyed by `rw` arena),
+    /// storing `(target_arena, shifted_at)` to enforce bidirectional hysteresis cooldown.
+    last_frontier_shift: HashMap<u32, (u32, Instant)>,
     /// Each `Resize` the pool has not answered, in the order submitted, by arena, with what its
     /// `Resized` is owed to: the pool answers an arena's resizes in that order.
     resizing: Vec<(u32, Owed)>,
@@ -899,6 +933,9 @@ impl Scheduler {
             part_bytes,
             numbered_bytes,
             growth: HashMap::new(),
+            pool_bytes: HashMap::new(),
+            expanding: HashMap::new(),
+            last_frontier_shift: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
             schedule,
@@ -1187,6 +1224,12 @@ impl Scheduler {
                         self.growth.remove(&arena);
                     }
                 }
+            }
+            Message::PoolCapacity(region, units) => {
+                let arena = u32::from(region);
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+                self.pool_bytes
+                    .insert(arena, u64::from(units).saturating_mul(part));
             }
             // Before a region gives memory back, every cached block the write policy has not
             // stored yet goes to the host tier; the reply waits for those stores.
@@ -1771,6 +1814,154 @@ impl Scheduler {
         arenas
     }
 
+    /// Returns `Some((rw, ro))` when `arena` is either half of a dual-arena context class
+    /// (`[rw, ro]`) on any worker group of this scheduler, or `None` for single-arena classes.
+    pub(in crate::scheduler) fn dual_pair(&self, arena: u32) -> Option<(u32, u32)> {
+        for group in &self.groups {
+            for &class in &self.contexts {
+                let regs = group.regions(class);
+                if regs.len() == 2 {
+                    let rw = self.arena(regs[0]);
+                    let ro = self.arena(regs[1]);
+                    if rw != ro && (arena == rw || arena == ro) {
+                        return Some((rw, ro));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Joint `(held_bytes, capacity_bytes)` across `arena` and its dual-arena partner (if any),
+    /// including unmapped segments held in the shared physical pool (`pool_bytes`).
+    pub(in crate::scheduler) fn joint_usage(&self, arena: u32) -> (u64, u64) {
+        let Some((rw, ro)) = self.dual_pair(arena) else {
+            return self.allocator.usage(arena);
+        };
+        let (rw_held, rw_size) = self.allocator.usage(rw);
+        let (ro_held, ro_size) = self.allocator.usage(ro);
+        let mapped = rw_size.saturating_add(ro_size);
+        let total = self.pool_bytes.get(&rw).copied().unwrap_or(0).max(mapped);
+        (rw_held.saturating_add(ro_held), total)
+    }
+
+    /// Unmapped physical bytes remaining in the shared pool of dual-arena pair `(rw, ro)`.
+    pub(in crate::scheduler) fn free_pool_bytes(&self, rw: u32, ro: u32) -> u64 {
+        let mapped = self
+            .allocator
+            .bytes(rw)
+            .saturating_add(self.allocator.bytes(ro));
+        self.pool_bytes
+            .get(&rw)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(mapped)
+    }
+
+    /// Whether an `Output::ExpandArena` request for `arena` is still within [`EXPAND_WAIT`].
+    pub(in crate::scheduler) fn expanding_active(&self, arena: u32) -> bool {
+        self.expanding
+            .get(&arena)
+            .is_some_and(|&at| self.clock.now().saturating_duration_since(at) < EXPAND_WAIT)
+    }
+
+    /// Proactive lookahead low-watermark (in bytes) for dual-arena pair keyed by `rw`: `4%` of
+    /// the shared pool (clamped to `8..=256` units, scaled down for tiny pools).
+    pub(in crate::scheduler) fn dual_low_watermark_bytes(&self, rw: u32) -> u64 {
+        let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let (_, total_bytes) = self.joint_usage(rw);
+        let pool_units = total_bytes / part;
+        if pool_units == 0 {
+            return 0;
+        }
+        let four_pct = pool_units / 25;
+        let low_units = four_pct
+            .clamp(DUAL_LOW_WATERMARK_MIN_UNITS, DUAL_EXPAND_CAP_UNITS)
+            .min((pool_units / 6).max(1));
+        low_units.saturating_mul(part)
+    }
+
+    /// Coarse expansion batch size (in units) for `Output::ExpandArena` on dual-arena pair keyed
+    /// by `rw`: `4%` of the shared pool (clamped to `16..=256` units, scaled down for tiny pools).
+    pub(in crate::scheduler) fn dual_expand_batch_units(&self, rw: u32) -> u64 {
+        let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let (_, total_bytes) = self.joint_usage(rw);
+        let pool_units = total_bytes / part;
+        if pool_units == 0 {
+            return 1;
+        }
+        let four_pct = pool_units / 25;
+        four_pct
+            .clamp(DUAL_EXPAND_BATCH_MIN_UNITS, DUAL_EXPAND_CAP_UNITS)
+            .min((pool_units / 4).max(1))
+    }
+
+    /// Whether a proactive cross-frontier shift toward `target` is inside [`FRONTIER_COOLDOWN`]
+    /// following a recent shift in the opposite direction (`donor`).
+    fn frontier_in_cooldown(&self, rw: u32, target: u32) -> bool {
+        self.last_frontier_shift
+            .get(&rw)
+            .is_some_and(|&(last_target, at)| {
+                last_target != target
+                    && self.clock.now().saturating_duration_since(at) < FRONTIER_COOLDOWN
+            })
+    }
+
+    /// Emits `Output::ExpandArena` to grow dual-arena `target` by a coarse batch covering at least
+    /// `missing_bytes` when no expansion or resize is already in flight and room exists in the
+    /// free pool or donor. Non-urgent cross-frontier shifts (`free_pool == 0`) respect
+    /// [`FRONTIER_COOLDOWN`] hysteresis to keep steady-state VMM calls at zero.
+    pub(in crate::scheduler) fn request_arena_expansion(
+        &mut self,
+        target: u32,
+        missing_bytes: u64,
+        urgent: bool,
+    ) -> bool {
+        let Some((rw, ro)) = self.dual_pair(target) else {
+            return false;
+        };
+        let donor = if target == rw { ro } else { rw };
+        if self.expanding_active(target) || self.resizing(target) || self.resizing(donor) {
+            return false;
+        }
+        let free_pool = self.free_pool_bytes(rw, ro);
+        let donor_bytes = self.allocator.bytes(donor);
+        if free_pool == 0 && donor_bytes == 0 {
+            return false;
+        }
+        if free_pool == 0 && !urgent && self.frontier_in_cooldown(rw, target) {
+            return false;
+        }
+        let part = self.part_bytes.get(&target).copied().unwrap_or(0).max(1);
+        let needed = missing_bytes.div_ceil(part).max(1);
+        let batch = self.dual_expand_batch_units(rw);
+        let total_avail = (free_pool.saturating_add(donor_bytes) / part).max(1);
+        let raw_units = if free_pool > 0 {
+            let free_units = (free_pool / part).max(1);
+            // Expand by at least a coarse batch from unmapped free segments without pulling from
+            // `donor` unless `needed` itself exceeds `free_pool`.
+            needed.max(batch.min(free_units)).min(total_avail)
+        } else {
+            let donor_units = (donor_bytes / part).max(1);
+            needed.max(batch.min(donor_units)).min(donor_units)
+        };
+        let units = u32::try_from(raw_units.max(1)).unwrap_or(u32::MAX);
+        let (Ok(target_u8), Ok(donor_u8)) = (u8::try_from(target), u8::try_from(donor)) else {
+            return false;
+        };
+        let now = self.clock.now();
+        self.expanding.insert(target, now);
+        if free_pool == 0 {
+            self.last_frontier_shift.insert(rw, (target, now));
+        }
+        self.emit(Output::ExpandArena {
+            target: target_u8,
+            donor: donor_u8,
+            units,
+        });
+        true
+    }
+
     /// The arena the buffer pool numbers the layout's region `region` (a group's region of a
     /// class names its position in the session layout).
     pub(super) fn arena(&self, region: u8) -> u32 {
@@ -1936,6 +2127,7 @@ impl Scheduler {
     /// drain gives memory back. `given` is the bytes the allocator was given before the answer.
     /// Every `Resized` states the arena's bytes to its bound, which it may have reached.
     fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
+        self.expanding.remove(&arena);
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let owed = self
