@@ -892,6 +892,97 @@ impl Runner for StepRunner {
         &self.config.functions
     }
 
+    fn missing_buckets(&self, batch: &Batch) -> Vec<(Bucket, u64)> {
+        // Steady-state fast path: zero overhead once all buckets are installed and no unexamined
+        // on-demand buckets remain from a concurrent generation preparation.
+        if self.graphs.captured_count() >= self.buckets.iter().len()
+            && !self.graphs.has_unexamined()
+        {
+            return Vec::new();
+        }
+        if !batch.media.is_empty()
+            || batch.shape.is_media()
+            || batch.shape.is_expert_join()
+            || (batch.requests.is_empty() && batch.columns.calls() == 0)
+        {
+            return Vec::new();
+        }
+
+        let columns = &batch.columns;
+        let shape = match batch.shape.mode.progress {
+            true => {
+                let longest = columns
+                    .rows
+                    .query_offsets
+                    .windows(2)
+                    .map(|span| u32::try_from(span[1] - span[0]).unwrap_or(0))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let rows = columns.calls() as u32;
+                BatchShape::step(
+                    batch.shape.function.clone(),
+                    batch.shape.mode,
+                    rows,
+                    rows * longest,
+                )
+            }
+            false => batch.shape.clone(),
+        };
+
+        if self.union.is_none() && policy::batch_shape(&shape).is_some() {
+            let function = shape.function.as_ref();
+            let tokens = columns.tokens() as u32;
+            let id = batch.id.0 as u32;
+            let decision = lock(&self.policy)
+                .run(function, tokens, &batch.requests, id)
+                .and_then(|decisions| decisions.of(function, id));
+            let Ok(decision) = decision else {
+                return Vec::new();
+            };
+            *self.cached_decision.borrow_mut() = Some((batch.id.0, decision.clone()));
+            if let Decision::Replay(graph) = decision
+                && let Some(bucket) = self.buckets.iter().find(|bucket| {
+                    bucket.holds(&shape) && policy::shape(bucket).is_some_and(|held| held == graph)
+                })
+                && let Some(generation) = self.graphs.needs_capture(bucket)
+            {
+                return vec![(bucket.clone(), generation)];
+            }
+            return Vec::new();
+        }
+
+        if self.union.is_none() {
+            if let Some(bucket) = self.config.buckets.select(&shape)
+                && let Some(generation) = self.graphs.needs_capture(&bucket)
+            {
+                return vec![(bucket, generation)];
+            }
+            return Vec::new();
+        }
+
+        // Expert union: capture any uncaptured capacity/microbatch variant of the base bucket
+        // so every rank agrees on the agreed capacity class without falling back to a larger size.
+        let Some(base) = self.config.buckets.select(&shape) else {
+            return Vec::new();
+        };
+        self.buckets
+            .iter()
+            .filter(|bucket| {
+                bucket.function == base.function
+                    && bucket.mode == base.mode
+                    && bucket.rows == base.rows
+                    && bucket.tokens == base.tokens
+                    && bucket.extent == base.extent
+            })
+            .filter_map(|bucket| {
+                self.graphs
+                    .needs_capture(bucket)
+                    .map(|generation| (bucket.clone(), generation))
+            })
+            .collect()
+    }
+
     fn leave_union(&mut self) -> Option<crate::runner::UnionMember> {
         self.union.take().map(crate::runner::UnionMember::new)
     }

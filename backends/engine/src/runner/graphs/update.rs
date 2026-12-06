@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use hlse_core::graph_lease::{BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase};
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::collective::Meet;
@@ -200,8 +201,14 @@ pub(super) struct State {
     /// The generation that serves whole: eager forwards launch its kernels, and every bucket not
     /// switched ahead of it replays its graphs.
     pub(super) serving: Arc<Generation>,
-    /// The generation update in flight.
-    pub(super) update: Update,
+    /// Authoritative dual-generation graph lifecycle state machine verified in `hlse-core`.
+    pub(super) lifecycle: GraphLifecycle,
+    /// Pure bidirectional interner mapping concrete `Bucket` values to dense `BucketId` keys for
+    /// [`Self::lifecycle`] (stateless key mapping, zero state transitions).
+    pub(super) bucket_ids: HashMap<Bucket, BucketId>,
+    pub(super) id_buckets: Vec<Bucket>,
+    /// Held `Arc<Generation>` handles by generation number (`serving`, `next`, `kept`).
+    pub(super) generations: BTreeMap<u64, Arc<Generation>>,
     /// The kernel generation the step being prepared was stamped with ([`Graphs::stamp`]): the
     /// newest generation its replay may take a graph of.
     pub(super) stamp: Option<u64>,
@@ -270,33 +277,6 @@ impl Prepared {
             Self::Inputs(bucket, _, _, _) => bucket,
         }
     }
-}
-
-/// Where a generation update stands.
-pub(super) enum Update {
-    /// One generation serves and no other is held.
-    Steady,
-    /// `next` is prepared beside the serving generation. `examined` are the buckets the
-    /// generation captures again, `pending` those of them whose result the capture thread has
-    /// not installed, and `switched` the installed ones that serve from `next` ahead of the
-    /// others ([`Graphs::switch_buckets`]). Every other bucket keeps its graph.
-    Preparing {
-        next: Arc<Generation>,
-        examined: BTreeSet<Bucket>,
-        pending: BTreeSet<Bucket>,
-        switched: BTreeSet<Bucket>,
-    },
-    /// The prepared generation serves whole, on trial, and `kept` is the one it replaced.
-    /// `held` are the buckets it captures again that every rank has not switched yet: each
-    /// serves from the kept generation's graph until its own is installed on every rank and
-    /// switched ([`Graphs::switch_buckets`]), and `pending` those of them whose capture is still
-    /// to be installed here. The trial commits once none is pending, switching the held ones
-    /// ([`Graphs::commit`]).
-    Trial {
-        kept: Arc<Generation>,
-        held: BTreeSet<Bucket>,
-        pending: BTreeSet<Bucket>,
-    },
 }
 
 /// What one bucket's forward launches over the runner's region, as a meta forward of it states
@@ -693,11 +673,97 @@ impl Graphs {
     /// When `number` is neither, or the bucket was installed already.
     pub fn install(&self, bucket: &Bucket, number: u64, graph: Option<Graph>) -> Result<()> {
         let mut state = self.state.borrow_mut();
-        validate_install_state(&mut state, bucket, number, graph.is_some())?;
+        let bid = state.intern_bucket(bucket);
+        let serving = state.serving.number();
+        match state
+            .lifecycle
+            .install_background(bid, number, graph.is_some(), &[])
+        {
+            Ok(InstallOutcome::AlreadyInstalled) => return Ok(()),
+            Ok(InstallOutcome::Installed(_)) => {}
+            Err(LifecycleError::BucketNotPending) => {
+                return Err(Error::Invariant(format!(
+                    "bucket {bucket} of generation {number} was installed already, or is \
+                     none the generation examines"
+                )));
+            }
+            Err(LifecycleError::WarmupMissingGraph) => {
+                return Err(Error::Invariant(format!(
+                    "bucket {bucket} is warmed up with no graph"
+                )));
+            }
+            Err(_) => {
+                return Err(Error::Invariant(format!(
+                    "generation {number} is neither being prepared nor warmed up: generation \
+                     {serving} serves"
+                )));
+            }
+        }
         if let Some(graph) = graph {
             record_installed_graph(&mut state, bucket.clone(), number, graph);
         }
         Ok(())
+    }
+
+    /// Installs a cold bucket captured on demand for generation `number`, supporting steady
+    /// serving, in-flight preparation (for either the serving or preparing generation), and
+    /// active trials (for either the trial or kept generation). Idempotent if the same
+    /// `(bucket, number)` graph was already installed by background capture.
+    pub(crate) fn install_on_demand(
+        &self,
+        bucket: &Bucket,
+        number: u64,
+        graph: Graph,
+    ) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let bid = state.intern_bucket(bucket);
+        let serving = state.serving.number();
+        match state.lifecycle.install_on_demand(bid, number, &[]) {
+            Ok(InstallOutcome::AlreadyInstalled) => return Ok(()),
+            Ok(InstallOutcome::Installed(_)) => {}
+            Err(_) => {
+                return Err(Error::Invariant(format!(
+                    "on-demand install for bucket {bucket} of generation {number} does not match \
+                     serving generation {serving}"
+                )));
+            }
+        }
+        record_installed_graph(&mut state, bucket.clone(), number, graph);
+        Ok(())
+    }
+
+    /// Returns the generation that must be captured on demand before `bucket` can replay under
+    /// the current step stamp, or `None` when a valid graph is already installed.
+    pub(crate) fn needs_capture(&self, bucket: &Bucket) -> Option<u64> {
+        let state = self.state.borrow();
+        let bid = state.lookup_bucket(bucket).unwrap_or(u64::MAX);
+        state.lifecycle.needs_capture(bid, state.stamp)
+    }
+
+    /// Number of distinct buckets currently holding at least one graph at or below the serving
+    /// generation.
+    pub(crate) fn captured_count(&self) -> usize {
+        let state = self.state.borrow();
+        let serving = state.serving.number();
+        let distinct: BTreeSet<&Bucket> = state
+            .graphs
+            .keys()
+            .filter(|(_, generation)| *generation <= serving)
+            .map(|(bucket, _)| bucket)
+            .collect();
+        distinct.len()
+    }
+
+    /// Whether any on-demand cold bucket captured during preparation has not yet been replaced by
+    /// the trial generation.
+    pub(crate) fn has_unexamined(&self) -> bool {
+        self.state.borrow().lifecycle.has_unexamined()
+    }
+
+    /// Snapshot of cumulative replay counts by bucket for prioritizing hot buckets across shape
+    /// updates.
+    pub(crate) fn uses_snapshot(&self) -> HashMap<Bucket, u64> {
+        self.state.borrow().uses.clone()
     }
 
     /// What generation `next`, of the serving modules byte for byte and other kernel sources,
@@ -746,14 +812,19 @@ impl Graphs {
         replaced: &BTreeMap<compile::Key, compile::Key>,
     ) -> Result<RetargetPlan> {
         let state = self.state.borrow();
-        let next = match &state.update {
-            Update::Preparing { next, .. } if next.number() == number => Arc::clone(next),
-            _ => {
-                return Err(Error::Invariant(format!(
-                    "generation {number} is not being prepared: generation {} serves",
-                    state.serving.number()
-                )));
-            }
+        let next = if state.lifecycle.phase == Phase::Preparing
+            && state.lifecycle.next_gen == Some(number)
+        {
+            state.generations.get(&number).cloned().ok_or_else(|| {
+                Error::Invariant(format!(
+                    "generation {number} handle missing while preparing"
+                ))
+            })?
+        } else {
+            return Err(Error::Invariant(format!(
+                "generation {number} is not being prepared: generation {} serves",
+                state.serving.number()
+            )));
         };
         let Some((_, graph)) = state.served(bucket) else {
             return Err(Error::Invariant(format!(
@@ -794,26 +865,31 @@ impl Graphs {
     /// As [`Graphs::prepare`].
     pub fn prepare_shape(&self, next: Arc<Generation>) -> Result<()> {
         let mut state = self.state.borrow_mut();
-        check_steady_for_next(&state, &next)?;
-
-        state.update = Update::Preparing {
-            next,
-            examined: BTreeSet::new(),
-            pending: BTreeSet::new(),
-            switched: BTreeSet::new(),
-        };
+        let number = next.number();
+        map_prepare_err(state.lifecycle.prepare_shape(number), number)?;
+        state.generations.insert(number, next);
         Ok(())
     }
 
     /// The buckets of the generation being prepared, or on trial, whose result is not installed
     /// yet, in ascending order; empty when every one is, or no generation is in flight.
     pub(crate) fn pending(&self) -> Vec<Bucket> {
-        match &self.state.borrow().update {
-            Update::Preparing { pending, .. } | Update::Trial { pending, .. } => {
-                pending.iter().cloned().collect()
-            }
-            Update::Steady => Vec::new(),
-        }
+        let state = self.state.borrow();
+        let mut out: Vec<Bucket> = state
+            .lifecycle
+            .pending_buckets()
+            .into_iter()
+            .filter_map(|bid| state.id_buckets.get(bid as usize).cloned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Whether `number` is currently being prepared or serving on trial on these graphs.
+    pub(crate) fn is_rollbackable(&self, number: u64) -> bool {
+        let state = self.state.borrow();
+        (state.lifecycle.phase == Phase::Preparing && state.lifecycle.next_gen == Some(number))
+            || (state.lifecycle.phase == Phase::Trial && state.lifecycle.serving == number)
     }
 
     /// Switches `buckets` to the prepared generation `number` ahead of the others: from the
@@ -830,52 +906,20 @@ impl Graphs {
     pub fn switch_buckets(&self, number: u64, buckets: &[Bucket]) -> Result<()> {
         let mut state = self.state.borrow_mut();
         let serving = state.serving.number();
-        let graphed: BTreeSet<Bucket> = state
-            .graphs
-            .keys()
-            .map(|(bucket, _)| bucket.clone())
+        let bids: Vec<BucketId> = buckets
+            .iter()
+            .filter_map(|bucket| state.lookup_bucket(bucket))
             .collect();
-
-        let (pending, switched): (&BTreeSet<Bucket>, &mut BTreeSet<Bucket>) =
-            match &mut state.update {
-                Update::Preparing {
-                    next,
-                    pending,
-                    switched,
-                    ..
-                } if next.number() == number => (pending, switched),
-                Update::Trial { held, pending, .. } if serving == number => {
-                    for bucket in buckets.iter().filter(|bucket| held.contains(bucket)) {
-                        if pending.contains(bucket) {
-                            return Err(Error::Invariant(format!(
-                                "bucket {bucket} switches to generation {number} before its \
-                             capture was installed"
-                            )));
-                        }
-                    }
-                    for bucket in buckets {
-                        held.remove(bucket);
-                    }
-                    return Ok(());
-                }
-                _ => {
-                    return Err(Error::Invariant(format!(
-                        "generation {number} is neither being prepared nor on trial: generation \
-                     {serving} serves"
-                    )));
-                }
-            };
-
-        for bucket in buckets.iter().filter(|bucket| graphed.contains(bucket)) {
-            if pending.contains(bucket) {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket} switches to generation {number} before its capture was \
-                     installed"
-                )));
-            }
-            switched.insert(bucket.clone());
+        match state.lifecycle.switch_buckets(number, &bids) {
+            Ok(()) => Ok(()),
+            Err(LifecycleError::BucketPending) => Err(Error::Invariant(format!(
+                "a bucket switches to generation {number} before its capture was installed"
+            ))),
+            Err(_) => Err(Error::Invariant(format!(
+                "generation {number} is neither being prepared nor on trial: generation \
+                 {serving} serves"
+            ))),
         }
-        Ok(())
     }
 
     /// Switches to the prepared generation `number` whole: from the next step on every bucket
@@ -890,34 +934,19 @@ impl Graphs {
     /// When `number` is not the prepared generation.
     pub fn switch(&self, number: u64) -> Result<()> {
         let mut state = self.state.borrow_mut();
-
-        let (next, held, pending) = match &mut state.update {
-            Update::Preparing {
-                next,
-                examined,
-                pending,
-                switched,
-            } if next.number() == number => {
-                let held: BTreeSet<Bucket> = examined.difference(switched).cloned().collect();
-                (Arc::clone(next), held, std::mem::take(pending))
-            }
-            _ => {
-                return Err(Error::Invariant(format!(
-                    "generation {number} was not prepared: generation {} serves",
-                    state.serving.number()
-                )));
-            }
-        };
-
+        let serving = state.serving.number();
+        state.lifecycle.switch(number).map_err(|_| {
+            Error::Invariant(format!(
+                "generation {number} was not prepared: generation {serving} serves"
+            ))
+        })?;
+        let next = state.generations.get(&number).cloned().ok_or_else(|| {
+            Error::Invariant(format!("generation {number} handle missing at switch"))
+        })?;
         if let Some(cuda) = &self.device {
             cuda.launching.set_kernels(Arc::clone(&next));
         }
-        let kept = std::mem::replace(&mut state.serving, next);
-        state.update = Update::Trial {
-            kept,
-            held,
-            pending,
-        };
+        state.serving = next;
         Ok(())
     }
 
@@ -939,23 +968,20 @@ impl Graphs {
     pub fn commit(&self, number: u64) -> Result<()> {
         {
             let state = self.state.borrow();
-            let Update::Trial { pending, .. } = &state.update else {
-                return Err(Error::Invariant(format!(
-                    "generation {number} is not on trial: generation {} serves",
-                    state.serving.number()
-                )));
-            };
-            if state.serving.number() != number {
+            if state.lifecycle.phase != Phase::Trial || state.lifecycle.serving != number {
                 return Err(Error::Invariant(format!(
                     "generation {number} is not on trial: generation {} serves",
                     state.serving.number()
                 )));
             }
-            // A bucket the generation holds switches here, which every rank does between the
-            // same two batches: its capture is installed, so the kept graph has a successor.
-            if let Some(bucket) = pending.first() {
+            if let Some(bid) = state.lifecycle.pending_buckets().first().copied() {
+                let name = state
+                    .id_buckets
+                    .get(bid as usize)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| bid.to_string());
                 return Err(Error::Invariant(format!(
-                    "generation {number} commits while bucket {bucket}'s capture is still to be \
+                    "generation {number} commits while bucket {name}'s capture is still to be \
                      installed"
                 )));
             }
@@ -963,10 +989,17 @@ impl Graphs {
         self.settle()?;
 
         let mut state = self.state.borrow_mut();
-        let replaced = replaced_graph_keys(&state);
+        let plan = state.lifecycle.commit(number).map_err(|_| {
+            Error::Invariant(format!(
+                "generation {number} is not on trial: generation {} serves",
+                state.serving.number()
+            ))
+        })?;
         state.settle();
-        for key in replaced {
-            state.graphs.remove(&key);
+        for (bid, generation) in plan.evict {
+            if let Some(bucket) = state.id_buckets.get(bid as usize).cloned() {
+                state.graphs.remove(&(bucket, generation));
+            }
         }
         // Keep `state.profiles` synchronized with every graph committed by this generation so
         // `Graphs::keys()` and subsequent kernel-source updates (including reverts) resolve
@@ -982,7 +1015,7 @@ impl Graphs {
         }
 
         // The last reference to the kept generation's kernels that no graph holds drops here.
-        state.update = Update::Steady;
+        state.generations.retain(|&g, _| g == number);
         drop(state);
         Ok(())
     }
@@ -999,20 +1032,51 @@ impl Graphs {
     /// When `number` is neither on trial nor being prepared, or the device cannot be waited
     /// for.
     pub fn rollback(&self, number: u64) -> Result<()> {
-        check_rollback_target(&self.state.borrow(), number)?;
+        {
+            let state = self.state.borrow();
+            let valid = (state.lifecycle.phase == Phase::Trial
+                && state.lifecycle.serving == number)
+                || (state.lifecycle.phase == Phase::Preparing
+                    && state.lifecycle.next_gen == Some(number));
+            if !valid {
+                return Err(Error::Invariant(format!(
+                    "generation {number} is neither on trial nor being prepared: generation {} serves",
+                    state.serving.number()
+                )));
+            }
+        }
         self.settle()?;
 
         let mut state = self.state.borrow_mut();
-        if let Update::Trial { kept, .. } = std::mem::replace(&mut state.update, Update::Steady) {
+        let plan = state.lifecycle.rollback(number).map_err(|_| {
+            Error::Invariant(format!(
+                "generation {number} is neither on trial nor being prepared: generation {} serves",
+                state.serving.number()
+            ))
+        })?;
+        if state.serving.number() != plan.restored_serving {
+            let kept = state
+                .generations
+                .get(&plan.restored_serving)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "restored generation {} handle missing at rollback",
+                        plan.restored_serving
+                    ))
+                })?;
             if let Some(cuda) = &self.device {
                 cuda.launching.set_kernels(Arc::clone(&kept));
             }
             state.serving = kept;
         }
         state.settle();
-        state
-            .graphs
-            .retain(|(_, generation), _| *generation != number);
+        for (bid, generation) in plan.evict {
+            if let Some(bucket) = state.id_buckets.get(bid as usize).cloned() {
+                state.graphs.remove(&(bucket, generation));
+            }
+        }
+        state.generations.remove(&number);
         drop(state);
         Ok(())
     }
@@ -1211,12 +1275,11 @@ impl Graphs {
     /// bucket holds is not served from another graph.
     pub fn select(&self, holds: impl Fn(&Bucket) -> bool) -> Option<Bucket> {
         let state = self.state.borrow();
-        let serving = state.serving.number();
 
         state
             .graphs
             .keys()
-            .filter(|(bucket, generation)| *generation <= serving && holds(bucket))
+            .filter(|(bucket, _)| holds(bucket) && state.chosen(bucket, state.stamp).is_some())
             .map(|(bucket, _)| bucket.clone())
             .min()
     }
@@ -1366,7 +1429,7 @@ impl Graphs {
     /// When an update is already in flight, or `next` is the serving generation's number.
     pub fn prepare(&self, buckets: Vec<Bucket>, next: Arc<Generation>) -> Result<Vec<Bucket>> {
         let mut state = self.state.borrow_mut();
-        check_steady_for_next(&state, &next)?;
+        let number = next.number();
 
         let mut order = buckets;
         // A stable sort keeps the given order among buckets of as many replays.
@@ -1376,7 +1439,9 @@ impl Graphs {
             (served, std::cmp::Reverse(uses))
         });
 
-        begin_preparing(&mut state, next, &order);
+        let bids: Vec<BucketId> = order.iter().map(|b| state.intern_bucket(b)).collect();
+        map_prepare_err(state.lifecycle.prepare(number, &bids), number)?;
+        state.generations.insert(number, next);
         Ok(order)
     }
 }
@@ -1489,76 +1554,20 @@ pub(super) fn check_prepared_copies(
     Ok(())
 }
 
-/// The buckets of a generation's preparation that its order `buckets` examines: they are
-/// pending until installed.
-pub(super) fn begin_preparing(state: &mut State, next: Arc<Generation>, buckets: &[Bucket]) {
-    let examined: BTreeSet<Bucket> = buckets.iter().cloned().collect();
-    state.update = Update::Preparing {
-        next,
-        pending: examined.clone(),
-        examined,
-        switched: BTreeSet::new(),
-    };
-}
-
-/// Verifies `state` is steady and `next` is distinct from the currently serving generation.
-pub(super) fn check_steady_for_next(state: &State, next: &Generation) -> Result<()> {
-    if !matches!(state.update, Update::Steady) {
-        return Err(Error::State(
+/// Maps a [`GraphLifecycle::prepare`] error to the runner's public error surface.
+fn map_prepare_err(res: std::result::Result<(), LifecycleError>, number: u64) -> Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(LifecycleError::UpdateInFlight) => Err(Error::State(
             "a generation update is in flight: commit or roll it back first",
-        ));
+        )),
+        Err(LifecycleError::SameGeneration) => Err(Error::Invariant(format!(
+            "generation {number} serves and cannot be prepared beside itself"
+        ))),
+        Err(other) => Err(Error::Invariant(format!(
+            "preparing generation {number} failed: {other:?}"
+        ))),
     }
-    if state.serving.number() == next.number() {
-        return Err(Error::Invariant(format!(
-            "generation {} serves and cannot be prepared beside itself",
-            next.number()
-        )));
-    }
-    Ok(())
-}
-
-/// Validates and consumes the pending slot in `state` for installing `bucket` of `number`.
-fn validate_install_state(
-    state: &mut State,
-    bucket: &Bucket,
-    number: u64,
-    has_graph: bool,
-) -> Result<()> {
-    let serving = state.serving.number();
-    match &mut state.update {
-        Update::Preparing { next, pending, .. } if next.number() == number => {
-            if !pending.remove(bucket) {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket} of generation {number} was installed already, or is \
-                     none the generation examines"
-                )));
-            }
-        }
-        // A bucket the generation on trial still captures is installed beside the kept graph
-        // that serves it until it switches.
-        Update::Trial { pending, .. } if serving == number => {
-            if !pending.remove(bucket) {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket} of generation {number} was installed already, or is \
-                     none the generation examines"
-                )));
-            }
-        }
-        Update::Steady if serving == number => {
-            if !has_graph {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket} is warmed up with no graph"
-                )));
-            }
-        }
-        _ => {
-            return Err(Error::Invariant(format!(
-                "generation {number} is neither being prepared nor warmed up: generation \
-                 {serving} serves"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Inserts an installed `graph` for `(bucket, number)` and updates input-value bounds and profile.
@@ -1573,42 +1582,17 @@ fn record_installed_graph(state: &mut State, bucket: Bucket, number: u64, graph:
     state.graphs.insert((bucket, number), graph);
 }
 
-/// Lists `(bucket, generation)` entries superseded by a newer generation for the same bucket.
-fn replaced_graph_keys(state: &State) -> Vec<(Bucket, u64)> {
-    state
-        .graphs
-        .keys()
-        .filter(|(bucket, generation)| {
-            state
-                .graphs
-                .keys()
-                .any(|(other, newer)| other == bucket && newer > generation)
-        })
-        .cloned()
-        .collect()
-}
-
-/// Validates that `number` is either currently on trial or being prepared for rollback.
-fn check_rollback_target(state: &State, number: u64) -> Result<()> {
-    let named = match &state.update {
-        Update::Trial { .. } => state.serving.number() == number,
-        Update::Preparing { next, .. } => next.number() == number,
-        Update::Steady => false,
-    };
-    if !named {
-        return Err(Error::Invariant(format!(
-            "generation {number} is neither on trial nor being prepared: generation {} serves",
-            state.serving.number()
-        )));
-    }
-    Ok(())
-}
-
 impl State {
     pub(super) fn new(serving: Arc<Generation>, buffer: Option<InputBuffer>) -> Self {
+        let number = serving.number();
+        let mut generations = BTreeMap::new();
+        generations.insert(number, Arc::clone(&serving));
         Self {
             serving,
-            update: Update::Steady,
+            lifecycle: GraphLifecycle::new(number),
+            bucket_ids: HashMap::new(),
+            id_buckets: Vec::new(),
+            generations,
             stamp: None,
             profiles: HashMap::new(),
             written_layouts: std::collections::HashSet::new(),
@@ -1628,6 +1612,22 @@ impl State {
             pending: HashMap::new(),
             kernels: BTreeMap::new(),
         }
+    }
+
+    /// Interns `bucket` to a dense [`BucketId`] for [`Self::lifecycle`].
+    pub(super) fn intern_bucket(&mut self, bucket: &Bucket) -> BucketId {
+        if let Some(&id) = self.bucket_ids.get(bucket) {
+            return id;
+        }
+        let id = self.id_buckets.len() as BucketId;
+        self.id_buckets.push(bucket.clone());
+        self.bucket_ids.insert(bucket.clone(), id);
+        id
+    }
+
+    /// Looks up an already-interned [`BucketId`].
+    pub(super) fn lookup_bucket(&self, bucket: &Bucket) -> Option<BucketId> {
+        self.bucket_ids.get(bucket).copied()
     }
 
     /// Counts every pending forward by operator and descriptor key, through the launch table of
@@ -1659,37 +1659,28 @@ impl State {
     /// The graph the serving generation serves `bucket` from, with the generation it was
     /// captured for.
     pub(super) fn served(&self, bucket: &Bucket) -> Option<(u64, &Graph)> {
-        served(&self.graphs, self.serving.number(), bucket)
+        let bid = self.lookup_bucket(bucket)?;
+        let gen_id = self.lifecycle.served_gen(bid, self.lifecycle.serving)?;
+        self.graphs
+            .get(&(bucket.clone(), gen_id))
+            .map(|graph| (gen_id, graph))
     }
 
     /// The graph a step of `bucket` stamped with kernel generation `stamp` replays, with its
-    /// generation: the newest at or below the generation the bucket serves from (the one being
-    /// prepared when the bucket switched to it ahead of the others, otherwise the one that
-    /// serves) and at or below the stamp.
+    /// generation: delegates selection to the verified [`GraphLifecycle::chosen`] machine.
     pub(super) fn chosen(&self, bucket: &Bucket, stamp: Option<u64>) -> Option<(u64, &Graph)> {
-        served(&self.graphs, self.computes_at(bucket, stamp), bucket)
+        let bid = self.lookup_bucket(bucket)?;
+        let gen_id = self.lifecycle.chosen(bid, stamp)?;
+        self.graphs
+            .get(&(bucket.clone(), gen_id))
+            .map(|graph| (gen_id, graph))
     }
 
-    /// The generation a step of `bucket` stamped with kernel generation `stamp` computes at: the
-    /// one the bucket serves from (the one being prepared when the bucket switched to it ahead of
-    /// the others, the kept one while the generation on trial holds the bucket, otherwise the one
-    /// that serves), at most the stamp. Its graph is the newest at or below it ([`served`]), and
-    /// its forward is the model of that generation's ([`Graphs::computes_at`]).
+    /// The generation a step of `bucket` stamped with kernel generation `stamp` computes at:
+    /// delegates directly to [`GraphLifecycle::computes_at`].
     pub(super) fn computes_at(&self, bucket: &Bucket, stamp: Option<u64>) -> u64 {
-        let mut top = self.serving.number();
-        match &self.update {
-            Update::Preparing { next, switched, .. } if switched.contains(bucket) => {
-                top = next.number();
-            }
-            Update::Trial { kept, held, .. } if held.contains(bucket) => {
-                top = kept.number();
-            }
-            _ => {}
-        }
-        if let Some(stamp) = stamp {
-            top = top.min(stamp);
-        }
-        top
+        let bid = self.lookup_bucket(bucket).unwrap_or(u64::MAX);
+        self.lifecycle.computes_at(bid, stamp)
     }
 }
 
@@ -1742,24 +1733,6 @@ pub(super) fn bracket<T>(stream: &Stream, step: Option<u64>, run: impl FnOnce() 
         (Some(step), Some(markers)) => markers.bracket(stream, step, run),
         _ => Ok(run()),
     }
-}
-
-/// The graph `bucket` serves from at generation `top`: the one of the newest generation at or
-/// below it that holds a graph of the bucket.
-///
-/// A bucket none of whose kernels changed has no graph of the newer generation and keeps
-/// serving from the one it has, and a generation prepared and not yet switched to serves
-/// nothing.
-pub(super) fn served<'a>(
-    graphs: &'a HashMap<(Bucket, u64), Graph>,
-    top: u64,
-    bucket: &Bucket,
-) -> Option<(u64, &'a Graph)> {
-    graphs
-        .iter()
-        .filter(|((held, generation), _)| held == bucket && *generation <= top)
-        .max_by_key(|((_, generation), _)| *generation)
-        .map(|((_, generation), graph)| (*generation, graph))
 }
 
 /// The bytes a slot's values area needs to hold `copies`, a forward's input copies, at any

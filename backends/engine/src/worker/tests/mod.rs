@@ -1238,4 +1238,91 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     worker.close().unwrap();
 }
 
+#[test]
+fn retarget_map_accepts_consistent_module_swap_and_rejects_partial_or_fingerprint_mismatch() {
+    let old_key = compile::Key::parse(&"1".repeat(64)).unwrap();
+    let new_key = compile::Key::parse(&"2".repeat(64)).unwrap();
+    let other_key = compile::Key::parse(&"3".repeat(64)).unwrap();
+    let entry = |key: &compile::Key| format!("builtin/rms id {key}");
+
+    let kept = super::Launches {
+        table: vec![
+            (
+                std::borrow::Cow::Borrowed("rms_norm"),
+                entry(&old_key),
+                String::new(),
+            ),
+            (
+                std::borrow::Cow::Borrowed("gemm"),
+                entry(&other_key),
+                String::new(),
+            ),
+            (
+                std::borrow::Cow::Borrowed("rms_norm"),
+                entry(&old_key),
+                String::new(),
+            ),
+        ],
+        prints: vec![11, 22, 33],
+        copies: Vec::new(),
+    };
+    let swapped = super::Launches {
+        table: vec![
+            (
+                std::borrow::Cow::Borrowed("rms_norm"),
+                entry(&new_key),
+                String::new(),
+            ),
+            (
+                std::borrow::Cow::Borrowed("gemm"),
+                entry(&other_key),
+                String::new(),
+            ),
+            (
+                std::borrow::Cow::Borrowed("rms_norm"),
+                entry(&new_key),
+                String::new(),
+            ),
+        ],
+        prints: vec![11, 22, 33],
+        copies: Vec::new(),
+    };
+    let map = super::extract_retarget_map(&kept, &swapped)
+        .expect("consistent module-only swap is retargetable");
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&old_key), Some(&new_key));
+
+    // Partial swap (same old_key kept on one layer, swapped on another) must be rejected so
+    // `Graph::with_functions` never replaces nodes meant to stay on the old kernel.
+    let partial = super::Launches {
+        table: vec![
+            (
+                std::borrow::Cow::Borrowed("rms_norm"),
+                entry(&new_key),
+                String::new(),
+            ),
+            (
+                std::borrow::Cow::Borrowed("gemm"),
+                entry(&other_key),
+                String::new(),
+            ),
+            (
+                std::borrow::Cow::Borrowed("rms_norm"),
+                entry(&old_key),
+                String::new(),
+            ),
+        ],
+        prints: vec![11, 22, 33],
+        copies: Vec::new(),
+    };
+    assert!(super::extract_retarget_map(&kept, &partial).is_none());
+
+    // Different launch fingerprint (grid/args changed) must be rejected.
+    let diff_prints = super::Launches {
+        prints: vec![11, 22, 99],
+        ..swapped
+    };
+    assert!(super::extract_retarget_map(&kept, &diff_prints).is_none());
+}
+
 mod group;

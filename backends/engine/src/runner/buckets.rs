@@ -380,6 +380,242 @@ impl Buckets {
     }
 }
 
+/// Bucket counts at or below this threshold are planned and warmed in full without splitting into
+/// hot and cold sets, keeping tiny test models and single-bucket runners simple.
+const HOT_STARTUP_PASSTHROUGH: usize = 8;
+
+/// Maximum number of progress (decode/verify) sizes per `(function, capacity, microbatches, extent)`
+/// group warmed synchronously in the foreground at startup.
+const HOT_DECODE_CAP: usize = 6;
+
+/// Picks the minimal foreground bucket subset that must be captured and instantiated before an
+/// epoch or runner starts serving: all expert-join and media buckets, up to [`HOT_DECODE_CAP`]
+/// greedy decode/verify sizes per progress group (falling back to sampled decode when no greedy
+/// decode exists), and the largest greedy prefill bucket (or largest prefill bucket) per prefill
+/// group. Preserves the relative order of `buckets`.
+pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
+    if buckets.len() <= HOT_STARTUP_PASSTHROUGH {
+        return buckets.to_vec();
+    }
+
+    let mut selected = BTreeSet::new();
+
+    // Group progress (decode/verify) and prefill buckets by their structural shape family so each
+    // function, expert capacity class, microbatch count, and media extent gets coverage.
+    type Family<'a> = (&'a str, u32, u32, Extent);
+    let mut decode_greedy: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
+        std::collections::BTreeMap::new();
+    let mut decode_any: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
+        std::collections::BTreeMap::new();
+    let mut prefill_greedy: std::collections::BTreeMap<Family<'_>, &Bucket> =
+        std::collections::BTreeMap::new();
+    let mut prefill_any: std::collections::BTreeMap<Family<'_>, &Bucket> =
+        std::collections::BTreeMap::new();
+
+    for bucket in buckets {
+        if bucket.is_expert_join() || bucket.is_media() {
+            selected.insert(bucket.clone());
+            continue;
+        }
+        let family = (
+            bucket.function.as_ref(),
+            bucket.capacity,
+            bucket.microbatches,
+            bucket.extent,
+        );
+        if bucket.is_decode() {
+            if bucket.mode.greedy {
+                decode_greedy.entry(family).or_default().push(bucket);
+            }
+            decode_any.entry(family).or_default().push(bucket);
+        } else if bucket.is_prefill() {
+            let better =
+                |held: &Bucket, next: &Bucket| (next.tokens, next.rows) > (held.tokens, held.rows);
+            if bucket.mode == StepMode::PREFILL_GREEDY {
+                prefill_greedy
+                    .entry(family)
+                    .and_modify(|held| {
+                        if better(held, bucket) {
+                            *held = bucket;
+                        }
+                    })
+                    .or_insert(bucket);
+            }
+            prefill_any
+                .entry(family)
+                .and_modify(|held| {
+                    if better(held, bucket) {
+                        *held = bucket;
+                    }
+                })
+                .or_insert(bucket);
+        }
+    }
+
+    // Select up to `HOT_DECODE_CAP` sizes per decode family, preferring greedy decode buckets and
+    // keeping both endpoints (largest and smallest) when capping larger families.
+    for (family, any) in decode_any {
+        let mut group = decode_greedy.remove(&family).unwrap_or(any);
+        group.sort_by_key(|a| std::cmp::Reverse((a.rows, a.tokens)));
+        if group.len() <= HOT_DECODE_CAP {
+            for bucket in group {
+                selected.insert(bucket.clone());
+            }
+        } else {
+            let last = group.len() - 1;
+            for slot in 0..HOT_DECODE_CAP {
+                let idx = (slot * last) / (HOT_DECODE_CAP - 1);
+                selected.insert(group[idx].clone());
+            }
+        }
+    }
+
+    for (family, fallback) in prefill_any {
+        let chosen = prefill_greedy.remove(&family).unwrap_or(fallback);
+        selected.insert(chosen.clone());
+    }
+
+    buckets
+        .iter()
+        .filter(|bucket| selected.contains(*bucket))
+        .cloned()
+        .collect()
+}
+
+/// Picks the buckets that a rank's load planning pass (`process::ranks::load::plan_load`) walks
+/// synchronously before quota division: every bucket in [`hot_startup_buckets`] plus the largest
+/// bucket of every `(function, mode, capacity, microbatches, extent)` class so every execution
+/// mode's native kernels and exact peak workspace/scratch memory are measured before `divide()`.
+/// Preserves the relative order of `buckets`.
+pub(crate) fn load_plan_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
+    if buckets.len() <= HOT_STARTUP_PASSTHROUGH {
+        return buckets.to_vec();
+    }
+
+    let mut selected: BTreeSet<Bucket> = hot_startup_buckets(buckets).into_iter().collect();
+
+    type ModeFamily<'a> = (&'a str, StepMode, u32, u32, Extent);
+    let mut widest_per_mode: std::collections::BTreeMap<ModeFamily<'_>, &Bucket> =
+        std::collections::BTreeMap::new();
+    for bucket in buckets {
+        let key = (
+            bucket.function.as_ref(),
+            bucket.mode,
+            bucket.capacity,
+            bucket.microbatches,
+            bucket.extent,
+        );
+        widest_per_mode
+            .entry(key)
+            .and_modify(|held| {
+                if (bucket.tokens, bucket.rows) > (held.tokens, held.rows) {
+                    *held = bucket;
+                }
+            })
+            .or_insert(bucket);
+    }
+    for bucket in widest_per_mode.into_values() {
+        selected.insert(bucket.clone());
+    }
+
+    buckets
+        .iter()
+        .filter(|bucket| selected.contains(*bucket))
+        .cloned()
+        .collect()
+}
+
+/// Maximum number of hot buckets that gate `Prepared` and `Switch` during a live generation
+/// update before cold buckets continue asynchronously in the background.
+pub(crate) const HOT_UPDATE_CAP: usize = 6;
+
+/// Orders `buckets` for a live generation update, returning `(ordered, hot_count)`:
+/// - Small bucket sets (`buckets.len() <= HOT_STARTUP_PASSTHROUGH`) stay fully in the foreground.
+/// - Larger sets place up to [`HOT_UPDATE_CAP`] hot buckets first: actively replayed buckets
+///   (`uses > 0`) sorted by descending replay count (ties broken by descending bucket size),
+///   padded from [`hot_startup_buckets`] if fewer than 2 buckets have recorded replays.
+/// - Remaining cold buckets follow, optionally rank-sharded (`shard == true`) for paths where
+///   ranks capture cold buckets independently without chunk-wise barriers.
+pub(crate) fn order_for_update(
+    buckets: &[Bucket],
+    uses: &std::collections::HashMap<Bucket, u64>,
+    rank: usize,
+    ranks: usize,
+    shard_cold: bool,
+) -> (Vec<Bucket>, usize) {
+    if buckets.len() <= HOT_STARTUP_PASSTHROUGH {
+        return (buckets.to_vec(), buckets.len());
+    }
+
+    let mut active: Vec<Bucket> = buckets
+        .iter()
+        .filter(|bucket| uses.get(*bucket).copied().unwrap_or(0) > 0)
+        .cloned()
+        .collect();
+    active.sort_by(|a, b| {
+        let ua = uses.get(a).copied().unwrap_or(0);
+        let ub = uses.get(b).copied().unwrap_or(0);
+        ub.cmp(&ua).then_with(|| b.cmp(a))
+    });
+    active.truncate(HOT_UPDATE_CAP);
+
+    let mut hot_set: BTreeSet<Bucket> = active.iter().cloned().collect();
+    let mut hot = active;
+    if hot.len() < 2 {
+        for candidate in hot_startup_buckets(buckets) {
+            if hot.len() >= HOT_UPDATE_CAP {
+                break;
+            }
+            if hot_set.insert(candidate.clone()) {
+                hot.push(candidate);
+            }
+        }
+    }
+    if hot.is_empty()
+        && let Some(first) = buckets.first()
+    {
+        hot_set.insert(first.clone());
+        hot.push(first.clone());
+    }
+
+    let cold: Vec<Bucket> = buckets
+        .iter()
+        .filter(|bucket| !hot_set.contains(*bucket))
+        .cloned()
+        .collect();
+    let cold = if shard_cold {
+        rank_sharded_order(&cold, rank, ranks)
+    } else {
+        cold
+    };
+
+    let hot_count = hot.len();
+    hot.extend(cold);
+    (hot, hot_count)
+}
+
+/// Reorders `buckets` for parallel load planning across `ranks` ranks in one process so each rank
+/// tunes a disjoint stripe first and then walks peers' stripes in reverse order, maximizing
+/// `ops::selection` cache hits across peer ranks without duplicate cuBLASLt timing runs.
+pub(crate) fn rank_sharded_order(buckets: &[Bucket], rank: usize, ranks: usize) -> Vec<Bucket> {
+    if ranks <= 1 || buckets.len() <= 1 {
+        return buckets.to_vec();
+    }
+    let stripe = rank % ranks;
+    let mut own = Vec::with_capacity(buckets.len().div_ceil(ranks));
+    let mut others = Vec::with_capacity(buckets.len());
+    for (index, bucket) in buckets.iter().enumerate() {
+        if index % ranks == stripe {
+            own.push(bucket.clone());
+        } else {
+            others.push(bucket.clone());
+        }
+    }
+    others.reverse();
+    own.extend(others);
+    own
+}
+
 #[cfg(test)]
 impl Bucket {
     /// The bucket of a rank's join: one step's forward over one row that holds no token.
@@ -801,5 +1037,65 @@ mod tests {
         assert_eq!(greedy.bounds(), (8, 256));
         assert_eq!(sampled.bounds(), (8, 256));
         assert!(Buckets::from_planned(&[], false).is_err());
+    }
+
+    #[test]
+    fn hot_startup_and_load_plan_bound_large_bucket_sets() {
+        let mut shapes = Vec::new();
+        for rows in [1, 8, 16, 32, 64] {
+            shapes.push(planned_shape("decode", rows, rows));
+        }
+        for rows in [1, 2, 4, 8, 16, 32, 64] {
+            for tokens in [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+                if tokens >= rows {
+                    shapes.push(planned_shape("prefill", rows, tokens));
+                }
+            }
+        }
+        let buckets = Buckets::from_planned(&shapes, true).unwrap();
+        let all: Vec<Bucket> = buckets.capture_order().cloned().collect();
+        assert!(all.len() > 200);
+
+        let hot = hot_startup_buckets(&all);
+        // 5 greedy decode buckets + 1 largest greedy prefill bucket.
+        assert_eq!(hot.len(), 6);
+        assert!(hot.contains(&Bucket::decode(64, true)));
+        assert!(hot.contains(&Bucket::decode(1, true)));
+        assert!(hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+
+        let planned = load_plan_buckets(&all);
+        // 6 hot buckets + largest of decode_sampled, prefill_scored, prefill_output, prefill_write.
+        assert_eq!(planned.len(), 10);
+        assert!(planned.contains(&Bucket::decode(64, false)));
+        assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
+        assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
+        assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+
+        let r0 = rank_sharded_order(&planned, 0, 2);
+        let r1 = rank_sharded_order(&planned, 1, 2);
+        assert_eq!(r0.len(), planned.len());
+        assert_eq!(r1.len(), planned.len());
+        assert_ne!(
+            r0[0], r1[0],
+            "peer ranks start on disjoint stripes to share GEMM selections"
+        );
+        let s0: BTreeSet<_> = r0.into_iter().collect();
+        let s1: BTreeSet<_> = r1.into_iter().collect();
+        assert_eq!(s0, s1);
+
+        // Live update ordering prioritizes actively used buckets into a compact foreground set.
+        let mut uses = std::collections::HashMap::new();
+        uses.insert(Bucket::decode(16, true), 5000);
+        uses.insert(Bucket::decode(8, true), 1200);
+        uses.insert(Bucket::prefill(1, 8192, StepMode::PREFILL_WRITE), 300);
+        let (ordered, hot_count) = order_for_update(&all, &uses, 0, 2, true);
+        assert_eq!(ordered.len(), all.len());
+        assert_eq!(hot_count, 3);
+        assert_eq!(ordered[0], Bucket::decode(16, true));
+        assert_eq!(ordered[1], Bucket::decode(8, true));
+        assert_eq!(
+            ordered[2],
+            Bucket::prefill(1, 8192, StepMode::PREFILL_WRITE)
+        );
     }
 }

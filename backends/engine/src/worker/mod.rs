@@ -201,7 +201,7 @@ pub(crate) use self::queue::Queue;
 pub use self::sequences::{BatchEnd, Sequences};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::{Graph, Launches};
+use crate::runner::graphs::Launches;
 use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
@@ -248,6 +248,13 @@ pub(crate) struct Reshape {
     /// serving model.
     pub(crate) model: Option<crate::runner::model::Model>,
     pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64)>,
+    /// Precomputed bucket profiles from [`Worker::measure`] per runner, adopted onto each
+    /// reshaped runner's graphs so capture avoids redundant meta-forward examinations.
+    pub(crate) profiles: Vec<Option<crate::runner::graphs::Profiles>>,
+    /// Whether reshaped buckets must run fresh native planning walks even when previously planned
+    /// on this device (`true` for model/drafter/speculative changes; `false` for non-native
+    /// option changes like `max_logprobs` or bucket lists).
+    pub(crate) force_replan: bool,
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
@@ -319,6 +326,11 @@ pub(crate) struct Profiled {
     /// none), with the graph's launches, in the order the runner states them: what the capture
     /// thread captures again.
     pub(crate) changed: Vec<(Bucket, Option<Launches>)>,
+    /// Per-bucket consistent `old_key -> new_key` module replacement maps for changed buckets
+    /// whose fingerprints (`prints`), input copies (`copies`), and launch structure are identical
+    /// to the serving graph, enabling zero-recapture `Graph::with_functions` retargeting when all
+    /// replaced cubins preserve ABI.
+    pub(crate) retarget_maps: BTreeMap<Bucket, BTreeMap<compile::Key, compile::Key>>,
     /// Every launch-table entry the model's forwards of every bucket, eager ones included,
     /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
@@ -331,10 +343,12 @@ pub(crate) struct Profiled {
 
 /// One runner's shape under a generation's graph options, measured by a profile run of its
 /// forward over graphs that hold no device ([`Worker::measure`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Measured {
     /// The kernels the shape launches, as `(operator, key)`.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
+    /// Bucket launch tables and peaks from the measure profile run, reused on the reshaped graphs.
+    pub(crate) profiles: crate::runner::graphs::Profiles,
     /// The bytes of the region the shape's forwards allocate in, its input tensors included
     /// (`Graphs::peak`).
     pub(crate) peak: u64,
@@ -464,23 +478,21 @@ pub(crate) enum Job {
     /// Remove detached temporary switch-time host regions from the rank's [`BlockTables`] after
     /// all queued copies over those regions have run.
     DetachHostRegions(Vec<u8>),
-    /// Hand every bucket the runners state and have no graph of to the capture thread, under
-    /// the serving generation, which captures them as the rank's load planned them: the warm-up.
+    /// Hand the foreground hot startup buckets the runners state and have no graph of to the
+    /// capture thread, under the serving generation: the blocking warm-up phase.
     Capture,
+    /// Queue remaining uncaptured cold startup buckets asynchronously onto the capture thread
+    /// after warm instantiation and quota reservation complete.
+    CaptureCold,
     /// Begin preparing a generation beside the serving one on every runner and hand its buckets
     /// to the capture thread, the most replayed first; with a reshape, a generation of other
     /// graph options, whose runners capture every bucket of their shapes under them; with a
     /// replacement, a generation of another model, whose runners capture the buckets whose
     /// launches it changes.
     Prepare(Arc<Generation>, Change),
-    /// Install what the capture thread made of one bucket for the generation of this number:
-    /// its graph, `None` for a bucket that keeps the graph it serves from, or the failure that
-    /// ended the generation's captures.
-    Captured {
-        generation: u64,
-        key: Key,
-        result: Result<Option<Graph>>,
-    },
+    /// Install what the capture thread stashed for one bucket of the generation of this number
+    /// (a no-op when already popped and installed on demand or when the generation was cancelled).
+    Captured { generation: u64, key: Key },
     /// Switch these buckets to the prepared generation of this number ahead of the others.
     SwitchBuckets(u64, Vec<Key>),
     /// Switch every runner to the prepared generation of this number whole, which then serves
@@ -543,6 +555,7 @@ impl Job {
             Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
             Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
             Self::Capture => c"hlse.worker.capture",
+            Self::CaptureCold => c"hlse.worker.capture_cold",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
             Self::SwitchBuckets(..) => c"hlse.worker.switch_buckets",
@@ -592,7 +605,10 @@ impl std::fmt::Display for Job {
                 "removing {} temporary host regions from the block tables",
                 regions.len()
             ),
-            Self::Capture => formatter.write_str("warming up: capturing the runners' buckets"),
+            Self::Capture => formatter.write_str("warming up: capturing the runners' hot buckets"),
+            Self::CaptureCold => {
+                formatter.write_str("warming up: queuing background cold bucket captures")
+            }
             Self::Prepare(next, _) => write!(formatter, "preparing generation {}", next.number()),
             Self::Captured {
                 generation, key, ..
@@ -785,7 +801,16 @@ impl Worker {
                 ),
             );
         }
-        let capturer = Capturer::spawn(device, instances, Arc::clone(&queue), (used, planned))?;
+        let readiness = Arc::new(Readiness::default());
+        let first = kernels.number();
+        let capturer = Capturer::spawn(
+            device,
+            instances,
+            first,
+            Arc::clone(&queue),
+            Arc::clone(&readiness),
+            (used, planned),
+        )?;
 
         // The communicators the runners issue on, each once: several runners of a rank may share
         // a group.
@@ -815,8 +840,6 @@ impl Worker {
             .map_err(|error| Error::transport_source("reserving the update's streams", error))?;
         }
 
-        let readiness = Arc::new(Readiness::default());
-        let first = kernels.number();
         let counters = Arc::new(Counters::default());
         let fault = Arc::new(Fault::default());
 
@@ -1009,6 +1032,13 @@ impl Worker {
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
+    /// Asynchronously queues any remaining uncaptured cold startup buckets onto the capture thread
+    /// without blocking serving or pre-instantiating them.
+    pub(crate) fn warm_up_cold(&self) -> Result<()> {
+        let _ = self.queue.submit(Job::CaptureCold)?;
+        Ok(())
+    }
+
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
     /// runner between two batches and hands the buckets to the capture thread, which captures
     /// them while the worker serves; [`Worker::ready`] states when they are installed. A
@@ -1137,6 +1167,7 @@ impl Worker {
 
                 Ok(Some(Measured {
                     keys: graphs.keys(),
+                    profiles: graphs.profiles(),
                     peak,
                     values: graphs.input_peak(),
                     planning,
@@ -1160,6 +1191,12 @@ impl Worker {
     /// before the generation serves whole; `None` before its preparation began here.
     pub(crate) fn order(&self, number: u64) -> Option<(Vec<Key>, usize)> {
         self.readiness.order(number)
+    }
+
+    /// The buckets generation `number` examines on this worker, in order, and the leading
+    /// foreground hot-set count that gates `Prepared` and initial switch.
+    pub(crate) fn foreground(&self, number: u64) -> Option<(Vec<Key>, usize)> {
+        self.readiness.foreground(number)
     }
 
     /// Submits the switch of `keys`, buckets whose result is installed for the prepared
@@ -1436,6 +1473,7 @@ fn profiled(
     let eager = capture.eager_buckets();
 
     let mut changed = Vec::new();
+    let mut retarget_maps = BTreeMap::new();
     let mut fits = true;
     for (bucket, replays) in captured
         .iter()
@@ -1455,6 +1493,12 @@ fn profiled(
         fits &= planning.graphs().plans(peak);
         let kept = held.get(bucket);
         if moved || kept != Some(&launches) {
+            if !moved
+                && let Some(kept) = kept
+                && let Some(map) = extract_retarget_map(kept, &launches)
+            {
+                retarget_maps.insert(bucket.clone(), map);
+            }
             changed.push((bucket.clone(), kept.cloned()));
         }
     }
@@ -1464,6 +1508,7 @@ fn profiled(
         values,
         buckets = captured.len(),
         changed = changed.len(),
+        retarget_candidates = retarget_maps.len(),
         fits,
         "a runner's buckets were profiled with another model"
     );
@@ -1473,9 +1518,59 @@ fn profiled(
     Ok(Profiled {
         instances,
         changed,
+        retarget_maps,
         keys,
         fits,
     })
+}
+
+/// Checks whether two launch profiles (`kept` and `next`) are identical in fingerprints (`prints`),
+/// host-to-device input copies (`copies`), and launch structure, differing solely in one or more
+/// consistently replaced module compile keys (with no key simultaneously replaced in one call and
+/// left unchanged in another). Returns the `old_key -> new_key` map when eligible for
+/// `Graph::with_functions` retargeting.
+fn extract_retarget_map(
+    kept: &Launches,
+    next: &Launches,
+) -> Option<BTreeMap<compile::Key, compile::Key>> {
+    if kept.prints != next.prints
+        || kept.copies != next.copies
+        || kept.table.len() != next.table.len()
+    {
+        return None;
+    }
+    let mut replaced: BTreeMap<compile::Key, compile::Key> = BTreeMap::new();
+    let mut unchanged: BTreeSet<compile::Key> = BTreeSet::new();
+    for ((op_a, entry_a, _), (op_b, entry_b, _)) in kept.table.iter().zip(&next.table) {
+        if op_a != op_b {
+            return None;
+        }
+        let words_a: Vec<&str> = entry_a.split(' ').collect();
+        let words_b: Vec<&str> = entry_b.split(' ').collect();
+        if words_a.len() != words_b.len() {
+            return None;
+        }
+        // Leading words (path and kernel identity, or single-word break) must match exactly.
+        let prefix = words_a.len().min(2);
+        if words_a[..prefix] != words_b[..prefix] {
+            return None;
+        }
+        for (wa, wb) in words_a[prefix..].iter().zip(&words_b[prefix..]) {
+            let ka = compile::Key::parse(wa).ok()?;
+            let kb = compile::Key::parse(wb).ok()?;
+            if ka == kb {
+                unchanged.insert(ka);
+            } else if let Some(prev) = replaced.insert(ka.clone(), kb.clone())
+                && prev != kb
+            {
+                return None;
+            }
+        }
+    }
+    if replaced.is_empty() || replaced.keys().any(|k| unchanged.contains(k)) {
+        return None;
+    }
+    Some(replaced)
 }
 
 #[cfg(test)]

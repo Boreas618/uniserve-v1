@@ -1902,7 +1902,13 @@ fn plan_load(
     runner.set_partitionings(partitionings.clone());
 
     let graphs = crate::runner::Forward::graphs(&runner);
-    let buckets = crate::runner::Forward::buckets(&runner);
+    let all_buckets = crate::runner::Forward::buckets(&runner);
+    let selected = crate::runner::buckets::load_plan_buckets(&all_buckets);
+    let (rank, ranks) = group.map_or((model_runner.rank() as usize, 1), |group| {
+        let comm = group.communicator();
+        (comm.rank().max(0) as usize, comm.size().max(1) as usize)
+    });
+    let buckets = crate::runner::buckets::rank_sharded_order(&selected, rank, ranks);
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();

@@ -174,7 +174,7 @@ mod readback;
 mod slots;
 pub(crate) mod wiring;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -367,6 +367,9 @@ pub struct StepRunner {
     /// Whether the runner decided to execute the step [`StepRunner::choose`] chose last
     /// rather than replay its graph.
     eager: Cell<bool>,
+    /// Policy decision cached by [`Runner::missing_buckets`] for `batch.id.0` so
+    /// [`StepRunner::choose`] never runs the deployment's runner policy twice for one batch.
+    cached_decision: RefCell<Option<(u64, Decision)>>,
     /// This rank's member of the expert union, for a model whose experts are split across
     /// ranks.
     union: Option<Member>,
@@ -747,6 +750,7 @@ impl StepRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             eager: Cell::new(false),
+            cached_decision: RefCell::new(None),
             partitionings: std::collections::BTreeMap::new(),
             model,
             config,
@@ -1112,6 +1116,7 @@ impl StepRunner {
             buckets,
             policy,
             eager: Cell::new(false),
+            cached_decision: RefCell::new(None),
             union: None,
             regions: self.regions.clone(),
             stream: None,
@@ -1140,6 +1145,7 @@ impl StepRunner {
         std::mem::swap(&mut self.content, &mut shape.content);
         std::mem::swap(&mut self.drafts, &mut shape.drafts);
         std::mem::swap(&mut self.state, &mut shape.state);
+        *self.cached_decision.borrow_mut() = None;
     }
 
     /// The head of input tensor `column`, as `shape`.
@@ -1262,9 +1268,21 @@ impl StepRunner {
             let function = shape.function.as_ref();
             let tokens = columns.tokens() as u32;
             let id = batch.id.0 as u32;
-            let decisions = lock(&self.policy).run(function, tokens, &batch.requests, id)?;
+            let cached = {
+                let mut slot = self.cached_decision.borrow_mut();
+                match slot.take() {
+                    Some((cached_id, decision)) if cached_id == batch.id.0 => Some(decision),
+                    _ => None,
+                }
+            };
+            let decision = match cached {
+                Some(decision) => decision,
+                None => lock(&self.policy)
+                    .run(function, tokens, &batch.requests, id)?
+                    .of(function, id)?,
+            };
 
-            return match decisions.of(function, id)? {
+            return match decision {
                 Decision::Replay(graph) => {
                     let replays = |bucket: &Bucket| {
                         bucket.holds(&shape)
