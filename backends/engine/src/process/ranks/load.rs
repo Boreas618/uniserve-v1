@@ -224,27 +224,17 @@ impl ModelRunner {
 /// A start is not an update: nothing is kept beside it.
 pub(crate) const FIRST_GENERATION: u64 = 1;
 
-/// What resolves the kernels a rank launches into modules loaded on its device.
-pub(crate) type Resolve<'a> = dyn Fn(DeviceId, &Keys) -> Result<Resolved> + Sync + 'a;
-
-/// What a rank's profiled keys resolve to: the modules their calls reached, loaded on the rank's
-/// device, by key.
-pub(crate) type Resolved = Vec<(compile::Key, Arc<ops::Image>)>;
-
-/// The workers of the members of the node's expert union, in member order, once they are
-/// spawned.
-pub(super) type Members = Arc<OnceLock<Vec<Weak<Worker>>>>;
-
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
 pub(crate) enum Backing<'a> {
     /// The node's Storage Server, whose claim the daemon responded: each rank publishes its weights
     /// there, divides its GPU's quota and creates its cache's segments, and its tensor group
-    /// forms its communicator. `kernels` resolves the rank's profiled keys into its serving
-    /// generation.
+    /// forms its communicator. `compiler` resolves the rank's profiled keys into its serving
+    /// generation (staging on the host concurrently with weight derivation and loading on CUDA
+    /// inside a measured window).
     Serving {
         storage: &'a crate::memory::client::StorageLaunch,
-        kernels: &'a Resolve<'a>,
+        compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
     /// The engine's resident shadow sandbox (`process::shadow`) over the node's Storage Server:
     /// each rank forms its communicators, profiles, resolves its kernels and opens its model as
@@ -255,7 +245,7 @@ pub(crate) enum Backing<'a> {
     /// (`StepRunner::shadow_forward`), whose logits projection the generation resolves too.
     Shadow {
         storage: &'a crate::memory::client::StorageLaunch,
-        kernels: &'a Resolve<'a>,
+        compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
     /// ([`nn::MetaWeights`]), its runner and owners hold no device, its tensor group
@@ -293,6 +283,10 @@ impl Backing<'_> {
         })
     }
 }
+
+/// The workers of the members of the node's expert union, in member order, once they are
+/// spawned.
+pub(super) type Members = Arc<OnceLock<Vec<Weak<Worker>>>>;
 
 /// One rank of this process: loaded to its division by [`load_ranks`], then opened over the
 /// session's memory by [`super::open::open_ranks`], which is what its worker is spawned over.
@@ -1306,23 +1300,43 @@ fn load_rank(
         "the rank's runner was profiled: the bytes of its region and inputs"
     );
 
-    let (storage, resolve) = match backing {
-        Backing::Serving { storage, kernels } => (storage, kernels),
-        Backing::Shadow {
-            kernels: resolve, ..
-        } => {
+    let (storage, compiler) = match backing {
+        Backing::Serving { storage, compiler } => (storage, compiler),
+        Backing::Shadow { compiler, .. } => {
             let client = client.context("a shadow rank holds its Storage Server client")?;
-            let prior = platform::private::process_bytes(device);
-            let window = platform::private::MeasuredWindow::enter(
-                device,
-                platform::private::StorageTag::Process,
-                prior,
-            )
-            .context("entering measurement window for shadow rank kernel load")?;
-            let modules = resolve(device, &keys).context("resolving the shadow rank's kernels")?;
-            let _ = window
-                .settle()
-                .context("settling shadow rank kernel module bytes")?;
+            let module_keys = crate::modules::kernels::module_keys(&keys)?;
+            // Compile and stage any missing shadow kernels on the host before entering the per-GPU
+            // measurement window so only CUDA driver module loading holds `MeasuredWindow`.
+            let prepared = match (compiler, !module_keys.is_empty()) {
+                (Some(compiler), true) => Some(
+                    compiler
+                        .prepare_load(device, &module_keys)
+                        .context("staging the shadow rank's kernels")?,
+                ),
+                _ => None,
+            };
+            let modules = match (compiler, prepared) {
+                (Some(compiler), Some(prepared)) if prepared.needs_load() => {
+                    let prior = platform::private::process_bytes(device);
+                    let window = platform::private::MeasuredWindow::enter(
+                        device,
+                        platform::private::StorageTag::Process,
+                        prior,
+                    )
+                    .context("entering measurement window for shadow rank kernel load")?;
+                    let modules = compiler
+                        .finish_load(prepared)
+                        .context("loading the shadow rank's kernels")?;
+                    let _ = window
+                        .settle()
+                        .context("settling shadow rank kernel module bytes")?;
+                    modules
+                }
+                (Some(compiler), Some(prepared)) => compiler
+                    .finish_load(prepared)
+                    .context("reusing the shadow rank's cached kernels")?,
+                _ => Vec::new(),
+            };
             let kernels = Arc::new(
                 crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules),
             );
@@ -1415,87 +1429,187 @@ fn load_rank(
     };
     let client = client.context("a served rank holds its Storage Server client")?;
 
-    // Step 9: resolve and eagerly load every kernel module (including the layout conversion
-    // gather-of-runs module) inside this GPU's exclusive measurement window with doubling OOM
-    // reclaim retry, settling exact driver bytes.
+    // Step 9 + 10 overlapped:
+    // 1. Load the tiny gather-of-runs `Converter` kernel inside a measured window (~5 ms when
+    //    cached) so cross-epoch weight derivation can start immediately without waiting for cold
+    //    model kernel compilation.
+    // 2. Compile and host-stage the rank's model kernels (`compiler.prepare_load`, zero CUDA
+    //    calls, coalesced across local ranks by `StageCache`) on a scoped thread concurrently with
+    //    `WeightStore` setup, `offload`, and `derive::derive`.
+    // 3. Load the newly staged CUDA images on `device` inside `measure_process_with_oom_retry`
+    //    (`finish_load_ref`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
     let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
-    let mut resolve_error: Option<anyhow::Error> = None;
-    let ((modules, converter), _modules_bytes) =
-        platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
-            let loaded = (|| -> anyhow::Result<_> {
-                let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
-                let converter = crate::modules::kernels::compiler()
-                    .map(|compiler| Converter::new(compiler, &sources, device).map(Arc::new))
-                    .transpose()
-                    .context("loading the gather of runs of the weights' conversions")?;
-                Ok((modules, converter))
-            })();
-            match loaded {
-                Ok(loaded) => Ok(loaded),
-                Err(error) => {
-                    if let Some(platform_err) = error.downcast_ref::<platform::Error>()
-                        && platform_err.is_out_of_memory()
-                    {
-                        return Err(platform_err.clone());
+    let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
+        let mut converter_error: Option<anyhow::Error> = None;
+        let (converter, _converter_bytes) =
+            platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
+                match Converter::new(global_compiler, &sources, device).map(Arc::new) {
+                    Ok(converter) => Ok(converter),
+                    Err(error) => {
+                        let anyhow_error = anyhow::Error::from(error);
+                        if let Some(platform_err) = anyhow_error.downcast_ref::<platform::Error>()
+                            && platform_err.is_out_of_memory()
+                        {
+                            return Err(platform_err.clone());
+                        }
+                        converter_error = Some(anyhow_error);
+                        Err(platform::Error::InvalidArgument(
+                            "non-OOM converter kernel load failure".to_owned(),
+                        ))
                     }
-                    resolve_error = Some(error);
-                    Err(platform::Error::InvalidArgument(
-                        "non-OOM kernel resolution failure".to_owned(),
-                    ))
                 }
+            })
+            .map_err(|error| {
+                converter_error
+                    .unwrap_or_else(|| anyhow::Error::new(error))
+                    .context("loading the gather of runs of the weights' conversions")
+            })?;
+        Some(converter)
+    } else {
+        None
+    };
+
+    let module_keys = crate::modules::kernels::module_keys(&keys)?;
+    let compile_began = std::time::Instant::now();
+    let (prepared_modules, compile_ms, store) = std::thread::scope(|scope| -> Result<_> {
+        let compile_thread = match (compiler, !module_keys.is_empty()) {
+            (Some(compiler), true) => {
+                let rank_num = model_runner.rank();
+                let module_keys_ref = &module_keys;
+                Some(
+                    std::thread::Builder::new()
+                        .name(format!("rank-compile-{rank_num}"))
+                        .spawn_scoped(scope, move || {
+                            let staged = compiler
+                                .prepare_load(device, module_keys_ref)
+                                .context("staging the rank's kernels")?;
+                            Ok::<_, anyhow::Error>((
+                                staged,
+                                compile_began.elapsed().as_millis() as u64,
+                            ))
+                        })
+                        .context("starting the rank's kernel compile thread")?,
+                )
             }
-        })
-        .map_err(|error| resolve_error.unwrap_or_else(|| anyhow::Error::new(error)))?;
+            _ => None,
+        };
+
+        // Step 10: the weights, retained at the Storage Server and mapped on the device.
+        let derive_result = (|| -> Result<_> {
+            let mut store = WeightStore::new(Arc::clone(&client), device)?;
+            if let Some(converter) = converter {
+                store = store.with_converter(converter);
+            }
+            let store = Arc::new(store);
+            // A rank whose blocks keep their weights in host storage holds its layer stack's
+            // matrices there, as the meta load places them, before the load reads any
+            // (`memory::offload`).
+            let loads = planned.into_loads();
+            if let Some(scope) = model_runner.offloaded()? {
+                store
+                    .offload(&loads, &scope)
+                    .context("placing the layer stack's weights in host storage")?;
+            }
+            // The device's and the ledger's statement of the GPU before derivation: what the load
+            // takes beside the ledger shows as `outside` growing.
+            let (free, ledger, outside) = device_memory(&client, device)?;
+            // The weights another epoch retains on this host's GPUs or on peer hosts
+            // (`weight_peers`) are derived on this rank's GPU from their copies, by the copy
+            // manifest the host's ranks compute together, before the load maps them; the rest it
+            // reads.
+            let derived = crate::memory::derive::derive(
+                store.as_ref(),
+                &loads,
+                &model_runner.launch.weight_peers,
+                host_share,
+            )
+            .context("deriving the rank's weights from another epoch's copies")?;
+            if derived.mapped + derived.derived > 0 {
+                let (free_after, ledger_after, outside_after) = device_memory(&client, device)?;
+                tracing::info!(
+                    rank = model_runner.rank(),
+                    device = %device,
+                    mapped = derived.mapped,
+                    derived = derived.derived,
+                    derived_bytes = derived.bytes,
+                    loaded = derived.loaded,
+                    free_before = free,
+                    ledger_before = ledger,
+                    outside_before = outside,
+                    free_after,
+                    ledger_after,
+                    outside_after,
+                    "the rank's weights from another epoch's copies"
+                );
+            }
+            Ok(store)
+        })();
+
+        let compiled = compile_thread.map(|handle| {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("the rank's kernel compile thread panicked"))
+                .and_then(|res| res)
+        });
+        let store = derive_result?;
+        let (prepared, compile_ms) = match compiled {
+            Some(res) => {
+                let (prepared, ms) = res?;
+                (Some(prepared), ms)
+            }
+            None => (None, 0),
+        };
+        Ok((prepared, compile_ms, store))
+    })?;
+
+    let load_began = std::time::Instant::now();
+    let modules = match (compiler, prepared_modules) {
+        (Some(compiler), Some(prepared)) if prepared.needs_load() => {
+            let mut load_error: Option<anyhow::Error> = None;
+            let (modules, _modules_bytes) =
+                platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
+                    match compiler.finish_load_ref(&prepared) {
+                        Ok(modules) => Ok(modules),
+                        Err(error) => {
+                            if let Some(platform_err) = error.downcast_ref::<platform::Error>()
+                                && platform_err.is_out_of_memory()
+                            {
+                                return Err(platform_err.clone());
+                            }
+                            load_error = Some(error);
+                            Err(platform::Error::InvalidArgument(
+                                "non-OOM kernel load failure".to_owned(),
+                            ))
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    load_error
+                        .unwrap_or_else(|| anyhow::Error::new(error))
+                        .context("loading the rank's kernels")
+                })?;
+            modules
+        }
+        (Some(compiler), Some(prepared)) => compiler
+            .finish_load(prepared)
+            .context("reusing the rank's cached kernels")?,
+        _ => Vec::new(),
+    };
+    tracing::info!(
+        rank = model_runner.rank(),
+        device = %device,
+        elapsed_ms = elapsed_ms(),
+        stage_ms = compile_ms,
+        load_ms = load_began.elapsed().as_millis() as u64,
+        overlapped_total_ms = compile_began.elapsed().as_millis() as u64,
+        modules = modules.len(),
+        "the rank staged kernels beside weight derivation and loaded them"
+    );
     let kernels =
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
 
-    // Step 10: the weights, retained at the Storage Server and mapped on the device.
-    let mut store = WeightStore::new(Arc::clone(&client), device)?;
-    if let Some(converter) = converter {
-        store = store.with_converter(converter);
-    }
-    let store = Arc::new(store);
-    // A rank whose blocks keep their weights in host storage holds its layer stack's matrices
-    // there, as the meta load places them, before the load reads any (`memory::offload`).
-    let loads = planned.into_loads();
-    if let Some(scope) = model_runner.offloaded()? {
-        store
-            .offload(&loads, &scope)
-            .context("placing the layer stack's weights in host storage")?;
-    }
-    // The device's and the ledger's statement of the GPU before derivation: what the load takes
-    // beside the ledger shows as `outside` growing.
-    let (free, ledger, outside) = device_memory(&client, device)?;
-    // The weights another epoch retains on this host's GPUs or on peer hosts (`weight_peers`)
-    // are derived on this rank's GPU from their copies, by the copy manifest the host's ranks
-    // compute together, before the load maps them; the rest it reads.
-    let derived = crate::memory::derive::derive(
-        store.as_ref(),
-        &loads,
-        &model_runner.launch.weight_peers,
-        host_share,
-    )
-    .context("deriving the rank's weights from another epoch's copies")?;
-    if derived.mapped + derived.derived > 0 {
-        let (free_after, ledger_after, outside_after) = device_memory(&client, device)?;
-        tracing::info!(
-            rank = model_runner.rank(),
-            device = %device,
-            mapped = derived.mapped,
-            derived = derived.derived,
-            derived_bytes = derived.bytes,
-            loaded = derived.loaded,
-            free_before = free,
-            ledger_before = ledger,
-            outside_before = outside,
-            free_after,
-            ledger_after,
-            outside_after,
-            "the rank's weights from another epoch's copies"
-        );
-    }
     let (model, _) =
         load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
     let (free, ledger, outside) = device_memory(&client, device)?;

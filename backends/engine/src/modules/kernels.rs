@@ -333,6 +333,7 @@ pub(crate) struct Compiler {
 
 /// Modules staged on the host for one device: already-loaded images reused from the process cache
 /// plus newly compiled/read modules awaiting CUDA driver load ([`Compiler::finish_load`]).
+#[derive(Clone)]
 pub(crate) struct PreparedModules {
     device: DeviceId,
     cached: Vec<(Key, Arc<Image>)>,
@@ -806,22 +807,32 @@ impl Compiler {
     ///
     /// A module the device refuses to load.
     pub(crate) fn finish_load(&self, prepared: PreparedModules) -> Result<Vec<(Key, Arc<Image>)>> {
-        let PreparedModules {
-            device: device_id,
-            mut cached,
-            staged,
-        } = prepared;
-        if staged.is_empty() {
+        self.finish_load_ref(&prepared)
+    }
+
+    /// Borrowing counterpart of [`Self::finish_load`], usable inside retry loops (such as OOM
+    /// reclaim retry) without cloning `PreparedModules` on every attempt.
+    ///
+    /// # Errors
+    ///
+    /// A module the device refuses to load.
+    pub(crate) fn finish_load_ref(
+        &self,
+        prepared: &PreparedModules,
+    ) -> Result<Vec<(Key, Arc<Image>)>> {
+        let device_id = prepared.device;
+        let mut cached = prepared.cached.clone();
+        if prepared.staged.is_empty() {
             return Ok(cached);
         }
 
         let device = platform::Device::new(device_id)?;
-        let mut loaded_now = Vec::with_capacity(staged.len());
-        for (key, entry) in staged {
+        let mut loaded_now = Vec::with_capacity(prepared.staged.len());
+        for (key, entry) in &prepared.staged {
             let (directory, module) = entry.as_ref();
             let image = ops::compute::load_staged(&device, module)
                 .with_context(|| format!("loading module {key} from {}", directory.display()))?;
-            loaded_now.push((key, Arc::new(image)));
+            loaded_now.push((key.clone(), Arc::new(image)));
         }
 
         {
@@ -968,17 +979,31 @@ impl Compiler {
         request: impl Fn(&Key) -> Result<compile::Request>,
     ) -> Result<Vec<PathBuf>> {
         let cache = self.jobs.cache();
+        // Verify every key against the cache roots once in parallel across host threads rather
+        // than walking and SHA-256 hashing module trees sequentially two or three times.
+        let cached: Vec<Option<PathBuf>> = service::fork_join(keys, |key| cache.find(key));
+
         let mut directories: Vec<Option<PathBuf>> = vec![None; keys.len()];
         let mut by_record = 0_usize;
-        let mut requests = Vec::new();
-        let mut asked = Vec::new();
-        for (index, key) in keys.iter().enumerate() {
-            if self.recorded.contains(key) {
-                if let Some(directory) = cache.find(key) {
-                    directories[index] = Some(directory);
+        let mut found_outside_record = 0_usize;
+        let mut missing_requests = Vec::new();
+        let mut missing_indices = Vec::new();
+
+        for (index, (key, hit)) in keys.iter().zip(cached).enumerate() {
+            let recorded = self.recorded.contains(key);
+            if let Some(directory) = hit {
+                if recorded {
                     by_record += 1;
-                    continue;
+                } else {
+                    // Non-recorded keys still require a compile request from the profile run so
+                    // unknown keys fail identically even when a root holds their directory.
+                    let _ = request(key)?;
+                    found_outside_record += 1;
                 }
+                directories[index] = Some(directory);
+                continue;
+            }
+            if recorded {
                 // A committed module at the key's place that `find` refused does not verify
                 // under the key the writable root holds: its files, or its seal, were altered.
                 let place = cache.writable().join(key.as_str());
@@ -990,42 +1015,37 @@ impl Compiler {
                         "a module the revision records is in the writable root under a seal \
                          the root's key does not verify: it was altered"
                     );
-                    requests.push(request(key)?);
-                    asked.push(index);
-                    continue;
+                } else {
+                    tracing::warn!(
+                        device = device.0,
+                        %key,
+                        "a module the revision records is in no root of the compile cache"
+                    );
                 }
-                tracing::warn!(
-                    device = device.0,
-                    %key,
-                    "a module the revision records is in no root of the compile cache"
-                );
             }
-            requests.push(request(key)?);
-            asked.push(index);
+            let req = request(key)?;
+            tracing::info!(
+                device = device.0,
+                key = %req.key,
+                source = %req.source.name(),
+                "compiling a module no root of the compile cache holds"
+            );
+            missing_requests.push(req);
+            missing_indices.push(index);
         }
 
-        // What the jobs find in a root needs no job; the rest is compiled, each logged.
-        let mut compiled = 0_usize;
-        for request in &requests {
-            if cache.find(&request.key).is_none() {
-                compiled += 1;
-                tracing::info!(
-                    device = device.0,
-                    key = %request.key,
-                    source = %request.source.name(),
-                    "compiling a module no root of the compile cache holds"
-                );
+        let compiled = missing_requests.len();
+        if !missing_requests.is_empty() {
+            let built = self.jobs.ensure(&missing_requests)?;
+            for (index, directory) in missing_indices.into_iter().zip(built) {
+                directories[index] = Some(directory);
             }
-        }
-        let found = self.jobs.ensure(&requests)?;
-        for (index, directory) in asked.into_iter().zip(found) {
-            directories[index] = Some(directory);
         }
         tracing::info!(
             device = device.0,
             modules = keys.len(),
             by_record,
-            found_outside_record = requests.len() - compiled,
+            found_outside_record,
             compiled,
             "found the modules in the compile cache"
         );

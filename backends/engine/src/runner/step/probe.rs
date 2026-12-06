@@ -67,6 +67,68 @@ impl StepRunner {
         self.slots.start(columns, &new, false)
     }
 
+    /// Writes multiple `(slot, futures)` updates asynchronously on the runner's stream and waits
+    /// once at the end, avoiding one `cuEventSynchronize` round-trip per forced slot.
+    ///
+    /// # Errors
+    ///
+    /// A slot the runner holds no state for, more tokens than the row holds, or the driver's
+    /// refusal of any copy.
+    pub(crate) fn set_probe_futures_batch(&self, updates: &[(u32, &[u32])]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let Some(stream) = self.stream.as_ref() else {
+            return Ok(());
+        };
+        let future = self.slots.future();
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        let mut last = None;
+        for &(slot, futures) in updates {
+            let row = columns::slot_row(slot, self.config.slots)?;
+            if futures.len() > width {
+                return Err(Error::Invalid(format!(
+                    "{} next inputs for a slot whose future row holds {width}",
+                    futures.len()
+                )));
+            }
+            let to =
+                future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
+            let bytes: &[u8] = bytemuck::cast_slice(futures);
+            last = Some(platform::copy_from_host(&to, bytes, stream)?);
+        }
+        if let Some(issued) = last {
+            issued.wait()?;
+        }
+        Ok(())
+    }
+
+    /// Leases covering the runner's whole `future` (`[slots + 1, width]` U32, with row stride in
+    /// elements) and `lengths` (`[slots + 1]` I32) tables so a probe step can enqueue one async
+    /// DtoH copy per table behind the forward instead of one synchronous copy per slot.
+    ///
+    /// # Errors
+    ///
+    /// A table whose device span cannot be leased.
+    pub(crate) fn probe_state_leases(
+        &self,
+    ) -> Result<(platform::Lease, usize, usize, platform::Lease)> {
+        let rows = (self.config.slots as usize) + 1;
+        let future = self.slots.future();
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        let stride = future.stride().first().copied().unwrap_or(width);
+        let future_bytes = (rows * stride * std::mem::size_of::<u32>()) as u64;
+        let future_lease = crate::runner::span(future, future_bytes)?;
+        let lengths_bytes = (rows * std::mem::size_of::<i32>()) as u64;
+        let lengths_lease = crate::runner::span(self.slots.lengths(), lengths_bytes)?;
+        Ok((future_lease, stride, width, lengths_lease))
+    }
+
+    /// Maps a 1-based probe slot id to its row index in `future` / `lengths`.
+    pub(crate) fn probe_slot_row(&self, slot: u32) -> Result<usize> {
+        Ok(columns::slot_row(slot, self.config.slots)? as usize)
+    }
+
     /// Writes `futures` as the first next inputs of request slot `slot` (the head of the slot's
     /// row of the future table, `Slots::future`: the token a decode of the slot reads next, then
     /// the drafts a verification of it reads after that token), on the runner's stream, and
@@ -77,66 +139,7 @@ impl StepRunner {
     /// A slot the runner holds no state for, more tokens than the row holds, or the driver's
     /// refusal of the copy.
     pub(crate) fn set_probe_futures(&self, slot: u32, futures: &[u32]) -> Result<()> {
-        let row = columns::slot_row(slot, self.config.slots)?;
-        let Some(stream) = self.stream.as_ref() else {
-            return Ok(());
-        };
-        let future = self.slots.future();
-        let width = future.dims().get(1).copied().unwrap_or(1);
-        if futures.len() > width {
-            return Err(Error::Invalid(format!(
-                "{} next inputs for a slot whose future row holds {width}",
-                futures.len()
-            )));
-        }
-        // The copy writes the first `futures.len() <= width` elements of the slot's row of the
-        // future table, `[slots + 1, width]` U32.
-        let to = future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
-        let bytes: &[u8] = bytemuck::cast_slice(futures);
-        platform::copy_from_host(&to, bytes, stream)?.wait()?;
-        Ok(())
-    }
-
-    /// The next inputs of request slot `slot` as the device holds them, after the steps the
-    /// runner's stream ran: the slot's row of the future table, the token a decode reads next
-    /// and the drafts a proposer wrote after it. Empty for a runner of no device stream.
-    ///
-    /// # Errors
-    ///
-    /// A slot the runner holds no state for, or the driver's refusal of the copy.
-    pub(crate) fn probe_futures(&self, slot: u32) -> Result<Vec<u32>> {
-        let row = columns::slot_row(slot, self.config.slots)?;
-        let Some(stream) = self.stream.as_ref() else {
-            return Ok(Vec::new());
-        };
-        let future = self.slots.future();
-        let width = future.dims().get(1).copied().unwrap_or(1);
-        let mut words = vec![0_u32; width];
-        let from = future_row(future, row, width)?;
-        platform::copy_to_host(bytemuck::cast_slice_mut(&mut words), &from, stream)?;
-        Ok(words)
-    }
-
-    /// The length of request slot `slot` as the device holds it, after the steps the runner's
-    /// stream ran: the cache positions the slot committed (`Slots::lengths`), which a
-    /// verification advances by the drafts its model agreed with and the token after them. Zero
-    /// for a runner of no device stream.
-    ///
-    /// # Errors
-    ///
-    /// A slot the runner holds no state for, or the driver's refusal of the copy.
-    pub(crate) fn probe_length(&self, slot: u32) -> Result<u32> {
-        let row = columns::slot_row(slot, self.config.slots)?;
-        let Some(stream) = self.stream.as_ref() else {
-            return Ok(0);
-        };
-        // The lengths table is `[slots + 1]` I32; the slot's entry is element `row`.
-        let start = u64::from(row) * 4;
-        let from = crate::runner::span(self.slots.lengths(), start + 4)?.slice(start, 4)?;
-        let mut length = [0_i32; 1];
-        platform::copy_to_host(bytemuck::cast_slice_mut(&mut length), &from, stream)?;
-        u32::try_from(length[0])
-            .map_err(|_| Error::Invariant(format!("slot {slot} holds a length of {}", length[0])))
+        self.set_probe_futures_batch(&[(slot, futures)])
     }
 
     /// Lays out the probe step `columns` of `bucket` in `block`, the runner's input block, after

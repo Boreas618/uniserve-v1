@@ -38,6 +38,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -466,14 +467,20 @@ impl Jobs {
 
     /// The directory of each requested module, in the order of `requests`: the one a root holds,
     /// or the one a compile job publishes. The jobs run at most `max_jobs` at once in this
-    /// process, and each holds one of the host's slots while it runs.
+    /// process, and each holds one of the host's slots while it runs. Requests are scheduled in
+    /// longest-processing-time-first order (multi-TU custom CUDA builds and CuTe DSL before
+    /// single-file kernels) so heavy builds start in the first wave rather than forming a tail.
     ///
     /// # Errors
     ///
     /// The first failed request's error: a source the host has no toolchain for, a job that
     /// fails (with its log), or a file that cannot be written.
     pub fn ensure(&self, requests: &[Request]) -> Result<Vec<PathBuf>> {
-        let next = Mutex::new(0_usize);
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let order = lpt_order(requests);
+        let next = AtomicUsize::new(0);
         let found: Mutex<Vec<Option<Result<PathBuf>>>> =
             Mutex::new((0..requests.len()).map(|_| None).collect());
 
@@ -481,18 +488,11 @@ impl Jobs {
             for _ in 0..self.max_jobs.clamp(1, requests.len().max(1)) {
                 scope.spawn(|| {
                     loop {
-                        let index = {
-                            let mut next = next
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let index = *next;
-                            *next += 1;
-                            index
-                        };
-                        let Some(request) = requests.get(index) else {
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&index) = order.get(pos) else {
                             break;
                         };
-                        let result = self.one(request);
+                        let result = self.one(&requests[index]);
                         found
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)[index] =
@@ -744,6 +744,35 @@ impl Jobs {
     }
 }
 
+/// Longest-processing-time (LPT) scheduling priority for a compile request: heavier toolchains
+/// and multi-TU custom builds (`build.py`, CuTe DSL, multi-file CUDA) launch ahead of short
+/// kernels so heavy compiles start at `t = 0` instead of delaying the makespan into a second wave.
+fn schedule_weight(request: &Request) -> (u8, usize, usize) {
+    let files = request.source.files();
+    let has_build_script = files
+        .iter()
+        .any(|file| file.path.ends_with("/build.py") || file.path == "build.py");
+    let tier = match request.source.kind() {
+        Kind::Nvcc if has_build_script => 4,
+        Kind::CuteDsl => 3,
+        Kind::Nvcc => 2,
+        Kind::Triton => 1,
+    };
+    let bytes: usize = files.iter().map(|file| file.text.len()).sum();
+    (tier, files.len(), bytes)
+}
+
+/// Indices `0..requests.len()` sorted by descending [`schedule_weight`] with stable tie-breaking.
+fn lpt_order(requests: &[Request]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..requests.len()).collect();
+    order.sort_by(|&a, &b| {
+        schedule_weight(&requests[b])
+            .cmp(&schedule_weight(&requests[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
 /// Removes a job's workspace or output, whatever its permissions; a directory that cannot be
 /// removed is left for the next job of its key, which removes it first.
 fn remove_tree(directory: &Path) {
@@ -825,9 +854,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::Error;
-    use crate::source::File as SourceFile;
+    use crate::key::Key;
+    use crate::source::{File as SourceFile, Source};
 
-    use super::{SlotGate, acquire_slot, validate_workspace_path, write_workspace_files};
+    use super::{
+        Request, SlotGate, acquire_slot, lpt_order, validate_workspace_path, write_workspace_files,
+    };
 
     #[test]
     fn unreadable_meminfo_serializes_to_single_job() {
@@ -987,5 +1019,70 @@ mod tests {
             assert!(matches!(file_err, Error::WorkspacePath { .. }));
             assert_eq!(std::fs::read_to_string(&target_outside).unwrap(), "clean");
         }
+    }
+
+    #[test]
+    fn lpt_order_prioritizes_multi_tu_cuda_and_cute_dsl_before_triton() {
+        let key = |byte: char| Key::parse(&byte.to_string().repeat(64)).unwrap();
+        let triton_files = [SourceFile {
+            path: "kernel.py",
+            text: "def k(): pass",
+        }];
+        let single_cuda_files = [SourceFile {
+            path: "kernel.cu",
+            text: "__global__ void k() {}",
+        }];
+        let cute_files = [SourceFile {
+            path: "dsl.py",
+            text: "def spec(req): pass",
+        }];
+        let multi_cuda_files = [
+            SourceFile {
+                path: "src/build.py",
+                text: "def compile(req): pass",
+            },
+            SourceFile {
+                path: "src/entry.cu",
+                text: "__global__ void moe() {}",
+            },
+        ];
+
+        let requests = vec![
+            Request::new(
+                key('1'),
+                &Source::Triton {
+                    files: &triton_files[..],
+                    module: "kernel",
+                    kernel: "k",
+                },
+                &[],
+            ),
+            Request::new(
+                key('2'),
+                &Source::Cuda {
+                    files: &single_cuda_files[..],
+                    module: "single",
+                },
+                &[],
+            ),
+            Request::new(
+                key('3'),
+                &Source::CuteDsl {
+                    files: &cute_files[..],
+                    module: "dsl",
+                },
+                &[],
+            ),
+            Request::new(
+                key('4'),
+                &Source::Cuda {
+                    files: &multi_cuda_files[..],
+                    module: "moe",
+                },
+                &[],
+            ),
+        ];
+
+        assert_eq!(lpt_order(&requests), vec![3, 2, 1, 0]);
     }
 }

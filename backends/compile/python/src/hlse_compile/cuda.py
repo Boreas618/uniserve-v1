@@ -75,6 +75,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -212,10 +213,20 @@ def library(request: Request, name: str) -> Library:
 
 @contextlib.contextmanager
 def scratch(request: Request) -> Iterator[pathlib.Path]:
-    """A directory for the build's intermediates, removed when it ends: a dot
-    directory of the request's output, which the compile cache does not publish.
-    """  # noqa: D205
-    with tempfile.TemporaryDirectory(dir=request.output, prefix=".") as made:
+    """A directory for the build's intermediates, removed when it ends.
+
+    Prefers the confined child's local ``TMPDIR`` when present so nvcc
+    ``--keep`` outputs, staged vendor trees, and object files stay off shared
+    network filesystems; falls back to a dot directory of ``request.output``,
+    which the compile cache does not publish.
+    """
+    tmpdir = os.environ.get("TMPDIR")
+    base: pathlib.Path = (
+        pathlib.Path(tmpdir)
+        if tmpdir and pathlib.Path(tmpdir).is_dir()
+        else request.output
+    )
+    with tempfile.TemporaryDirectory(dir=base, prefix=".") as made:
         yield pathlib.Path(made)
 
 
@@ -467,6 +478,22 @@ def released_by(predecessors: Sequence[pathlib.Path]) -> Ordering:
     return ordering
 
 
+#: Source file suffixes that nvcc delegates directly to the host C/C++
+#: compiler when ``Unit.cuda`` is false (no device PTX is emitted).
+_HOST_ONLY_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx"})
+
+
+def _needs_device_keep(unit: Unit, dependent: bool) -> bool:
+    """Whether compiling ``unit`` on a dependent-launch target can emit device
+    PTX that :func:`dependence` must verify.
+    """  # noqa: D205
+    if not dependent:
+        return False
+    if unit.cuda:
+        return True
+    return unit.source.suffix.lower() not in _HOST_ONLY_SUFFIXES
+
+
 def objects(
     request: Request,
     units: Sequence[Unit],
@@ -498,7 +525,9 @@ def objects(
     ]
     dependent = request.target.dependent_launch
     keeps = [
-        directory / f"{index}-{unit.source.name}.keep" if dependent else None
+        directory / f"{index}-{unit.source.name}.keep"
+        if _needs_device_keep(unit, dependent)
+        else None
         for index, unit in enumerate(units)
     ]
     for keep in keeps:
