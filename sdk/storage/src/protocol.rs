@@ -832,7 +832,7 @@ pub enum Request {
     },
     /// From a head: run `program` as its deployment's KV program on this
     /// server from now on, or none. The module must be a KV program
-    /// (`hlse::kv::KvPolicy`) of this build's program interface.
+    /// (`hlse::kv::KvConnector`) of this build's program interface.
     /// The same module with the same name and arguments keeps the running
     /// instance and takes the new period; any other is a new
     /// instance, restored from the state the program saved as `<name>.state`

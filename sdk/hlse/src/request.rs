@@ -737,8 +737,8 @@ mod tests {
             method: u32,
             input: &[u8],
         ) -> crate::Result<Vec<u8>> {
-            assert_eq!(interface, "RequestStore");
-            assert_eq!(method, 0);
+            assert_eq!(interface, "Scheduler");
+            assert_eq!(method, 2);
             let (_request_id, field): (u64, u32) = abi::decode(input)?;
             let value: u64 = match field {
                 0 => (-5i64) as u64,                                                // priority
@@ -754,7 +754,7 @@ mod tests {
         }
 
         fn startup(&mut self, interface: &str) -> crate::Result<u32> {
-            assert_eq!(interface, "RequestStore");
+            assert_eq!(interface, "Scheduler");
             Ok(1)
         }
     }
@@ -828,7 +828,7 @@ mod tests {
             method: u32,
             input: &[u8],
         ) -> crate::Result<Vec<u8>> {
-            assert_eq!((interface, method), ("RequestStore", 0));
+            assert_eq!((interface, method), ("Scheduler", 2));
             let (_request, field): (u64, u32) = abi::decode(input)?;
             let value = match field {
                 5 => self.prompt,
@@ -840,7 +840,7 @@ mod tests {
         }
 
         fn startup(&mut self, interface: &str) -> crate::Result<u32> {
-            assert_eq!(interface, "RequestStore");
+            assert_eq!(interface, "Scheduler");
             Ok(1)
         }
     }

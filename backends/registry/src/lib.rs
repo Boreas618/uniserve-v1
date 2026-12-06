@@ -30,9 +30,8 @@ pub use instance::{
 };
 pub use mount_table::{Lease, MountTable};
 pub use objects::{
-    InterfaceBackend, Koid, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
-    check_operator_arguments, decode_borrowed, koid, module_extra_borrows, ok_reply, reply,
-    tensor_extra_borrows,
+    HostObject, Koid, ObjectEntry, Objects, Tracer, check_operator_arguments, decode_borrowed,
+    koid, module_extra_borrows, ok_reply, reply, sanitizer, tensor_extra_borrows,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use probes::close_probe;
@@ -42,16 +41,13 @@ pub use stats::{Discard, Kind, Sample, Series, Sink, Unread};
 
 impl Objects {
     /// The object table every host builds on: the services every module instance is lent
-    /// whatever interface it implements — the base's clock (`Clock`, [`crate::clock`]), the log
-    /// (`Log`), the metrics it writes, which go to `sink`, the time series it reads, read
-    /// from `series` (`Stats`, and the `Series` handles `Stats` lends), and the outbound
-    /// connections it dials, carried by `egress` (`Connection`, [`crate::egress`]). A host adds
-    /// the services of its interface to it ([`Self::register_service`]).
+    /// whatever interface it implements — the `Metrics` service (clock, structured log,
+    /// metrics written to `sink`, and time series read from `series`) and the `Io` service
+    /// carried by `egress` ([`crate::egress`]). A host adds the services of its interface to it
+    /// ([`Self::register_service`]).
     pub fn new(series: Arc<dyn Series>, sink: Arc<dyn Sink>, egress: Arc<dyn Egress>) -> Self {
-        let mut objects = Self::with_base_services();
-        objects.register_backend_service(stats::StatsBackend(sink), Access::Write);
-        objects.register_backend(stats::SeriesBackend(series));
-        objects.register_backend_service(egress::ConnectionBackend(egress), Access::Write);
+        let mut objects = Self::with_metrics(stats::MetricsBackend::new(series, sink));
+        objects.register_backend_service(egress::IoBackend(egress), Access::Write);
         objects
     }
 }

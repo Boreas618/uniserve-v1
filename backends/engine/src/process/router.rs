@@ -115,8 +115,20 @@ impl Host {
     }
 }
 
-impl hlse::objects::RequestStoreObject for Host {
-    fn field(&self, request: u64, field: u32) -> u64 {
+impl hlse::objects::Scheduler for Host {
+    fn options(&self) -> Vec<u8> {
+        lock(&self.inputs).options.clone()
+    }
+
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
+        let inputs = lock(&self.inputs);
+        if inputs.request != request {
+            return 0;
+        }
+        inputs.hits.get(group as usize).copied().unwrap_or(0)
+    }
+
+    fn request_field(&self, request: u64, field: u32) -> u64 {
         let inputs = lock(&self.inputs);
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
@@ -135,11 +147,11 @@ impl hlse::objects::RequestStoreObject for Host {
         }
     }
 
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+    fn request_output(&self, _request: u64, _name: &str) -> Vec<f32> {
         Vec::new()
     }
 
-    fn extra(&self, request: u64, name: &str) -> Option<String> {
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
         if name != crate::scheduler::ISOLATION_KEY {
             return None;
         }
@@ -149,30 +161,12 @@ impl hlse::objects::RequestStoreObject for Host {
     }
 }
 
-impl hlse::objects::QueueObject for Host {
-    fn options(&self) -> Vec<u8> {
-        lock(&self.inputs).options.clone()
-    }
-
-    fn group_hit(&self, group: u32, request: u64) -> u32 {
-        let inputs = lock(&self.inputs);
-        if inputs.request != request {
-            return 0;
-        }
-        inputs.hits.get(group as usize).copied().unwrap_or(0)
-    }
-}
-
 /// The object table of a routing schedule's instance: what every host lends
 /// (`crate::stats::objects`), with the one request being routed and the slots' options and
-/// prefix hits (`RequestStore`, `Queue`).
+/// prefix hits (`Scheduler`).
 pub(super) fn objects(host: &Host) -> registry::Objects {
     let mut objects = crate::stats::objects();
-    objects.register_service::<dyn hlse::objects::QueueObject>(
-        Box::new(host.clone()),
-        registry::Access::Read,
-    );
-    objects.register_service::<dyn hlse::objects::RequestStoreObject>(
+    objects.register_service::<dyn hlse::objects::Scheduler>(
         Box::new(host.clone()),
         registry::Access::Read,
     );

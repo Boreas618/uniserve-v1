@@ -241,7 +241,7 @@ impl Handler for DynamoHandler {
 
 /// Registers the request plane's handler at `/dynamo`.
 pub fn register() {
-    hlse::register::handler("/dynamo", DynamoHandler);
+    hlse::register::protocol::handler("/dynamo", DynamoHandler);
 }
 
 /// Registers the request plane and the deployment's Dynamo worker of `settings`, which keeps the
@@ -250,9 +250,9 @@ pub fn register() {
 pub fn register_with(settings: Settings) {
     register();
     if settings.events.is_some() {
-        hlse::register::probe("dynamo.events", events::EventPlane::new(settings.clone()));
+        hlse::register::protocol::probe("dynamo.events", events::EventPlane::new(settings.clone()));
     }
-    hlse::register::controller(worker::CONTROLLER, Worker::new(settings));
+    hlse::register::policy::controller(worker::CONTROLLER, Worker::new(settings));
 }
 
 #[cfg(test)]

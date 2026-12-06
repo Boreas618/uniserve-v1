@@ -646,17 +646,17 @@ impl hlse::base::test_objects::Dispatcher for Services {
     ) -> SdkResult<Vec<u8>> {
         use hlse::interface::Interface;
         match interface {
-            "Vocabulary" => {
-                let mut vocabulary: Box<dyn hlse::objects::VocabularyObject> = Box::new(Characters);
-                <dyn hlse::objects::VocabularyObject as Interface>::dispatch(
+            "Checkpoint" => {
+                let mut vocabulary: Box<dyn hlse::objects::Checkpoint> = Box::new(Characters);
+                <dyn hlse::objects::Checkpoint as Interface>::dispatch(
                     &mut *vocabulary,
                     method,
                     input,
                 )
             }
             "Media" => {
-                let mut media: Box<dyn hlse::objects::MediaObject> = Box::new(Probe);
-                <dyn hlse::objects::MediaObject as Interface>::dispatch(&mut *media, method, input)
+                let mut media: Box<dyn hlse::objects::Media> = Box::new(Probe);
+                <dyn hlse::objects::Media as Interface>::dispatch(&mut *media, method, input)
             }
             other => panic!("a processor lowering a request calls no {other}"),
         }
@@ -670,7 +670,7 @@ impl hlse::base::test_objects::Dispatcher for Services {
 /// [`CharacterTokenizer`] as the base's vocabulary service.
 struct Characters;
 
-impl hlse::objects::VocabularyObject for Characters {
+impl hlse::objects::Checkpoint for Characters {
     fn token_id(&self, token: &str) -> Option<u32> {
         CharacterTokenizer.token_id(token)
     }
@@ -685,7 +685,7 @@ impl hlse::objects::VocabularyObject for Characters {
 /// A media object that probes every image as 1344x768 and decodes nothing.
 struct Probe;
 
-impl hlse::objects::MediaObject for Probe {
+impl hlse::objects::Media for Probe {
     fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
         Err(SdkError::new("a processor decodes no image"))
     }

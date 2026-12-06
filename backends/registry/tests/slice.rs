@@ -36,6 +36,8 @@ impl Kernel<Twice> for Copying {
 const SCHEDULE: &str = r#"
 struct First;
 
+impl hlse::Checkpointable for First {}
+
 impl Schedule for First {
     fn pick<'s>(
         &mut self,
@@ -74,6 +76,8 @@ impl Schedule for First {
 /// The same schedule into the last group, preempting nothing.
 const SCHEDULE_EDITED: &str = r#"
 struct First;
+
+impl hlse::Checkpointable for First {}
 
 impl Schedule for First {
     fn pick<'s>(
@@ -189,7 +193,8 @@ fn build(name: &str, items: &[&str], main: &str) -> Module {
     Module::build(&directory, &target, &cache).expect("the crate builds")
 }
 
-const BOTH: &str = "    register::kernel::<Twice>(\"\", Copying);\n    register::schedule(First);";
+const BOTH: &str =
+    "    register::kernel::<Twice>(\"\", Copying);\n    register::policy::schedule(First);";
 
 /// An edit of the schedule, in the crate that registers the kernel, changes the module and
 /// keeps its slice; an edit of the kernel changes the slice.
@@ -212,7 +217,7 @@ fn an_edit_of_host_code_alone_keeps_the_device_slice() {
 /// slice is the empty one, whatever its host code is.
 #[test]
 fn a_module_of_host_registrations_alone_has_the_empty_slice() {
-    let main = "    register::schedule(First);";
+    let main = "    register::policy::schedule(First);";
     let served = build("slice-host", &[KERNEL, SCHEDULE], main);
     let edited = build("slice-host", &[KERNEL, SCHEDULE_EDITED], main);
 

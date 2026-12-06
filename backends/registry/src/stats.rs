@@ -1,18 +1,20 @@
-//! The metrics a package writes and the time series it reads (`hlse::stats`), as every host
-//! lends them: the `Stats` service and the `Series` handles it lends.
+//! The `Metrics` host service: metrics sink, time series handles, structured logging, clock,
+//! closing probe spans, and daemon observation tables (`hlse::objects::Metrics`).
 //!
-//! A host is given where the metrics its packages write go ([`Sink`]) and what its packages read
-//! the deployment's series from ([`Series`]); the objects that serve them are the same for every
-//! host ([`crate::Objects::new`]).
+//! Every host starts from [`crate::Objects::new`], which installs one [`MetricsBackend`] covering
+//! the default clock, structured log, metrics [`Sink`], and time [`Series`]. Specialized hosts
+//! attach a step clock (`Objects::set_clock`), probe span store (`Objects::set_spans`), or daemon
+//! observation tables (`Objects::set_observation`) onto the same `Metrics` service without
+//! overwriting the default capabilities.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use hlse::interface::Interface;
-use hlse::objects::{SeriesObject, StatsObject};
+use hlse::objects::Metrics;
 use hlse_core::{Access, Extent, Handle, Handles, Term};
 
-use crate::objects::{InterfaceBackend, ObjectEntry, decode_borrowed, ok_reply};
+use crate::objects::{HostObject, ObjectEntry, decode_borrowed, ok_reply};
 
 /// The kinds of metric a package writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,17 +85,50 @@ impl Series for Unread {
     }
 }
 
-/// The `Stats` service: lends a `Series` handle naming a series, and writes metrics to the
-/// host's [`Sink`].
-pub(crate) struct StatsBackend(pub(crate) Arc<dyn Sink>);
+/// Payload stored on a read-only series handle lent by `Metrics::series`.
+struct SeriesName(String);
 
-impl InterfaceBackend for StatsBackend {
+/// `Metrics` host backend serving the startup `Metrics` service (`Access::Write`) and
+/// every read-only series handle it lends (`Access::Read`).
+pub(crate) struct MetricsBackend {
+    series: Arc<dyn Series>,
+    sink: Arc<dyn Sink>,
+    clock: Box<dyn Fn() -> u64 + Send>,
+    spans: Option<Box<dyn Metrics>>,
+    observation: Option<Box<dyn Metrics>>,
+}
+
+impl MetricsBackend {
+    pub(crate) fn new(series: Arc<dyn Series>, sink: Arc<dyn Sink>) -> Self {
+        Self {
+            series,
+            sink,
+            clock: Box::new(crate::clock::now),
+            spans: None,
+            observation: None,
+        }
+    }
+
+    pub(crate) fn set_clock(&mut self, clock: Box<dyn Fn() -> u64 + Send>) {
+        self.clock = clock;
+    }
+
+    pub(crate) fn set_spans(&mut self, spans: Box<dyn Metrics>) {
+        self.spans = Some(spans);
+    }
+
+    pub(crate) fn set_observation(&mut self, observation: Box<dyn Metrics>) {
+        self.observation = Some(observation);
+    }
+}
+
+impl HostObject for MetricsBackend {
     fn interface(&self) -> &'static str {
-        <dyn StatsObject as Interface>::NAME
+        <dyn Metrics as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn StatsObject as Interface>::ACCESS
+        <dyn Metrics as Interface>::ACCESS
             .get(method as usize)
             .copied()
             .unwrap_or(Access::Write)
@@ -102,7 +137,7 @@ impl InterfaceBackend for StatsBackend {
     fn call(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
+        handle: Handle,
         method: u32,
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
@@ -110,18 +145,17 @@ impl InterfaceBackend for StatsBackend {
             // series(&mut self, name: &str) -> u32
             0 => {
                 let (name,): (&str,) = decode_borrowed(input)?;
-                // The series is the instance's until it ends; the package keeps the handle of
-                // each name it asked for (`hlse::base::series`).
-                let handle = handles
+                // The series handle is read-only and lives until the instance ends.
+                let lent = handles
                     .lend(
-                        <dyn SeriesObject as Interface>::NAME,
-                        ObjectEntry::Payload(Box::new(name.to_owned())),
+                        self.interface(),
+                        ObjectEntry::Payload(Box::new(SeriesName(name.to_owned()))),
                         Extent::whole(),
                         Access::Read,
                         Term::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
-                ok_reply(&handle)
+                ok_reply(&lent)
             }
             // metric(&mut self, kind: u32, message: &[u8], value: f64)
             1 => {
@@ -132,7 +166,7 @@ impl InterfaceBackend for StatsBackend {
                     _ => Kind::Histogram,
                 };
                 let (name, labels) = hlse::abi::decode::<(String, Vec<(String, String)>)>(message)?;
-                self.0.write(Sample {
+                self.sink.write(Sample {
                     kind,
                     name,
                     labels,
@@ -140,61 +174,64 @@ impl InterfaceBackend for StatsBackend {
                 });
                 ok_reply(&())
             }
-            other => Err(hlse::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
-/// The `Series` handles the `Stats` service lends, read from the host's [`Series`].
-pub(crate) struct SeriesBackend(pub(crate) Arc<dyn Series>);
-
-impl InterfaceBackend for SeriesBackend {
-    fn interface(&self) -> &'static str {
-        <dyn SeriesObject as Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> Access {
-        <dyn SeriesObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
-    }
-
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> hlse::Result<Vec<u8>> {
-        let name = handles
-            .check(handle, self.interface(), Access::Read)
-            .ok()
-            .and_then(ObjectEntry::downcast_ref::<String>)
-            .ok_or_else(|| hlse::Error::new(format!("handle {handle} names no series")))?;
-        let series = &self.0;
-
-        match method {
-            0 => {
-                let (window_ns, quantile): (u64, f64) = hlse::abi::decode(input)?;
-                ok_reply(&series.quantile(name, Duration::from_nanos(window_ns), quantile))
+            // quantile / rate / sum / max / count on a lent series handle
+            2..=6 => {
+                let name = handles
+                    .check(handle, self.interface(), Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<SeriesName>)
+                    .map(|series| series.0.as_str())
+                    .ok_or_else(|| hlse::Error::new(format!("handle {handle} names no series")))?;
+                let series = &self.series;
+                match method {
+                    2 => {
+                        let (window_ns, quantile): (u64, f64) = hlse::abi::decode(input)?;
+                        ok_reply(&series.quantile(name, Duration::from_nanos(window_ns), quantile))
+                    }
+                    3 => {
+                        let (window_ns,): (u64,) = hlse::abi::decode(input)?;
+                        ok_reply(&series.rate(name, Duration::from_nanos(window_ns)))
+                    }
+                    4 => {
+                        let (window_ns,): (u64,) = hlse::abi::decode(input)?;
+                        ok_reply(&series.sum(name, Duration::from_nanos(window_ns)))
+                    }
+                    5 => {
+                        let (window_ns,): (u64,) = hlse::abi::decode(input)?;
+                        ok_reply(&series.max(name, Duration::from_nanos(window_ns)))
+                    }
+                    6 => {
+                        let (window_ns,): (u64,) = hlse::abi::decode(input)?;
+                        ok_reply(&series.count(name, Duration::from_nanos(window_ns)))
+                    }
+                    _ => unreachable!(),
+                }
             }
-            1 => {
-                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
-                ok_reply(&series.rate(name, Duration::from_nanos(window_ns)))
+            // log(&mut self, level: u32, message: &str)
+            7 => {
+                let (level, message): (u32, &str) = decode_borrowed(input)?;
+                match level {
+                    0 => tracing::error!(target: "hlse::package", "{message}"),
+                    1 => tracing::warn!(target: "hlse::package", "{message}"),
+                    2 => tracing::info!(target: "hlse::package", "{message}"),
+                    _ => tracing::debug!(target: "hlse::package", "{message}"),
+                }
+                ok_reply(&())
             }
-            2 => {
-                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
-                ok_reply(&series.sum(name, Duration::from_nanos(window_ns)))
-            }
-            3 => {
-                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
-                ok_reply(&series.max(name, Duration::from_nanos(window_ns)))
-            }
-            4 => {
-                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
-                ok_reply(&series.count(name, Duration::from_nanos(window_ns)))
-            }
+            // now(&self) -> u64
+            8 => ok_reply(&(self.clock)()),
+            // span_field(&self, span: u64, field: u32) -> Vec<u8>
+            9 => match self.spans.as_deref_mut() {
+                Some(spans) => <dyn Metrics as Interface>::dispatch(spans, method, input),
+                None => ok_reply(&Vec::<u8>::new()),
+            },
+            // stats_snapshot / fetch_stats / fetch_events / events_snapshot
+            10..=13 => match self.observation.as_deref_mut() {
+                Some(observation) => {
+                    <dyn Metrics as Interface>::dispatch(observation, method, input)
+                }
+                None => Err(hlse::Error::new("this host serves no observation tables")),
+            },
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }

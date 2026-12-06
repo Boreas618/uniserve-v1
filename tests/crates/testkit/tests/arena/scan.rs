@@ -310,6 +310,8 @@ impl Slabs {
     }
 }
 
+impl hlse::Checkpointable for Slabs {}
+
 impl Allocator for Slabs {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
         demands

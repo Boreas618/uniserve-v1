@@ -204,6 +204,8 @@ impl TrialJudge {
     }
 }
 
+impl hlse::Checkpointable for TrialJudge {}
+
 impl Controller for TrialJudge {
     fn period(&self) -> Duration {
         PERIOD
@@ -236,7 +238,7 @@ pub fn register(thresholds: Thresholds) {
     if let Err(refusal) = thresholds.check() {
         panic!("the trial controller's thresholds: {refusal}");
     }
-    register::controller("trial", TrialJudge::new(thresholds));
+    register::policy::controller("trial", TrialJudge::new(thresholds));
 }
 
 #[cfg(test)]

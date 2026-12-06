@@ -5,23 +5,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::allocator::Allocator;
 use crate::checkpoint::Checkpoint;
 use crate::context::Context;
-use crate::controller::Controller;
-use crate::handler::Handler;
 use crate::interface::{self, Interface, output, unknown};
-use crate::kernel::{Answer, Kernel, Op, Query};
-use crate::kv::KvPolicy;
+use crate::kernel::{Kernel, Op};
 use crate::mesh::DeviceMesh;
 use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs, Workspace};
-use crate::probe::Probe;
-#[cfg(not(hlse_slice = "device"))]
-use crate::processor::{self, Processing};
-use crate::processor::Processor;
 use crate::request::Request;
 use crate::runner::Runner;
-use crate::schedule::Schedule;
 use crate::tensor::Tensor;
 use crate::tier::Tier;
 use crate::{Error, Result, abi};
@@ -308,19 +299,49 @@ impl<M: Model> Architecture for Typed<M> {
     }
 }
 
-/// Registers the model `M` for checkpoints whose `config.json` states `architecture`.
-pub fn model<M: Model>(architecture: &str) {
-    interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>::new()));
-}
+/// Model and companion processor registrations (`model` family).
+pub mod model {
+    use crate::interface;
+    use crate::model::Model;
+    #[cfg(not(hlse_slice = "device"))]
+    use crate::processor::{self, Processing};
+    use crate::processor::Processor;
 
-/// Registers a storage [`Tier`] implementation under `name` (such as `"mock"` or `"host"`).
-pub fn tier(name: &str, tier: impl Tier + 'static) {
-    interface::register::<dyn Tier>(name, Box::new(tier));
+    use super::{Architecture, Typed};
+
+    /// Registers the model `M` for checkpoints whose `config.json` states `architecture`.
+    pub fn register<M: Model>(architecture: &str) {
+        interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>::new()));
+    }
+
+    /// Registers the model `M` together with its companion request processor `P` for
+    /// checkpoints whose `config.json` states `architecture`.
+    pub fn with_processor<M: Model, P: Processor>(architecture: &str) {
+        register::<M>(architecture);
+        processor::<P>(architecture);
+    }
+
+    /// Registers the request processor `P` for checkpoints whose `config.json` states
+    /// `architecture`.
+    pub fn processor<P: Processor>(architecture: &str) {
+        #[cfg(not(hlse_slice = "device"))]
+        {
+            interface::register::<dyn Processing>(
+                architecture,
+                Box::new(processor::Typed::<P>::new()),
+            );
+        }
+        #[cfg(hlse_slice = "device")]
+        {
+            let _ = architecture;
+        }
+    }
 }
 
 /// Registers `kernel` for the calls of the operator `O` whose key path begins with `path`
-/// (`"prefill"`, `"bf16"`); the empty path covers every call. A lookup prefers the kernel at
-/// the longest matching path.
+/// (`"prefill"`, `"bf16"`); the empty path covers every call (`kernel` family). A lookup prefers
+/// the kernel at the longest matching path, and host-side queries reach [`Kernel::query`] on the
+/// same registration.
 pub fn kernel<O: Op>(path: &str, kernel: impl Kernel<O>) {
     let key = match path {
         "" => O::NAME.to_owned(),
@@ -330,96 +351,100 @@ pub fn kernel<O: Op>(path: &str, kernel: impl Kernel<O>) {
     interface::register::<dyn Kernel<O>>(&key, Box::new(kernel));
 }
 
-/// Registers `answer` to the query `Q` at `path` below `Q::NAME`, as [`kernel`] registers a
-/// kernel: the package that registers an operator's kernels answers what the base asks about
-/// them on the host ([`Query`]). A lookup prefers the answer at the longest matching path.
-pub fn answer<Q: Query>(path: &str, answer: impl Answer<Q>) {
-    let key = match path {
-        "" => Q::NAME.to_owned(),
-        path => format!("{}/{path}", Q::NAME),
-    };
+/// Host-side policy registrations sharing [`Checkpointable`](crate::Checkpointable) soft-state
+/// save/restore (`policy` family: [`Schedule`](crate::schedule::Schedule),
+/// [`Allocator`](crate::allocator::Allocator), [`KvConnector`](crate::kv::KvConnector), and
+/// [`Controller`](crate::controller::Controller)).
+pub mod policy {
+    use crate::allocator::Allocator;
+    use crate::controller::Controller;
+    use crate::interface;
+    use crate::kv::KvConnector;
+    use crate::schedule::Schedule;
 
-    interface::register::<dyn Answer<Q>>(&key, Box::new(answer));
+    use super::host;
+
+    /// Registers the deployment's schedule at `"schedule"`.
+    pub fn schedule(schedule: impl Schedule + 'static) {
+        schedule_at("schedule", schedule);
+    }
+
+    /// Registers `schedule` at `path`: below `"schedule"`, a child path where a schedule mounted
+    /// above it lends decisions on (`interface::mounted`).
+    pub fn schedule_at(path: &str, schedule: impl Schedule + 'static) {
+        host(schedule, |schedule| {
+            interface::register::<dyn Schedule>(path, Box::new(schedule));
+        });
+    }
+
+    /// Registers the deployment's page allocator at `"allocator"`.
+    pub fn allocator(allocator: impl Allocator + 'static) {
+        host(allocator, |allocator| {
+            interface::register::<dyn Allocator>("allocator", Box::new(allocator));
+        });
+    }
+
+    /// Registers the deployment's KV connector at `"kv"`.
+    pub fn kv(connector: impl KvConnector + 'static) {
+        host(connector, |connector| {
+            interface::register::<dyn KvConnector>("kv", Box::new(connector));
+        });
+    }
+
+    /// Registers a controller under `name`. Every registered controller is called at its period.
+    pub fn controller(name: &str, controller: impl Controller + 'static) {
+        host(controller, |controller| {
+            interface::register::<dyn Controller>(name, Box::new(controller));
+        });
+    }
 }
 
-/// Registers the deployment's schedule, at `"schedule"`.
-pub fn schedule(schedule: impl Schedule + 'static) {
-    schedule_at("schedule", schedule);
-}
-
-/// Registers `schedule` at `path`: below `"schedule"`, a child path, where a schedule mounted
-/// above it lends it decisions on (`interface::mounted`). A later registration at the same path
-/// covers it, as at every path.
-pub fn schedule_at(path: &str, schedule: impl Schedule + 'static) {
-    host(schedule, |schedule| {
-        interface::register::<dyn Schedule>(path, Box::new(schedule));
-    });
-}
-
-/// Registers the deployment's runner.
+/// Registers the deployment's step runner (`runner` family).
 pub fn runner(runner: impl Runner + 'static) {
     interface::register::<dyn Runner>("runner", Box::new(runner));
 }
 
-/// Registers a probe under `name`. Probes do not replace one another: every registered probe
-/// is attached.
-pub fn probe(name: &str, probe: impl Probe + 'static) {
-    host(probe, |probe| {
-        interface::register::<dyn Probe>(name, Box::new(probe));
-    });
+/// Registers a storage [`Tier`] implementation under `name` (such as `"mock"` or `"host"`)
+/// (`tier` family).
+pub fn tier(name: &str, tier: impl Tier + 'static) {
+    interface::register::<dyn Tier>(name, Box::new(tier));
 }
 
-/// Registers a controller under `name`. Every registered controller is called at its period.
-pub fn controller(name: &str, controller: impl Controller + 'static) {
-    host(controller, |controller| {
-        interface::register::<dyn Controller>(name, Box::new(controller));
-    });
-}
+/// Wire protocol handlers and observation probes (`protocol` family:
+/// [`Handler`](crate::handler::Handler) and [`Probe`](crate::probe::Probe)).
+pub mod protocol {
+    use crate::handler::Handler;
+    use crate::interface;
+    use crate::probe::Probe;
 
-/// Registers the handler of the API path `path`.
-pub fn handler(path: &str, handler: impl Handler + 'static) {
-    host(handler, |handler| {
-        interface::register::<dyn Handler>(path, Box::new(handler));
-    });
-}
+    use super::host;
 
-/// Registers the processor `P` of the models whose `config.json` states `architecture`.
-pub fn processor<P: Processor>(architecture: &str) {
-    #[cfg(not(hlse_slice = "device"))]
-    {
-        interface::register::<dyn Processing>(architecture, Box::new(processor::Typed::<P>::new()));
+    /// Registers the handler of the API path `path`.
+    pub fn handler(path: &str, handler: impl Handler + 'static) {
+        host(handler, |handler| {
+            interface::register::<dyn Handler>(path, Box::new(handler));
+        });
     }
-    #[cfg(hlse_slice = "device")]
-    {
-        let _ = architecture;
+
+    /// Registers a probe under `name`. Probes do not replace one another: every registered probe
+    /// is attached.
+    pub fn probe(name: &str, probe: impl Probe + 'static) {
+        host(probe, |probe| {
+            interface::register::<dyn Probe>(name, Box::new(probe));
+        });
     }
 }
 
-/// Registers the deployment's KV handoff policy.
-pub fn kv(policy: impl KvPolicy + 'static) {
-    host(policy, |policy| {
-        interface::register::<dyn KvPolicy>("kv", Box::new(policy));
-    });
-}
-
-/// Registers the deployment's allocator, which places every page in the arenas of the host
-/// ([`crate::allocator`]), at the key `allocator`.
-pub fn allocator(allocator: impl Allocator + 'static) {
-    host(allocator, |allocator| {
-        interface::register::<dyn Allocator>("allocator", Box::new(allocator));
-    });
-}
-
-/// Registers `implementation`, a host-side implementation (a [`Schedule`], [`Allocator`],
-/// [`Handler`], [`Processor`], [`Controller`], [`KvPolicy`] or [`Probe`]: code the base calls on
-/// the host, never while a device computes), through `register`.
+/// Registers `implementation`, a host-side implementation (`Schedule`, `Allocator`, `KvConnector`,
+/// `Controller`, `Handler`, `Processor`, or `Probe`: code the base calls on the host, never while
+/// a device computes), through `register`.
 ///
 /// A module's device slice is the module built with `--cfg hlse_slice="device"`: the program
 /// slice of the module whose criterion is its device-side registrations (`Model`, `Kernel`,
-/// `Answer`, `Runner`, `Tier`, and every interface a package declares itself). There the
-/// implementation is constructed as in the module, and so are its effects, but kept without being
-/// registered or dropped, as the module keeps a registration for its instance's lifetime: no code
-/// of it is reachable, and the linker leaves it out. Two modules whose device slices are equal compute
+/// `Runner`, `Tier`, and every interface a package declares itself). There the implementation is
+/// constructed as in the module, and so are its effects, but kept without being registered or
+/// dropped, as the module keeps a registration for its instance's lifetime: no code of it is
+/// reachable, and the linker leaves it out. Two modules whose device slices are equal compute
 /// alike on the devices, which is how the base tells an edit of host code alone
 /// (`proto::reload::Effect::Program`) from one a generation takes.
 #[cfg(hlse_slice = "device")]

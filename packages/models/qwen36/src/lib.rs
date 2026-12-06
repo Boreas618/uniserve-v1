@@ -41,6 +41,5 @@ pub const ARCHITECTURE: &str = "Qwen3_5MoeForConditionalGeneration";
 
 /// Registers the model and its processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    register::model::<Qwen36>(ARCHITECTURE);
-    register::processor::<qwen3_vl::QwenProcessor<Qwen36>>(ARCHITECTURE);
+    register::model::with_processor::<Qwen36, qwen3_vl::QwenProcessor<Qwen36>>(ARCHITECTURE);
 }

@@ -51,9 +51,9 @@ pub trait Interface {
 ///
 /// ```compile_fail,E0624
 /// use hlse::interface::Proxy;
-/// use hlse::objects::ClockObject;
+/// use hlse::objects::Metrics;
 ///
-/// let clock = Proxy::<dyn ClockObject>::new(0);
+/// let metrics = Proxy::<dyn Metrics>::new(0);
 /// ```
 #[derive(Debug)]
 pub struct Proxy<I: ?Sized> {
@@ -82,10 +82,10 @@ impl<I: Interface + ?Sized> Proxy<I> {
     ///
     /// ```no_run
     /// use hlse::interface::Proxy;
-    /// use hlse::objects::ClockObject;
+    /// use hlse::objects::Metrics;
     ///
-    /// let clock = Proxy::<dyn ClockObject>::startup()?;
-    /// let now = clock.now();
+    /// let metrics = Proxy::<dyn Metrics>::startup()?;
+    /// let now = metrics.now();
     /// # Ok::<(), hlse::Error>(())
     /// ```
     ///

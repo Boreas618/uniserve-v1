@@ -2065,6 +2065,8 @@ impl Slabs {
     }
 }
 
+impl hlse::Checkpointable for Slabs {}
+
 impl Allocator for Slabs {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
         self.begin(demands.iter().map(|demand| demand.arena));
@@ -2268,7 +2270,7 @@ impl Slabs {
 
 /// Registers the allocator, keeping a recurrent state's copy every `interval` positions.
 pub fn register(interval: u32) {
-    hlse::register::allocator(Slabs::new(interval));
+    hlse::register::policy::allocator(Slabs::new(interval));
 }
 
 #[cfg(test)]

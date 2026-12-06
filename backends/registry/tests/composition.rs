@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use hlse::decision::Brand;
 use hlse::interface::Stub;
-use hlse::objects::{QueueObject, RequestStoreObject};
+use hlse::objects::Scheduler;
 use hlse::request::{Request, RequestId};
 use hlse::schedule::{Budget as StepBudget, Group, Schedule as _};
 use registry::{Access, Budget, Error, Module, Objects, Registry};
@@ -57,25 +57,7 @@ fn module() -> Module {
 /// generated a token; the requests from 200 to 299 are of the tenant whose isolation key is 7.
 struct Records;
 
-impl RequestStoreObject for Records {
-    fn field(&self, request: u64, field: u32) -> u64 {
-        match field {
-            3 => u64::from(request >= 100),
-            4 => 3,
-            _ => 0,
-        }
-    }
-
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
-        Vec::new()
-    }
-
-    fn extra(&self, request: u64, name: &str) -> Option<String> {
-        (name == "isolation_key" && (200..300).contains(&request)).then(|| "7".into())
-    }
-}
-
-impl QueueObject for Records {
+impl Scheduler for Records {
     fn options(&self) -> Vec<u8> {
         hlse::abi::encode(&hlse::options::Options {
             model: "toy".to_owned(),
@@ -90,8 +72,16 @@ impl QueueObject for Records {
         .expect("options encode")
     }
 
-    fn group_hit(&self, _group: u32, _request: u64) -> u32 {
-        0
+    fn request_field(&self, request: u64, field: u32) -> u64 {
+        match field {
+            3 => u64::from(request >= 100),
+            4 => 3,
+            _ => 0,
+        }
+    }
+
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
+        (name == "isolation_key" && (200..300).contains(&request)).then(|| "7".into())
     }
 }
 
@@ -104,8 +94,7 @@ fn registry() -> Registry {
         std::sync::Arc::new(registry::Discard),
         std::sync::Arc::new(registry::Unreachable),
     );
-    objects.register_service::<dyn QueueObject>(Box::new(Records), Access::Read);
-    objects.register_service::<dyn RequestStoreObject>(Box::new(Records), Access::Read);
+    objects.register_service::<dyn Scheduler>(Box::new(Records), Access::Read);
     Registry::new(None, Some(&module()), objects, BUDGET).expect("the registry loads")
 }
 

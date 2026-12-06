@@ -1077,7 +1077,7 @@ impl StepRunner {
                     page: part.entries(context.positions),
                     extents: part.dims.clone(),
                 };
-                Ok(model.answer::<KeptEntries>(&arguments)?)
+                Ok(model.query::<KeptEntries>(&arguments)?)
             })
             .collect()
     }

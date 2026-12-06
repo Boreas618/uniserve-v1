@@ -152,7 +152,7 @@ impl Model for Toy {
                 unreachable!("writing past must fault at the handle boundary");
             }
             "register_late" => {
-                register::schedule(Fifo);
+                register::policy::schedule(Fifo);
                 unreachable!("registering after main must fault with Sealed");
             }
             // One call of the base's media service, then the forward as usual.
@@ -200,6 +200,8 @@ fn waiting_first<'s>(
     }
     batch
 }
+
+impl hlse::Checkpointable for Fifo {}
 
 impl Schedule for Fifo {
     fn pick<'s>(
@@ -281,6 +283,8 @@ const TRAPS: &str = "registry_deployment.traps";
 /// plus one for each lifecycle event the call lends, and traps when the options state [`TRAPS`].
 struct Stepping;
 
+impl hlse::Checkpointable for Stepping {}
+
 impl Controller for Stepping {
     fn period(&self) -> Duration {
         secs(1)
@@ -298,11 +302,11 @@ impl Controller for Stepping {
 }
 
 fn main() {
-    register::model::<Toy>("ToyForCausalLM");
+    register::model::register::<Toy>("ToyForCausalLM");
     register::kernel::<Double>("", Adding);
     register::kernel::<Double>("fast", Concatenating);
-    register::schedule(Fifo);
-    register::probe("picks", Picks);
-    register::probe("faulty", Faulty);
-    register::controller("stepping", Stepping);
+    register::policy::schedule(Fifo);
+    register::protocol::probe("picks", Picks);
+    register::protocol::probe("faulty", Faulty);
+    register::policy::controller("stepping", Stepping);
 }

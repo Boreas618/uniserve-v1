@@ -79,8 +79,7 @@ pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
 
 /// Registers the model and its request processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    hlse::register::model::<MinimaxH3>(ARCHITECTURE);
-    hlse::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
+    hlse::register::model::with_processor::<MinimaxH3, crate::request::H3Processor>(ARCHITECTURE);
 }
 
 /// The largest resolution the resolution rule admits, in latent cells: with the longest video

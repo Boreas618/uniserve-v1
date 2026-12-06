@@ -35,8 +35,8 @@ pub struct Page {
     pub length: u64,
 }
 
-#[interface(name = "AllocatorHost")]
-pub trait AllocatorHostObject: Send {
+#[interface(name = "Scheduler")]
+pub trait Scheduler: Send {
     /// The pages the base holds in arena `arena`.
     fn held(&self, arena: u32, from: u64) -> Vec<Page>;
 }
@@ -80,8 +80,8 @@ pub const ARG_ENTRY: usize = 24;
 #[derive(Serialize, Deserialize)]
 pub struct Page { pub offset: u64, pub length: u64 }
 
-#[interface(name = "AllocatorHost")]
-pub trait AllocatorHostObject: Send {
+#[interface(name = "Scheduler")]
+pub trait Scheduler: Send {
     /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset.
     fn held(&self, arena: u32, from: u64) -> Vec<Page>;
 }
@@ -137,7 +137,7 @@ fn every_edit_of_the_boundary_changes_the_identity() {
             "fn held(&self, arena: u32, from: u64)",
             "fn held(&self, from: u64, arena: u32)",
         ),
-        (r#"name = "AllocatorHost""#, r#"name = "Allocator""#),
+        (r#"name = "Scheduler""#, r#"name = "Allocator""#),
         // How an import's caller packs its arguments.
         ("(pointer << 32)", "(pointer << 16)"),
     ];

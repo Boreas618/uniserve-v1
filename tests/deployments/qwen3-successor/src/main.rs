@@ -7,5 +7,5 @@ use qwen3::Qwen3;
 use hlse::prelude::*;
 
 fn main() {
-    register::model::<Qwen3>(qwen3::ARCHITECTURE);
+    register::model::register::<Qwen3>(qwen3::ARCHITECTURE);
 }

@@ -10,16 +10,11 @@
 pub use crate::abi::Part;
 use crate::abi::{Argument, DType, Level};
 use crate::boundary::{
-    Acceptance, Arena, Event, Fill, Layout, Media, Page, Properties, Trial,
+    Acceptance, Arena, Event, Fill, Layout, Media as MediaRecord, Page, Properties, Trial,
 };
 use crate::interface::{Interface, Proxy};
 use crate::mesh::{Axis, DeviceMesh, Split};
-use crate::objects::{
-    AllocatorHostObject, CheckpointObject, ClockObject, ConnectionObject, ControllerHostObject,
-    DeviceObject, GraphObject, HandlerHostObject, LogObject, MediaObject, ModuleObject,
-    ObservationObject, QueueObject, RequestStoreObject, RunnerHostObject, SeriesObject,
-    SpanStoreObject, StatsObject, TensorObject, VocabularyObject,
-};
+use crate::objects::{Checkpoint, Device, Io, Media, Metrics, Module, Runner, Scheduler, Tensor};
 use crate::{Error, Result};
 
 #[cfg(target_arch = "wasm32")]
@@ -407,18 +402,18 @@ pub fn register(interface: &str, key: &str, entry: usize, dispatch: crate::abi::
 
 /// A file of the checkpoint, such as `config.json`.
 pub fn checkpoint_file(checkpoint: u32, name: &str) -> Result<Vec<u8>> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).file(name)
+    Proxy::<dyn Checkpoint>::new(checkpoint).file(name)
 }
 
 /// The token identifier whose text is exactly `token` in the checkpoint tokenizer's vocabulary,
-/// if any: a call of the `Vocabulary` service the base lends a request processor.
+/// if any: a call of the `Checkpoint` service the base lends a request processor.
 pub fn vocabulary_token_id(token: &str) -> Option<u32> {
-    service::<dyn VocabularyObject>().token_id(token)
+    service::<dyn Checkpoint>().token_id(token)
 }
 
 /// Encodes `text` through the checkpoint's tokenizer without adding special tokens.
 pub fn vocabulary_encode(text: &str) -> Result<Vec<u32>> {
-    service::<dyn VocabularyObject>().encode(text)
+    service::<dyn Checkpoint>().encode(text)
 }
 
 /// The parts of the checkpoint's tensors that `parts` names, concatenated along their first axis
@@ -430,7 +425,7 @@ pub fn checkpoint_select(
     layout: Layout,
 ) -> Result<u32> {
     let shape = extents(shape);
-    Proxy::<dyn CheckpointObject>::new(checkpoint).select(
+    Proxy::<dyn Checkpoint>::new(checkpoint).select(
         parts,
         &shape,
         crate::abi::dtype_code(dtype),
@@ -440,12 +435,12 @@ pub fn checkpoint_select(
 
 /// Whether the checkpoint stores a tensor named `name`.
 pub fn checkpoint_holds(checkpoint: u32, name: &str) -> Result<bool> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).holds(name)
+    Proxy::<dyn Checkpoint>::new(checkpoint).holds(name)
 }
 
 /// This rank's place in the model's block `block`.
 pub fn checkpoint_mesh(checkpoint: u32, block: &str) -> Result<DeviceMesh> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).mesh(block)
+    Proxy::<dyn Checkpoint>::new(checkpoint).mesh(block)
 }
 
 /// The tensor `name` of the checkpoint, whole or sharded along `axis` by `split`, in element type
@@ -457,7 +452,7 @@ pub fn checkpoint_tensor(
     dtype: DType,
     layout: Layout,
 ) -> Result<u32> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).tensor(
+    Proxy::<dyn Checkpoint>::new(checkpoint).tensor(
         name,
         axis,
         split,
@@ -468,49 +463,49 @@ pub fn checkpoint_tensor(
 
 /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
 pub fn checkpoint_format(checkpoint: u32) -> String {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).format()
+    Proxy::<dyn Checkpoint>::new(checkpoint).format()
 }
 
 /// The deployment's configured speculative draft token count (`0` when disabled).
 pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).drafts()
+    Proxy::<dyn Checkpoint>::new(checkpoint).drafts()
 }
 
 /// How the deployment's verifications accept drafts (`speculative_config`).
 pub fn checkpoint_acceptance(checkpoint: u32) -> Acceptance {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).acceptance()
+    Proxy::<dyn Checkpoint>::new(checkpoint).acceptance()
 }
 
 /// How the deployment renders and parses chat requests (`chat_config`), as a processor's
 /// checkpoint states it.
 pub fn checkpoint_chat(checkpoint: u32) -> Result<crate::processor::ChatOptions> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).chat()
+    Proxy::<dyn Checkpoint>::new(checkpoint).chat()
 }
 
 /// The properties of the rank's GPU (`compute::properties`).
 pub fn properties() -> Result<Properties> {
-    Proxy::<dyn DeviceObject>::startup()?.properties()
+    Proxy::<dyn Device>::startup()?.properties()
 }
 
 /// Whether the forward loads modules on a device (`compute::loads_modules`).
 pub fn loads_modules() -> Result<bool> {
-    Proxy::<dyn DeviceObject>::startup()?.loads_modules()
+    Proxy::<dyn Device>::startup()?.loads_modules()
 }
 
 /// The handles of field `name` of layer `layer` of the overwritten context whose present half
 /// is `present` (`context::Field`), and its page and span.
 pub fn context_field(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>, Vec<u64>)> {
-    Proxy::<dyn TensorObject>::new(present).context_field(layer as u64, name)
+    Proxy::<dyn Tensor>::new(present).context_field(layer as u64, name)
 }
 
 /// The handles of field `name` of layer `layer` of the appended context whose present half is
 /// `present` (`context::Pages`), and its page and span.
 pub fn context_pages(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>, Vec<u64>)> {
-    Proxy::<dyn TensorObject>::new(present).context_pages(layer as u64, name)
+    Proxy::<dyn Tensor>::new(present).context_pages(layer as u64, name)
 }
 
 /// Declares routed block `block` and returns the experts its slots hold, in slot order
-/// ([`DeviceObject::routed`]): `experts` experts, `top` taken by each token, each `intermediate`
+/// ([`Device::routed`]): `experts` experts, `top` taken by each token, each `intermediate`
 /// columns wide on this rank, routing token rows `hidden` elements wide (the width an expert
 /// exchange moves, which need not be the width of the model's forward output).
 pub fn routed(
@@ -523,7 +518,7 @@ pub fn routed(
     let count = |value: usize| {
         u32::try_from(value).map_err(|_| Error::new(format!("{block}: {value} is no 32-bit count")))
     };
-    Proxy::<dyn DeviceObject>::startup()?.routed(
+    Proxy::<dyn Device>::startup()?.routed(
         block,
         count(experts)?,
         count(top)?,
@@ -534,12 +529,12 @@ pub fn routed(
 
 /// The handle of the step's `[1]` u32 live row count, 0 where every row holds a token.
 pub fn live_rows() -> Result<u32> {
-    Proxy::<dyn DeviceObject>::startup()?.live_rows()
+    Proxy::<dyn Device>::startup()?.live_rows()
 }
 
 /// The handle of routed block `block`'s expert load counters the step lends, 0 for none.
 pub fn expert_load(block: &str) -> Result<u32> {
-    Proxy::<dyn DeviceObject>::startup()?.expert_load(block)
+    Proxy::<dyn Device>::startup()?.expert_load(block)
 }
 
 /// The handles of `axis`'s symmetric buffer `name` (unicast, multicast, peers, local), reserved
@@ -557,7 +552,7 @@ pub fn symmetric(
             .map_err(|_| Error::new(format!("symmetric buffer `{name}`: {value} bytes overflow")))
     };
     let (width, bits) = fill.code();
-    Proxy::<dyn DeviceObject>::startup()?.symmetric(
+    Proxy::<dyn Device>::startup()?.symmetric(
         axis.code(),
         name,
         count(bytes)?,
@@ -570,28 +565,28 @@ pub fn symmetric(
 /// The ranks `axis`'s symmetric buffers span, without reserving any; `None` when the axis has no
 /// symmetric buffers.
 pub fn symmetric_ranks(axis: Axis) -> Result<Option<u64>> {
-    Proxy::<dyn DeviceObject>::startup()?.symmetric_ranks(axis.code())
+    Proxy::<dyn Device>::startup()?.symmetric_ranks(axis.code())
 }
 
 /// The handles of the step's sampling record, in its field order, `None` where the step lends
 /// none (`sampling::lent`).
 pub fn sampling() -> Result<Option<Vec<u32>>> {
-    Proxy::<dyn DeviceObject>::startup()?.sampling()
+    Proxy::<dyn Device>::startup()?.sampling()
 }
 
 /// Declares the history of `width` token ids before each row, `fill` before a sequence's start,
-/// and returns the handle of the step's ([`DeviceObject::token_history`]).
+/// and returns the handle of the step's ([`Device::token_history`]).
 pub fn token_history(width: usize, fill: usize) -> Result<u32> {
     let count = |value: usize| {
         u32::try_from(value)
             .map_err(|_| Error::new(format!("token history: {value} is no 32-bit count")))
     };
-    Proxy::<dyn DeviceObject>::startup()?.token_history(count(width)?, count(fill)?)
+    Proxy::<dyn Device>::startup()?.token_history(count(width)?, count(fill)?)
 }
 
 /// Starts [`all_to_all`] beside the forward, returning a work handle for [`wait`].
 pub fn start_all_to_all(axis: Axis, send: u32, receive: u32) -> Result<u32> {
-    Proxy::<dyn TensorObject>::new(receive).start_all_to_all_into(axis.code(), send)
+    Proxy::<dyn Tensor>::new(receive).start_all_to_all_into(axis.code(), send)
 }
 
 /// Starts delivering rows `first..first + count` of this rank's `own` rows along `axis`.
@@ -601,7 +596,7 @@ pub fn start_gather_rows(
     own: usize,
     (first, count): (usize, usize),
 ) -> Result<u32> {
-    Proxy::<dyn TensorObject>::new(gathered).start_gather_rows(
+    Proxy::<dyn Tensor>::new(gathered).start_gather_rows(
         axis.code(),
         own as u64,
         first as u64,
@@ -610,24 +605,24 @@ pub fn start_gather_rows(
 }
 
 /// Dispatches `hidden`'s rows and their routes along `axis`, returning the handles of the rows
-/// received: rows, ids, weights, live count and sums ([`TensorObject::dispatch`]).
+/// received: rows, ids, weights, live count and sums ([`Tensor::dispatch`]).
 pub fn dispatch(axis: Axis, hidden: u32, ids: u32, weights: u32) -> Result<Vec<u32>> {
-    Proxy::<dyn TensorObject>::new(hidden).dispatch(axis.code(), ids, weights)
+    Proxy::<dyn Tensor>::new(hidden).dispatch(axis.code(), ids, weights)
 }
 
 /// Combines into `out` the sums the ranks of `axis` wrote into `sums`.
 pub fn combine(axis: Axis, sums: u32, out: u32) -> Result<()> {
-    Proxy::<dyn TensorObject>::new(out).combine_into(axis.code(), sums)
+    Proxy::<dyn Tensor>::new(out).combine_into(axis.code(), sums)
 }
 
 /// Orders the forward after the work `work` started along `axis`.
 pub fn wait(axis: Axis, work: u32) -> Result<()> {
-    Proxy::<dyn DeviceObject>::startup()?.wait(axis.code(), work)
+    Proxy::<dyn Device>::startup()?.wait(axis.code(), work)
 }
 
 /// The extents of `tensor`'s axes.
 pub fn tensor_shape(tensor: u32) -> Vec<usize> {
-    match Proxy::<dyn TensorObject>::new(tensor).shape() {
+    match Proxy::<dyn Tensor>::new(tensor).shape() {
         Ok(shape) => shape.into_iter().map(|extent| extent as usize).collect(),
         Err(error) => panic!("tensor_shape({tensor}): {error}"),
     }
@@ -635,7 +630,7 @@ pub fn tensor_shape(tensor: u32) -> Vec<usize> {
 
 /// The element type of `tensor`.
 pub fn tensor_dtype(tensor: u32) -> DType {
-    match Proxy::<dyn TensorObject>::new(tensor).dtype() {
+    match Proxy::<dyn Tensor>::new(tensor).dtype() {
         Ok(code) => crate::abi::dtype_of(code).unwrap_or(DType::U8),
         Err(error) => panic!("tensor_dtype({tensor}): {error}"),
     }
@@ -649,7 +644,7 @@ fn extents(shape: &[usize]) -> Vec<u64> {
 /// A tensor of the step's workspace.
 pub fn tensor_temporary(shape: &[usize], dtype: DType) -> u32 {
     let shape = extents(shape);
-    match service::<dyn DeviceObject>().tensor_temporary(&shape, crate::abi::dtype_code(dtype)) {
+    match service::<dyn Device>().tensor_temporary(&shape, crate::abi::dtype_code(dtype)) {
         Ok(handle) => handle,
         Err(error) => panic!("tensor_temporary: {error}"),
     }
@@ -658,7 +653,7 @@ pub fn tensor_temporary(shape: &[usize], dtype: DType) -> u32 {
 /// A tensor that lives as long as the model.
 pub fn tensor_new(shape: &[usize], dtype: DType) -> u32 {
     let shape = extents(shape);
-    match service::<dyn DeviceObject>().tensor_new(&shape, crate::abi::dtype_code(dtype)) {
+    match service::<dyn Device>().tensor_new(&shape, crate::abi::dtype_code(dtype)) {
         Ok(handle) => handle,
         Err(error) => panic!("tensor_new: {error}"),
     }
@@ -667,35 +662,35 @@ pub fn tensor_new(shape: &[usize], dtype: DType) -> u32 {
 /// A tensor on the host of `shape` and `dtype` holding `bytes`.
 pub fn tensor_host(bytes: &[u8], shape: &[usize], dtype: DType) -> Result<u32> {
     let shape = extents(shape);
-    Proxy::<dyn DeviceObject>::startup()?.tensor_host(&shape, crate::abi::dtype_code(dtype), bytes)
+    Proxy::<dyn Device>::startup()?.tensor_host(&shape, crate::abi::dtype_code(dtype), bytes)
 }
 
 /// A tensor on the host F32 of each of `shapes`, holding in turn the normal draws of one
 /// generator seeded with `seed`, which the base draws natively (`noise`).
 pub fn tensor_normal(shapes: &[&[usize]], seed: u64) -> Result<Vec<u32>> {
     let shapes: Vec<Vec<u64>> = shapes.iter().map(|shape| extents(shape)).collect();
-    Proxy::<dyn DeviceObject>::startup()?.tensor_normal(&shapes, seed)
+    Proxy::<dyn Device>::startup()?.tensor_normal(&shapes, seed)
 }
 
 /// Ends the package's hold of the tensor `id`.
 pub fn tensor_release(id: u32) {
-    Proxy::<dyn TensorObject>::new(id).release();
+    Proxy::<dyn Tensor>::new(id).release();
 }
 
 /// `tensor` viewed with the extents `shape`.
 pub fn tensor_reshape(tensor: u32, shape: &[usize]) -> Result<u32> {
     let shape = extents(shape);
-    Proxy::<dyn TensorObject>::new(tensor).reshape(&shape)
+    Proxy::<dyn Tensor>::new(tensor).reshape(&shape)
 }
 
 /// `len` entries of `tensor` along `axis` from `start`, viewed in place.
 pub fn tensor_narrow(tensor: u32, axis: usize, start: usize, len: usize) -> Result<u32> {
-    Proxy::<dyn TensorObject>::new(tensor).narrow(axis as u32, start as u64, len as u64)
+    Proxy::<dyn Tensor>::new(tensor).narrow(axis as u32, start as u64, len as u64)
 }
 
 /// The element strides along each axis of `tensor`.
 pub fn tensor_strides(tensor: u32) -> Vec<usize> {
-    match Proxy::<dyn TensorObject>::new(tensor).strides() {
+    match Proxy::<dyn Tensor>::new(tensor).strides() {
         Ok(strides) => strides.into_iter().map(|stride| stride as usize).collect(),
         Err(error) => panic!("tensor_strides({tensor}): {error}"),
     }
@@ -703,7 +698,7 @@ pub fn tensor_strides(tensor: u32) -> Vec<usize> {
 
 /// The element offset into underlying storage where `tensor` begins.
 pub fn tensor_offset(tensor: u32) -> usize {
-    match Proxy::<dyn TensorObject>::new(tensor).offset() {
+    match Proxy::<dyn Tensor>::new(tensor).offset() {
         Ok(offset) => offset as usize,
         Err(error) => panic!("tensor_offset({tensor}): {error}"),
     }
@@ -711,29 +706,29 @@ pub fn tensor_offset(tensor: u32) -> usize {
 
 /// `tensor` with axes `first` and `second` swapped, as a derived view.
 pub fn tensor_transpose(tensor: u32, first: usize, second: usize) -> Result<u32> {
-    Proxy::<dyn TensorObject>::new(tensor).transpose(first as u32, second as u32)
+    Proxy::<dyn Tensor>::new(tensor).transpose(first as u32, second as u32)
 }
 
 /// `tensor` with its axes reordered to `dims`, as a derived view.
 pub fn tensor_permute(tensor: u32, dims: &[usize]) -> Result<u32> {
     let dims: Vec<u32> = dims.iter().map(|&axis| axis as u32).collect();
-    Proxy::<dyn TensorObject>::new(tensor).permute(&dims)
+    Proxy::<dyn Tensor>::new(tensor).permute(&dims)
 }
 
 /// `tensor` broadcast to `shape` (stride 0 on expanded axes), as a derived view.
 pub fn tensor_broadcast_as(tensor: u32, shape: &[usize]) -> Result<u32> {
     let shape = extents(shape);
-    Proxy::<dyn TensorObject>::new(tensor).broadcast_as(&shape)
+    Proxy::<dyn Tensor>::new(tensor).broadcast_as(&shape)
 }
 
 /// `tensor`'s bytes reinterpreted as `dtype`, as a derived view.
 pub fn tensor_view_as(tensor: u32, dtype: DType) -> Result<u32> {
-    Proxy::<dyn TensorObject>::new(tensor).view_as(crate::abi::dtype_code(dtype))
+    Proxy::<dyn Tensor>::new(tensor).view_as(crate::abi::dtype_code(dtype))
 }
 
 /// Raw little-endian bytes of a host-resident tensor.
 pub fn tensor_read_bytes(tensor: u32) -> Result<Vec<u8>> {
-    Proxy::<dyn TensorObject>::new(tensor).read_bytes()
+    Proxy::<dyn Tensor>::new(tensor).read_bytes()
 }
 
 /// Calls the operator at `key`.
@@ -755,86 +750,86 @@ pub fn call(key: &str, typed: usize, entries: &[u8], count: usize) -> Result<()>
 
 /// Compiles the encoded `(Source, constants)` message for the rank's device.
 pub fn module(message: &[u8]) -> Result<u32> {
-    Proxy::<dyn DeviceObject>::startup()?.compile_module(message)
+    Proxy::<dyn Device>::startup()?.compile_module(message)
 }
 
 /// Launches `module` over `grid` with `arguments`.
 pub fn launch(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()> {
-    Proxy::<dyn ModuleObject>::new(module).launch(grid, arguments)
+    Proxy::<dyn Module>::new(module).launch(grid, arguments)
 }
 
 /// Starts `module` over `grid` with `arguments` beside the forward; the value names it to
 /// [`finish`].
 pub fn start(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32> {
-    Proxy::<dyn ModuleObject>::new(module).start(grid, arguments)
+    Proxy::<dyn Module>::new(module).start(grid, arguments)
 }
 
 /// The bytes of device workspace a launch of `module` over `arguments` takes, which its plan
 /// entry states.
 pub fn plan(module: u32, arguments: &[Argument]) -> Result<u64> {
-    Proxy::<dyn ModuleObject>::new(module).plan(arguments)
+    Proxy::<dyn Module>::new(module).plan(arguments)
 }
 
 /// Orders the forward after the launch [`start`] returned `started` for.
 pub fn finish(started: u32) -> Result<()> {
-    Proxy::<dyn DeviceObject>::startup()?.finish(started)
+    Proxy::<dyn Device>::startup()?.finish(started)
 }
 
 /// Launches `module` over `grid` with `arguments` as a collective of the ranks of `axis`.
 pub fn launch_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()> {
-    Proxy::<dyn ModuleObject>::new(module).launch_along(axis.code(), grid, arguments)
+    Proxy::<dyn Module>::new(module).launch_along(axis.code(), grid, arguments)
 }
 
 /// Starts `module` over `grid` with `arguments` beside the forward as a collective of the ranks
 /// of `axis`; the value names it to [`finish`].
 pub fn start_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32> {
-    Proxy::<dyn ModuleObject>::new(module).start_along(axis.code(), grid, arguments)
+    Proxy::<dyn Module>::new(module).start_along(axis.code(), grid, arguments)
 }
 
 /// Copies `from` into `to`.
 pub fn copy(to: u32, from: u32) -> Result<()> {
-    Proxy::<dyn TensorObject>::new(to).copy_from(from)
+    Proxy::<dyn Tensor>::new(to).copy_from(from)
 }
 
 /// Sums `tensor` over the ranks of `axis`, in place.
 pub fn all_reduce(axis: Axis, tensor: u32) -> Result<()> {
-    Proxy::<dyn TensorObject>::new(tensor).all_reduce(axis.code())
+    Proxy::<dyn Tensor>::new(tensor).all_reduce(axis.code())
 }
 
 /// Gathers the `send` of every rank of `axis` into `receive`, in rank order.
 pub fn all_gather(axis: Axis, send: u32, receive: u32) -> Result<()> {
-    Proxy::<dyn TensorObject>::new(receive).all_gather_into(axis.code(), send)
+    Proxy::<dyn Tensor>::new(receive).all_gather_into(axis.code(), send)
 }
 
 /// Exchanges the equal blocks of `send` with every rank of `axis` into `receive`.
 pub fn all_to_all(axis: Axis, send: u32, receive: u32) -> Result<()> {
-    Proxy::<dyn TensorObject>::new(receive).all_to_all_into(axis.code(), send)
+    Proxy::<dyn Tensor>::new(receive).all_to_all_into(axis.code(), send)
 }
 
 /// Rank `root`'s `tensor` on every rank of `axis`.
 pub fn broadcast(axis: Axis, tensor: u32, root: usize) -> Result<u32> {
     let root = u32::try_from(root).map_err(|_| Error::new(format!("no rank {root}")))?;
-    Proxy::<dyn TensorObject>::new(tensor).broadcast(axis.code(), root)
+    Proxy::<dyn Tensor>::new(tensor).broadcast(axis.code(), root)
 }
 
 /// Runs the encoded call `message` on the batch `batch`, now.
 pub fn execute(message: &[u8], batch: u32) -> Result<()> {
-    Proxy::<dyn RunnerHostObject>::startup()?.execute(message, batch)
+    Proxy::<dyn Runner>::startup()?.execute(message, batch)
 }
 
 /// Runs the function at the encoded bucket `message` once on every rank and records it as a graph.
 pub fn capture(message: &[u8]) -> Result<u32> {
-    Proxy::<dyn RunnerHostObject>::startup()?.capture(message)
+    Proxy::<dyn Runner>::startup()?.capture(message)
 }
 
 /// The encoded runner sizing options of this deployment (`crate::runner::RunnerOptions`).
 pub fn runner_options() -> Vec<u8> {
-    service::<dyn RunnerHostObject>().options()
+    service::<dyn Runner>().options()
 }
 
 /// Replays `graph` on the batch `batch`.
 pub fn replay(graph: u32, batch: u32) -> Result<()> {
-    Proxy::<dyn GraphObject>::new(graph).replay(batch)
+    Proxy::<dyn Runner>::new(graph).replay(batch)
 }
 
 /// The fields of a request record a package reads, by their index at the boundary.
@@ -856,103 +851,103 @@ pub(crate) enum RequestField {
 
 /// The field `field` of the request record of `request`.
 pub(crate) fn request_field(request: u64, field: RequestField) -> u64 {
-    service::<dyn RequestStoreObject>().field(request, field as u32)
+    service::<dyn Scheduler>().request_field(request, field as u32)
 }
 
 /// The output `name` of the request's last step.
 pub fn request_output(request: u64, name: &str) -> Vec<f32> {
-    service::<dyn RequestStoreObject>().output(request, name)
+    service::<dyn Scheduler>().request_output(request, name)
 }
 
 /// The extra field `name` the handler stored with the request.
 pub fn request_extra(request: u64, name: &str) -> Option<String> {
-    service::<dyn RequestStoreObject>().extra(request, name)
+    service::<dyn Scheduler>().request_extra(request, name)
 }
 
 /// The record of the media request `request`; `None` for a token request.
-pub fn request_media(request: u64) -> Option<Media> {
-    service::<dyn RequestStoreObject>().media(request)
+pub fn request_media(request: u64) -> Option<MediaRecord> {
+    service::<dyn Scheduler>().request_media(request)
 }
 
 /// Every arena of the host, by its number ([`crate::allocator::arenas`]).
 pub fn allocator_arenas() -> Vec<Arena> {
-    service::<dyn AllocatorHostObject>().arenas()
+    service::<dyn Scheduler>().arenas()
 }
 
 /// The next batch of the pages the base holds in arena `arena`, from byte `from` on
 /// ([`crate::allocator::held`]).
 pub fn allocator_held(arena: u32, from: u64) -> Vec<Page> {
-    service::<dyn AllocatorHostObject>().held(arena, from)
+    service::<dyn Scheduler>().held(arena, from)
 }
 
 /// What the base serves a video model with, as JSON; empty for any other model.
 pub fn capabilities() -> Vec<u8> {
-    service::<dyn HandlerHostObject>().capabilities()
+    service::<dyn Checkpoint>().capabilities()
 }
 
 /// The checkpoint's `generation_config.json` bytes, or empty when absent.
 pub fn generation_config() -> Vec<u8> {
-    service::<dyn HandlerHostObject>().generation_config()
+    service::<dyn Checkpoint>().generation_config()
 }
 
 /// The base's clock now: nanoseconds since the UNIX epoch.
 pub fn now() -> u64 {
-    service::<dyn ClockObject>().now()
+    service::<dyn Metrics>().now()
 }
 
 /// The names a request may name the served model by, the served model name first.
 pub fn models() -> Vec<String> {
-    service::<dyn HandlerHostObject>().models()
+    service::<dyn Checkpoint>().models()
 }
 
 /// The encoded options that serve.
 pub fn queue_options() -> Vec<u8> {
-    service::<dyn QueueObject>().options()
+    service::<dyn Scheduler>().options()
 }
 
 /// How many of the positions `request` reads next `group` already holds.
 pub fn group_hit(group: u32, request: u64) -> u32 {
-    service::<dyn QueueObject>().group_hit(group, request)
+    service::<dyn Scheduler>().group_hit(group, request)
 }
 
 /// The handle of the time series named `name`.
 pub fn series(name: &str) -> u32 {
-    service::<dyn StatsObject>().series(name)
+    service::<dyn Metrics>().series(name)
 }
 
 /// The `quantile` of the values `series` recorded in its last `window_ns` nanoseconds.
 pub fn series_quantile(series: u32, window_ns: u64, quantile: f64) -> f64 {
-    Proxy::<dyn SeriesObject>::new(series).quantile(window_ns, quantile)
+    Proxy::<dyn Metrics>::new(series).quantile(window_ns, quantile)
 }
 
 /// The increase per second of the counter `series` over its last `window_ns` nanoseconds.
 pub fn series_rate(series: u32, window_ns: u64) -> f64 {
-    Proxy::<dyn SeriesObject>::new(series).rate(window_ns)
+    Proxy::<dyn Metrics>::new(series).rate(window_ns)
 }
 
 /// The sum of values recorded by `series` over its last `window_ns` nanoseconds.
 pub fn series_sum(series: u32, window_ns: u64) -> f64 {
-    Proxy::<dyn SeriesObject>::new(series).sum(window_ns)
+    Proxy::<dyn Metrics>::new(series).sum(window_ns)
 }
 
 /// The largest value recorded by `series` over its last `window_ns` nanoseconds (`NaN` if empty).
 pub fn series_max(series: u32, window_ns: u64) -> f64 {
-    Proxy::<dyn SeriesObject>::new(series).max(window_ns)
+    Proxy::<dyn Metrics>::new(series).max(window_ns)
 }
 
 /// The number of observations recorded by `series` over its last `window_ns` nanoseconds.
 pub fn series_count(series: u32, window_ns: u64) -> u64 {
-    Proxy::<dyn SeriesObject>::new(series).count(window_ns)
+    Proxy::<dyn Metrics>::new(series).count(window_ns)
 }
 
 /// The active update trial, as exposed by the base to controllers (`controller::trial()`).
 pub fn controller_trial() -> Option<Trial> {
-    service::<dyn ControllerHostObject>().trial()
+    service::<dyn Scheduler>().trial()
 }
 
 /// The lifecycle events the base lends to the controller's call (`controller::events()`).
 pub fn controller_events() -> Vec<Event> {
-    service::<dyn ControllerHostObject>().events()
+    service::<dyn Scheduler>().events()
 }
 
 /// The three kinds of metric a package writes.
@@ -968,13 +963,13 @@ pub(crate) enum MetricKind {
 pub(crate) fn metric(kind: MetricKind, name: &str, labels: &[(&str, &str)], value: f64) {
     let mut stack = [0u8; 256];
     if let Ok(message) = postcard::to_slice(&(name, labels), &mut stack) {
-        service::<dyn StatsObject>().metric(kind as u32, message, value);
+        service::<dyn Metrics>().metric(kind as u32, message, value);
         return;
     }
     let Ok(message) = crate::abi::encode(&(name, labels)) else {
         return;
     };
-    service::<dyn StatsObject>().metric(kind as u32, &message, value);
+    service::<dyn Metrics>().metric(kind as u32, &message, value);
 }
 
 /// The fields of a span a probe reads, by their index at the boundary.
@@ -1001,32 +996,32 @@ pub(crate) enum SpanField {
 
 /// The bytes of the field `field` of the span `span`.
 pub(crate) fn span_field(span: u64, field: SpanField) -> Vec<u8> {
-    service::<dyn SpanStoreObject>().field(span, field as u32)
+    service::<dyn Metrics>().span_field(span, field as u32)
 }
 
 /// Emits a log record to the host at `level`.
 pub fn log(level: Level, message: &str) {
-    service::<dyn LogObject>().log(level as u32, message);
+    service::<dyn Metrics>().log(level as u32, message);
 }
 
 /// Opens an outbound connection via the daemon's `Connections` OS backend.
 pub fn connect(address: &str) -> Result<u32> {
-    Proxy::<dyn ConnectionObject>::startup()?.connect(address)
+    Proxy::<dyn Io>::startup()?.connect(address)
 }
 
 /// Writes outbound wire bytes to the connection handle `connection`.
 pub fn connection_write(connection: u32, bytes: &[u8]) -> Result<()> {
-    Proxy::<dyn ConnectionObject>::new(connection).write(bytes)
+    Proxy::<dyn Io>::new(connection).write(bytes)
 }
 
 /// Reads up to `max_bytes` inbound wire bytes from the connection handle `connection`.
 pub fn connection_read(connection: u32, max_bytes: u32) -> Result<Vec<u8>> {
-    Proxy::<dyn ConnectionObject>::new(connection).read(max_bytes)
+    Proxy::<dyn Io>::new(connection).read(max_bytes)
 }
 
 /// Closes the connection handle `connection`.
 pub fn connection_close(connection: u32) -> Result<()> {
-    Proxy::<dyn ConnectionObject>::new(connection).close()
+    Proxy::<dyn Io>::new(connection).close()
 }
 
 /// Listens on `address` (`<host>:<port>`) for inbound connections, on the leader daemon's node
@@ -1035,7 +1030,7 @@ pub fn connection_close(connection: u32) -> Result<()> {
 /// an epoch's engines do while one succeeds the other; the listener closes once no engine holds
 /// it.
 pub fn listen(address: &str) -> Result<u32> {
-    Proxy::<dyn ConnectionObject>::startup()?.listen(address)
+    Proxy::<dyn Io>::startup()?.listen(address)
 }
 
 /// Takes one connection waiting on the listener handle `listener`, without waiting: a
@@ -1043,49 +1038,49 @@ pub fn listen(address: &str) -> Result<u32> {
 /// error states the listener no longer serves (released, or lost to the daemon's exec), which a
 /// package answers by listening again.
 pub fn listener_accept(listener: u32) -> Result<Option<u32>> {
-    Proxy::<dyn ConnectionObject>::new(listener).accept()
+    Proxy::<dyn Io>::new(listener).accept()
 }
 
 /// Releases the listener handle `listener`.
 pub fn listener_close(listener: u32) -> Result<()> {
-    Proxy::<dyn ConnectionObject>::new(listener).close()
+    Proxy::<dyn Io>::new(listener).close()
 }
 
 /// Reads a JSON snapshot of the series the deployment exports at `/metrics`, in the schema of
 /// the daemon's `stats` observation table.
 pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
-    Proxy::<dyn ObservationObject>::startup()?.stats_snapshot(names)
+    Proxy::<dyn Metrics>::startup()?.stats_snapshot(names)
 }
 
 /// Fetches the next rows of the cursor `cursor` over the daemon's `stats` observation table, as
 /// a JSON array, empty once it read every row; its first fetch declares it over the metrics
 /// `names` (every metric when empty).
 pub fn fetch_stats(cursor: u32, names: &[String]) -> Result<Vec<u8>> {
-    Proxy::<dyn ObservationObject>::startup()?.fetch_stats(cursor, names)
+    Proxy::<dyn Metrics>::startup()?.fetch_stats(cursor, names)
 }
 
 /// Fetches the next rows of the cursor `cursor` over the daemon's `events` observation table, as
 /// a JSON array, empty once it read every row; its first fetch declares it over the event `kinds`
 /// (every kind when empty).
 pub fn fetch_events(cursor: u32, kinds: &[String]) -> Result<Vec<u8>> {
-    Proxy::<dyn ObservationObject>::startup()?.fetch_events(cursor, kinds)
+    Proxy::<dyn Metrics>::startup()?.fetch_events(cursor, kinds)
 }
 
 /// Reads a JSON snapshot of the daemon's `events` observation table: the rows the request being
 /// handled may read, and while a subscription's handler responds
 /// ([`Action::Subscribe`](crate::request::Action::Subscribe)) the batch of events it responds to.
 pub fn observation_events(kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>> {
-    Proxy::<dyn ObservationObject>::startup()?.events_snapshot(kinds, after_id, limit)
+    Proxy::<dyn Metrics>::startup()?.events_snapshot(kinds, after_id, limit)
 }
 
 /// Decodes an image container into `(width, height, rgb24)`.
 pub fn media_decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    Proxy::<dyn MediaObject>::startup()?.decode_image(bytes)
+    Proxy::<dyn Media>::startup()?.decode_image(bytes)
 }
 
 /// Probes an `"image"`, `"video"`, or `"audio"` container into JSON metadata bytes.
 pub fn media_probe(kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.probe(kind, bytes)
+    Proxy::<dyn Media>::startup()?.probe(kind, bytes)
 }
 
 /// Resizes an RGB24 image with LANCZOS and crops `(left, top, width, height)`.
@@ -1095,7 +1090,7 @@ pub fn media_resize_image(
     resized: (u32, u32),
     crop: (u32, u32, u32, u32),
 ) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.resize_image(rgb, src, resized, crop)
+    Proxy::<dyn Media>::startup()?.resize_image(rgb, src, resized, crop)
 }
 
 /// Decodes a video container to RGB24 frames.
@@ -1107,14 +1102,7 @@ pub fn media_decode_video(
     start_frame: u32,
     frames: u32,
 ) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.decode_video(
-        bytes,
-        fps,
-        width,
-        height,
-        start_frame,
-        frames,
-    )
+    Proxy::<dyn Media>::startup()?.decode_video(bytes, fps, width, height, start_frame, frames)
 }
 
 /// Decodes an audio container to planar F32 stereo at `target_rate` Hz.
@@ -1126,7 +1114,7 @@ pub fn media_decode_audio(
     source_samples: u64,
     samples: u64,
 ) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.decode_audio(
+    Proxy::<dyn Media>::startup()?.decode_audio(
         bytes,
         native_rate,
         target_rate,
@@ -1144,12 +1132,12 @@ pub fn media_encode_video(
     frames: u32,
     fps: u32,
 ) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.encode_video(rgb, width, height, frames, fps)
+    Proxy::<dyn Media>::startup()?.encode_video(rgb, width, height, frames, fps)
 }
 
 /// Encodes interleaved stereo S16LE PCM into an AAC MP4 track.
 pub fn media_encode_audio(pcm: &[u8], sample_rate: u32) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.encode_audio(pcm, sample_rate)
+    Proxy::<dyn Media>::startup()?.encode_audio(pcm, sample_rate)
 }
 
 /// Muxes encoded H.264 video units and an AAC audio track into one MP4 container.
@@ -1159,12 +1147,12 @@ pub fn media_mux_mp4(
     frame_rate: u32,
     audio_rate: u32,
 ) -> Result<Vec<u8>> {
-    Proxy::<dyn MediaObject>::startup()?.mux_mp4(units, audio, frame_rate, audio_rate)
+    Proxy::<dyn Media>::startup()?.mux_mp4(units, audio, frame_rate, audio_rate)
 }
 
 /// The declared fields of the content-keyed context whose present half is `present`.
 pub fn context_content(present: u32) -> Result<Vec<(String, u32)>> {
-    Proxy::<dyn TensorObject>::new(present).context_content()
+    Proxy::<dyn Tensor>::new(present).context_content()
 }
 
 #[cfg(test)]

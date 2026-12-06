@@ -61,5 +61,5 @@ impl Probe for Agreement {
 
 /// Attaches the judge.
 pub fn register() {
-    register::probe("agreement", Agreement);
+    register::protocol::probe("agreement", Agreement);
 }

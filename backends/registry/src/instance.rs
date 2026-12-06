@@ -192,7 +192,7 @@ impl Module {
 
     /// The digest of the module's device slice: the module built with only its device-side
     /// registrations (every interface but the host-side `Schedule`, `Handler`, `Processor`,
-    /// `Controller`, `KvPolicy` and `Probe`), whose code is all the code that can run while a
+    /// `Controller`, `KvConnector` and `Probe`), whose code is all the code that can run while a
     /// device computes or a graph is captured. Two modules of the same slice compute alike on the
     /// devices whatever their host code does; the empty digest is the slice of a module that
     /// registers nothing device-side, and of no module. `None` for a module compiled from bytes

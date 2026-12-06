@@ -32,9 +32,9 @@ pub use videos::{Capabilities, Videos};
 
 /// Registers every endpoint at its path.
 pub fn register() {
-    hlse::register::handler("/v1/chat/completions", ChatCompletions);
-    hlse::register::handler("/v1/completions", Completions);
-    hlse::register::handler("/v1/models", Models);
-    hlse::register::handler("/v1/videos", Videos);
-    hlse::register::handler("/v1/capabilities", Capabilities);
+    hlse::register::protocol::handler("/v1/chat/completions", ChatCompletions);
+    hlse::register::protocol::handler("/v1/completions", Completions);
+    hlse::register::protocol::handler("/v1/models", Models);
+    hlse::register::protocol::handler("/v1/videos", Videos);
+    hlse::register::protocol::handler("/v1/capabilities", Capabilities);
 }

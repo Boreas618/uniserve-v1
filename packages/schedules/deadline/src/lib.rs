@@ -84,6 +84,8 @@ impl Deadline {
     }
 }
 
+impl hlse::Checkpointable for Deadline {}
+
 impl Schedule for Deadline {
     fn pick<'s>(
         &mut self,
@@ -141,7 +143,7 @@ impl Schedule for Deadline {
 /// Registers the schedule at `"schedule"`, holding a request of each priority of `deadlines` to
 /// its deadline: the most time from its arrival to its first token.
 pub fn register(deadlines: impl IntoIterator<Item = (i32, Duration)>) {
-    register::schedule(Deadline::new(deadlines));
+    register::policy::schedule(Deadline::new(deadlines));
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ pub use crate::compute::{self, Grid, Source, collective, launch, module};
 pub use crate::context::{Context, Slice};
 pub use crate::controller::Controller;
 pub use crate::kernel::{Kernel, Op, call};
-pub use crate::kv::KvPolicy;
+pub use crate::kv::KvConnector;
 pub use crate::mesh::{Axis, DeviceMesh, Parallel, Split};
 pub use crate::model::{
     Batch, Block, Contexts, Decoding, Forward, Model, Outputs, Partition, Workspace,
@@ -20,4 +20,4 @@ pub use crate::stats::stats;
 pub use crate::tensor::{DType, Tensor};
 pub use crate::tier::{Key, Tier};
 pub use crate::time::{Duration, Instant, secs};
-pub use crate::{Contexts, Error, Result, counter, gauge, histogram};
+pub use crate::{Checkpointable, Contexts, Error, Result, counter, gauge, histogram};

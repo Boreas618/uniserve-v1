@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use hlse::interface::Interface;
-use hlse::objects::{RequestStoreObject, SpanStoreObject};
+use hlse::objects::{Metrics, Scheduler};
 use hlse::probe::{Function, Span};
 use hlse_core::Access;
 
@@ -329,19 +329,18 @@ impl Observer {
     }
 
     /// The object table of a probe's instance: the services every host lends, reading the
-    /// deployment's `series`, dialing through `egress` and writing its metrics to this observer,
-    /// with the span closing
-    /// and its requests (`SpanStore`, `RequestStore`).
+    /// deployment's `series`, dialing through `egress`, writing its metrics to this observer, and
+    /// attaching the closing span (`Metrics`) and its request records (`Scheduler`).
     fn objects(&self, series: Arc<dyn Series>, egress: Arc<dyn crate::Egress>) -> Objects {
         let mut objects = Objects::new(series, Arc::new(self.clone()), egress);
-        objects.register_service::<dyn SpanStoreObject>(Box::new(self.clone()), Access::Read);
-        objects.register_service::<dyn RequestStoreObject>(Box::new(self.clone()), Access::Read);
+        objects.set_spans(Box::new(self.clone()));
+        objects.register_service::<dyn Scheduler>(Box::new(self.clone()), Access::Read);
         objects
     }
 }
 
-impl SpanStoreObject for Observer {
-    fn field(&self, span: u64, field: u32) -> Vec<u8> {
+impl Metrics for Observer {
+    fn span_field(&self, span: u64, field: u32) -> Vec<u8> {
         let guard = self.lock();
         let Some(closed) = guard.closed(span) else {
             return Vec::new();
@@ -372,8 +371,8 @@ impl SpanStoreObject for Observer {
     }
 }
 
-impl RequestStoreObject for Observer {
-    fn field(&self, request: u64, field: u32) -> u64 {
+impl Scheduler for Observer {
+    fn request_field(&self, request: u64, field: u32) -> u64 {
         let guard = self.lock();
         let record = guard.closing.as_deref().and_then(|closing| {
             closing
@@ -388,14 +387,6 @@ impl RequestStoreObject for Observer {
                 .find(|record| record.id == request)
         });
         record.map_or(0, |record| record.field(field))
-    }
-
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
-        Vec::new()
-    }
-
-    fn extra(&self, _request: u64, _name: &str) -> Option<String> {
-        None
     }
 }
 

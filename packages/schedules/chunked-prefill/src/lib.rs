@@ -24,6 +24,8 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 /// Decodes first, prefill in chunks of `chunked_prefill_size` in what they leave.
 pub struct ChunkedPrefill;
 
+impl hlse::Checkpointable for ChunkedPrefill {}
+
 impl Schedule for ChunkedPrefill {
     fn pick<'s>(
         &mut self,
@@ -67,7 +69,7 @@ impl Schedule for ChunkedPrefill {
 
 /// Registers the schedule.
 pub fn register() {
-    register::schedule(ChunkedPrefill);
+    register::policy::schedule(ChunkedPrefill);
 }
 
 #[cfg(test)]

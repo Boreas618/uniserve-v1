@@ -29,6 +29,8 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 /// Each waiting request to the group with the largest hit.
 pub struct CacheAware;
 
+impl hlse::Checkpointable for CacheAware {}
+
 impl Schedule for CacheAware {
     fn pick<'s>(
         &mut self,
@@ -98,7 +100,7 @@ impl Schedule for CacheAware {
 
 /// Registers the schedule.
 pub fn register() {
-    register::schedule(CacheAware);
+    register::policy::schedule(CacheAware);
 }
 
 #[cfg(test)]

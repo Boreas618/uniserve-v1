@@ -212,6 +212,8 @@ fn paid(budget: &Budget, certain: u32, survivals: &[f64]) -> Option<u32> {
         .map(|(drafts, _)| drafts as u32)
 }
 
+impl hlse::Checkpointable for Speculation {}
+
 impl Schedule for Speculation {
     fn pick<'s>(
         &mut self,
@@ -347,7 +349,7 @@ impl Schedule for Speculation {
 
 /// Registers the schedule that verifies a draft whose survival probability is at least `keep`.
 pub fn register(keep: f64) {
-    register::schedule(Speculation::new(keep));
+    register::policy::schedule(Speculation::new(keep));
 }
 
 #[cfg(test)]

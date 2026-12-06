@@ -24,7 +24,7 @@ pub struct SqlQuery;
 
 /// Registers the `/admin/query` SQL handler.
 pub fn register() {
-    hlse::register::handler("/admin/query", SqlQuery);
+    hlse::register::protocol::handler("/admin/query", SqlQuery);
 }
 
 fn error_response(status: u16, code: &str, message: impl Into<String>) -> http::Response {

@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::memory::client::StorageClient;
 
 /// One temporary switch-time host part mapped and CUDA-registered outside `KvCacheMemory`'s lock,
-/// ready for microsecond installation into [`HostTier`].
+/// ready for microsecond installation into [`HostCache`].
 pub(crate) struct MappedTemporaryHost {
     pub(crate) class: u8,
     pub(crate) name: String,
@@ -30,7 +30,7 @@ pub(crate) struct MappedTemporaryHost {
 
 /// The rank's parts of the classes' host regions, by region name, and the stream their copies
 /// run on.
-pub(crate) struct HostTier {
+pub(crate) struct HostCache {
     /// Each region's part, by the region's name: the process's mapping, which other ranks of the
     /// process of the same index share.
     parts: BTreeMap<String, Arc<HostPart>>,
@@ -46,7 +46,7 @@ pub(crate) struct HostTier {
     stream: Stream,
 }
 
-impl HostTier {
+impl HostCache {
     /// Takes part `part` (the rank's index in its worker group) of each host region of `regions`
     /// (by class: the region's name and the bytes of one unit of the rank's part, `None` for a
     /// class with no host copy) from the process's mappings `mapped`, which map a part at the
@@ -102,7 +102,7 @@ impl HostTier {
 
     /// Maps and CUDA-registers temporary switch-time host parts `entries` (`(class, region_name,
     /// part_bytes, region_number, active_units)` each) for `part` on `device` WITHOUT requiring
-    /// `&mut HostTier`, so callers never hold `KvCacheMemory`'s mutex across Storage Server RPCs
+    /// `&mut HostCache`, so callers never hold `KvCacheMemory`'s mutex across Storage Server RPCs
     /// or `cuMemHostRegister`. When `active_units` is `Some(u)`, only `[0, u)` (page-aligned) is
     /// registered upfront, growing incrementally on subsequent switch reclaims.
     pub(crate) fn map_temporary(

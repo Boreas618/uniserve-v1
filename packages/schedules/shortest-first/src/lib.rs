@@ -24,6 +24,8 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 /// Shortest pending first.
 pub struct ShortestFirst;
 
+impl hlse::Checkpointable for ShortestFirst {}
+
 impl Schedule for ShortestFirst {
     fn pick<'s>(
         &mut self,
@@ -75,7 +77,7 @@ impl Schedule for ShortestFirst {
 
 /// Registers the schedule.
 pub fn register() {
-    register::schedule(ShortestFirst);
+    register::policy::schedule(ShortestFirst);
 }
 
 #[cfg(test)]

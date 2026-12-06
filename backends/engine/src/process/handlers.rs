@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use hlse::handler::{Output, Response};
-use hlse::objects::{HandlerHostObject, MediaObject, ObservationObject};
+use hlse::objects::{Checkpoint, Media, Metrics};
 use hlse::request::{Action, Request};
 use proto::request::wire;
 use registry::{Access, Budget, Error as RegistryError, Module, Registry};
@@ -33,8 +33,7 @@ const INTERFACE: &str = "Handler";
 const ACCEPT: u32 = 0;
 const RESPOND: u32 = 1;
 
-/// Shared metadata served to wasm `Handler` packages via `HandlerHostObject` and
-/// `ObservationObject`.
+/// Shared metadata served to wasm `Handler` packages via `Checkpoint` and `Metrics`.
 #[derive(Clone, Default)]
 pub struct HandlerContext {
     pub models: Vec<String>,
@@ -43,7 +42,7 @@ pub struct HandlerContext {
     pub events_json: Vec<u8>,
     pub generation_config: Vec<u8>,
     /// Reads the next rows of a cursor over one of the observation store's tables
-    /// (`ObservationObject::fetch_stats`, `ObservationObject::fetch_events`): given the table,
+    /// (`Metrics::fetch_stats`, `Metrics::fetch_events`): given the table,
     /// the cursor's number and the metrics or event kinds its first fetch declares it over, a
     /// JSON array of rows, empty once the cursor read every row, or why they could not be read.
     /// `None` for a request that reads no table.
@@ -73,7 +72,7 @@ struct SharedContext {
     context: Arc<ArcSwap<HandlerContext>>,
 }
 
-impl HandlerHostObject for SharedContext {
+impl Checkpoint for SharedContext {
     fn models(&self) -> Vec<String> {
         self.context.load().models.clone()
     }
@@ -105,7 +104,7 @@ impl SharedContext {
 }
 
 /// The cursor number the engine reads the exported series through for
-/// [`ObservationObject::stats_snapshot`], beyond those a handler numbers its own cursors with.
+/// [`Metrics::stats_snapshot`], beyond those a handler numbers its own cursors with.
 const METRICS_CURSOR: u32 = u32::MAX;
 
 impl SharedContext {
@@ -139,7 +138,7 @@ impl SharedContext {
     }
 }
 
-impl ObservationObject for SharedContext {
+impl Metrics for SharedContext {
     fn stats_snapshot(&self, names: &[String]) -> hlse::Result<Vec<u8>> {
         let exported = self.exported()?;
         if exported.is_empty() {
@@ -995,9 +994,9 @@ impl HandlerHost {
             context: Arc::clone(&shared),
         };
         let mut objects = crate::stats::objects();
-        objects.register_service::<dyn HandlerHostObject>(Box::new(host_obj.clone()), Access::Read);
-        objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
-        objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+        objects.register_service::<dyn Checkpoint>(Box::new(host_obj.clone()), Access::Read);
+        objects.set_observation(Box::new(host_obj));
+        objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
         let registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
         Ok(Self {
             registry,

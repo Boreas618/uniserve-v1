@@ -498,6 +498,8 @@ fn stated(count: u32) -> Option<u64> {
     (count > 0).then_some(u64::from(count))
 }
 
+impl hlse::Checkpointable for Worker {}
+
 impl Controller for Worker {
     fn period(&self) -> Duration {
         Duration::from_secs((self.settings.lease_ttl.as_secs() / 3).max(1))

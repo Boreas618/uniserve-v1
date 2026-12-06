@@ -173,12 +173,12 @@ pub struct Vacancy {
     pub slots: u64,
 }
 
-/// Where every page lies. A deployment registers one ([`crate::register::allocator`]) at the key
-/// `allocator`; the built-in packages register `slab` there.
+/// Where every page lies. A deployment registers one ([`crate::register::policy::allocator`]) at
+/// the key `allocator`; the built-in packages register `slab` there.
 ///
 /// The base calls the methods by their declaration order ([`crate::abi::allocator`]).
 #[interface]
-pub trait Allocator {
+pub trait Allocator: crate::Checkpointable {
     /// Every step: the offset of each page of `demands` in its arena, in order; `None` where it
     /// finds no room, or leaves an optional page out.
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>>;
@@ -306,6 +306,8 @@ mod tests {
         deallocated: Vec<Page>,
         fixed: Vec<(Page, bool)>,
     }
+
+    impl crate::Checkpointable for Echo {}
 
     impl Allocator for Echo {
         fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {

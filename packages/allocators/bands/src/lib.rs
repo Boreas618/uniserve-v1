@@ -302,6 +302,8 @@ impl Bands {
     }
 }
 
+impl hlse::Checkpointable for Bands {}
+
 impl Allocator for Bands {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
         demands
@@ -339,7 +341,7 @@ impl Allocator for Bands {
 
 /// Registers the allocator.
 pub fn register() {
-    hlse::register::allocator(Bands::new());
+    hlse::register::policy::allocator(Bands::new());
 }
 
 #[cfg(test)]

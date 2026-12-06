@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use hlse::controller::{Event, TargetLost, Trial};
-use hlse::objects::ControllerHostObject;
+use hlse::objects::Scheduler;
 use hlse::options::Options;
 use hlse::time::Duration;
 use registry::{Access, Budget, Module, Objects, Registry};
@@ -107,7 +107,7 @@ impl SharedState {
     }
 }
 
-impl ControllerHostObject for SharedState {
+impl Scheduler for SharedState {
     fn trial(&self) -> Option<Trial> {
         self.ctx.load().trial.clone()
     }
@@ -231,7 +231,7 @@ pub(super) fn objects(shared: &SharedState) -> Objects {
         Arc::new(crate::stats::Written),
         crate::stats::egress(),
     );
-    objects.register_service::<dyn ControllerHostObject>(Box::new(shared.clone()), Access::Read);
+    objects.register_service::<dyn Scheduler>(Box::new(shared.clone()), Access::Read);
     objects
 }
 

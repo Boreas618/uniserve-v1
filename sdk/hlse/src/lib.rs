@@ -12,7 +12,7 @@
 //!   [`kernel`];
 //! - the standard interfaces: [`tier::Tier`], [`model::Model`], [`handler::Handler`],
 //!   [`schedule::Schedule`], [`runner::Runner`], [`controller::Controller`], [`probe::Probe`],
-//!   [`kv::KvPolicy`], and [`progress::Accept`];
+//!   [`kv::KvConnector`], and [`progress::Accept`];
 //! - the placement of pages in the arenas of a host: [`allocator::Allocator`];
 //! - the calls a package makes to the base: [`checkpoint`], [`compute`], [`stats`], [`tensor`],
 //!   and [`mesh`];
@@ -119,6 +119,26 @@ pub use error::{Error, Result};
 /// Decisions the base lends a package: [`decision::Candidates`] in, [`decision::Pick`]s out.
 pub use hlse_core::decision;
 pub use hlse_macros::{Contexts, interface};
+
+/// Soft-state persistence across live replacements and restarts, shared by the policy interfaces
+/// ([`schedule::Schedule`], [`allocator::Allocator`], [`kv::KvConnector`],
+/// [`controller::Controller`]).
+///
+/// A policy holds no request's authoritative state, only soft state that improves its decisions
+/// (statistics, cached orderings, pacing cursors). The base calls [`Checkpointable::save`] on the
+/// serving implementation when an update replaces it and passes the bytes to the replacement's
+/// [`Checkpointable::restore`].
+pub trait Checkpointable {
+    /// Serializes the policy's soft state for the replacement implementation.
+    fn save(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Restores soft state produced by [`Checkpointable::save`].
+    fn restore(&mut self, state: Vec<u8>) {
+        let _ = state;
+    }
+}
 
 mod boundary {
     //! Serializable domain value types exchanged across the base/package boundary and

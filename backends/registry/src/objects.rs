@@ -2,56 +2,17 @@
 //!
 //! Every base call a package makes (`hlse::objects::*`) crosses the single `hlse::object`
 //! import with `(handle, interface, method, input)`. [`Objects`] verifies the handle in the
-//! calling instance's own `hlse_core::Handles` table (`NoHandle`, `Expired`,
-//! `WrongInterface`, `ReadOnly`, `Aliased`) before dispatching to the native implementation
-//! registered for that handle or interface.
+//! calling instance's own `hlse_core::Handles` table (`NoHandle`, `Expired`, `WrongInterface`,
+//! `ReadOnly`, `Aliased`) before dispatching to the native [`HostObject`] registered for that
+//! handle or interface.
 
 use std::any::Any;
 
 use hlse::abi::Argument;
 use hlse::interface::Interface;
-use hlse::objects::{ClockObject, LogObject, ModuleObject, TensorObject};
+use hlse::objects::{Metrics, Module, Tensor};
 use hlse::{Error as PackageError, Result as PackageResult};
 use hlse_core::{Access, Extent, Fault, Handle, Handles, Term};
-
-/// A native implementation of one `#[interface]` trait stored directly in `Handles`.
-pub trait NativeObject: Send + 'static {
-    /// The interface name (`Interface::NAME`).
-    fn interface(&self) -> &'static str;
-
-    /// The access right required on the receiver handle for `method` (`Interface::ACCESS`).
-    fn access(&self, method: u32) -> Access;
-
-    /// Dispatches `method` on `input` after handle checks have passed.
-    fn dispatch(&mut self, method: u32, input: &[u8]) -> PackageResult<Vec<u8>>;
-}
-
-/// Adapts any `Box<dyn I>` where `I: Interface` into a [`NativeObject`].
-pub struct RegisteredObject<I: Interface + ?Sized + Send + 'static>(Box<I>);
-
-impl<I: Interface + ?Sized + Send + 'static> RegisteredObject<I> {
-    /// Wraps `implementation` for registration in [`Objects`].
-    pub fn new(implementation: Box<I>) -> Self {
-        Self(implementation)
-    }
-}
-
-impl<I: Interface + ?Sized + Send + 'static> NativeObject for RegisteredObject<I> {
-    fn interface(&self) -> &'static str {
-        I::NAME
-    }
-
-    fn access(&self, method: u32) -> Access {
-        I::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Write)
-    }
-
-    fn dispatch(&mut self, method: u32, input: &[u8]) -> PackageResult<Vec<u8>> {
-        I::dispatch(&mut *self.0, method, input)
-    }
-}
 
 /// The identity of an object a handle names, apart from the name (Zircon's kernel object id, the
 /// `koid` of `zx_info_handle_basic_t`): every handle that names the object, in the table of any
@@ -62,13 +23,11 @@ impl<I: Interface + ?Sized + Send + 'static> NativeObject for RegisteredObject<I
 /// the same identity.
 pub type Koid = usize;
 
-/// One entry held in an instance's [`Handles`] table: a standalone [`NativeObject`], an opaque
-/// typed payload served by an [`InterfaceBackend`], or a service of the [`Objects`].
+/// One entry held in an instance's [`Handles`] table: an opaque typed payload served by a
+/// [`HostObject`], a startup service index into [`Objects`], or a temporarily reborrowed slot.
 pub enum ObjectEntry {
-    /// A standalone native `#[interface]` object (e.g. `Queue`, `RequestStore`, `Log`, `Clock`).
-    Object(Box<dyn NativeObject>),
-    /// A handle-table payload managed by a registered [`InterfaceBackend`] (e.g. `Tensor`,
-    /// `Module`, `Graph`, `Checkpoint`, `Series`).
+    /// A handle-table payload managed by a registered [`HostObject`] (for example `Tensor`,
+    /// `Module`, `Runner` graph, `Checkpoint`, `Metrics` series, `Io` connection).
     Payload(Box<dyn Any + Send>),
     /// The service of the [`Objects`] at this index ([`Objects::register_service`],
     /// [`Objects::register_backend_service`]), which the base lent the instance when it started.
@@ -83,7 +42,7 @@ impl ObjectEntry {
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
         match self {
             Self::Payload(payload) => payload.downcast_ref::<T>(),
-            Self::Object(_) | Self::Service(_) | Self::Reborrowed => None,
+            Self::Service(_) | Self::Reborrowed => None,
         }
     }
 
@@ -91,7 +50,7 @@ impl ObjectEntry {
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         match self {
             Self::Payload(payload) => payload.downcast_mut::<T>(),
-            Self::Object(_) | Self::Service(_) | Self::Reborrowed => None,
+            Self::Service(_) | Self::Reborrowed => None,
         }
     }
 
@@ -99,18 +58,17 @@ impl ObjectEntry {
     pub fn into_payload<T: 'static>(self) -> Option<T> {
         match self {
             Self::Payload(payload) => payload.downcast::<T>().ok().map(|boxed| *boxed),
-            Self::Object(_) | Self::Service(_) | Self::Reborrowed => None,
+            Self::Service(_) | Self::Reborrowed => None,
         }
     }
 
-    /// The identity of the object the entry holds: the address of its boxed object or payload,
-    /// which moves with the box when the object is lent on, given back or given to another
-    /// instance, and which no other live allocation has. `None` for a service, an entry whose
-    /// object is lent on, and an object of no bytes, whose box has no address of its own.
+    /// The identity of the object the entry holds: the address of its boxed payload, which moves
+    /// with the box when the object is lent on, given back, or transferred to another instance,
+    /// and which no other live allocation shares. `None` for a service, a reborrowed slot, or a
+    /// zero-sized payload.
     pub fn koid(&self) -> Option<Koid> {
         match self {
             Self::Payload(payload) => address(&**payload),
-            Self::Object(object) => address(&**object),
             Self::Service(_) | Self::Reborrowed => None,
         }
     }
@@ -128,17 +86,18 @@ pub fn koid(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<Koid> {
     handles.check(handle, interface, Access::Read).ok()?.koid()
 }
 
-/// Grouped per-interface handle borrows verified by `hlse_core::Handles::borrow` before an
-/// [`InterfaceBackend::call`] runs.
+/// Grouped per-interface handle borrows verified by `hlse_core::Handles::borrow` before a
+/// [`HostObject::call`] runs.
 pub type HandleBorrows = Vec<(&'static str, Vec<(Handle, Access)>)>;
 
-/// A native backend serving a handle-backed base-object interface (e.g. `"Tensor"`, `"Module"`,
-/// `"Device"`, `"Checkpoint"`, `"Graph"`, `"Series"`, `"RunnerHost"`).
-pub trait InterfaceBackend: Send + 'static {
+/// Single native host-object trait serving all nine `hlse::objects` Host APIs, whether as a
+/// handle-backed backend or as a standalone `Box<dyn Interface>` service via the blanket
+/// implementation below.
+pub trait HostObject: Send + 'static {
     /// The interface name (`Interface::NAME`).
     fn interface(&self) -> &'static str;
 
-    /// Receiver access right for `method` (`Interface::ACCESS`).
+    /// Receiver access right required for `method` (`Interface::ACCESS`).
     fn access(&self, method: u32) -> Access;
 
     /// Additional handle borrows that `hlse_core::Handles::borrow` must verify before
@@ -153,7 +112,7 @@ pub trait InterfaceBackend: Send + 'static {
         Ok(Vec::new())
     }
 
-    /// Whether the backend's calls do work on the calling instance's behalf, so the wall-clock
+    /// Whether this object's calls do work on the calling instance's behalf, so the wall-clock
     /// time each takes is charged to the deadline of the base's call into the instance, as a
     /// charged service's is ([`Objects::register_charged_service`]).
     fn charged(&self) -> bool {
@@ -175,7 +134,7 @@ pub trait InterfaceBackend: Send + 'static {
     /// Hot backends (`Tensor`, `Module`, `Device`) override this to decode `input` once, verify
     /// all referenced handles directly against `handles` without heap-allocating [`HandleBorrows`],
     /// and execute in a single pass. The default preserves the two-step `extra_borrows` + `call`
-    /// contract for all other backends.
+    /// contract for all other host objects.
     fn dispatch(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -191,157 +150,167 @@ pub trait InterfaceBackend: Send + 'static {
     }
 }
 
-/// Profiler and paired update shadow-comparison hooks for `hlse::call`.
+impl<I: Interface + ?Sized + Send + 'static> HostObject for Box<I> {
+    fn interface(&self) -> &'static str {
+        I::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        I::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> PackageResult<Vec<u8>> {
+        I::dispatch(&mut **self, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
+        Ok(I::dispatch(&mut **self, method, input))
+    }
+}
+
+/// Pure performance-tracing hooks for `hlse::call` kernel dispatches.
 ///
 /// Every operator call resolves solely through registered wasm `Kernel` implementations
 /// (`hlse-builtins` or deployment modules); the base never executes operators directly.
-pub trait OperatorBackend: Send + 'static {
+pub trait Tracer: Send + 'static {
     /// Marks the start of a registered module kernel call at `key` (`path`).
     fn begin_call(&mut self, _key: &str, _path: &str) -> std::result::Result<(), String> {
         Ok(())
     }
 
-    /// Marks the end of a registered module kernel call at `key` (`path`), whose comparison's
-    /// shadow outputs take `shadow` bytes ([`OperatorBackend::shadow_bytes`]).
-    fn end_call(
-        &mut self,
-        _key: &str,
-        _path: &str,
-        _shadow: u64,
-    ) -> std::result::Result<(), String> {
+    /// Marks the end of a registered module kernel call at `key` (`path`).
+    fn end_call(&mut self, _key: &str, _path: &str) -> std::result::Result<(), String> {
         Ok(())
     }
-
-    /// Whether the calls made now are recorded with what their comparison's shadow outputs take:
-    /// the registry then states each module kernel call's written tensors
-    /// ([`OperatorBackend::shadow_bytes`]) before it launches.
-    fn records(&mut self) -> bool {
-        false
-    }
-
-    /// The bytes a comparison of the call at `key` over `arguments`, which writes the tensors at
-    /// `written`, carves for their shadow outputs, which a profile records to size the
-    /// comparison's region.
-    fn shadow_bytes(
-        &mut self,
-        _handles: &Handles<ObjectEntry>,
-        _key: &str,
-        _arguments: &[Argument],
-        _written: &[u32],
-    ) -> u64 {
-        0
-    }
-
-    /// Whether calls at `key` run paired shadow comparison during an update.
-    fn compares(&mut self, _key: &str) -> bool {
-        false
-    }
-
-    /// Binds shadow outputs in place of `written`, every tensor the call at `key` over
-    /// `arguments` may write, before the candidate side runs, or keeps the parts of them the
-    /// call's arguments name; `clobbered`, those among them the call overwrites as scratch, are
-    /// no part of its result and are not compared.
-    fn lend(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        (_key, _arguments): (&str, &[Argument]),
-        (_written, _clobbered): (&[u32], &[u32]),
-    ) -> std::result::Result<(), String> {
-        Err("this host does not compare updates".to_owned())
-    }
-
-    /// Restores the real tensors at `written` after the candidate side finishes.
-    fn restore(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        _written: &[u32],
-    ) -> std::result::Result<(), String> {
-        Err("this host does not compare updates".to_owned())
-    }
-
-    /// Runs the reference side for `key` and compares against the candidate shadow outputs.
-    fn compare(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        _key: &str,
-        _arguments: &[Argument],
-        _written: &[u32],
-    ) -> std::result::Result<(), String> {
-        Err("this host does not compare updates".to_owned())
-    }
-
-    /// Whether the reference of a compared call at `key` is the call's own kernel launched again
-    /// over the real tensors under the kept generation ([`OperatorBackend::keep`]): the compared
-    /// generation keeps the model and replaces the modules its kernels compile. Otherwise the
-    /// reference is the replaced model's kernel, which [`OperatorBackend::compare`] runs.
-    fn reruns(&mut self, _key: &str) -> bool {
-        false
-    }
-
-    /// Makes the launches from now on compute under the kept generation (`true`), or under the
-    /// compared generation again (`false`): what a reference the instance runs again is
-    /// launched within.
-    fn keep(&mut self, _kept: bool) -> std::result::Result<(), String> {
-        Err("this host does not compare updates".to_owned())
-    }
-
-    /// Ends the compared call at `key` whose reference the instance ran again
-    /// ([`OperatorBackend::reruns`]): `sides` are what its candidate and its reference returned.
-    /// A candidate that failed is recorded as the diagnostic forward's refusal, and one that ran is
-    /// compared with what the reference wrote at `written`.
-    fn rerun(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        _key: &str,
-        _written: &[u32],
-        _sides: (
-            std::result::Result<(), String>,
-            std::result::Result<(), String>,
-        ),
-    ) -> std::result::Result<(), String> {
-        Err("this host does not compare updates".to_owned())
-    }
-
-    /// Runs the reference side for `key` after its candidate failed with `reason` (its lend, its
-    /// launch or the restore of the tensors lent to it), and records the failure as the paired
-    /// forward's refusal: the forward goes on with the reference's tensors, so it makes the same
-    /// launches on every rank and the update is refused once it ended.
-    fn refuse(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        _key: &str,
-        _arguments: &[Argument],
-        _reason: &str,
-    ) -> std::result::Result<(), String> {
-        Err("this host does not compare updates".to_owned())
-    }
 }
 
-/// The base's clock ([`crate::clock`]), which every host lends.
-struct BaseClock;
+/// Isolated offline operator-level comparison hooks used only by `Sanitizer` / diagnostic
+/// forwards, stripped out of the general [`Tracer`] hot path.
+pub mod sanitizer {
+    use super::{Argument, Handles, ObjectEntry};
 
-impl ClockObject for BaseClock {
-    fn now(&self) -> u64 {
-        crate::clock::now()
-    }
-}
+    /// Offline operator-level comparison hook for diagnostic forwards and region sizing.
+    pub trait CompareHook: Send + 'static {
+        /// Whether calls made now are recorded with their comparison output sizing.
+        fn records(&mut self) -> bool {
+            false
+        }
 
-/// The log every host lends: a package's records go to the process's log under the target
-/// `hlse::package`, at the level the package stated (`hlse::abi::Level`).
-struct PackageLog;
+        /// Bytes a comparison of the call at `key` over `arguments` writing `written` carves
+        /// from the comparison region.
+        fn shadow_bytes(
+            &mut self,
+            _handles: &Handles<ObjectEntry>,
+            _key: &str,
+            _arguments: &[Argument],
+            _written: &[u32],
+        ) -> u64 {
+            0
+        }
 
-impl LogObject for PackageLog {
-    fn log(&mut self, level: u32, message: &str) {
-        match level {
-            0 => tracing::error!(target: "hlse::package", "{message}"),
-            1 => tracing::warn!(target: "hlse::package", "{message}"),
-            2 => tracing::info!(target: "hlse::package", "{message}"),
-            _ => tracing::debug!(target: "hlse::package", "{message}"),
+        /// Records the end of a profiled call with its comparison sizing `shadow`.
+        fn end_recorded(
+            &mut self,
+            _key: &str,
+            _path: &str,
+            _shadow: u64,
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        /// Whether calls at `key` run offline operator-level comparison during diagnostics.
+        fn compares(&mut self, _key: &str) -> bool {
+            false
+        }
+
+        /// Binds comparison shadow outputs in place of `written` before the candidate kernel runs;
+        /// `clobbered` tensors are scratch and are not compared.
+        fn lend(
+            &mut self,
+            _handles: &mut Handles<ObjectEntry>,
+            (_key, _arguments): (&str, &[Argument]),
+            (_written, _clobbered): (&[u32], &[u32]),
+        ) -> std::result::Result<(), String> {
+            Err("this host does not compare updates".to_owned())
+        }
+
+        /// Restores the real tensors at `written` after the candidate kernel finishes.
+        fn restore(
+            &mut self,
+            _handles: &mut Handles<ObjectEntry>,
+            _written: &[u32],
+        ) -> std::result::Result<(), String> {
+            Err("this host does not compare updates".to_owned())
+        }
+
+        /// Runs the reference kernel for `key` and compares against the candidate outputs.
+        fn compare(
+            &mut self,
+            _handles: &mut Handles<ObjectEntry>,
+            _key: &str,
+            _arguments: &[Argument],
+            _written: &[u32],
+        ) -> std::result::Result<(), String> {
+            Err("this host does not compare updates".to_owned())
+        }
+
+        /// Whether the reference of a compared call at `key` is the call's own kernel launched
+        /// again under the kept generation ([`Self::keep`]).
+        fn reruns(&mut self, _key: &str) -> bool {
+            false
+        }
+
+        /// Switches subsequent module launches between the kept generation (`true`) and the
+        /// compared generation (`false`).
+        fn keep(&mut self, _kept: bool) -> std::result::Result<(), String> {
+            Err("this host does not compare updates".to_owned())
+        }
+
+        /// Ends a rerun compared call at `key`, recording a candidate failure or comparing against
+        /// the reference outputs at `written`.
+        fn rerun(
+            &mut self,
+            _handles: &mut Handles<ObjectEntry>,
+            _key: &str,
+            _written: &[u32],
+            _sides: (
+                std::result::Result<(), String>,
+                std::result::Result<(), String>,
+            ),
+        ) -> std::result::Result<(), String> {
+            Err("this host does not compare updates".to_owned())
+        }
+
+        /// Runs the reference side for `key` after its candidate failed with `reason`, recording
+        /// the refusal so every rank proceeds through the same launches.
+        fn refuse(
+            &mut self,
+            _handles: &mut Handles<ObjectEntry>,
+            _key: &str,
+            _arguments: &[Argument],
+            _reason: &str,
+        ) -> std::result::Result<(), String> {
+            Err("this host does not compare updates".to_owned())
         }
     }
 }
 
-/// Computes the extra tensor handle borrows for `TensorObject` multi-handle methods.
+/// Computes the extra tensor handle borrows for `Tensor` multi-handle methods.
 pub fn tensor_extra_borrows(
     handle: Handle,
     method: u32,
@@ -353,7 +322,7 @@ pub fn tensor_extra_borrows(
             let (from,): (u32,) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
-                <dyn TensorObject as Interface>::NAME,
+                <dyn Tensor as Interface>::NAME,
                 vec![(handle, Access::Write), (from, Access::Read)],
             )])
         }
@@ -364,7 +333,7 @@ pub fn tensor_extra_borrows(
             let (_axis, send): (u32, u32) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
-                <dyn TensorObject as Interface>::NAME,
+                <dyn Tensor as Interface>::NAME,
                 vec![(handle, Access::Write), (send, Access::Read)],
             )])
         }
@@ -373,7 +342,7 @@ pub fn tensor_extra_borrows(
             let (_axis, ids, weights): (u32, u32, u32) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
-                <dyn TensorObject as Interface>::NAME,
+                <dyn Tensor as Interface>::NAME,
                 vec![
                     (handle, Access::Read),
                     (ids, Access::Read),
@@ -386,7 +355,7 @@ pub fn tensor_extra_borrows(
             let (_axis, sums): (u32, u32) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
-                <dyn TensorObject as Interface>::NAME,
+                <dyn Tensor as Interface>::NAME,
                 vec![(handle, Access::Write), (sums, Access::Read)],
             )])
         }
@@ -394,7 +363,7 @@ pub fn tensor_extra_borrows(
     }
 }
 
-/// Computes the tensor handle borrows for `ModuleObject::launch(grid, arguments)` and its kin.
+/// Computes the tensor handle borrows for `Module::launch(grid, arguments)` and its kin.
 pub fn module_extra_borrows(
     _handle: Handle,
     method: u32,
@@ -432,7 +401,7 @@ pub fn module_extra_borrows(
     if borrows.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(vec![(<dyn TensorObject as Interface>::NAME, borrows)])
+    Ok(vec![(<dyn Tensor as Interface>::NAME, borrows)])
 }
 
 /// Stack capacity for the common case of operator calls with at most 16 tensor handles.
@@ -475,27 +444,42 @@ pub fn check_operator_arguments(
     }
 
     if let Some(vec) = overflow {
-        handles.borrow(<dyn TensorObject as Interface>::NAME, &vec)
+        handles.borrow(<dyn Tensor as Interface>::NAME, &vec)
     } else if count == 0 {
         Ok(())
     } else {
-        handles.borrow(<dyn TensorObject as Interface>::NAME, &inline[..count])
+        handles.borrow(<dyn Tensor as Interface>::NAME, &inline[..count])
     }
 }
 
-/// A service of the base (the rank's device, the scheduler's queue, the clock): an object the base
+/// A service of the base (the rank's device, the scheduler, metrics, I/O): an object the base
 /// lends every module instance of the store when the instance starts, until it ends
 /// ([`Term::Mount`]), each in its own table and under a handle of its own.
 enum Service {
-    /// A standalone native `#[interface]` object.
-    Object(Box<dyn NativeObject>),
-    /// A standalone native `#[interface]` object whose calls do work on the calling instance's
-    /// behalf (decoding and resampling media, say): the wall-clock time each call takes is
-    /// charged to the deadline of the base's call into the instance ([`Objects::take_charged`]),
-    /// as the time of the instance's own code is.
-    Charged(Box<dyn NativeObject>),
-    /// The object of the [`InterfaceBackend`] registered for the interface.
+    /// A standalone [`HostObject`] (including any `Box<dyn Interface>` via the blanket impl).
+    Object(Box<dyn HostObject>),
+    /// A standalone [`HostObject`] whose wall-clock execution time is charged to the call deadline
+    /// ([`Objects::take_charged`]).
+    Charged(Box<dyn HostObject>),
+    /// The object served by the backend registered in [`Objects::backends`].
     Backend,
+}
+
+/// One handle-backed backend slot: the built-in [`MetricsBackend`] (kept unboxed so `set_clock`,
+/// `set_spans`, and `set_observation` update it directly without locking) or any custom
+/// [`HostObject`].
+enum BackendSlot {
+    Metrics(crate::stats::MetricsBackend),
+    Custom(Box<dyn HostObject>),
+}
+
+impl BackendSlot {
+    fn as_host_object_mut(&mut self) -> &mut dyn HostObject {
+        match self {
+            Self::Metrics(metrics) => metrics,
+            Self::Custom(backend) => &mut **backend,
+        }
+    }
 }
 
 /// One module instance's handle table, and the handles of the services the base lent it when it
@@ -506,7 +490,7 @@ struct CSpace {
     services: Vec<(&'static str, Handle)>,
 }
 
-/// The base objects and native interface backends held by one [`crate::Registry`] or
+/// The base objects and native [`HostObject`] backends held by one [`crate::Registry`] or
 /// [`crate::Instance`], and the handle table of every module instance of the store.
 ///
 /// Each role registers only the base objects it actually provides, and every call from a package
@@ -523,25 +507,26 @@ pub struct Objects {
     /// The services, each with the access every instance is lent it with, stored inline in a
     /// compact slice because an instance typically registers only 1–6.
     services: Vec<(&'static str, Access, Service)>,
-    /// Handle-backed interface backends, stored in a compact slice so `dispatch_object` can
+    /// Handle-backed host objects, stored in a compact slice so `dispatch_object` can
     /// split-borrow `&mut self.backends` and the current table without removing and
     /// reinserting.
-    backends: Vec<(&'static str, Box<dyn InterfaceBackend>)>,
-    operators: Option<Box<dyn OperatorBackend>>,
+    backends: Vec<(&'static str, BackendSlot)>,
+    tracer: Option<Box<dyn Tracer>>,
+    sanitizer_compare: Option<Box<dyn sanitizer::CompareHook>>,
     probe: Option<Box<dyn FnMut(u32, bool) + Send>>,
-    /// Epoch ticks the calls of [`Service::Charged`] services took since the last
+    /// Epoch ticks the calls of charged services/backends took since the last
     /// [`Objects::take_charged`].
     charged: u64,
 }
 
 impl Objects {
-    /// An object table seeded with the base services defined alongside [`Objects`] (`Clock` and
-    /// `Log`). Crate assembly ([`Objects::new`]) registers `Stats`, `Series`, and `Connection`
-    /// backends on top of this table.
-    pub(crate) fn with_base_services() -> Self {
+    /// An object table seeded with the default `Metrics` service (clock, log, empty series,
+    /// discard sink).
+    pub(crate) fn with_metrics(metrics: crate::stats::MetricsBackend) -> Self {
         let mut objects = Self::empty();
-        objects.register_service::<dyn ClockObject>(Box::new(BaseClock), Access::Read);
-        objects.register_service::<dyn LogObject>(Box::new(PackageLog), Access::Write);
+        let interface = <dyn Metrics as Interface>::NAME;
+        objects.set_backend_slot(interface, BackendSlot::Metrics(metrics));
+        objects.set_service(interface, Access::Write, Service::Backend);
         objects
     }
 
@@ -553,7 +538,8 @@ impl Objects {
             current: 0,
             services: Vec::new(),
             backends: Vec::new(),
-            operators: None,
+            tracer: None,
+            sanitizer_compare: None,
             probe: None,
             charged: 0,
         }
@@ -640,16 +626,47 @@ impl Objects {
         }
     }
 
-    /// Inserts or replaces the interface backend for `interface`.
-    fn set_backend(&mut self, interface: &'static str, backend: Box<dyn InterfaceBackend>) {
+    /// Inserts or replaces the backend slot for `interface`.
+    fn set_backend_slot(&mut self, interface: &'static str, slot: BackendSlot) {
         if let Some((_, existing)) = self
             .backends
             .iter_mut()
             .find(|(name, _)| interface_eq(name, interface))
         {
-            *existing = backend;
+            *existing = slot;
         } else {
-            self.backends.push((interface, backend));
+            self.backends.push((interface, slot));
+        }
+    }
+
+    /// Mutable access to the built-in [`MetricsBackend`], if present.
+    fn metrics_backend_mut(&mut self) -> Option<&mut crate::stats::MetricsBackend> {
+        self.backends.iter_mut().find_map(|(_, slot)| match slot {
+            BackendSlot::Metrics(metrics) => Some(metrics),
+            BackendSlot::Custom(_) => None,
+        })
+    }
+
+    /// Overrides the clock source on the built-in `Metrics` service (for example a scheduler step's
+    /// frozen instant) while keeping series, sink, log, spans, and observations intact.
+    pub fn set_clock(&mut self, clock: impl Fn() -> u64 + Send + 'static) {
+        if let Some(metrics) = self.metrics_backend_mut() {
+            metrics.set_clock(Box::new(clock));
+        }
+    }
+
+    /// Attaches a closing-span reader (`Metrics::span_field`) to the built-in `Metrics` service.
+    pub fn set_spans(&mut self, spans: Box<dyn Metrics>) {
+        if let Some(metrics) = self.metrics_backend_mut() {
+            metrics.set_spans(spans);
+        }
+    }
+
+    /// Attaches daemon observation tables (`stats_snapshot`, `fetch_stats`, `fetch_events`,
+    /// `events_snapshot`) to the built-in `Metrics` service.
+    pub fn set_observation(&mut self, observation: Box<dyn Metrics>) {
+        if let Some(metrics) = self.metrics_backend_mut() {
+            metrics.set_observation(observation);
         }
     }
 
@@ -660,25 +677,18 @@ impl Objects {
         implementation: Box<I>,
         access: Access,
     ) {
-        let object = Box::new(RegisteredObject::new(implementation));
-        self.set_service(I::NAME, access, Service::Object(object));
+        self.set_service(I::NAME, access, Service::Object(Box::new(implementation)));
     }
 
     /// Registers a standalone native `#[interface]` object as the service of `I::NAME`, as
-    /// [`Self::register_service`] does, whose calls are charged to the calling instance: the
-    /// wall-clock time each call takes counts against the deadline of the base's call into the
-    /// instance ([`crate::Budget::deadline_ms`]). The epoch deadline interrupts only the
-    /// instance's own code, never a native call in progress, and the time of other native calls
-    /// is not counted, so a service doing work an instance asks for in amounts of its choosing is
-    /// registered charged: the instance's calls then end within its deadline plus one call of
-    /// the service.
+    /// [`Self::register_service`] does, whose wall-clock execution time counts against the
+    /// deadline of the base's call into the instance ([`crate::Budget::deadline_ms`]).
     pub fn register_charged_service<I: Interface + ?Sized + Send + 'static>(
         &mut self,
         implementation: Box<I>,
         access: Access,
     ) {
-        let object = Box::new(RegisteredObject::new(implementation));
-        self.set_service(I::NAME, access, Service::Charged(object));
+        self.set_service(I::NAME, access, Service::Charged(Box::new(implementation)));
     }
 
     /// The epoch ticks ([`crate::EPOCH_TICK_MS`] each) that calls of charged services
@@ -688,17 +698,17 @@ impl Objects {
         std::mem::take(&mut self.charged)
     }
 
-    /// Registers a handle-backed [`InterfaceBackend`] for `backend.interface()`.
-    pub fn register_backend<B: InterfaceBackend>(&mut self, backend: B) {
+    /// Registers a handle-backed [`HostObject`] for `backend.interface()`.
+    pub fn register_backend<B: HostObject>(&mut self, backend: B) {
         let interface = backend.interface();
-        self.set_backend(interface, Box::new(backend));
+        self.set_backend_slot(interface, BackendSlot::Custom(Box::new(backend)));
     }
 
     /// Registers `backend` and its object as the service of its interface, which every module
     /// instance of the store opened from now on is lent with `access` until it ends.
-    pub fn register_backend_service<B: InterfaceBackend>(&mut self, backend: B, access: Access) {
+    pub fn register_backend_service<B: HostObject>(&mut self, backend: B, access: Access) {
         let interface = backend.interface();
-        self.set_backend(interface, Box::new(backend));
+        self.set_backend_slot(interface, BackendSlot::Custom(Box::new(backend)));
         self.set_service(interface, access, Service::Backend);
     }
 
@@ -835,9 +845,15 @@ impl Objects {
         )
     }
 
-    /// Installs the base operator backend used by `hlse::call`.
-    pub fn set_operators<O: OperatorBackend>(&mut self, operators: O) {
-        self.operators = Some(Box::new(operators));
+    /// Installs the performance [`Tracer`] used by `hlse::call`.
+    pub fn set_tracer<T: Tracer>(&mut self, tracer: T) {
+        self.tracer = Some(Box::new(tracer));
+    }
+
+    /// Installs the isolated offline [`sanitizer::CompareHook`] used only during diagnostic
+    /// operator comparisons and profile sizing.
+    pub fn set_sanitizer_compare<C: sanitizer::CompareHook>(&mut self, compare: C) {
+        self.sanitizer_compare = Some(Box::new(compare));
     }
 
     /// Installs the probe callback invoked by bytecode-instrumented functions (`Module::probed`).
@@ -855,26 +871,38 @@ impl Objects {
         &mut self.tables[self.current].handles
     }
 
-    /// Whether an operator profiler/comparison backend is installed.
-    pub(crate) fn has_operators(&self) -> bool {
-        self.operators.is_some()
+    /// Whether a performance [`Tracer`] is installed.
+    pub(crate) fn has_tracer(&self) -> bool {
+        self.tracer.is_some()
     }
 
-    /// Mutable access to the operator backend, if registered.
-    pub(crate) fn operators_mut(&mut self) -> Option<&mut (dyn OperatorBackend + 'static)> {
-        self.operators.as_deref_mut()
+    /// Mutable access to the [`Tracer`], if installed.
+    pub(crate) fn tracer_mut(&mut self) -> Option<&mut (dyn Tracer + 'static)> {
+        self.tracer.as_deref_mut()
     }
 
-    /// Splits borrow of `handles` and `operators` for operator dispatch.
-    pub(crate) fn handles_and_operators(
+    /// Whether an offline [`sanitizer::CompareHook`] is installed.
+    pub(crate) fn has_sanitizer_compare(&self) -> bool {
+        self.sanitizer_compare.is_some()
+    }
+
+    /// Mutable access to the offline [`sanitizer::CompareHook`], if installed.
+    pub(crate) fn sanitizer_compare_mut(
+        &mut self,
+    ) -> Option<&mut (dyn sanitizer::CompareHook + 'static)> {
+        self.sanitizer_compare.as_deref_mut()
+    }
+
+    /// Splits borrow of `handles` and `sanitizer_compare` for offline operator comparison.
+    pub(crate) fn handles_and_sanitizer_compare(
         &mut self,
     ) -> (
         &mut Handles<ObjectEntry>,
-        Option<&mut (dyn OperatorBackend + 'static)>,
+        Option<&mut (dyn sanitizer::CompareHook + 'static)>,
     ) {
         (
             &mut self.tables[self.current].handles,
-            self.operators.as_deref_mut(),
+            self.sanitizer_compare.as_deref_mut(),
         )
     }
 
@@ -886,10 +914,10 @@ impl Objects {
     }
 
     /// Checks handle existence, interface identity, receiver access, and multi-handle borrows in
-    /// the current instance's table, then dispatches `method` on `handle` to the native object,
-    /// the service, or the interface backend.
+    /// the current instance's table, then dispatches `method` on `handle` to the registered
+    /// [`HostObject`].
     ///
-    /// Returns `Err(Fault)` for any boundary violation (before invoking the backend), or
+    /// Returns `Err(Fault)` for any boundary violation (before invoking the host object), or
     /// `Ok(PackageResult<Vec<u8>>)` for the native implementation's reply.
     pub fn dispatch_object(
         &mut self,
@@ -910,15 +938,14 @@ impl Objects {
             });
         }
 
-        // Handle-backed interface backend path: `found_interface` is `'static`, so `self.backends`
-        // and `self.handles` split-borrow disjointly with zero remove/reinsert churn. Receiver
-        // access is verified here before delegating to `backend.dispatch`, which verifies any
-        // additional handle borrows and executes in a single decode pass.
-        if let Some((_, backend)) = self
+        // Handle-backed host-object path: `found_interface` is `'static`, so `self.backends`
+        // and `self.handles` split-borrow disjointly with zero remove/reinsert churn.
+        if let Some((_, slot)) = self
             .backends
             .iter_mut()
             .find(|(name, _)| interface_eq(name, found_interface))
         {
+            let backend = slot.as_host_object_mut();
             let required = backend.access(method);
             handles.check(resolved, found_interface, required)?;
             if backend.charged() {
@@ -930,15 +957,9 @@ impl Objects {
             return backend.dispatch(handles, resolved, method, input);
         }
 
-        // Standalone `NativeObject` path, the object in the entry or a service of the store.
-        let required = match handles.check(resolved, found_interface, Access::Read)? {
-            ObjectEntry::Object(object) => object.access(method),
-            ObjectEntry::Service(index) => match self.services.get(*index) {
-                Some((_, _, Service::Object(object) | Service::Charged(object))) => {
-                    object.access(method)
-                }
-                _ => return Err(Fault::NoHandle(resolved)),
-            },
+        // Standalone service path (`Box<dyn Interface>` via blanket `HostObject` impl).
+        let index = match handles.check(resolved, found_interface, Access::Read)? {
+            ObjectEntry::Service(index) => *index,
             ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => {
                 return Err(Fault::WrongInterface {
                     handle: resolved,
@@ -947,27 +968,31 @@ impl Objects {
                 });
             }
         };
-        match handles.check_mut(resolved, found_interface, required)? {
-            ObjectEntry::Object(object) => Ok(object.dispatch(method, input)),
-            ObjectEntry::Service(index) => match self.services.get_mut(*index) {
-                Some((_, _, Service::Object(object))) => Ok(object.dispatch(method, input)),
-                Some((_, _, Service::Charged(object))) => {
-                    let entered = crate::current_epoch_acquire();
-                    let reply = object.dispatch(method, input);
-                    self.charged += crate::current_epoch_acquire().saturating_sub(entered);
-                    Ok(reply)
-                }
-                _ => Err(Fault::NoHandle(resolved)),
-            },
-            ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => Err(Fault::NoHandle(resolved)),
+        let (required, charged) = match self.services.get(index) {
+            Some((_, _, Service::Object(object))) => (object.access(method), object.charged()),
+            Some((_, _, Service::Charged(object))) => (object.access(method), true),
+            _ => return Err(Fault::NoHandle(resolved)),
+        };
+        handles.check(resolved, found_interface, required)?;
+        let object = match self.services.get_mut(index) {
+            Some((_, _, Service::Object(object) | Service::Charged(object))) => &mut **object,
+            _ => return Err(Fault::NoHandle(resolved)),
+        };
+        if charged {
+            let entered = crate::current_epoch_acquire();
+            let reply = object.dispatch(handles, resolved, method, input);
+            self.charged += crate::current_epoch_acquire().saturating_sub(entered);
+            reply
+        } else {
+            object.dispatch(handles, resolved, method, input)
         }
     }
 
-    /// Reference to the `ModuleObject` interface name, for embedders checking module handles.
-    pub const MODULE_INTERFACE: &'static str = <dyn ModuleObject as Interface>::NAME;
+    /// Reference to the `Module` interface name, for embedders checking module handles.
+    pub const MODULE_INTERFACE: &'static str = <dyn Module as Interface>::NAME;
 
-    /// Reference to the `TensorObject` interface name.
-    pub const TENSOR_INTERFACE: &'static str = <dyn TensorObject as Interface>::NAME;
+    /// Reference to the `Tensor` interface name.
+    pub const TENSOR_INTERFACE: &'static str = <dyn Tensor as Interface>::NAME;
 }
 
 /// Decodes a postcard boundary payload borrowing `&'de str` / `&'de [u8]` directly from `bytes`
@@ -990,14 +1015,17 @@ pub fn reply<T: serde::Serialize>(value: std::result::Result<T, String>) -> Pack
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::stats::{Discard, MetricsBackend, Unread};
     use hlse_core::handles;
 
     struct CounterBackend {
         calls: u32,
     }
 
-    impl InterfaceBackend for CounterBackend {
+    impl HostObject for CounterBackend {
         fn interface(&self) -> &'static str {
             Objects::TENSOR_INTERFACE
         }
@@ -1189,18 +1217,19 @@ mod tests {
 
     #[test]
     fn no_handle_is_0_and_services_are_lent_when_an_instance_starts() {
-        const CLOCK: &str = <dyn ClockObject as Interface>::NAME;
-        let mut objects = Objects::with_base_services();
+        const METRICS: &str = <dyn Metrics as Interface>::NAME;
+        let mut objects =
+            Objects::with_metrics(MetricsBackend::new(Arc::new(Unread), Arc::new(Discard)));
         objects.register_backend(CounterBackend { calls: 0 });
         let first = objects.instantiate().unwrap();
         let second = objects.instantiate().unwrap();
 
         for instance in [first, second] {
             objects.enter(instance);
-            let clock = objects
-                .startup(CLOCK)
-                .expect("the clock is lent to every instance when it starts");
-            assert_ne!(clock, 0);
+            let metrics = objects
+                .startup(METRICS)
+                .expect("metrics is lent to every instance when it starts");
+            assert_ne!(metrics, 0);
             let lent: Vec<Handle> = (0..64)
                 .map(|value| {
                     lend(
@@ -1219,10 +1248,10 @@ mod tests {
 
         // The services lent to an instance end with it.
         objects.enter(first);
-        let clock = objects.startup(CLOCK).unwrap();
+        let metrics = objects.startup(METRICS).unwrap();
         objects.exit(first);
-        assert_eq!(objects.startup(CLOCK), None);
-        assert!(objects.handles().info(clock).is_err());
+        assert_eq!(objects.startup(METRICS), None);
+        assert!(objects.handles().info(metrics).is_err());
     }
 
     #[test]
@@ -1277,7 +1306,7 @@ mod tests {
             decodes: u32,
         }
 
-        impl InterfaceBackend for SinglePassCopy {
+        impl HostObject for SinglePassCopy {
             fn interface(&self) -> &'static str {
                 Objects::TENSOR_INTERFACE
             }

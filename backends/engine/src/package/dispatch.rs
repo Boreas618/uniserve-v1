@@ -45,10 +45,9 @@ thread_local! {
     static CALLING: RefCell<Vec<*const Loaded>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The interface of a package's answers to the base's queries (`hlse::kernel::Answer`), and
-/// its one method.
-const ANSWER: &str = "Answer";
-const ANSWER_METHOD: u32 = 0;
+/// The kernel interface and its host-side static query method (`hlse::kernel::Kernel::query`).
+const KERNEL: &str = "Kernel";
+const QUERY_METHOD: u32 = 2;
 
 /// The kernels of a generation's modules, in the instance the base's calls resolve in
 /// ([`ops::Packages`]).
@@ -76,24 +75,26 @@ impl Kernels {
         lock(&loaded.host).replace(replaced.as_ref());
     }
 
-    /// The answer to the query `Q` of the modules' answer registered at the most specific path
-    /// covering `Q::NAME` (`hlse::kernel::Answer`): a value the package decides on the host,
-    /// so asking launches nothing and lends no tensor.
+    /// The answer to the query `Q` from the kernel registered at the most specific path covering
+    /// `Q::KERNEL` (`hlse::kernel::Kernel::query`): a value the kernel decides on the host,
+    /// launching nothing and lending no tensor.
     ///
     /// # Errors
     ///
-    /// No module registers an answer at `Q::NAME` or above it, or the answer's refusal.
-    pub(crate) fn answer<Q: Query>(&self, arguments: &Q::Args) -> Result<Q::Answer, String> {
+    /// No module registers a kernel at `Q::KERNEL` or above it, the kernel does not answer
+    /// `Q::NAME`, or the kernel's refusal.
+    pub(crate) fn query<Q: Query>(&self, arguments: &Q::Args) -> Result<Q::Answer, String> {
         let mut loaded = lock(&self.0.0);
-        if loaded.registry.covering(ANSWER, Q::NAME).is_none() {
+        if loaded.registry.covering(KERNEL, Q::KERNEL).is_none() {
             return Err(format!(
-                "no package registers an answer at `{}` or any path above it",
-                Q::NAME
+                "no package registers a kernel at `{}` or any path above it",
+                Q::KERNEL
             ));
         }
-        let answered = loaded
+        let encoded = hlse::abi::encode(arguments).map_err(|error| error.to_string())?;
+        let raw = loaded
             .registry
-            .call::<_, Q::Answer>(ANSWER, Q::NAME, ANSWER_METHOD, arguments)
+            .call::<_, Option<Vec<u8>>>(KERNEL, Q::KERNEL, QUERY_METHOD, &(Q::NAME, encoded))
             .map_err(|error| error.to_string());
 
         // A deployment module that trapped is instantiated again, so the next call finds it whole.
@@ -103,7 +104,14 @@ impl Kernels {
                 .reinstantiate_deployment()
                 .map_err(|error| error.to_string())?;
         }
-        answered
+        let Some(bytes) = raw? else {
+            return Err(format!(
+                "kernel `{}` does not answer query `{}`",
+                Q::KERNEL,
+                Q::NAME
+            ));
+        };
+        hlse::abi::decode(&bytes).map_err(|error| error.to_string())
     }
 }
 

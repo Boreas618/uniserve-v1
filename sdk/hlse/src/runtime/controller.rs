@@ -76,7 +76,7 @@ pub enum TargetLost {
 /// During an active update trial, returning `Some(trial.kept)` rolls back or abandons the update
 /// directly without starting a new update.
 #[interface]
-pub trait Controller {
+pub trait Controller: crate::Checkpointable {
     /// How often the base calls [`Self::tune`] at least.
     fn period(&self) -> Duration;
 

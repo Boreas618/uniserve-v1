@@ -41,6 +41,8 @@ const MOVED: i32 = -4;
 
 struct Ranked;
 
+impl hlse::Checkpointable for Ranked {}
+
 impl Schedule for Ranked {
     fn pick<'s>(
         &mut self,
@@ -160,6 +162,6 @@ impl Model for Planned {
 }
 
 fn main() {
-    register::schedule(Ranked);
-    register::model::<Planned>(PLANNED);
+    register::policy::schedule(Ranked);
+    register::model::register::<Planned>(PLANNED);
 }

@@ -29,6 +29,8 @@ use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Short
 /// Shared blocks first, least recently used; then the lowest-priority, latest requests.
 pub struct Reclaim;
 
+impl hlse::Checkpointable for Reclaim {}
+
 impl Schedule for Reclaim {
     fn pick<'s>(
         &mut self,
@@ -83,7 +85,7 @@ impl Schedule for Reclaim {
 
 /// Registers the schedule.
 pub fn register() {
-    register::schedule(Reclaim);
+    register::policy::schedule(Reclaim);
 }
 
 #[cfg(test)]

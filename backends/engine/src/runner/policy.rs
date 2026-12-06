@@ -34,13 +34,11 @@ use std::sync::{Arc, Mutex};
 
 use hlse::interface::Interface;
 use hlse::model::Forward;
-use hlse::objects::{GraphObject, RunnerHostObject};
+use hlse::objects::Runner as RunnerApi;
 use hlse::request::{Request, RequestId};
 use hlse::runner::RunnerOptions;
 use hlse::schedule::{Bucket as Shape, Budget as ScheduleBudget};
-use registry::{
-    Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Registry, reply,
-};
+use registry::{Access, Budget, Handle, Handles, HostObject, Module, ObjectEntry, Registry, reply};
 use service::lock;
 
 use crate::error::{Error, Result};
@@ -173,18 +171,18 @@ impl State {
     }
 }
 
-/// Native `RunnerHost` backend: captures prepared shapes into `"Graph"` handles in `Handles` and
-/// records eager `execute` decisions.
+/// Unified `Runner` host backend: captures prepared shapes into read-only `Runner` graph handles,
+/// records eager `execute` decisions, exposes runner options, and replays captured graph handles.
 #[derive(Clone)]
 struct RunnerBackend(Arc<Mutex<State>>);
 
-impl InterfaceBackend for RunnerBackend {
+impl HostObject for RunnerBackend {
     fn interface(&self) -> &'static str {
-        <dyn RunnerHostObject as Interface>::NAME
+        <dyn RunnerApi as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn RunnerHostObject as Interface>::ACCESS
+        <dyn RunnerApi as Interface>::ACCESS
             .get(method as usize)
             .copied()
             .unwrap_or(Access::Write)
@@ -193,7 +191,7 @@ impl InterfaceBackend for RunnerBackend {
     fn call(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
+        handle: Handle,
         method: u32,
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
@@ -221,10 +219,11 @@ impl InterfaceBackend for RunnerBackend {
                 {
                     state.captured.push(bucket.clone());
                 }
-                // The graph is the runner's instance's until it ends.
+                // The captured graph handle is read-only under `Runner` (`replay` allowed,
+                // `capture`/`execute` rejected by `Handles` with `Fault::ReadOnly`).
                 let graph = handles
                     .lend(
-                        <dyn GraphObject as Interface>::NAME,
+                        self.interface(),
                         ObjectEntry::Payload(Box::new(bucket)),
                         registry::Extent::whole(),
                         Access::Read,
@@ -245,37 +244,8 @@ impl InterfaceBackend for RunnerBackend {
                 let state = lock(&self.0);
                 hlse::interface::output(&state.options)
             }
-            other => Err(hlse::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
-/// Native `Graph` backend: replays captured `"Graph"` handles stored in `Handles`.
-#[derive(Clone)]
-struct GraphBackend(Arc<Mutex<State>>);
-
-impl InterfaceBackend for GraphBackend {
-    fn interface(&self) -> &'static str {
-        <dyn GraphObject as Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> Access {
-        <dyn GraphObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
-    }
-
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> hlse::Result<Vec<u8>> {
-        match method {
             // replay(&self, batch: u32) -> Result<()>
-            0 => {
+            3 => {
                 let (batch,): (u32,) = hlse::abi::decode(input)?;
                 let shape = handles
                     .check(handle, self.interface(), Access::Read)
@@ -360,7 +330,6 @@ impl Policy {
         }));
         let mut objects = crate::stats::objects();
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
-        objects.register_backend(GraphBackend(Arc::clone(&state)));
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
 
@@ -457,7 +426,6 @@ impl Policy {
         }));
         let mut objects = crate::stats::objects();
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
-        objects.register_backend(GraphBackend(Arc::clone(&state)));
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
 

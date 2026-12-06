@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use hlse::context::Context;
 use hlse::mesh::DeviceMesh;
 use hlse::model::Outputs;
-use hlse::objects::CheckpointObject;
+use hlse::objects::Checkpoint;
 use hlse::request::Request;
 use nn::family::{ExpertOrder, ExpertShape, TokenHistory};
 use registry::{Access, Budget, Extent, Handle, Module, Objects, Registry, Term};
@@ -48,7 +48,7 @@ pub(super) fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> nn
     registry
         .objects_for(MODEL, architecture)
         .lend_payload(
-            <dyn CheckpointObject as hlse::interface::Interface>::NAME,
+            <dyn Checkpoint as hlse::interface::Interface>::NAME,
             (),
             Extent::whole(),
             Access::Read,
