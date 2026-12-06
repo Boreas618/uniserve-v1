@@ -62,6 +62,355 @@ pub(crate) struct Stated {
     pub(crate) fingerprints: BTreeMap<String, String>,
 }
 
+/// RAII hold on a Transfer Server session opened for the duration of host-wide weight migration,
+/// keeping GPU CUDA contexts warm across manifest planning, direct derivation, and conversion waves.
+pub(crate) struct TransferSessionGuard {
+    client: Arc<StorageClient>,
+    session: u64,
+}
+
+impl TransferSessionGuard {
+    pub(crate) fn new(client: Arc<StorageClient>, session: u64) -> Self {
+        Self { client, session }
+    }
+}
+
+impl Drop for TransferSessionGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self
+            .client
+            .call("closing the weight migration transfer session", |client| {
+                client.close_session(self.session)
+            })
+        {
+            tracing::debug!(
+                session = self.session,
+                error = %crate::error::report(&error),
+                "closing weight migration transfer session"
+            );
+        }
+    }
+}
+
+/// One rank's share of a host-coordinated conversion wave: the slice of `part.conversions`
+/// covered by this wave and the staging tensor key(s) holding their packed source bytes.
+#[derive(Clone)]
+pub(crate) struct WaveRankSlice {
+    /// Range of indices into this rank's `part.conversions` converted in this wave.
+    pub(crate) range: std::ops::Range<usize>,
+    /// Each derived staging tensor key on this rank's GPU, with the `(conversion_index, offset)`
+    /// entries packed inside it.
+    pub(crate) stagings: Vec<(Key, Vec<(usize, u64)>)>,
+}
+
+/// Lender retention state for a derived conversion wave (never constructed for reusable waves).
+struct WaveLender {
+    driver_client: Arc<StorageClient>,
+    lent: Mutex<BTreeMap<usize, BTreeSet<Key>>>,
+}
+
+impl WaveLender {
+    fn end_for(&self, rank: usize) {
+        let keys = lock(&self.lent).remove(&rank);
+        if let Some(keys) = keys
+            && !keys.is_empty()
+            && let Err(error) = self.driver_client.end_retention(
+                &keys,
+                "ending the wave driver's retention of a rank's conversion staging",
+            )
+        {
+            tracing::warn!(
+                rank,
+                records = keys.len(),
+                error = %crate::error::report(&error),
+                "conversion staging keys remain retained by the wave driver"
+            );
+        }
+    }
+}
+
+impl Drop for WaveLender {
+    fn drop(&mut self) {
+        let remaining: BTreeSet<Key> = lock(&self.lent)
+            .values()
+            .flat_map(|keys| keys.iter().copied())
+            .collect();
+        if !remaining.is_empty() {
+            let _ = self
+                .driver_client
+                .end_retention(&remaining, "releasing uncollected conversion staging keys");
+        }
+    }
+}
+
+/// Result of one host-wide wave derivation shared across all converting ranks.
+pub(crate) struct WaveDecision {
+    slices: BTreeMap<usize, WaveRankSlice>,
+    /// `Some` when the wave derived fresh shared staging tensors requiring lender handoff; `None`
+    /// when ranks read their own pre-allocated `Sharing::Private` reusable staging directly.
+    lender: Option<WaveLender>,
+}
+
+impl WaveDecision {
+    pub(crate) fn derived(
+        driver_client: Arc<StorageClient>,
+        driver_rank: usize,
+        slices: BTreeMap<usize, WaveRankSlice>,
+    ) -> Self {
+        let mut lent: BTreeMap<usize, BTreeSet<Key>> = BTreeMap::new();
+        for (&rank, slice) in &slices {
+            if rank != driver_rank {
+                let keys: BTreeSet<Key> = slice.stagings.iter().map(|(key, _)| *key).collect();
+                if !keys.is_empty() {
+                    lent.insert(rank, keys);
+                }
+            }
+        }
+        Self {
+            slices,
+            lender: Some(WaveLender {
+                driver_client,
+                lent: Mutex::new(lent),
+            }),
+        }
+    }
+
+    pub(crate) fn reusable(slices: BTreeMap<usize, WaveRankSlice>) -> Self {
+        Self {
+            slices,
+            lender: None,
+        }
+    }
+
+    pub(crate) fn is_reusable(&self) -> bool {
+        self.lender.is_none()
+    }
+
+    /// Ends the wave driver's retention of `rank`'s lent staging keys once `rank` has retained
+    /// them under its own scope (or failed). No-op for reusable waves.
+    pub(crate) fn end_lender_retention(&self, rank: usize) {
+        if let Some(lender) = &self.lender {
+            lender.end_for(rank);
+        }
+    }
+
+    pub(crate) fn slice_for(&self, rank: usize) -> Option<WaveRankSlice> {
+        self.slices.get(&rank).cloned()
+    }
+}
+
+/// Outcome of arriving at one wave barrier in [`WaveMeeting`].
+pub(crate) enum WaveStep {
+    /// Every converting rank has finished all of its conversions.
+    AllDone,
+    /// Execute this wave: optional slice for this rank (`None` if this rank already finished while
+    /// peer ranks still have remaining waves) plus the shared decision handle for lender handoff.
+    Run {
+        slice: Option<WaveRankSlice>,
+        decision: Arc<WaveDecision>,
+    },
+}
+
+/// Coordinates multi-rank conversion waves so all converting ranks share one host-wide
+/// `Request::Derive` per wave and release wave `w`'s staging before wave `w + 1` allocates.
+pub(crate) struct WaveMeeting {
+    expected: usize,
+    driver_rank: usize,
+    state: Mutex<WaveState>,
+    ready: Condvar,
+}
+
+struct WaveState {
+    arrived_wave: usize,
+    arrived: BTreeMap<usize, usize>,
+    reusable_stagings: BTreeMap<usize, Option<(Key, u64)>>,
+    decisions: BTreeMap<usize, Arc<WaveDecision>>,
+    done_at: Option<usize>,
+    failed: Option<String>,
+}
+
+/// RAII guard for a converting rank participating in [`WaveMeeting`]: dropping before
+/// [`WaveParticipant::finish`] signals failure to all peers so no barrier can deadlock.
+pub(crate) struct WaveParticipant {
+    meeting: Option<Arc<WaveMeeting>>,
+}
+
+impl WaveParticipant {
+    /// Marks this rank's wave participation complete so dropping the guard does not fail peers.
+    pub(crate) fn finish(mut self) {
+        self.meeting = None;
+    }
+}
+
+impl Drop for WaveParticipant {
+    fn drop(&mut self) {
+        if let Some(meeting) = self.meeting.take() {
+            meeting.fail("a converting rank exited before completing its conversion waves");
+        }
+    }
+}
+
+impl WaveMeeting {
+    pub(crate) fn new(expected: usize, driver_rank: usize) -> Arc<Self> {
+        Arc::new(Self {
+            expected,
+            driver_rank,
+            state: Mutex::new(WaveState {
+                arrived_wave: 0,
+                arrived: BTreeMap::new(),
+                reusable_stagings: BTreeMap::new(),
+                decisions: BTreeMap::new(),
+                done_at: None,
+                failed: None,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn driver_rank(&self) -> usize {
+        self.driver_rank
+    }
+
+    /// Synchronizes all `expected` converting ranks before Wave 0 to agree on whether every rank
+    /// holds a pre-allocated reusable `Sharing::Private` staging tensor (`Some(map)`), or any rank
+    /// fell back to per-wave `Request::Derive` (`None`). Ranks that received `None` immediately
+    /// release any unused reusable staging before entering Wave 0.
+    pub(crate) fn negotiate_staging(
+        &self,
+        rank: usize,
+        staging: Option<(Key, u64)>,
+    ) -> Result<Option<BTreeMap<usize, (Key, u64)>>> {
+        let mut state = lock(&self.state);
+        state.reusable_stagings.insert(rank, staging);
+        if state.reusable_stagings.len() == self.expected {
+            self.ready.notify_all();
+        }
+        loop {
+            if let Some(reason) = &state.failed {
+                return Err(Error::Invalid(format!(
+                    "host conversion staging negotiation aborted: {reason}"
+                )));
+            }
+            if state.reusable_stagings.len() == self.expected {
+                let mut out = BTreeMap::new();
+                for (&r, entry) in &state.reusable_stagings {
+                    let Some(&(key, cap)) = entry.as_ref() else {
+                        return Ok(None);
+                    };
+                    out.insert(r, (key, cap));
+                }
+                return Ok(Some(out));
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn participant(self: &Arc<Self>) -> WaveParticipant {
+        WaveParticipant {
+            meeting: Some(Arc::clone(self)),
+        }
+    }
+
+    pub(crate) fn fail(&self, message: impl Into<String>) {
+        let mut state = lock(&self.state);
+        if state.failed.is_none() {
+            state.failed = Some(message.into());
+            self.ready.notify_all();
+        }
+    }
+
+    /// Synchronizes all converting ranks at `wave_seq` with each rank's current conversion
+    /// `cursor`. Once all `expected` ranks arrive (having released previous wave staging), the
+    /// `driver_rank` runs `derive_wave(&cursors)` outside the lock and broadcasts the decision.
+    pub(crate) fn step(
+        &self,
+        rank: usize,
+        wave_seq: usize,
+        cursor: usize,
+        derive_wave: impl FnOnce(&BTreeMap<usize, usize>) -> Result<Option<WaveDecision>>,
+    ) -> Result<WaveStep> {
+        let mut derive_wave = Some(derive_wave);
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(reason) = &state.failed {
+                return Err(Error::Invalid(format!(
+                    "host conversion wave {wave_seq} aborted: {reason}"
+                )));
+            }
+            if state.done_at == Some(wave_seq) {
+                return Ok(WaveStep::AllDone);
+            }
+            if let Some(decision) = state.decisions.get(&wave_seq) {
+                return Ok(WaveStep::Run {
+                    slice: decision.slice_for(rank),
+                    decision: Arc::clone(decision),
+                });
+            }
+            if state.arrived_wave == wave_seq {
+                state.arrived.entry(rank).or_insert(cursor);
+                if state.arrived.len() == self.expected {
+                    if rank == self.driver_rank {
+                        let cursors = std::mem::take(&mut state.arrived);
+                        state.arrived_wave = wave_seq + 1;
+                        // All ranks have arrived at `wave_seq`, so every rank has already read
+                        // `wave_seq - 1`'s decision; drop older decisions to keep memory bounded.
+                        if let Some(prev) = wave_seq.checked_sub(1) {
+                            state.decisions.remove(&prev);
+                        }
+                        drop(state);
+
+                        struct PanicGuard<'a>(&'a WaveMeeting, bool);
+                        impl Drop for PanicGuard<'_> {
+                            fn drop(&mut self) {
+                                if self.1 {
+                                    self.0.fail("wave driver panicked while deriving staging");
+                                }
+                            }
+                        }
+                        let mut guard = PanicGuard(self, true);
+                        let outcome = derive_wave
+                            .take()
+                            .ok_or_else(|| Error::Invariant("wave driver ran twice".into()))?(
+                            &cursors,
+                        );
+                        guard.1 = false;
+
+                        match outcome {
+                            Ok(None) => {
+                                let mut state = lock(&self.state);
+                                state.done_at = Some(wave_seq);
+                                self.ready.notify_all();
+                                return Ok(WaveStep::AllDone);
+                            }
+                            Ok(Some(decision)) => {
+                                let decision = Arc::new(decision);
+                                let slice = decision.slice_for(rank);
+                                let mut state = lock(&self.state);
+                                state.decisions.insert(wave_seq, Arc::clone(&decision));
+                                self.ready.notify_all();
+                                return Ok(WaveStep::Run { slice, decision });
+                            }
+                            Err(error) => {
+                                self.fail(crate::error::report(&error));
+                                return Err(error);
+                            }
+                        }
+                    }
+                    // Wake the driver rank so it observes `arrived.len() == expected`.
+                    self.ready.notify_all();
+                }
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
 /// The request of the host's manifest and what the manifest gave each rank: target rank `i` is
 /// the member `members[i]` states, on its GPU, and `parts[i]` is its part. The member `lender`
 /// derived every rank's weights.
@@ -70,6 +419,10 @@ pub(crate) struct Plan {
     pub(crate) members: Vec<usize>,
     pub(crate) parts: Vec<super::Part>,
     pub(crate) lender: usize,
+    pub(crate) waves: Arc<WaveMeeting>,
+    /// Keeps Transfer Server GPU contexts warm across direct derivation and conversion waves
+    /// until the last rank finishes and drops `Arc<Plan>`.
+    pub(crate) _transfer_session: Option<TransferSessionGuard>,
 }
 
 impl Plan {
@@ -353,6 +706,8 @@ mod tests {
             members: vec![0, 1],
             parts: Vec::new(),
             lender,
+            waves: WaveMeeting::new(0, 0),
+            _transfer_session: None,
         }
     }
 
@@ -403,6 +758,34 @@ mod tests {
             handle.join().unwrap()
         });
         assert!(outcome.is_err());
+    }
+
+    /// Every converting rank agrees before Wave 0: all-`Some` returns the full map, whereas any
+    /// single rank registering `None` returns `None` to every rank so unused reusable stagings are
+    /// released before Wave 0 allocates.
+    #[test]
+    fn wave_meeting_negotiates_reusable_staging_before_wave_zero() {
+        let agreed = WaveMeeting::new(2, 0);
+        let k0 = Key([1; 32]);
+        let k1 = Key([2; 32]);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| agreed.negotiate_staging(0, Some((k0, 1024))));
+            let h1 = scope.spawn(|| agreed.negotiate_staging(1, Some((k1, 2048))));
+            vec![h0.join().unwrap().unwrap(), h1.join().unwrap().unwrap()]
+        });
+        for map in results {
+            let map = map.expect("both ranks provided reusable staging");
+            assert_eq!(map.get(&0), Some(&(k0, 1024)));
+            assert_eq!(map.get(&1), Some(&(k1, 2048)));
+        }
+
+        let fallback = WaveMeeting::new(2, 0);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| fallback.negotiate_staging(0, Some((k0, 1024))));
+            let h1 = scope.spawn(|| fallback.negotiate_staging(1, None));
+            vec![h0.join().unwrap().unwrap(), h1.join().unwrap().unwrap()]
+        });
+        assert_eq!(results, vec![None, None]);
     }
 
     /// The head claiming ranks 0 and 1 of the deployment at `server` (the claim lasts while it
@@ -577,5 +960,94 @@ mod tests {
         clients[taker].record_retained_at([key], HOST);
         taking.handoff.end();
         assert_eq!(retainers(&mut head, key), Some(vec![taker as u32]));
+    }
+
+    /// Multiple ranks step through several waves of different lengths; only `driver_rank` runs
+    /// `derive_wave` per wave, and all ranks finish together with `WaveStep::AllDone`.
+    #[test]
+    fn wave_meeting_coordinates_multi_rank_waves_to_completion() {
+        let server = StorageServer::start();
+        let (_head, clients) = ranks(&server);
+        let meeting = WaveMeeting::new(2, 0);
+        let totals = [3usize, 5usize];
+        let driver_calls = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Vec<usize>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|rank| {
+                    let meeting = Arc::clone(&meeting);
+                    let client = Arc::clone(&clients[0]);
+                    let driver_calls = &driver_calls;
+                    scope.spawn(move || {
+                        let guard = meeting.participant();
+                        let mut cursor = 0usize;
+                        let mut seen = Vec::new();
+                        let mut wave_seq = 0usize;
+                        loop {
+                            let step = meeting
+                                .step(rank, wave_seq, cursor, |cursors| {
+                                    driver_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let mut slices = BTreeMap::new();
+                                    for (&r, &c) in cursors {
+                                        if c < totals[r] {
+                                            let end = (c + 2).min(totals[r]);
+                                            slices.insert(
+                                                r,
+                                                WaveRankSlice {
+                                                    range: c..end,
+                                                    stagings: Vec::new(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if slices.is_empty() {
+                                        return Ok(None);
+                                    }
+                                    Ok(Some(WaveDecision::derived(Arc::clone(&client), 0, slices)))
+                                })
+                                .unwrap();
+                            match step {
+                                WaveStep::AllDone => break,
+                                WaveStep::Run { slice, .. } => {
+                                    if let Some(slice) = slice {
+                                        seen.extend(slice.range.clone());
+                                        cursor = slice.range.end;
+                                    }
+                                    wave_seq += 1;
+                                }
+                            }
+                        }
+                        guard.finish();
+                        seen
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results[0], vec![0, 1, 2]);
+        assert_eq!(results[1], vec![0, 1, 2, 3, 4]);
+        // 3 active waves (cursors 0->2, 2->4, 4->5) + 1 final check returning AllDone.
+        assert_eq!(driver_calls.into_inner(), 4);
+    }
+
+    /// A converting rank dropping its `WaveParticipant` early wakes peer ranks with an error
+    /// instead of deadlocking the wave barrier.
+    #[test]
+    fn wave_meeting_unblocks_peers_when_a_rank_drops_early() {
+        let meeting = WaveMeeting::new(2, 0);
+        let outcome = std::thread::scope(|scope| {
+            let peer = Arc::clone(&meeting);
+            let handle = scope.spawn(move || {
+                let guard = peer.participant();
+                let res = peer.step(1, 0, 0, |_| unreachable!("only driver calls derive_wave"));
+                if res.is_ok() {
+                    guard.finish();
+                }
+                res
+            });
+            let failing = meeting.participant();
+            drop(failing);
+            handle.join().unwrap()
+        });
+        assert!(outcome.is_err());
     }
 }

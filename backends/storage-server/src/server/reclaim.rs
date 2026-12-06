@@ -131,6 +131,66 @@ impl Waiter for AllocateWaiter {
     }
 }
 
+/// Pending atomic batch device allocation (`Request::AllocateBatch`) waiting in [`ReclaimQueue`].
+pub(super) struct AllocateBatchWaiter {
+    pub(super) location: LocationId,
+    pub(super) gpu: [u8; 16],
+    pub(super) sizes: Vec<u64>,
+    pub(super) total_bytes: u64,
+}
+
+impl Waiter for AllocateBatchWaiter {
+    fn location(&self) -> LocationId {
+        self.location
+    }
+
+    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
+        Some((self.total_bytes, true))
+    }
+
+    fn try_complete(
+        &mut self,
+        server: &mut Server,
+        client: ClientId,
+        request_id: u64,
+    ) -> WaiterOutcome {
+        match server.try_allocate_batch_immediate(
+            (client, request_id),
+            Location::Device { gpu: self.gpu },
+            &self.sizes,
+        ) {
+            Ok(Handling::Held) => WaiterOutcome::HandedOff,
+            Ok(Handling::Response(reply, attachments)) => {
+                server.clear_client_held(client);
+                server.respond(client, request_id, reply, &attachments);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
+                quota_refused: false,
+            },
+            Err((ErrorKind::Quota, _)) => WaiterOutcome::RetryLater {
+                quota_refused: true,
+            },
+            Err((kind, message)) => {
+                server.clear_client_held(client);
+                server.respond(client, request_id, Response::Error { kind, message }, &[]);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(_) => WaiterOutcome::Replied(client),
+        }
+    }
+
+    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
+        let what = format!(
+            "allocating batch of {} storages ({} bytes) ({reason_str})",
+            self.sizes.len(),
+            self.total_bytes
+        );
+        let (kind, message) = server.device_refusal(self.location, &what);
+        Response::Error { kind, message }
+    }
+}
+
 /// Pending quota reservation (`Request::Quota`) waiting in [`ReclaimQueue`].
 pub(super) struct QuotaWaiter {
     pub(super) reserver: Reserver,

@@ -106,6 +106,11 @@ Take(m) ==
             \/ m.b >= sto[m.s].size /\ Allocated(m.s, m.b)
             \/ ~ENABLED Allocated(m.s, m.b) /\ Unallocate(m.s)
       [] m.in = "Unallocate" -> Unallocate(m.s)
+      [] m.in = "AllocateBatch" -> AllocateBatch(m.p, m.l, m.B)
+      [] m.in = "AllocatedBatch" ->
+            \/ AllocatedBatch(m.B)
+            \/ ~ENABLED AllocatedBatch(m.B) /\ UnallocateBatch(DOMAIN m.B)
+      [] m.in = "UnallocateBatch" -> UnallocateBatch(m.S)
       (* Each put lies at its storage's location; it names the storages `m.named`. *)
       [] m.in = "Put" -> Put(m.p, {<<x[1], sto[x[2]].loc, x[2], x[3], x[4]>> : x \in m.puts}, m.named)
       [] m.in = "Get" -> Get(m.p, m.ids, m.mode) \/ (m.mode = "write" /\ GetWait(m.p, m.ids))

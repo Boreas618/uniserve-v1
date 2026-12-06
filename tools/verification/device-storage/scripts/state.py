@@ -710,8 +710,21 @@ def norm_out(o: Any) -> tuple[Any, ...]:
             body["bytes"],
             body["tag"],
         )
+    if kind == "AllocateBatch":
+        return (
+            "AllocateBatch",
+            tuple(tuple(pair) for pair in body["storages"]),
+            body["location"],
+            body["tag"],
+        )
     if kind == "Granting":
         return ("Granting", body["storage"], body["location"], body["bytes"])
+    if kind == "GrantingBatch":
+        return (
+            "GrantingBatch",
+            tuple(tuple(pair) for pair in body["storages"]),
+            body["location"],
+        )
     if kind == "Grant":
         tensors = frozenset(
             (
@@ -967,3 +980,20 @@ def check_step(before: dict[str, Any], after: dict[str, Any], ctx: str) -> None:
                     raise DivergenceError(
                         f"{ctx}: Retired: epoch {e} of deployment {d} still retains a tensor"
                     )
+    sto0 = dict(before["storages"])
+    sto1 = dict(after["storages"])
+    for s1, sv1 in sto0.items():
+        h1 = rust_holder_state(sv1["state"])
+        if h1[0] != "Allocating" or not isinstance(h1[1], int):
+            continue
+        after1 = sto1.get(s1)
+        if (
+            after1 is None
+            or rust_holder_state(after1["state"])[0] != "Allocated"
+        ):
+            continue
+        for s2, sv2 in sto0.items():
+            if rust_holder_state(sv2["state"]) == h1 and s2 not in sto1:
+                raise DivergenceError(
+                    f"{ctx}: BatchAtomicity: storage {s1} granted while {s2} of proc {h1[1]} was dropped"
+                )

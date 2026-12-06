@@ -147,11 +147,10 @@ SIM_MODULE_TEMPLATE = r"""
 ------------------------------ MODULE {sim_mod} ------------------------------
 EXTENDS {cfg}
 
-(* The source each move's target was created for, 0 for none: a history       *)
-(* variable. A move's copy ends with the source its output names; the model's *)
-(* `Relocate` may name any source. The record is forgotten once its source or *)
-(* target is freed, so that a storage number used again is not taken for it.  *)
-VARIABLE mvsrc
+(* The source each move's target was created for, 0 for none, and the set of  *)
+(* pending batch allocations created by `SimAllocateBatch` (history variables *)
+(* matching the machine's linear token API).                                   *)
+VARIABLE mvsrc, batch
 
 ASSUME PrintT(<<"META", [deployments |-> Deployments, heads |-> HeadOf, procs |-> ProcOf,
     scopes |-> Scopes, epochs |-> Epochs, claimants |-> Claimants, keys |-> KeyAccess,
@@ -159,9 +158,10 @@ ASSUME PrintT(<<"META", [deployments |-> Deployments, heads |-> HeadOf, procs |-
     outside |-> OutsideItems, tasks |-> Tasks, chunks |-> Chunks, gens |-> Gens, env |-> Env]>>)
 
 Track(T) ==
-    mvsrc' = [t \in Storages |->
-                IF \E z \in T : z[1] = t THEN (CHOOSE z \in T : z[1] = t)[2]
-                ELSE IF mvsrc[t] # 0 /\ sto'[t].on /\ sto'[mvsrc[t]].on THEN mvsrc[t] ELSE 0]
+    /\ mvsrc' = [t \in Storages |->
+                  IF \E z \in T : z[1] = t THEN (CHOOSE z \in T : z[1] = t)[2]
+                  ELSE IF mvsrc[t] # 0 /\ sto'[t].on /\ sto'[mvsrc[t]].on THEN mvsrc[t] ELSE 0]
+    /\ batch' = batch
 Same == Track({{}})
 
 (* The tensors that lie in storage s.                                         *)
@@ -223,8 +223,23 @@ SimFenced(p) == TRUE /\ Fenced(p) /\ Same
 SimShootFail(p) == "fail" \in Env /\ ShootFail(p) /\ Same
 SimPrune(P) == "prune" \in Env /\ P # {{}} /\ Prune(P, {{}}) /\ Same
 SimAllocate(p, s, l, b) == Free # {{}} /\ s = FreeStorage /\ Allocate(p, s, l, b) /\ Same
-SimAllocated(s, b) == b >= sto[s].size /\ Allocated(s, b) /\ Same
-SimUnallocate(s) == "unallocate" \in Env /\ sto[s].st = "allocating" /\ Unallocate(s) /\ Same
+SimAllocated(s, b) == ~(\E S \in batch : s \in S) /\ b >= sto[s].size /\ Allocated(s, b) /\ Same
+SimUnallocate(s) == "unallocate" \in Env /\ ~(\E S \in batch : s \in S) /\ sto[s].st = "allocating" /\ Unallocate(s) /\ Same
+SimAllocateBatch(p, l, sa, sb, b1, b2) ==
+    /\ "batch" \in Env /\ sa < sb
+    /\ AllocateBatch(p, l, [s \in {{sa, sb}} |-> IF s = sa THEN b1 ELSE b2])
+    /\ mvsrc' = mvsrc
+    /\ batch' = batch \cup {{{{sa, sb}}}}
+SimAllocatedBatch(sa, sb, b1, b2) ==
+    /\ "batch" \in Env /\ sa < sb /\ {{sa, sb}} \in batch
+    /\ AllocatedBatch([s \in {{sa, sb}} |-> IF s = sa THEN b1 ELSE b2])
+    /\ mvsrc' = mvsrc
+    /\ batch' = batch \ {{{{sa, sb}}}}
+SimUnallocateBatch(sa, sb) ==
+    /\ "batch" \in Env /\ "unallocate" \in Env /\ sa < sb /\ {{sa, sb}} \in batch
+    /\ UnallocateBatch({{sa, sb}})
+    /\ mvsrc' = mvsrc
+    /\ batch' = batch \ {{{{sa, sb}}}}
 SimRetain(p, Ks, Ls) == TRUE /\ Retain(p, Ks \X Ls) /\ Same
 SimGetWait(p, Ks, Ls) == TRUE /\ GetWait(p, Ks \X Ls) /\ Same
 SimGet(p, Ks, Ls, mode) == Ks # {{}} /\ Get(p, Ks \X Ls, mode) /\ Same
@@ -274,7 +289,7 @@ SimNext ==
 (* evaluated once: this invariant, listed first, evaluates it.               *)
 SimForceEval == TLCEval(vars) = vars
 
-SimSpec == Init /\ mvsrc = [t \in Storages |-> 0] /\ [][SimNext]_<<vars, mvsrc>>
+SimSpec == Init /\ mvsrc = [t \in Storages |-> 0] /\ batch = {{}} /\ [][SimNext]_<<vars, mvsrc, batch>>
 =============================================================================
 """
 
@@ -337,6 +352,10 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
         r"\E p \in Procs, s \in Storages, l \in Locs, b \in Sizes : SimAllocate(p, s, l, b)",
     ),
     (
+        "AllocateBatch",
+        r"\E p \in Procs, l \in Locs, sa, sb \in Storages, b1, b2 \in Sizes : SimAllocateBatch(p, l, sa, sb, b1, b2)",
+    ),
+    (
         "Retain",
         r"\E p \in Procs, Ks \in SUBSET Keys, Ls \in (SUBSET Locs) \ {{}} : SimRetain(p, Ks, Ls)",
     ),
@@ -383,6 +402,11 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
     ("Prune", r"SimPrune(Forgettable)"),
     ("Unallocate", r"\E s \in Storages : SimUnallocate(s)"),
     ("Allocated", r"\E s \in Storages, b \in Sizes : SimAllocated(s, b)"),
+    ("UnallocateBatch", r"\E sa, sb \in Storages : SimUnallocateBatch(sa, sb)"),
+    (
+        "AllocatedBatch",
+        r"\E sa, sb \in Storages, b1, b2 \in Sizes : SimAllocatedBatch(sa, sb, b1, b2)",
+    ),
     (
         "Relocate",
         r"\E src, tgt \in Storages, b \in Sizes : SimRelocate(src, tgt, b)",
@@ -1086,6 +1110,61 @@ class Replay:
         return self.ex.send(f"answer {how} {rust} failed"), lambda r: [
             ("Refused", "NotAllocated"),
             ("Release", frozenset([rust])),
+        ]
+
+    def on_allocate_batch(
+        self,
+        pre: Tla,
+        post: Tla,
+        p: Any,
+        loc: Any,
+        s1: int,
+        s2: int,
+        b1: int,
+        b2: int,
+    ) -> Any:
+        sym = self.sym
+        tag = self.next_tag()
+        resp = self.take(
+            f"allocate_batch {sym.proc[p]} {sym.loc[loc]} {b1},{b2} {tag}"
+        )
+
+        def expected(r: Response) -> list[tuple[Any, ...]]:
+            for o in r.outs:
+                if isinstance(o, dict) and o["$"] == "AllocateBatch":
+                    pairs = o["_"][0]["storages"]
+                    if len(pairs) == 2:
+                        self.bind(s1, pairs[0][0])
+                        self.bind(s2, pairs[1][0])
+            return [
+                (
+                    "AllocateBatch",
+                    ((self.smap.get(s1, -1), b1), (self.smap.get(s2, -1), b2)),
+                    sym.loc[loc],
+                    tag,
+                )
+            ]
+
+        return resp, expected
+
+    def on_allocated_batch(
+        self, pre: Tla, post: Tla, s1: int, s2: int, b1: int, b2: int
+    ) -> Any:
+        r1, r2 = self.smap[s1], self.smap[s2]
+        resp = self.ex.send(f"answer allocate_batch {r1} done {b1},{b2}")
+        return resp, lambda r: [
+            (
+                "GrantingBatch",
+                ((r1, b1), (r2, b2)),
+                self.sym.loc[pre.sto[s1]["loc"]],
+            )
+        ]
+
+    def on_unallocate_batch(self, pre: Tla, post: Tla, s1: int, s2: int) -> Any:
+        r1, r2 = self.smap[s1], self.smap[s2]
+        return self.ex.send(f"answer allocate_batch {r1} failed"), lambda r: [
+            ("Refused", "NotAllocated"),
+            ("Release", frozenset([r1, r2])),
         ]
 
     def on_retain(self, pre: Tla, post: Tla, p: Any, ks: Any, ls: Any) -> Any:

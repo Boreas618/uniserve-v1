@@ -80,6 +80,8 @@ LEMMA StepProc ==
          \/ "fail" \in Env /\ ShootFail(p)
          \/ "prune" \in Env /\ Prune({p}, {})
          \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+         \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+               s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
          \/ \E K \in SUBSET Ids :
                \/ Retain(p, K) \/ GetWait(p, K)
                \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -104,6 +106,16 @@ LEMMA StepProc ==
        StepShootFail, StepPrune
   <1>2. CASE \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
     BY <1>2, FreeStorageIn, StepAllocate
+  <1>2b. CASE "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+    <2>1. PICK l \in Locs, s1 \in Storages, s2 \in Storages, b1 \in Sizes, b2 \in Sizes :
+            s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+      BY <1>2b
+    <2> DEFINE B == [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]
+    <2>2. DOMAIN B \in SUBSET Storages /\ \A s \in DOMAIN B : B[s] \in Nat
+      OBVIOUS
+    <2> QED
+      BY <2>1, <2>2, StepAllocateBatch
   <1>3. CASE (\E K \in SUBSET Ids :
                 \/ Retain(p, K) \/ GetWait(p, K)
                 \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode))
@@ -161,7 +173,7 @@ LEMMA StepProc ==
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6
+    BY <1>1, <1>2, <1>2b, <1>3, <1>4, <1>5, <1>6
 
 LEMMA DepInvStep ==
   ASSUME IndInv, [Next]_vars
@@ -220,6 +232,8 @@ LEMMA DepInvStep ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -242,6 +256,8 @@ LEMMA DepInvStep ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -265,8 +281,10 @@ LEMMA DepInvStep ==
       BY <2>3, DepKept DEF IndInv, Connect, Die, Disconnect, ShootDone, Kill, Fenced
     <2>4. CASE ("fail" \in Env /\ ShootFail(p)) \/ ("prune" \in Env /\ Prune({p}, {}))
       BY <2>4, DepKept DEF IndInv, ShootFail, Prune
-    <2>5. CASE \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
-      BY <2>5, DepKept DEF IndInv, Allocate
+    <2>5. CASE (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+               \/ ("batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]))
+      BY <2>5, DepKept DEF IndInv, Allocate, AllocateBatch
     <2>6. CASE \E K \in SUBSET Ids : Retain(p, K) \/ GetWait(p, K)
                \/ (\E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode))
       BY <2>6, DepKept DEF IndInv, Retain, GetWait, Get
@@ -297,6 +315,11 @@ LEMMA DepInvStep ==
                \/ "unallocate" \in Env /\ Unallocate(s)
                \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
     BY <1>3, DepKept DEF IndInv, Unallocate, Allocated
+  <1>3b. CASE "batch" \in Env /\ \E s1, s2 \in Storages :
+               s1 < s2 /\
+               ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                 \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+    BY <1>3b, DepKept DEF IndInv, UnallocateBatch, AllocatedBatch
   <1>4. CASE \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
     BY <1>4, DepKept DEF IndInv, Relocate
   <1>5. CASE \E k \in Sessions : SessionEnd(k)
@@ -316,7 +339,7 @@ LEMMA DepInvStep ==
   <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
     BY <1>12, DepKept DEF IndInv, Calibrate
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE CoreInv'
@@ -339,6 +362,8 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -360,6 +385,31 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
                \/ "unallocate" \in Env /\ Unallocate(s)
                \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
     BY <1>3, StepUnallocate, StepAllocated
+  <1>3b. CASE "batch" \in Env /\ \E s1, s2 \in Storages :
+               s1 < s2 /\
+               ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                 \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+    <2>1. PICK s1 \in Storages, s2 \in Storages :
+            s1 < s2 /\
+            ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+              \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+      BY <1>3b
+    <2>2. CASE UnallocateBatch({s1, s2})
+      <3>1. {s1, s2} \in SUBSET Storages
+        OBVIOUS
+      <3> QED
+        BY <2>2, <3>1, StepUnallocateBatch
+    <2>3. CASE \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+      <3>1. PICK b1 \in Sizes, b2 \in Sizes :
+              AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+        BY <2>3
+      <3> DEFINE B == [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]
+      <3>2. DOMAIN B \in SUBSET Storages /\ \A s \in DOMAIN B : B[s] \in Nat
+        OBVIOUS
+      <3> QED
+        BY <3>1, <3>2, StepAllocatedBatch
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>4. CASE \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
     BY <1>4, StepRelocate
   <1>5. CASE \E k \in Sessions : SessionEnd(k)
@@ -379,7 +429,7 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
     BY <1>12, StepCalibrate
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 THEOREM Invariant == Spec => []IndInv

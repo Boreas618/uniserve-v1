@@ -156,6 +156,17 @@ DeriveStep ==
         /\ \A src \in task[t].regions : ten[src].on /\ Retainer(task[t].owner) \in ten[src].ret
 DeriveComplete == [][DeriveStep]_vars
 
+(* S11 Batch atomicity: no step settles a worker's allocating storages      *)
+(* partially — if one allocating storage of worker p becomes allocated in a *)
+(* step, no other allocating storage of p is dropped in that same step.     *)
+BatchAtomicityStep ==
+    \A s1, s2 \in Storages :
+        /\ sto[s1].on /\ sto[s1].st = "allocating" /\ sto[s1].holder \in Procs
+        /\ sto[s2].on /\ sto[s2].st = "allocating" /\ sto[s2].holder = sto[s1].holder
+        /\ sto'[s1].on /\ sto'[s1].st = "allocated"
+        => sto'[s2].on
+BatchAtomicity == [][BatchAtomicityStep]_vars
+
 (* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`,   *)
 (* `HandsOver` and `DeriveComplete` are stated of steps.                    *)
 Safety == QuotaBound /\ DeviceBound /\ OneWriter /\ PublishedReadable /\ ReservedLive /\ TaskEnd /\ Layout

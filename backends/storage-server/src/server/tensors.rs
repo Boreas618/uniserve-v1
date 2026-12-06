@@ -11,7 +11,7 @@ use ::storage::protocol::{
     Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Key, Location, Mode, Response, Scope,
     Segment, StorageRecord, StorageTag, TensorRecord, Tensors, Usage,
 };
-use hlse_core::device_storage::{Allocate, Done, Put, Refusal};
+use hlse_core::device_storage::{Allocate, AllocateBatch, Done, Put, Refusal};
 
 use super::ledger::{
     Answer, Backing, Input, Meta, access_of, mode_of, random_token, refused, token,
@@ -20,19 +20,26 @@ use super::{Attachment, Handling, Server, invalid, resource};
 use crate::ClientId;
 use crate::memory;
 
-/// A worker's device storage allocation that the Transfer Server makes for the ledger, until
-/// it reports it ([`Server::worker_allocated`]).
+/// Linear ledger token carried by a pending device allocation until the Transfer Server reports
+/// its outcome.
+enum PendingAlloc {
+    Single {
+        allocate: Allocate,
+        segment: Option<Segment>,
+    },
+    Batch(AllocateBatch),
+}
+
+/// A worker's device storage allocation (single or atomic batch) that the Transfer Server makes
+/// for the ledger, until it reports it ([`Server::worker_allocated`] /
+/// [`Server::worker_allocated_batch`]).
 ///
-/// For a worker's [`Request::Allocate`], request `request` of client `client`, whose response it
-/// is.
-///
-/// [`Request::Allocate`]: ::storage::protocol::Request::Allocate
+/// Keyed in `Server::allocating` by the single storage ID (or the batch's first storage ID).
 pub(super) struct Pending {
-    allocate: Allocate,
+    alloc: PendingAlloc,
     client: ClientId,
     request: u64,
     gpu: [u8; 16],
-    segment: Option<Segment>,
 }
 
 /// Who reserves on a GPU's quota ([`Server::reserve`]).
@@ -666,14 +673,224 @@ impl Server {
                 self.allocating.insert(
                     allocate.storage(),
                     Pending {
-                        allocate,
+                        alloc: PendingAlloc::Single { allocate, segment },
                         client: id,
                         request,
                         gpu,
-                        segment,
                     },
                 );
                 Ok(Handling::Held)
+            }
+        }
+    }
+
+    /// `allocate_batch`: see [`::storage::protocol::Request::AllocateBatch`], request `request` of
+    /// worker `id`. Every admission and rollback decision lives inside `DeviceStorage` via ONE
+    /// `Input::AllocateBatch` and ONE linear [`AllocateBatch`] token.
+    pub(super) fn allocate_batch(
+        &mut self,
+        (id, request): (ClientId, u64),
+        location: Location,
+        sizes: &[u64],
+    ) -> Result<Handling, (ErrorKind, String)> {
+        if sizes.is_empty() {
+            return Err(invalid("allocating an empty storage batch"));
+        }
+        let Some(total_bytes) = sizes
+            .iter()
+            .try_fold(0_u64, |acc, &bytes| acc.checked_add(bytes))
+        else {
+            return Err((
+                ErrorKind::Resource,
+                "allocating storage batch: total bytes overflow".into(),
+            ));
+        };
+        if let Location::Device { gpu } = location {
+            let location_id = self.names.location_id(location)?;
+            let owner = hlse_core::device_storage::WindowOwner::Proc(id);
+            let caller_dep_epoch = self.proc_dep_epoch(id);
+            if self.must_queue_on(location_id, owner)
+                && let Some(held) = self.try_enqueue_admission(
+                    (id, request),
+                    owner,
+                    caller_dep_epoch,
+                    location_id,
+                    (total_bytes, true),
+                    Box::new(super::reclaim::AllocateBatchWaiter {
+                        location: location_id,
+                        gpu,
+                        sizes: sizes.to_vec(),
+                        total_bytes,
+                    }),
+                )
+            {
+                return Ok(held);
+            }
+            match self.try_allocate_batch_immediate((id, request), location, sizes) {
+                Ok(handling) => return Ok(handling),
+                Err((ErrorKind::Quota, msg)) => {
+                    if let Some(held) = self.try_enqueue_admission(
+                        (id, request),
+                        owner,
+                        caller_dep_epoch,
+                        location_id,
+                        (total_bytes, true),
+                        Box::new(super::reclaim::AllocateBatchWaiter {
+                            location: location_id,
+                            gpu,
+                            sizes: sizes.to_vec(),
+                            total_bytes,
+                        }),
+                    ) {
+                        return Ok(held);
+                    }
+                    return Err((ErrorKind::Quota, msg));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.try_allocate_batch_immediate((id, request), location, sizes)
+    }
+
+    /// Attempts to allocate an atomic batch of storages immediately against [`DeviceStorage`]
+    /// without queuing.
+    pub(super) fn try_allocate_batch_immediate(
+        &mut self,
+        (id, request): (ClientId, u64),
+        location: Location,
+        sizes: &[u64],
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let total_bytes = sizes.iter().copied().fold(0_u64, u64::saturating_add);
+        let what = format!(
+            "allocating batch of {} storages ({total_bytes} bytes)",
+            sizes.len()
+        );
+        let location_id = self.names.location_id(location)?;
+        let allocate = match self.take(Input::AllocateBatch {
+            proc_id: id,
+            location: location_id,
+            sizes: sizes.to_vec(),
+            tag: request,
+        }) {
+            Answer::AllocateBatch(allocate) => allocate,
+            Answer::Refused(Refusal::QuotaExceeded) => {
+                let deployment = self.deployment_of_proc(id);
+                return Err(self.quota_refusal(&deployment, location_id, &what));
+            }
+            Answer::Refused(Refusal::DeviceExceeded) => {
+                return Err(self.device_refusal(location_id, &what));
+            }
+            Answer::Refused(reason) => return Err(refused(reason, &what)),
+            _ => return Err(unanswered(&what)),
+        };
+        match location {
+            Location::Host { numa_node } => {
+                if let Err(refusal) = self.admit_host(total_bytes) {
+                    self.allocation_batch_failed(allocate);
+                    return Err(refusal);
+                }
+                let mut observed = Vec::with_capacity(allocate.storages().len());
+                let mut items = Vec::with_capacity(allocate.storages().len());
+                for &(_, bytes) in allocate.storages() {
+                    match memory::shared_memory("hlse-storage", bytes, numa_node, false)
+                        .map_err(resource)
+                    {
+                        Ok((descriptor, actual)) => {
+                            observed.push(actual);
+                            items.push((None, descriptor));
+                        }
+                        Err(refusal) => {
+                            drop(items);
+                            self.allocation_batch_failed(allocate);
+                            return Err(refusal);
+                        }
+                    }
+                }
+                Ok(self.grant_batch(id, allocate.done(observed), location, items))
+            }
+            Location::Device { gpu } => {
+                let Some(transfer_server) = self.transfers.client else {
+                    self.allocation_batch_failed(allocate);
+                    if self.transfers.starting() {
+                        return Ok(Handling::Wait);
+                    }
+                    return Err(super::transfers::unavailable());
+                };
+                let storages = allocate.storages().to_vec();
+                let first_storage = storages[0].0;
+                self.events.push((
+                    transfer_server,
+                    ::storage::protocol::Event::AllocateBatch {
+                        request: first_storage,
+                        gpu,
+                        storages,
+                    },
+                    Vec::new(),
+                ));
+                self.allocating.insert(
+                    first_storage,
+                    Pending {
+                        alloc: PendingAlloc::Batch(allocate),
+                        client: id,
+                        request,
+                        gpu,
+                    },
+                );
+                Ok(Handling::Held)
+            }
+        }
+    }
+
+    /// The ledger takes `done`, an atomic batch allocation's settlement for worker `id`, created
+    /// over `items` (fabric handle + descriptor in matching order) at `location`: either grants
+    /// every storage together or refuses and frees all of them.
+    fn grant_batch(
+        &mut self,
+        id: ClientId,
+        done: Input,
+        location: Location,
+        items: Vec<(Option<FabricHandle>, OwnedFd)>,
+    ) -> Handling {
+        let what = "allocating storage batch";
+        match self.take(done) {
+            Answer::GrantingBatch(granting) => {
+                let mut storages = Vec::with_capacity(granting.storages().len());
+                let mut attachments = Vec::with_capacity(granting.storages().len());
+                for (&(storage, bytes), (fabric, descriptor)) in
+                    granting.storages().iter().zip(items)
+                {
+                    let record = StorageRecord {
+                        location,
+                        bytes,
+                        segment: None,
+                        fabric,
+                    };
+                    self.back(storage, Backing { record, descriptor });
+                    storages.push((storage, record));
+                    attachments.push(Attachment::Storage(storage));
+                }
+                Handling::Response(Response::AllocatedBatch { storages }, attachments)
+            }
+            Answer::Refused(reason) => {
+                let (kind, message) = match reason {
+                    Refusal::QuotaExceeded => {
+                        let deployment = self.deployment_of_proc(id);
+                        match self.names.find_location(&location) {
+                            Some(location) => self.quota_refusal(&deployment, location, what),
+                            None => refused(reason, what),
+                        }
+                    }
+                    Refusal::DeviceExceeded => match self.names.find_location(&location) {
+                        Some(location) => self.device_refusal(location, what),
+                        None => refused(reason, what),
+                    },
+                    reason => refused(reason, what),
+                };
+                Handling::Response(Response::Error { kind, message }, Vec::new())
+            }
+            _ => {
+                let (kind, message) = unanswered(what);
+                Handling::Response(Response::Error { kind, message }, Vec::new())
             }
         }
     }
@@ -739,17 +956,25 @@ impl Server {
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
-        let Some(Pending {
-            allocate,
-            client,
-            request,
-            gpu,
-            segment,
-        }) = self.allocating.remove(&storage)
-        else {
+        if !matches!(
+            self.allocating.get(&storage),
+            Some(Pending {
+                alloc: PendingAlloc::Single { .. },
+                ..
+            })
+        ) {
             if fabric.is_some() {
                 self.storage_released(storage);
             }
+            return;
+        }
+        let Some(Pending {
+            alloc: PendingAlloc::Single { allocate, segment },
+            client,
+            request,
+            gpu,
+        }) = self.allocating.remove(&storage)
+        else {
             return;
         };
         let handling = match (failure, descriptor) {
@@ -773,8 +998,13 @@ impl Server {
         };
         // A refused grant freed the storage; the worker's next requests, served below,
         // release a granted one through the ledger.
-        if fabric.is_some() && !self.storages.contains_key(&storage) {
-            self.storage_released(storage);
+        if !self.storages.contains_key(&storage) {
+            if let Some(loc) = self.names.find_gpu(&gpu) {
+                self.reclaim.note_freed_gpu(loc);
+            }
+            if fabric.is_some() {
+                self.storage_released(storage);
+            }
         }
         if let Handling::Response(reply, attachments) = handling {
             self.respond(client, request, reply, &attachments);
@@ -785,12 +1015,111 @@ impl Server {
         self.serve_queue(client);
     }
 
-    /// The Transfer Server ended: every worker allocation it owed fails, and the request that
-    /// waits for it learns why.
+    /// The Transfer Server finished an atomic batch allocation keyed by `first_storage`: either
+    /// every storage with its descriptor and observed size, or `failure`. Any fabric handle whose
+    /// storage is not retained by the server after ledger settlement is released immediately.
+    pub(super) fn worker_allocated_batch(
+        &mut self,
+        first_storage: u64,
+        storages: &[(u64, u64, Option<FabricHandle>)],
+        failure: Option<&str>,
+        descriptors: Vec<OwnedFd>,
+    ) {
+        if !matches!(
+            self.allocating.get(&first_storage),
+            Some(Pending {
+                alloc: PendingAlloc::Batch(_),
+                ..
+            })
+        ) {
+            for &(storage, _, fabric) in storages {
+                if fabric.is_some() {
+                    self.storage_released(storage);
+                }
+            }
+            return;
+        }
+        let Some(Pending {
+            alloc: PendingAlloc::Batch(allocate),
+            client,
+            request,
+            gpu,
+        }) = self.allocating.remove(&first_storage)
+        else {
+            return;
+        };
+        let expected = allocate.storages();
+        let valid = failure.is_none()
+            && storages.len() == expected.len()
+            && descriptors.len() == expected.len()
+            && storages
+                .iter()
+                .zip(expected.iter())
+                .all(|(&(id, _, _), &(exp_id, _))| id == exp_id);
+        let handling = if valid {
+            let observed: Vec<u64> = storages.iter().map(|&(_, bytes, _)| bytes).collect();
+            let items: Vec<(Option<FabricHandle>, OwnedFd)> = storages
+                .iter()
+                .zip(descriptors)
+                .map(|(&(_, _, fabric), fd)| (fabric, fd))
+                .collect();
+            self.grant_batch(
+                client,
+                allocate.done(observed),
+                Location::Device { gpu },
+                items,
+            )
+        } else {
+            self.allocation_batch_failed(allocate);
+            let reason = failure
+                .unwrap_or("the device storage batch came with mismatched storages or descriptors");
+            Handling::Response(
+                Response::Error {
+                    kind: ErrorKind::Resource,
+                    message: format!("creating device storage batch: {reason}"),
+                },
+                Vec::new(),
+            )
+        };
+        if !self.storages.contains_key(&first_storage)
+            && let Some(loc) = self.names.find_gpu(&gpu)
+        {
+            self.reclaim.note_freed_gpu(loc);
+        }
+        for &(storage, _, fabric) in storages {
+            if fabric.is_some() && !self.storages.contains_key(&storage) {
+                self.storage_released(storage);
+            }
+        }
+        if let Handling::Response(reply, attachments) = handling {
+            self.respond(client, request, reply, &attachments);
+        }
+        if let Some(entry) = self.clients.get_mut(&client) {
+            entry.held = false;
+        }
+        self.serve_queue(client);
+    }
+
+    /// The Transfer Server ended: every worker allocation (single or batch) it owed fails, and the
+    /// request that waits for it learns why.
     pub(super) fn fail_worker_allocations(&mut self) {
         let requests: Vec<u64> = self.allocating.keys().copied().collect();
         for request in requests {
-            self.worker_allocated(request, (0, None), Some("the Transfer Server ended"), None);
+            match self.allocating.get(&request).map(|p| &p.alloc) {
+                Some(PendingAlloc::Single { .. }) => self.worker_allocated(
+                    request,
+                    (0, None),
+                    Some("the Transfer Server ended"),
+                    None,
+                ),
+                Some(PendingAlloc::Batch(_)) => self.worker_allocated_batch(
+                    request,
+                    &[],
+                    Some("the Transfer Server ended"),
+                    Vec::new(),
+                ),
+                None => {}
+            }
         }
     }
 

@@ -247,8 +247,12 @@ use crate::runtime::{Open, Opened};
 /// derives several tensors in one request, each on its own GPU, its copies in rounds
 /// ([`Request::Derive`], [`Rounds`]), and the Transfer Server's task states the rounds its moves
 /// copy in and any per-link pre-copy bandwidth shares ([`Event::Task`], [`LinkShare`]).
+/// In version 53 a worker may allocate multiple storages at one location atomically in one
+/// round-trip ([`Request::AllocateBatch`], [`Response::AllocatedBatch`]), backed on device
+/// locations by one Transfer Server batch request ([`Event::AllocateBatch`],
+/// [`Request::AllocatedBatch`]).
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 52);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 53);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -374,6 +378,12 @@ pub enum Request {
         bytes: u64,
         segment: Option<Segment>,
     },
+    /// Version 53: create a non-empty batch of storages at `location` atomically in one
+    /// round-trip, counted together against the deployment's quota and the GPU's calibrated room
+    /// (refused whole if the combined size exceeds either, or if any observed size causes the
+    /// batch to exceed either). Responded with [`Response::AllocatedBatch`], whose descriptors
+    /// travel in order with the response.
+    AllocateBatch { location: Location, sizes: Vec<u64> },
     /// Publish tensors whose bytes are written, in the storages `storages` names: storages the
     /// server created for the caller ([`Request::Allocate`]) that it has not put yet, which each
     /// [`TensorRecord::storage`] indexes, the tensor lying at its offset, its bytes long.
@@ -628,6 +638,15 @@ pub enum Request {
         request: u64,
         bytes: u64,
         fabric: Option<FabricHandle>,
+        failure: Option<String>,
+    },
+    /// From the Transfer Server (version 53): it created all device storages of
+    /// [`Event::AllocateBatch`] `request` (in order, with each storage's `(storage_id, observed_bytes,
+    /// fabric)` and its POSIX descriptor traveling with the request), or `failure` says why none
+    /// were kept (rolling back any creating handles before reporting).
+    AllocatedBatch {
+        request: u64,
+        storages: Vec<(u64, u64, Option<FabricHandle>)>,
         failure: Option<String>,
     },
     /// From the Transfer Server (version 43): it holds nothing any more of each of `storages`,
@@ -998,6 +1017,11 @@ pub enum Response {
         storage: u64,
         record: StorageRecord,
     },
+    /// Version 53: the storages a [`Request::AllocateBatch`] created, in order, with their
+    /// descriptors traveling alongside the response.
+    AllocatedBatch {
+        storages: Vec<(u64, StorageRecord)>,
+    },
     Put,
     Promoted,
     Released,
@@ -1223,6 +1247,15 @@ pub enum Event {
         request: u64,
         gpu: [u8; 16],
         bytes: u64,
+    },
+    /// To the Transfer Server (version 53): create all `(storage_id, bytes)` device storages on
+    /// GPU `gpu` in order on its allocator thread, rolling back any earlier creating handles if
+    /// any allocation fails, and send all descriptors with one [`Request::AllocatedBatch`] keyed
+    /// by `request`.
+    AllocateBatch {
+        request: u64,
+        gpu: [u8; 16],
+        storages: Vec<(u64, u64)>,
     },
     /// To the Transfer Server: the exposure `request` ended or is revoked: copy its places into
     /// its ranges when `land`, then let them and what it held go, and report with

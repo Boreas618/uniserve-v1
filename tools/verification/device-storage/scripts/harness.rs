@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::exit;
 
 use hlse_core::device_storage::{
-    Allocate, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image, Input, ItemId,
-    Kill, LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, ReclaimInput,
-    ReclaimOutput, ReclaimQueue, ReclaimRefusal, Retainer, SHADOW_ITEM, ScopeId, SessionId,
-    ShootState, StorageId, StorageState, TensorAccess, TensorRecord, WindowOwner,
+    Allocate, AllocateBatch, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image,
+    Input, ItemId, Kill, LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put,
+    ReclaimInput, ReclaimOutput, ReclaimQueue, ReclaimRefusal, Retainer, SHADOW_ITEM, ScopeId,
+    SessionId, ShootState, StorageHolder, StorageId, StorageState, TensorAccess, TensorRecord,
+    WindowOwner,
 };
 use hlse_core::key::Key;
 use hlse_core::machine::{Machine, drain};
@@ -32,6 +33,7 @@ struct Rig {
     m: DeviceStorage,
     kills: BTreeMap<ProcId, Kill>,
     allocs: BTreeMap<StorageId, Allocate>,
+    batch_allocs: BTreeMap<StorageId, AllocateBatch>,
     moves: BTreeMap<StorageId, Move>,
     opens: BTreeMap<SessionId, Open>,
     closes: BTreeMap<SessionId, Close>,
@@ -46,6 +48,7 @@ impl Rig {
             m: DeviceStorage::new(vec![GPU]),
             kills: BTreeMap::new(),
             allocs: BTreeMap::new(),
+            batch_allocs: BTreeMap::new(),
             moves: BTreeMap::new(),
             opens: BTreeMap::new(),
             closes: BTreeMap::new(),
@@ -72,6 +75,9 @@ impl Rig {
                 }
                 Output::Allocate(a) => {
                     self.allocs.insert(a.storage(), a);
+                }
+                Output::AllocateBatch(ab) => {
+                    self.batch_allocs.insert(ab.storages()[0].0, ab);
                 }
                 Output::Move(m) => {
                     self.moves.insert(m.target(), m);
@@ -133,6 +139,23 @@ impl Rig {
         let a = self.allocs.remove(&s).expect("an allocation awaits its size");
         self.made.insert(s, observed);
         self.take(a.done(observed))
+    }
+
+    /// `p` asks for a batch of allocations `sizes` at `location`: the first storage ID created, if any.
+    fn allocate_batch(&mut self, p: ProcId, location: LocationId, sizes: Vec<u64>) -> Option<StorageId> {
+        self.tag += 1;
+        let pending: BTreeSet<StorageId> = self.batch_allocs.keys().copied().collect();
+        self.take(Input::AllocateBatch { proc_id: p, location, sizes, tag: self.tag });
+        self.batch_allocs.keys().copied().find(|s| !pending.contains(s))
+    }
+
+    /// The allocator made every storage of the batch keyed by `first`, at `observed` sizes.
+    fn made_batch(&mut self, first: StorageId, observed: Vec<u64>) -> Vec<String> {
+        let ab = self.batch_allocs.remove(&first).expect("a batch allocation awaits its sizes");
+        for ((s, _), &b) in ab.storages().iter().zip(&observed) {
+            self.made.insert(*s, b);
+        }
+        self.take(ab.done(observed))
     }
 
     /// An allocation of `bytes` made at that size, its storage.
@@ -367,6 +390,28 @@ fn check_step(before: &Image, after: &Image, token: Option<Option<u128>>) {
             let retired = !dep1.epochs.contains(e) && (dep1.claim == dep.claim || !dep.published.contains(e));
             if retired && after.tensors.iter().any(|(_, t)| t.retainers.iter().any(|r| r.0 == *d && r.2 == *e)) {
                 violated("Retired", format!("retired epoch {e} of deployment {d} still retains a tensor"));
+            }
+        }
+    }
+    // BatchAtomicity (S11): if one allocating storage of worker p becomes allocated in a step,
+    // no other allocating storage of p is dropped in that same step.
+    for (s1, st1) in &before.storages {
+        let StorageState::Allocating(StorageHolder::Proc(p)) = st1.state else { continue };
+        let granted1 = after
+            .storages
+            .iter()
+            .any(|(s, st)| s == s1 && matches!(st.state, StorageState::Allocated(_)));
+        if !granted1 {
+            continue;
+        }
+        for (s2, st2) in &before.storages {
+            if st2.state == StorageState::Allocating(StorageHolder::Proc(p))
+                && !after.storages.iter().any(|(s, _)| s == s2)
+            {
+                violated(
+                    "BatchAtomicity",
+                    format!("worker {p} storage {s1} granted while storage {s2} was dropped in the same step"),
+                );
             }
         }
     }
@@ -843,8 +888,59 @@ fn window_block_drops_request() {
     }
 }
 
+/// A batch allocation whose combined size exceeds the deployment's quota limit: refused whole in
+/// the design.
+fn no_batch_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.reserve(1, Some(2), vec![]);
+    premise(r.m.quota(1, GPU).limit == Some(2), "a limit of two bytes stands");
+    r.allocate_batch(1, GPU, vec![2, 2]);
+}
+
+/// A batch allocation of `[1, 1]` whose observed sizes `[1, 2]` exceed the limit of two: refused
+/// whole at the observed sizes in the design.
+fn batch_stated_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.reserve(1, Some(2), vec![]);
+    let first = r.allocate_batch(1, GPU, vec![1, 1]);
+    premise(first.is_some(), "the batch of two one-byte storages is admitted");
+    r.made_batch(first.unwrap(), vec![1, 2]);
+}
+
+/// A batch allocation past a calibrated GPU's room while no deployment quota limit is stated:
+/// refused whole in the design.
+fn no_batch_device_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.take(Input::Calibrate { gpu: GPU, bytes: 2 });
+    premise(r.m.device(GPU).room == Some(2), "a room of two bytes stands");
+    r.allocate_batch(1, GPU, vec![2, 2]);
+}
+
+/// A batch allocation of `[1, 1]` whose observed sizes `[1, 2]` exceed the limit of two: in the
+/// design both storages roll back atomically; granting the first and dropping the second violates
+/// `BatchAtomicity`.
+fn partial_batch_grant() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.reserve(1, Some(2), vec![]);
+    let first = r.allocate_batch(1, GPU, vec![1, 1]);
+    premise(first.is_some(), "the batch of two one-byte storages is admitted");
+    r.made_batch(first.unwrap(), vec![1, 2]);
+}
+
 fn main() {
-    let scenarios: [(&str, fn()); 21] = [
+    let scenarios: [(&str, fn()); 25] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
@@ -866,6 +962,10 @@ fn main() {
         ("RefuseZeroShortfallOnExhausted", refuse_zero_shortfall_on_exhausted),
         ("DropOverrunDemandOnDeath", drop_overrun_demand_on_death),
         ("WindowBlockDropsRequest", window_block_drops_request),
+        ("NoBatchAdmission", no_batch_admission),
+        ("BatchStatedAdmission", batch_stated_admission),
+        ("NoBatchDeviceAdmission", no_batch_device_admission),
+        ("PartialBatchGrant", partial_batch_grant),
     ];
     let only = std::env::args().nth(1);
     for (name, run) in scenarios {

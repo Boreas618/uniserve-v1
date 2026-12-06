@@ -47,4 +47,10 @@ NoFullRoom == \A g \in Gpus : room[g].on => DeviceUsage(g) < room[g].bytes
 NoOutsideBeside == ~\E p \in Procs, g \in Gpus, i \in OutsideItems :
                        /\ res[p][<<g, i>>] > 0 /\ HasLimit(Dep(p), g)
                        /\ Usage(Dep(p), g) + res[p][<<g, i>>] > Limit(Dep(p), g)
+\* A worker holds two granted pending allocations at the same location.
+NoBatchAllocated == ~\E s1, s2 \in Storages :
+                        /\ s1 # s2
+                        /\ sto[s1].on /\ sto[s1].st = "allocated"
+                        /\ sto[s2].on /\ sto[s2].st = "allocated"
+                        /\ sto[s1].holder = sto[s2].holder /\ sto[s1].loc = sto[s2].loc
 =============================================================================

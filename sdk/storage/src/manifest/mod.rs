@@ -80,6 +80,7 @@ use serde::{Deserialize, Serialize};
 pub use gap::{GapReport, GapRow, MigrationTiming};
 pub use layout::{Canonical, Encoding, Field, Logical, Piece, Segment, StorageLayout};
 pub use region::Span;
+pub use rounds::schedule_spans;
 pub use tasks::{BoundManifest, Spans};
 
 use crate::Key;

@@ -28,16 +28,15 @@
 //!
 //! | Source → destination | Runs on |
 //! | --- | --- |
-//! | one GPU's storage → the same GPU | that GPU's shared stream-ordered batched SM copy kernel (`platform::SmCopier`, `pdl: false`) |
+//! | one GPU's storage → the same GPU | that GPU's hardware copy engines (`platform::copy` / `PitchedBatch`) so transfers never contend for SMs with live serving |
 //! | GPU → another GPU of the host | the destination's copy engines, reading over the GPUs' link |
 //! | host → GPU, GPU → host | the GPU's copy engines, with the host storage registered |
 //! | another host's GPU of the NVLink fabric ↔ this host | the local GPU's copy engines (for host storage, those of the GPU nearest the storage's NUMA node with the fastest calibrated link to it), with the fabric handle imported |
 //! | host → host | the CPU |
 //! | another host's GPU or host storage → this host | READs this host's NIXL agent or Transfer Engine posts, through the network adapters, by the transport the span names ([`network`]) |
 //!
-//! Cross-GPU NVLink P2P and host-device transfers stay on hardware copy engines or network
-//! adapters, while intra-GPU D2D batches run on the shared stream-ordered batched SM copy kernel
-//! (`platform::SmCopier`, `pdl: false`) to avoid driver batch-serialization fallback overhead. A
+//! Intra-GPU, cross-GPU NVLink P2P, and host-device transfers stay on hardware copy engines or
+//! network adapters so background copies never queue behind live serving CUDA graphs on SMs. A
 //! same-GPU read-only mapping instead of a copy is the worker's own (it
 //! maps the storage from the server). A link from another host has a copy thread
 //! of its own at the calibrated rate of copies from another host into its
@@ -250,9 +249,15 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         held: Held::new(Arc::clone(&wake)),
         releasing: Vec::new(),
         helpers: Helpers {
+            sender: sender.clone(),
+            wake: Arc::clone(&wake),
+            handles: warmup_handles,
+        },
+        allocators: Allocators {
             sender,
             wake,
-            handles: warmup_handles,
+            stopping: Arc::new(AtomicBool::new(false)),
+            workers: HashMap::new(),
         },
         threads: CopyThreads::new(
             wake_writer,
@@ -311,8 +316,8 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             server.handle(event, descriptors);
         }
         while let Ok(done) = server.finished.try_recv() {
-            if let Some((report, descriptor)) = server.finish(done) {
-                server.send_with(&mut client, &report, descriptor.as_ref())?;
+            if let Some((report, descriptors)) = server.finish(done) {
+                server.send_with(&mut client, &report, &descriptors)?;
             }
         }
         while let Ok(reservation) = server.reservations.try_recv() {
@@ -383,6 +388,9 @@ fn reserved(gpus: &Gpus, calibration: &Calibration) -> Result<Vec<GpuContext>, E
         .collect()
 }
 
+/// One allocated storage entry in an atomic batch: `(storage, descriptor, observed_bytes, creating_handle)`.
+type BatchStorage = (u64, OwnedFd, u64, Option<PhysicalAllocation>);
+
 /// What a helper thread finished, for the main thread.
 enum Done {
     /// The pieces of task `task`, its moves from other hosts among them
@@ -422,6 +430,13 @@ enum Done {
     Allocated {
         request: u64,
         allocated: Result<(OwnedFd, u64, Option<PhysicalAllocation>), String>,
+    },
+    /// The device storages of the server's atomic batch allocation `request`: each entry is
+    /// `(storage, descriptor, observed_bytes, creating_handle)`, or why the batch could not be
+    /// created (with every earlier entry rolled back).
+    AllocatedBatch {
+        request: u64,
+        allocated: Result<Vec<BatchStorage>, String>,
     },
     /// Nothing of the storages the server freed is held by this process any more: no task holds
     /// their allocations, their mappings are torn down and their creating handles released
@@ -501,6 +516,131 @@ impl Drop for Helpers {
     }
 }
 
+/// One device allocation job queued onto a GPU's persistent allocator worker.
+enum AllocJob {
+    Single {
+        request: u64,
+        gpu: [u8; 16],
+        bytes: u64,
+        hold: Hold,
+    },
+    Batch {
+        request: u64,
+        gpu: [u8; 16],
+        storages: Vec<(u64, u64)>,
+        hold: Hold,
+    },
+}
+
+/// One persistent allocator thread per GPU: avoids spawning hundreds or thousands of OS threads
+/// (and contending on the same GPU's CUDA driver lock) during bulk weight derivations while still
+/// allocating across distinct GPUs concurrently.
+struct Allocators {
+    sender: mpsc::Sender<Done>,
+    wake: Arc<OwnedFd>,
+    stopping: Arc<AtomicBool>,
+    workers: HashMap<DeviceId, (mpsc::Sender<AllocJob>, std::thread::JoinHandle<()>)>,
+}
+
+impl Allocators {
+    fn submit(&mut self, device: DeviceId, job: AllocJob) {
+        let worker = self.workers.entry(device).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<AllocJob>();
+            let done_tx = self.sender.clone();
+            let wake = Arc::clone(&self.wake);
+            let stopping = Arc::clone(&self.stopping);
+            let handle = std::thread::Builder::new()
+                .name(format!("hlse-alloc-{}", device.0))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Each allocation runs in the GPU's session; dropping `hold` at the end
+                        // of each iteration releases the hold as soon as the job finishes.
+                        let done = match job {
+                            AllocJob::Single {
+                                request,
+                                gpu,
+                                bytes,
+                                hold,
+                            } => {
+                                let allocated = hold
+                                    .session()
+                                    .and_then(|_session| device_storage(device, bytes))
+                                    .map_err(|error| {
+                                        format!("on GPU {}: {error}", platform::DeviceUuid(gpu))
+                                    });
+                                Done::Allocated { request, allocated }
+                            }
+                            AllocJob::Batch {
+                                request,
+                                gpu,
+                                storages,
+                                hold,
+                            } => {
+                                let allocated = hold
+                                    .session()
+                                    .and_then(|_session| {
+                                        let mut out = Vec::with_capacity(storages.len());
+                                        for (storage, bytes) in storages {
+                                            match device_storage(device, bytes) {
+                                                Ok((fd, size, created)) => {
+                                                    out.push((storage, fd, size, created));
+                                                }
+                                                Err(err) => {
+                                                    for (_, _, _, created) in out {
+                                                        if let Some(alloc) = created {
+                                                            let _ = alloc.release();
+                                                        }
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            }
+                                        }
+                                        Ok(out)
+                                    })
+                                    .map_err(|error| {
+                                        format!("on GPU {}: {error}", platform::DeviceUuid(gpu))
+                                    });
+                                Done::AllocatedBatch { request, allocated }
+                            }
+                        };
+                        let _ = done_tx.send(done);
+                        let _ = rustix::io::write(&*wake, b"x");
+                    }
+                })
+                .unwrap_or_else(|error| threads::fatal("starting a GPU allocator thread", &error));
+            (tx, handle)
+        });
+        if worker.0.send(job).is_err() {
+            threads::fatal("submitting to a GPU allocator thread", &"worker exited");
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        let mut handles = Vec::with_capacity(self.workers.len());
+        // Drop every channel sender first so all GPU allocator threads wake and exit concurrently.
+        for (_, (tx, handle)) in self.workers.drain() {
+            drop(tx);
+            handles.push(handle);
+        }
+        let current = std::thread::current().id();
+        for handle in handles {
+            if handle.thread().id() != current && handle.join().is_err() {
+                tracing::warn!("a Transfer Server allocator thread panicked");
+            }
+        }
+    }
+}
+
+impl Drop for Allocators {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// The holds one task takes, one per GPU, which its pieces share.
 type TaskHolds = HashMap<DeviceId, Hold>;
 
@@ -528,6 +668,7 @@ struct TransferServer {
     /// helpers share.
     network: Arc<Network>,
     helpers: Helpers,
+    allocators: Allocators,
     /// What the helpers finished.
     finished: mpsc::Receiver<Done>,
     /// The reservations of GPU contexts the main thread places in the server's
@@ -564,6 +705,7 @@ impl Drop for TransferServer {
         // thread blocked in `Slot::retain` sees the disconnect immediately instead of deadlocking.
         self.responses.clear();
         self.threads.shutdown();
+        self.allocators.shutdown();
         self.helpers.join_all();
         // Release GPU holds before `self.contexts` drops.
         self.exposures.clear();
@@ -573,17 +715,17 @@ impl Drop for TransferServer {
 
 impl TransferServer {
     fn send(&mut self, client: &mut Client, request: &Request) -> Result<(), Error> {
-        self.send_with(client, request, None)
+        self.send_with(client, request, &[])
     }
 
-    /// Send `request` with `descriptor` travelling beside it.
+    /// Send `request` with `descriptors` travelling beside it.
     fn send_with(
         &mut self,
         client: &mut Client,
         request: &Request,
-        descriptor: Option<&OwnedFd>,
+        descriptors: &[OwnedFd],
     ) -> Result<(), Error> {
-        let descriptors: Vec<_> = descriptor.iter().map(|fd| fd.as_fd()).collect();
+        let descriptors: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
         self.replies.push(client.submit(request, &descriptors)?);
         Ok(())
     }
@@ -788,6 +930,11 @@ impl TransferServer {
                 gpu,
                 bytes,
             } => self.allocate(request, gpu, bytes),
+            Event::AllocateBatch {
+                request,
+                gpu,
+                storages,
+            } => self.allocate_batch(request, gpu, storages),
             Event::Deregister { request, land } => self.deregister(request, land),
             Event::PeerEnded { peer } => {
                 // Each staging of the peer goes once the last of its exposures ended.
@@ -1084,8 +1231,8 @@ impl TransferServer {
     }
 
     /// Create `bytes` of device storage on GPU `gpu` for the server's
-    /// allocation `request`, on a helper: creating tens of gigabytes takes
-    /// a while, and the copy threads' reports go on meanwhile.
+    /// allocation `request`, on the GPU's persistent allocator thread: creating
+    /// tens of gigabytes takes a while, and the copy threads' reports go on meanwhile.
     fn allocate(&mut self, request: u64, gpu: [u8; 16], bytes: u64) {
         let held = self
             .gpus
@@ -1098,17 +1245,62 @@ impl TransferServer {
                 )
             })
             .and_then(|device| Ok((self.contexts.hold(device)?, device)));
-        self.helpers.spawn(move || {
-            // The allocation is made in the GPU's session, whose context the
-            // quotas reserve while it is held; the session closes once the
-            // last hold ends, whatever creating handle this process keeps.
-            let allocated = held.and_then(|(hold, device)| {
-                hold.session()
-                    .and_then(|_session| device_storage(device, bytes))
-                    .map_err(|error| format!("on GPU {}: {error}", platform::DeviceUuid(gpu)))
-            });
-            Some(Done::Allocated { request, allocated })
-        });
+        match held {
+            Ok((hold, device)) => {
+                self.allocators.submit(
+                    device,
+                    AllocJob::Single {
+                        request,
+                        gpu,
+                        bytes,
+                        hold,
+                    },
+                );
+            }
+            Err(message) => {
+                let _ = self.helpers.sender.send(Done::Allocated {
+                    request,
+                    allocated: Err(message),
+                });
+                let _ = rustix::io::write(&*self.helpers.wake, b"x");
+            }
+        }
+    }
+
+    /// Create an atomic batch of device storages on GPU `gpu` for the server's batch allocation
+    /// `request`, on the GPU's persistent allocator thread.
+    fn allocate_batch(&mut self, request: u64, gpu: [u8; 16], storages: Vec<(u64, u64)>) {
+        let held = self
+            .gpus
+            .by_uuid(gpu)
+            .map(|found| found.device)
+            .ok_or_else(|| {
+                format!(
+                    "GPU {} is not visible to the Transfer Server",
+                    platform::DeviceUuid(gpu)
+                )
+            })
+            .and_then(|device| Ok((self.contexts.hold(device)?, device)));
+        match held {
+            Ok((hold, device)) => {
+                self.allocators.submit(
+                    device,
+                    AllocJob::Batch {
+                        request,
+                        gpu,
+                        storages,
+                        hold,
+                    },
+                );
+            }
+            Err(message) => {
+                let _ = self.helpers.sender.send(Done::AllocatedBatch {
+                    request,
+                    allocated: Err(message),
+                });
+                let _ = rustix::io::write(&*self.helpers.wake, b"x");
+            }
+        }
     }
 
     /// Takes back every storage of `storages`, device storage the server freed, and reports
@@ -1179,8 +1371,8 @@ impl TransferServer {
     }
 
     /// Take what a helper finished; returns the report it makes to the
-    /// server, with the descriptor that travels beside it.
-    fn finish(&mut self, done: Done) -> Option<(Request, Option<OwnedFd>)> {
+    /// server, with the descriptors that travel beside it.
+    fn finish(&mut self, done: Done) -> Option<(Request, Vec<OwnedFd>)> {
         match done {
             Done::Sources {
                 task,
@@ -1228,7 +1420,7 @@ impl TransferServer {
                             fabric,
                             failure: None,
                         },
-                        Some(descriptor),
+                        vec![descriptor],
                     )
                 }
                 Err(message) => {
@@ -1240,13 +1432,52 @@ impl TransferServer {
                             fabric: None,
                             failure: Some(message),
                         },
-                        None,
+                        Vec::new(),
                     )
                 }
             }),
-            Done::Released { storages } => Some((Request::Released { storages }, None)),
+            Done::AllocatedBatch { request, allocated } => Some(match allocated {
+                Ok(items) => {
+                    let mut storages = Vec::with_capacity(items.len());
+                    let mut descriptors = Vec::with_capacity(items.len());
+                    for (storage, descriptor, bytes, created) in items {
+                        let fabric = created
+                            .as_ref()
+                            .and_then(PhysicalAllocation::fabric_handle)
+                            .map(FabricHandle);
+                        if let Some(created) = created {
+                            self.created.insert(storage, created);
+                        }
+                        storages.push((storage, bytes, fabric));
+                        descriptors.push(descriptor);
+                    }
+                    (
+                        Request::AllocatedBatch {
+                            request,
+                            storages,
+                            failure: None,
+                        },
+                        descriptors,
+                    )
+                }
+                Err(message) => {
+                    tracing::warn!(
+                        message,
+                        "creating device storage batch for the server failed"
+                    );
+                    (
+                        Request::AllocatedBatch {
+                            request,
+                            storages: Vec::new(),
+                            failure: Some(message),
+                        },
+                        Vec::new(),
+                    )
+                }
+            }),
+            Done::Released { storages } => Some((Request::Released { storages }, Vec::new())),
             Done::Deregistered { request, failure } => {
-                Some((Request::Deregistered { request, failure }, None))
+                Some((Request::Deregistered { request, failure }, Vec::new()))
             }
             Done::Landed {
                 task,
@@ -1258,7 +1489,7 @@ impl TransferServer {
                     bytes,
                     status: Some(status),
                 },
-                None,
+                Vec::new(),
             )),
             Done::Registered {
                 request,
@@ -1284,7 +1515,7 @@ impl TransferServer {
                         }
                     }
                 },
-                None,
+                Vec::new(),
             )),
         }
     }

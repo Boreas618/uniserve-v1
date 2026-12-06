@@ -328,6 +328,17 @@ pub enum Input {
     },
     /// An allocation ended: [`Allocate::done`] or [`Allocate::failed`].
     Allocated(Allocated),
+    /// A worker asks for a non-empty batch of storages of `sizes` bytes at `location` atomically;
+    /// `tag` names its request for the response. Either every storage is admitted together against
+    /// quota and GPU room or none is.
+    AllocateBatch {
+        proc_id: ProcId,
+        location: LocationId,
+        sizes: Vec<u64>,
+        tag: u64,
+    },
+    /// A batch allocation ended: [`AllocateBatch::done`] or [`AllocateBatch::failed`].
+    AllocatedBatch(AllocatedBatch),
     /// `proc_id` publishes `tensors` in allocations it was granted and has not put yet. The put
     /// names `storages` besides the storages its tensors lie in: each is such an allocation, and
     /// a named allocation no tensor lies in once the put is taken is freed.
@@ -440,6 +451,14 @@ pub struct Allocated {
     pub(crate) bytes: Option<u64>,
 }
 
+/// How a batch allocation ended. Only [`AllocateBatch::done`] and [`AllocateBatch::failed`]
+/// construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AllocatedBatch {
+    pub(crate) storages: Vec<StorageId>,
+    pub(crate) bytes: Option<Vec<u64>>,
+}
+
 /// How a move's copy ended. Only [`Move::done`] and [`Move::failed`] construct one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Moved {
@@ -523,6 +542,62 @@ impl Allocate {
     /// The allocator created nothing.
     pub fn failed(self) -> Input {
         Input::Allocated(Allocated { storage: self.storage, bytes: None })
+    }
+}
+
+/// Create every storage of `storages` (`(storage, bytes)`) at `location` and report the sizes the
+/// allocator made them: the quota and GPU room count the observed sizes together, or the entire
+/// batch is rolled back atomically.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AllocateBatch {
+    pub(crate) storages: Vec<(StorageId, u64)>,
+    pub(crate) location: LocationId,
+    pub(crate) tag: u64,
+}
+
+impl AllocateBatch {
+    pub fn storages(&self) -> &Vec<(StorageId, u64)> {
+        &self.storages
+    }
+
+    pub fn location(&self) -> LocationId {
+        self.location
+    }
+
+    /// The request the batch allocation answers, as its input named it.
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// The allocator created every storage of the batch with the observed sizes `observed` (in
+    /// the order of [`Self::storages`]).
+    pub fn done(self, observed: Vec<u64>) -> Input {
+        let mut ids: Vec<StorageId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.storages.len()
+            invariant
+                0 <= i <= self.storages@.len(),
+            decreases self.storages@.len() - i,
+        {
+            ids.push(self.storages[i].0);
+            i += 1;
+        }
+        Input::AllocatedBatch(AllocatedBatch { storages: ids, bytes: Some(observed) })
+    }
+
+    /// The allocator failed to create the batch: every storage of the batch is freed atomically.
+    pub fn failed(self) -> Input {
+        let mut ids: Vec<StorageId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.storages.len()
+            invariant
+                0 <= i <= self.storages@.len(),
+            decreases self.storages@.len() - i,
+        {
+            ids.push(self.storages[i].0);
+            i += 1;
+        }
+        Input::AllocatedBatch(AllocatedBatch { storages: ids, bytes: None })
     }
 }
 
@@ -748,6 +823,24 @@ impl Granting {
     }
 }
 
+/// Give the worker every storage a batch allocation created (`(storage, observed_bytes)` at
+/// `location`, in request order): their descriptors travel with the response in the same order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GrantingBatch {
+    pub(crate) storages: Vec<(StorageId, u64)>,
+    pub(crate) location: LocationId,
+}
+
+impl GrantingBatch {
+    pub fn storages(&self) -> &Vec<(StorageId, u64)> {
+        &self.storages
+    }
+
+    pub fn location(&self) -> LocationId {
+        self.location
+    }
+}
+
 /// What an accepted request came to, for its response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Done {
@@ -798,6 +891,8 @@ pub enum Output {
     Kill(Kill),
     Allocate(Allocate),
     Granting(Granting),
+    AllocateBatch(AllocateBatch),
+    GrantingBatch(GrantingBatch),
     Grant(Grant),
     Release(Release),
     Move(Move),
@@ -1006,6 +1101,13 @@ impl Fenced {
 impl Allocated {
     pub fn forge(storage: StorageId, bytes: Option<u64>) -> Self {
         Self { storage, bytes }
+    }
+}
+
+#[cfg(any(test, feature = "verification"))]
+impl AllocatedBatch {
+    pub fn forge(storages: Vec<StorageId>, bytes: Option<Vec<u64>>) -> Self {
+        Self { storages, bytes }
     }
 }
 

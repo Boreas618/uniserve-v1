@@ -75,9 +75,7 @@ use ::storage::protocol::{
     Throttle,
 };
 use hlse::kv::Transport;
-use platform::{
-    Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, SmCopier, SmCopyBatch, Stream,
-};
+use platform::{Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, SmCopyBatch, Stream};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -1261,19 +1259,8 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
     }
 }
 
-/// Whether `thread` copies within a single local GPU's HBM (intra-GPU D2D).
-///
-/// On GB200, intra-GPU D2D copies use the shared stream-ordered batched SM copy kernel
-/// (`platform::SmCopier`, `pdl: false`), avoiding `cuMemcpyBatchAsync_v2` driver fallback
-/// serialization overhead; cross-GPU NVLink P2P and host-device paths remain on hardware copy
-/// engines.
-fn is_intra_gpu(thread: &ThreadKey) -> bool {
-    matches!(thread.link.source, LinkEnd::Device { .. })
-        && thread.link.source == thread.link.destination
-        && thread.path.is_none()
-}
-
-/// Builds an [`SmCopyBatch`] for a single contiguous or 2D strided intra-GPU device copy.
+/// Builds an [`SmCopyBatch`] for a single contiguous or 2D strided intra-GPU device copy
+/// (used by link calibration).
 pub(super) fn sm_copy_batch(
     destination: platform::Lease,
     source: platform::Lease,
@@ -1291,9 +1278,8 @@ pub(super) fn sm_copy_batch(
     Ok(batch)
 }
 
-/// Run `thread`'s chunks on `device` (the shared batched SM copy kernel for intra-GPU self-copies;
-/// the copy engines of `device` for cross-GPU NVLink P2P and host-device paths), until nothing is
-/// queued or in flight.
+/// Run `thread`'s chunks on `device`'s hardware copy engines (for intra-GPU, cross-GPU NVLink
+/// P2P, and host-device paths alike), until nothing is queued or in flight.
 ///
 /// The thread holds the GPU and makes its stream in the GPU's context. A
 /// context it cannot retain, or a stream it cannot make (the GPU has no
@@ -1306,26 +1292,16 @@ fn device_thread(
     device: DeviceId,
     (cost, born): (Cost, Instant),
 ) {
-    let intra_gpu = is_intra_gpu(thread);
-    // Locals drop in reverse order: the copier (its SM copier ring first, then its stream), then
-    // the hold, which may release the context. Every chunk in flight completed when `run`
-    // returns.
+    // Locals drop in reverse order: the copier (its stream), then the hold, which may release the
+    // context. Every chunk in flight completed when `run` returns.
     let started = contexts.hold(device).and_then(|hold| {
         hold.session()?;
         // A stream kept idle would keep the GPU's context past the session.
         let stream = Stream::transient(device)
             .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
-        let sm = if intra_gpu {
-            Some(
-                SmCopier::new(device)
-                    .map_err(|error| format!("creating an SM copier on {device}: {error}"))?,
-            )
-        } else {
-            None
-        };
-        Ok((hold, stream, sm))
+        Ok((hold, stream))
     });
-    let (_hold, stream, sm) = match started {
+    let (_hold, stream) = match started {
         Ok(started) => started,
         Err(message) => {
             tracing::warn!(message, "a GPU thread cannot copy");
@@ -1334,18 +1310,16 @@ fn device_thread(
         }
     };
     let mut copier = DeviceCopier {
-        sm,
         stream,
         runner: thread.runner,
     };
     run(shared, thread, &mut copier, cost, born);
 }
 
-/// Copies on one GPU, on a stream of the copy thread's: uses the shared batched SM copy kernel
-/// (`SmCopier`) for intra-GPU D2D links and hardware copy engines otherwise.
+/// Copies on one GPU, on a stream of the copy thread's: uses hardware copy engines for all
+/// contiguous (`rows == 1`) and pitched (`rows > 1`) device transfers so live serving SMs are
+/// never contended by background weight or KV copies.
 struct DeviceCopier {
-    /// Declared before `stream` so its descriptor ring and `Behind` holds drop before the stream.
-    sm: Option<SmCopier>,
     stream: Stream,
     runner: Runner,
 }
@@ -1370,20 +1344,12 @@ impl Copier for DeviceCopier {
                 .source
                 .lease(self.runner, piece.source_offset, span(piece.source_pitch))?;
 
-        // The submitter keeps the source unchanged and the destination unread until the task
-        // ends. Intra-GPU copies dispatch through the shared stream-ordered batched SM copy kernel
-        // (`pdl: false`); cross-GPU NVLink P2P and host-device copies stay on copy engines.
-        let submitted = if let Some(sm) = &mut self.sm {
-            sm_copy_batch(
-                destination,
-                source,
-                piece.rows,
-                piece.bytes,
-                piece.destination_pitch,
-                piece.source_pitch,
-            )
-            .and_then(|batch| sm.submit(&batch, &self.stream))
-        } else if piece.rows > 1 {
+        // Both contiguous (`rows == 1`) and pitched (`rows > 1`) transfers run on hardware copy
+        // engines (`platform::copy` / `PitchedBatch`) rather than SM copy kernels so intra-GPU
+        // weight and KV transfers do not queue behind live serving CUDA graphs on the SMs.
+        let submitted = if piece.rows == 1 {
+            platform::copy(&destination, &source, &self.stream)
+        } else {
             let mut batch = PitchedBatch::new();
             batch
                 .push(Pitched {
@@ -1398,8 +1364,6 @@ impl Copier for DeviceCopier {
                     depth: 1,
                 })
                 .and_then(|()| batch.submit(&self.stream))
-        } else {
-            platform::copy(&destination, &source, &self.stream)
         };
         // The thread blocks on the point when it waits for the copy, holding no core meanwhile.
         match submitted.and_then(platform::Issued::behind) {
@@ -1819,49 +1783,6 @@ mod tests {
         let t_later = t0 + Duration::from_secs(1);
         assert!(budget.effective_share(t_later, 1.0) > 0.25);
         assert_eq!(budget.halvings, 2);
-    }
-
-    #[test]
-    fn only_local_self_device_links_select_batched_sm_copy() {
-        let g0 = LinkEnd::Device { gpu: [0; 16] };
-        let g1 = LinkEnd::Device { gpu: [1; 16] };
-        let dev = Runner::Device(DeviceId(0));
-
-        // Intra-GPU D2D -> batched SM copy kernel.
-        assert!(is_intra_gpu(&ThreadKey {
-            link: Link {
-                source: g0.clone(),
-                destination: g0.clone(),
-            },
-            runner: dev,
-            path: None,
-        }));
-        // Cross-GPU NVLink P2P -> hardware copy engines.
-        assert!(!is_intra_gpu(&ThreadKey {
-            link: Link {
-                source: g0.clone(),
-                destination: g1,
-            },
-            runner: dev,
-            path: None,
-        }));
-        // H2D / D2H / remote fabric -> hardware copy engines.
-        assert!(!is_intra_gpu(&ThreadKey {
-            link: Link {
-                source: LinkEnd::Host,
-                destination: g0.clone(),
-            },
-            runner: dev,
-            path: None,
-        }));
-        assert!(!is_intra_gpu(&ThreadKey {
-            link: Link {
-                source: g0.clone(),
-                destination: g0,
-            },
-            runner: dev,
-            path: Some(RemotePath::Fabric),
-        }));
     }
 
     #[test]

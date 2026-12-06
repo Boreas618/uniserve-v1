@@ -58,6 +58,11 @@ pub(crate) open spec fn created_deriving(pre: DeviceStorageSpec, post: DeviceSto
     &&& spec_deriving(post.storages[s].state)
 }
 
+/// Whether `s` appears as the storage id of some entry in `entries`.
+pub(crate) open spec fn batch_contains_storage(entries: Seq<(StorageId, u64)>, s: StorageId) -> bool {
+    exists|k: int| 0 <= k < entries.len() && (#[trigger] entries[k]).0 == s
+}
+
 /// Every effect the outputs `out` of the step from `pre` to `post` name is a change of that step,
 /// and every fence, allocation, copy and release the step makes has its output, once.
 pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>) -> bool {
@@ -95,6 +100,17 @@ pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorage
             &&& post.storages[a.storage].location == a.location
             &&& post.storages[a.storage].size == a.bytes as nat
         }
+        Output::AllocateBatch(ab) => {
+            &&& ab.storages@.len() > 0
+            &&& forall|k: int| 0 <= k < ab.storages@.len() ==> {
+                let entry = #[trigger] ab.storages@[k];
+                &&& created_for(pre, post, entry.0, false)
+                &&& post.storages[entry.0].location == ab.location
+                &&& post.storages[entry.0].size == entry.1 as nat
+            }
+            &&& forall|a: int, b: int| 0 <= a < b < ab.storages@.len() ==>
+                ab.storages@[a].0 != ab.storages@[b].0
+        }
         Output::Move(m) => {
             &&& created_for(pre, post, m.target, true)
             &&& post.storages[m.target].location == m.location
@@ -106,6 +122,7 @@ pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorage
     }
     &&& forall|s: StorageId| created_for(pre, post, s, false) ==> exists|i: int| 0 <= i < out.len() && match #[trigger] out[i] {
         Output::Allocate(a) => a.storage == s,
+        Output::AllocateBatch(ab) => batch_contains_storage(ab.storages@, s),
         _ => false,
     }
     &&& forall|s: StorageId| created_for(pre, post, s, true) ==> exists|i: int| 0 <= i < out.len() && match #[trigger] out[i] {
@@ -137,6 +154,22 @@ pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorage
                 (StorageState::Allocating(StorageHolder::Proc(p)), StorageState::Allocated(StorageHolder::Proc(q))) => p == q,
                 _ => false,
             }
+        }
+        Output::GrantingBatch(gb) => {
+            &&& gb.storages@.len() > 0
+            &&& forall|k: int| 0 <= k < gb.storages@.len() ==> {
+                let entry = #[trigger] gb.storages@[k];
+                &&& pre.storages.contains_key(entry.0)
+                &&& post.storages.contains_key(entry.0)
+                &&& post.storages[entry.0].location == gb.location
+                &&& post.storages[entry.0].size == entry.1 as nat
+                &&& match (pre.storages[entry.0].state, post.storages[entry.0].state) {
+                    (StorageState::Allocating(StorageHolder::Proc(p)), StorageState::Allocated(StorageHolder::Proc(q))) => p == q,
+                    _ => false,
+                }
+            }
+            &&& forall|a: int, b: int| 0 <= a < b < gb.storages@.len() ==>
+                gb.storages@[a].0 != gb.storages@[b].0
         }
         Output::Grant(g) => {
             &&& forall|a: int| 0 <= a < g.tensors@.len() ==> {
@@ -384,6 +417,14 @@ pub(crate) open spec fn items_view(items: Seq<(ItemId, u64)>) -> Map<ItemId, nat
     item_map_nat_view(items)
 }
 
+/// The map from each storage of `ids` to its corresponding byte length in `sizes`.
+pub(crate) open spec fn batch_map(ids: Seq<StorageId>, sizes: Seq<u64>) -> Map<StorageId, nat> {
+    Map::new(ids.to_set(), |s: StorageId| {
+        let i = choose|i: int| 0 <= i < ids.len() && ids[i] == s;
+        sizes[i] as nat
+    })
+}
+
 /// The step `input` names from `pre` to `post`, or none (a refusal, or a notification that
 /// changes nothing).
 pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpec, input: Input) -> bool {
@@ -411,6 +452,19 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
         Input::Allocated(a) => match a.bytes {
             Some(b) => spec_allocated(pre, post, a.storage, b as nat) || spec_unallocate(pre, post, a.storage),
             None => spec_unallocate(pre, post, a.storage),
+        },
+        Input::AllocateBatch { proc_id, location, sizes, .. } =>
+            exists|ids: Seq<StorageId>|
+                ids.len() == sizes@.len()
+                && seq_unique(ids)
+                && spec_allocate_batch(pre, post, proc_id, location, batch_map(ids, sizes@)),
+        Input::AllocatedBatch(ab) => match ab.bytes {
+            Some(obs) => (
+                obs@.len() == ab.storages@.len()
+                && seq_unique(ab.storages@)
+                && spec_allocated_batch(pre, post, batch_map(ab.storages@, obs@))
+            ) || spec_unallocate_batch(pre, post, ab.storages@.to_set()),
+            None => spec_unallocate_batch(pre, post, ab.storages@.to_set()),
         },
         Input::Put { proc_id, tensors, storages } =>
             spec_put(pre, post, proc_id, puts_view(pre, tensors@), storages@.to_set()),
@@ -657,6 +711,9 @@ impl Machine for DeviceStorage {
             Input::Fenced(f) => self.do_fenced(f),
             Input::Allocate { proc_id, location, bytes, tag } => self.do_allocate(proc_id, location, bytes, tag),
             Input::Allocated(a) => self.do_allocated(a),
+            Input::AllocateBatch { proc_id, location, sizes, tag } =>
+                self.do_allocate_batch(proc_id, location, sizes, tag),
+            Input::AllocatedBatch(ab) => self.do_allocated_batch(ab),
             Input::Put { proc_id, tensors, storages } => self.do_put(proc_id, tensors, storages),
             Input::Get { proc_id, keys, at, mode } => self.do_get(proc_id, &keys, &at, mode),
             Input::Retain { proc_id, keys, at } => self.do_retain(proc_id, &keys, &at),

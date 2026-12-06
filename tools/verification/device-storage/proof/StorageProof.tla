@@ -16,10 +16,12 @@ LEMMA DesignOff ==
   /\ ~ForeignRead /\ ~KeptChildReservation /\ ~UnheldEpoch /\ ~BlindPromote
   /\ ~NoAdmission /\ ~UnfencedWriter /\ ~PriorityBlind /\ ~TrialVisible /\ ~BusyHandover
   /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish /\ ~DiscardedReuse /\ ~NoDeviceAdmission
+  /\ ~NoBatchAdmission /\ ~BatchStatedAdmission /\ ~NoBatchDeviceAdmission /\ ~PartialBatchGrant
   BY Assumptions DEF Design, H, EarlyEnd, ShrinkingLimit, UnadmittedReplace, StaleAccess,
                      ForeignRead, KeptChildReservation, UnheldEpoch, BlindPromote,
                      NoAdmission, UnfencedWriter, PriorityBlind, TrialVisible, BusyHandover,
-                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish, DiscardedReuse, NoDeviceAdmission
+                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish, DiscardedReuse, NoDeviceAdmission,
+                     NoBatchAdmission, BatchStatedAdmission, NoBatchDeviceAdmission, PartialBatchGrant
 
 LEMMA HeldIffHolds == \A p \in Procs : Held(p) <=> Holds(p)
   BY DesignOff DEF Held, Holds

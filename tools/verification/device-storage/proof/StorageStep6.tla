@@ -517,11 +517,17 @@ LEMMA DeriveStorageSteps ==
                (\E s \in Storages : ~sto[s].on)
                /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
          \/ \E p \in Procs, l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+         \/ \E p \in Procs : "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+               s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
          \/ \E p \in Procs, s \in Storages, C \in SUBSET Keys :
                sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
          \/ \E s \in Storages :
                \/ "unallocate" \in Env /\ Unallocate(s)
                \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+         \/ "batch" \in Env /\ \E s1, s2 \in Storages :
+               s1 < s2 /\
+               ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                 \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
          \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
   PROVE  DeriveInv' /\ DstKept
   <1>0. TypeInv /\ TensorInv /\ DeriveInv
@@ -663,8 +669,58 @@ LEMMA DeriveStorageSteps ==
         BY <3>1, <3>2, <3>3
     <2> QED
       BY <2>2, <2>4, <2>5
+  <1>6. CASE \E p \in Procs : "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+               s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+    <2>1. PICK p \in Procs, l \in Locs, s1 \in Storages, s2 \in Storages, b1 \in Sizes, b2 \in Sizes :
+            s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+      BY <1>6
+    <2> DEFINE B == [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]
+    <2>2. /\ \A s \in {s1, s2} : ~sto[s].on
+          /\ sto' = [s \in Storages |->
+                      IF s \in {s1, s2}
+                      THEN [on |-> TRUE, size |-> B[s], loc |-> l, dep |-> Dep(p), st |-> "allocating",
+                            holder |-> p, origin |-> None]
+                      ELSE sto[s]]
+          /\ UNCHANGED task
+      BY <2>1 DEF AllocateBatch
+    <2>3. p # "derive"
+      OBVIOUS
+    <2> QED
+      BY <1>0, <2>2, <2>3 DEF TypeInv, StoType
+  <1>7. CASE "batch" \in Env /\ \E s1, s2 \in Storages :
+               s1 < s2 /\
+               ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                 \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+    <2>1. PICK s1 \in Storages, s2 \in Storages :
+            s1 < s2 /\
+            ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+              \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+      BY <1>7
+    <2>2. CASE UnallocateBatch({s1, s2})
+      <3>1. /\ \A s \in {s1, s2} : sto[s].on /\ sto[s].holder \in Procs
+            /\ sto' = [s \in Storages |-> IF s \in {s1, s2} THEN NoStorage ELSE sto[s]]
+            /\ UNCHANGED task
+        BY <2>2 DEF UnallocateBatch
+      <3> QED
+        BY <1>0, <3>1 DEF TypeInv, StoType, NoStorage
+    <2>3. CASE \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+      <3>1. PICK b1 \in Sizes, b2 \in Sizes :
+              AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+        BY <2>3
+      <3> DEFINE B == [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]
+      <3>2. /\ \A s \in {s1, s2} : sto[s].on /\ sto[s].holder \in Procs
+            /\ sto' = [s \in Storages |->
+                        IF s \in {s1, s2} THEN [sto[s] EXCEPT !.st = "allocated", !.size = B[s]] ELSE sto[s]]
+            /\ UNCHANGED task
+        BY <3>1, DesignOff DEF AllocatedBatch
+      <3>3. \A s \in {s1, s2} : sto[s] \in StoRec /\ sto[s].holder # "derive" /\ sto'[s].holder = sto[s].holder
+        BY <1>0, <3>2 DEF TypeInv, StoType, StoRec
+      <3> QED
+        BY <1>0, <3>2, <3>3 DEF TypeInv, StoType
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7
 
 (* DeriveInv across a process's connection closing: the allocations it was  *)
 (* granted and did not put are freed (none held for a derivation), its      *)
@@ -793,6 +849,8 @@ THEOREM DeriveInvStep ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -815,6 +873,8 @@ THEOREM DeriveInvStep ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -869,6 +929,8 @@ THEOREM DeriveInvStep ==
     <2>7. CASE \E K \in SUBSET Ids : Retain(p, K)
       BY <2>7, DeriveSettleSteps
     <2>8. CASE \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E s \in Storages, C \in SUBSET Keys :
                      sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
       BY <2>8, DeriveStorageSteps
@@ -880,6 +942,11 @@ THEOREM DeriveInvStep ==
                \/ "unallocate" \in Env /\ Unallocate(s)
                \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
     BY <1>3, DeriveStorageSteps
+  <1>3b. CASE "batch" \in Env /\ \E s1, s2 \in Storages :
+               s1 < s2 /\
+               ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                 \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+    BY <1>3b, DeriveStorageSteps
   <1>4. CASE \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
     BY <1>4, DeriveStorageSteps
   <1>5. CASE \E k \in Sessions : SessionEnd(k)
@@ -899,5 +966,5 @@ THEOREM DeriveInvStep ==
   <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
     BY <1>12, DeriveUnchanged
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3b, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 =============================================================================

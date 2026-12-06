@@ -1316,6 +1316,17 @@ impl Server {
                 self.allocated(*request, (*bytes, *fabric), failure.as_deref(), descriptor);
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
+            (
+                Request::AllocatedBatch {
+                    request,
+                    storages,
+                    failure,
+                },
+                Role::Transfer,
+            ) => {
+                self.worker_allocated_batch(*request, storages, failure.as_deref(), descriptors);
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
             (Request::Released { storages }, Role::Transfer) => {
                 self.released(storages);
                 self.on_any_gpu_space_freed();
@@ -1480,6 +1491,9 @@ impl Server {
                         bytes,
                         segment,
                     } => self.allocate((id, request_id), *location, *bytes, *segment),
+                    Request::AllocateBatch { location, sizes } => {
+                        self.allocate_batch((id, request_id), *location, sizes)
+                    }
                     Request::Put { storages, tensors } => self.put(id, storages, tensors),
                     Request::Derive {
                         tensors,

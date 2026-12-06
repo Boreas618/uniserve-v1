@@ -1284,6 +1284,116 @@ pub open spec fn spec_unallocate(
     &&& spec_only_storages(pre, post)
 }
 
+/// `AllocateBatch(p, l, B)` in `DeviceStorage.tla`: a non-empty batch of fresh storages `batch`
+/// is created for `proc_id` at `location`, counted on its deployment's quota and `location`'s
+/// room together; refused whole past either.
+pub open spec fn spec_allocate_batch(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    location: LocationId,
+    batch: Map<StorageId, nat>,
+) -> bool {
+    let d = pre.procs[proc_id].identity.deployment;
+    &&& pre.is_connected(proc_id)
+    &&& pre.is_held(proc_id)
+    &&& batch.dom().finite()
+    &&& !batch.dom().is_empty()
+    &&& forall|s: StorageId| #[trigger] batch.contains_key(s) ==> !pre.storages.contains_key(s)
+    &&& post.storages == pre.storages.union_prefer_right(
+        Map::new(
+            batch.dom(),
+            |s: StorageId| SpecStorage {
+                location,
+                size: batch[s],
+                owner: d,
+                state: StorageState::Allocating(StorageHolder::Proc(proc_id)),
+                origin: None,
+                derive: None,
+            },
+        ),
+    )
+    &&& spec_fits_at(post, d, location)
+    &&& post.device_fits(location)
+    &&& spec_only_storages(pre, post)
+}
+
+/// `AllocatedBatch(B)` in `DeviceStorage.tla`: the allocator created every storage of the
+/// non-empty batch `batch` (mapping each storage to its observed size, at least the asked size)
+/// for a connected worker at one location; its quota and location room count all observed sizes
+/// together, or every storage of the batch is freed atomically (`spec_unallocate_batch`).
+pub open spec fn spec_allocated_batch(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    batch: Map<StorageId, nat>,
+) -> bool {
+    &&& batch.dom().finite()
+    &&& !batch.dom().is_empty()
+    &&& exists|p: ProcId, d: DeploymentId, loc: LocationId| {
+        &&& pre.is_connected(p)
+        &&& forall|s: StorageId| #[trigger] batch.contains_key(s) ==> {
+            &&& pre.storages.contains_key(s)
+            &&& pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(p))
+            &&& pre.storages[s].owner == d
+            &&& pre.storages[s].location == loc
+            &&& pre.storages[s].size <= batch[s]
+        }
+        &&& post.storages == pre.storages.union_prefer_right(
+            Map::new(
+                batch.dom(),
+                |s: StorageId| SpecStorage {
+                    size: batch[s],
+                    state: StorageState::Allocated(StorageHolder::Proc(p)),
+                    ..pre.storages[s]
+                },
+            ),
+        )
+        &&& spec_fits_at(post, d, loc)
+        &&& post.device_fits(loc)
+    }
+    &&& spec_only_storages(pre, post)
+}
+
+/// `UnallocateBatch(S)` in `DeviceStorage.tla`: a non-empty batch of pending worker allocations
+/// `storages` is freed atomically.
+pub open spec fn spec_unallocate_batch(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    storages: Set<StorageId>,
+) -> bool {
+    &&& storages.finite()
+    &&& !storages.is_empty()
+    &&& forall|s: StorageId| #[trigger] storages.contains(s) ==> {
+        &&& pre.storages.contains_key(s)
+        &&& match pre.storages[s].state {
+            StorageState::Allocating(StorageHolder::Proc(_)) => true,
+            _ => false,
+        }
+    }
+    &&& post.storages == pre.storages.remove_keys(storages)
+    &&& spec_only_storages(pre, post)
+}
+
+/// S11 Batch atomicity (`BatchAtomicityStep` in `StorageSafety.tla`): no step transitions one
+/// pending worker allocation to `Allocated` while dropping another pending allocation of the same
+/// worker in the same step.
+pub open spec fn spec_batch_atomicity_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+    forall|s1: StorageId, s2: StorageId|
+        #[trigger] pre.storages.contains_key(s1)
+        && #[trigger] pre.storages.contains_key(s2)
+        && match (pre.storages[s1].state, pre.storages[s2].state) {
+            (StorageState::Allocating(StorageHolder::Proc(p1)),
+             StorageState::Allocating(StorageHolder::Proc(p2))) => p1 == p2,
+            _ => false,
+        }
+        && post.storages.contains_key(s1)
+        && match post.storages[s1].state {
+            StorageState::Allocated(StorageHolder::Proc(_)) => true,
+            _ => false,
+        }
+        ==> post.storages.contains_key(s2)
+}
+
 /// Retainer predicate dropped by `spec_retain`: `ret`'s retention of every tensor it does not
 /// list.
 pub open spec fn gone_retain(
@@ -1881,6 +1991,10 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
     ||| exists|p: ProcId, sto: StorageId, loc: LocationId, b: nat| spec_allocate(pre, post, p, sto, loc, b)
     ||| exists|sto: StorageId, b: nat| spec_allocated(pre, post, sto, b)
     ||| exists|sto: StorageId| spec_unallocate(pre, post, sto)
+    ||| exists|p: ProcId, loc: LocationId, batch: Map<StorageId, nat>|
+            spec_allocate_batch(pre, post, p, loc, batch)
+    ||| exists|batch: Map<StorageId, nat>| spec_allocated_batch(pre, post, batch)
+    ||| exists|stos: Set<StorageId>| spec_unallocate_batch(pre, post, stos)
     ||| exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_retain(pre, post, p, ks)
     ||| exists|p: ProcId| spec_fenced(pre, post, p)
     ||| exists|p: ProcId| spec_shoot_failed(pre, post, p)

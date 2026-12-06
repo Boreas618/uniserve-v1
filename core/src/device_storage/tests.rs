@@ -1640,3 +1640,180 @@ fn gpu_epoch_holders_and_shortfall_report_live_lost_and_exact_deficit() {
     // Transfer Server (deployment = None) checks both device room and deployment 1's quota limit 80.
     assert_eq!(m.shortfall(None, 0, 35, true), 15);
 }
+
+/// Atomic batch allocation admits or refuses the entire batch against combined quota and
+/// calibrated device room, grants all storages together at their observed sizes, and atomically
+/// rolls back every storage on observed overflow, failure, or invalid length.
+#[test]
+fn atomic_batch_allocation_enforces_quota_device_room_and_rollback() {
+    let mut m = claimed();
+    m.take(Input::Calibrate { gpu: 0, bytes: 120 });
+    outputs(&mut m);
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(0, 10)],
+    });
+    outputs(&mut m);
+
+    // Empty batch is refused without allocating anything.
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![],
+        tag: 1,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::NotAllocated
+        }]
+    );
+
+    // Combined size exceeding deployment quota (10 + 50 + 50 = 110 > 100) is refused atomically.
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![50, 50],
+        tag: 2,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::QuotaExceeded
+        }]
+    );
+    assert_eq!(m.quota(1, 0).usage(), Some(10));
+    assert_eq!(m.list_storages().count(), 0);
+
+    // Fits quota at ask time (10 + 40 + 40 = 90 <= 100), but observed sizes (50 + 50 = 100 -> 110)
+    // exceed quota: both storages are rolled back and released together.
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![40, 40],
+        tag: 3,
+    });
+    let Some(Output::AllocateBatch(tok)) = outputs(&mut m).pop() else {
+        panic!("expected Output::AllocateBatch");
+    };
+    let expected_ids: Vec<StorageId> = tok.storages().iter().map(|&(s, _)| s).collect();
+    assert_eq!(m.quota(1, 0).usage(), Some(90));
+    m.take(tok.done(vec![50, 50]));
+    let settled = outputs(&mut m);
+    assert_eq!(
+        settled,
+        vec![
+            Output::Refused {
+                reason: Refusal::QuotaExceeded
+            },
+            Output::Release(Release {
+                storages: expected_ids
+            })
+        ]
+    );
+    assert_eq!(m.quota(1, 0).usage(), Some(10));
+    assert_eq!(m.list_storages().count(), 0);
+
+    // Allocator failure (`failed()`) rolls back every storage of the batch atomically.
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![20, 30],
+        tag: 4,
+    });
+    let Some(Output::AllocateBatch(tok)) = outputs(&mut m).pop() else {
+        panic!("expected Output::AllocateBatch");
+    };
+    let failed_ids: Vec<StorageId> = tok.storages().iter().map(|&(s, _)| s).collect();
+    m.take(tok.failed());
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::NotAllocated
+            },
+            Output::Release(Release {
+                storages: failed_ids
+            })
+        ]
+    );
+    assert_eq!(m.quota(1, 0).usage(), Some(10));
+
+    // Shadow bytes outside quota fill device room up to 10 + 90 = 100; combined batch 15 + 15 = 30
+    // fits quota (10 + 30 <= 100) yet exceeds calibrated device room 120 -> DeviceExceeded.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(0, 10), (SHADOW_ITEM, 90)],
+    });
+    outputs(&mut m);
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![15, 15],
+        tag: 5,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::DeviceExceeded
+        }]
+    );
+
+    // Lower shadow to 50 (device usage 60 <= 120): batch [20, 25] succeeds with observed [24, 28],
+    // updates quota (10 + 52 = 62) and device usage (60 + 52 = 112), and supports `Put`.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(0, 10), (SHADOW_ITEM, 50)],
+    });
+    outputs(&mut m);
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![20, 25],
+        tag: 6,
+    });
+    let Some(Output::AllocateBatch(tok)) = outputs(&mut m).pop() else {
+        panic!("expected Output::AllocateBatch");
+    };
+    let ids: Vec<StorageId> = tok.storages().iter().map(|&(s, _)| s).collect();
+    m.take(tok.done(vec![24, 28]));
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::GrantingBatch(GrantingBatch {
+            storages: vec![(ids[0], 24), (ids[1], 28)],
+            location: 0,
+        })]
+    );
+    assert_eq!(m.quota(1, 0).usage(), Some(62));
+    assert_eq!(m.device(0).usage(), Some(112));
+
+    m.take(Input::Put {
+        proc_id: 10,
+        storages: ids.clone(),
+        tensors: vec![
+            Put {
+                key: key(100),
+                access: TensorAccess::Shared,
+                storage: ids[0],
+                offset: 0,
+                len: 24,
+                meta: vec![],
+            },
+            Put {
+                key: key(101),
+                access: TensorAccess::Shared,
+                storage: ids[1],
+                offset: 0,
+                len: 28,
+                meta: vec![],
+            },
+        ],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+}

@@ -1517,3 +1517,110 @@ fn overrun_demand_survives_predecessor_disconnect_and_lifts_on_absorb() {
     };
     assert_eq!(lift, ::storage::protocol::Event::LiftReclaim { gpu: GPU });
 }
+
+/// `Client::allocate_batch` (protocol v53) admits or refuses the combined batch atomically
+/// through `DeviceStorage`: an observed-size rounding overflow rolls back every storage in the
+/// batch without leaking quota, a fitting batch grants all storages with matching descriptors in
+/// one round-trip, and calibrated GPU room is enforced across the combined batch.
+#[test]
+fn allocate_batch_is_atomic_under_quota_device_room_and_rounding() {
+    use crate::server::with_stand_in_configured;
+
+    let server = with_stand_in_configured(|server| {
+        server.calibrate_gpu(GPU, 40).unwrap();
+    });
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let gpu = ::storage::Location::Device { gpu: GPU };
+
+    // Set deployment quota limit to 25 bytes (stand-in granularity is 10 bytes).
+    worker
+        .reserve(GPU, 1000, Some(25), vec![(StorageTag::Process, 5)])
+        .unwrap();
+
+    // Asked sum 12 + 12 = 24 + 5 = 29 > 25: refused atomically before Transfer Server runs.
+    let err = worker.allocate_batch(gpu, vec![12, 12]);
+    assert_eq!(server_error(err), ErrorKind::Quota);
+    assert_eq!(quota_of(&mut head).usage(), 5);
+
+    // Asked sum 6 + 6 + 6 = 18 + 5 = 23 <= 25 fits at ask time, but stand-in rounds each to 10
+    // bytes (observed sum 30 + 5 = 35 > 25): `DeviceStorage::do_allocated_batch` rolls back all
+    // three storages atomically and leaves quota usage at 5.
+    let err = worker.allocate_batch(gpu, vec![6, 6, 6]);
+    assert_eq!(server_error(err), ErrorKind::Quota);
+    assert_eq!(quota_of(&mut head).usage(), 5);
+
+    // Asked sum 6 + 6 = 12 rounds to 10 + 10 = 20 (+ 5 = 25 <= 25): succeeds atomically in one
+    // round-trip with both descriptors, and both can be published in one `put`.
+    let batch = worker.allocate_batch(gpu, vec![6, 6]).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].1.bytes, 10);
+    assert_eq!(batch[1].1.bytes, 10);
+    assert_eq!(quota_of(&mut head).usage(), 25);
+
+    let storage_ids = vec![batch[0].0, batch[1].0];
+    worker
+        .put(
+            storage_ids,
+            vec![
+                tensor(key(50), "w0", 0, 0, Sharing::Shared),
+                tensor(key(51), "w1", 1, 0, Sharing::Shared),
+            ],
+        )
+        .unwrap();
+    assert_eq!(quota_of(&mut head).usage(), 25);
+
+    // Raise quota limit to 50 while calibrated GPU room stays 40: batch [10, 10] (25 + 20 = 45 >
+    // 40) is refused atomically with `Quota` (DeviceExceeded), while batch [6] (25 + 10 = 35 <= 40)
+    // succeeds.
+    worker
+        .reserve(GPU, 1000, Some(50), vec![(StorageTag::Process, 5)])
+        .unwrap();
+    let err = worker.allocate_batch(gpu, vec![10, 10]);
+    assert_eq!(server_error(err), ErrorKind::Quota);
+    assert_eq!(quota_of(&mut head).usage(), 25);
+
+    let extra = worker.allocate_batch(gpu, vec![6]).unwrap();
+    assert_eq!(extra.len(), 1);
+    assert_eq!(extra[0].1.bytes, 10);
+    assert_eq!(quota_of(&mut head).usage(), 35);
+}
+
+/// Tensors published in batch-allocated device storages survive an in-place server handover.
+#[test]
+fn allocate_batch_survives_server_handover() {
+    use crate::server::{stand_in_program, with_stand_in};
+
+    let mut server = with_stand_in();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let gpu = ::storage::Location::Device { gpu: GPU };
+
+    let batch = worker.allocate_batch(gpu, vec![6, 6]).unwrap();
+    worker
+        .put(
+            vec![batch[0].0, batch[1].0],
+            vec![
+                tensor(key(52), "w0", 0, 0, Sharing::Shared),
+                tensor(key(53), "w1", 1, 0, Sharing::Shared),
+            ],
+        )
+        .unwrap();
+    assert_eq!(quota_of(&mut head).usage(), 20);
+
+    server.hand_over(Some(stand_in_program()));
+    assert_eq!(quota_of(&mut head).usage(), 20);
+    let (got, fds) = worker
+        .get(vec![key(52), key(53)], Mode::Read, vec![gpu])
+        .unwrap();
+    assert_eq!(got.tensors.len(), 2);
+    assert_eq!(fds.len(), 2);
+}

@@ -25,5 +25,6 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/device-storage}/ver
     --verify-module device_storage::retention \
     --verify-module device_storage::sessions \
     --verify-module device_storage::tensors \
+    --verify-module device_storage::tensors::batch \
     --verify-module device_storage::tensors::puts \
     "$@"

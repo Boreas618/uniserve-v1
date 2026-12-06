@@ -557,6 +557,43 @@ impl Client {
         }
     }
 
+    /// See [`Request::AllocateBatch`] (version 53): create a batch of storages at `location`
+    /// atomically in one round-trip, admitted together against quota and GPU room.
+    pub fn allocate_batch(
+        &mut self,
+        location: Location,
+        sizes: Vec<u64>,
+    ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.version < 53 {
+            return Err(Error::Protocol(format!(
+                "allocate_batch requires protocol version 53 (agreed version {})",
+                self.version
+            )));
+        }
+        let expected = sizes.len();
+        let request = Request::AllocateBatch { location, sizes };
+        match self.request(&request, &[])? {
+            (Response::AllocatedBatch { storages }, descriptors) => {
+                if storages.len() != expected || descriptors.len() != expected {
+                    return Err(Error::Protocol(format!(
+                        "allocate_batch returned {} records and {} descriptors for {expected} requested",
+                        storages.len(),
+                        descriptors.len()
+                    )));
+                }
+                Ok(storages
+                    .into_iter()
+                    .zip(descriptors)
+                    .map(|((storage, record), descriptor)| (storage, record, descriptor))
+                    .collect())
+            }
+            (other, _) => Err(unexpected("allocate_batch", &other)),
+        }
+    }
+
     /// See [`Request::Put`]: publish `tensors` in the storages `storages`, each a storage the
     /// server created for the caller ([`Client::allocate`]), which each tensor's
     /// [`TensorRecord::storage`] indexes.

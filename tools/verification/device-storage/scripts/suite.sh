@@ -43,6 +43,10 @@ MC_Sessions UnclaimedSession SessionScoped
 MC_Derive EarlyPublish DeriveHidden
 MC_Claims DiscardedReuse PublishedReadable
 MC_Device NoDeviceAdmission DeviceBound
+MC_Quota NoBatchAdmission QuotaBound
+MC_Quota BatchStatedAdmission QuotaBound
+MC_Device NoBatchDeviceAdmission DeviceBound
+MC_Quota PartialBatchGrant BatchAtomicity
 MC_Reclaim NoDeadline PendingFinality|Temporal
 MC_Reclaim DropDemandOnDeath Safety
 MC_Reclaim NoWindowExclusion Safety
@@ -55,7 +59,7 @@ MC_Reclaim WindowBlockDropsRequest Safety
 # configuration and the witnesses it must violate.
 witnesses="
 MC_Claims NoClaimAnew NoTakeover
-MC_Quota NoFullQuota NoAllocated
+MC_Quota NoFullQuota NoAllocated NoBatchAllocated
 MC_Tasks NoLostTask NoCancelledEnd NoOvertaking
 MC_Restart NoHandover
 MC_Moves NoPacked NoRelocation NoPrune

@@ -43,7 +43,21 @@ pub(super) struct Read {
     pub(super) bytes: u64,
 }
 
-/// One converted weight: the source ranges its staging copies and the gather that writes it.
+/// One contiguous range of output matrices within a [`Converted`] weight that share an identical
+/// single-matrix [`nn::Runs`] gather table, stepping by `runs.input` bytes in staging per matrix.
+pub(super) struct PeriodicSlice {
+    /// Byte offset inside the target weight where this slice's first output matrix begins.
+    pub(super) output_offset: u64,
+    /// 16-byte-aligned byte offset inside the weight's staging where matrix 0 of this slice reads.
+    pub(super) staging_offset: u64,
+    /// Number of consecutive output matrices covered by this slice (`>= 1`).
+    pub(super) matrices: u64,
+    /// The gather that writes one matrix of this slice from `staging + staging_offset`, repeated
+    /// `matrices` times stepping `runs.input` bytes per matrix.
+    pub(super) runs: Arc<nn::Runs>,
+}
+
+/// One converted weight: the source ranges its staging copies and the gather slices that write it.
 pub(super) struct Converted {
     /// The weight's position among the manifest's target storages.
     pub(super) storage: u32,
@@ -51,9 +65,39 @@ pub(super) struct Converted {
     pub(super) reads: Vec<Read>,
     /// The bytes of the staging.
     pub(super) staging: u64,
-    /// The gather that writes the weight from the staging (one input matrix, the staging).
-    pub(super) runs: nn::Runs,
+    /// Disjoint contiguous output slices covering `[0..target_bytes)`; unsplit periodic stacks
+    /// emit 1 slice (`matrices = M`), multi-GPU apportioned stacks emit 1 slice per contiguous
+    /// source assignment sharing one memoized `Arc<nn::Runs>`, and irregular weights emit 1
+    /// whole-weight slice (`matrices = 1`).
+    pub(super) slices: Vec<PeriodicSlice>,
 }
+
+/// One copy operation of matrix 0 of a periodic stacked conversion, used both to verify
+/// periodicity across all matrices and as a memoization key across identical layers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MatrixCopyKey {
+    base: i64,
+    src_form: usize,
+    src_offset: u64,
+    src_pitch: u64,
+    tgt_offset: u64,
+    tgt_pitch: u64,
+    length: u64,
+    rows: u64,
+}
+
+/// Cache key for periodic single-matrix [`nn::Runs`] shared across layers with identical shapes
+/// and staging layouts. Valid for the lifetime of one [`plan`] call where [`FormCache`] keeps
+/// every referenced `Arc<Form>` alive at a stable address.
+#[derive(PartialEq, Eq, Hash)]
+struct RunsCacheKey {
+    target_form: usize,
+    run: u64,
+    input_stride: u64,
+    ops: Vec<MatrixCopyKey>,
+}
+
+type RunsCache = HashMap<RunsCacheKey, Arc<nn::Runs>>;
 
 /// An encoded group's conversion between its stored and its canonical bytes: matrix by matrix,
 /// at the runs of its layout.
@@ -264,6 +308,7 @@ pub(super) fn plan(
         }
     }
 
+    let mut runs_cache = RunsCache::new();
     wanted
         .iter()
         .filter_map(|&storage| {
@@ -284,6 +329,7 @@ pub(super) fn plan(
                 copies,
                 fills,
                 (storage, target),
+                &mut runs_cache,
             )
         })
         .collect()
@@ -309,6 +355,7 @@ fn weight(
     copies: &[&ManifestCopy],
     fills: &[&Fill],
     (storage, target): (u32, &ManifestStorage),
+    runs_cache: &mut RunsCache,
 ) -> Option<Converted> {
     let length = target.layout.bytes;
 
@@ -363,6 +410,12 @@ fn weight(
         if !is_device {
             return None;
         }
+        // Align `staging` so `staging - start` is 128-byte aligned: every complete matrix after
+        // a split keeps its natural alignment in staging (preserving wide gather runs and matching
+        // source/destination copy alignment).
+        let want_mod = start % 128;
+        let cur_mod = staging % 128;
+        staging += (want_mod + 128 - cur_mod) % 128;
         placed.insert((rank, read), (start, staging));
         reads.push(Read {
             source,
@@ -370,9 +423,376 @@ fn weight(
             at: staging,
             bytes: end - start,
         });
-        staging = (staging + end - start).next_multiple_of(256);
+        staging += end - start;
     }
 
+    // Fast path for stacked multi-matrix weights (e.g. 256 MoE experts): partition output
+    // matrices into maximal contiguous periodic slices (1 slice for unsplit stacks, 2+ slices
+    // when source apportionment splits experts across GPUs) so every slice shares the memoized
+    // single-matrix `nn::Runs` index instead of expanding tens of millions of runs.
+    if let Some(slices) = try_periodic_slices(
+        sources, stagings, copies, fills, length, staging, &placed, runs_cache,
+    ) {
+        return Some(Converted {
+            storage,
+            reads,
+            staging,
+            slices,
+        });
+    }
+
+    // General fallback: compute one whole-weight gather (`matrices = 1`).
+    let runs = unfactored_runs(
+        sources, stagings, copies, fills, length, staging, &ranges, &placed,
+    )?;
+    Some(Converted {
+        storage,
+        reads,
+        staging,
+        slices: vec![PeriodicSlice {
+            output_offset: 0,
+            staging_offset: 0,
+            matrices: 1,
+            runs: Arc::new(runs),
+        }],
+    })
+}
+
+/// Resolves one manifest copy's staging base offset, optional source [`Form`], and canonical
+/// geometry into a comparable [`MatrixCopyKey`] plus borrowed [`Form`].
+fn resolve_matrix_copy<'a>(
+    copy: &ManifestCopy,
+    sources: &'a HashMap<u32, Group>,
+    placed: &BTreeMap<(u32, u32), (u64, u64)>,
+) -> Option<(MatrixCopyKey, Option<&'a Form>)> {
+    let (base, src_form, src_offset) = match copy.source.space {
+        Space::Staging { staging } => {
+            let group = sources.get(&staging)?;
+            let &(start, at) = placed.get(&(group.rank, group.storage))?;
+            // Signed because a right-half TP slice or mid-matrix split can have `start > group.start`
+            // with `at == 0`; `base + form.held(...)` is always non-negative for every copied run.
+            let base = i64::try_from(at)
+                .ok()?
+                .checked_add(i64::try_from(group.start).ok()?)?
+                .checked_sub(i64::try_from(start).ok()?)?;
+            (base, Some(group.form.as_ref()), copy.source.offset)
+        }
+        Space::Storage { storage: read } => {
+            let &(start, at) = placed.get(&(copy.source.rank, read))?;
+            let base = i64::try_from(at)
+                .ok()?
+                .checked_add(i64::try_from(copy.source.offset).ok()?)?
+                .checked_sub(i64::try_from(start).ok()?)?;
+            (base, None, 0)
+        }
+    };
+    let src_form_ptr = src_form.map_or(0, |form| std::ptr::from_ref(form) as usize);
+    Some((
+        MatrixCopyKey {
+            base,
+            src_form: src_form_ptr,
+            src_offset,
+            src_pitch: copy.source_pitch,
+            tgt_offset: copy.target.offset,
+            tgt_pitch: copy.target_pitch,
+            length: copy.length,
+            rows: copy.rows,
+        },
+        src_form,
+    ))
+}
+
+/// Factors a stacked multi-matrix conversion into maximal contiguous [`PeriodicSlice`]s, each
+/// reusing a memoized single-matrix [`nn::Runs`] repeated `matrices` times (`gather_runs.cu`
+/// addresses `source + staging_offset + matrix * input + index[run] * run_bytes`).
+///
+/// Normalizing each slice's staging bases relative to its 16-byte-aligned `staging_offset` lets
+/// multi-GPU apportioned expert stacks (e.g. experts `0..k` from GPU A and `k..M` from GPU B)
+/// share the exact same single-matrix `Arc<nn::Runs>` across both slices and across layers.
+#[allow(clippy::too_many_arguments)]
+fn try_periodic_slices(
+    sources: &HashMap<u32, Group>,
+    stagings: &[(u32, Group)],
+    copies: &[&ManifestCopy],
+    fills: &[&Fill],
+    length: u64,
+    staging_bytes: u64,
+    placed: &BTreeMap<(u32, u32), (u64, u64)>,
+    runs_cache: &mut RunsCache,
+) -> Option<Vec<PeriodicSlice>> {
+    /// Maximum periodic slices allowed per stacked weight before falling back to one unfactored
+    /// gather launch, bounding per-weight kernel launches while covering multi-GPU splits.
+    const MAX_SLICES: usize = 32;
+
+    if !fills.is_empty() || stagings.len() < 2 || copies.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<(u32, &Group)> = stagings.iter().map(|(id, group)| (*id, group)).collect();
+    ordered.sort_unstable_by_key(|(_, group)| group.start);
+
+    let matrix_count = ordered.len();
+    let first_form = &ordered[0].1.form;
+    let matrix_bytes = first_form.held;
+    if matrix_bytes == 0 || (matrix_count as u64).checked_mul(matrix_bytes) != Some(length) {
+        return None;
+    }
+    let mut staging_to_matrix: HashMap<u32, usize> = HashMap::with_capacity(matrix_count);
+    for (matrix, &(id, group)) in ordered.iter().enumerate() {
+        if group.start != matrix as u64 * matrix_bytes
+            || group.length != matrix_bytes
+            || !Arc::ptr_eq(&group.form, first_form)
+        {
+            return None;
+        }
+        staging_to_matrix.insert(id, matrix);
+    }
+
+    let mut per_matrix: Vec<Vec<&ManifestCopy>> = vec![Vec::new(); matrix_count];
+    for &copy in copies {
+        let Space::Staging { staging } = copy.target.space else {
+            return None;
+        };
+        let &matrix = staging_to_matrix.get(&staging)?;
+        per_matrix[matrix].push(copy);
+    }
+    if per_matrix.iter().any(Vec::is_empty) {
+        return None;
+    }
+    for list in &mut per_matrix {
+        list.sort_unstable_by_key(|copy| {
+            (
+                copy.target.offset,
+                copy.target_pitch,
+                copy.rows,
+                copy.length,
+            )
+        });
+    }
+
+    let mut resolved_ops: Vec<Vec<MatrixCopyKey>> = Vec::with_capacity(matrix_count);
+    let mut resolved_forms: Vec<Vec<Option<&Form>>> = Vec::with_capacity(matrix_count);
+    for list in &per_matrix {
+        let mut ops = Vec::with_capacity(list.len());
+        let mut forms = Vec::with_capacity(list.len());
+        for &copy in list {
+            let (key, form) = resolve_matrix_copy(copy, sources, placed)?;
+            ops.push(key);
+            forms.push(form);
+        }
+        resolved_ops.push(ops);
+        resolved_forms.push(forms);
+    }
+
+    let same_shape = |a: &MatrixCopyKey, b: &MatrixCopyKey| {
+        a.src_form == b.src_form
+            && a.src_offset == b.src_offset
+            && a.src_pitch == b.src_pitch
+            && a.tgt_offset == b.tgt_offset
+            && a.tgt_pitch == b.tgt_pitch
+            && a.length == b.length
+            && a.rows == b.rows
+    };
+
+    let mut slices = Vec::new();
+    let mut start = 0_usize;
+    while start < matrix_count {
+        if slices.len() >= MAX_SLICES {
+            return None;
+        }
+        let base_ops = &resolved_ops[start];
+        let base_forms = &resolved_forms[start];
+
+        // Find the longest contiguous run `[start..end)` stepping by a constant non-negative
+        // staging stride across every copy of the matrix.
+        let mut end = start + 1;
+        let mut input_stride = 0_u64;
+        if end < matrix_count && resolved_ops[end].len() == base_ops.len() {
+            let next_ops = &resolved_ops[end];
+            if let Some(stride_i64) = next_ops[0].base.checked_sub(base_ops[0].base)
+                && let Ok(stride) = u64::try_from(stride_i64)
+                && base_ops.iter().zip(next_ops).all(|(a, b)| {
+                    same_shape(a, b) && a.base.checked_add(stride_i64) == Some(b.base)
+                })
+            {
+                input_stride = stride;
+                end += 1;
+                while end < matrix_count && resolved_ops[end].len() == base_ops.len() {
+                    let Some(delta) = i64::try_from(end - start)
+                        .ok()
+                        .and_then(|step| step.checked_mul(stride_i64))
+                    else {
+                        break;
+                    };
+                    let cand_ops = &resolved_ops[end];
+                    if base_ops
+                        .iter()
+                        .zip(cand_ops)
+                        .all(|(a, b)| same_shape(a, b) && a.base.checked_add(delta) == Some(b.base))
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let slice_matrices = (end - start) as u64;
+        // Anchor the slice's staging base on a 16-byte boundary so `Converter::convert` keeps
+        // 16-byte `u128` vectorization while normalizing offsets across identical source slices.
+        // Clamp to 0 when `min_base < 0` (right-half slice / mid-matrix split where `start > group.start`).
+        let min_base = base_ops.iter().map(|op| op.base).min()?;
+        let staging_offset = if min_base > 0 {
+            (min_base as u64) & !15_u64
+        } else {
+            0
+        };
+        let norm_ops: Vec<MatrixCopyKey> = base_ops
+            .iter()
+            .map(|op| MatrixCopyKey {
+                base: op.base - staging_offset as i64,
+                ..*op
+            })
+            .collect();
+
+        // Finest run dividing this slice's forms, copy geometry, and normalized staging offsets.
+        let mut run = 0_u64;
+        let mut divide = |value: u64| run = gcd(run, value);
+        for value in [first_form.run, first_form.held, first_form.canonical] {
+            divide(value);
+        }
+        for (op, form) in norm_ops.iter().zip(base_forms) {
+            for value in [
+                op.base.unsigned_abs(),
+                op.src_offset,
+                op.src_pitch,
+                op.tgt_offset,
+                op.tgt_pitch,
+                op.length,
+            ] {
+                divide(value);
+            }
+            if let Some(form) = form {
+                for value in [form.run, form.held, form.canonical] {
+                    divide(value);
+                }
+            }
+        }
+        if run == 0 {
+            return None;
+        }
+
+        let cache_key = RunsCacheKey {
+            target_form: Arc::as_ptr(first_form) as usize,
+            run,
+            input_stride,
+            ops: norm_ops.clone(),
+        };
+        let runs = if let Some(cached) = runs_cache.get(&cache_key) {
+            let max_end = cached
+                .index
+                .iter()
+                .filter(|&&slot| slot != nn::Runs::ZERO)
+                .copied()
+                .max()
+                .map_or(0, |slot| (u64::from(slot) + 1) * run);
+            if max_end > 0 {
+                let last_end = staging_offset
+                    .checked_add((slice_matrices - 1).checked_mul(input_stride)?)?
+                    .checked_add(max_end)?;
+                if last_end > staging_bytes {
+                    return None;
+                }
+            }
+            Arc::clone(cached)
+        } else {
+            let mut canonical: Vec<Option<Position>> =
+                vec![None; (first_form.canonical / run) as usize];
+            let mut max_pos = 0_u64;
+            let mut has_pos = false;
+            for (op, form) in norm_ops.iter().zip(base_forms) {
+                for row in 0..op.rows {
+                    let (from, into) = (
+                        op.src_offset + row * op.src_pitch,
+                        op.tgt_offset + row * op.tgt_pitch,
+                    );
+                    for done in (0..op.length).step_by(run as usize) {
+                        let held_offset = match form {
+                            Some(form) => form.held(from + done)?,
+                            None => from + done,
+                        };
+                        let position =
+                            u64::try_from(op.base.checked_add(i64::try_from(held_offset).ok()?)?)
+                                .ok()?;
+                        if !position.is_multiple_of(run) {
+                            return None;
+                        }
+                        max_pos = max_pos.max(position);
+                        has_pos = true;
+                        *canonical.get_mut(((into + done) / run) as usize)? = Some(position);
+                    }
+                }
+            }
+            if has_pos {
+                let last_end = staging_offset
+                    .checked_add((slice_matrices - 1).checked_mul(input_stride)?)?
+                    .checked_add(max_pos)?
+                    .checked_add(run)?;
+                if last_end > staging_bytes {
+                    return None;
+                }
+            }
+
+            let mut written: Vec<Option<u32>> = vec![None; (matrix_bytes / run) as usize];
+            for held in (0..matrix_bytes).step_by(run as usize) {
+                let position = match first_form.canonical(held) {
+                    None => nn::Runs::ZERO,
+                    Some(byte) => {
+                        let pos = (*canonical.get((byte / run) as usize)?)?;
+                        let index = u32::try_from(pos / run).ok()?;
+                        if index == nn::Runs::ZERO {
+                            return None;
+                        }
+                        index
+                    }
+                };
+                *written.get_mut((held / run) as usize)? = Some(position);
+            }
+            let index: Vec<u32> = written.into_iter().collect::<Option<_>>()?;
+            let built = Arc::new(nn::Runs {
+                run: usize::try_from(run).ok()?,
+                input: usize::try_from(input_stride).ok()?,
+                index,
+            });
+            runs_cache.insert(cache_key, Arc::clone(&built));
+            built
+        };
+
+        slices.push(PeriodicSlice {
+            output_offset: start as u64 * matrix_bytes,
+            staging_offset,
+            matrices: slice_matrices,
+            runs,
+        });
+        start = end;
+    }
+
+    Some(slices)
+}
+
+/// General whole-weight gather (`matrices = 1`), covering irregular layouts, widened 1D tensors,
+/// padding fills, and non-periodic splits.
+#[allow(clippy::too_many_arguments)]
+fn unfactored_runs(
+    sources: &HashMap<u32, Group>,
+    stagings: &[(u32, Group)],
+    copies: &[&ManifestCopy],
+    fills: &[&Fill],
+    length: u64,
+    staging: u64,
+    ranges: &BTreeMap<(u32, u32), (u64, u64)>,
+    placed: &BTreeMap<(u32, u32), (u64, u64)>,
+) -> Option<nn::Runs> {
     // The finest run: every form's run, every copy's offsets, lengths and pitches, and every
     // range and group bound divides it.
     let mut run = 0_u64;
@@ -399,7 +819,7 @@ fn weight(
             }
         }
     }
-    for (&key, &(start, _)) in &ranges {
+    for (&key, &(start, _)) in ranges {
         let (_, at) = placed[&key];
         divide(start);
         divide(at);
@@ -476,15 +896,10 @@ fn weight(
     }
     let index: Vec<u32> = written.into_iter().collect::<Option<_>>()?;
 
-    Some(Converted {
-        storage,
-        reads,
-        staging,
-        runs: nn::Runs {
-            run: run as usize,
-            input: staging as usize,
-            index,
-        },
+    Some(nn::Runs {
+        run: run as usize,
+        input: staging as usize,
+        index,
     })
 }
 
@@ -494,6 +909,44 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
         (a, b) = (b, a % b);
     }
     a
+}
+
+#[cfg(test)]
+impl Converted {
+    /// Applies every slice's gather over `staging` using the exact addressing of
+    /// `gather_runs.cu`: `target[output_offset + m * output + r] =
+    /// staging[staging_offset + m * runs.input + runs.index[r] * runs.run]`.
+    fn apply(&self, staging: &[u8]) -> Vec<u8> {
+        let total_output: usize = self
+            .slices
+            .iter()
+            .map(|slice| {
+                slice.output_offset as usize + slice.matrices as usize * slice.runs.output()
+            })
+            .max()
+            .unwrap_or(0);
+        let mut output = vec![0u8; total_output];
+        for slice in &self.slices {
+            let matrices = slice.matrices as usize;
+            let matrix_output = slice.runs.output();
+            let run = slice.runs.run;
+            let out_base = slice.output_offset as usize;
+            let stg_base = slice.staging_offset as usize;
+            for matrix in 0..matrices {
+                let into = &mut output
+                    [out_base + matrix * matrix_output..out_base + (matrix + 1) * matrix_output];
+                let source_base = stg_base + matrix * slice.runs.input;
+                for (slot, &source_run) in slice.runs.index.iter().enumerate() {
+                    if source_run != nn::Runs::ZERO {
+                        let from = source_base + source_run as usize * run;
+                        into[slot * run..(slot + 1) * run]
+                            .copy_from_slice(&staging[from..from + run]);
+                    }
+                }
+            }
+        }
+        output
+    }
 }
 
 #[cfg(test)]
@@ -662,8 +1115,13 @@ mod tests {
                     (read.offset as usize, read.at as usize, read.bytes as usize);
                 staging[at..at + bytes].copy_from_slice(&image[from..from + bytes]);
             }
+            assert_eq!(weight.slices.len(), 1);
             assert_eq!(
-                weight.runs.apply(&staging, 1).unwrap(),
+                weight.slices[0].matrices, 2,
+                "two identical experts factor into matrices=2"
+            );
+            assert_eq!(
+                weight.apply(&staging),
                 arranged(&checkpoint, &half),
                 "rows {first}.. of each expert"
             );
@@ -752,10 +1210,7 @@ mod tests {
             let (from, at, bytes) = (read.offset as usize, read.at as usize, read.bytes as usize);
             staging[at..at + bytes].copy_from_slice(&image[from..from + bytes]);
         }
-        assert_eq!(
-            weight.runs.apply(&staging, 1).unwrap(),
-            arranged(&checkpoint, &half)
-        );
+        assert_eq!(weight.apply(&staging), arranged(&checkpoint, &half));
     }
 
     /// Loads `source` with `layout` and `shape` through `WeightLoader`, returning the retained
@@ -885,7 +1340,7 @@ mod tests {
             let (from, at, bytes) = (read.offset as usize, read.at as usize, read.bytes as usize);
             staging[at..at + bytes].copy_from_slice(&image[from..from + bytes]);
         }
-        assert_eq!(weight.runs.apply(&staging, 1).unwrap(), expected, "{label}");
+        assert_eq!(weight.apply(&staging), expected, "{label}");
     }
 
     /// A 3D stacked checkpoint tensor (`[experts, 2 * inter, hidden]` for `gate_up_proj` and
@@ -1230,5 +1685,299 @@ mod tests {
             "{:?}",
             manifest.missing
         );
+    }
+
+    /// Two stacked expert layers with identical shapes share one memoized single-matrix `nn::Runs`
+    /// (`Arc::ptr_eq`) and factor into `matrices == experts` on both splitting (`TP1 -> TP2`) and
+    /// joining (`TP2 -> TP1`).
+    #[test]
+    fn stacked_expert_layers_factor_periodically_and_share_runs() {
+        let up_gate_layout = UP_GATE.padded(128, 1);
+        let experts = 4usize;
+        let inter = 128usize;
+        let hidden = 64usize;
+        let directory = tempfile::tempdir().unwrap();
+        let vals = |seed: usize| -> Vec<f32> {
+            (0..experts * 2 * inter * hidden)
+                .map(|i| ((i * seed + 3) % 1021) as f32 * 0.25)
+                .collect()
+        };
+        write_checkpoint(
+            directory.path(),
+            &[&stored(
+                DType::BF16,
+                &[
+                    ("layer0.gate_up", vec![experts, 2 * inter, hidden], vals(7)),
+                    ("layer1.gate_up", vec![experts, 2 * inter, hidden], vals(13)),
+                ],
+            )],
+        );
+        let checkpoint = Checkpoint::open(directory.path()).unwrap();
+
+        let load_layer = |name: &str, col_start: usize, width: usize| {
+            let mut parts = Vec::with_capacity(experts * 2);
+            for expert in 0..experts {
+                let base = (expert * 2 * inter * hidden) as u64;
+                parts.push((
+                    name.to_owned(),
+                    PartBlock {
+                        start: base + ((inter + col_start) * hidden) as u64,
+                        rows: width as u64,
+                        columns: hidden as u64,
+                        row_stride: hidden as u64,
+                    },
+                ));
+                parts.push((
+                    name.to_owned(),
+                    PartBlock {
+                        start: base + (col_start * hidden) as u64,
+                        rows: width as u64,
+                        columns: hidden as u64,
+                        row_stride: hidden as u64,
+                    },
+                ));
+            }
+            let shape = Shape::from((experts, 2 * width, hidden));
+            load_arranged(
+                &checkpoint,
+                name,
+                &WeightSource::Blocks {
+                    parts,
+                    shape: shape.clone(),
+                },
+                up_gate_layout,
+                &shape,
+            )
+        };
+
+        let half = inter / 2;
+        let (l0_r0_k, l0_r0_b) = load_layer("layer0.gate_up", 0, half);
+        let (l0_r1_k, l0_r1_b) = load_layer("layer0.gate_up", half, half);
+        let (l1_r0_k, l1_r0_b) = load_layer("layer1.gate_up", 0, half);
+        let (l1_r1_k, l1_r1_b) = load_layer("layer1.gate_up", half, half);
+        let (l0_full_k, l0_full_b) = load_layer("layer0.gate_up", 0, inter);
+        let (l1_full_k, l1_full_b) = load_layer("layer1.gate_up", 0, inter);
+
+        let r0_rec0 = storage::key::device_weight(&storage_key(&l0_r0_k), &gpu(0));
+        let r0_rec1 = storage::key::device_weight(&storage_key(&l1_r0_k), &gpu(0));
+        let r1_rec0 = storage::key::device_weight(&storage_key(&l0_r1_k), &gpu(1));
+        let r1_rec1 = storage::key::device_weight(&storage_key(&l1_r1_k), &gpu(1));
+        let tgt_rec0 = storage::key::device_weight(&storage_key(&l0_full_k), &gpu(2));
+        let tgt_rec1 = storage::key::device_weight(&storage_key(&l1_full_k), &gpu(2));
+
+        let request = Request {
+            source: Epoch {
+                ranks: vec![
+                    Rank {
+                        gpu: Some(gpu(0)),
+                        storages: vec![
+                            storage(&l0_r0_k, r0_rec0).unwrap(),
+                            storage(&l1_r0_k, r0_rec1).unwrap(),
+                        ],
+                    },
+                    Rank {
+                        gpu: Some(gpu(1)),
+                        storages: vec![
+                            storage(&l0_r1_k, r1_rec0).unwrap(),
+                            storage(&l1_r1_k, r1_rec1).unwrap(),
+                        ],
+                    },
+                ],
+            },
+            target: Epoch {
+                ranks: vec![Rank {
+                    gpu: Some(gpu(2)),
+                    storages: vec![
+                        storage(&l0_full_k, tgt_rec0).unwrap(),
+                        storage(&l1_full_k, tgt_rec1).unwrap(),
+                    ],
+                }],
+            },
+            gpus: vec![gpu(2)],
+            links: all_links(3),
+            ends: Vec::new(),
+            task_ns: 0,
+            pools: Vec::new(),
+            rows: Vec::new(),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        let converted = plan(&request, &manifest, 0, &[0, 1]);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0].slices.len(), 1);
+        assert_eq!(converted[1].slices.len(), 1);
+        assert_eq!(converted[0].slices[0].matrices, experts as u64);
+        assert_eq!(converted[1].slices[0].matrices, experts as u64);
+        assert!(
+            Arc::ptr_eq(&converted[0].slices[0].runs, &converted[1].slices[0].runs),
+            "identical stacked layers must share one memoized Arc<nn::Runs>"
+        );
+
+        let by_key: HashMap<storage::Key, &[u8]> = HashMap::from([
+            (r0_rec0, l0_r0_b.as_slice()),
+            (r0_rec1, l1_r0_b.as_slice()),
+            (r1_rec0, l0_r1_b.as_slice()),
+            (r1_rec1, l1_r1_b.as_slice()),
+        ]);
+        for (weight, expected) in converted.iter().zip([&l0_full_b, &l1_full_b]) {
+            let mut staging = vec![0xEE_u8; weight.staging as usize];
+            for read in &weight.reads {
+                let Region::Tensor { key, .. } = read.source else {
+                    panic!("expected tensor read");
+                };
+                let image = by_key[&key];
+                let (from, at, bytes) =
+                    (read.offset as usize, read.at as usize, read.bytes as usize);
+                staging[at..at + bytes].copy_from_slice(&image[from..from + bytes]);
+            }
+            assert_eq!(weight.apply(&staging), *expected);
+        }
+    }
+
+    /// When a stacked expert weight's experts span multiple source storages with stride
+    /// discontinuities and right-half slices (`start > group.start`, yielding negative
+    /// `MatrixCopyKey::base` on matrix 0), `plan` factors it into 3 single-matrix periodic slices
+    /// instead of falling back to an unfactored whole-weight gather and reproduces exact bytes.
+    #[test]
+    fn apportioned_stacked_experts_factor_into_shared_periodic_slices() {
+        let up_gate_layout = UP_GATE.padded(128, 1);
+        let experts = 8usize;
+        let inter = 128usize;
+        let hidden = 64usize;
+        let directory = tempfile::tempdir().unwrap();
+        let vals: Vec<f32> = (0..experts * 2 * inter * hidden)
+            .map(|i| ((i * 19 + 5) % 1021) as f32 * 0.25)
+            .collect();
+        write_checkpoint(
+            directory.path(),
+            &[&stored(
+                DType::BF16,
+                &[("e.gate_up", vec![experts, 2 * inter, hidden], vals)],
+            )],
+        );
+        let checkpoint = Checkpoint::open(directory.path()).unwrap();
+
+        let load_range =
+            |expert_start: usize, expert_count: usize, col_start: usize, width: usize| {
+                let mut parts = Vec::with_capacity(expert_count * 2);
+                for expert in expert_start..expert_start + expert_count {
+                    let base = (expert * 2 * inter * hidden) as u64;
+                    parts.push((
+                        "e.gate_up".to_owned(),
+                        PartBlock {
+                            start: base + ((inter + col_start) * hidden) as u64,
+                            rows: width as u64,
+                            columns: hidden as u64,
+                            row_stride: hidden as u64,
+                        },
+                    ));
+                    parts.push((
+                        "e.gate_up".to_owned(),
+                        PartBlock {
+                            start: base + (col_start * hidden) as u64,
+                            rows: width as u64,
+                            columns: hidden as u64,
+                            row_stride: hidden as u64,
+                        },
+                    ));
+                }
+                let shape = Shape::from((expert_count, 2 * width, hidden));
+                load_arranged(
+                    &checkpoint,
+                    "e.gate_up",
+                    &WeightSource::Blocks {
+                        parts,
+                        shape: shape.clone(),
+                    },
+                    up_gate_layout,
+                    &shape,
+                )
+            };
+
+        // Place 3 source storages with a different intermediate width in the middle:
+        // - GPU 0 holds experts 0..3 at width `inter` (right half `inter/2..inter`, so expert 0's
+        //   read starts past `group.start`, exercising negative `MatrixCopyKey::base`).
+        // - GPU 1 holds experts 3..5 at width `3 * inter / 4` (still requires conversion into
+        //   `inter/2` with a different `input_stride` -> forces a distinct periodic slice).
+        // - GPU 2 holds experts 5..8 at width `inter` (third periodic slice).
+        let (src0_k, src0_b) = load_range(0, 3, 0, inter);
+        let (src1_k, src1_b) = load_range(3, 2, inter / 4, 3 * inter / 4);
+        let (src2_k, src2_b) = load_range(5, 3, 0, inter);
+        let (tgt_k, tgt_b) = load_range(0, experts, inter / 2, inter / 2);
+        let src0_rec = storage::key::device_weight(&storage_key(&src0_k), &gpu(0));
+        let src1_rec = storage::key::device_weight(&storage_key(&src1_k), &gpu(1));
+        let src2_rec = storage::key::device_weight(&storage_key(&src2_k), &gpu(2));
+        let tgt_rec = storage::key::device_weight(&storage_key(&tgt_k), &gpu(3));
+
+        let request = Request {
+            source: Epoch {
+                ranks: vec![
+                    Rank {
+                        gpu: Some(gpu(0)),
+                        storages: vec![storage(&src0_k, src0_rec).unwrap()],
+                    },
+                    Rank {
+                        gpu: Some(gpu(1)),
+                        storages: vec![storage(&src1_k, src1_rec).unwrap()],
+                    },
+                    Rank {
+                        gpu: Some(gpu(2)),
+                        storages: vec![storage(&src2_k, src2_rec).unwrap()],
+                    },
+                ],
+            },
+            target: Epoch {
+                ranks: vec![Rank {
+                    gpu: Some(gpu(3)),
+                    storages: vec![storage(&tgt_k, tgt_rec).unwrap()],
+                }],
+            },
+            gpus: vec![gpu(3)],
+            links: all_links(4),
+            ends: Vec::new(),
+            task_ns: 0,
+            pools: Vec::new(),
+            rows: Vec::new(),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        let converted = plan(&request, &manifest, 0, &[0]);
+        assert_eq!(converted.len(), 1);
+        let weight = &converted[0];
+        assert_eq!(
+            weight.slices.len(),
+            3,
+            "expected 3 periodic slices across stride discontinuities, got {}",
+            weight.slices.len()
+        );
+        assert_eq!(
+            weight.slices.iter().map(|s| s.matrices).collect::<Vec<_>>(),
+            vec![3, 2, 3]
+        );
+        for slice in &weight.slices {
+            assert_eq!(
+                slice.staging_offset % 16,
+                0,
+                "slice staging_offset must stay 16-byte aligned for u128 gather"
+            );
+            assert!(
+                slice.runs.output() == tgt_b.len() / experts,
+                "every slice must hold a single-matrix gather table, not an unfactored full-weight table"
+            );
+        }
+
+        let by_key: HashMap<storage::Key, &[u8]> = HashMap::from([
+            (src0_rec, src0_b.as_slice()),
+            (src1_rec, src1_b.as_slice()),
+            (src2_rec, src2_b.as_slice()),
+        ]);
+        let mut staging = vec![0xEE_u8; weight.staging as usize];
+        for read in &weight.reads {
+            let Region::Tensor { key, .. } = read.source else {
+                panic!("expected tensor read");
+            };
+            let image = by_key[&key];
+            let (from, at, len) = (read.offset as usize, read.at as usize, read.bytes as usize);
+            staging[at..at + len].copy_from_slice(&image[from..from + len]);
+        }
+        assert_eq!(weight.apply(&staging), tgt_b);
     }
 }
