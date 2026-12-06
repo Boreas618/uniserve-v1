@@ -835,7 +835,7 @@ fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them
     let observer = Arc::new(Observer::new(Duration::from_secs(60)));
     let recorder = crate::test_support::recorder();
     let trial = |observer: &Arc<Observer>, switch: Instant| {
-        let replica = Baseline::new(
+        let replica = TrialBaseline::new(
             Arc::clone(observer),
             TARGET,
             Some(SERVING),

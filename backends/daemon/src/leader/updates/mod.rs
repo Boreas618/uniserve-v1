@@ -42,9 +42,9 @@ use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
 use crate::updates::change::{Convergence, Serving, Sides};
-use crate::updates::interference::{Throttle, Throttling, control as throttle_control};
+use crate::updates::interference::{StepRateLimiter, Throttle, control as throttle_control};
 use crate::updates::observe::{
-    Baseline, Observer, Trial, controller_options, span as observe_span,
+    Observer, Trial, TrialBaseline, controller_options, span as observe_span,
 };
 use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
 use hlse_core::updater as core;

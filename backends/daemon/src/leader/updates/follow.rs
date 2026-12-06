@@ -292,7 +292,7 @@ impl Replica {
                         Trial::begin(
                             epoch
                                 .map(|epoch| {
-                                    Baseline::new(
+                                    TrialBaseline::new(
                                         Arc::clone(&self.observer),
                                         epoch,
                                         Some(epoch),
@@ -473,14 +473,14 @@ impl Replicas {
                 let slowdown = options.transfer_slowdown?;
                 let serving = replica.client()?;
                 let observer = replica.observer();
-                let throttling = Throttling::new(
+                let limiter = StepRateLimiter::new(
                     &observer,
                     serving.epoch(),
                     slowdown,
                     options,
                     Instant::now(),
                 );
-                Some((observer, throttling))
+                Some((observer, limiter))
             })
             .collect();
         let steps = Arc::new(std::sync::Mutex::new(proto::admin::StepTime::default()));
@@ -770,7 +770,7 @@ impl Replicas {
                 let began_trial = updater.begin_trial(|switch| {
                     let baselines = judged()
                         .map(|observer| {
-                            Baseline::new(
+                            TrialBaseline::new(
                                 Arc::clone(observer),
                                 epoch,
                                 previous_epoch,
