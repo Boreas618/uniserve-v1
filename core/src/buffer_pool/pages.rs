@@ -75,6 +75,7 @@ use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, Requ
 use crate::machine::Machine;
 
 use super::arena;
+use super::util::contains_u8;
 #[cfg(verus_keep_ghost)]
 use super::{
     bid_seq_count, block_refs_ok_fields, block_roles_ok_fields, copy_is_priv_write,
@@ -132,6 +133,14 @@ pub(crate) enum Continuation {
     Task,
 }
 
+/// A publish relocation demand waiting for its destination arena to grow or free pages.
+pub(crate) struct UnpublishedItem {
+    pub(crate) ledger: QueueId,
+    pub(crate) block: BlockId,
+    pub(crate) page_index: usize,
+    pub(crate) demand: arena::Demand,
+}
+
 /// What a ledger's output asks of the pool itself: the outputs the pool carries out are
 /// forwarded to its backend as they leave the ledger.
 pub(crate) enum Effect {
@@ -141,6 +150,11 @@ pub(crate) enum Effect {
     Repointed { set: usize, from: Page, to: Location },
     /// The page sets of `demands` found no room.
     Short { demands: Vec<arena::Demand> },
+    /// Publish relocation demands that found no room in their destination arena and will be
+    /// retried once the destination arena grows or frees pages.
+    Unpublished { ledger: QueueId, demands: Vec<arena::Demand> },
+    /// Arena regions that had pages freed so waiting publish relocations targeting them retry.
+    Freed { arenas: Vec<u8> },
 }
 
 /// The question `allocate`, put to a queue pair's allocator. Answering it consumes it
@@ -764,6 +778,7 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
             final(self).blocks@ == old(self).blocks@,
     {
         let mut effects: Vec<Effect> = Vec::new();
@@ -801,7 +816,26 @@ impl BufferPool {
                 arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate { ledger: queue, question: q })),
                 arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate { ledger: queue, question: q })),
                 arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, inner: m })),
-                arena::Output::Deallocate(d) => forward.push(Output::Freed { queue: lessee, pages: d.into_pages() }),
+                arena::Output::Deallocate(d) => {
+                    let pages = d.into_pages();
+                    let mut arenas: Vec<u8> = Vec::new();
+                    let mut pi: usize = 0;
+                    while pi < pages.len()
+                        invariant
+                            0 <= pi <= pages@.len(),
+                        decreases pages@.len() - pi,
+                    {
+                        let a = pages[pi].arena;
+                        if a <= 255 && !contains_u8(arenas.as_slice(), a as u8) {
+                            arenas.push(a as u8);
+                        }
+                        pi = pi + 1;
+                    }
+                    if arenas.len() > 0 {
+                        effects.push(Effect::Freed { arenas });
+                    }
+                    forward.push(Output::Freed { queue: lessee, pages });
+                }
                 arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.counted() }),
                 arena::Output::Fixed(f) => {
                     let (pages, fixed) = f.into_parts();
@@ -816,6 +850,9 @@ impl BufferPool {
                     effects.push(Effect::Repointed { set, from, to });
                 }
                 arena::Output::Shortage(sh) => effects.push(Effect::Short { demands: sh.into_unplaced() }),
+                arena::Output::Unpublished(u) => {
+                    effects.push(Effect::Unpublished { ledger: queue, demands: u.into_demands() });
+                }
             }
         }
         self.ask(forward);
@@ -841,6 +878,7 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
             final(self).blocks@ == old(self).blocks@,
     {
         let mut rest = outputs;
@@ -858,6 +896,7 @@ impl BufferPool {
                 self.owners == old(self).owners,
                 self.cache == old(self).cache,
                 self.classes == old(self).classes,
+                self.trial == old(self).trial,
                 self.blocks@ == old(self).blocks@,
             decreases rest@.len(),
         {
@@ -913,6 +952,34 @@ impl BufferPool {
                 Effect::Placed { ledger, set, pages } => self.placed(ledger, set, pages),
                 Effect::Repointed { set, from, to } => self.repointed(set, from, to),
                 Effect::Short { demands } => self.short(demands),
+                Effect::Unpublished { ledger, demands } => self.record_unpublished(ledger, demands),
+                Effect::Freed { arenas } => {
+                    let mut ai: usize = 0;
+                    while ai < arenas.len()
+                        invariant
+                            self.inv(),
+                            held_eq(self.ghost_held@, old(self).ghost_held@),
+                            held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                            self.ghost_commit@ == old(self).ghost_commit@,
+                            keeps_outputs(*old(self), *self),
+                            self.now == old(self).now,
+                            self.regions@.len() == old(self).regions@.len(),
+                            self.groups == old(self).groups,
+                            self.sessions == old(self).sessions,
+                            self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+                            self.owners.dom_spec() =~= old(self).owners.dom_spec(),
+                            self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                            forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                                old(self).copies.dom_spec().contains(t)
+                                && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                            ),
+                            0 <= ai <= arenas@.len(),
+                        decreases arenas@.len() - ai,
+                    {
+                        self.retry_unpublished(arenas[ai]);
+                        ai = ai + 1;
+                    }
+                }
             }
         }
     }
@@ -2536,7 +2603,577 @@ impl BufferPool {
         false
     }
 
-    /// Evicts the copies the cache holds in arena region `region` with a page past the arena's
+    /// Whether paged block `id` currently holds a page in arena `arena`.
+    pub(crate) fn block_has_page_in(&self, id: BlockId, arena: u32) -> bool {
+        if id >= self.blocks.len() {
+            return false;
+        }
+        let paged = match &self.blocks[id] {
+            Some(block) => match &block.paged {
+                Some(paged) => paged,
+                None => return false,
+            },
+            None => return false,
+        };
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            decreases paged.pages@.len() - i,
+        {
+            match paged.pages[i] {
+                Location::Page(page) => {
+                    if page.arena == arena {
+                        return true;
+                    }
+                },
+                Location::Tier(_) => {},
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// The dual-arena peer region of `region` when any open group pairs them as `[rw, ro]` for a
+    /// context class, or `None` for single-region classes.
+    pub(crate) fn dual_peer(&self, region: u8) -> Option<u8>
+        requires
+            self.inv(),
+    {
+        let mut g: usize = 0;
+        while g < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= g,
+            decreases self.groups.keys_spec().len() - g,
+        {
+            let group = self.groups.val_at(g);
+            let mut c: usize = 0;
+            while c < group.regions.len()
+                invariant
+                    0 <= c <= group.regions@.len(),
+                decreases group.regions@.len() - c,
+            {
+                let regs = &group.regions[c];
+                if regs.len() == 2 && regs[0] != regs[1] {
+                    if regs[0] == region {
+                        return Some(regs[1]);
+                    }
+                    if regs[1] == region {
+                        return Some(regs[0]);
+                    }
+                }
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+        None
+    }
+
+    /// The immutable publish destination region paired with mutable region `rw_region` (`[rw, ro]`
+    /// on any open group), or `None` when `rw_region` has no immutable partner.
+    pub(crate) fn immutable_region_for(&self, rw_region: u8) -> Option<u8>
+        requires
+            self.inv(),
+    {
+        let mut g: usize = 0;
+        while g < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= g,
+            decreases self.groups.keys_spec().len() - g,
+        {
+            let group = self.groups.val_at(g);
+            let mut c: usize = 0;
+            while c < group.regions.len()
+                invariant
+                    0 <= c <= group.regions@.len(),
+                decreases group.regions@.len() - c,
+            {
+                let regs = &group.regions[c];
+                if regs.len() == 2 && regs[0] == rw_region && regs[1] != rw_region {
+                    return Some(regs[1]);
+                }
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+        None
+    }
+
+    /// Page alignments declared for `class` by an open session that maps `region`.
+    fn class_page_aligns(&self, region: u8, class: u8) -> Vec<u64>
+        requires
+            self.inv(),
+    {
+        let mut g: usize = 0;
+        while g < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= g,
+            decreases self.groups.keys_spec().len() - g,
+        {
+            let client = self.groups.key_at(g).0;
+            let group = self.groups.val_at(g);
+            if (class as usize) < group.regions.len()
+                && contains_u8(group.regions[class as usize].as_slice(), region)
+            {
+                if let Some(cidx) = self.classes_find(client) {
+                    let classes = &self.classes.val_at(cidx).0;
+                    if (class as usize) < classes.len() {
+                        let pages = &classes[class as usize].pages;
+                        let mut aligns: Vec<u64> = Vec::with_capacity(pages.len());
+                        let mut k: usize = 0;
+                        while k < pages.len()
+                            invariant
+                                0 <= k <= pages@.len(),
+                            decreases pages@.len() - k,
+                        {
+                            aligns.push(pages[k].1);
+                            k = k + 1;
+                        }
+                        return aligns;
+                    }
+                }
+            }
+            g = g + 1;
+        }
+        Vec::new()
+    }
+
+    /// In dual-arena mode (`[rw, ro]`), submits a non-destructive copy-on-publish relocation of
+    /// committed paged block `bid` from its mutable arena into its paired immutable arena.
+    pub(crate) fn publish_block_if_dual(
+        &mut self,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        bid: BlockId,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if bid >= self.blocks.len() {
+            return;
+        }
+        let (ledger, rw_region, set, src_pages): (QueueId, u8, usize, Vec<(usize, Page)>) =
+            match &self.blocks[bid] {
+                Some(block) => match &block.paged {
+                    Some(paged) => {
+                        let dst_opt = self.immutable_region_for(paged.arena);
+                        let dst = match dst_opt {
+                            Some(d) => d,
+                            None => return,
+                        };
+                        let mut list: Vec<(usize, Page)> = Vec::new();
+                        let mut k: usize = 0;
+                        while k < paged.pages.len()
+                            invariant
+                                0 <= k <= paged.pages@.len(),
+                            decreases paged.pages@.len() - k,
+                        {
+                            if let Location::Page(p) = paged.pages[k] {
+                                if p.arena != dst as u32 {
+                                    list.push((k, p));
+                                }
+                            }
+                            k = k + 1;
+                        }
+                        (paged.ledger, paged.arena, paged.set, list)
+                    },
+                    None => return,
+                },
+                None => return,
+            };
+        if src_pages.len() == 0 {
+            return;
+        }
+        let dst = match self.immutable_region_for(rw_region) {
+            Some(d) => d,
+            None => return,
+        };
+        let aligns = self.class_page_aligns(rw_region, class);
+        let mut demands: Vec<arena::Demand> = Vec::with_capacity(src_pages.len());
+        let mut i: usize = 0;
+        while i < src_pages.len()
+            invariant
+                0 <= i <= src_pages@.len(),
+            decreases src_pages@.len() - i,
+        {
+            let (k, p) = src_pages[i];
+            let align = if k < aligns.len() && aligns[k] > 0 { aligns[k] } else { 1 };
+            demands.push(arena::Demand {
+                block: set,
+                owner,
+                context: class as u32,
+                position: at,
+                arena: dst as u32,
+                bytes: p.bytes,
+                align,
+                optional: false,
+                copy_of: Some(Location::Page(p)),
+            });
+            i = i + 1;
+        }
+        // `arena::Input::Publish` only queues or emits `Output::Allocate` (no pool effects).
+        let _ = self.ledger_take(ledger, arena::Input::Publish { demands });
+    }
+
+    /// Records publish relocation demands that found no room in their destination arena so they
+    /// automatically retry once that arena grows or frees pages.
+    fn record_unpublished(&mut self, ledger: QueueId, demands: Vec<arena::Demand>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut i: usize = 0;
+        while i < demands.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+                0 <= i <= demands@.len(),
+            decreases demands@.len() - i,
+        {
+            let d = demands[i];
+            if let Some(Location::Page(src)) = d.copy_of {
+                if let Some(pidx) = self.places.find(&(src.arena, src.offset)) {
+                    let bid = *self.places.val_at(pidx) as BlockId;
+                    if bid < self.blocks.len() {
+                        let page_idx = match &self.blocks[bid] {
+                            Some(block) if block.cached.is_some() => match &block.paged {
+                                Some(paged) if paged.set == d.block => {
+                                    let mut found: Option<usize> = None;
+                                    let mut k: usize = 0;
+                                    while k < paged.pages.len()
+                                        invariant
+                                            0 <= k <= paged.pages@.len(),
+                                        decreases paged.pages@.len() - k,
+                                    {
+                                        if at_place(paged.pages[k], src) {
+                                            found = Some(k);
+                                        }
+                                        k = k + 1;
+                                    }
+                                    found
+                                },
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(page_index) = page_idx {
+                            let mut dup = false;
+                            let mut u: usize = 0;
+                            while u < self.unpublished.len()
+                                invariant
+                                    0 <= u <= self.unpublished@.len(),
+                                decreases self.unpublished@.len() - u,
+                            {
+                                let item = &self.unpublished[u];
+                                if item.block == bid
+                                    && item.page_index == page_index
+                                    && item.demand.arena == d.arena
+                                {
+                                    dup = true;
+                                }
+                                u = u + 1;
+                            }
+                            if !dup {
+                                self.unpublished.push(UnpublishedItem {
+                                    ledger,
+                                    block: bid,
+                                    page_index,
+                                    demand: d,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Retries queued publish relocations targeting `dst_region` after that arena grows or frees
+    /// pages, refreshing each page's current source offset in case it compacted while waiting.
+    pub(crate) fn retry_unpublished(&mut self, dst_region: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if self.unpublished.len() == 0 {
+            return;
+        }
+        let target = dst_region as u32;
+        let mut kept: Vec<UnpublishedItem> = Vec::new();
+        let mut batches: Vec<(QueueId, Vec<arena::Demand>)> = Vec::new();
+        while self.unpublished.len() > 0
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+            decreases self.unpublished@.len(),
+        {
+            let item = self.unpublished.remove(0);
+            if item.demand.arena != target {
+                kept.push(item);
+                continue;
+            }
+            if item.block >= self.blocks.len() {
+                continue;
+            }
+            let cur_src: Option<Page> = match &self.blocks[item.block] {
+                Some(block) if block.cached.is_some() => match &block.paged {
+                    Some(paged)
+                        if paged.set == item.demand.block
+                            && paged.ledger == item.ledger
+                            && item.page_index < paged.pages.len() =>
+                    {
+                        match paged.pages[item.page_index] {
+                            Location::Page(p) if p.arena != target => Some(p),
+                            _ => None,
+                        }
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(src) = cur_src {
+                let mut demand = item.demand;
+                demand.bytes = src.bytes;
+                demand.copy_of = Some(Location::Page(src));
+                let mut placed = false;
+                let mut b: usize = 0;
+                while b < batches.len()
+                    invariant
+                        0 <= b <= batches@.len(),
+                    decreases batches@.len() - b,
+                {
+                    if batches[b].0 == item.ledger {
+                        let old_entry = batches.remove(b);
+                        let mut existing = old_entry.1;
+                        existing.push(demand);
+                        batches.insert(b, (old_entry.0, existing));
+                        placed = true;
+                        break;
+                    }
+                    b = b + 1;
+                }
+                if !placed {
+                    let mut list: Vec<arena::Demand> = Vec::new();
+                    list.push(demand);
+                    batches.push((item.ledger, list));
+                }
+            }
+        }
+        self.unpublished = kept;
+        let mut bi: usize = 0;
+        while bi < batches.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+                0 <= bi <= batches@.len(),
+            decreases batches@.len() - bi,
+        {
+            let ledger = batches[bi].0;
+            let mut demands: Vec<arena::Demand> = Vec::new();
+            let mut di: usize = 0;
+            while di < batches[bi].1.len()
+                invariant
+                    bi < batches@.len(),
+                    0 <= di <= batches@[bi as int].1@.len(),
+                decreases batches@[bi as int].1@.len() - di,
+            {
+                demands.push(batches[bi].1[di]);
+                di = di + 1;
+            }
+            let _ = self.ledger_take(ledger, arena::Input::Publish { demands });
+            bi = bi + 1;
+        }
+    }
+
+    /// Removes and returns every queued unpublished publish item.
+    fn take_unpublished(&mut self) -> Vec<UnpublishedItem>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut out: Vec<UnpublishedItem> = Vec::new();
+        while self.unpublished.len() > 0
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+            decreases self.unpublished@.len(),
+        {
+            out.push(self.unpublished.remove(0));
+        }
+        out
+    }
+
+    /// Re-appends previously saved unpublished publish items.
+    fn restore_unpublished(&mut self, mut items: Vec<UnpublishedItem>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        while items.len() > 0
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+            decreases items@.len(),
+        {
+            self.unpublished.push(items.remove(0));
+        }
+    }
+
+    /// Evicts the copies the cache holds with a page in arena region `region` past the arena's
     /// first `bytes` bytes, when nothing but the cache holds them ([`Self::evict_in`]), as a
     /// shrink of the arena to `bytes` does first.
     ///
@@ -2559,7 +3196,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
-        let mut past: Vec<Key> = Vec::new();
+        let mut past: Vec<(Key, u8)> = Vec::new();
         let mut i: usize = 0;
         while i < self.cache.len()
             invariant
@@ -2567,10 +3204,21 @@ impl BufferPool {
                 0 <= i <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - i,
         {
-            if let Some(id) = self.entry_copy_in_at(i, region) {
+            let entry = self.cache.val_at(i);
+            let mut d: usize = 0;
+            while d < entry.device.len()
+                invariant
+                    self.inv(),
+                    i < self.cache.keys_spec().len(),
+                    entry == self.cache.vals_spec()[i as int],
+                    0 <= d <= entry.device@.len(),
+                decreases entry.device@.len() - d,
+            {
+                let id = entry.device[d].0;
                 if self.reaches_past(id, region as u32, bytes) {
-                    past.push(*self.cache.key_at(i));
+                    past.push((*self.cache.key_at(i), self.block_region(id)));
                 }
+                d = d + 1;
             }
             i = i + 1;
         }
@@ -2587,17 +3235,17 @@ impl BufferPool {
                 0 <= k <= past@.len(),
             decreases past@.len() - k,
         {
-            let _ = self.evict_in(&past[k], region);
+            let _ = self.evict_in(&past[k].0, past[k].1);
             k = k + 1;
         }
     }
 
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
-    /// It grows as far as its memory space's quota holds; an arena of a ledger shrinks only once
-    /// no page reaches past the new end, any other region gives up its free units past it. A
-    /// shrink of an arena first evicts the cached blocks past the new end that nothing but the
-    /// cache holds ([`Self::evict_past`]). The response states the bytes it takes now. Only the
-    /// queue pair whose ledger holds an arena resizes it.
+    /// It grows as far as its memory space's quota (plus its dual-arena peer's free quota)
+    /// holds; an arena of a ledger shrinks only once no page reaches past the new end, any other
+    /// region gives up its free units past it. A shrink of an arena first evicts the cached blocks
+    /// past the new end that nothing but the cache holds ([`Self::evict_past`]). The response
+    /// states the bytes it takes now. Only the queue pair whose ledger holds an arena resizes it.
     pub(crate) fn resize(&mut self, queue: QueueId, arena: u32, bytes: u64) -> (res: Taken)
         requires
             old(self).inv(),
@@ -2630,15 +3278,30 @@ impl BufferPool {
         }
         let now = self.regions[region as usize].units();
         if wanted > now {
-            let _ = self.grow_region_from_quota(region, wanted - now);
+            let delta = wanted - now;
+            let mut grown = self.grow_region_from_quota(region, delta);
+            if grown < delta {
+                if let Some(peer) = self.dual_peer(region) {
+                    let extra = self.grow_dual_from_peer(region, peer, delta - grown);
+                    grown = grown + extra;
+                }
+            }
             if owner.is_some() {
-                let grown = self.arena_bytes(region);
-                let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: grown });
+                let bytes_now = self.arena_bytes(region);
+                let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: bytes_now });
                 self.apply(effects);
+            }
+            if grown > 0 {
+                self.retry_unpublished(region);
             }
         } else if wanted < now {
             if owner.is_some() {
                 self.evict_past(region, bytes);
+                // Return pages freed by `evict_past` immediately while holding aside publish
+                // retries so freed tail pages are not re-targeted before the shrink takes effect.
+                let saved = self.take_unpublished();
+                self.return_due();
+                self.restore_unpublished(saved);
             }
             let end = self.regions[region as usize].tail_of(wanted);
             match owner {
@@ -3388,72 +4051,6 @@ impl BufferPool {
             s = s + 1;
         }
         false
-    }
-
-    /// Has every ledger state the fixity of each of its live pages to its lessee's allocator
-    /// ([`arena::Arenas::restate_fixity`]): the pool restored from an image whose writer stated
-    /// none ([`super::image::format_13`]). Only statements of fixity are queued for the backend;
-    /// nothing else changes.
-    pub(crate) fn restate_fixity(&mut self)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-    {
-        let mut every: Vec<QueueId> = Vec::new();
-        let mut q: usize = 0;
-        while q < self.ledgers.len()
-            invariant
-                self.inv(),
-                0 <= q,
-            decreases self.ledgers.keys_spec().len() - q,
-        {
-            every.push(*self.ledgers.key_at(q));
-            q = q + 1;
-        }
-        let mut e: usize = 0;
-        while e < every.len()
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                0 <= e <= every@.len(),
-            decreases every@.len() - e,
-        {
-            let queue = every[e];
-            if self.ledger_find(queue).is_some() {
-                let ghost before = *self;
-                if let Some(mut ledger) = self.ledgers.remove(&queue) {
-                    proof {
-                        assert(before.ledgers.dom_spec().contains(queue));
-                        assert(ledger == before.ledgers.map_view()[queue]);
-                    }
-                    ledger.restate_fixity();
-                    let mut outputs = ledger.drain();
-                    let lessee = ledger.lessee();
-                    let _ = self.ledgers.insert(queue, ledger);
-                    proof {
-                        assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
-                            if q != queue {
-                                assert(before.ledgers.dom_spec().contains(q));
-                            }
-                        };
-                    }
-                    let mut forward: Vec<Output> = Vec::new();
-                    while outputs.len() > 0
-                        decreases outputs@.len(),
-                    {
-                        // A restatement queues statements of fixity alone.
-                        if let arena::Output::Fixed(f) = outputs.remove(0) {
-                            let (pages, fixed) = f.into_parts();
-                            forward.push(Output::Fixed { queue: lessee, pages, fixed });
-                        }
-                    }
-                    self.ask(forward);
-                }
-            }
-            e = e + 1;
-        }
     }
 
     /// The ledgers that leave: of a closed session, or of `client` as its session closes, each

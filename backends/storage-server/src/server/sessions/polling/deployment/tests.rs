@@ -1,13 +1,9 @@
 //! Tests for a deployment's buffer-pool thread: interface-version fixity gating
-//! (`Completion::Fixed` only from version 17 ([`FIXED_SINCE`]) on, whether stated as a lease passes
-//! or as a pool resumes from an image of format 13) and snapshot-plus-log replay reaching the
-//! predecessor's exact pool image at a handover boundary.
+//! (`Completion::Fixed` only from version 17 ([`FIXED_SINCE`]) on) and snapshot-plus-log replay
+//! reaching the predecessor's exact pool image at a handover boundary.
 
 use std::sync::atomic::Ordering;
 
-use hlse_core::Machine;
-use hlse_core::buffer_pool::arena::Hold;
-use hlse_core::buffer_pool::image::{PoolImage, format_13};
 use storage::protocol::Key;
 use storage::runtime::{
     Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Page, Region, Request,
@@ -124,10 +120,6 @@ fn written(hosted: &Deployment, queue: QueueId) -> Vec<Completion> {
         .collect()
 }
 
-fn is_fixed(completion: &Completion) -> bool {
-    matches!(completion, Completion::Fixed { .. })
-}
-
 /// A session of version 16 is written nothing when the pool fixes places in its arenas, and is
 /// served on: the places freed after it reach it. A session of version 17 is written the fixity,
 /// then the places freed.
@@ -168,144 +160,6 @@ fn fixity_reaches_a_session_of_version_17_and_none_of_version_16() {
             pages: pages.clone(),
         });
         assert_eq!(written(&hosted, queue), expected, "version {newest}");
-    }
-}
-
-/// `image` as a build of format 13 wrote it: every ledger states its live blocks unmovable.
-fn format_13_of(image: PoolImage) -> format_13::PoolImage {
-    let ledgers = image
-        .ledgers
-        .into_iter()
-        .map(|ledger| {
-            let unmovable = ledger
-                .arenas
-                .iter()
-                .flat_map(|arena| arena.held.iter())
-                .filter_map(|held| match held.hold {
-                    Hold::Live(block) => Some(block),
-                    _ => None,
-                })
-                .collect();
-            format_13::ImageLedger {
-                owner: ledger.owner,
-                lessee: ledger.lessee,
-                unmovable,
-                arenas: ledger.arenas,
-                completed: ledger.completed,
-                writers: ledger.writers,
-                retirements: ledger.retirements,
-                flights: ledger.flights,
-                question: ledger.question,
-                pending: ledger.pending,
-                fresh: ledger.fresh,
-                next_id: ledger.next_id,
-                refusals: ledger.refusals,
-            }
-        })
-        .collect();
-
-    format_13::PoolImage {
-        classes: image.classes,
-        regions: image.regions,
-        spaces: image.spaces,
-        memories: image.memories,
-        quota: image.quota,
-        segments: image.segments,
-        blocks: image.blocks,
-        cache: image.cache,
-        owners: image.owners,
-        groups: image.groups,
-        copies: image.copies,
-        responses: image.responses,
-        sessions: image.sessions,
-        trial: image.trial,
-        numbers: image.numbers,
-        limits: image.limits,
-        now: image.now,
-        completions: image.completions,
-        started: image.started,
-        stopped: image.stopped,
-        holds: image.holds,
-        lends: image.lends,
-        imports: image.imports,
-        borrows: image.borrows,
-        ledgers,
-        placing: image.placing,
-        places: image.places,
-        next_set: image.next_set,
-    }
-}
-
-/// A deployment of one session of versions 16 to `newest` whose queue pair placed one page, passed
-/// on as a build of format 13 passes it: the pool resumes from the image of format 13, which
-/// states the page's block unmovable, and the queue pairs go on from the handoff.
-fn resumed_from_format_13(newest: u32) -> (Deployment, QueueId) {
-    let (mut hosted, queue) = opened(newest);
-    hosted.pool.take(
-        queue,
-        RequestId(1),
-        Request::Attach {
-            owner: OwnerId(1),
-            group: GroupId(0),
-        },
-    );
-    hosted.pool.take(
-        queue,
-        RequestId(2),
-        Request::Grow {
-            group: GroupId(0),
-            stamp: 1,
-            items: vec![(OwnerId(1), vec![(0, 1)])],
-        },
-    );
-    let Some(Output::Allocate(question)) = hosted.pool.next_asked() else {
-        panic!("the pool asked no allocate");
-    };
-    Machine::take(&mut hosted.pool, question.answer(vec![Some(0)]));
-    hosted.deliver(DEPLOYMENT);
-
-    let image = format_13_of(hosted.pool.to_image().expect("the pool makes its image"));
-    let (pool, outstanding) =
-        BufferPool::resume_format_13(image).expect("the image of format 13 resumes");
-    let mut held = log::Held::default();
-    held.outstanding.resume(outstanding);
-    hosted
-        .snapshot(DEPLOYMENT)
-        .expect("the pool starts its log");
-    let mut descriptors = Vec::new();
-    let boundary = hosted
-        .boundary(DEPLOYMENT, &mut descriptors)
-        .expect("the queue pairs are handed over");
-    let resumed = Deployment::take_over(
-        DEPLOYMENT,
-        (pool, held),
-        boundary,
-        &mut descriptors.into_iter(),
-        (1_000, 1_000),
-    )
-    .expect("the deployment takes over");
-
-    (resumed, queue)
-}
-
-/// A pool resumed from an image of format 13 states the fixity of its live pages to their
-/// lessee's allocator: a session of version 17 is written it, and one of version 16 is not.
-#[test]
-fn the_fixity_a_resume_from_format_13_restates_reaches_only_a_session_of_version_17() {
-    for (newest, told) in [(16, false), (17, true)] {
-        let (mut resumed, queue) = resumed_from_format_13(newest);
-        assert!(
-            !written(&resumed, queue).iter().any(is_fixed),
-            "no fixity was written before the resume"
-        );
-
-        resumed.deliver(DEPLOYMENT);
-
-        let fixed: Vec<Completion> = written(&resumed, queue)
-            .into_iter()
-            .filter(is_fixed)
-            .collect();
-        assert_eq!(!fixed.is_empty(), told, "version {newest}: {fixed:?}");
     }
 }
 

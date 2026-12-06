@@ -277,7 +277,6 @@ pub(crate) fn restore_format(
     limits: (u64, u64),
 ) -> Result<(BufferPool, Held), String> {
     let (mut pool, outstanding) = match format {
-        13 => super::serde_image::from_slice_format_13(image).map_err(|error| error.to_string())?,
         // Format 14 is format 15 without each block's trailing `committed`, which reads as
         // false: no earlier commit's private duplicate is listed to an `Import`.
         14 | 15 if super::FORMATS.speaks(format) => {

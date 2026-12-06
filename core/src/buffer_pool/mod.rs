@@ -63,11 +63,14 @@ pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 use arena::Arenas;
 #[cfg(verus_keep_ghost)]
 use image::{blocks_state, regions_state, same_state};
-use pages::{PageTable, Placing};
+use pages::{PageTable, Placing, UnpublishedItem};
 use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
-use util::{Queue, bytes32_eq, clone_stamps, clone_vec_usize, group_bit, sat_add_u32};
+use util::{
+    Queue, bytes32_eq, clone_stamps, clone_vec_usize, group_bit, sat_add_u32, sat_add_u64,
+    sat_sub_u32, take_quota_from_high,
+};
 
 verus! {
 
@@ -1224,6 +1227,7 @@ pub(crate) fn table_insert(table: &mut Vec<(u32, Held)>, pos: u32, val: Held) ->
 }
 
 /// Removes `pos` from a position-sorted owner table, returning its previous entry if present.
+#[verifier::spinoff_prover]
 pub(crate) fn table_remove(table: &mut Vec<(u32, Held)>, pos: u32) -> (prev: Option<Held>)
     requires
         table_sorted(old(table)@),
@@ -5615,6 +5619,13 @@ pub struct BufferPool {
     pub(crate) places: DenseMap<(u32, u64), u64>,
     /// The number of the next page set.
     pub(crate) next_set: usize,
+    /// Peer-space quota ranges `(borrower_region, lender_space, offset, bytes)` borrowed by a
+    /// dual-arena region so `(arena_rw, arena_ro)` share one physical budget and return
+    /// exact original byte intervals on shrink or close.
+    pub(crate) dual_borrowed: Vec<(u8, u8, u64, u64)>,
+    /// Transient retry queue for committed blocks whose publish relocation to `arena_ro` found no
+    /// room and waits for `arena_ro` to grow or free pages.
+    pub(crate) unpublished: Vec<UnpublishedItem>,
     /// The allocators' questions, moves, freed places and refusals, for the backend.
     pub(crate) asked: FifoQueue<Output>,
     /// Control responses queued by the [`crate::Machine`] interface.
@@ -5924,6 +5935,8 @@ impl BufferPool {
             placing: DenseMap::new(),
             places: DenseMap::new(),
             next_set: 0,
+            dual_borrowed: Vec::new(),
+            unpublished: Vec::new(),
             asked: FifoQueue::new(),
             ghost_held: Ghost(held_empty()),
             ghost_priv: Ghost(held_empty()),
@@ -8826,7 +8839,283 @@ impl BufferPool {
         grown
     }
 
-    /// Shrinks `region` to units below `end`, returning freed byte ranges to its space's quota.
+    /// Grows dual-arena region `region` by up to `count` units by borrowing whole units from the
+    /// high end of its partner `peer`'s space quota (so sequential low-end growth of `peer` never
+    /// collides) and recording exact borrowed intervals in `self.dual_borrowed` for LIFO return.
+    pub(crate) fn grow_dual_from_peer(&mut self, region: u8, peer: u8, count: u32) -> (grown: u32)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).sessions == old(self).sessions,
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).blocks@.len() == old(self).blocks@.len(),
+            forall|b: int| 0 <= b < final(self).blocks@.len() ==>
+                final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some(),
+            grown <= count,
+    {
+        let r_idx = region as usize;
+        let p_idx = peer as usize;
+        if r_idx >= self.regions.len() || p_idx >= self.regions.len() || r_idx == p_idx || count == 0 {
+            return 0;
+        }
+        let r_space = self.regions[r_idx].space;
+        let p_space = self.regions[p_idx].space;
+        let unit_bytes = self.regions[r_idx].unit_bytes;
+        let span = self.regions[r_idx].span();
+        if r_space == p_space
+            || unit_bytes == 0
+            || self.regions[p_idx].unit_bytes != unit_bytes
+            || (p_space as usize) >= self.quota.len()
+            || (span.1 as u64) > u64::MAX / unit_bytes
+        {
+            return 0;
+        }
+        let cap_units = sat_sub_u32(sat_sub_u32(span.1, span.0), self.regions[r_idx].units());
+        let want = if count < cap_units { count } else { cap_units };
+        if want == 0 {
+            return 0;
+        }
+        proof {
+            assert((span.1 as int) * (unit_bytes as int) <= u64::MAX as int) by (nonlinear_arith)
+                requires
+                    unit_bytes > 0,
+                    (span.1 as u64) <= u64::MAX / unit_bytes;
+        }
+        let mut peer_ranges: Vec<(u64, u64)> = Vec::new();
+        self.quota.set_and_swap(p_space as usize, &mut peer_ranges);
+        let (borrowed, lent) = take_quota_from_high(&mut peer_ranges, unit_bytes, want);
+        self.quota.set_and_swap(p_space as usize, &mut peer_ranges);
+        if borrowed == 0 {
+            return 0;
+        }
+        let (_, mut temp_quota) = self.regions[r_idx].outside_byte_ranges(borrowed);
+        let ghost old_regions = self.regions@;
+        let grown = self.regions[r_idx].grow_from_quota(borrowed, &mut temp_quota);
+        proof {
+            assert(self.regions@[r_idx as int].free_set().union(self.regions@[r_idx as int].outside_set())
+                =~= old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()));
+            lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
+            assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
+                match #[trigger] self.blocks@[bid] {
+                    None => true,
+                    Some(b) => b.wf(self.regions@),
+                }
+            by {
+                if let Some(b) = self.blocks@[bid] {
+                    assert forall|k: int| 0 <= k < b.runs@.len() implies {
+                        let br = #[trigger] b.runs@[k];
+                        &&& (br.region as int) < self.regions@.len()
+                        &&& br.wf(
+                            br.region,
+                            self.regions@[br.region as int].span_spec().0,
+                            self.regions@[br.region as int].span_spec().1,
+                        )
+                        &&& self.regions@[br.region as int].free_set().disjoint(br.unit_set())
+                        &&& self.regions@[br.region as int].outside_set().disjoint(br.unit_set())
+                    } by {
+                        let br = b.runs@[k];
+                        if br.region as int == r_idx as int {
+                            assert(old_regions[r_idx as int].free_set().disjoint(br.unit_set()));
+                            assert(old_regions[r_idx as int].outside_set().disjoint(br.unit_set()));
+                            assert(self.regions@[r_idx as int].free_set().disjoint(br.unit_set())) by {
+                                assert forall|u: int| !(self.regions@[r_idx as int].free_set().contains(u) && br.unit_set().contains(u)) by {
+                                    if self.regions@[r_idx as int].free_set().contains(u) {
+                                        assert(old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()).contains(u));
+                                    }
+                                };
+                            };
+                            assert(self.regions@[r_idx as int].outside_set().disjoint(br.unit_set())) by {
+                                assert forall|u: int| !(self.regions@[r_idx as int].outside_set().contains(u) && br.unit_set().contains(u)) by {
+                                    if self.regions@[r_idx as int].outside_set().contains(u) {
+                                        assert(old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()).contains(u));
+                                    }
+                                };
+                            };
+                        }
+                    };
+                }
+            };
+        }
+        let mut keep_bytes = util::sat_mul_u64(grown as u64, unit_bytes);
+        let mut i: usize = 0;
+        while i < lent.len()
+            invariant
+                self.sessions == old(self).sessions,
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.blocks@ == old(self).blocks@,
+                (p_space as usize) < self.quota@.len(),
+                0 <= i <= lent@.len(),
+                forall|k: int| 0 <= k < lent@.len() ==> lent@[k].0 as int + lent@[k].1 as int <= u64::MAX as int,
+            decreases lent@.len() - i,
+        {
+            let (off, len) = lent[i];
+            if keep_bytes >= len {
+                if len > 0 {
+                    self.dual_borrowed.push((region, p_space, off, len));
+                }
+                keep_bytes = keep_bytes - len;
+            } else if keep_bytes > 0 {
+                // Keep the high slice borrowed and return the unused low slice to `p_space`.
+                let ret = len - keep_bytes;
+                let kept_off = off + ret;
+                self.grant_in_space(p_space as usize, off, ret);
+                self.dual_borrowed.push((region, p_space, kept_off, keep_bytes));
+                keep_bytes = 0;
+            } else if len > 0 {
+                self.grant_in_space(p_space as usize, off, len);
+            }
+            i = i + 1;
+        }
+        grown
+    }
+
+    /// Returns freed byte ranges `left` from shrinking or closing `region`: borrowed bytes return
+    /// LIFO (from each borrowed range's low end, matching the partner's sequential growth frontier)
+    /// to their original lender space, and any remaining lowest bytes return to `space`.
+    fn return_region_left_to_quota(&mut self, region: u8, space: u8, left: Vec<(u64, u64)>)
+        requires
+            old(self).inv(),
+            forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
+        ensures
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut total_left: u64 = 0;
+        let mut li: usize = 0;
+        while li < left.len()
+            invariant
+                0 <= li <= left@.len(),
+            decreases left@.len() - li,
+        {
+            total_left = sat_add_u64(total_left, left[li].1);
+            li = li + 1;
+        }
+        let mut rem_borrow = total_left;
+        let mut borrowed_returned: u64 = 0;
+        while rem_borrow > 0
+            invariant
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.blocks@ == old(self).blocks@,
+                borrowed_returned <= total_left,
+                rem_borrow == total_left - borrowed_returned,
+            decreases rem_borrow, self.dual_borrowed@.len(),
+        {
+            let mut found: Option<usize> = None;
+            let mut idx = self.dual_borrowed.len();
+            while idx > 0
+                invariant_except_break
+                    found.is_none(),
+                invariant
+                    0 <= idx <= self.dual_borrowed@.len(),
+                ensures
+                    match found {
+                        Some(p) => p < self.dual_borrowed@.len(),
+                        None => true,
+                    },
+                decreases idx,
+            {
+                idx = idx - 1;
+                if self.dual_borrowed[idx].0 == region {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            let p = match found {
+                Some(p) => p,
+                None => break,
+            };
+            let (reg, lender_space, off, len) = self.dual_borrowed[p];
+            if len == 0 {
+                let _ = self.dual_borrowed.remove(p);
+                continue;
+            }
+            let take = if len <= rem_borrow { len } else { rem_borrow };
+            if take == len {
+                let _ = self.dual_borrowed.remove(p);
+            } else {
+                self.dual_borrowed.set(p, (reg, lender_space, sat_add_u64(off, take), len - take));
+            }
+            if take <= u64::MAX - off {
+                self.ensure_quota_space(lender_space);
+                self.grant_in_space(lender_space as usize, off, take);
+            }
+            rem_borrow = rem_borrow - take;
+            borrowed_returned = borrowed_returned + take;
+        }
+        self.ensure_quota_space(space);
+        let mut rem_own = total_left - borrowed_returned;
+        let mut i: usize = 0;
+        while i < left.len() && rem_own > 0
+            invariant
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.blocks@ == old(self).blocks@,
+                (space as usize) < self.quota@.len(),
+                0 <= i <= left@.len(),
+                forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
+            decreases left@.len() - i,
+        {
+            let (off, len) = left[i];
+            let give = if len <= rem_own { len } else { rem_own };
+            if give > 0 {
+                self.grant_in_space(space as usize, off, give);
+            }
+            rem_own = rem_own - give;
+            i = i + 1;
+        }
+    }
+
+    /// Shrinks `region` to units below `end`, returning freed byte ranges to its space's quota
+    /// (and returning any borrowed dual-arena units LIFO to their lender space).
     pub(crate) fn shrink_region_to_quota(&mut self, region: u8, end: u32)
         requires
             old(self).inv(),
@@ -8908,31 +9197,11 @@ impl BufferPool {
                 }
             };
         }
-        self.ensure_quota_space(space);
-        let mut i: usize = 0;
-        while i < left.len()
-            invariant
-                self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                self.copies == old(self).copies,
-                self.blocks@ == old(self).blocks@,
-                (space as usize) < self.quota@.len(),
-                0 <= i <= left@.len(),
-                forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
-            decreases left@.len() - i,
-        {
-            self.grant_in_space(space as usize, left[i].0, left[i].1);
-            i = i + 1;
-        }
+        self.return_region_left_to_quota(region, space, left);
     }
 
-    /// Closes `region` and returns its freed byte ranges to its space's quota.
+    /// Closes `region` and returns its freed byte ranges to its space's quota (and borrowed
+    /// dual-arena units LIFO to their lender space).
     pub(crate) fn close_region_and_return_quota(&mut self, region: u8)
         requires
             old(self).inv(),
@@ -9017,32 +9286,7 @@ impl BufferPool {
                 }
             };
         }
-        self.ensure_quota_space(space);
-        let mut i: usize = 0;
-        while i < left.len()
-            invariant
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.blocks@ == old(self).blocks@,
-                (space as usize) < self.quota@.len(),
-                0 <= i <= left@.len(),
-                forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
-            decreases left@.len() - i,
-        {
-            self.grant_in_space(space as usize, left[i].0, left[i].1);
-            i = i + 1;
-        }
+        self.return_region_left_to_quota(region, space, left);
     }
 
     pub(crate) fn region_reopen(&mut self, idx: usize)
@@ -18003,6 +18247,11 @@ impl BufferPool {
         }
         self.share_commit_swap(client, owner, class, at, block, cidx, maker, match_oidx);
         self.set_block_cached(block, Some(key));
+        // Non-trial commits in dual-arena mode (`[rw, ro]`) publish asynchronously into the
+        // immutable partner arena via `Move`, leaving trial blocks isolated in `arena_rw`.
+        if maker.is_none() {
+            self.publish_block_if_dual(owner, class, at, block);
+        }
         Completion::Committed
     }
 

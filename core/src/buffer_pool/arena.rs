@@ -357,6 +357,10 @@ pub enum Question {
     /// The moves `migrate(unplaced)` answered are in flight, or their sources wait for their
     /// readers: once none is left, `allocate(retry)` is asked again.
     Waiting { retry: Vec<Demand>, flights: Vec<u64>, retirements: Vec<u64> },
+    /// `allocate(demands)` asked to relocate existing live pages (`copy_of = Some(Page(src))`)
+    /// into another arena or below a bound: accepted offsets start `Move` flights, and unplaced
+    /// demands leave their sources live and emit [`Output::Unpublished`].
+    Publish { id: u64, demands: Vec<Demand> },
 }
 
 /// One arena: memory mapped once, a GPU's or a host's share, whose bytes its owner's allocator
@@ -1084,6 +1088,13 @@ pub struct Shortage {
     unplaced: Vec<Demand>,
 }
 
+/// The demands of a publish relocation that found no room in their destination arena: their source
+/// pages stay live where they are and may be retried once room opens.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unpublished {
+    demands: Vec<Demand>,
+}
+
 /// Values the ledger refused in one step: offsets and moves that break its invariants, and
 /// answers or reports of nothing it asked for (`hlse_allocator_refusals_total`).
 #[derive(Debug, PartialEq, Eq)]
@@ -1102,6 +1113,7 @@ pub enum Output {
     Deallocate(Deallocate),
     Fixed(Fixed),
     Shortage(Shortage),
+    Unpublished(Unpublished),
     Refused(Refused),
 }
 
@@ -1175,6 +1187,10 @@ pub enum Input {
     /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
     /// bytes.
     Resize { arena: u32, bytes: u64 },
+    /// Relocation demands for existing live pages (`copy_of = Some(Page(src))`, `block` matching
+    /// the live page's block): asks the lessee's allocator for destinations and starts `Move`
+    /// flights for accepted offsets without emitting destructive shortages on lack of room.
+    Publish { demands: Vec<Demand> },
 }
 
 impl Allocate {
@@ -1367,6 +1383,13 @@ impl Shortage {
     }
 }
 
+impl Unpublished {
+    /// The publish relocation demands that found no room.
+    pub fn into_demands(self) -> (demands: Vec<Demand>) {
+        self.demands
+    }
+}
+
 impl Refused {
     /// The number of values refused.
     pub fn counted(&self) -> (count: u64)
@@ -1416,6 +1439,9 @@ pub struct Arenas {
     question: Question,
     /// Demands that wait, in order, for the open question to close.
     pending: FifoQueue<Vec<Demand>>,
+    /// Publish relocation demands that wait behind active step demands for the open question to
+    /// close.
+    pending_publishes: FifoQueue<Vec<Demand>>,
     /// Whether the next question goes to an allocator instance that has answered none.
     fresh: bool,
     /// The number of the next question, move or retirement.
@@ -1448,6 +1474,7 @@ pub ghost struct ArenasView {
     pub flights: Seq<Flight>,
     pub question: Question,
     pub pending: Seq<Vec<Demand>>,
+    pub pending_publishes: Seq<Vec<Demand>>,
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
@@ -1538,7 +1565,8 @@ pub open spec fn named(v: ArenasView, b: BlockId, q: QueueId) -> bool {
     names_has(v.names, b, q)
 }
 
-/// The namer of the blocks an image of format 13 states unmovable ([`super::image::format_13`]).
+/// The sentinel namer of blocks whose namer was not stated individually; its name fixes a block
+/// whoever holds the lease and survives every session close.
 /// That format kept a block's fixity without the queue pairs that name it: a previous lessee's
 /// tables, a pin's or another session's step may name it, and the image cannot tell which, nor
 /// whether that session is still open. So the restored ledger names each such block for this
@@ -1637,7 +1665,15 @@ pub open spec fn question_below(q: Question, n: u64) -> bool {
     match q {
         Question::Allocate { id, .. } => id < n,
         Question::Migrate { id, .. } => id < n,
+        Question::Publish { id, .. } => id < n,
         _ => true,
+    }
+}
+
+pub open spec fn is_publish_question(q: Question) -> bool {
+    match q {
+        Question::Publish { .. } => true,
+        _ => false,
     }
 }
 
@@ -1736,7 +1772,7 @@ pub open spec fn spec_inv(v: ArenasView) -> bool {
     &&& spec_ids_wf(v)
     &&& spec_flights_wf(v)
     &&& spec_holds_wf(v)
-    &&& (is_idle(v.question) ==> v.pending.len() == 0)
+    &&& (is_idle(v.question) ==> v.pending.len() == 0 && v.pending_publishes.len() == 0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1781,6 +1817,12 @@ pub open spec fn marked(f0: Flight, f1: Flight, block: BlockId, pages: Seq<Page>
 pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -> bool {
     match input {
         Input::Migrated(_) => {
+            &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
+            &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
+            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !fixed(pre, post.flights[k].block)
+                && post.flights[k].owner == pre.lessee)
+        },
+        Input::Answered(_) if is_publish_question(pre.question) => {
             &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
             post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !fixed(pre, post.flights[k].block)
@@ -1995,6 +2037,12 @@ pub open spec fn fresh_one(pre: ArenasView, post: ArenasView, input: Input, a: i
                         == Location::Page(page_of(pre.arenas[a].index, x)),
                 _ => false,
             },
+            Input::Answered(ans) => match pre.question {
+                Question::Publish { id, .. } => id == ans.spec_id() && move_id >= pre.next_id && exists|j: int|
+                    0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
+                        == Location::Page(page_of(pre.arenas[a].index, x)),
+                _ => false,
+            },
             _ => false,
         },
         Hold::Retired { .. } => false,
@@ -2014,7 +2062,8 @@ pub open spec fn spec_fresh(pre: ArenasView, post: ArenasView, input: Input) -> 
 pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o: Output) -> bool {
     match o {
         Output::Allocate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
-            Question::Allocate { id, demands, .. } => id == q.spec_id() && demands@ == q.spec_demands(),
+            Question::Allocate { id, demands, .. } | Question::Publish { id, demands } =>
+                id == q.spec_id() && demands@ == q.spec_demands(),
             _ => false,
         },
         Output::Migrate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
@@ -2024,7 +2073,7 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
         Output::Place(pl) => is_answered(input) && forall|j: int|
             0 <= j < pl.spec_pages().len() ==> holds(post, #[trigger] pl.spec_pages()[j], Hold::Live(pl.spec_block())),
         Output::Move(m) => {
-            &&& is_migrated(input)
+            &&& (is_migrated(input) || is_answered(input))
             &&& pre.next_id <= m.spec_id()
             &&& m.spec_after() == post.writers
             &&& holds(post, m.spec_page(), Hold::Live(m.spec_block()))
@@ -2056,6 +2105,7 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
             },
             _ => false,
         },
+        Output::Unpublished(_) => is_answered(input),
         Output::Refused(r) => r.spec_count() > 0,
     }
 }
@@ -2130,7 +2180,7 @@ pub open spec fn breaks(pre: ArenasView, d: Demand, offset: Option<u64>) -> bool
 pub open spec fn spec_counts(pre: ArenasView, post: ArenasView, input: Input) -> bool {
     match input {
         Input::Answered(ans) => match pre.question {
-            Question::Allocate { id, demands, .. } => (id == ans.spec_id() && exists|i: int|
+            Question::Allocate { id, demands, .. } | Question::Publish { id, demands } => (id == ans.spec_id() && exists|i: int|
                 0 <= i < demands@.len() && i < ans.spec_offsets().len() && breaks(pre, #[trigger] demands@[i], ans.spec_offsets()[i]))
                 ==> (post.refusals > pre.refusals || pre.refusals == u64::MAX),
             _ => true,
@@ -2143,7 +2193,7 @@ pub open spec fn spec_counts(pre: ArenasView, post: ArenasView, input: Input) ->
 pub open spec fn unasked(pre: ArenasView, input: Input) -> bool {
     match input {
         Input::Answered(ans) => match pre.question {
-            Question::Allocate { id, .. } => id != ans.spec_id(),
+            Question::Allocate { id, .. } | Question::Publish { id, .. } => id != ans.spec_id(),
             _ => true,
         },
         Input::Migrated(mig) => match pre.question {
@@ -2210,6 +2260,7 @@ pub open spec fn spec_leased(pre: ArenasView, post: ArenasView, input: Input) ->
                 lessee_open: true,
                 question: Question::Idle,
                 pending: Seq::empty(),
+                pending_publishes: Seq::empty(),
                 fresh: true,
                 outputs: post.outputs,
                 ..pre
@@ -2649,11 +2700,37 @@ pub open spec fn asked_allocate(pre: ArenasView, post: ArenasView, demands: Seq<
         fresh: false,
         outputs: post.outputs,
         pending: post.pending,
+        pending_publishes: post.pending_publishes,
         ..pre
     })
     &&& pre.next_id < u64::MAX
     &&& match post.question {
         Question::Allocate { id, demands: d, second: s } => id == pre.next_id && d@ == demands && s == second,
+        _ => false,
+    }
+    &&& post.outputs.len() == pre.outputs.len() + 1
+    &&& super::seq_extends(pre.outputs, post.outputs)
+    &&& match post.outputs.last() {
+        Output::Allocate(q) => q.spec_id() == pre.next_id && q.spec_demands() == demands,
+        _ => false,
+    }
+}
+
+/// `post` is `pre` with publish relocation `allocate(demands)` asked under `pre`'s next number:
+/// the question is open and its one output queued (the waiting demands are stated apart).
+pub open spec fn asked_publish(pre: ArenasView, post: ArenasView, demands: Seq<Demand>) -> bool {
+    &&& post == (ArenasView {
+        question: post.question,
+        next_id: (pre.next_id + 1) as u64,
+        fresh: false,
+        outputs: post.outputs,
+        pending: post.pending,
+        pending_publishes: post.pending_publishes,
+        ..pre
+    })
+    &&& pre.next_id < u64::MAX
+    &&& match post.question {
+        Question::Publish { id, demands: d } => id == pre.next_id && d@ == demands,
         _ => false,
     }
     &&& post.outputs.len() == pre.outputs.len() + 1
@@ -2695,7 +2772,13 @@ pub open spec fn settled(v: ArenasView) -> bool {
 /// The ledger once numbers ran out: no question is open, nothing waits, and every demand that
 /// would have been asked is reported short.
 pub open spec fn exhausted(pre: ArenasView, post: ArenasView) -> bool {
-    &&& post == (ArenasView { question: Question::Idle, pending: Seq::empty(), outputs: post.outputs, ..pre })
+    &&& post == (ArenasView {
+        question: Question::Idle,
+        pending: Seq::empty(),
+        pending_publishes: Seq::empty(),
+        outputs: post.outputs,
+        ..pre
+    })
     &&& pre.next_id == u64::MAX
     &&& super::seq_extends(pre.outputs, post.outputs)
     &&& forall|k: int| pre.outputs.len() <= k < post.outputs.len() ==> match #[trigger] post.outputs[k] {
@@ -2726,6 +2809,7 @@ impl Arenas {
             flights: self.flights@,
             question: self.question,
             pending: self.pending.view(),
+            pending_publishes: self.pending_publishes.view(),
             fresh: self.fresh,
             next_id: self.next_id,
             refusals: self.refusals,
@@ -2738,6 +2822,7 @@ impl Arenas {
         &&& spec_inv(self.view())
         &&& self.outputs.wf()
         &&& self.pending.wf()
+        &&& self.pending_publishes.wf()
         &&& self.names.wf()
     }
 
@@ -2791,6 +2876,7 @@ impl Arenas {
             flights: Vec::new(),
             question: Question::Idle,
             pending: FifoQueue::new(),
+            pending_publishes: FifoQueue::new(),
             fresh: true,
             next_id: 0,
             refusals: 0,
@@ -2834,6 +2920,7 @@ impl Arenas {
             flights: Vec::new(),
             question: Question::Idle,
             pending: FifoQueue::new(),
+            pending_publishes: FifoQueue::new(),
             fresh: true,
             next_id: 0,
             refusals: 0,
@@ -3018,6 +3105,7 @@ impl Arenas {
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
             final(self).view() == (ArenasView {
                 refusals: if old(self).refusals as int + count as int <= u64::MAX as int {
                     (old(self).refusals + count) as u64
@@ -3060,12 +3148,15 @@ impl Arenas {
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             old(self).next_id < u64::MAX ==> asked_allocate(old(self).view(), final(self).view(), demands@, second)
-                && final(self).view().pending == old(self).view().pending,
+                && final(self).view().pending == old(self).view().pending
+                && final(self).view().pending_publishes == old(self).view().pending_publishes,
             old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
     {
         if self.next_id == u64::MAX {
@@ -3080,16 +3171,88 @@ impl Arenas {
         self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
     }
 
+    /// Asks publish relocation `allocate(demands)` under the next number, clearing queued
+    /// publishes without destructive shortages if numbers ran out.
+    fn ask_publish(&mut self, demands: Vec<Demand>)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
+        ensures
+            final(self).names == old(self).names,
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
+            old(self).next_id < u64::MAX ==> asked_publish(old(self).view(), final(self).view(), demands@)
+                && final(self).view().pending == old(self).view().pending
+                && final(self).view().pending_publishes == old(self).view().pending_publishes,
+            old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
+    {
+        if self.next_id == u64::MAX {
+            let ghost pre = self.view();
+            self.question = Question::Idle;
+            while !self.pending.is_empty()
+                invariant
+                    self.outputs.wf(),
+                    self.pending.wf(),
+                    self.pending_publishes.wf(),
+                    self.view() == (ArenasView {
+                        question: Question::Idle,
+                        pending: self.view().pending,
+                        outputs: self.view().outputs,
+                        ..pre
+                    }),
+                    super::seq_extends(pre.outputs, self.view().outputs),
+                    forall|k: int| pre.outputs.len() <= k < self.view().outputs.len() ==> match #[trigger] self.view().outputs[k] {
+                        Output::Shortage(_) => true,
+                        _ => false,
+                    },
+                decreases self.pending.view().len(),
+            {
+                if let Some(waiting) = self.pending.pop_front() {
+                    self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: waiting }));
+                }
+            }
+            let ghost mid = self.view();
+            while !self.pending_publishes.is_empty()
+                invariant
+                    self.outputs.wf(),
+                    self.pending.wf(),
+                    self.pending_publishes.wf(),
+                    self.view() == (ArenasView {
+                        pending_publishes: self.view().pending_publishes,
+                        ..mid
+                    }),
+                decreases self.pending_publishes.view().len(),
+            {
+                let _ = self.pending_publishes.pop_front();
+            }
+            proof {
+                assert(self.view().pending =~= Seq::empty());
+                assert(self.view().pending_publishes =~= Seq::empty());
+            }
+            return;
+        }
+        let id = self.next_id;
+        let held = if self.fresh { Some(self.snapshot()) } else { None };
+        self.question = Question::Publish { id, demands: copy_demands(&demands) };
+        self.next_id = id + 1;
+        self.fresh = false;
+        self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
+    }
+
 
     /// Reports `demands` and every waiting demand short, and closes the question: numbers ran out.
     fn shorten(&mut self, demands: Vec<Demand>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
     {
         let ghost pre = self.view();
@@ -3099,6 +3262,7 @@ impl Arenas {
             invariant
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.view() == (ArenasView { question: Question::Idle, pending: self.view().pending, outputs: self.view().outputs, ..pre }),
                 super::seq_extends(pre.outputs, self.view().outputs),
                 forall|k: int| pre.outputs.len() <= k < self.view().outputs.len() ==> match #[trigger] self.view().outputs[k] {
@@ -3111,8 +3275,23 @@ impl Arenas {
                 self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: waiting }));
             }
         }
+        let ghost mid = self.view();
+        while !self.pending_publishes.is_empty()
+            invariant
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.view() == (ArenasView {
+                    pending_publishes: self.view().pending_publishes,
+                    ..mid
+                }),
+            decreases self.pending_publishes.view().len(),
+        {
+            let _ = self.pending_publishes.pop_front();
+        }
         proof {
             assert(self.view().pending =~= Seq::empty());
+            assert(self.view().pending_publishes =~= Seq::empty());
         }
     }
 }
@@ -3129,7 +3308,7 @@ proof fn lemma_inv_kept(pre: ArenasView, post: ArenasView)
         post.flights == pre.flights,
         pre.next_id <= post.next_id,
         question_below(post.question, post.next_id),
-        is_idle(post.question) ==> post.pending.len() == 0,
+        is_idle(post.question) ==> post.pending.len() == 0 && post.pending_publishes.len() == 0,
     ensures
         spec_inv(post),
 {
@@ -4173,7 +4352,7 @@ proof fn lemma_advance_emitted(
         post.owner == pre.owner,
         !settled(s1) ==> s2 == s1,
         settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
-            && s2.pending == s1.pending,
+            && s2.pending == s1.pending && s2.pending_publishes == s1.pending_publishes,
         settled(s1) && s1.next_id == u64::MAX ==> exhausted(s1, s2),
         post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty(), Seq::empty())),
     ensures
@@ -4253,7 +4432,7 @@ proof fn lemma_advance_done(
         advanced(pre, s0, s1, due, client, group, completed),
         !settled(s1) ==> s2 == s1,
         settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
-            && s2.pending == s1.pending,
+            && s2.pending == s1.pending && s2.pending_publishes == s1.pending_publishes,
         settled(s1) && s1.next_id == u64::MAX ==> exhausted(s1, s2),
         post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty(), Seq::empty())),
     ensures
@@ -4905,7 +5084,7 @@ proof fn lemma_end_emitted(
         s3 == s2,
         !settled(s3) ==> post == s3,
         settled(s3) && s3.next_id < u64::MAX ==> asked_allocate(s3, post, waiting_demands(s3.question), true)
-            && post.pending == s3.pending,
+            && post.pending == s3.pending && post.pending_publishes == s3.pending_publishes,
         settled(s3) && s3.next_id == u64::MAX ==> exhausted(s3, post),
     ensures
         spec_emitted(pre, post, Input::Finished(f)),
@@ -4985,7 +5164,7 @@ proof fn lemma_end_done(
         question_below(s2.question, s2.next_id),
         !settled(s2) ==> post == s2,
         settled(s2) && s2.next_id < u64::MAX ==> asked_allocate(s2, post, waiting_demands(s2.question), true)
-            && post.pending == s2.pending,
+            && post.pending == s2.pending && post.pending_publishes == s2.pending_publishes,
         settled(s2) && s2.next_id == u64::MAX ==> exhausted(s2, post),
     ensures
         spec_inv(post),
@@ -5792,7 +5971,7 @@ proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, pos
         s1.next_id <= post.next_id,
         super::seq_extends(s1.outputs, post.outputs),
         question_below(post.question, post.next_id),
-        is_idle(post.question) ==> post.pending.len() == 0,
+        is_idle(post.question) ==> post.pending.len() == 0 && post.pending_publishes.len() == 0,
         forall|k: int| s1.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Migrated(mig), #[trigger] post.outputs[k]),
     ensures
         spec_inv(post),
@@ -5855,6 +6034,129 @@ proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, pos
             }
         } else if k < s1.outputs.len() {
             assert(post.outputs[k] == s1.outputs[k]);
+        }
+    };
+}
+
+/// The moves of an answered `publish` question are a step of the ledger, and keep its invariant.
+#[verifier::spinoff_prover]
+proof fn lemma_answered_publish_done(
+    pre: ArenasView,
+    c: ArenasView,
+    s1: ArenasView,
+    post: ArenasView,
+    ans: Answered,
+    demands: Seq<Demand>,
+    refused: u64,
+)
+    requires
+        spec_inv(pre),
+        match pre.question {
+            Question::Publish { id, demands: ds } => id == ans.spec_id() && ds@ == demands,
+            _ => false,
+        },
+        migrating(pre, c),
+        s1 == (ArenasView { refusals: s1.refusals, outputs: s1.outputs, ..c }),
+        c.refusals <= s1.refusals,
+        (exists|i: int| 0 <= i < demands.len() && i < ans.spec_offsets().len()
+            && breaks(pre, #[trigger] demands[i], ans.spec_offsets()[i]))
+            ==> refused > 0,
+        refused > 0 ==> (s1.refusals > pre.refusals || pre.refusals == u64::MAX),
+        super::seq_extends(c.outputs, s1.outputs),
+        forall|k: int| c.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
+            Output::Deallocate(d) => forall|j: int| 0 <= j < d.spec_pages().len() ==> free_page(c, #[trigger] d.spec_pages()[j]),
+            Output::Unpublished(_) => true,
+            Output::Refused(r) => r.spec_count() > 0,
+            _ => false,
+        },
+        // The question, closed.
+        post.arenas == s1.arenas,
+        post.retirements == s1.retirements,
+        post.flights == s1.flights,
+        post.completed == s1.completed,
+        post.writers == s1.writers,
+        post.owner == s1.owner,
+        post.lessee == s1.lessee,
+        post.names == s1.names,
+        post.lessee_open == s1.lessee_open,
+        s1.refusals <= post.refusals,
+        s1.next_id <= post.next_id,
+        super::seq_extends(s1.outputs, post.outputs),
+        question_below(post.question, post.next_id),
+        is_idle(post.question) ==> post.pending.len() == 0 && post.pending_publishes.len() == 0,
+        forall|k: int| s1.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Answered(ans), #[trigger] post.outputs[k]),
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, Input::Answered(ans)),
+{
+    let input = Input::Answered(ans);
+    assert(post.arenas == c.arenas && post.flights == c.flights && post.retirements == pre.retirements);
+    assert(spec_ledger_wf(c));
+    assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] post.outputs[i] == pre.outputs[i] by {
+        assert(post.outputs[i] == s1.outputs[i]);
+        assert(s1.outputs[i] == c.outputs[i]);
+    };
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        assert(c.retirements[i].id < c.next_id);
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(c.flights[j].id < c.next_id);
+    };
+    lemma_records_same(pre, post, input);
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        assert(pre.arenas[a].held.contains(pre.arenas[a].held[i]));
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() && !starts_in(pre.arenas[a].held, post.arenas[a].held[k].offset)
+        implies fresh_one(pre, post, input, a, post.arenas[a].held[k]) by {
+        assert(c.arenas[a].held[k] == post.arenas[a].held[k]);
+    };
+    assert forall|i: int| 0 <= i < pre.flights.len() implies post.flights.contains(#[trigger] pre.flights[i]) by {
+        assert(post.flights[i] == pre.flights[i]);
+    };
+    assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k]) || (
+    post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !fixed(pre, post.flights[k].block)
+        && post.flights[k].owner == pre.lessee) by {
+        if k < pre.flights.len() {
+            assert(post.flights[k] == pre.flights[k]);
+        }
+    };
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+        if k < c.outputs.len() {
+            assert(post.outputs[k] == c.outputs[k]);
+            match c.outputs[k] {
+                Output::Move(m) => {
+                    assert(move_out(pre, c, m));
+                },
+                _ => {},
+            }
+        } else if k < s1.outputs.len() {
+            assert(post.outputs[k] == s1.outputs[k]);
+            match s1.outputs[k] {
+                Output::Deallocate(d) => {
+                    assert forall|j: int| 0 <= j < d.spec_pages().len() implies free_page(post, #[trigger] d.spec_pages()[j]) by {
+                        let p = d.spec_pages()[j];
+                        assert(free_page(c, p));
+                        assert forall|a: int| #[trigger] at_arena(post, a, p.arena) implies free_in(
+                            post.arenas[a].held,
+                            p.offset as int,
+                            p.bytes as int,
+                        ) by {
+                            assert(at_arena(c, a, p.arena));
+                        };
+                    };
+                },
+                _ => {},
+            }
         }
     };
 }
@@ -6232,7 +6534,7 @@ proof fn lemma_answered_done(
         o.next_id <= post.next_id,
         super::seq_extends(o.outputs, post.outputs),
         question_below(post.question, post.next_id),
-        is_idle(post.question) ==> post.pending.len() == 0,
+        is_idle(post.question) ==> post.pending.len() == 0 && post.pending_publishes.len() == 0,
         forall|k: int| o.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Answered(ans), #[trigger] post.outputs[k]),
     ensures
         spec_inv(post),
@@ -7074,6 +7376,7 @@ impl Arenas {
         ensures
             final(self).outputs.wf(),
             final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
             final(self).view() == (ArenasView { outputs: final(self).view().outputs, ..old(self).view() }),
             fixity_stated(old(self).view(), final(self).view(), s),
@@ -7090,6 +7393,7 @@ impl Arenas {
             final(self).view() == old(self).view(),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
     {
         let migrating = match self.question {
@@ -7106,6 +7410,7 @@ impl Arenas {
                 self.view() == old(self).view(),
                 self.outputs == old(self).outputs,
                 self.pending == old(self).pending,
+                self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
             decreases blocks@.len() - i,
         {
@@ -7124,10 +7429,12 @@ impl Arenas {
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             old(self).next_id < u64::MAX ==> asked_migrate(old(self).view(), final(self).view(), unplaced@, retry@),
             old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
     {
@@ -7141,16 +7448,19 @@ impl Arenas {
         self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.lessee, unplaced }));
     }
 
-    /// Closes the open question, and asks for the demands that waited first, if any.
+    /// Closes the open question, and asks for the demands that waited first, if any: active step
+    /// demands take priority over queued publish relocations.
     fn finish_question(&mut self)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
-            old(self).view().pending.len() == 0 ==> final(self).view() == (ArenasView {
+            final(self).pending_publishes.wf(),
+            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() == 0 ==> final(self).view() == (ArenasView {
                 question: Question::Idle,
                 ..old(self).view()
             }),
@@ -7160,8 +7470,21 @@ impl Arenas {
                     1,
                     old(self).view().pending.len() as int,
                 )
+                &&& final(self).view().pending_publishes == old(self).view().pending_publishes
             },
             old(self).view().pending.len() > 0 && old(self).next_id == u64::MAX ==> exhausted(
+                old(self).view(),
+                final(self).view(),
+            ),
+            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() > 0 && old(self).next_id < u64::MAX ==> {
+                &&& asked_publish(old(self).view(), final(self).view(), old(self).view().pending_publishes[0]@)
+                &&& final(self).view().pending == old(self).view().pending
+                &&& final(self).view().pending_publishes == old(self).view().pending_publishes.subrange(
+                    1,
+                    old(self).view().pending_publishes.len() as int,
+                )
+            },
+            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() > 0 && old(self).next_id == u64::MAX ==> exhausted(
                 old(self).view(),
                 final(self).view(),
             ),
@@ -7178,9 +7501,21 @@ impl Arenas {
                     ..pre
                 }));
             }
+        } else if let Some(demands) = self.pending_publishes.pop_front() {
+            let ghost mid = self.view();
+            self.ask_publish(demands);
+            proof {
+                assert(mid.pending =~= pre.pending);
+                assert(mid == (ArenasView {
+                    question: Question::Idle,
+                    pending_publishes: pre.pending_publishes.subrange(1, pre.pending_publishes.len() as int),
+                    ..pre
+                }));
+            }
         } else {
             proof {
                 assert(self.view().pending =~= pre.pending);
+                assert(self.view().pending_publishes =~= pre.pending_publishes);
             }
         }
     }
@@ -7227,17 +7562,20 @@ impl Arenas {
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             !settled(old(self).view()) ==> final(self).view() == old(self).view(),
             settled(old(self).view()) && old(self).next_id < u64::MAX ==> asked_allocate(
                 old(self).view(),
                 final(self).view(),
                 waiting_demands(old(self).view().question),
                 true,
-            ) && final(self).view().pending == old(self).view().pending,
+            ) && final(self).view().pending == old(self).view().pending
+                && final(self).view().pending_publishes == old(self).view().pending_publishes,
             settled(old(self).view()) && old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
     {
         let ghost pre = self.view();
@@ -7329,6 +7667,7 @@ impl Arenas {
                     0 <= d <= demands@.len(),
                     self.outputs.wf(),
                     self.pending.wf(),
+                    self.pending_publishes.wf(),
                     self.names.wf(),
                     self.view() == (ArenasView { names: self.view().names, ..pre }),
                     names_kept(pre.names, self.view().names),
@@ -7479,6 +7818,7 @@ impl Arenas {
                 rid < u64::MAX,
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 released(pre, self.view(), block, pages@, after@, rid),
             decreases pages@.len() - i,
         {
@@ -7604,10 +7944,12 @@ impl Arenas {
             spec_arenas_wf(old(self).view()),
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             final(self).view() == (ArenasView { arenas: final(self).view().arenas, ..old(self).view() }),
             advanced_arenas(old(self).view(), final(self).view(), due@),
             forall|p: Page| #[trigger] freed@.contains(p) ==> exists|b: int, x: Held|
@@ -7629,6 +7971,7 @@ impl Arenas {
                 spec_arenas_wf(pre),
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.view() == (ArenasView { arenas: self.view().arenas, ..pre }),
                 self.view().arenas.len() == pre.arenas.len(),
                 forall|b: int| a <= b < pre.arenas.len() ==> #[trigger] self.view().arenas[b] == pre.arenas[b],
@@ -7699,6 +8042,7 @@ impl Arenas {
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
             forall|m: int, n: int|
                 #![trigger old(self).view().retirements[m], old(self).view().retirements[n]]
                 0 <= m < old(self).view().retirements.len() && 0 <= n < old(self).view().retirements.len() && m != n
@@ -7707,6 +8051,7 @@ impl Arenas {
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             final(self).view() == (ArenasView { retirements: final(self).view().retirements, ..old(self).view() }),
             advanced_records(old(self).view(), final(self).view(), due@),
     {
@@ -7723,6 +8068,7 @@ impl Arenas {
                     0 <= m < records.len() && 0 <= n < records.len() && m != n ==> records[m].id != records[n].id,
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.view() == (ArenasView { retirements: self.view().retirements, ..pre }),
                 rest@.len() <= records.len(),
                 rest@ == records.subrange(records.len() - rest@.len(), records.len() as int),
@@ -7878,10 +8224,12 @@ impl Arenas {
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
             final(self).outputs.wf(),
             final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
             final(self).view() == (ArenasView { question: final(self).view().question, ..old(self).view() }),
             is_idle(final(self).view().question) == is_idle(old(self).view().question),
             question_below(old(self).view().question, old(self).view().next_id) ==> question_below(
@@ -7998,6 +8346,7 @@ impl Arenas {
             }),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
             retires(*fin, *fl) ==> {
                 &&& final(self).view().retirements.len() == old(self).view().retirements.len() + 1
                 &&& forall|i: int|
@@ -8059,6 +8408,7 @@ impl Arenas {
             final(self).view() == (ArenasView { arenas: final(self).view().arenas, ..old(self).view() }),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
             pages@ == (if is_page(fl.to) && !fin.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
             !is_page(fl.to) ==> final(self).view().arenas == old(self).view().arenas,
             is_page(fl.to) ==> {
@@ -8115,6 +8465,7 @@ impl Arenas {
             final(self).view() == (ArenasView { outputs: final(self).view().outputs, ..old(self).view() }),
             final(self).outputs.wf(),
             final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
             super::seq_extends(old(self).view().outputs, final(self).view().outputs),
             forall|k: int|
                 old(self).view().outputs.len() <= k < final(self).view().outputs.len()
@@ -8405,6 +8756,7 @@ impl Arenas {
                 0 <= i <= mig.moves@.len(),
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.names.wf(),
                 migrating(pre, self.view()),
             decreases mig.moves@.len() - i,
@@ -8788,6 +9140,20 @@ impl Arenas {
     {
         let ghost pre = self.view();
         let ghost input = Input::Answered(ans);
+        let is_publish = match &self.question {
+            Question::Publish { id, .. } => *id == ans.id,
+            _ => false,
+        };
+        if is_publish {
+            let mut question = Question::Idle;
+            core::mem::swap(&mut self.question, &mut question);
+            let demands = match question {
+                Question::Publish { demands, .. } => demands,
+                _ => Vec::new(),
+            };
+            self.answered_publish(ans, demands, Ghost(pre));
+            return;
+        }
         let asked = match &self.question {
             Question::Allocate { id, .. } => *id == ans.id,
             _ => false,
@@ -8822,6 +9188,7 @@ impl Arenas {
                 staged(pre, temp@, undone@, demands),
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.view() == (ArenasView { arenas: self.view().arenas, question: Question::Idle, ..pre }),
                 self.view().arenas.len() == pre.arenas.len(),
                 forall|b: int| p <= b < pre.arenas.len() ==> #[trigger] self.view().arenas[b] == pre.arenas[b],
@@ -8877,6 +9244,7 @@ impl Arenas {
             invariant
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.names.wf(),
                 self.view() == (ArenasView { outputs: self.view().outputs, ..m }),
                 merged(pre, m, temp@),
@@ -8956,6 +9324,7 @@ impl Arenas {
                 self.view() == ob,
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.arenas@.len() == m.arenas.len(),
                 forall|a: int| 0 <= a < m.arenas.len() ==> (#[trigger] self.arenas@[a]).view() == m.arenas[a],
                 m.arenas.len() == pre.arenas.len(),
@@ -9037,6 +9406,300 @@ impl Arenas {
                 }
             };
             lemma_answered_done(pre, m, o, post, ans, demands, second, temp@, undone@, refused);
+        }
+    }
+
+    /// Checks whether `o` satisfies I1 for `d` against the arenas currently held.
+    fn check_demand_offset(&self, d: Demand, o: u64) -> (ok: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            ok ==> !breaks(self.view(), d, Some(o)),
+    {
+        let ghost v = self.view();
+        let p = match position(&self.arenas, d.arena) {
+            Some(p) => p,
+            None => return false,
+        };
+        proof {
+            assert(self.arenas@[p as int].view() == v.arenas[p as int]);
+            assert(arena_wf(v.arenas[p as int].held, v.arenas[p as int].bytes));
+        }
+        let bytes = self.arenas[p].bytes;
+        if d.bytes == 0 || d.align == 0 || d.bytes > bytes || o > bytes - d.bytes || o % d.align != 0 {
+            return false;
+        }
+        if !self.arenas[p].held.fits(o, d.bytes) {
+            return false;
+        }
+        proof {
+            let e = Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) };
+            assert(at_arena(v, p as int, d.arena));
+            assert(within(e, v.arenas[p as int].bytes));
+            assert(free_in(v.arenas[p as int].held, o as int, d.bytes as int));
+        }
+        true
+    }
+
+    /// Whether page `p` does not intersect any range currently held in its arena.
+    fn page_is_free(&self, p: Page) -> (yes: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            yes ==> free_page(self.view(), p),
+    {
+        let ghost v = self.view();
+        let a = match position(&self.arenas, p.arena) {
+            Some(a) => a,
+            None => {
+                proof {
+                    assert forall|c: int| #[trigger] at_arena(v, c, p.arena) implies free_in(
+                        v.arenas[c].held,
+                        p.offset as int,
+                        p.bytes as int,
+                    ) by {
+                        assert(self.arenas@[c].view() == v.arenas[c]);
+                    };
+                }
+                return true;
+            },
+        };
+        proof {
+            assert(self.arenas@[a as int].view() == v.arenas[a as int]);
+            assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
+        }
+        if p.bytes == 0 {
+            return false;
+        }
+        let ok = self.arenas[a].held.fits(p.offset, p.bytes);
+        if ok {
+            proof {
+                assert forall|c: int| #[trigger] at_arena(v, c, p.arena) implies free_in(
+                    v.arenas[c].held,
+                    p.offset as int,
+                    p.bytes as int,
+                ) by {
+                    assert(at_arena(v, a as int, p.arena));
+                    lemma_arena_unique(v, c, a as int, p.arena);
+                };
+            }
+        }
+        ok
+    }
+
+    /// Queues publish relocation demands: asked immediately if idle, otherwise behind active step
+    /// demands.
+    #[verifier::spinoff_prover]
+    fn publish(&mut self, demands: Vec<Demand>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Publish { demands }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Publish { demands };
+        if demands.len() > 0 {
+            let idle = match self.question {
+                Question::Idle => true,
+                _ => false,
+            };
+            if idle {
+                self.ask_publish(demands);
+            } else {
+                self.pending_publishes.push_back(demands);
+            }
+        }
+        proof {
+            let post = self.view();
+            assert(post.arenas == pre.arenas);
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+            assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(
+                pre,
+                post,
+                input,
+                #[trigger] post.outputs[k],
+            ) by {
+                if pre.next_id == u64::MAX {
+                    assert(post.next_id == u64::MAX);
+                } else {
+                    assert(k == pre.outputs.len());
+                    assert(post.outputs[k] == post.outputs.last());
+                }
+            };
+        }
+    }
+
+    /// Processes the allocator's offsets for an open `Question::Publish`: each valid offset whose
+    /// source page is still live, movable, and belongs to the demand's block starts a `Move`
+    /// flight; offsets whose source was released or fixed are returned via `Deallocate`; `None`
+    /// demands leave their sources live and emit `Unpublished`.
+    #[verifier::spinoff_prover]
+    fn answered_publish(&mut self, ans: Answered, demands: Vec<Demand>, Ghost(pre): Ghost<ArenasView>)
+        requires
+            spec_inv(pre),
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
+            old(self).names.wf(),
+            match pre.question {
+                Question::Publish { id, demands: ds } => id == ans.spec_id() && ds@ == demands@,
+                _ => false,
+            },
+            old(self).view() == (ArenasView { question: Question::Idle, ..pre }),
+        ensures
+            final(self).wf(),
+            spec_take(pre, final(self).view(), Input::Answered(ans)),
+    {
+        proof {
+            let c = self.view();
+            assert(c.arenas == pre.arenas);
+            lemma_ledger_kept(pre, c);
+            assert(spec_ledger_wf(c));
+            assert forall|b: int, k: int|
+                #![trigger c.arenas[b].held[k]]
+                0 <= b < c.arenas.len() && 0 <= k < c.arenas[b].held.len() implies starts_in(
+                pre.arenas[b].held,
+                c.arenas[b].held[k].offset,
+            ) by {
+                assert(pre.arenas[b].held[k] == c.arenas[b].held[k]);
+            };
+            assert forall|b: int, x: Held| 0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x)
+                implies #[trigger] c.arenas[b].held.contains(x) by {};
+            assert(migrating(pre, c));
+        }
+        let mut refused: u64 = 0;
+        let mut candidates_dealloc: Vec<Page> = Vec::new();
+        let mut unplaced: Vec<Demand> = Vec::new();
+        let mut i: usize = 0;
+        while i < demands.len()
+            invariant
+                0 <= i <= demands@.len(),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                migrating(pre, self.view()),
+                forall|k: int| 0 <= k < i && k < ans.offsets@.len()
+                    && breaks(pre, #[trigger] demands@[k], ans.offsets@[k]) ==> refused > 0,
+            decreases demands@.len() - i,
+        {
+            let d = demands[i];
+            let opt_o = if i < ans.offsets.len() { ans.offsets[i] } else { None };
+            match opt_o {
+                None => {
+                    unplaced.push(d);
+                },
+                Some(o) => {
+                    let ghost c0 = self.view();
+                    let ok_i1 = self.check_demand_offset(d, o);
+                    proof {
+                        if ok_i1 {
+                            assert(!breaks(c0, d, Some(o)));
+                            let a = choose|a: int| {
+                                &&& #[trigger] at_arena(c0, a, d.arena)
+                                &&& d.bytes > 0
+                                &&& within(Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) }, c0.arenas[a].bytes)
+                                &&& free_in(c0.arenas[a].held, o as int, d.bytes as int)
+                            };
+                            assert(at_arena(pre, a, d.arena));
+                            assert(pre.arenas[a].bytes == c0.arenas[a].bytes);
+                            assert forall|m: int| 0 <= m < pre.arenas[a].held.len() implies apart(#[trigger] pre.arenas[a].held[m], o as int, d.bytes as int) by {
+                                assert(pre.arenas[a].held.contains(pre.arenas[a].held[m]));
+                                assert(c0.arenas[a].held.contains(pre.arenas[a].held[m]));
+                                let r = choose|r: int| 0 <= r < c0.arenas[a].held.len() && c0.arenas[a].held[r] == pre.arenas[a].held[m];
+                                assert(apart(c0.arenas[a].held[r], o as int, d.bytes as int));
+                            };
+                            assert(!breaks(pre, d, Some(o)));
+                        }
+                    }
+                    if !ok_i1 {
+                        refused = if refused < u64::MAX { refused + 1 } else { refused };
+                    } else {
+                        let dst = Page { arena: d.arena, offset: o, bytes: d.bytes };
+                        let to = Location::Page(dst);
+                        let mut started = false;
+                        if let Some(Location::Page(src)) = d.copy_of {
+                            if self.next_id < u64::MAX {
+                                if let Some((block, align, qa)) = self.check_move(src, to) {
+                                    if block == d.block && !self.is_fixed(block) {
+                                        let fid = self.next_id;
+                                        self.arenas[qa].held.insert(
+                                            Held { offset: o, bytes: d.bytes, align, hold: Hold::Moving { move_id: fid } },
+                                        );
+                                        self.next_id = fid + 1;
+                                        let owner = self.lessee;
+                                        self.flights.push(Flight { id: fid, block, from: src, to, align, released: None, owner });
+                                        let after = copy_stamps(&self.writers);
+                                        self.outputs.push_back(Output::Move(Move { id: fid, owner, block, page: src, to, after }));
+                                        started = true;
+                                        proof {
+                                            lemma_move_started(pre, c0, self.view(), src, to, block, align, qa as int, fid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !started {
+                            candidates_dealloc.push(dst);
+                        }
+                    }
+                },
+            }
+            i = i + 1;
+        }
+        let mut x: usize = demands.len();
+        while x < ans.offsets.len()
+            invariant
+                forall|k: int| 0 <= k < demands@.len() && k < ans.offsets@.len()
+                    && breaks(pre, #[trigger] demands@[k], ans.offsets@[k]) ==> refused > 0,
+            decreases ans.offsets@.len() - x,
+        {
+            if ans.offsets[x].is_some() {
+                refused = if refused < u64::MAX { refused + 1 } else { refused };
+            }
+            x = x + 1;
+        }
+        let ghost c = self.view();
+        let mut dealloc_pages: Vec<Page> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < candidates_dealloc.len()
+            invariant
+                0 <= ci <= candidates_dealloc@.len(),
+                self.view() == c,
+                spec_arenas_wf(c),
+                forall|j: int| 0 <= j < dealloc_pages@.len() ==> free_page(c, #[trigger] dealloc_pages@[j]),
+            decreases candidates_dealloc@.len() - ci,
+        {
+            let p = candidates_dealloc[ci];
+            if self.page_is_free(p) {
+                dealloc_pages.push(p);
+            }
+            ci = ci + 1;
+        }
+        if dealloc_pages.len() > 0 {
+            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, pages: dealloc_pages }));
+        }
+        if unplaced.len() > 0 {
+            self.outputs.push_back(Output::Unpublished(Unpublished { demands: unplaced }));
+        }
+        if refused > 0 {
+            self.refuse(refused);
+        }
+        let ghost s1 = self.view();
+        self.finish_question();
+        proof {
+            let post = self.view();
+            let input = Input::Answered(ans);
+            assert forall|k: int| s1.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                if post.next_id != u64::MAX {
+                    assert(k == s1.outputs.len());
+                    assert(post.outputs[k] == post.outputs.last());
+                }
+            };
+            lemma_answered_publish_done(pre, c, s1, post, ans, demands@, refused);
         }
     }
 
@@ -9158,7 +9821,7 @@ impl Arenas {
             Question::Allocate { demands, .. } => demands,
             Question::Migrate { retry, .. } => retry,
             Question::Waiting { retry, .. } => retry,
-            Question::Idle => Vec::new(),
+            Question::Idle | Question::Publish { .. } => Vec::new(),
         };
         if withdrawn.len() > 0 {
             self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: withdrawn }));
@@ -9175,6 +9838,7 @@ impl Arenas {
             invariant
                 self.outputs.wf(),
                 self.pending.wf(),
+                self.pending_publishes.wf(),
                 self.names.wf(),
                 self.view() == (ArenasView {
                     question: Question::Idle,
@@ -9193,6 +9857,21 @@ impl Arenas {
                 self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: waiting }));
             }
         }
+        let ghost s0b = self.view();
+        while !self.pending_publishes.is_empty()
+            invariant
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                self.view() == (ArenasView {
+                    pending_publishes: self.view().pending_publishes,
+                    ..s0b
+                }),
+            decreases self.pending_publishes.view().len(),
+        {
+            let _ = self.pending_publishes.pop_front();
+        }
         let ghost s1 = self.view();
         // The previous lessee names every block live now, while its session is open.
         if self.lessee_open {
@@ -9205,6 +9884,7 @@ impl Arenas {
                     self.names.wf(),
                     self.outputs.wf(),
                     self.pending.wf(),
+                    self.pending_publishes.wf(),
                     self.view() == (ArenasView { names: self.view().names, ..s1 }),
                     names_kept(pre.names, self.view().names),
                     forall|n: int| 0 <= n < live@.len() ==> holds(pre, (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
@@ -9255,6 +9935,7 @@ impl Arenas {
             let post = self.view();
             lemma_fixity_chain(s3, s4, post, s3);
             assert(post.pending =~= Seq::<Vec<Demand>>::empty());
+            assert(post.pending_publishes =~= Seq::<Vec<Demand>>::empty());
             assert(post.arenas == pre.arenas);
             lemma_held_unchanged(pre, post, input);
             lemma_records_same(pre, post, input);
@@ -9421,9 +10102,7 @@ impl Arenas {
     }
 
     /// States the fixity of every live page to the lessee's allocator, the fixed pages first and
-    /// then the movable ones, as a lease does; nothing else changes. A ledger restored from an
-    /// image whose writer stated no fixity to its allocator ([`super::image::format_13`]) states
-    /// it once, so that the allocator knows which of its places it may not move.
+    /// then the movable ones, as a lease does; nothing else changes.
     pub fn restate_fixity(&mut self)
         requires
             old(self).wf(),
@@ -9515,6 +10194,7 @@ impl Machine for Arenas {
             Input::Pin { queue, block } => self.pin(queue, block),
             Input::Close { client } => self.close(client),
             Input::Resize { arena, bytes } => self.resize(arena, bytes),
+            Input::Publish { demands } => self.publish(demands),
         }
     }
 
@@ -9568,6 +10248,8 @@ pub struct ImageLedger {
     pub flights: Vec<Flight>,
     pub question: Question,
     pub pending: Vec<Vec<Demand>>,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub pending_publishes: Vec<Vec<Demand>>,
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
@@ -9579,6 +10261,7 @@ pub ghost enum QuestionState {
     Allocate { id: u64, demands: Seq<Demand>, second: bool },
     Migrate { id: u64, unplaced: Seq<Demand>, retry: Seq<Demand> },
     Waiting { retry: Seq<Demand>, flights: Seq<u64>, retirements: Seq<u64> },
+    Publish { id: u64, demands: Seq<Demand> },
 }
 
 /// What an image keeps of a ledger, each list by its values: every field of its abstraction but
@@ -9595,6 +10278,7 @@ pub ghost struct LedgerState {
     pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId)>,
     pub question: QuestionState,
     pub pending: Seq<Seq<Demand>>,
+    pub pending_publishes: Seq<Seq<Demand>>,
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
@@ -9610,6 +10294,7 @@ pub open spec fn question_state(q: Question) -> QuestionState {
             flights: flights@,
             retirements: retirements@,
         },
+        Question::Publish { id, demands } => QuestionState::Publish { id, demands: demands@ },
     }
 }
 
@@ -9659,6 +10344,7 @@ pub open spec fn ledger_state(v: ArenasView) -> LedgerState {
         flights: v.flights.map_values(|f: Flight| flight_state(f)),
         question: question_state(v.question),
         pending: v.pending.map_values(|d: Vec<Demand>| demands_state(d)),
+        pending_publishes: v.pending_publishes.map_values(|d: Vec<Demand>| demands_state(d)),
         fresh: v.fresh,
         next_id: v.next_id,
         refusals: v.refusals,
@@ -9680,6 +10366,7 @@ impl ImageLedger {
             flights: self.flights@.map_values(|f: Flight| flight_state(f)),
             question: question_state(self.question),
             pending: self.pending@.map_values(|d: Vec<Demand>| demands_state(d)),
+            pending_publishes: self.pending_publishes@.map_values(|d: Vec<Demand>| demands_state(d)),
             fresh: self.fresh,
             next_id: self.next_id,
             refusals: self.refusals,
@@ -9762,6 +10449,10 @@ fn copy_question(q: &Question) -> (r: Question)
             retry: copy_demands(retry),
             flights: copy_ids(flights),
             retirements: copy_ids(retirements),
+        },
+        Question::Publish { id, demands } => Question::Publish {
+            id: *id,
+            demands: copy_demands(demands),
         },
     }
 }
@@ -9910,6 +10601,28 @@ impl Arenas {
             p = p + 1;
         }
 
+        let mut pending_publishes: FifoQueue<Vec<Demand>> = FifoQueue::new();
+        let mut pp: usize = 0;
+        while pp < image.pending_publishes.len()
+            invariant
+                0 <= pp <= image.pending_publishes@.len(),
+                pending_publishes.wf(),
+                pending_publishes.view().len() == pp,
+                forall|x: int| 0 <= x < pp ==> demands_state(#[trigger] pending_publishes.view()[x]) == demands_state(image.pending_publishes@[x]),
+            decreases image.pending_publishes@.len() - pp,
+        {
+            let ghost before = pending_publishes.view();
+            pending_publishes.push_back(copy_demands(&image.pending_publishes[pp]));
+            proof {
+                assert forall|x: int| 0 <= x < pp + 1 implies demands_state(#[trigger] pending_publishes.view()[x]) == demands_state(image.pending_publishes@[x]) by {
+                    if x < pp {
+                        assert(pending_publishes.view()[x] == before[x]);
+                    }
+                };
+            }
+            pp = pp + 1;
+        }
+
         // The names, one pair at a time.
         let mut names: DenseMap<BlockId, Vec<QueueId>> = DenseMap::new();
         let mut n: usize = 0;
@@ -9953,7 +10666,7 @@ impl Arenas {
             Question::Idle => true,
             _ => false,
         };
-        if idle && image.pending.len() > 0 {
+        if idle && (image.pending.len() > 0 || image.pending_publishes.len() > 0) {
             return None;
         }
 
@@ -9970,6 +10683,7 @@ impl Arenas {
             flights,
             question,
             pending,
+            pending_publishes,
             fresh: image.fresh,
             next_id: image.next_id,
             refusals: image.refusals,
@@ -10005,6 +10719,7 @@ impl Arenas {
             assert(s.retirements =~= t.retirements);
             assert(s.flights =~= t.flights);
             assert(s.pending =~= t.pending);
+            assert(s.pending_publishes =~= t.pending_publishes);
             assert(s.names =~= t.names);
             assert(s == t);
         }
@@ -10088,6 +10803,7 @@ impl Arenas {
         let below = match &self.question {
             Question::Allocate { id, .. } => *id < next,
             Question::Migrate { id, .. } => *id < next,
+            Question::Publish { id, .. } => *id < next,
             _ => true,
         };
         if !below {
@@ -10388,8 +11104,13 @@ impl Arenas {
                     flights: flights.clone(),
                     retirements: retirements.clone(),
                 },
+                Question::Publish { id, demands } => Question::Publish {
+                    id: *id,
+                    demands: demands.clone(),
+                },
             },
             pending: self.pending.iter().cloned().collect(),
+            pending_publishes: self.pending_publishes.iter().cloned().collect(),
             fresh: self.fresh,
             next_id: self.next_id,
             refusals: self.refusals,
@@ -10408,7 +11129,7 @@ impl Arenas {
     pub fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
         match &self.question {
-            Question::Allocate { id, demands, .. } => {
+            Question::Allocate { id, demands, .. } | Question::Publish { id, demands } => {
                 outstanding.push(Output::Allocate(Allocate {
                     id: *id,
                     owner: self.lessee,
@@ -10626,6 +11347,13 @@ impl Shortage {
     /// The required pages left without room.
     pub fn unplaced(&self) -> &[Demand] {
         &self.unplaced
+    }
+}
+
+impl Unpublished {
+    /// The publish relocation demands that found no room.
+    pub fn demands(&self) -> &[Demand] {
+        &self.demands
     }
 }
 

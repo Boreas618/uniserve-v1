@@ -10,9 +10,9 @@
 //! [`BufferPool::inv`] and has the image's state ([`PoolImage::state`], [`BufferPool::state`]).
 //!
 //! An image is in the newest format of the build that wrote it ([`FORMATS`]). This build writes
-//! format 15 and reads formats 13 to 15, so that a Storage Server of an earlier build passes
-//! itself on in place: an image of format 13 reads as one of format 14 ([`format_13`]), and one
-//! of format 14 is one of format 15 without its blocks' `committed`, which reads as false.
+//! format 15 and reads formats 14 to 15, so that a Storage Server of an earlier build passes
+//! itself on in place: format 14 is format 15 without each block's `committed`, which reads as
+//! false.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -46,9 +46,7 @@ use super::{
 };
 
 /// The formats of the images this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(13, 15);
-
-pub mod format_13;
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(14, 15);
 
 verus! {
 
@@ -428,6 +426,10 @@ pub struct PoolImage {
     pub places: Vec<((u32, u64), u32)>,
     /// The number of the next page set.
     pub next_set: u64,
+    /// Borrowed peer-space quota ranges `(borrower_region, lender_space, offset, bytes)` backing
+    /// shared dual-arena elastic sizing.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub dual_borrowed: Vec<(u8, u8, u64, u64)>,
 }
 
 // -------------------------------------------------------------------------
@@ -595,6 +597,7 @@ pub ghost struct PoolState {
     pub placing: Map<u64, PlacingState>,
     pub places: Map<(u32, u64), u64>,
     pub next_set: usize,
+    pub dual_borrowed: Seq<(u8, u8, u64, u64)>,
 }
 
 /// The map a list of pairs states: a later pair of a key replaces an earlier one.
@@ -976,6 +979,7 @@ impl PoolImage {
             placing: pairs_map(self.placing_pairs()),
             places: pairs_map(self.places_pairs()),
             next_set: self.next_set as usize,
+            dual_borrowed: self.dual_borrowed@,
         }
     }
 
@@ -1334,6 +1338,7 @@ impl BufferPool {
             placing: placing_table_state(self.placing.map_view()),
             places: self.places.map_view(),
             next_set: self.next_set,
+            dual_borrowed: self.dual_borrowed@,
         }
     }
 
@@ -1377,6 +1382,7 @@ impl BufferPool {
         &&& self.placing == other.placing
         &&& self.places == other.places
         &&& self.next_set == other.next_set
+        &&& self.dual_borrowed == other.dual_borrowed
     }
 }
 
@@ -3392,6 +3398,8 @@ impl BufferPool {
             placing,
             places,
             next_set: image.next_set as usize,
+            dual_borrowed: image.dual_borrowed,
+            unpublished: Vec::new(),
             asked: FifoQueue::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
@@ -3965,6 +3973,7 @@ impl BufferPool {
             placing,
             places,
             next_set: self.next_set as u64,
+            dual_borrowed: self.dual_borrowed.clone(),
         })
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::Location;
+use crate::storage::{Location, Segment};
 
 #[test]
 fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_committed() {
@@ -961,177 +961,6 @@ fn a_step_answered_after_its_session_closed_leaves_no_page_held() {
     );
     fixture.checked();
     assert_eq!(fixture.allocate(1, 1, 1), [2]);
-}
-
-/// The image of format 13 a Storage Server of that format makes of the pool `image` states: every
-/// ledger with `unmovable` of format 13 in place of its names, the block of each of `fixed`'s
-/// places, in arena `UNITS`, unmovable.
-fn format_13_of(
-    image: crate::buffer_pool::image::PoolImage,
-    fixed: &[u64],
-) -> crate::buffer_pool::image::format_13::PoolImage {
-    use crate::buffer_pool::arena::Hold;
-    use crate::buffer_pool::image::format_13;
-
-    let ledgers = image
-        .ledgers
-        .into_iter()
-        .map(|ledger| {
-            let unmovable = ledger
-                .arenas
-                .iter()
-                .filter(|arena| arena.index == u32::from(UNITS))
-                .flat_map(|arena| arena.held.iter())
-                .filter_map(|held| match held.hold {
-                    Hold::Live(block) if fixed.contains(&held.offset) => Some(block),
-                    _ => None,
-                })
-                .collect();
-            format_13::ImageLedger {
-                owner: ledger.owner,
-                lessee: ledger.lessee,
-                unmovable,
-                arenas: ledger.arenas,
-                completed: ledger.completed,
-                writers: ledger.writers,
-                retirements: ledger.retirements,
-                flights: ledger.flights,
-                question: ledger.question,
-                pending: ledger.pending,
-                fresh: ledger.fresh,
-                next_id: ledger.next_id,
-                refusals: ledger.refusals,
-            }
-        })
-        .collect();
-    format_13::PoolImage {
-        classes: image.classes,
-        regions: image.regions,
-        spaces: image.spaces,
-        memories: image.memories,
-        quota: image.quota,
-        segments: image.segments,
-        blocks: image.blocks,
-        cache: image.cache,
-        owners: image.owners,
-        groups: image.groups,
-        copies: image.copies,
-        responses: image.responses,
-        sessions: image.sessions,
-        trial: image.trial,
-        numbers: image.numbers,
-        limits: image.limits,
-        now: image.now,
-        completions: image.completions,
-        started: image.started,
-        stopped: image.stopped,
-        holds: image.holds,
-        lends: image.lends,
-        imports: image.imports,
-        borrows: image.borrows,
-        ledgers,
-        placing: image.placing,
-        places: image.places,
-        next_set: image.next_set,
-    }
-}
-
-/// The lessee's allocator's answer to a `migrate` question of moves `moves`, as the ledger takes
-/// it: the pages it moves, by the queue pair whose workers carry each move, and the count of
-/// moves it refuses.
-fn migrated(fixture: &mut Fixture, moves: Vec<(Page, Location)>) -> (Vec<(QueueId, Page)>, u64) {
-    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
-        panic!("a batch's end asks the lessee for its moves")
-    };
-    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
-    let mut moved = Vec::new();
-    let mut refused = 0;
-    while let Some(output) = fixture.pool.next_asked() {
-        match output {
-            Output::Move(token) => moved.push((token.owner(), token.page())),
-            Output::Refused { count, .. } => refused += count,
-            other => panic!("{other:?}"),
-        }
-    }
-    (moved, refused)
-}
-
-/// A Storage Server whose pools' images are of format 13 passes itself on in place: a block its
-/// ledger stated unmovable, whichever queue pair named it, stays fixed for the ledger's life, and
-/// the lessee's allocator, which that build told no fixity, learns it as the pool resumes. A block
-/// another session pins after the resume is fixed while that session is open, and movable again
-/// once it closes.
-#[test]
-fn a_block_an_image_of_format_13_states_unmovable_stays_fixed_and_later_names_end_at_close() {
-    let mut fixture = paged_fixture();
-    fixture.attach(1, GroupId(0));
-    // Two steps, so that each block is a page set of its own.
-    assert_eq!(fixture.allocate(1, 0, 1), [1]);
-    assert_eq!(fixture.allocate(1, 1, 1), [2]);
-    assert_eq!(
-        fixture.commit(1, 1, 8, Vec::new()),
-        Some(Completion::Committed)
-    );
-    admit_beside(&mut fixture, 2, 2).unwrap();
-    let target = (2, 0);
-    let attach = Request::Attach {
-        owner: OwnerId(1),
-        group: GroupId(0),
-    };
-    fixture.submit(target, attach);
-
-    // The ledger of format 13 states the block of page 1 unmovable.
-    let image = format_13_of(fixture.pool.to_image().unwrap(), &[PAGE]);
-    let (pool, outstanding) = BufferPool::resume_format_13(image).unwrap();
-    assert!(outstanding.is_empty());
-    fixture.pool = pool;
-    assert!(
-        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == QUEUE && pages == [page(1)])
-    );
-    assert!(
-        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: false }) if queue == QUEUE && pages == [page(2)])
-    );
-    assert!(fixture.pool.next_asked().is_none());
-
-    // The target pins the block of key 8, which is fixed while its session is open.
-    fixture.number += 1;
-    let pin = RequestId(fixture.number);
-    fixture.pool.take(
-        target,
-        pin,
-        Request::Pin {
-            owner: OwnerId(1),
-            class: KV,
-            at: 0,
-            keys: vec![key(8)],
-        },
-    );
-    assert!(
-        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == QUEUE && pages == [page(2)])
-    );
-    assert_eq!(
-        fixture.response(pin),
-        Some(Completion::Pinned {
-            blocks: vec![vec![page(2)]],
-            host: 0
-        })
-    );
-    fixture.pool.advance(SERVING, GroupId(0), 1);
-    let moves = vec![
-        (page(1), Location::Page(page(3))),
-        (page(2), Location::Page(page(4))),
-    ];
-    assert_eq!(migrated(&mut fixture, moves.clone()), (Vec::new(), 2));
-
-    // The target's session closes: the block it pinned is movable again, the unmovable one stays
-    // fixed.
-    fixture.pool.close(2);
-    assert!(
-        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: false }) if queue == QUEUE && pages == [page(2)])
-    );
-    assert!(fixture.pool.next_asked().is_none());
-    fixture.pool.advance(SERVING, GroupId(0), 2);
-    assert_eq!(migrated(&mut fixture, moves), (vec![(QUEUE, page(2))], 1));
 }
 
 /// A move the serving queue pair's allocator named before the lease passed is carried out by the
@@ -2287,4 +2116,562 @@ fn dual_arena_context_class_opens_both_regions_in_one_ledger_and_resizes_indepen
         pool.next_completion(),
         Some((q, RequestId(3), Completion::Resized { bytes: rw_bytes }))
     );
+}
+
+/// Builds a dual-arena (`[rw, ro]`) paged pool with `total_units` segments granted to `rw`'s space
+/// (and `ro_initial_units` granted to `ro`'s space), returning `(pool, rw_num, ro_num)`.
+fn dual_arena_pool(
+    rw_initial_units: u32,
+    ro_initial_units: u32,
+    free_in_rw: u32,
+    trial: bool,
+) -> (BufferPool, u8, u8) {
+    let total_limit = rw_initial_units + ro_initial_units + free_in_rw;
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.trial = trial;
+    layout.regions[0].reserved = 0;
+    layout.regions[0].units = 0;
+    layout.regions[0].limit = total_limit;
+    let mut ro = layout.regions[0].clone();
+    ro.name = "kv-ro".into();
+    ro.space = "kv-ro".into();
+    ro.reserved = 0;
+    ro.units = 0;
+    ro.limit = total_limit;
+    let ro_idx = layout.regions.len() as u8;
+    layout.regions.push(ro);
+    layout.groups[0].regions[0].push(ro_idx);
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let opened = pool.admit(SERVING, &layout).expect("dual-arena admits");
+    let rw_num = opened[0].0;
+    let ro_num = opened[usize::from(ro_idx)].0;
+
+    let rw_grant = rw_initial_units + free_in_rw;
+    if rw_grant > 0 {
+        let segs: Vec<(Segment, u32)> = (0..rw_grant)
+            .map(|ord| {
+                (
+                    Segment {
+                        epoch: 1,
+                        ordinal: ord,
+                    },
+                    1,
+                )
+            })
+            .collect();
+        pool.grant_segments(rw_num, 0, &segs).unwrap();
+    }
+    if ro_initial_units > 0 {
+        let segs: Vec<(Segment, u32)> = (0..ro_initial_units)
+            .map(|ord| {
+                (
+                    Segment {
+                        epoch: 1,
+                        ordinal: 100 + ord,
+                    },
+                    1,
+                )
+            })
+            .collect();
+        pool.grant_segments(ro_num, 0, &segs).unwrap();
+    }
+
+    let q = (SERVING, 0);
+    if rw_initial_units > 0 {
+        pool.take(
+            q,
+            RequestId(1),
+            Request::Resize {
+                arena: u32::from(rw_num),
+                bytes: u64::from(rw_initial_units) * PAGE,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((
+                q,
+                RequestId(1),
+                Completion::Resized {
+                    bytes: u64::from(rw_initial_units) * PAGE,
+                }
+            ))
+        );
+    }
+    if ro_initial_units > 0 {
+        pool.take(
+            q,
+            RequestId(2),
+            Request::Resize {
+                arena: u32::from(ro_num),
+                bytes: u64::from(ro_initial_units) * PAGE,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((
+                q,
+                RequestId(2),
+                Completion::Resized {
+                    bytes: u64::from(ro_initial_units) * PAGE,
+                }
+            ))
+        );
+    }
+    (pool, rw_num, ro_num)
+}
+
+/// In dual-arena mode (`[rw, ro]`), `Commit` of a non-trial paged block publishes it asynchronously
+/// into `ro` via `Move` and frees its source page in `rw`; `Pin` hits from `ro`; `evict_past(ro)`
+/// reclaims published blocks living in `ro` so `ro` shrinks cleanly; and `trial: true` blocks stay
+/// isolated in `rw` until `commit_update` promotes and publishes them.
+#[test]
+fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
+    let (mut pool, rw_num, ro_num) = dual_arena_pool(2, 2, 0, false);
+    let q = (SERVING, 0);
+
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_rw)) = pool.next_asked() else {
+        panic!("Grow asks allocate in rw");
+    };
+    assert_eq!(alloc_rw.demands()[0].arena, u32::from(rw_num));
+    crate::machine::Machine::take(&mut pool, alloc_rw.answer(vec![Some(0)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(11), Completion::Place { .. }))
+    ));
+
+    // Commit immediately returns Committed AND asks Allocate in `ro` with `copy_of: Page(rw, 0)`.
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(42),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(12), Completion::Committed))
+    );
+    let Some(Output::Allocate(alloc_ro)) = pool.next_asked() else {
+        panic!("Commit triggers publish Allocate targeting ro");
+    };
+    assert_eq!(alloc_ro.demands().len(), 1);
+    assert_eq!(alloc_ro.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(
+        alloc_ro.demands()[0].copy_of,
+        Some(Location::Page(Page {
+            arena: u32::from(rw_num),
+            offset: 0,
+            bytes: PAGE,
+        }))
+    );
+
+    // Place into `ro` at offset PAGE (second unit of `ro`), complete Move -> source in `rw` frees.
+    crate::machine::Machine::take(&mut pool, alloc_ro.answer(vec![Some(PAGE)]));
+    let Some(Output::Move(mv)) = pool.next_asked() else {
+        panic!("publish emits Move rw -> ro");
+    };
+    assert_eq!(mv.page().arena, u32::from(rw_num));
+    assert_eq!(
+        mv.to(),
+        Location::Page(Page {
+            arena: u32::from(ro_num),
+            offset: PAGE,
+            bytes: PAGE,
+        })
+    );
+    crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+    let mut freed_rw = false;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Freed { pages, .. } = out {
+            if pages
+                == [Page {
+                    arena: u32::from(rw_num),
+                    offset: 0,
+                    bytes: PAGE,
+                }]
+            {
+                freed_rw = true;
+            }
+        }
+    }
+    assert!(freed_rw, "source page in rw must be freed after publish");
+
+    // A second owner pinning key(42) receives the published page in `ro`.
+    pool.take(
+        q,
+        RequestId(13),
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(14),
+        Request::Pin {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            keys: vec![key(42)],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q,
+            RequestId(14),
+            Completion::Pinned {
+                blocks: vec![vec![Page {
+                    arena: u32::from(ro_num),
+                    offset: PAGE,
+                    bytes: PAGE,
+                }]],
+                host: 0,
+            }
+        ))
+    );
+
+    // Detach both owners so only cache holds key(42), then shrink `ro` below offset PAGE:
+    // `evict_past(ro, PAGE)` must find and evict the published block even though `paged.arena == rw`.
+    for (rid, owner) in [(15, OwnerId(1)), (16, OwnerId(2))] {
+        pool.take(
+            q,
+            RequestId(rid),
+            Request::Detach {
+                owner,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+    }
+    pool.take(
+        q,
+        RequestId(17),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(17), Completion::Resized { bytes: PAGE }))
+    );
+
+    // Trial isolation: a trial session's commits do NOT publish into `ro` until `commit_update`.
+    let (mut tpool, trw, tro) = dual_arena_pool(2, 2, 0, true);
+    tpool.take(
+        q,
+        RequestId(20),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = tpool.next_completion();
+    tpool.take(
+        q,
+        RequestId(21),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_trw)) = tpool.next_asked() else {
+        panic!("trial grow asks allocate");
+    };
+    assert_eq!(alloc_trw.demands()[0].arena, u32::from(trw));
+    crate::machine::Machine::take(&mut tpool, alloc_trw.answer(vec![Some(0)]));
+    let _ = tpool.next_completion();
+    tpool.take(
+        q,
+        RequestId(22),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(99),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        tpool.next_completion(),
+        Some((q, RequestId(22), Completion::Committed))
+    );
+    assert!(
+        tpool.next_asked().is_none(),
+        "trial commit must stay isolated in rw and not publish to ro"
+    );
+
+    // Once the trial commits (`commit_update`), the promoted block publishes into `ro`.
+    tpool.commit_update(1);
+    let Some(Output::Allocate(promoted_pub)) = tpool.next_asked() else {
+        panic!("commit_update publishes promoted trial block to ro");
+    };
+    assert_eq!(promoted_pub.demands()[0].arena, u32::from(tro));
+}
+
+/// When `ro` starts at 0 bytes (Option A lazy pool) or fills up, `Commit` does not fail or trigger
+/// `Shortage`; blocks stay safely live in `rw` and automatically publish to `ro` once `ro` grows
+/// (`Resize`) or frees pages (`Evict`/`Freed`).
+#[test]
+fn dual_arena_unpublished_retries_on_resize_and_freed() {
+    // 2 units in `rw`, 0 in `ro`, 2 free units in `rw`'s space (total = 4).
+    let (mut pool, rw_num, ro_num) = dual_arena_pool(2, 0, 2, false);
+    let q = (SERVING, 0);
+
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        },
+    );
+    let Some(Output::Allocate(a)) = pool.next_asked() else {
+        panic!("grow asks allocate");
+    };
+    crate::machine::Machine::take(&mut pool, a.answer(vec![Some(0), Some(PAGE)]));
+    let _ = pool.next_completion();
+
+    // Commit block 0 while `ro` has 0 bytes -> allocator answers `None` -> stays in `rw`, no Shortage.
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(1),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(12), Completion::Committed))
+    );
+    let Some(Output::Allocate(pub0)) = pool.next_asked() else {
+        panic!("commit asks publish");
+    };
+    crate::machine::Machine::take(&mut pool, pub0.answer(vec![None]));
+    assert!(pool.next_completion().is_none(), "no Shortage emitted");
+
+    // Growing `ro` by 1 unit (borrowing from `rw`'s free quota!) automatically retries publish 0.
+    pool.take(
+        q,
+        RequestId(13),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(13), Completion::Resized { bytes: PAGE }))
+    );
+    let Some(Output::Allocate(retry0)) = pool.next_asked() else {
+        panic!("Resize(ro) retries unpublished block 0");
+    };
+    assert_eq!(retry0.demands()[0].arena, u32::from(ro_num));
+    crate::machine::Machine::take(&mut pool, retry0.answer(vec![Some(0)]));
+    let Some(Output::Move(mv0)) = pool.next_asked() else {
+        panic!("retry0 starts Move");
+    };
+    crate::machine::Machine::take(&mut pool, mv0.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Now `ro` holds 1/1 unit (full). Commit block 1 -> allocator returns None -> queued unpublished.
+    pool.take(
+        q,
+        RequestId(14),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 1,
+            key: key(2),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(14), Completion::Committed))
+    );
+    let Some(Output::Allocate(pub1)) = pool.next_asked() else {
+        panic!("commit 1 asks publish");
+    };
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![None]));
+
+    // Detach owner 1 and evict key(1) from `ro`: Freed in `ro` automatically retries publish 1!
+    pool.take(
+        q,
+        RequestId(15),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(q, RequestId(16), Request::Evict { keys: vec![key(1)] });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(16), Completion::Evicted { keys: vec![key(1)] }))
+    );
+    let mut saw_freed_ro = false;
+    let mut saw_retry1 = false;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Freed { pages, .. } if pages[0].arena == u32::from(ro_num) => {
+                saw_freed_ro = true;
+            }
+            Output::Allocate(q_retry)
+                if q_retry.demands().len() == 1
+                    && q_retry.demands()[0].arena == u32::from(ro_num)
+                    && q_retry.demands()[0].copy_of
+                        == Some(Location::Page(Page {
+                            arena: u32::from(rw_num),
+                            offset: PAGE,
+                            bytes: PAGE,
+                        })) =>
+            {
+                saw_retry1 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_freed_ro && saw_retry1,
+        "Freed in ro must retry unpublished block 1"
+    );
+}
+
+/// Shared physical quota across `[rw, ro]` enforces `units(rw) + units(ro) <= total_granted`
+/// across elastic resizes in both directions, persists borrowed ranges through `PoolImage`, and
+/// returns exact original byte intervals so every granted segment withdraws cleanly.
+#[test]
+fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() {
+    // 2 units granted to `ro`, 4 units granted to `rw` (2 active in `rw`, 2 free in `rw` space).
+    let (mut pool, rw_num, ro_num) = dual_arena_pool(2, 2, 2, false);
+    let q = (SERVING, 0);
+
+    // Asking `ro` to grow to 6 units is capped at 4 (2 own + 2 free borrowed from `rw`), enforcing
+    // `units(rw) + units(ro) = 2 + 4 = 6 <= 6`.
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 6 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(10), Completion::Resized { bytes: 4 * PAGE }))
+    );
+
+    // Round-trip `PoolImage` with active borrowed ranges, then shrink `ro` down to 1 unit:
+    // the 2 borrowed units return to `rw`'s space and 1 own unit returns to `ro`'s space.
+    let img = pool.to_image().expect("to_image");
+    let (mut pool, _) = BufferPool::resume(img).expect("resume preserves dual_borrowed");
+
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(11), Completion::Resized { bytes: PAGE }))
+    );
+
+    // Now `rw` can grow to 5 units (4 own + 1 borrowed from `ro`'s freed unit!), capped at 5
+    // (`5 + 1 = 6 <= 6`).
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: 6 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(12), Completion::Resized { bytes: 5 * PAGE }))
+    );
+
+    // Shrink both regions to 0 and withdraw every original segment from both spaces: 100% conserved!
+    for (rid, arena) in [(13, rw_num), (14, ro_num)] {
+        pool.take(
+            q,
+            RequestId(rid),
+            Request::Resize {
+                arena: u32::from(arena),
+                bytes: 0,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q, RequestId(rid), Completion::Resized { bytes: 0 }))
+        );
+    }
+    for ord in 0..4 {
+        pool.withdraw_segment(
+            rw_num,
+            Segment {
+                epoch: 1,
+                ordinal: ord,
+            },
+        )
+        .expect("every rw segment withdraws cleanly");
+    }
+    for ord in 0..2 {
+        pool.withdraw_segment(
+            ro_num,
+            Segment {
+                epoch: 1,
+                ordinal: 100 + ord,
+            },
+        )
+        .expect("every ro segment withdraws cleanly");
+    }
 }
