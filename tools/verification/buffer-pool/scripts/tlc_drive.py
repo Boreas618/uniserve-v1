@@ -541,6 +541,59 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
 # ---------------------------------------------------------------------------
 
 BUFFER_POOL_DRIVER_RS = (HERE / "driver.rs").read_text()
+RESIZE_ORDER_DRIVER_RS = (HERE / "resize_order_driver.rs").read_text()
+IMPORT_DEDUP_DRIVER_RS = (HERE / "import_dedup_driver.rs").read_text()
+
+EXTRA_CONFIGS: dict[str, tuple[str, int, int]] = {
+    "MC_ResizeOrder": (RESIZE_ORDER_DRIVER_RS, 80, 30),
+    "MC_ImportDedup": (IMPORT_DEDUP_DRIVER_RS, 80, 25),
+}
+
+
+def compile_extra_driver(
+    driver_rs: str,
+    tag: str,
+    deps_tuple: tuple[Path, Path, Path, Path],
+    tmp_path: Path,
+) -> Path:
+    """Compile a standalone Rust replay driver against shipped `hlse_core::buffer_pool`."""
+    sub = tmp_path / f"extra-{tag}"
+    sub.mkdir(parents=True, exist_ok=True)
+    src_dir = sub / "src"
+    shared_hazards.copy_core_subset(("buffer_pool",), src_dir, driver_rs)
+    core_rlib = sub / "libhlse_core.rlib"
+    res_lib = shared_hazards.compile_core_rlib(
+        src_dir, core_rlib, deps_tuple, verification=True
+    )
+    if res_lib.returncode != 0:
+        raise RuntimeError(f"failed to compile hlse_core for {tag}:\n{res_lib.stderr}")
+    drv_rs = sub / "driver.rs"
+    drv_rs.write_text(driver_rs)
+    drv_bin = sub / "driver"
+    res_bin = shared_hazards.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
+    if res_bin.returncode != 0:
+        raise RuntimeError(f"failed to compile {tag} driver:\n{res_bin.stderr}")
+    return drv_bin
+
+
+def run_extra_config(
+    cfg: str,
+    deps_tuple: tuple[Path, Path, Path, Path],
+    tmp_path: Path,
+    seed: int,
+) -> int:
+    driver_rs, num, depth = EXTRA_CONFIGS[cfg]
+    drv_bin = compile_extra_driver(driver_rs, cfg, deps_tuple, tmp_path)
+    traces = tlc_sim.simulate(HERE.parent, cfg, num=num, depth=depth, seed=seed)
+    sim_json = tmp_path / f"{cfg}.json"
+    sim_json.write_text(json.dumps({"config": cfg, "traces": traces}))
+    res = subprocess.run([str(drv_bin), str(sim_json)], capture_output=True, text=True)
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.returncode != 0:
+        print(f"FAIL  tlc->rust buffer-pool {cfg}:\n{res.stderr}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def compile_driver(
@@ -581,36 +634,43 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=12345, help="Base TLC RNG seed.")
     ap.add_argument("--deps-dir", type=Path, default=None, help="Cached Verus deps directory.")
     args = ap.parse_args()
-    selected = args.configs or list(ALL_CONFIGS)
+    all_valid = list(ALL_CONFIGS) + list(EXTRA_CONFIGS)
+    selected = args.configs or all_valid
     for cfg in selected:
-        if cfg not in CONFIG_META:
-            ap.error(f"unknown config {cfg!r}; choose from {', '.join(ALL_CONFIGS)}")
+        if cfg not in CONFIG_META and cfg not in EXTRA_CONFIGS:
+            ap.error(f"unknown config {cfg!r}; choose from {', '.join(all_valid)}")
 
     deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
+    kv_selected = [c for c in selected if c in CONFIG_META]
+    extra_selected = [c for c in selected if c in EXTRA_CONFIGS]
 
     with tempfile.TemporaryDirectory(prefix="tlc-drive-buffer-pool-") as tmp:
         tmp_path = Path(tmp)
-        # Compile the Rust driver in parallel with TLC simulations across all selected configs.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(9, len(selected) + 1)) as ex:
-            compile_fut = ex.submit(compile_driver, deps_tuple, tmp_path)
-            sim_futs = {
-                cfg: ex.submit(simulate_config, cfg, args.num, args.depth, args.seed + idx)
-                for idx, cfg in enumerate(selected)
-            }
-            drv_bin = compile_fut.result()
-            rc = 0
-            for cfg in selected:
-                traces = sim_futs[cfg].result()
-                meta = dict(CONFIG_META[cfg])
-                meta["name"] = cfg
-                sim_json = tmp_path / f"{cfg}.json"
-                sim_json.write_text(json.dumps({"meta": meta, "traces": traces}))
-                res = subprocess.run([str(drv_bin), str(sim_json)], capture_output=True, text=True)
-                if res.stdout.strip():
-                    print(res.stdout.strip())
-                if res.returncode != 0:
-                    print(f"FAIL  tlc->rust buffer-pool {cfg}:\n{res.stderr}", file=sys.stderr)
-                    rc = 1
+        rc = 0
+        if kv_selected:
+            # Compile the Rust driver in parallel with TLC simulations across all selected KvCore configs.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(9, len(kv_selected) + 1)) as ex:
+                compile_fut = ex.submit(compile_driver, deps_tuple, tmp_path)
+                sim_futs = {
+                    cfg: ex.submit(simulate_config, cfg, args.num, args.depth, args.seed + idx)
+                    for idx, cfg in enumerate(kv_selected)
+                }
+                drv_bin = compile_fut.result()
+                for cfg in kv_selected:
+                    traces = sim_futs[cfg].result()
+                    meta = dict(CONFIG_META[cfg])
+                    meta["name"] = cfg
+                    sim_json = tmp_path / f"{cfg}.json"
+                    sim_json.write_text(json.dumps({"meta": meta, "traces": traces}))
+                    res = subprocess.run([str(drv_bin), str(sim_json)], capture_output=True, text=True)
+                    if res.stdout.strip():
+                        print(res.stdout.strip())
+                    if res.returncode != 0:
+                        print(f"FAIL  tlc->rust buffer-pool {cfg}:\n{res.stderr}", file=sys.stderr)
+                        rc = 1
+        for idx, cfg in enumerate(extra_selected):
+            if run_extra_config(cfg, deps_tuple, tmp_path, args.seed + 100 + idx) != 0:
+                rc = 1
         return rc
 
 

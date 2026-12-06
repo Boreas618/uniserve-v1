@@ -1020,6 +1020,11 @@ impl BufferPool {
         let owner_epoch_dom = self.owners.dom_spec().filter(|o: SpecOwner|
             self.sessions.dom_spec().contains(o.0)
         );
+        let imported_dom = held.filter(|u: SpecUnit|
+            exists|i: int| 0 <= i < self.imported_sources.vals_spec().len()
+                && spec_block_live(self.blocks@, self.imported_sources.vals_spec()[i])
+                && spec_block_first(self.blocks@, self.imported_sources.vals_spec()[i]) == u
+        );
         SpecPoolState {
             member,
             free,
@@ -1076,6 +1081,15 @@ impl BufferPool {
                     let bid = dev[d].0;
                     let r0 = self.blocks@[bid as int].unwrap().runs@[0];
                     (r0.region, r0.first)
+                },
+            ),
+            imported: Map::new(
+                imported_dom,
+                |u: SpecUnit| {
+                    let i = choose|i: int| 0 <= i < self.imported_sources.vals_spec().len()
+                        && spec_block_live(self.blocks@, self.imported_sources.vals_spec()[i])
+                        && spec_block_first(self.blocks@, self.imported_sources.vals_spec()[i]) == u;
+                    self.imported_sources.keys_spec()[i].client
                 },
             ),
             hcache: Map::new(
@@ -1499,7 +1513,8 @@ pub open spec fn spec_p2_pins_except_validity(s: SpecPoolState) -> bool {
     forall|o: SpecOwner, c: u8, p: u32|
         #[trigger] s.table.dom().contains((o, c, p)) ==> match s.table[(o, c, p)] {
             SpecTableEntry::Shared(u) => {
-                &&& spec::spec_is_cached(s, u)
+                &&& (spec::spec_is_cached(s, u)
+                    || (s.imported.dom().contains(u) && s.imported[u] == o.0))
                 &&& s.ogroup.dom().contains(o)
                 &&& s.group_memory.dom().contains(s.ogroup[o])
             }
@@ -1797,6 +1812,7 @@ impl BufferPool {
             self.groups.vals_spec(),
             self.holds.vals_spec(),
             self.copies.vals_spec(),
+            self.imported_sources.vals_spec(),
             self.ghost_held@,
             self.ghost_priv@,
             self.ghost_commit@,
@@ -2183,19 +2199,18 @@ impl BufferPool {
         self.lemma_shared_ref(o, c, p, b);
     }
 
-    /// P2 pin clause, cached part: a projected `Shared` owner-table entry names the unit of a
-    /// device-cache pair `(k, r)`, where `r` is the region the pinned block lies in.
-    ///
-    /// A pinned block has exactly one device-cache reference (`block_roles_ok_fields`), so some
-    /// entry `k` holds it, and the projection has `(k, r)`. The entry's blocks lie in distinct
-    /// regions (`cache_entries_wf`), so the projection's choice at `(k, r)` is this block.
+    /// P2 pin clause, cached/imported part: a projected `Shared` owner-table entry names either
+    /// the unit of a device-cache pair `(k, r)` or a session-scoped `imported_sources` entry owned
+    /// by `o.0` (`SessionScopedImportDedup`).
     proof fn lemma_spec_pin_cached(&self, o: SpecOwner, c: u8, p: u32)
         requires
             self.inv(),
             self.spec_view().table.dom().contains((o, c, p)),
             self.spec_view().table[(o, c, p)] is Shared,
         ensures
-            spec::spec_is_cached(self.spec_view(), self.spec_view().table[(o, c, p)]->Shared_0),
+            spec::spec_is_cached(self.spec_view(), self.spec_view().table[(o, c, p)]->Shared_0)
+                || (self.spec_view().imported.dom().contains(self.spec_view().table[(o, c, p)]->Shared_0)
+                    && self.spec_view().imported[self.spec_view().table[(o, c, p)]->Shared_0] == o.0),
             self.spec_view().unit_region.dom().contains(self.spec_view().table[(o, c, p)]->Shared_0),
     {
         let s = self.spec_view();
@@ -2208,51 +2223,76 @@ impl BufferPool {
             self.groups.vals_spec(),
             self.holds.vals_spec(),
             self.copies.vals_spec(),
+            self.imported_sources.vals_spec(),
             self.ghost_held@,
             self.ghost_priv@,
             self.ghost_commit@,
             b,
         ));
+        if seq_sum(self.cache.vals_spec(), super::f_entry_device_refs(b)) == 1 {
+            // The entry `k`, at dense index `ci`, holds `b` at device position `d`.
+            let vals = self.cache.vals_spec();
+            crate::collections::lemma_seq_sum_pos(vals, super::f_entry_device_refs(b));
+            let ci = choose|i: int| 0 <= i < vals.len() && super::f_entry_device_refs(b)(#[trigger] vals[i]) > 0;
+            let dev = vals[ci].device@;
+            crate::collections::lemma_seq_sum_pos(dev, super::f_device_refs(b));
+            let d = choose|i: int| 0 <= i < dev.len() && super::f_device_refs(b)(#[trigger] dev[i]) > 0;
+            assert(dev[d].0 == b);
+            self.cache.lemma_wf_lens();
+            let k = self.cache.keys_spec()[ci];
+            self.cache.lemma_map_view_at(ci);
+            let r = self.blocks@[b as int].unwrap().region_spec();
 
-        // The entry `k`, at dense index `ci`, holds `b` at device position `d`.
-        let vals = self.cache.vals_spec();
-        crate::collections::lemma_seq_sum_pos(vals, super::f_entry_device_refs(b));
-        let ci = choose|i: int| 0 <= i < vals.len() && super::f_entry_device_refs(b)(#[trigger] vals[i]) > 0;
-        let dev = vals[ci].device@;
-        crate::collections::lemma_seq_sum_pos(dev, super::f_device_refs(b));
-        let d = choose|i: int| 0 <= i < dev.len() && super::f_device_refs(b)(#[trigger] dev[i]) > 0;
-        assert(dev[d].0 == b);
-        self.cache.lemma_wf_lens();
-        let k = self.cache.keys_spec()[ci];
-        self.cache.lemma_map_view_at(ci);
-        let r = self.blocks@[b as int].unwrap().region_spec();
+            // `(k, r)` is in the projected device cache.
+            lemma_entry_device_dom_has(k, dev, self.blocks@, d);
+            lemma_all_cache_dom_has(&self.cache, vals.len() as int, self.blocks@, ci, (k, r));
+            assert(self.cache.keys_spec().subrange(0, vals.len() as int) =~= self.cache.keys_spec());
+            assert(vals.subrange(0, vals.len() as int) =~= vals);
+            assert(s.cache.dom().contains((k, r)));
 
-        // `(k, r)` is in the projected device cache.
-        lemma_entry_device_dom_has(k, dev, self.blocks@, d);
-        lemma_all_cache_dom_has(&self.cache, vals.len() as int, self.blocks@, ci, (k, r));
-        assert(self.cache.keys_spec().subrange(0, vals.len() as int) =~= self.cache.keys_spec());
-        assert(vals.subrange(0, vals.len() as int) =~= vals);
-        assert(s.cache.dom().contains((k, r)));
-
-        // The projection's choice at `(k, r)` is `b`: every other block of the entry lies elsewhere.
-        let b2 = self.lemma_cache_block(k, r);
-        let d2 = choose|i: int|
-            0 <= i < self.cache.map_view()[k].device@.len()
-                && (#[trigger] self.cache.map_view()[k].device@[i]).0 == b2
-                && s.vis_d[(k, r)] == self.cache.map_view()[k].device@[i].1;
-        assert(dev[d2].0 == b2);
-        if b2 != b {
-            assert(super::cache_entries_wf(vals, self.blocks@));
-            if d < d2 {
-                assert(self.blocks@[dev[d].0 as int].unwrap().region_spec()
-                    != self.blocks@[dev[d2].0 as int].unwrap().region_spec());
-            } else {
-                assert(self.blocks@[dev[d2].0 as int].unwrap().region_spec()
-                    != self.blocks@[dev[d].0 as int].unwrap().region_spec());
+            // The projection's choice at `(k, r)` is `b`: every other block of the entry lies elsewhere.
+            let b2 = self.lemma_cache_block(k, r);
+            let d2 = choose|i: int|
+                0 <= i < self.cache.map_view()[k].device@.len()
+                    && (#[trigger] self.cache.map_view()[k].device@[i]).0 == b2
+                    && s.vis_d[(k, r)] == self.cache.map_view()[k].device@[i].1;
+            assert(dev[d2].0 == b2);
+            if b2 != b {
+                assert(super::cache_entries_wf(vals, self.blocks@));
+                if d < d2 {
+                    assert(self.blocks@[dev[d].0 as int].unwrap().region_spec()
+                        != self.blocks@[dev[d2].0 as int].unwrap().region_spec());
+                } else {
+                    assert(self.blocks@[dev[d2].0 as int].unwrap().region_spec()
+                        != self.blocks@[dev[d].0 as int].unwrap().region_spec());
+                }
             }
+            assert(s.cache[(k, r)] == u);
+            assert(s.table[(o, c, p)]->Shared_0 == u);
+        } else {
+            // `b` is held via session-scoped `imported_sources` (`imp == 1`).
+            let ivals = self.imported_sources.vals_spec();
+            crate::collections::lemma_seq_sum_pos(ivals, super::f_bid_count(b));
+            let idx = choose|i: int| 0 <= i < ivals.len() && super::f_bid_count(b)(#[trigger] ivals[i]) > 0;
+            assert(ivals[idx] == b);
+            assert(spec_block_live(self.blocks@, b));
+            self.lemma_block_first_unit_in_held(b);
+            assert(s.imported.dom().contains(u));
+            let chosen = choose|i: int| 0 <= i < ivals.len()
+                && spec_block_live(self.blocks@, ivals[i])
+                && spec_block_first(self.blocks@, ivals[i]) == u;
+            let b2 = ivals[chosen];
+            self.lemma_first_injective(b, b2);
+            assert(b2 == b);
+            reveal(super::imported_sources_wf);
+            assert(super::owner_pins(self.owners.map_view(), o, b)) by {
+                let ow = self.owners.map_view()[o];
+                lemma_owner_shared_ref(ow, c, p, b);
+            };
+            assert(self.imported_sources.keys_spec()[chosen].client == o.0);
+            assert(s.imported[u] == o.0);
+            assert(s.table[(o, c, p)]->Shared_0 == u);
         }
-        assert(s.cache[(k, r)] == u);
-        assert(s.table[(o, c, p)]->Shared_0 == u);
         self.lemma_first_region(b);
     }
 
@@ -2555,7 +2595,8 @@ impl BufferPool {
         assert forall|o: SpecOwner, c: u8, p: u32| #[trigger] s.table.dom().contains((o, c, p))
             implies match s.table[(o, c, p)] {
                 SpecTableEntry::Shared(u) => {
-                    &&& spec::spec_is_cached(s, u)
+                    &&& (spec::spec_is_cached(s, u)
+                        || (s.imported.dom().contains(u) && s.imported[u] == o.0))
                     &&& s.ogroup.dom().contains(o)
                     &&& s.group_memory.dom().contains(s.ogroup[o])
                 }

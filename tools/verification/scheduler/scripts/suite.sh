@@ -67,7 +67,7 @@ MC_Window NoStalled NoFullGroup
 # The scheduler driver's shortage-relief and host-tier store-pacing protocols
 # (`model/ShortageRelief.tla`, `model/StorePacing.tla`): configurations,
 # hazards, witnesses, and `FairSpec` finality (`Progress`).
-driver_design="MC_Relief:8 MC_DualRelief:4 MC_Pacing:16 MC_PacingSmall:4"
+driver_design="MC_Relief:8 MC_DualRelief:4 MC_Pacing:16 MC_PacingSmall:4 MC_DrainWave:8"
 driver_hazards="
 MC_Relief NoCredit NoFalsePreempt
 MC_Relief NoDeduct CreditConservative
@@ -83,11 +83,15 @@ MC_Pacing OversizeWave CarrierAndWaveBounded
 MC_Pacing LeakOnSkip InFlightExact
 MC_Pacing EvictBeforeStore NoEvictWhileStoring
 MC_Pacing CarrierStorm CarrierAndWaveBounded
+MC_DrainWave DoubleLend LendAtMostOnce
+MC_DrainWave WaveExceedsBound WaveWidthBound
+MC_DrainWave ExpandDuringDrain NoExpandDuringDrain
 "
 driver_witnesses="
 MC_Relief NoCreditHit NoMultiChunkEvict NoYieldPreempt NoAllDone
 MC_DualRelief NoDualPreempt NoParkAndWake NoWithheldDue NoDecodeDone
 MC_Pacing NoMultiWave NoBehindStore NoCoalescedCarrier NoReoffer NoAllStored
+MC_DrainWave NoWave2 NoPeerDecode NoFallback NoUncordon NoAllDrained
 "
 
 for part in $parts; do
@@ -167,7 +171,9 @@ for part in $parts; do
                 TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g LIVE=1 tlc_expect "$results" "$config FairSpec" "$config" none
             done
             TLC_WORKERS=4 TLC_HEAP=8g LIVE=1 HAZARDS=StarveDecodeBehindGrowingShortage \
-                tlc_expect "$results" "MC_DualRelief FairSpec StarveDecodeBehindGrowingShortage" MC_DualRelief Progress ;;
+                tlc_expect "$results" "MC_DualRelief FairSpec StarveDecodeBehindGrowingShortage" MC_DualRelief Progress
+            TLC_WORKERS=8 TLC_HEAP=8g LIVE=1 HAZARDS=NoDeadlineFallback \
+                tlc_expect "$results" "MC_DrainWave FairSpec NoDeadlineFallback" MC_DrainWave Progress ;;
         verus)
             # verus.sh exits zero only on a results line with functions verified and no error.
             if out=$(./verus.sh 2>&1); then

@@ -1491,7 +1491,7 @@ impl Scheduler {
                     if lend.drains()
                         && let Some(drain) = self.draining.as_mut()
                     {
-                        drain.lent.insert(*owner);
+                        drain.lent.insert(*owner, id.0);
                     }
                     self.pair.lent(*owner);
                     self.take(lend.taken());
@@ -1830,22 +1830,24 @@ impl Scheduler {
             // completion queue, which the loop reads in order: the allocator answers that
             // question knowing them.
             Completion::Fixed { pages, fixed } => self.allocator.fixed(&pages, fixed),
-            // A drain's lend ended: give back any newly unpinned tail segments and check whether
-            // the drain can now enter its final shrink to zero. The end of any other lend (P/D, a
-            // group move's) changes nothing here.
+            // A drain's lend ended: advance `core::Serving`'s rolling-wave lending drain, give
+            // back any newly unpinned tail segments, and check whether the drain can now enter
+            // its final shrink to zero.
             Completion::Returned { owner } => {
-                let removed = self.draining.as_mut().is_some_and(|drain| {
-                    let removed = drain.lent.remove(&owner);
-                    if removed {
+                let returned_request = self.draining.as_mut().and_then(|drain| {
+                    let req = drain.lent.remove(&owner);
+                    if req.is_some() {
                         // Dropping a lent owner may drop published shared blocks in `ro` from
                         // `refs == 2` to `refs == 1` (cache-only, no `Completion::Freed`), so
                         // re-enable the one-shot `evict_past(0)` pass to unpin tail segments.
                         drain.lent_evicted.clear();
                         drain.lent_shrunk = false;
                     }
-                    removed
+                    req
                 });
-                if removed {
+                if let Some(request) = returned_request {
+                    self.take(hlse_core::serving::Input::LendReturned { request });
+                    self.perform();
                     self.give_back();
                     self.respond_to_drain();
                 }

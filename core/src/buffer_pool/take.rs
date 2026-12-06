@@ -23,7 +23,8 @@ use super::{
     deferred_item_wf, f_device_refs, f_entry_device_refs, f_entry_refs, f_owner_priv_refs,
     f_owner_refs, f_owner_shared_refs, f_owner_slot_refs, f_owner_table_priv_refs,
     f_owner_table_refs, f_owner_table_shared_refs, held_eq, keeps_outputs,
-    lemma_device_copy_unique, lemma_owners_priv_valid_wf_remove, lemma_owners_priv_valid_wf_table,
+    lemma_device_copy_unique, lemma_imported_sources_owner_same, lemma_imported_sources_owners,
+    lemma_owners_priv_valid_wf_remove, lemma_owners_priv_valid_wf_table,
     lemma_pins_visible_owner_same, lemma_pins_visible_owners, lemma_slot_copies_wf_same_slot,
     owner_pins, owner_shared_refs, owner_table_priv_refs, owner_table_refs,
     owner_table_shared_refs, owner_tables_wf, roles_ok_fields, spec_visible_client, table_has_pos,
@@ -212,11 +213,18 @@ impl BufferPool {
                         Deferred::Commit { block, .. } => block != bid,
                         _ => true,
                     },
-                Held::Shared(bid) => block_seen_map(
-                    old(self).cache.map_view(),
-                    old(self).sessions.map_view(),
-                    bid,
-                    old(self).owners.keys_spec()[oidx as int].0,
+                Held::Shared(bid) => (
+                    block_seen_map(
+                        old(self).cache.map_view(),
+                        old(self).sessions.map_view(),
+                        bid,
+                        old(self).owners.keys_spec()[oidx as int].0,
+                    )
+                    && forall|i: int|
+                        0 <= i < old(self).imported_sources.keys_spec().len()
+                            && old(self).imported_sources.vals_spec()[i] == bid
+                        ==> (#[trigger] old(self).imported_sources.keys_spec()[i]).client
+                            == old(self).owners.keys_spec()[oidx as int].0
                 ),
             },
         ensures
@@ -230,6 +238,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).cache == old(self).cache,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).sessions == old(self).sessions,
             final(self).blocks@ == old(self).blocks@,
             final(self).owners.keys_spec() == old(self).owners.keys_spec(),
@@ -354,6 +363,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -366,6 +376,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
             };
@@ -375,6 +386,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -385,6 +397,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -396,6 +409,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -512,6 +526,15 @@ impl BufferPool {
                 lkey,
                 new_lender,
             );
+            lemma_imported_sources_owner_same(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                pre_owners_map,
+                self.sessions.map_view(),
+                lkey,
+                new_lender,
+            );
             let added = |b: BlockId| held == Held::Shared(b);
             assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
                 implies owner_pins(mid_owners_map, o, b) || (o.0 == okey.0 && added(b))
@@ -535,6 +558,16 @@ impl BufferPool {
                 okey.0,
                 added,
             );
+            lemma_imported_sources_owners(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                mid_owners_map,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+                okey.0,
+                added,
+            );
 
             assert forall|p: u32| p != pos implies
                 table_has_pos(new_target.tables@[class as int]@, p)
@@ -546,9 +579,9 @@ impl BufferPool {
         }
     }
 
-    /// Whether the shared block `bid` is a device copy of class `class` usable by `group` of
-    /// `client` (in place, in `group`'s region, memory and representation, and visible to
-    /// `client`).
+    /// Whether the shared block `bid` is a device copy (or same-session imported dedup block) of
+    /// class `class` usable by `group` of `client` (in place, in `group`'s region, memory and
+    /// representation, and visible to `client`).
     fn usable_block(
         &self,
         client: ClientId,
@@ -562,8 +595,11 @@ impl BufferPool {
             res ==> (
                 (bid as int) < self.blocks@.len()
                 && self.blocks@[bid as int].is_some()
-                && seq_sum(self.cache.vals_spec(), f_entry_device_refs(bid)) == 1
                 && block_seen_map(self.cache.map_view(), self.sessions.map_view(), bid, client)
+                && forall|i: int|
+                    0 <= i < self.imported_sources.keys_spec().len()
+                        && self.imported_sources.vals_spec()[i] == bid
+                    ==> (#[trigger] self.imported_sources.keys_spec()[i]).client == client
             ),
     {
         let region = match self.region(client, group, class) {
@@ -575,7 +611,109 @@ impl BufferPool {
         let wanted = self.representation(client, class);
         let key = match self.block_key(bid) {
             Some(k) => k,
-            None => return false,
+            None => {
+                // Not in `cache`: check same-session `imported_sources` (strictly `key.client == client`).
+                let mut ii: usize = 0;
+                while ii < self.imported_sources.len()
+                    invariant
+                        self.inv(),
+                        0 <= ii <= self.imported_sources.keys_spec().len(),
+                    decreases self.imported_sources.keys_spec().len() - ii,
+                {
+                    if *self.imported_sources.val_at(ii) == bid {
+                        let ik = *self.imported_sources.key_at(ii);
+                        let placed = if paged {
+                            self.block_paged(bid)
+                        } else {
+                            self.block_region(bid) == region
+                        };
+                        let held = self.block_encoding(bid);
+                        if ik.client == client
+                            && ik.class == class
+                            && placed
+                            && bytes32_eq(&held.0, &wanted.0)
+                            && bytes32_eq(&held.1, &wanted.1)
+                            && self.block_valid(bid).meets(memory)
+                        {
+                            proof {
+                                lemma_seq_sum_at(
+                                    self.imported_sources.vals_spec(),
+                                    ii as int,
+                                    super::f_bid_count(bid),
+                                );
+                                assert(block_roles_ok_fields(
+                                    self.cache.vals_spec(),
+                                    self.owners.vals_spec(),
+                                    self.groups.vals_spec(),
+                                    self.holds.vals_spec(),
+                                    self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
+                                    self.ghost_held@,
+                                    self.ghost_priv@,
+                                    self.ghost_commit@,
+                                    bid,
+                                ));
+                                self.lemma_held_is_live(bid);
+                                // `imp >= 1 ==> cr == 0`: absent from `cache`, so `block_seen_map` is vacuous.
+                                assert forall|k: Key, d: int|
+                                    self.cache.map_view().dom().contains(k)
+                                        && 0 <= d < self.cache.map_view()[k].device@.len()
+                                        && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                                    implies spec_visible_client(
+                                        self.sessions.map_view(),
+                                        self.cache.map_view()[k].device@[d].1,
+                                        client,
+                                    )
+                                by {
+                                    self.cache.lemma_wf_lens();
+                                    let c2 = choose|c: int|
+                                        0 <= c < self.cache.keys_spec().len()
+                                            && self.cache.keys_spec()[c] == k;
+                                    self.cache.lemma_map_view_at(c2);
+                                    lemma_seq_sum_at(
+                                        self.cache.vals_spec()[c2].device@,
+                                        d,
+                                        f_device_refs(bid),
+                                    );
+                                    lemma_seq_sum_at(
+                                        self.cache.vals_spec(),
+                                        c2,
+                                        f_entry_device_refs(bid),
+                                    );
+                                };
+                                // `imp <= 1`: `ii` is the unique entry in `imported_sources` for `bid`.
+                                assert forall|j: int|
+                                    0 <= j < self.imported_sources.keys_spec().len()
+                                        && self.imported_sources.vals_spec()[j] == bid
+                                    implies (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                                by {
+                                    if j != ii as int {
+                                        if j < ii as int {
+                                            crate::collections::lemma_seq_sum_two_at(
+                                                self.imported_sources.vals_spec(),
+                                                j,
+                                                ii as int,
+                                                super::f_bid_count(bid),
+                                            );
+                                        } else {
+                                            crate::collections::lemma_seq_sum_two_at(
+                                                self.imported_sources.vals_spec(),
+                                                ii as int,
+                                                j,
+                                                super::f_bid_count(bid),
+                                            );
+                                        }
+                                    }
+                                };
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                    ii = ii + 1;
+                }
+                return false;
+            }
         };
         let cidx = match self.cache_find(&key) {
             Some(i) => i,
@@ -619,6 +757,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -645,6 +784,19 @@ impl BufferPool {
                                 i as int,
                                 c2,
                                 d,
+                            );
+                        };
+                        // `cd == 1 ==> imp == 0`: absent from `imported_sources`.
+                        assert forall|j: int|
+                            0 <= j < self.imported_sources.keys_spec().len()
+                                && self.imported_sources.vals_spec()[j] == bid
+                            implies (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                        by {
+                            self.imported_sources.lemma_wf_lens();
+                            lemma_seq_sum_at(
+                                self.imported_sources.vals_spec(),
+                                j,
+                                super::f_bid_count(bid),
                             );
                         };
                     }
@@ -770,11 +922,17 @@ impl BufferPool {
                                 Deferred::Commit { block, .. } => block != bid,
                                 _ => true,
                             },
-                        Held::Shared(bid) => block_seen_map(
-                            self.cache.map_view(),
-                            self.sessions.map_view(),
-                            bid,
-                            client,
+                        Held::Shared(bid) => (
+                            block_seen_map(
+                                self.cache.map_view(),
+                                self.sessions.map_view(),
+                                bid,
+                                client,
+                            )
+                            && forall|i: int|
+                                0 <= i < self.imported_sources.keys_spec().len()
+                                    && self.imported_sources.vals_spec()[i] == bid
+                                ==> (#[trigger] self.imported_sources.keys_spec()[i]).client == client
                         ),
                     }
                 },
@@ -852,6 +1010,7 @@ impl BufferPool {
                 self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
                 self.cache == old(self).cache,
+                self.imported_sources == old(self).imported_sources,
                 self.sessions == old(self).sessions,
                 self.owners.keys_spec() == old(self).owners.keys_spec(),
                 oidx < self.owners.keys_spec().len(),
@@ -880,11 +1039,17 @@ impl BufferPool {
                                 Deferred::Commit { block, .. } => block != bid,
                                 _ => true,
                             },
-                        Held::Shared(bid) => block_seen_map(
-                            self.cache.map_view(),
-                            self.sessions.map_view(),
-                            bid,
-                            client,
+                        Held::Shared(bid) => (
+                            block_seen_map(
+                                self.cache.map_view(),
+                                self.sessions.map_view(),
+                                bid,
+                                client,
+                            )
+                            && forall|i: int|
+                                0 <= i < self.imported_sources.keys_spec().len()
+                                    && self.imported_sources.vals_spec()[i] == bid
+                                ==> (#[trigger] self.imported_sources.keys_spec()[i]).client == client
                         ),
                     }
                 },

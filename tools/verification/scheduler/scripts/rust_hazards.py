@@ -67,6 +67,9 @@ RANK_RS = "core/src/scheduler/executor/rank.rs"
 WORD_RS = "core/src/scheduler/executor/word.rs"
 SERVING_PREEMPT_RS = "core/src/serving/ops/preemption.rs"
 SERVING_DECISION_RS = "core/src/serving/ops/decision.rs"
+SERVING_MOD_RS = "core/src/serving/ops.rs"
+SERVING_DRAIN_RS = "core/src/serving/ops/drain.rs"
+SERVING_DISAGG_RS = "core/src/serving/ops/disaggregation.rs"
 
 # Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
 # of them is seen here.
@@ -284,6 +287,51 @@ SERVING_MODEL = shared_hazards.ModelSpec(
     ),
 )
 
+DRAIN_WAVE_MODEL = shared_hazards.ModelSpec(
+    name="drain-wave",
+    roots=("serving",),
+    harness_rs=(HERE / "drain_wave_harness.rs").read_text(),
+    hazards=(
+        shared_hazards.HazardSpec(
+            name="DoubleLend",
+            expected_prop="LendAtMostOnce",
+            mutations=(
+                shared_hazards.Mutation(
+                    SERVING_DRAIN_RS,
+                    "                e.ended.is_none() && e.handoff.is_none(),",
+                    "                e.ended.is_none(),",
+                ),
+                shared_hazards.Mutation(
+                    SERVING_DISAGG_RS,
+                    "            Some(e) => e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none()",
+                    "            Some(e) => e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none()",
+                ),
+            ),
+        ),
+        guard(
+            "WaveExceedsBound",
+            "WaveWidthBound",
+            "        let limit: usize = if self.wave_done == 0 { 1 } else { 2 };",
+            "        let limit: usize = 4;",
+            SERVING_DRAIN_RS,
+        ),
+        guard(
+            "ExpandDuringDrain",
+            "NoExpandDuringDrain",
+            "    pub fn allows_arena_expansion(&self) -> bool {\n        !self.cordoned\n    }",
+            "    pub fn allows_arena_expansion(&self) -> bool {\n        true\n    }",
+            SERVING_MOD_RS,
+        ),
+        guard(
+            "NoDeadlineFallback",
+            "Progress",
+            "        if self.fallback.is_some() && !self.fallback_passed() {",
+            "        if self.fallback.is_some() {",
+            SERVING_DRAIN_RS,
+        ),
+    ),
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class VerusLawHazard:
@@ -442,12 +490,18 @@ def main() -> int:
     if not ok:
         return 1
 
-    # The unmutated source passes both harnesses and the Verus laws.
+    # The unmutated source passes all three harnesses and the Verus laws.
     ok, msg = shared_hazards.build_and_run_case(MODEL, None, deps_tuple)
     print(msg)
     if not ok:
         return 1
     ok, msg = shared_hazards.build_and_run_case(SERVING_MODEL, None, deps_tuple)
+    print(msg)
+    if not ok:
+        return 1
+    ok, msg = shared_hazards.build_and_run_case(
+        DRAIN_WAVE_MODEL, None, deps_tuple
+    )
     print(msg)
     if not ok:
         return 1
@@ -482,6 +536,15 @@ def main() -> int:
                 deps_tuple,
             )
             for haz in SERVING_MODEL.hazards
+        ]
+        futures += [
+            pool.submit(
+                shared_hazards.build_and_run_case,
+                DRAIN_WAVE_MODEL,
+                haz,
+                deps_tuple,
+            )
+            for haz in DRAIN_WAVE_MODEL.hazards
         ]
         futures += [
             pool.submit(run_verus_law_case, haz, True, deps_tuple)

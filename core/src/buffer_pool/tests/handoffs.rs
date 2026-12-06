@@ -1231,3 +1231,542 @@ fn a_take_refuses_occupied_target_positions() {
         })
     );
 }
+
+/// Session-scoped cross-layout import deduplication (`SessionScopedImportDedup`):
+/// - committed shared-prefix blocks copy once per destination session and zero-copy deduplicate
+///   across subsequent owners of the same destination session (including 100%-hit imports with
+///   zero transfer work), while uncommitted private tail blocks copy privately per owner,
+/// - destination epoch's prefix cache (`Request::List`) stays 100% empty (`NoCachePollution`),
+/// - distinct destination sessions never alias each other's dedup table (`CrossSessionDedupLeak`),
+/// - multi-hop `session 1 -> session 2 -> session 3` preserves dedup symmetry,
+/// - same-session `Request::Take` adopts deduplicated blocks,
+/// - failed imports leave `imported_sources` untouched (`CompletedOnly`),
+/// - `Snapshot` round-trips `imported_sources`, and `close(dst)` reclaims all entries (`NoLeakOnClose`).
+#[test]
+fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let mut free: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>> =
+        std::collections::BTreeMap::new();
+    let mut seq = 0u64;
+
+    let open_session =
+        |pool: &mut BufferPool,
+         free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+         client: ClientId,
+         epoch: u64|
+         -> u8 {
+            let open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch,
+                trial: false,
+                regions: vec![
+                    OpenRegion {
+                        name: format!("kv-{client}"),
+                        tier: Medium::Device,
+                        space: format!("dev-{client}"),
+                        unit_bytes: PAGE,
+                        part_bytes: PAGE,
+                        reserved: 0,
+                        units: 12,
+                        limit: 12,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    OpenRegion {
+                        name: format!("slots-{client}"),
+                        tier: Medium::Device,
+                        space: format!("slot-{client}"),
+                        unit_bytes: 8,
+                        part_bytes: 8,
+                        reserved: 1,
+                        units: 8,
+                        limit: 9,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                ],
+                classes: vec![Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0u8; 32],
+                    encoding: [epoch as u8; 32],
+                    context: Some(Context::Appended { positions: 1 }),
+                    pages: vec![(PAGE, PAGE)],
+                }],
+                trajectory: 0,
+                groups: vec![crate::storage::Group {
+                    id: GroupId(0),
+                    memory: "m0".to_owned(),
+                    slots: 1,
+                    regions: vec![vec![0]],
+                    receives: Vec::new(),
+                    parts: vec![vec![("host".to_owned(), 0)]],
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let nums = pool.admit(client, &open).expect("admit session");
+            let kv = nums[0].0;
+            free.insert(u32::from(kv), (1..=11u64).map(|p| p * PAGE).collect());
+            kv
+        };
+
+    let answer =
+        |pool: &mut BufferPool,
+         free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>| {
+            while let Some(out) = pool.next_asked() {
+                match out {
+                    PoolOutput::Allocate(q) => {
+                        let arena = q.demands()[0].arena;
+                        let set = free.entry(arena).or_default();
+                        let ans: Vec<Option<u64>> =
+                            q.demands().iter().map(|_| set.pop_first()).collect();
+                        crate::machine::Machine::take(pool, q.answer(ans));
+                    }
+                    PoolOutput::Migrate(q) => {
+                        crate::machine::Machine::take(pool, q.answer(Vec::new()))
+                    }
+                    PoolOutput::Move(mv) => {
+                        crate::machine::Machine::take(pool, mv.finished(true, Vec::new()))
+                    }
+                    PoolOutput::Freed { pages, .. } => {
+                        for p in pages {
+                            free.entry(p.arena).or_default().insert(p.offset);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+    let ask = |pool: &mut BufferPool,
+               free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+               seq: &mut u64,
+               q: QueueId,
+               req: Request|
+     -> (RequestId, Option<Completion>) {
+        *seq += 1;
+        let id = RequestId(*seq);
+        pool.take(q, id, req);
+        answer(pool, free);
+        let mut found = None;
+        while let Some((cq, cid, c)) = pool.next_completion() {
+            if cq == q && cid == id {
+                found = Some(c);
+            }
+        }
+        (id, found)
+    };
+
+    let _kv1 = open_session(&mut pool, &mut free, 1, 1);
+    let _kv2 = open_session(&mut pool, &mut free, 2, 2);
+    let _kv3 = open_session(&mut pool, &mut free, 3, 3);
+    let q1: QueueId = (1, 0);
+    let q2: QueueId = (2, 0);
+    let q3: QueueId = (3, 0);
+
+    // Session 1: owner 1 has committed block 0 (shared prefix) + uncommitted block 1 (private tail).
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(c, Some(Completion::Attached { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 2)])],
+        },
+    );
+    assert!(matches!(c, Some(Completion::Place { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(7),
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(c, Some(Completion::Committed));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(c, Some(Completion::Done));
+
+    // Also attach owner 2 in session 1 pinning the exact same shared prefix block `key(7)` and
+    // lending it, so after owner 12's 100%-hit fast-path returns owner 1's lend, session 3 can
+    // still import the exact same source block from session 1 (`CrossSessionDedupLeak` check).
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(c, Some(Completion::Attached { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Pin {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![key(7)],
+        },
+    );
+    assert!(matches!(c, Some(Completion::Pinned { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Lend {
+            owner: OwnerId(2),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(c, Some(Completion::Done));
+
+    // Attach owners 10, 11, 12, 13 in session 2.
+    for ow in [10u64, 11, 12, 13] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(c, Some(Completion::Attached { .. })));
+    }
+
+    // 1. Failed import must NOT populate `imported_sources` (`CompletedOnly`).
+    let (fail_id, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 2)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q2, fail_id)));
+    assert_eq!(pool.work((q2, fail_id)).len(), 2);
+    pool.ended((q2, fail_id), false);
+    answer(&mut pool, &mut free);
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, fail_id, Completion::Failed))
+    );
+    assert_eq!(pool.imported_source_count(), 0);
+
+    // 2. Owner 10 succeeds: copies both blocks; only committed block 0 enters `imported_sources`.
+    let (imp10, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 2)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q2, imp10)));
+    assert_eq!(pool.work((q2, imp10)).len(), 2);
+    pool.ended((q2, imp10), true);
+    answer(&mut pool, &mut free);
+    let Some((_, _, Completion::Imported { pages: pages10 })) = pool.next_completion() else {
+        panic!("owner 10 should import");
+    };
+    assert_eq!(pages10.len(), 2);
+    assert_eq!(pool.imported_sources_for(2), 1);
+
+    // 3. Owner 11 in session 2 imports both positions: block 0 deduplicates (0-copy!), ONLY
+    //    uncommitted private tail block 1 copies (1 work item instead of 2!).
+    let (imp11, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(11),
+            tables: vec![(0, 0, 2)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q2, imp11)));
+    assert_eq!(
+        pool.work((q2, imp11)).len(),
+        1,
+        "shared prefix block 0 must deduplicate; only private tail block 1 copies"
+    );
+    pool.ended((q2, imp11), true);
+    answer(&mut pool, &mut free);
+    let Some((_, _, Completion::Imported { pages: pages11 })) = pool.next_completion() else {
+        panic!("owner 11 should import");
+    };
+    assert_eq!(pages11.len(), 2);
+    assert_eq!(
+        pages11[0], pages10[0],
+        "shared prefix shares exact destination page"
+    );
+    assert_ne!(
+        pages11[1], pages10[1],
+        "private tail stays isolated per owner"
+    );
+
+    // 4. Owner 12 imports ONLY shared prefix block 0: 100% dedup hit -> completes synchronously
+    //    with 0 transfer tasks started, and returns standing lend `OwnerId(1)`!
+    let (_, c12) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(12),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(
+        pool.next_started().is_none(),
+        "100%-hit import starts 0 transfer tasks"
+    );
+    assert_eq!(
+        c12,
+        Some(Completion::Imported {
+            pages: vec![pages10[0]]
+        })
+    );
+
+    // 5. NoCachePollution (`D1`): session 2's prefix cache listing stays empty.
+    let (_, list2) = ask(&mut pool, &mut free, &mut seq, q2, Request::List);
+    assert_eq!(list2, Some(Completion::Listing { keys: Vec::new() }));
+
+    // 6. Same-session `Request::Take` adopts owner 12's deduplicated block into owner 13.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Lend {
+            owner: OwnerId(12),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(c, Some(Completion::Done));
+    let (_, c13) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Take {
+            owner: OwnerId(13),
+            session: 2,
+            lent: OwnerId(12),
+            class: 0,
+            at: 0,
+            count: 1,
+        },
+    );
+    assert_eq!(
+        c13,
+        Some(Completion::Taken {
+            blocks: vec![vec![pages10[0]]],
+        })
+    );
+    assert!(pool.give_back(2, OwnerId(12)));
+    answer(&mut pool, &mut free);
+    while pool.next_completion().is_some() {}
+
+    // 7. Cross-session isolation (`CrossSessionDedupLeak`) + multi-hop symmetry (s1 -> s2 -> s3):
+    //    Session 3 importing from session 1 MUST NOT hit session 2's dedup table, and session 3
+    //    importing from session 2 (owner 10's `Held::Shared` dedup block) deduplicates within s3!
+    for ow in [20u64, 21, 22] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q3,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(c, Some(Completion::Attached { .. })));
+    }
+    let (imp20, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q3,
+        Request::Import {
+            owner: OwnerId(20),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(2),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(c.is_none(), "session 3 must miss session 2's dedup table");
+    assert_eq!(pool.next_started(), Some((q3, imp20)));
+    pool.ended((q3, imp20), true);
+    answer(&mut pool, &mut free);
+    let Some((_, _, Completion::Imported { pages: pages20 })) = pool.next_completion() else {
+        panic!("owner 20 should import");
+    };
+    assert_ne!(
+        pages20[0], pages10[0],
+        "session 3 gets its own physical page"
+    );
+
+    // Multi-hop: session 2 lends owner 10; session 3 imports owner 10 into 21 (miss) and 22 (hit!).
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Lend {
+            owner: OwnerId(10),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(c, Some(Completion::Done));
+    let (imp21, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q3,
+        Request::Import {
+            owner: OwnerId(21),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 2,
+                owner: OwnerId(10),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q3, imp21)));
+    pool.ended((q3, imp21), true);
+    answer(&mut pool, &mut free);
+    let Some((_, _, Completion::Imported { pages: pages21 })) = pool.next_completion() else {
+        panic!("owner 21 should import from s2");
+    };
+    let (_, c22) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q3,
+        Request::Import {
+            owner: OwnerId(22),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 2,
+                owner: OwnerId(10),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(
+        pool.next_started().is_none(),
+        "multi-hop s2->s3 block must dedup in s3"
+    );
+    assert_eq!(c22, Some(Completion::Imported { pages: pages21 }));
+
+    // 8. Snapshot round-trip preserves `imported_sources`.
+    let snap = pool.snapshot().expect("snapshot with imported_sources");
+    let (mut pool, _) = BufferPool::resume(snap).expect("resume with imported_sources");
+    assert_eq!(pool.imported_sources_for(2), 1);
+    assert_eq!(pool.imported_sources_for(3), 2);
+    assert!(pool.check().is_ok());
+
+    // 9. Closing session 2 clears all of session 2's `imported_sources` (`NoLeakOnClose`).
+    pool.close(2);
+    answer(&mut pool, &mut free);
+    assert_eq!(pool.imported_sources_for(2), 0);
+    assert!(pool.check().is_ok());
+}

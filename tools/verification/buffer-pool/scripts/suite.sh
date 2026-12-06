@@ -19,7 +19,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design.
-design="MC_Core MC_Copies MC_Handoff MC_Trial MC_TrialTiers MC_Resize MC_Tiers MC_Loss MC_LossCopies MC_Finality MC_FinalityCross MC_Cross MC_HostParts MC_HostSplit MC_RegionMemory MC_CapTail"
+design="MC_Core MC_Copies MC_Handoff MC_Trial MC_TrialTiers MC_Resize MC_Tiers MC_Loss MC_LossCopies MC_Finality MC_FinalityCross MC_Cross MC_HostParts MC_HostSplit MC_RegionMemory MC_CapTail MC_ResizeOrder MC_ImportDedup"
 
 # configuration, rule left out, the invariants one of which is reported.
 mutations="
@@ -59,6 +59,10 @@ MC_Cross H14 ReadIsolation
 MC_CapTail UncappedSharedResizePastPeerMapped ActiveWriterCapExact
 MC_CapTail ReclaimBelowReach TailReclaimSafe
 MC_CapTail ReclaimRwBeforeRoUnpinned TailReclaimSafe
+MC_ResizeOrder UpcallBeforeResized ResizeBeforeUpcall|ResizeOrderInv
+MC_ImportDedup CrossSessionDedupLeak SessionScopedImportDedup
+MC_ImportDedup UnfinishedImportDedup CompletedOnly
+MC_ImportDedup LeakedImportDedupOnClose SessionScopedImportDedup|NoLeakOnClose
 "
 
 # configuration, rule left out or hazard switched on, and a property checked
@@ -71,6 +75,14 @@ MC_Cross NoR3 CrossingsPlaced
 MC_Cross NoR9 CrossingTaskIsolation
 MC_HostSplit NoR5 CopiesPlaced
 MC_Handoff NoR3 ImportsPlaced
+MC_ResizeOrder UpcallBeforeResized ResizeBeforeUpcall
+MC_ImportDedup LeakedImportDedupOnClose NoLeakOnClose
+"
+
+# Reachability witnesses for ResizeOrder and ImportDedup (each must be violated).
+witnesses="
+MC_ResizeOrder NoGrowth NoRetryUpcall NoDelivered
+MC_ImportDedup NoDedupReuse NoImportFail NoSessionClose NoTakeAdopt
 "
 
 for part in $parts; do
@@ -81,7 +93,9 @@ for part in $parts; do
         design)
             for config in $design; do tlc_expect "$results" "$config" "$config" none & done
             tlc_expect "$results" "MC_ArenaLeaseCarry" "MC_ArenaLease" none MC_ArenaLeaseCarry &
-            tlc_expect "$results" "MC_CapTailLive" "MC_CapTail" none MC_CapTailLive & ;;
+            tlc_expect "$results" "MC_CapTailLive" "MC_CapTail" none MC_CapTailLive &
+            LIVE=1 TLC_LIVE_PROPERTIES=ResizeOrderFinality tlc_expect "$results" "MC_ResizeOrder FairSpec" MC_ResizeOrder none &
+            LIVE=1 TLC_LIVE_PROPERTIES=ImportDedupFinality tlc_expect "$results" "MC_ImportDedup FairSpec" MC_ImportDedup none & ;;
         mutations)
             while read -r config rule expected; do
                 [ -n "$config" ] && RULES=$rule tlc_expect "$results" "$config $rule" "$config" "$expected"
@@ -100,7 +114,13 @@ for part in $parts; do
                 else
                     HAZARDS=$change ONLY=$property tlc_expect "$results" "$config $change $property" "$config" "$property"
                 fi
-            done <<< "$validation" ;;
+            done <<< "$validation"
+            while read -r config names; do
+                [ -z "$config" ] && continue
+                for name in $names; do
+                    ONLY="$name" tlc_expect "$results" "$config $name" "$config" "$name" &
+                done
+            done <<< "$witnesses" ;;
         addresses)
             answers=$("${TLA_TOOLS:-$(resolve_tla_tools)}"/tlaps/lib/tlapm/backends/bin/z3 ../proof/addresses.smt2 | sort | uniq -c | tr -s ' ' | tr '\n' ';')
             if [ "$answers" = " 13 unsat;" ]; then echo "ok    addresses: 13 goals unsat" >> "$results"

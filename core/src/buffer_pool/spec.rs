@@ -159,6 +159,8 @@ pub struct SpecPoolState {
     pub table: Map<(SpecOwner, u8, u32), SpecTableEntry>,
     /// Device cache (`cache[key, region] -> unit`).
     pub cache: Map<(Key, u8), SpecUnit>,
+    /// Session-scoped cross-layout import deduplication (`unit -> owning destination session`).
+    pub imported: Map<SpecUnit, ClientId>,
     /// Host cache (`hcache[key] -> unit`).
     pub hcache: Map<Key, SpecUnit>,
     /// Valid memories / host parts per unit (`valid[u]`).

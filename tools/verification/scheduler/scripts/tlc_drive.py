@@ -324,6 +324,114 @@ SCHEDULER_DRIVER_RS = core_rs.COMMON_RS + (HERE / "scheduler_driver.rs").read_te
 
 EXECUTOR_DRIVER_RS = (HERE / "executor_driver.rs").read_text()
 
+# ---------------------------------------------------------------------------
+# `DrainWave.tla` (`MC_DrainWave`) against `hlse_core::serving::Serving`
+# ---------------------------------------------------------------------------
+
+DRAIN_WAVE_DRIVER_RS = (HERE / "drain_wave_driver.rs").read_text()
+
+SIM_DRAIN_WAVE_TLA = r"""
+------------------------------ MODULE Sim_DrainWave ------------------------------
+EXTENDS MC_DrainWave
+
+MaxEligible ==
+    CHOOSE r \in Reqs :
+        st[r] = "run" /\ r \notin waveActive
+        /\ \A r2 \in Reqs : (st[r2] = "run" /\ r2 \notin waveActive) => r >= r2
+
+HasEligible == \E r \in Reqs : st[r] = "run" /\ r \notin waveActive
+
+EagerWave ==
+    /\ cordoned /\ lend
+    /\ deadline # NONE /\ now >= deadline
+    /\ fallback # NONE /\ now < fallback
+    /\ Cardinality(waveActive) < WaveLimit
+    /\ HasEligible
+
+EagerFallback ==
+    /\ cordoned /\ lend
+    /\ deadline # NONE /\ now >= deadline
+    /\ fallback # NONE /\ now >= fallback
+    /\ \E r \in Reqs : st[r] = "run"
+
+Ready == ~EagerWave /\ ~EagerFallback
+
+SimLendWave      == EagerWave /\ LendWave(MaxEligible)
+SimFallbackDrain == EagerFallback /\ FallbackDrain
+SimStartDrain    == Ready /\ (\E dl \in 0..MaxTime, fb \in 0..MaxTime : StartDrain(dl, fb))
+SimStepDecode    == Ready /\ (\E r \in Reqs : StepDecode(r))
+SimLendReturned  == Ready /\ (\E r \in Reqs : LendReturned(r))
+SimEndRequest    == Ready /\ (\E r \in Reqs : EndRequest(r))
+SimTick          == Ready /\ Tick
+SimTryExpand     == Ready /\ TryExpand
+SimUncordon      == Ready /\ Uncordon
+
+SimNext ==
+    \/ SimLendWave
+    \/ SimFallbackDrain
+    \/ SimStartDrain
+    \/ SimStepDecode
+    \/ SimLendReturned
+    \/ SimEndRequest
+    \/ SimTick
+    \/ SimTryExpand
+    \/ SimUncordon
+
+SimSpec == Init /\ [][SimNext]_vars
+=============================================================================
+"""
+
+
+def simulate_drain_wave(num: int, depth: int, seed: int) -> list[list[dict[str, Any]]]:
+    """Run TLC `-simulate` on `Sim_DrainWave` (eager refinement of `DrainWave!Next`)."""
+    tla2tools = tlc_sim.TLA_TOOLS / "tla2tools.jar"
+    java = tlc_sim.find_java()
+    configs_dir = MODEL_DIR / "configs"
+    with tempfile.TemporaryDirectory(prefix="tlc-sim-drain-wave-") as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "Sim_DrainWave.tla").write_text(SIM_DRAIN_WAVE_TLA)
+        (tmp_path / "Sim_DrainWave.cfg").write_text(
+            "SPECIFICATION SimSpec\n"
+            "CONSTANTS\n"
+            "    Reqs <- ReqsVal\n"
+            "    MaxTime = 3\n"
+            "    Hazards = {}\n"
+            "CHECK_DEADLOCK FALSE\n"
+        )
+        trace_prefix = tmp_path / "trace"
+        meta_dir = tmp_path / "meta"
+        tla_lib = f"{MODEL_DIR / 'model'}:{MODEL_DIR / 'properties'}:{MODEL_DIR / 'proof'}:{configs_dir}:{tmp_path}"
+        cmd = [
+            java,
+            "-XX:+UseParallelGC",
+            "-Xmx2g",
+            f"-DTLA-Library={tla_lib}",
+            "-cp",
+            str(tla2tools),
+            "tlc2.TLC",
+            "-noTE",
+            "-workers",
+            "1",
+            "-metadir",
+            str(meta_dir),
+            "-seed",
+            str(seed),
+            "-depth",
+            str(depth),
+            "-simulate",
+            f"num={num},file={trace_prefix}",
+            "-config",
+            str(tmp_path / "Sim_DrainWave.cfg"),
+            str(tmp_path / "Sim_DrainWave.tla"),
+        ]
+        res = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"TLC simulate failed for MC_DrainWave (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+            )
+        files = sorted(tmp_path.glob("trace_*"))
+        return [tlc_sim.parse_trace_file(p) for p in files]
+
 
 # Each replay: its driver, the configurations it simulates (traces, depth), and the JSON a trace
 # set becomes.
@@ -343,6 +451,11 @@ REPLAYS = {
         (("MC_Executor", 30, 40),),
         lambda cfg, traces: {"config": cfg, "traces": traces},
     ),
+    "drain_wave": (
+        DRAIN_WAVE_DRIVER_RS,
+        (("MC_DrainWave", 100, 30),),
+        lambda cfg, traces: {"config": cfg, "traces": traces},
+    ),
 }
 
 
@@ -350,11 +463,12 @@ def run_replay(
     name: str, deps_tuple: tuple[Path, Path, Path, Path], seed: int
 ) -> int:
     driver_rs, configs, payload = REPLAYS[name]
+    roots = ("serving",) if name == "drain_wave" else ("scheduler",)
     spec = shared_tlc_drive.ReplaySpec(
         name=name,
         model_dir="tools/verification/scheduler",
         configs=configs,
-        roots=("scheduler",),
+        roots=roots,
         driver_rs=driver_rs,
     )
     with tempfile.TemporaryDirectory(prefix=f"tlc-drive-{name}-") as tmp:
@@ -362,9 +476,12 @@ def run_replay(
         driver = shared_tlc_drive.compile_driver(spec, deps_tuple, tmp_path)
         rc = 0
         for idx, (cfg, num, depth) in enumerate(configs):
-            traces = tlc_sim.simulate(
-                MODEL_DIR, cfg, num=num, depth=depth, seed=seed + idx
-            )
+            if name == "drain_wave":
+                traces = simulate_drain_wave(num=num, depth=depth, seed=seed + idx)
+            else:
+                traces = tlc_sim.simulate(
+                    MODEL_DIR, cfg, num=num, depth=depth, seed=seed + idx
+                )
             sim_json = tmp_path / f"{cfg}.json"
             sim_json.write_text(json.dumps(payload(cfg, traces)))
             res = subprocess.run(
@@ -392,7 +509,7 @@ def main() -> int:
         "target",
         nargs="?",
         default="all",
-        choices=("scheduler", "executor", "all"),
+        choices=("scheduler", "executor", "drain_wave", "all"),
     )
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--deps-dir", type=Path, default=None)
@@ -400,7 +517,9 @@ def main() -> int:
 
     deps_tuple = rust_hazards.find_compatible_verus_deps(args.deps_dir)
     targets = (
-        ("scheduler", "executor") if args.target == "all" else (args.target,)
+        ("scheduler", "executor", "drain_wave")
+        if args.target == "all"
+        else (args.target,)
     )
     rc = 0
     for name in targets:

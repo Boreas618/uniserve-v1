@@ -689,7 +689,8 @@ impl Machine for Serving {
             Input::Resume { request } => self.resume(request),
             Input::Replace { decls, snapshots } => self.replace(decls, snapshots),
             Input::MoveGroup { request, group } => self.move_group(request, group),
-            Input::Drain { deadline, lend } => self.drain(deadline, lend),
+            Input::Drain { deadline, lend, fallback } => self.drain(deadline, lend, fallback),
+            Input::LendReturned { request } => self.lend_returned(request),
             Input::Uncordon => self.uncordon(),
             Input::Withdraw => self.withdraw(),
             Input::Invalidate => self.invalidate(),
@@ -862,6 +863,27 @@ impl Serving {
     /// Whether the scheduler drains ([`Input::Drain`]) and holds no request any more.
     pub fn drained(&self) -> bool {
         self.cordoned && self.entries.iter().all(Option::is_none)
+    }
+
+    /// Whether arena expansion (`Output::ExpandArena`) is permitted: strictly forbidden while a
+    /// drain is active (`NoExpandDuringDrain`).
+    pub fn allows_arena_expansion(&self) -> bool {
+        !self.cordoned
+    }
+
+    /// Requests currently selected by the rolling-wave lending drain.
+    pub fn wave_active(&self) -> &[RequestId] {
+        &self.wave_active
+    }
+
+    /// Number of rolling-wave lends whose pool lend has returned (`Input::LendReturned`).
+    pub fn wave_done(&self) -> usize {
+        self.wave_done
+    }
+
+    /// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline.
+    pub fn wave_limit(&self) -> usize {
+        if self.wave_done == 0 { 1 } else { 2 }
     }
 
     /// Whether a reservation of `request` was withdrawn before the pool answered its [`Grow`],

@@ -245,8 +245,10 @@ struct Drain {
     /// holds as long as the lend stands, and the session that holds the owner must stay open
     /// until then: the reply waits until the pool tells that each lend ended
     /// (`Completion::Returned`), its importer having returned it or its lease having passed: the
-    /// reply comes at most one lease after the last lend.
-    lent: HashSet<OwnerId>,
+    /// reply comes at most one lease after the last lend. Maps each standing lent `OwnerId` to
+    /// the `RequestId` forwarded to `Serving::Input::LendReturned` when `Completion::Returned`
+    /// arrives.
+    lent: HashMap<OwnerId, u64>,
     /// Whether the drain gives the arenas' memory back.
     shrink: bool,
     /// Whether the drain lends running requests to its successor at its deadline.
@@ -1235,7 +1237,7 @@ impl Scheduler {
                 self.draining = Some(Drain {
                     reply,
                     cause,
-                    lent: HashSet::new(),
+                    lent: HashMap::new(),
                     shrink,
                     lend,
                     flushing: false,
@@ -1252,7 +1254,25 @@ impl Scheduler {
                 // The drain ends every bound: the epoch's memory is given back or handed on.
                 self.end_bounds(None);
                 let deadline = deadline.map(registry::clock::at);
-                self.take(Input::Drain { deadline, lend });
+                let fallback = if lend {
+                    deadline.map(|dl| {
+                        let grace = u64::try_from(
+                            self.config
+                                .lease
+                                .min(std::time::Duration::from_secs(120))
+                                .as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        dl.saturating_add(grace)
+                    })
+                } else {
+                    None
+                };
+                self.take(Input::Drain {
+                    deadline,
+                    lend,
+                    fallback,
+                });
                 self.perform();
                 self.give_back();
                 self.respond_to_drain();
@@ -1895,13 +1915,10 @@ impl Scheduler {
         if drain.shrinking.is_some() {
             return;
         }
-        // While a lending drain still has requests running, lends in flight, or batches executing
-        // on the device, do not flush cached blocks or shrink: running steps and lend creation
-        // finish first.
+        // While a lending drain has lends in flight or batches executing on the device, wait for
+        // running steps and lend creation to finish before evicting or shrinking.
         if drain.lend
-            && (!self.serving.drained()
-                || !self.lending.is_empty()
-                || self.groups.iter().any(|group| group.in_flight > 0))
+            && (!self.lending.is_empty() || self.groups.iter().any(|group| group.in_flight > 0))
         {
             return;
         }
@@ -1919,7 +1936,7 @@ impl Scheduler {
         //      arena and imports every lent request.
         // Repeated only when `Completion::Returned` frees a lent owner (and only if `target`
         // actually drops below `bytes`).
-        if drain.lend && !drain.lent.is_empty() {
+        if drain.lend && self.serving.drained() && !drain.lent.is_empty() {
             if drain.lent_shrunk {
                 return;
             }
@@ -1970,7 +1987,21 @@ impl Scheduler {
             }
             return;
         }
-        self.flush();
+        // While a rolling lending wave still has unreturned lent owners or has not completed its
+        // first wave yet, defer tail shrink so releasing a segment does not stall the successor's
+        // in-flight `Import` completions. Between completed waves (`lending.is_empty() &&
+        // drain.lent.is_empty() && wave_done() > 0`), shrink empty tail segments without flushing
+        // cached prefixes; once fully drained, flush and shrink to zero.
+        let flush_cached = !drain.lend || self.serving.drained();
+        if drain.lend
+            && (!drain.lent.is_empty()
+                || (!self.serving.drained() && self.serving.wave_done() == 0))
+        {
+            return;
+        }
+        if flush_cached {
+            self.flush();
+        }
         let block = self.block_size.max(1);
         // The positions each running request may still take, as blocks of its classes.
         let remaining: usize = self
@@ -2104,6 +2135,10 @@ impl Scheduler {
         ro_has_reclaimable: bool,
         rw_reserve_bytes: u64,
     ) -> bool {
+        // Mutual exclusion with active drain (`NoExpandDuringDrain`), enforced by `core::Serving`.
+        if !self.serving.allows_arena_expansion() {
+            return false;
+        }
         let Some((rw, _)) = self.dual_pair(target) else {
             return false;
         };
@@ -2571,9 +2606,11 @@ impl Scheduler {
             Input::Learned(_) | Input::Listed(_) | Input::Catalogued(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
             Input::Resume { .. } => cost::Operation::Resume,
-            Input::Drain { .. } | Input::Uncordon | Input::Withdraw | Input::Invalidate => {
-                cost::Operation::Drain
-            }
+            Input::Drain { .. }
+            | Input::LendReturned { .. }
+            | Input::Uncordon
+            | Input::Withdraw
+            | Input::Invalidate => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
             Input::Replace { .. } => cost::Operation::Replace,

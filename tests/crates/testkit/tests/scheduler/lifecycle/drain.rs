@@ -1565,35 +1565,61 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
     );
 }
 
-/// When two running requests are lent by a shrinking drain and the higher-offset lend returns
-/// first, dropping its published shared blocks from `refs == 2` to `refs == 1` must re-trigger
-/// `evict_past(0)` and shrink the arena down to the remaining lend's reach before the second lend
-/// returns.
+/// When two running requests stand lent concurrently in Wave 2 (`W = 2`) of a shrinking rolling-
+/// wave drain and the higher-offset lend returns first, dropping its published shared blocks from
+/// `refs == 2` to `refs == 1` must re-trigger `evict_past(0)` and shrink the arena down to the
+/// remaining lend's reach before the second lend returns.
 #[test]
 fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_lend_stands() {
     let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
 
-    let first = harness.submit(token(1, 2 * BLOCK, BUDGET));
-    harness.run_until(30, |harness| harness.tokens(first).len() >= 2);
-    let second = harness.submit(token(2, 6 * BLOCK, BUDGET));
-    harness.run_until(40, |harness| harness.tokens(second).len() >= 2);
+    // Three requests staged in order so any two remaining in Wave 2 (`W = 2`) after Wave 1
+    // (`W = 1`) returns have strictly ordered arena offsets (`lo` < `hi`).
+    let r1 = harness.submit(token(1, 2 * BLOCK, 100));
+    harness.run_until(30, |harness| harness.tokens(r1).len() >= 2);
+    let r2 = harness.submit(token(2, 4 * BLOCK, 100));
+    harness.run_until(40, |harness| harness.tokens(r2).len() >= 2);
+    let r3 = harness.submit(token(3, 6 * BLOCK, 100));
+    harness.run_until(50, |harness| harness.tokens(r3).len() >= 2);
+    let ids = [r1, r2, r3];
 
     let replied = harness.drain_lending(Instant::now());
+
+    // Wave 1 (seed, W = 1): wait for the first request to lend, then return it to unlock Wave 2.
     harness.run_until(60, |harness| {
-        harness.terminal(first).is_some() && harness.terminal(second).is_some()
+        ids.iter().any(|id| harness.terminal(*id).is_some())
     });
-    let lend_of = |id| match harness.terminal(id) {
+    let lend_of = |harness: &Harness, id| match harness.terminal(id) {
         Some(Event::Migratable {
             cause: MigrationCause::Drain,
             lend: Some(lend),
             ..
-        }) => lend,
-        other => panic!("expected drain lend for {id:?}: {other:?}"),
+        }) => Some(lend),
+        _ => None,
     };
-    let lend1 = lend_of(first);
-    let lend2 = lend_of(second);
+    let (w1_id, w1_lend) = ids
+        .iter()
+        .find_map(|&id| lend_of(&harness, id).map(|lend| (id, lend)))
+        .expect("Wave 1 must emit one drain lend");
+    assert!(
+        harness
+            .pool
+            .give_back(w1_lend.session, OwnerId(w1_lend.owner))
+    );
 
-    // Let the initial tail-shrink settle while both lends stand.
+    // Wave 2 (W = 2): both remaining requests lend concurrently (`lo` has lower arena offsets than
+    // `hi`).
+    let wave2: Vec<RequestId> = ids.into_iter().filter(|&id| id != w1_id).collect();
+    assert_eq!(wave2.len(), 2);
+    harness.run_until(80, |harness| {
+        wave2.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    let lend_lo = lend_of(&harness, wave2[0])
+        .unwrap_or_else(|| panic!("expected Wave 2 drain lend for {:?}", wave2[0]));
+    let lend_hi = lend_of(&harness, wave2[1])
+        .unwrap_or_else(|| panic!("expected Wave 2 drain lend for {:?}", wave2[1]));
+
+    // Let the initial tail-shrink settle while both Wave 2 lends stand.
     assert!(!replied_within(&mut harness, &replied, 15));
     let kv = harness.region("kv-0");
     let before_return = shrunk(&harness)
@@ -1603,9 +1629,13 @@ fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_le
         .min()
         .unwrap_or(u32::MAX);
 
-    // Returning the second (tail) lend must evict its newly-unheld published blocks and shrink
-    // the arena strictly below `before_return` while `lend1` still stands.
-    assert!(harness.pool.give_back(lend2.session, OwnerId(lend2.owner)));
+    // Returning the higher-offset (tail) lend must evict its newly-unheld published blocks and
+    // shrink the arena strictly below `before_return` while `lend_lo` still stands.
+    assert!(
+        harness
+            .pool
+            .give_back(lend_hi.session, OwnerId(lend_hi.owner))
+    );
     assert!(!replied_within(&mut harness, &replied, 20));
     let after_tail_return = shrunk(&harness)
         .into_iter()
@@ -1619,6 +1649,188 @@ fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_le
          {after_tail_return}"
     );
 
-    assert!(harness.pool.give_back(lend1.session, OwnerId(lend1.owner)));
+    assert!(
+        harness
+            .pool
+            .give_back(lend_lo.session, OwnerId(lend_lo.owner))
+    );
     assert!(replied_within(&mut harness, &replied, 20));
+}
+
+/// A shrinking lending drain with multiple running requests lends them in bounded rolling waves
+/// (`W = 1` seed, `W = 2` steady state) driven by `hlse_core::serving::Serving`: non-selected
+/// peers continue decoding uninterrupted while active lends stand, returning a wave's lend via
+/// `give_back` advances the next wave, no arena expands during the drain, and once all lends
+/// return the drain shrinks to zero and replies.
+#[test]
+fn a_rolling_wave_lending_drain_keeps_peers_decoding_and_advances_on_return() {
+    let mut harness = Deployment::tokens()
+        .slots(4)
+        .pages(8)
+        .kv_units(1024)
+        .lease(Duration::from_secs(600))
+        .build();
+    let ids = [
+        harness.submit(token(1, 2 * BLOCK, 100)),
+        harness.submit(token(2, 2 * BLOCK, 100)),
+        harness.submit(token(3, 2 * BLOCK, 100)),
+        harness.submit(token(4, 2 * BLOCK, 100)),
+    ];
+    harness.run_until(40, |harness| {
+        ids.iter().all(|id| harness.tokens(*id).len() >= 2)
+    });
+
+    let before_drain = harness.taken().len();
+    let replied = harness.drain_lending(Instant::now());
+
+    // Wave 1 (seed): exactly 1 request lends while all 3 peers continue decoding.
+    harness.run_until(60, |harness| {
+        ids.iter()
+            .filter(|id| harness.terminal(**id).is_some())
+            .count()
+            >= 1
+    });
+    let wave1_lent: Vec<(RequestId, Lend)> = ids
+        .iter()
+        .filter_map(|&id| match harness.terminal(id) {
+            Some(Event::Migratable {
+                cause: MigrationCause::Drain,
+                lend: Some(lend),
+                ..
+            }) => Some((id, lend)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        wave1_lent.len(),
+        1,
+        "Wave 1 must lend exactly 1 seed request; got {}",
+        wave1_lent.len()
+    );
+    let (w1_id, w1_lend) = wave1_lent[0].clone();
+    let peer_counts_before: Vec<(RequestId, usize)> = ids
+        .iter()
+        .copied()
+        .filter(|&id| id != w1_id)
+        .map(|id| (id, harness.tokens(id).len()))
+        .collect();
+
+    // Step while Wave 1's lend stands: peers decode more tokens, no second wave starts yet,
+    // and the drain does not reply.
+    harness.run(20);
+    assert!(
+        replied.try_recv().is_err(),
+        "drain replied while Wave 1 stood"
+    );
+    for (peer_id, before) in &peer_counts_before {
+        assert!(
+            harness.terminal(*peer_id).is_none(),
+            "peer {} should not lend before Wave 1 returns",
+            peer_id.0
+        );
+        assert!(
+            harness.tokens(*peer_id).len() > *before,
+            "peer {} stalled during Wave 1 (before={before}, after={})",
+            peer_id.0,
+            harness.tokens(*peer_id).len()
+        );
+    }
+
+    // Returning Wave 1 widens the rolling wave to W = 2: 2 peers lend while the 4th still runs.
+    assert!(
+        harness
+            .pool
+            .give_back(w1_lend.session, OwnerId(w1_lend.owner))
+    );
+    harness.run_until(60, |harness| {
+        ids.iter()
+            .filter(|id| harness.terminal(**id).is_some())
+            .count()
+            >= 3
+    });
+    let wave2_lent: Vec<(RequestId, Lend)> = ids
+        .iter()
+        .filter_map(|&id| {
+            if id == w1_id {
+                return None;
+            }
+            match harness.terminal(id) {
+                Some(Event::Migratable {
+                    cause: MigrationCause::Drain,
+                    lend: Some(lend),
+                    ..
+                }) => Some((id, lend)),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        wave2_lent.len(),
+        2,
+        "Wave 2 must lend 2 requests while the 4th peer continues; got {}",
+        wave2_lent.len()
+    );
+    let last_peer = ids
+        .iter()
+        .copied()
+        .find(|&id| id != w1_id && !wave2_lent.iter().any(|(w, _)| *w == id))
+        .expect("4th peer remains active during Wave 2");
+    let last_before = harness.tokens(last_peer).len();
+    harness.run(15);
+    assert!(
+        harness.terminal(last_peer).is_none(),
+        "4th peer should wait for Wave 2 return"
+    );
+    assert!(
+        harness.tokens(last_peer).len() > last_before,
+        "4th peer stalled during Wave 2"
+    );
+
+    // Return Wave 2 lends -> Wave 3 lends the 4th peer -> return it -> drain shrinks & replies.
+    for (_, lend) in &wave2_lent {
+        assert!(harness.pool.give_back(lend.session, OwnerId(lend.owner)));
+    }
+    harness.run_until(60, |harness| harness.terminal(last_peer).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(w3_lend),
+        ..
+    }) = harness.terminal(last_peer)
+    else {
+        panic!(
+            "4th peer did not lend in Wave 3: {:?}",
+            harness.events(last_peer)
+        );
+    };
+    assert!(
+        harness
+            .pool
+            .give_back(w3_lend.session, OwnerId(w3_lend.owner))
+    );
+    assert!(
+        replied_within(&mut harness, &replied, 40),
+        "drain did not reply after all wave lends returned: {}",
+        harness.summary()
+    );
+
+    // Every arena `Resize` during drain is strictly non-increasing (`NoExpandDuringDrain`),
+    // ending with a shrink to 0 bytes after the final wave return.
+    let during_drain = &harness.taken()[before_drain..];
+    let mut last_bytes: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    for req in during_drain {
+        if let Request::Resize { arena, bytes } = *req
+            && let Some(prev) = last_bytes.insert(arena, bytes)
+        {
+            assert!(
+                bytes <= prev,
+                "drain must not grow arena {arena} (NoExpandDuringDrain): {prev} -> {bytes}"
+            );
+        }
+    }
+    assert!(
+        during_drain
+            .iter()
+            .any(|req| matches!(req, Request::Resize { bytes: 0, .. })),
+        "drain did not shrink arenas to zero after final wave return"
+    );
 }

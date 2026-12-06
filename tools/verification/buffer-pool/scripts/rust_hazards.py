@@ -301,6 +301,71 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="UpcallBeforeResized",
+            expected_prop="ResizeBeforeUpcall",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/machine.rs",
+                    old="        if let Some((queue, id, completion)) = self.next_completion() {\n"
+                    "            return Some(Output::Completion {\n"
+                    "                queue,\n"
+                    "                id,\n"
+                    "                completion,\n"
+                    "            });\n"
+                    "        }",
+                    new="        if let Some(asked) = self.asked.pop_front() {\n"
+                    "            return Some(asked);\n"
+                    "        }\n"
+                    "        if let Some((queue, id, completion)) = self.next_completion() {\n"
+                    "            return Some(Output::Completion {\n"
+                    "                queue,\n"
+                    "                id,\n"
+                    "                completion,\n"
+                    "            });\n"
+                    "        }",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="CrossSessionDedupLeak",
+            expected_prop="SessionScopedImportDedup",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/mod.rs",
+                    old="        let res = self.imported_sources.find(key);",
+                    new="        let res = (0..self.imported_sources.len()).find(|&i| {\n"
+                    "            let k = self.imported_sources.key_at(i);\n"
+                    "            k.group == key.group\n"
+                    "                && k.class == key.class\n"
+                    "                && k.source_client == key.source_client\n"
+                    "                && k.source_uid == key.source_uid\n"
+                    "        });",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="UnfinishedImportDedup",
+            expected_prop="CompletedOnly",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/lends.rs",
+                    old="        if !ok {\n            return Some(Completion::Failed);\n        }",
+                    new="        if false && !ok {\n            return Some(Completion::Failed);\n        }",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="LeakedImportDedupOnClose",
+            expected_prop="NoLeakOnClose",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="        self.clear_imported_for_client(client);",
+                    new="        let _ = client;",
+                ),
+            ),
+        ),
     ),
 )
 

@@ -99,7 +99,11 @@ impl Rig {
     ) -> (u8, u8, Option<u8>) {
         let mut regions = vec![
             arena(format!("kv-{client}"), format!("dev-{client}"), pages),
-            rows(format!("slots-{client}"), format!("slot-space-{client}"), slot_units),
+            rows(
+                format!("slots-{client}"),
+                format!("slot-space-{client}"),
+                slot_units,
+            ),
         ];
         if let Some(units) = host_units {
             regions.push(OpenRegion {
@@ -146,7 +150,8 @@ impl Rig {
             let offsets = (1..=u64::from(count)).map(|page| page * PAGE).collect();
             self.free.insert(u32::from(nums[i].0), offsets);
         }
-        self.numbers.insert(client, nums.iter().map(|(number, _)| *number).collect());
+        self.numbers
+            .insert(client, nums.iter().map(|(number, _)| *number).collect());
     }
 
     fn numbers(&self, client: u32) -> Vec<u8> {
@@ -187,9 +192,9 @@ impl Rig {
                     }
                     continue;
                 }
-                Output::Refused { .. }
-                | Output::Fixed { .. }
-                | Output::RegionCapLifted { .. } => continue,
+                Output::Refused { .. } | Output::Fixed { .. } | Output::RegionCapLifted { .. } => {
+                    continue;
+                }
                 other => panic!("the rig's allocator carries out no {other:?}"),
             };
             Machine::take(&mut self.pool, input);
@@ -221,7 +226,10 @@ impl Rig {
         while let Some(item) = self.pool.next_completion() {
             self.pending.push(item);
         }
-        let at = self.pending.iter().position(|(queue, of, _)| *queue == q && *of == id)?;
+        let at = self
+            .pending
+            .iter()
+            .position(|(queue, of, _)| *queue == q && *of == id)?;
         Some(self.pending.remove(at).2)
     }
 
@@ -251,16 +259,33 @@ impl Rig {
     }
 
     fn attach(&mut self, q: (u32, u16), owner: u64, group: GroupId) {
-        let attached = self.take(q, Request::Attach { owner: OwnerId(owner), group });
-        assert!(matches!(attached, Some(Completion::Attached { .. })), "attach: {attached:?}");
+        let attached = self.take(
+            q,
+            Request::Attach {
+                owner: OwnerId(owner),
+                group,
+            },
+        );
+        assert!(
+            matches!(attached, Some(Completion::Attached { .. })),
+            "attach: {attached:?}"
+        );
     }
 
     fn placed(&mut self, q: (u32, u16), owner: u64) {
         let grown = self.grow(q, owner);
-        assert!(matches!(grown, Some(Completion::Place { .. })), "grow: {grown:?}");
+        assert!(
+            matches!(grown, Some(Completion::Place { .. })),
+            "grow: {grown:?}"
+        );
     }
 
-    fn commit(&mut self, q: (u32, u16), owner: u64, after: Vec<(GroupId, u64)>) -> Option<Completion> {
+    fn commit(
+        &mut self,
+        q: (u32, u16),
+        owner: u64,
+        after: Vec<(GroupId, u64)>,
+    ) -> Option<Completion> {
         self.take(
             q,
             Request::Commit {
@@ -274,7 +299,12 @@ impl Rig {
         )
     }
 
-    fn release(&mut self, q: (u32, u16), owner: u64, after: Vec<(GroupId, u64)>) -> Option<Completion> {
+    fn release(
+        &mut self,
+        q: (u32, u16),
+        owner: u64,
+        after: Vec<(GroupId, u64)>,
+    ) -> Option<Completion> {
         self.take(
             q,
             Request::Release {
@@ -331,12 +361,21 @@ fn main() {
                 trace: 0,
             },
         );
-        assert!(comp.is_none(), "import should start asynchronously: {comp:?}");
+        assert!(
+            comp.is_none(),
+            "import should start asynchronously: {comp:?}"
+        );
         assert_eq!(rig.pool.next_started(), Some((q, import)));
         assert_eq!(rig.free_pages(kv), 0, "the page is the import's");
 
         // Detach owner 2 while the Transfer Server's import task is still writing its block.
-        let det = rig.take(q, Request::Detach { owner: OwnerId(2), after: Vec::new() });
+        let det = rig.take(
+            q,
+            Request::Detach {
+                owner: OwnerId(2),
+                after: Vec::new(),
+            },
+        );
         assert_eq!(det, Some(Completion::Done));
 
         // Under R9 (no H1), the import task still holds its write block: `check()` holds, the
@@ -375,8 +414,19 @@ fn main() {
         rig.advance(1, GroupId(0), 1);
 
         // Session e2 tries to detach owner 1 of session e1 with no stamps.
-        let cross = rig.take(q2, Request::Detach { owner: OwnerId(1), after: Vec::new() });
-        if cross != Some(Completion::Refused { cause: Cause::Owner }) || rig.free_pages(kv) != 0 {
+        let cross = rig.take(
+            q2,
+            Request::Detach {
+                owner: OwnerId(1),
+                after: Vec::new(),
+            },
+        );
+        if cross
+            != Some(Completion::Refused {
+                cause: Cause::Owner,
+            })
+            || rig.free_pages(kv) != 0
+        {
             fail(
                 "WriteIsolation",
                 "session e2 detached session e1's live owner and freed its block (H7)",
@@ -441,7 +491,15 @@ fn main() {
             );
         }
         // Owner 2 pinning k1 before stamp 1 must see a miss (0 blocks pinned).
-        let pin = rig.take(q, Request::Pin { owner: OwnerId(2), class: 0, at: 0, keys: vec![k1()] });
+        let pin = rig.take(
+            q,
+            Request::Pin {
+                owner: OwnerId(2),
+                class: 0,
+                at: 0,
+                keys: vec![k1()],
+            },
+        );
         if !matches!(pin, Some(Completion::Pinned { ref blocks, .. }) if blocks.is_empty()) {
             fail(
                 "SharedUnwritten",
@@ -502,10 +560,28 @@ fn main() {
         assert_eq!(rig.release(q, 1, Vec::new()), Some(Completion::Done));
 
         let clone = rig.next_id();
-        let copy = rig.take(q, Request::Clone { owner: OwnerId(1), class: 0, at: 0, key: k1() });
-        assert!(matches!(copy, Some(Completion::Copy { .. })), "clone: {copy:?}");
+        let copy = rig.take(
+            q,
+            Request::Clone {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k1(),
+            },
+        );
+        assert!(
+            matches!(copy, Some(Completion::Copy { .. })),
+            "clone: {copy:?}"
+        );
         // Scheduler gives up the stalled copy (`ok: false`, empty `after` so H3 does not trigger here).
-        let give_up = rig.take(q, Request::Finish { copy: clone, ok: false, after: Vec::new() });
+        let give_up = rig.take(
+            q,
+            Request::Finish {
+                copy: clone,
+                ok: false,
+                after: Vec::new(),
+            },
+        );
         if give_up != Some(Completion::Done) || !rig.pool.listing("d").copies.is_empty() {
             fail(
                 "CopyFinality",
@@ -530,11 +606,29 @@ fn main() {
         assert_eq!(rig.release(q, 1, Vec::new()), Some(Completion::Done));
 
         let clone = rig.next_id();
-        let copy = rig.take(q, Request::Clone { owner: OwnerId(1), class: 0, at: 0, key: k1() });
-        assert!(matches!(copy, Some(Completion::Copy { .. })), "clone: {copy:?}");
+        let copy = rig.take(
+            q,
+            Request::Clone {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k1(),
+            },
+        );
+        assert!(
+            matches!(copy, Some(Completion::Copy { .. })),
+            "clone: {copy:?}"
+        );
         // Batch 2 runs the copy (`completed == 1`); Finish(ok=false) carries stamp 2.
         let finish = rig.next_id();
-        let fin = rig.take(q, Request::Finish { copy: clone, ok: false, after: vec![(GroupId(0), 2)] });
+        let fin = rig.take(
+            q,
+            Request::Finish {
+                copy: clone,
+                ok: false,
+                after: vec![(GroupId(0), 2)],
+            },
+        );
         if fin.is_some() || !rig.pool.deferred() || rig.pool.listing("d").copies.is_empty() {
             fail(
                 "CopyIsolation",
@@ -561,20 +655,47 @@ fn main() {
         assert_eq!(rig.release(q, 1, Vec::new()), Some(Completion::Done));
 
         let clone = rig.next_id();
-        let copy = rig.take(q, Request::Clone { owner: OwnerId(1), class: 0, at: 0, key: k1() });
-        assert!(matches!(copy, Some(Completion::Copy { .. })), "clone: {copy:?}");
+        let copy = rig.take(
+            q,
+            Request::Clone {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k1(),
+            },
+        );
+        assert!(
+            matches!(copy, Some(Completion::Copy { .. })),
+            "clone: {copy:?}"
+        );
         assert_eq!(rig.free_pages(kv), 0);
 
         // Detach owner 1 while the clone copy is still in flight on the worker.
-        let det = rig.take(q, Request::Detach { owner: OwnerId(1), after: Vec::new() });
+        let det = rig.take(
+            q,
+            Request::Detach {
+                owner: OwnerId(1),
+                after: Vec::new(),
+            },
+        );
         assert_eq!(det, Some(Completion::Done));
-        if rig.pool.listing("d").copies.is_empty() || rig.free_pages(kv) != 0 || rig.pool.check().is_err() {
+        if rig.pool.listing("d").copies.is_empty()
+            || rig.free_pages(kv) != 0
+            || rig.pool.check().is_err()
+        {
             fail(
                 "CopyIsolation",
                 "Detach dropped owner's in-flight worker copy and freed its write block (H5)",
             );
         }
-        let fin = rig.take(q, Request::Finish { copy: clone, ok: false, after: Vec::new() });
+        let fin = rig.take(
+            q,
+            Request::Finish {
+                copy: clone,
+                ok: false,
+                after: Vec::new(),
+            },
+        );
         assert_eq!(fin, Some(Completion::Done));
         assert!(rig.pool.check().is_ok());
     }
@@ -601,11 +722,19 @@ fn main() {
             },
         );
         match st {
-            Some(Completion::Stored { ref keys }) if !keys.is_empty() && !rig.has_host_key(&k1()) => {
-                fail("Exactness", "Store answered Stored([k1]) before any host copy ran (H4)");
+            Some(Completion::Stored { ref keys })
+                if !keys.is_empty() && !rig.has_host_key(&k1()) =>
+            {
+                fail(
+                    "Exactness",
+                    "Store answered Stored([k1]) before any host copy ran (H4)",
+                );
             }
             Some(Completion::Copy { .. }) => {}
-            other => fail("Exactness", &format!("unexpected Store completion {other:?}")),
+            other => fail(
+                "Exactness",
+                &format!("unexpected Store completion {other:?}"),
+            ),
         }
         assert!(rig.pool.check().is_ok());
     }
@@ -637,7 +766,10 @@ fn main() {
         let changed = rig.pool.tick(200);
         let stopped = rig.pool.next_stopped();
         let done = rig.completion(q, prefetch);
-        if !changed || stopped != Some((q, prefetch)) || !matches!(done, Some(Completion::Prefetched { found: 0 })) {
+        if !changed
+            || stopped != Some((q, prefetch))
+            || !matches!(done, Some(Completion::Prefetched { found: 0 }))
+        {
             fail(
                 "TaskFinality",
                 "Prefetch task did not expire and complete when clock passed its deadline (H6)",
@@ -720,7 +852,10 @@ fn main() {
         assert_eq!(valid_mems, vec!["ga"]);
         rig.pool.ended((q, replicate), true);
         rig.settle();
-        assert!(matches!(rig.completion(q, replicate), Some(Completion::Replicated { .. })));
+        assert!(matches!(
+            rig.completion(q, replicate),
+            Some(Completion::Replicated { .. })
+        ));
         assert!(rig.pool.check().is_ok());
     }
 
@@ -763,7 +898,14 @@ fn main() {
         let q1 = (1u32, 0u16);
         let q2 = (2u32, 0u16);
 
-        pool.take(q1, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
         let _ = pool.next_completion();
         pool.take(
             q1,
@@ -785,8 +927,16 @@ fn main() {
         let Some(Output::Migrate(mig_q)) = pool.next_asked() else {
             panic!("expected Migrate");
         };
-        let src = Page { arena: u32::from(kv), offset: PAGE, bytes: PAGE };
-        let dst = Page { arena: u32::from(kv), offset: 2 * PAGE, bytes: PAGE };
+        let src = Page {
+            arena: u32::from(kv),
+            offset: PAGE,
+            bytes: PAGE,
+        };
+        let dst = Page {
+            arena: u32::from(kv),
+            offset: 2 * PAGE,
+            bytes: PAGE,
+        };
         Machine::take(&mut pool, mig_q.answer(vec![(src, Location::Page(dst))]));
         let mut mv = None;
         while let Some(out) = pool.next_asked() {
@@ -797,7 +947,13 @@ fn main() {
         let mv = mv.expect("expected accepted Move");
 
         // Session 2 takes the lease while session 1's move is still in flight.
-        pool.take(q2, RequestId(1), Request::Lease { arena: u32::from(kv) });
+        pool.take(
+            q2,
+            RequestId(1),
+            Request::Lease {
+                arena: u32::from(kv),
+            },
+        );
         let _ = pool.next_completion();
         while pool.next_asked().is_some() {}
 
@@ -868,9 +1024,18 @@ fn main() {
             .admit(1, &make_seg_open(1, "slots-s1", "slot-s1"))
             .expect("admit 1");
         let kv = nums[0].0;
-        let seg1_0 = Segment { epoch: 1, ordinal: 0 };
-        let seg1_1 = Segment { epoch: 1, ordinal: 1 };
-        let seg2_1 = Segment { epoch: 2, ordinal: 1 };
+        let seg1_0 = Segment {
+            epoch: 1,
+            ordinal: 0,
+        };
+        let seg1_1 = Segment {
+            epoch: 1,
+            ordinal: 1,
+        };
+        let seg2_1 = Segment {
+            epoch: 2,
+            ordinal: 1,
+        };
         pool.grant_segments_for(kv, 0, &[(seg1_0, 4), (seg1_1, 4)], Some(1))
             .expect("grant s1");
         let _ = pool
@@ -883,9 +1048,22 @@ fn main() {
 
         let q1 = (1u32, 0u16);
         let q2 = (2u32, 0u16);
-        pool.take(q1, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
         let _ = pool.next_completion();
-        pool.take(q2, RequestId(1), Request::Lease { arena: u32::from(kv) });
+        pool.take(
+            q2,
+            RequestId(1),
+            Request::Lease {
+                arena: u32::from(kv),
+            },
+        );
         let _ = pool.next_completion();
         while pool.next_asked().is_some() {}
 
@@ -893,10 +1071,14 @@ fn main() {
         pool.take(
             q2,
             RequestId(2),
-            Request::Resize { arena: u32::from(kv), bytes: 8 * PAGE },
+            Request::Resize {
+                arena: u32::from(kv),
+                bytes: 8 * PAGE,
+            },
         );
         match pool.next_completion() {
-            Some((q, RequestId(2), Completion::Resized { bytes })) if q == q2 && bytes <= 4 * PAGE => {}
+            Some((q, RequestId(2), Completion::Resized { bytes }))
+                if q == q2 && bytes <= 4 * PAGE => {}
             other => fail(
                 "ActiveWriterCapExact",
                 &format!("shared Resize exceeded active-writer peer's 4 mapped units: {other:?}"),
@@ -907,17 +1089,25 @@ fn main() {
         pool.take(
             q1,
             RequestId(2),
-            Request::Lend { owner: OwnerId(1), lease: 100, after: Vec::new() },
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 100,
+                after: Vec::new(),
+            },
         );
         let _ = pool.next_completion();
         while pool.next_asked().is_some() {}
         pool.take(
             q2,
             RequestId(3),
-            Request::Resize { arena: u32::from(kv), bytes: 8 * PAGE },
+            Request::Resize {
+                arena: u32::from(kv),
+                bytes: 8 * PAGE,
+            },
         );
         match pool.next_completion() {
-            Some((q, RequestId(3), Completion::Resized { bytes })) if q == q2 && bytes == 8 * PAGE => {}
+            Some((q, RequestId(3), Completion::Resized { bytes }))
+                if q == q2 && bytes == 8 * PAGE => {}
             other => fail(
                 "DrainedLenderUnblocksSuccessor",
                 &format!("drained predecessor still capped successor Resize: {other:?}"),
@@ -937,7 +1127,10 @@ fn main() {
         if bound < 4 * PAGE {
             fail(
                 "TailReclaimSafe",
-                &format!("safe_reclaim_bound cut below running_reach: got {bound} < {}", 4 * PAGE),
+                &format!(
+                    "safe_reclaim_bound cut below running_reach: got {bound} < {}",
+                    4 * PAGE
+                ),
             );
         }
 
@@ -971,5 +1164,297 @@ fn main() {
                 ),
             );
         }
+    }
+
+    // =========================================================================
+    // 12. `UpcallBeforeResized` (`ResizeBeforeUpcall`): On a growing dual-arena
+    //     `Resize` with a pending unpublished publish demand, `Machine::next()`
+    //     must deliver `Completion::Resized` strictly ahead of the retried
+    //     `Output::Allocate` upcall.
+    // =========================================================================
+    {
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                OpenRegion {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-rw".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-ro".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                rows("slots".to_owned(), "slot-space".to_owned(), 2),
+            ],
+            classes: vec![kv_class(None)],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let nums = pool.admit(1, &open).expect("admit dual arena");
+        let rw = nums[0].0;
+        let ro = nums[1].0;
+        let segs: Vec<(hlse_core::storage::Segment, u32)> = (0..4u32)
+            .map(|ordinal| (hlse_core::storage::Segment { epoch: 1, ordinal }, 1))
+            .collect();
+        pool.grant_segments(rw, 0, &segs)
+            .expect("grant rw segments");
+        let q = (1u32, 0u16);
+        pool.take(
+            q,
+            RequestId(1),
+            Request::Resize {
+                arena: u32::from(rw),
+                bytes: 2 * PAGE,
+            },
+        );
+        while pool.next_completion().is_some() {}
+        while pool.next_asked().is_some() {}
+        pool.take(
+            q,
+            RequestId(2),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q,
+            RequestId(3),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            },
+        );
+        if let Some(Output::Allocate(a)) = pool.next_asked() {
+            Machine::take(&mut pool, a.answer(vec![Some(0)]));
+        }
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q,
+            RequestId(4),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k1(),
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        if let Some(Output::Allocate(pub0)) = pool.next_asked() {
+            Machine::take(&mut pool, pub0.answer(vec![None]));
+        }
+        while pool.next_completion().is_some() {}
+        while pool.next_asked().is_some() {}
+
+        // Grow `ro` to 1 page: `Completion::Resized` MUST come out of `Machine::next()`
+        // strictly ahead of the retried `Output::Allocate` upcall!
+        pool.take(
+            q,
+            RequestId(5),
+            Request::Resize {
+                arena: u32::from(ro),
+                bytes: PAGE,
+            },
+        );
+        let mut saw_resized = false;
+        let mut saw_retry = false;
+        while let Some(out) = Machine::next(&mut pool) {
+            match out {
+                Output::Completion {
+                    completion: Completion::Resized { bytes },
+                    ..
+                } if bytes == PAGE => {
+                    saw_resized = true;
+                }
+                Output::Allocate(_) => {
+                    if !saw_resized {
+                        fail(
+                            "ResizeBeforeUpcall",
+                            "Machine::next delivered Output::Allocate before Completion::Resized",
+                        );
+                    }
+                    saw_retry = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_resized && saw_retry,
+            "expected Resized followed by retry Allocate (saw_resized={saw_resized}, saw_retry={saw_retry})"
+        );
+        assert!(pool.check().is_ok());
+    }
+
+    // =========================================================================
+    // 13. `CrossSessionDedupLeak` (`SessionScopedImportDedup`),
+    //     `UnfinishedImportDedup` (`CompletedOnly`), and
+    //     `LeakedImportDedupOnClose` (`NoLeakOnClose`):
+    // =========================================================================
+    {
+        // (a) Failed import MUST NOT populate `imported_sources` (`CompletedOnly`).
+        let mut rig = Rig::new((1_000_000, 1_000_000));
+        rig.open(1, 1, false, 4, 4, None);
+        rig.open(2, 2, false, 4, 4, None);
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+        rig.attach(q1, 1, GroupId(0));
+        rig.placed(q1, 1);
+        assert_eq!(rig.commit(q1, 1, Vec::new()), Some(Completion::Committed));
+        assert_eq!(
+            rig.take(
+                q1,
+                Request::Lend {
+                    owner: OwnerId(1),
+                    lease: 1_000,
+                    after: Vec::new()
+                }
+            ),
+            Some(Completion::Done)
+        );
+
+        rig.attach(q2, 10, GroupId(0));
+        let fail_id = rig.next_id();
+        let comp = rig.take(
+            q2,
+            Request::Import {
+                owner: OwnerId(10),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        assert!(comp.is_none());
+        assert_eq!(rig.pool.next_started(), Some((q2, fail_id)));
+        rig.pool.ended((q2, fail_id), false);
+        rig.settle();
+        let fail_comp = rig.completion(q2, fail_id);
+        if rig.pool.imported_source_count() != 0 || fail_comp != Some(Completion::Failed) {
+            fail(
+                "CompletedOnly",
+                &format!(
+                    "failed import polluted imported_sources (count={}) or returned {fail_comp:?}",
+                    rig.pool.imported_source_count()
+                ),
+            );
+        }
+        assert!(rig.pool.check().is_ok());
+
+        // (b) Successful import into session 2 deduplicates within session 2,
+        //     NEVER pollutes session 2's cache, and NEVER leaks into session 3
+        //     (`SessionScopedImportDedup`).
+        rig.open(3, 3, false, 4, 4, None);
+        let q3 = (3u32, 0u16);
+        let ok_id = rig.next_id();
+        let comp = rig.take(
+            q2,
+            Request::Import {
+                owner: OwnerId(10),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        assert!(comp.is_none());
+        assert_eq!(rig.pool.next_started(), Some((q2, ok_id)));
+        rig.pool.ended((q2, ok_id), true);
+        rig.settle();
+        assert!(matches!(
+            rig.completion(q2, ok_id),
+            Some(Completion::Imported { .. })
+        ));
+        assert_eq!(rig.pool.imported_sources_for(2), 1);
+
+        // Session 3 importing the exact same predecessor source block MUST NOT reuse session 2's entry!
+        rig.attach(q3, 20, GroupId(0));
+        let s3_id = rig.next_id();
+        let s3_comp = rig.take(
+            q3,
+            Request::Import {
+                owner: OwnerId(20),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        if s3_comp.is_some() || rig.pool.next_started() != Some((q3, s3_id)) {
+            fail(
+                "SessionScopedImportDedup",
+                "CrossSessionDedupLeak: session 3 zero-copy reused session 2's imported_sources entry",
+            );
+        }
+        if rig.pool.check().is_err() {
+            fail(
+                "SessionScopedImportDedup",
+                "CrossSessionDedupLeak: pool invariant broken across sessions",
+            );
+        }
+        rig.pool.ended((q3, s3_id), true);
+        rig.settle();
+        let _ = rig.completion(q3, s3_id);
+
+        // (c) Closing session 2 MUST remove all of session 2's `imported_sources` entries
+        //     (`NoLeakOnClose`).
+        rig.pool.close(2);
+        rig.settle();
+        if rig.pool.imported_sources_for(2) != 0 {
+            fail(
+                "NoLeakOnClose",
+                &format!(
+                    "LeakedImportDedupOnClose: session 2 retained {} imported_sources after close",
+                    rig.pool.imported_sources_for(2)
+                ),
+            );
+        }
+        assert!(rig.pool.check().is_ok());
     }
 }

@@ -15,7 +15,7 @@ export TLAPS_THREADS=${TLAPS_THREADS:-8} TLAPS_STRETCH=${TLAPS_STRETCH:-2}
 export Z3_MEMORY_MB=${Z3_MEMORY_MB:-8000} Z3_SECONDS=${Z3_SECONDS:-30}
 modules=(
     ExecProof SeqOpsProof SchedBase SchedStepEnv SchedStepPool SchedStepApply SchedStepChoose
-    SchedStepInstall SchedProof CoreProof ShortageReliefProof DualArenaReliefProof StorePacingProof
+    SchedStepInstall SchedProof CoreProof ShortageReliefProof DualArenaReliefProof StorePacingProof DrainWaveProof
 )
 (($#)) && modules=("$@")
 tlaps_prove "$(cd "$(dirname "$0")/.." && pwd)" --smt-logic ALL -- "${modules[@]}"
