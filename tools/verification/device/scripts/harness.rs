@@ -6,6 +6,7 @@
 
 use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Rule};
 use hlse_core::machine::Machine;
+use hlse_core::replay::violate;
 
 fn drain_outputs(model: &mut DeviceModel) -> Vec<DeviceOutput> {
     let mut out = Vec::new();
@@ -26,12 +27,10 @@ fn expect_refused(
     let outputs = drain_outputs(model);
     match outputs.as_slice() {
         [DeviceOutput::Refused { rule }] if *rule == expected => {}
-        other => {
-            eprintln!(
-                "VIOLATED:{property} ({context}: expected Refused({expected:?}), got {other:?})"
-            );
-            std::process::exit(1);
-        }
+        other => violate(
+            property,
+            format_args!("{context}: expected Refused({expected:?}), got {other:?}"),
+        ),
     }
 }
 

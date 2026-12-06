@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hlse_core::Machine;
 use hlse_core::buffer_pool::{BufferPool, Class, Output};
 use hlse_core::key::Key;
+use hlse_core::replay::violate as fail;
 use hlse_core::storage::{
     Cause, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Region as OpenRegion,
     Request, RequestId, TransportCode, VERSIONS,
@@ -10,11 +11,6 @@ use hlse_core::storage::{
 
 /// The bytes of a KV page: one page a block of the paged KV class.
 const PAGE: u64 = 64;
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
 
 fn k1() -> Key {
     Key([1u8; 32])

@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::scheduler::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
 
 /// A stamp job's index in the model's `stamps` sequence (from 1).
@@ -105,7 +106,7 @@ impl Group {
 
 /// The largest number the model lets rank `r` state ended in state `st`: one below its smallest
 /// batch still running, or its last launched when none runs.
-fn largest_done(st: &JVal, r_name: &str) -> BatchSeq {
+fn largest_done(st: &JsonValue, r_name: &str) -> BatchSeq {
     let running = st.get("running").tla_fn_get(r_name).as_tla_set();
     match running.iter().map(|b| b.get("n").as_u64()).min() {
         Some(n) => n - 1,
@@ -122,7 +123,7 @@ struct Names {
 }
 
 impl Names {
-    fn of(init: &JVal) -> Self {
+    fn of(init: &JsonValue) -> Self {
         let mut ranks: Vec<String> = init.get("at").as_tla_fn().into_iter().map(|(k, _)| k).collect();
         ranks.sort();
         let mut positions: Vec<String> = init.get("owner").as_tla_fn().into_iter().map(|(k, _)| k).collect();
@@ -139,18 +140,18 @@ impl Names {
         self.ranks.iter().position(|r| r == name).unwrap_or_else(|| panic!("unknown rank {name}"))
     }
 
-    fn entry(&self, pair: &JVal) -> (Position, Unit) {
+    fn entry(&self, pair: &JsonValue) -> (Position, Unit) {
         let arr = pair.as_arr();
         (self.position_ids[arr[0].as_str()], self.unit_ids[arr[1].as_str()])
     }
 
-    fn release(&self, q: &JVal) -> (Position, Unit, BatchSeq) {
+    fn release(&self, q: &JsonValue) -> (Position, Unit, BatchSeq) {
         (self.position_ids[q.get("p").as_str()], self.unit_ids[q.get("u").as_str()], q.get("s").as_u64())
     }
 }
 
 /// The group's parties and the driver's bookkeeping agree with the model's state `st`.
-fn assert_matches(g: &Group, st: &JVal, names: &Names, ctx: &str) {
+fn assert_matches(g: &Group, st: &JsonValue, names: &Names, ctx: &str) {
     assert_eq!(g.sequencer.last(), st.get("nbatch").as_u64(), "{ctx}: Sequencer::last vs nbatch");
     assert_eq!(g.word.word(), st.get("word").as_u64(), "{ctx}: Word::word vs word");
     assert_eq!(g.word.reporters(), names.ranks.len(), "{ctx}: Word::reporters");
@@ -211,7 +212,7 @@ fn assert_matches(g: &Group, st: &JVal, names: &Names, ctx: &str) {
 /// The step from `pre` to `post` of a behaviour labelled by its action name, or `Next` for an
 /// action under a quantifier over the state (TLC names those by the definition that holds
 /// them), told apart by what it changed.
-fn classify(act: &str, pre: &JVal, post: &JVal, names: &Names) -> &'static str {
+fn classify(act: &str, pre: &JsonValue, post: &JsonValue, names: &Names) -> &'static str {
     match act {
         "Allocate" => return "Allocate",
         "Release" => return "Release",
@@ -232,172 +233,195 @@ fn classify(act: &str, pre: &JVal, post: &JVal, names: &Names) -> &'static str {
     }
 }
 
+struct ExecutorTraceState {
+    names: Names,
+    group: Group,
+}
+
+#[derive(Default)]
+struct ExecutorReplay {
+    actions_seen: BTreeSet<&'static str>,
+    merged_releases: usize,
+    words_raised: usize,
+    // Ends of a batch while an earlier batch of its rank was still open, and ends at which the
+    // model stated less ended than the rank did.
+    out_of_order: usize,
+    smaller_done: usize,
+}
+
+impl TraceReplay for ExecutorReplay {
+    type State = ExecutorTraceState;
+
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        _trace: &JsonValue,
+        steps: &[JsonValue],
+        _trace_index: usize,
+        init_ctx: &str,
+    ) -> Self::State {
+        let init = steps[0].get("state");
+        let names = Names::of(init);
+        let group = Group::new(names.ranks.len());
+        assert_matches(&group, init, &names, init_ctx);
+        ExecutorTraceState { names, group }
+    }
+
+    fn step(&mut self, state: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let pre = step.prev_state();
+        let post = step.post_state();
+        let names = &state.names;
+        let g = &mut state.group;
+        let act = classify(step.action, pre, post, names);
+        let args = step.args();
+        let ctx = format!(
+            "{} trace#{} step#{} {act}",
+            step.config, step.trace_index, step.step_index
+        );
+        self.actions_seen.insert(act);
+
+        match act {
+            "Allocate" => {
+                let position = names.position_ids[args[0].as_str()];
+                let unit = names.unit_ids[args[1].as_str()];
+                g.jobs.push(Job::Map { position, unit });
+            }
+            "Release" => {
+                let p_name = args[0].as_str();
+                let position = names.position_ids[p_name];
+                let unit = names.unit_ids[pre.get("owner").tla_fn_get(p_name).as_str()];
+                let id = (g.stamps.len() + 1) as StampId;
+                g.jobs.push(Job::Stamp { id, position, unit });
+                g.stamps.insert(id, vec![None; names.ranks.len()]);
+            }
+            "Batch" => {
+                let seq = g.sequencer.hand().unwrap_or_else(|| panic!("{ctx}: the sequencer's numbers are spent"));
+                g.jobs.push(Job::Batch { seq });
+            }
+            "Step" => {
+                let r = names.rank(args[0].as_str());
+                if g.step(r, &ctx).is_some() {
+                    self.merged_releases += 1;
+                }
+            }
+            "Submit" => {
+                // The release `Submit` puts in `pending` carries the stamp the ranks' stamps
+                // merged to.
+                let pre_sent: BTreeSet<u64> = pre.get("sent").as_tla_set().iter().map(JsonValue::as_u64).collect();
+                let id = post
+                    .get("sent")
+                    .as_tla_set()
+                    .iter()
+                    .map(JsonValue::as_u64)
+                    .find(|id| !pre_sent.contains(id))
+                    .unwrap();
+                let pre_pending: BTreeSet<_> = pre.get("pending").as_tla_set().iter().map(|q| names.release(q)).collect();
+                let added: Vec<_> = post
+                    .get("pending")
+                    .as_tla_set()
+                    .iter()
+                    .map(|q| names.release(q))
+                    .filter(|q| !pre_pending.contains(q))
+                    .collect();
+                assert_eq!(added.len(), 1, "{ctx}: Submit adds one release");
+                assert_eq!(g.merged.get(&id), Some(&added[0]), "{ctx}: Submit({id}) vs the merged stamp");
+            }
+            "Take" => {
+                // The pool frees a release only once the word reached its stamp, and no
+                // batch still running on any rank reads its entry.
+                let post_pending: BTreeSet<_> = post.get("pending").as_tla_set().iter().map(|q| names.release(q)).collect();
+                let (p, u, s) = pre
+                    .get("pending")
+                    .as_tla_set()
+                    .iter()
+                    .map(|q| names.release(q))
+                    .find(|q| !post_pending.contains(q))
+                    .unwrap();
+                assert!(g.word.word() >= s, "{ctx}: Take with word {} below stamp {s}", g.word.word());
+                for running in &g.running {
+                    for (seq, reads) in running {
+                        assert!(!reads.contains(&(p, u)), "{ctx}: running batch {seq} still reads freed ({p},{u})");
+                    }
+                }
+            }
+            "DeviceEnd" => {
+                // The rank whose running batches changed ended the one that left; the model's
+                // `done` is one of the numbers it may state, the rank's is the largest.
+                let r_name = names
+                    .ranks
+                    .iter()
+                    .find(|r| pre.get("running").tla_fn_get(r) != post.get("running").tla_fn_get(r))
+                    .unwrap()
+                    .clone();
+                let r = names.rank(&r_name);
+                let post_n: BTreeSet<BatchSeq> = post
+                    .get("running")
+                    .tla_fn_get(&r_name)
+                    .as_tla_set()
+                    .iter()
+                    .map(|b| b.get("n").as_u64())
+                    .collect();
+                let ended: Vec<BatchSeq> = g.running[r].keys().copied().filter(|n| !post_n.contains(n)).collect();
+                assert_eq!(ended.len(), 1, "{ctx}: one batch of rank {r_name} ends");
+                let seq = ended[0];
+                if g.running[r].keys().next() != Some(&seq) {
+                    self.out_of_order += 1;
+                }
+
+                let through = g.ranks[r]
+                    .end(seq)
+                    .unwrap_or_else(|| panic!("{ctx}: rank {r_name} did not count batch {seq} open"));
+                g.running[r].remove(&seq);
+                assert_eq!(through, g.ranks[r].ended(), "{ctx}: Rank::end's number vs Rank::ended");
+                if post.get("done").tla_fn_get(&r_name).as_u64() < through {
+                    self.smaller_done += 1;
+                }
+            }
+            "Report" => {
+                // The rank reports what the model stated ended, at or below the rank's
+                // number (a report that arrives late states less), and the word takes it.
+                let r_name = args[0].as_str();
+                let r = names.rank(r_name);
+                let done = pre.get("done").tla_fn_get(r_name).as_u64();
+                assert!(done <= g.ranks[r].ended(), "{ctx}: report {done} above Rank::ended");
+
+                let (rose, raised) = g.word.report(r, done);
+                assert!(rose, "{ctx}: Report raised no reporter's number");
+                g.reported[r] = done;
+
+                let pre_word = pre.get("word").as_u64();
+                let post_word = post.get("word").as_u64();
+                let expected = (post_word > pre_word).then_some(post_word);
+                assert_eq!(raised, expected, "{ctx}: Word::report's raised word");
+                if raised.is_some() {
+                    self.words_raised += 1;
+                }
+            }
+            other => panic!("{ctx}: unhandled KvExecutor action {other}"),
+        }
+
+        assert_matches(g, post, names, &ctx);
+        StepAction::Continue
+    }
+}
+
 fn main() {
     let path = std::env::args().nth(1).expect("JSON path");
     let raw = std::fs::read_to_string(&path).expect("read JSON");
-    let root = JParser::new(&raw).parse();
-    let cfg_name = root.get("config").as_str();
-    let traces = root.get("traces").as_arr();
-
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<&'static str> = BTreeSet::new();
-    let mut merged_releases = 0usize;
-    let mut words_raised = 0usize;
-    // Ends of a batch while an earlier batch of its rank was still open, and ends at which the
-    // model stated less ended than the rank did.
-    let mut out_of_order = 0usize;
-    let mut smaller_done = 0usize;
-
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
-        let init = steps[0].get("state");
-        let names = Names::of(init);
-        let mut g = Group::new(names.ranks.len());
-        assert_matches(&g, init, &names, &format!("{cfg_name} trace#{ti} Init"));
-
-        for si in 1..steps.len() {
-            let pre = steps[si - 1].get("state");
-            let post = steps[si].get("state");
-            let act = classify(steps[si].get("action").as_str(), pre, post, &names);
-            let args = steps[si].get("args").as_arr();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act);
-            total_steps += 1;
-
-            match act {
-                "Allocate" => {
-                    let position = names.position_ids[args[0].as_str()];
-                    let unit = names.unit_ids[args[1].as_str()];
-                    g.jobs.push(Job::Map { position, unit });
-                }
-                "Release" => {
-                    let p_name = args[0].as_str();
-                    let position = names.position_ids[p_name];
-                    let unit = names.unit_ids[pre.get("owner").tla_fn_get(p_name).as_str()];
-                    let id = (g.stamps.len() + 1) as StampId;
-                    g.jobs.push(Job::Stamp { id, position, unit });
-                    g.stamps.insert(id, vec![None; names.ranks.len()]);
-                }
-                "Batch" => {
-                    let seq = g.sequencer.hand().unwrap_or_else(|| panic!("{ctx}: the sequencer's numbers are spent"));
-                    g.jobs.push(Job::Batch { seq });
-                }
-                "Step" => {
-                    let r = names.rank(args[0].as_str());
-                    if g.step(r, &ctx).is_some() {
-                        merged_releases += 1;
-                    }
-                }
-                "Submit" => {
-                    // The release `Submit` puts in `pending` carries the stamp the ranks' stamps
-                    // merged to.
-                    let pre_sent: BTreeSet<u64> = pre.get("sent").as_tla_set().iter().map(JVal::as_u64).collect();
-                    let id = post
-                        .get("sent")
-                        .as_tla_set()
-                        .iter()
-                        .map(JVal::as_u64)
-                        .find(|id| !pre_sent.contains(id))
-                        .unwrap();
-                    let pre_pending: BTreeSet<_> = pre.get("pending").as_tla_set().iter().map(|q| names.release(q)).collect();
-                    let added: Vec<_> = post
-                        .get("pending")
-                        .as_tla_set()
-                        .iter()
-                        .map(|q| names.release(q))
-                        .filter(|q| !pre_pending.contains(q))
-                        .collect();
-                    assert_eq!(added.len(), 1, "{ctx}: Submit adds one release");
-                    assert_eq!(g.merged.get(&id), Some(&added[0]), "{ctx}: Submit({id}) vs the merged stamp");
-                }
-                "Take" => {
-                    // The pool frees a release only once the word reached its stamp, and no
-                    // batch still running on any rank reads its entry.
-                    let post_pending: BTreeSet<_> = post.get("pending").as_tla_set().iter().map(|q| names.release(q)).collect();
-                    let (p, u, s) = pre
-                        .get("pending")
-                        .as_tla_set()
-                        .iter()
-                        .map(|q| names.release(q))
-                        .find(|q| !post_pending.contains(q))
-                        .unwrap();
-                    assert!(g.word.word() >= s, "{ctx}: Take with word {} below stamp {s}", g.word.word());
-                    for running in &g.running {
-                        for (seq, reads) in running {
-                            assert!(!reads.contains(&(p, u)), "{ctx}: running batch {seq} still reads freed ({p},{u})");
-                        }
-                    }
-                }
-                "DeviceEnd" => {
-                    // The rank whose running batches changed ended the one that left; the model's
-                    // `done` is one of the numbers it may state, the rank's is the largest.
-                    let r_name = names
-                        .ranks
-                        .iter()
-                        .find(|r| pre.get("running").tla_fn_get(r) != post.get("running").tla_fn_get(r))
-                        .unwrap()
-                        .clone();
-                    let r = names.rank(&r_name);
-                    let post_n: BTreeSet<BatchSeq> = post
-                        .get("running")
-                        .tla_fn_get(&r_name)
-                        .as_tla_set()
-                        .iter()
-                        .map(|b| b.get("n").as_u64())
-                        .collect();
-                    let ended: Vec<BatchSeq> = g.running[r].keys().copied().filter(|n| !post_n.contains(n)).collect();
-                    assert_eq!(ended.len(), 1, "{ctx}: one batch of rank {r_name} ends");
-                    let seq = ended[0];
-                    if g.running[r].keys().next() != Some(&seq) {
-                        out_of_order += 1;
-                    }
-
-                    let through = g.ranks[r]
-                        .end(seq)
-                        .unwrap_or_else(|| panic!("{ctx}: rank {r_name} did not count batch {seq} open"));
-                    g.running[r].remove(&seq);
-                    assert_eq!(through, g.ranks[r].ended(), "{ctx}: Rank::end's number vs Rank::ended");
-                    if post.get("done").tla_fn_get(&r_name).as_u64() < through {
-                        smaller_done += 1;
-                    }
-                }
-                "Report" => {
-                    // The rank reports what the model stated ended, at or below the rank's
-                    // number (a report that arrives late states less), and the word takes it.
-                    let r_name = args[0].as_str();
-                    let r = names.rank(r_name);
-                    let done = pre.get("done").tla_fn_get(r_name).as_u64();
-                    assert!(done <= g.ranks[r].ended(), "{ctx}: report {done} above Rank::ended");
-
-                    let (rose, raised) = g.word.report(r, done);
-                    assert!(rose, "{ctx}: Report raised no reporter's number");
-                    g.reported[r] = done;
-
-                    let pre_word = pre.get("word").as_u64();
-                    let post_word = post.get("word").as_u64();
-                    let expected = (post_word > pre_word).then_some(post_word);
-                    assert_eq!(raised, expected, "{ctx}: Word::report's raised word");
-                    if raised.is_some() {
-                        words_raised += 1;
-                    }
-                }
-                other => panic!("{ctx}: unhandled KvExecutor action {other}"),
-            }
-
-            assert_matches(&g, post, &names, &ctx);
-        }
-    }
-
+    let mut driver = ReplayDriver::new(ExecutorReplay::default());
+    let report = driver.run_str(&raw).expect("parse JSON");
+    let stats = driver.into_inner();
     println!(
-        "ok    tlc->rust executor {cfg_name}: {} traces, {} steps, {} merged stamps, {} words raised, \
+        "ok    tlc->rust executor {}: {} traces, {} steps, {} merged stamps, {} words raised, \
          {} out-of-order ends, {} ends with a smaller done, {} actions ({}), 0 mismatches",
-        traces.len(),
-        total_steps,
-        merged_releases,
-        words_raised,
-        out_of_order,
-        smaller_done,
-        actions_seen.len(),
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
+        report.config,
+        report.traces,
+        report.steps,
+        stats.merged_releases,
+        stats.words_raised,
+        stats.out_of_order,
+        stats.smaller_done,
+        stats.actions_seen.len(),
+        stats.actions_seen.into_iter().collect::<Vec<_>>().join(",")
     );
 }

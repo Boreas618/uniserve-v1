@@ -1,5 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use hlse_core::machine::{Machine, drain};
+use hlse_core::replay::{
+    JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep, numbered_ids,
+};
 use hlse_core::requests::{Input, Output, RankId, RecordState, Requests, Stop, Token};
 
 /// The model's symbols (requests, ranks, tokens, seeds) and the ids the machine knows them by.
@@ -11,12 +14,12 @@ struct Ids {
 }
 
 impl Ids {
-    fn tokens(&self, v: &JVal) -> Vec<Token> {
+    fn tokens(&self, v: &JsonValue) -> Vec<Token> {
         v.as_arr().iter().map(|t| self.toks[t.as_str()]).collect()
     }
 
     /// The machine's `Stop` for a `StopRecs` record; its end-of-sequence tokens in id order.
-    fn stop(&self, v: &JVal) -> Stop {
+    fn stop(&self, v: &JsonValue) -> Stop {
         let mut eos: Vec<Token> = v.get("eos").as_tla_set().iter().map(|t| self.toks[t.as_str()]).collect();
         eos.sort();
         Stop {
@@ -27,25 +30,14 @@ impl Ids {
         }
     }
 
-    fn ranks(&self, v: &JVal) -> Vec<RankId> {
+    fn ranks(&self, v: &JsonValue) -> Vec<RankId> {
         let mut out: Vec<RankId> = v.as_tla_set().iter().map(|r| self.ranks[r.as_str()]).collect();
         out.sort();
         out
     }
 }
 
-fn numbered<T: TryFrom<usize>>(names: &BTreeSet<String>, first: usize) -> BTreeMap<String, T>
-where
-    T::Error: std::fmt::Debug,
-{
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.clone(), T::try_from(i + first).unwrap()))
-        .collect()
-}
-
-fn assert_state_matches_tla(m: &Requests, st: &JVal, ids: &Ids, ctx: &str) {
+fn assert_state_matches_tla(m: &Requests, st: &JsonValue, ids: &Ids, ctx: &str) {
     m.check().unwrap_or_else(|e| panic!("{ctx}: Requests::check failed: {e}"));
 
     for (q_str, &q_id) in &ids.reqs {
@@ -91,42 +83,34 @@ fn assert_state_matches_tla(m: &Requests, st: &JVal, ids: &Ids, ctx: &str) {
     }
 }
 
-fn main() {
-    let path = std::env::args().nth(1).expect("JSON path");
-    let raw = std::fs::read_to_string(&path).expect("read JSON");
-    let root = JParser::new(&raw).parse();
-    let cfg_name = root.get("config").as_str();
-    let traces = root.get("traces").as_arr();
-    let constants = root.get("constants");
+struct RequestsReplay {
+    ids: Ids,
+    max_in_flight: usize,
+}
 
-    // The configuration's constants name every rank, token, seed and request.
-    let set = |name: &str| -> BTreeSet<String> {
-        constants.get(name).as_tla_set().iter().map(|v| v.as_str().to_owned()).collect()
-    };
-    let ids = Ids {
-        reqs: numbered(&set("MCRequests"), 1),
-        ranks: numbered(&set("MCRanks"), 0),
-        toks: numbered(&set("MCTokens"), 1),
-        seeds: numbered(&set("MCSeeds"), 1),
-    };
-    let max_in_flight = constants.get("MCMaxInFlight").as_usize();
+impl TraceReplay for RequestsReplay {
+    type State = Requests;
 
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        _trace: &JsonValue,
+        steps: &[JsonValue],
+        _trace_index: usize,
+        init_ctx: &str,
+    ) -> Self::State {
+        let m = Requests::new(self.ids.ranks.values().copied(), self.max_in_flight);
+        assert_state_matches_tla(&m, steps[0].get("state"), &self.ids, init_ctx);
+        m
+    }
 
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
-        let mut m = Requests::new(ids.ranks.values().copied(), max_in_flight);
-        assert_state_matches_tla(&m, steps[0].get("state"), &ids, &format!("{cfg_name} trace#{ti} Init"));
-
-        for si in 1..steps.len() {
-            let pre_st = steps[si - 1].get("state");
-            let post_st = steps[si].get("state");
-            let act = steps[si].get("action").as_str();
-            let args = steps[si].get("args").as_arr();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
+    fn step(&mut self, m: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let pre_st = step.prev_state();
+        let post_st = step.post_state();
+        let act = step.action;
+        let args = step.args();
+        let ctx = step.context();
+        let ids = &self.ids;
 
             let q_str = args.first().map(|a| a.as_str().to_owned()).unwrap_or_default();
             let q = ids.reqs.get(&q_str).copied().unwrap_or(0);
@@ -215,17 +199,25 @@ fn main() {
                 other => panic!("{ctx}: unhandled Requests action {other:?}"),
             };
 
-            let got_out = drain(&mut m);
+            let got_out = drain(m);
             assert_eq!(got_out, expected_out, "{ctx}: item-for-item Output mismatch");
-            assert_state_matches_tla(&m, post_st, &ids, &ctx);
-        }
+            assert_state_matches_tla(m, post_st, ids, &ctx);
+            StepAction::Continue
     }
+}
 
-    println!(
-        "ok    tlc->rust requests {cfg_name}: {} traces, {} steps, {} actions ({}), 0 mismatches",
-        traces.len(),
-        total_steps,
-        actions_seen.len(),
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
-    );
+fn main() {
+    let path = std::env::args().nth(1).expect("JSON path");
+    let raw = std::fs::read_to_string(&path).expect("read JSON");
+    let root = JsonValue::parse(&raw).expect("parse JSON");
+    let constants = root.get("constants");
+    let ids = Ids {
+        reqs: numbered_ids(constants.get("MCRequests").tla_str_set(), 1),
+        ranks: numbered_ids(constants.get("MCRanks").tla_str_set(), 0),
+        toks: numbered_ids(constants.get("MCTokens").tla_str_set(), 1),
+        seeds: numbered_ids(constants.get("MCSeeds").tla_str_set(), 1),
+    };
+    let max_in_flight = constants.get("MCMaxInFlight").as_usize();
+    let report = ReplayDriver::new(RequestsReplay { ids, max_in_flight }).run(&root);
+    println!("{}", report.summary_line("requests"));
 }

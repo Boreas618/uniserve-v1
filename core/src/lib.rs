@@ -33,6 +33,8 @@ pub mod ledger;
 pub mod machine;
 pub mod regions;
 pub mod registry;
+#[cfg(any(test, feature = "verification"))]
+pub mod replay;
 pub mod requests;
 pub mod scheduler;
 pub mod serving;

@@ -652,7 +652,7 @@ def run_case(
 
                 if core_muts:
                     src_dir = tmp_path / "src"
-                    shared_hazards.copy_core_subset(("updater",), src_dir)
+                    shared_hazards.copy_core_subset(("updater",), src_dir, harness_code)
                     for mut in core_muts:
                         rel = mut.target[len("core:") :]
                         target_file = src_dir / rel
@@ -663,7 +663,9 @@ def run_case(
                             )
                         target_file.write_text(cur.replace(mut.old, mut.new, mut.count))
                     core_rlib = tmp_path / "libhlse_core.rlib"
-                    res_lib = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
+                    res_lib = shared_hazards.compile_core_rlib(
+                        src_dir, core_rlib, deps_tuple, verification=True
+                    )
                     if res_lib.returncode != 0:
                         return (
                             False,
@@ -736,9 +738,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rust-haz-conv-base-") as base_tmp:
         base_path = Path(base_tmp)
         base_src = base_path / "src"
-        shared_hazards.copy_core_subset(("updater",), base_src)
+        shared_hazards.copy_core_subset(("updater",), base_src, CONVERGENCE_HARNESS_RS)
         base_rlib = base_path / "libhlse_core.rlib"
-        res_base_lib = shared_hazards.compile_core_rlib(base_src, base_rlib, deps_tuple)
+        res_base_lib = shared_hazards.compile_core_rlib(
+            base_src, base_rlib, deps_tuple, verification=True
+        )
         if res_base_lib.returncode != 0:
             print(
                 f"FAIL  rust-baseline convergence: core compile failed:\n{res_base_lib.stderr[-1500:]}",

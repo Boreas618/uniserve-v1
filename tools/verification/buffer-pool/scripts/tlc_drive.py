@@ -47,7 +47,6 @@ PROOF_DIR = HERE.parent / "proof"
 
 sys.path.insert(0, str(VERIF_ROOT))
 import rust_hazards as shared_hazards  # noqa: E402
-import tlc_drive as shared_drive  # noqa: E402
 import tlc_sim  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -541,9 +540,7 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
 # Rust replay driver (`hlse_core::buffer_pool::BufferPool`)
 # ---------------------------------------------------------------------------
 
-BUFFER_POOL_DRIVER_RS = (
-    shared_drive.RUST_JSON_PARSER + "\n" + (HERE / "driver.rs").read_text()
-)
+BUFFER_POOL_DRIVER_RS = (HERE / "driver.rs").read_text()
 
 
 def compile_driver(

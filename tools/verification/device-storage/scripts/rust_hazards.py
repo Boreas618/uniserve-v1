@@ -443,7 +443,9 @@ def compile_harness(
 ) -> tuple[Path | None, str]:
     """Compile the machine in `src_dir` and the harness against it."""
     core_rlib = tmp_path / "libhlse_core.rlib"
-    res = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
+    res = shared_hazards.compile_core_rlib(
+        src_dir, core_rlib, deps_tuple, verification=True
+    )
     if res.returncode != 0:
         return None, f"core compile failed:\n{res.stderr[-1500:]}"
     harness_rs = tmp_path / "harness.rs"

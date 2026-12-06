@@ -424,7 +424,7 @@ fn main() {
     let json_path = std::env::args().nth(2).expect("the behaviours' JSON");
     let out_path = std::env::args().nth(3).expect("the transitions' file or the state directory");
     let raw = fs::read_to_string(&json_path).expect("the behaviours are read");
-    let root = JParser::new(&raw).parse();
+    let root = JsonValue::parse(&raw).expect("valid behaviours JSON");
     match mode.as_str() {
         "convergence" => run_convergence(&root, Path::new(&out_path)),
         "revisions" => run_revisions_replay(&root, Path::new(&out_path)),
@@ -436,12 +436,7 @@ fn main() {
 
 def driver_source() -> str:
     revisions = (HERE / "revisions.rs").read_text()
-    return (
-        shared_drive.RUST_JSON_PARSER
-        + (HERE / "replay.rs").read_text()
-        + revisions
-        + DRIVER_MAIN_RS
-    )
+    return (HERE / "replay.rs").read_text() + revisions + DRIVER_MAIN_RS
 
 
 def compile_driver(

@@ -28,9 +28,7 @@ sys.path = [str(VERIF_DIR)] + [
 import rust_hazards as shared_rust_hazards  # noqa: E402
 import tlc_drive as shared_tlc_drive  # noqa: E402
 
-CONNECTIONS_DRIVER_RS = (
-    shared_tlc_drive.RUST_JSON_PARSER + (HERE / "driver.rs").read_text()
-)
+CONNECTIONS_DRIVER_RS = (HERE / "driver.rs").read_text()
 
 CONNECTIONS_REPLAY = shared_tlc_drive.ReplaySpec(
     name="connections",

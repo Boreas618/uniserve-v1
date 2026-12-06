@@ -1,9 +1,5 @@
+use hlse_core::replay::violate as fail;
 use hlse_core::scheduler::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
 
 /// The properties of `properties/SchedulerCore.tla` of every event of `run`, in the order they
 /// are listed there, and the core's half of S1 `Reads`.

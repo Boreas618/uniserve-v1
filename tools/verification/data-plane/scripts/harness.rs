@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hlse_core::buffer_pool::{BufferPool, Output};
 use hlse_core::key::{Key, page_key, page_root, page_seed, page_seed_with_writer};
 use hlse_core::machine::Machine;
+use hlse_core::replay::violate;
 use hlse_core::storage::{
     Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region as OpenRegion,
     Request, RequestId, VERSIONS,
@@ -18,11 +19,6 @@ use hlse_core::storage::{
 const PAGE: u64 = 64;
 const CLIENT: u32 = 1;
 const QUEUE: (u32, u16) = (CLIENT, 0);
-
-fn violate(prop: &str, detail: &str) -> ! {
-    eprintln!("VIOLATED:{prop} ({detail})");
-    std::process::exit(1);
-}
 
 /// D1 / K1: distinct seeds, isolation keys, and writing-code digests must yield
 /// distinct content keys so pages from incompatible epochs/tenants/kernels never

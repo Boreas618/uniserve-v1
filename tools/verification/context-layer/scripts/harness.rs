@@ -5,6 +5,7 @@ use hlse_core::contexts::{
 };
 use hlse_core::key::{Digest, Key, page_key};
 use hlse_core::machine::{Machine, drain};
+use hlse_core::replay::report_violation;
 
 const A: Token = 1;
 const B: Token = 2;
@@ -679,7 +680,7 @@ fn main() {
             println!("ok    workload {name}: {} inputs, every property holds", run.step);
         }
         for prop in &run.order {
-            println!("VIOLATED:{prop}: {}", run.seen[prop]);
+            report_violation(prop, &run.seen[prop]);
             violated = true;
         }
     }
