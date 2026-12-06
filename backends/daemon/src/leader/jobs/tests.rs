@@ -11,7 +11,7 @@ use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, Request
 
 use super::{Jobs, drive, unix_now};
 use crate::engine::hold::{HoldTarget, RequestHold};
-use crate::leader::migration::Migrator;
+use crate::leader::wal::Migrator;
 use crate::test_support::{ScriptedEngine, scripted_client, video_jobs};
 
 /// What a video request's lowering states of its output.

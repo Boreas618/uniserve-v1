@@ -59,7 +59,7 @@ async fn a_lost_engine_fails_later_requests() {
 }
 
 /// Reads `stream` to its end: whether it finished at the end of its sequence.
-async fn finishes(stream: &mut crate::leader::migration::RequestEvents) -> bool {
+async fn finishes(stream: &mut crate::leader::wal::RequestEvents) -> bool {
     let mut finished = false;
     while let Some(event) = stream.recv().await {
         if let Event::Finished { reason, .. } = event {
@@ -155,7 +155,7 @@ async fn lose(client: &Arc<crate::engine::client::EngineClient>) {
 }
 
 /// The token ids of `stream`'s events up to its terminal one, which it returns.
-async fn read_to_end(stream: &mut crate::leader::migration::RequestEvents) -> (Vec<u32>, Event) {
+async fn read_to_end(stream: &mut crate::leader::wal::RequestEvents) -> (Vec<u32>, Event) {
     let mut tokens = Vec::new();
     loop {
         match stream.recv().await {

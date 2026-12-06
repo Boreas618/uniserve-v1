@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use proto::request::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::leader::migration::{Continuity, RequestEvents, Step};
+use crate::leader::wal::{Continuity, RequestEvents, Step};
 use crate::observation::record;
 
 /// The engine streams of one response, in choice order.
@@ -207,7 +207,7 @@ mod tests {
 
     use super::*;
     use crate::engine::hold::{HoldTarget, RequestHold};
-    use crate::leader::migration::Migrator;
+    use crate::leader::wal::Migrator;
     use crate::test_support::{Arrival, scripted_client};
 
     /// A request that generates `tokens` tokens.

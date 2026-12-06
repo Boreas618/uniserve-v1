@@ -12,10 +12,9 @@ use proto::request::Request;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use super::migration::{Router, Target};
 use super::replay_buffer::ReplayBuffer;
 use super::replica::{Adapter, AdapterSelection, Replica, Slot};
-use super::wal::WriteAheadLog;
+use super::wal::{Router, Target, Wal};
 use crate::config::Config;
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, EngineState, SubmitError};
 use crate::engine::hold::HoldChanges;
@@ -158,7 +157,7 @@ pub(crate) struct Replicas {
     /// they replace ([`Split`]).
     split: std::sync::Mutex<Option<Split>>,
     /// Pure host-RAM write-ahead log shared across all replicas of this leader.
-    wal: Arc<WriteAheadLog>,
+    wal: Arc<Wal>,
     /// Pure host-RAM real-batch replay buffer shared across all replicas of this leader.
     replay_buffer: Arc<ReplayBuffer>,
 }
@@ -208,7 +207,7 @@ impl Replicas {
         recorder: Recorder,
         updates: &Arc<crate::updates::Updater>,
         epochs: Arc<Epochs>,
-        wal: Arc<WriteAheadLog>,
+        wal: Arc<Wal>,
         replay_buffer: Arc<ReplayBuffer>,
     ) -> Arc<Self> {
         let adapters = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
@@ -468,7 +467,7 @@ impl Replicas {
     /// Routes a request to the `(prefill, decode)` schedulers its route names, the
     /// `(replica, scheduler)` coordinates the deployment's `Schedule::pick` chose for it, and
     /// returns the replica that computes it first with where it goes. A new request and the
-    /// continuation a loss or a handoff moves are routed alike ([`super::migration`]).
+    /// continuation a loss or a handoff moves are routed alike ([`super::wal`]).
     ///
     /// The leader makes no routing decision of its own: a route that names no serving scheduler
     /// (the schedule placed the request nowhere, or the scheduler it named stopped serving) is

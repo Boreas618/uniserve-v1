@@ -1,0 +1,1234 @@
+use std::time::Duration;
+
+use proto::request::{PositionLogprobs, SamplingParams, TokenLogprob};
+
+use super::*;
+use crate::engine::client::EngineClient;
+use crate::engine::hold::HoldTarget;
+use crate::test_support::{Arrival, scripted_client};
+
+/// A text request of a four-token prompt that generates `max_tokens` tokens.
+fn request(max_tokens: usize) -> GenerationRequest {
+    GenerationRequest {
+        trace: 0,
+        request_id: Default::default(),
+        prompt_token_ids: vec![1, 2, 3, 4],
+        multimodal_inputs: Default::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: max_tokens,
+        priority: 0,
+        cache: Default::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+    }
+}
+
+/// The migratable end an engine states for `cause`, storing `steps` trajectory steps laid out as
+/// `layout`.
+fn migratable(cause: MigrationCause, steps: u32, layout: &[u8]) -> Event {
+    Event::Migratable {
+        cause,
+        denoised_steps: steps,
+        stored_layout: layout.to_vec(),
+        lend: None,
+    }
+}
+
+/// A finish of `completion_tokens` tokens.
+fn finished(completion_tokens: usize) -> Event {
+    Event::Finished {
+        reason: proto::request::FinishReason::MaxTokens,
+        stop_reason: None,
+        prompt_tokens: 4,
+        completion_tokens,
+    }
+}
+
+/// An engine of epoch `epoch` that ends every request it is given as migratable for `cause`,
+/// storing nothing.
+fn migrating(epoch: u64, cause: MigrationCause) -> Arc<EngineClient> {
+    Arc::new(scripted_client(epoch, move |_| vec![migratable(cause, 0, &[])]).0)
+}
+
+/// A scripted client that generates remaining tokens up to `max_und_tokens` and finishes.
+fn client() -> Arc<EngineClient> {
+    Arc::new(
+        scripted_client(2, |arrival| match arrival {
+            Arrival::Submitted(Request::Generation(req)) => {
+                let already = req.generated_token_ids.len();
+                let remaining = req.max_und_tokens.saturating_sub(already);
+                let mut out = Vec::with_capacity(remaining + 2);
+                out.push(scheduling());
+                for i in 0..remaining {
+                    out.push(Event::TextToken {
+                        id: u32::from(b'a') + ((already + i) as u32 % 26),
+                        logprob: None,
+                    });
+                }
+                out.push(finished(req.max_und_tokens));
+                out
+            }
+            _ => Vec::new(),
+        })
+        .0,
+    )
+}
+
+/// A deployment of one replica whose engine `client` is, and that replica's hold, whose target
+/// a test changes as the replica's engine is lost and replaced.
+fn deployment(client: Arc<EngineClient>) -> (crate::leader::Leader, Arc<RequestHold>) {
+    let leader = crate::test_support::leader_over("sim-model".into(), vec![client]);
+    let hold = Arc::clone(&leader.replicas()[0].hold);
+    (leader, hold)
+}
+
+/// The scores an engine sends for the prompt positions `positions` (indices into `prompt`),
+/// each led by the token it scores.
+fn scores(prompt: &[u32], positions: std::ops::Range<usize>) -> Event {
+    let scored = prompt[positions].iter().map(|&token_id| PositionLogprobs {
+        entries: vec![TokenLogprob {
+            token_id,
+            logprob: -1.0,
+            rank: 1,
+        }],
+    });
+    Event::PromptLogprobs {
+        positions: scored.collect(),
+    }
+}
+
+/// The scheduling of a request that found nothing cached.
+fn scheduling() -> Event {
+    Event::Scheduled {
+        queued_at: 1.0,
+        scheduled_at: 2.0,
+        cached_tokens: 0,
+    }
+}
+
+/// The token request the scripted engine `engine` was submitted.
+fn submitted(engine: &crate::test_support::ScriptedEngine) -> Box<GenerationRequest> {
+    match engine.submitted.try_recv() {
+        Ok(Request::Generation(request)) => request,
+        other => panic!("the engine took no token request: {other:?}"),
+    }
+}
+
+/// The lend a prefill replica's engine states at a handoff.
+fn lend() -> Lend {
+    Lend {
+        endpoint: Some("10.0.0.2:7000".to_owned()),
+        session: 3,
+        owner: 9,
+        tokens: 4,
+        stored: 0,
+        root: None,
+    }
+}
+
+/// The events the next image of a daemon exec goes on with: `events` handed over as a
+/// response's choice crosses the exec, encoded and decoded as the handoff carries it
+/// (`node::choices::ChoiceHandoff`), and taken over on `leader`'s replica `replica`.
+fn across_exec(
+    leader: &crate::leader::Leader,
+    replica: usize,
+    events: &mut RequestEvents,
+) -> RequestEvents {
+    use crate::node::choices::ChoiceHandoff;
+
+    let handed = events.hand_over().expect("an open request is handed over");
+    let handoff = ChoiceHandoff {
+        replica,
+        engine_request: handed.engine_request.map_or(0, |id| id.0),
+        consumed: handed.consumed,
+        record: handed.record,
+        ended: false,
+        continuity: handed.continuity,
+    };
+    let encoded = service::msgpack::encode(&handoff).unwrap();
+    let handoff: ChoiceHandoff = service::msgpack::decode_lenient(&encoded).unwrap();
+    let record = handoff
+        .record
+        .as_deref()
+        .map(|bytes| Request::from_wire(prost::Message::decode(bytes).unwrap()).unwrap());
+    leader
+        .take_over(
+            handoff.replica,
+            RequestId(handoff.engine_request),
+            handoff.consumed,
+            record,
+            &handoff.continuity,
+        )
+        .unwrap()
+}
+
+/// The tokens `events` delivers until its terminal event, which it returns, reading each step
+/// as a response does (`node::responses`): its first event, then the rest of its unit. Fails
+/// when the request ends without a terminal event or delivers nothing for five seconds.
+async fn read_to_end(events: &mut RequestEvents, tokens: &mut Vec<u32>) -> Event {
+    let mut take = |event: Event| match event {
+        Event::TextToken { id, .. } => {
+            tokens.push(id);
+            None
+        }
+        event if event.is_terminal() => Some(event),
+        _ => None,
+    };
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the request goes on")
+            .expect("the request ends with a terminal event");
+        if let Some(end) = take(event) {
+            return end;
+        }
+        while let Some(event) = events.same_step() {
+            if let Some(end) = take(event) {
+                return end;
+            }
+        }
+    }
+}
+
+#[test]
+fn wal_tracks_committed_blocks_checkpoints_and_sub_block_tail() {
+    let wal = Wal::new();
+    let req = RequestId(1);
+    let prompt: Vec<u32> = (0..130).collect();
+    wal.open_request(req, prompt, Vec::new(), 64, 64);
+
+    // Cached 128 prompt tokens -> 2 full committed blocks + checkpoint at 128 + 2-token tail.
+    wal.record_scheduled(req, 128);
+    let cursor = wal.cursor(req).unwrap();
+    assert_eq!(cursor.committed_len, 128);
+    assert_eq!(cursor.committed_blocks().count(), 2);
+    assert_eq!(
+        cursor.latest_checkpoint(),
+        Some(CheckpointRef {
+            column: 2,
+            token_len: 128,
+        })
+    );
+    assert_eq!(wal.uncommitted_tail(req).unwrap(), vec![128, 129]);
+    assert_eq!(cursor.emitted_cursor, 0);
+
+    // Generate 3 tokens outside a trial -> still inside block 2 (tokens 128..133).
+    for tok in [500, 501, 502] {
+        wal.record_token(req, tok, true);
+    }
+    let cursor = wal.cursor(req).unwrap();
+    assert_eq!(cursor.emitted_cursor, 3);
+    assert_eq!(cursor.committed_blocks().count(), 2);
+    assert_eq!(
+        wal.uncommitted_tail(req).unwrap(),
+        vec![128, 129, 500, 501, 502]
+    );
+}
+
+#[test]
+fn soft_fault_terminates_emitted_trial_stream_and_restores_clean_stream() {
+    let wal = Wal::new();
+    let emitted_req = RequestId(10);
+    let clean_req = RequestId(20);
+
+    wal.open_request(emitted_req, (0..70).collect(), Vec::new(), 64, 64);
+    wal.record_scheduled(emitted_req, 64);
+    wal.record_token(emitted_req, 1001, true);
+
+    wal.open_request(clean_req, (0..70).collect(), Vec::new(), 64, 64);
+    wal.record_scheduled(clean_req, 64);
+    wal.record_token(clean_req, 2001, true);
+
+    // Enter trial generation 7: trial blocks stay uncommitted.
+    wal.enter_trial(7);
+    // emitted_req emits a trial-tainted token past emitted_cursor!
+    wal.record_token(emitted_req, 9999, true);
+    // clean_req generates a trial token that has NOT crossed emitted_cursor yet.
+    wal.record_token(clean_req, 8888, false);
+
+    // Trial blocks must NOT have advanced committed_len.
+    assert_eq!(wal.cursor(emitted_req).unwrap().committed_len, 64);
+    assert_eq!(wal.cursor(clean_req).unwrap().committed_len, 64);
+
+    let plan = wal.plan_soft_fault_recovery("NaN detected in trial generation");
+    assert_eq!(plan.rolled_back_trial, Some(7));
+    assert_eq!(plan.terminated_count(), 1);
+    assert_eq!(plan.restored_count(), 1);
+
+    // emitted_req MUST be terminated cleanly instead of stitching contradictory text.
+    assert!(matches!(
+        &plan.actions[0],
+        RecoveryAction::TerminateStream {
+            request_id,
+            emitted_cursor: 2,
+            trial_start_emitted: 1,
+            ..
+        } if *request_id == emitted_req
+    ));
+    assert!(wal.termination_reason(emitted_req).is_some());
+
+    // clean_req restores from ImmutableArena block 0 + checkpoint at 64 + recomputes only
+    // its clean uncommitted tail [64..70, 2001] (excluding unemitted trial token 8888).
+    assert!(matches!(
+        &plan.actions[1],
+        RecoveryAction::RestoreAndRecomputeTail {
+            request_id,
+            committed_len: 64,
+            latest_checkpoint: Some(CheckpointRef { column: 1, token_len: 64 }),
+            recompute_tail_tokens,
+            ..
+        } if *request_id == clean_req && recompute_tail_tokens == &vec![64, 65, 66, 67, 68, 69, 2001]
+    ));
+    assert!(wal.termination_reason(clean_req).is_none());
+}
+
+#[test]
+fn trial_commit_promotes_accumulated_full_blocks_to_committed() {
+    let wal = Wal::new();
+    let req = RequestId(3);
+    wal.open_request(req, (0..64).collect(), Vec::new(), 64, 64);
+    wal.record_scheduled(req, 64);
+    wal.enter_trial(2);
+    // Generate 65 tokens during trial (crossing block boundary at 128).
+    for tok in 0..65 {
+        wal.record_token(req, 1000 + tok, true);
+    }
+    // Still uncommitted before commit_trial.
+    assert_eq!(wal.cursor(req).unwrap().committed_len, 64);
+    assert_eq!(wal.cursor(req).unwrap().committed_blocks().count(), 1);
+
+    wal.commit_trial(2);
+    let cursor = wal.cursor(req).unwrap();
+    assert_eq!(cursor.committed_len, 128);
+    assert_eq!(cursor.committed_blocks().count(), 2);
+    assert_eq!(
+        cursor.latest_checkpoint(),
+        Some(CheckpointRef {
+            column: 2,
+            token_len: 128,
+        })
+    );
+    assert!(!cursor.trial_tainted);
+}
+
+#[test]
+fn hard_gpu_fault_terminates_all_streams_and_requests_zero_copy_reimport() {
+    let wal = Wal::new();
+    wal.open_request(RequestId(1), vec![1, 2, 3], Vec::new(), 64, 64);
+    wal.open_request(RequestId(2), vec![4, 5, 6], Vec::new(), 64, 64);
+
+    assert!(is_hard_gpu_fault(
+        "the engine failed: CUDA_ERROR_ILLEGAL_ADDRESS on device 0"
+    ));
+    assert!(is_hard_gpu_fault(
+        "an illegal memory access was encountered"
+    ));
+    assert!(!is_hard_gpu_fault("request cancelled by client"));
+
+    let plan = wal.plan_hard_fault_recovery("CUDA_ERROR_ILLEGAL_ADDRESS");
+    assert!(plan.reimport_immutable_from_storage_server);
+    assert_eq!(plan.terminated_requests, vec![RequestId(1), RequestId(2)]);
+    assert!(wal.termination_reason(RequestId(1)).is_some());
+    assert!(wal.termination_reason(RequestId(2)).is_some());
+}
+
+#[tokio::test]
+async fn a_drained_engines_request_continues_on_the_next_engine() {
+    let hold = Arc::new(RequestHold::new());
+    let (first, _) = scripted_client(1, |_| {
+        let mut out = vec![scheduling()];
+        for i in 0..5u32 {
+            out.push(Event::TextToken {
+                id: u32::from(b'a') + i,
+                logprob: None,
+            });
+        }
+        out.push(migratable(MigrationCause::Drain, 0, &[]));
+        out
+    });
+    let first = Arc::new(first);
+    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(request(200))), None, None)
+        .await
+        .unwrap();
+
+    let (mut tokens, mut scheduled) = (0, 0);
+    while tokens < 5 {
+        match events.recv().await {
+            Some(Event::TextToken { .. }) => tokens += 1,
+            Some(Event::Scheduled { .. }) => scheduled += 1,
+            Some(_) => {}
+            None => panic!("the request ended before its engine drained"),
+        }
+    }
+    hold.set_target(HoldTarget::Engine(client()));
+
+    let finished = loop {
+        match events.recv().await {
+            Some(Event::TextToken { .. }) => tokens += 1,
+            Some(Event::Scheduled { .. }) => scheduled += 1,
+            Some(event @ Event::Finished { .. }) => break event,
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended without a finish"),
+        }
+    };
+    assert_eq!(tokens, 200);
+    assert_eq!(scheduled, 1, "the resumed scheduling is not repeated");
+    assert!(
+        matches!(
+            finished,
+            Event::Finished {
+                prompt_tokens: 4,
+                completion_tokens: 200,
+                ..
+            }
+        ),
+        "{finished:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_leaves_in_its_prefill_receives_every_prompt_score_once() {
+    let prompt: Vec<u32> = b"abcdefgh".iter().copied().map(u32::from).collect();
+
+    let hold = Arc::new(RequestHold::new());
+    let sent = prompt.clone();
+    let (first, _) = scripted_client(1, move |_| {
+        vec![
+            scheduling(),
+            scores(&sent, 1..3),
+            scores(&sent, 3..5),
+            migratable(MigrationCause::Drain, 0, &[]),
+        ]
+    });
+    let first = Arc::new(first);
+    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    let mut asking = request(1);
+    asking.prompt_token_ids = prompt.clone();
+    asking.sampling.return_prompt_logprobs = true;
+    asking.sampling.n_prompt_logprobs = 2;
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(asking)), None, None)
+        .await
+        .unwrap();
+
+    let sent = prompt.clone();
+    let (next, next_engine) = scripted_client(2, move |arrival| {
+        let asks = matches!(
+            arrival,
+            Arrival::Submitted(Request::Generation(request))
+                if request.sampling.prompt_logprobs_requested()
+        );
+        let mut events = vec![scheduling()];
+        if asks {
+            events.extend([
+                scores(&sent, 1..4),
+                scores(&sent, 4..7),
+                scores(&sent, 7..8),
+            ]);
+        }
+        events.push(Event::TextToken {
+            id: u32::from(b'z'),
+            logprob: None,
+        });
+        events.push(finished(1));
+        events
+    });
+    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+
+    let mut received = Vec::new();
+    let mut generated = Vec::new();
+    let mut finish_reason = None;
+    while let Some(event) = events.recv().await {
+        match &event {
+            Event::PromptLogprobs { positions } => {
+                let leading = positions
+                    .iter()
+                    .map(|position| position.entries[0].token_id);
+                received.extend(leading);
+            }
+            Event::TextToken { id, .. } => generated.push(*id),
+            Event::Finished { reason, .. } => finish_reason = Some(reason.clone()),
+            _ => {}
+        }
+        if event.is_terminal() {
+            break;
+        }
+    }
+
+    assert_eq!(received, prompt[1..], "every position once, in order");
+    assert_eq!(generated, vec![u32::from(b'z')]);
+    assert_eq!(finish_reason, Some(proto::request::FinishReason::MaxTokens));
+    let continued = submitted(&next_engine);
+    assert!(continued.generated_token_ids.is_empty());
+    assert_eq!(continued.sampling.n_prompt_logprobs, 2);
+    assert!(continued.sampling.return_prompt_logprobs);
+}
+
+#[tokio::test]
+async fn a_request_that_generated_a_token_asks_no_prompt_scores_again() {
+    let prompt: Vec<u32> = b"abcd".iter().copied().map(u32::from).collect();
+    let hold = Arc::new(RequestHold::new());
+    let sent = prompt.clone();
+    let (first, _) = scripted_client(1, move |_| {
+        vec![
+            scheduling(),
+            scores(&sent, 1..4),
+            Event::TextToken {
+                id: u32::from(b'y'),
+                logprob: None,
+            },
+            migratable(MigrationCause::Drain, 0, &[]),
+        ]
+    });
+    let first = Arc::new(first);
+    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    let mut asking = request(2);
+    asking.prompt_token_ids = prompt;
+    asking.sampling.return_prompt_logprobs = true;
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(asking)), None, None)
+        .await
+        .unwrap();
+    let (next, next_engine) = scripted_client(2, |_| {
+        vec![
+            Event::TextToken {
+                id: u32::from(b'z'),
+                logprob: None,
+            },
+            finished(2),
+        ]
+    });
+    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+
+    let mut scored = 0;
+    loop {
+        match events.recv().await {
+            Some(Event::PromptLogprobs { positions }) => scored += positions.len(),
+            Some(event) if event.is_terminal() => break,
+            Some(_) => {}
+            None => panic!("the request ended without a finish"),
+        }
+    }
+    assert_eq!(scored, 3);
+    let continued = submitted(&next_engine);
+    assert_eq!(continued.generated_token_ids, [u32::from(b'y')]);
+    assert!(!continued.sampling.prompt_logprobs_requested());
+}
+
+#[tokio::test]
+async fn a_resumed_stream_keeps_the_scheduling_its_consumer_never_read() {
+    let lost = migrating(1, MigrationCause::Loss);
+    let (leader, hold) = deployment(Arc::clone(&lost));
+    let (mut events, _) = leader
+        .submit(Request::Generation(Box::new(request(1))))
+        .await
+        .unwrap();
+
+    let scheduling = || Event::Scheduled {
+        queued_at: 1.0,
+        scheduled_at: 2.0,
+        cached_tokens: 0,
+    };
+    let (next, _) = scripted_client(1, move |_| {
+        vec![
+            scheduling(),
+            Event::TextToken {
+                id: u32::from(b'a'),
+                logprob: None,
+            },
+            finished(1),
+        ]
+    });
+    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    assert!(
+        matches!(events.recv().await, Some(Event::Scheduled { .. })),
+        "the next engine's scheduling is the first the consumer reads, not a repeat"
+    );
+    assert!(matches!(events.recv().await, Some(Event::TextToken { .. })));
+    assert!(matches!(events.recv().await, Some(Event::Finished { .. })));
+}
+
+#[tokio::test]
+async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
+    let lost = migrating(1, MigrationCause::Loss);
+    let (leader, hold) = deployment(Arc::clone(&lost));
+    let (mut events, _) = leader
+        .submit(Request::Generation(Box::new(request(8))))
+        .await
+        .unwrap();
+    hold.set_target(HoldTarget::Holding);
+
+    tokio::time::pause();
+    let waiting = tokio::spawn(async move {
+        let first = events.recv().await;
+        (first, events)
+    });
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the request stopped waiting while the deployment had no engine"
+    );
+
+    tokio::time::resume();
+    hold.set_target(HoldTarget::Engine(client()));
+    let (first, mut events) = waiting.await.unwrap();
+    let mut tokens = usize::from(matches!(first, Some(Event::TextToken { .. })));
+    let finished = loop {
+        match events.recv().await {
+            Some(Event::TextToken { .. }) => tokens += 1,
+            Some(event @ Event::Finished { .. }) => break event,
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended without a finish"),
+        }
+    };
+    assert_eq!(tokens, 8);
+    assert!(
+        matches!(
+            finished,
+            Event::Finished {
+                completion_tokens: 8,
+                ..
+            }
+        ),
+        "{finished:?}"
+    );
+}
+
+#[tokio::test]
+async fn losses_and_failed_transfers_beyond_the_limit_fail_the_request() {
+    for cause in [MigrationCause::Loss, MigrationCause::Transfer] {
+        let hold = Arc::new(RequestHold::new());
+        hold.set_target(HoldTarget::Engine(migrating(1, cause)));
+        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let (mut events, _) = migrator
+            .submit(Request::Generation(Box::new(request(8))), None, None)
+            .await
+            .unwrap();
+        match events.recv().await {
+            Some(Event::Error { message }) => {
+                assert!(message.contains("failed 1 times"), "{cause:?}: {message}")
+            }
+            other => panic!("expected the {cause:?} to fail the request, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_taken_over_without_its_record_fails_on_a_migratable_end() {
+    let (client, _engine) = scripted_client(1, |arrival| match arrival {
+        Arrival::TakenOver(RequestId(5)) => vec![migratable(MigrationCause::Drain, 0, &[])],
+        Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
+    });
+    let stream = client.take_over(RequestId(5), 0).unwrap();
+    let migrator = Migrator::new(Arc::new(RequestHold::new()), 0, None);
+    let mut events = migrator
+        .take_over(Some(stream), 0, None, &Continuity::default())
+        .unwrap();
+    assert!(matches!(events.recv().await, Some(Event::Error { .. })));
+}
+
+#[tokio::test]
+async fn a_lost_engines_request_continues_from_its_record() {
+    let token = |letter: u8| Event::TextToken {
+        id: u32::from(letter),
+        logprob: None,
+    };
+    let (first, _) = scripted_client(1, move |_| {
+        vec![
+            scheduling(),
+            Event::Commit {
+                num_computed_tokens: 2,
+            },
+            token(b'a'),
+            token(b'b'),
+            migratable(MigrationCause::Loss, 0, &[]),
+        ]
+    });
+    let first = Arc::new(first);
+    let (leader, hold) = deployment(Arc::clone(&first));
+    let mut seeded = request(4);
+    seeded.sampling.seed = Some(17);
+    let (mut events, _) = leader
+        .submit(Request::Generation(Box::new(seeded)))
+        .await
+        .unwrap();
+    let (next, next_engine) =
+        scripted_client(2, move |_| vec![token(b'c'), token(b'd'), finished(4)]);
+    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+
+    let mut read = Vec::new();
+    while let Some(event) = events.recv().await {
+        let terminal = event.is_terminal();
+        read.push(event);
+        if terminal {
+            break;
+        }
+    }
+    assert!(
+        !read
+            .iter()
+            .any(|event| matches!(event, Event::Commit { .. })),
+        "{read:?}"
+    );
+    let tokens: Vec<u32> = read
+        .iter()
+        .filter_map(|event| match event {
+            Event::TextToken { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens, b"abcd".map(u32::from));
+
+    let continued = submitted(&next_engine);
+    assert_eq!(continued.prompt_token_ids, [1, 2, 3, 4]);
+    assert_eq!(continued.generated_token_ids, b"ab".map(u32::from));
+    assert_eq!(continued.sampling.seed, Some(17));
+    let resume = continued.cache.resume.expect("the record names its pages");
+    assert_eq!(resume.epoch, 1);
+    assert_eq!(resume.num_computed_tokens, 5);
+}
+
+#[tokio::test]
+async fn a_request_taken_over_with_its_record_migrates_from_it() {
+    let (client, _engine) = scripted_client(1, |arrival| match arrival {
+        Arrival::TakenOver(RequestId(5)) => vec![
+            Event::TextToken {
+                id: u32::from(b'y'),
+                logprob: None,
+            },
+            migratable(MigrationCause::Drain, 0, &[]),
+        ],
+        Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
+    });
+    let stream = client.take_over(RequestId(5), 1).unwrap();
+    let mut record = request(8);
+    record.generated_token_ids = vec![u32::from(b'x')];
+    record.cache.resume = Some(CacheResume {
+        epoch: 1,
+        request_id: 5,
+        num_computed_tokens: 4,
+    });
+    let hold = Arc::new(RequestHold::new());
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+    let mut events = migrator
+        .take_over(
+            Some(stream),
+            1,
+            Some(Request::Generation(Box::new(record))),
+            &Continuity::default(),
+        )
+        .unwrap();
+    let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
+    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+
+    loop {
+        match events.recv().await {
+            Some(Event::Finished { .. }) => break,
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended without a finish"),
+        }
+    }
+    let continued = submitted(&next_engine);
+    assert_eq!(continued.generated_token_ids, b"xy".map(u32::from));
+    assert_eq!(
+        continued.cache.resume,
+        Some(CacheResume {
+            epoch: 1,
+            request_id: 5,
+            num_computed_tokens: 5,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_handoff_continues_on_the_decode_replica_with_the_lend() {
+    let token = |letter: u8| Event::TextToken {
+        id: u32::from(letter),
+        logprob: None,
+    };
+    let (first, first_engine) = scripted_client(1, move |_| {
+        vec![
+            token(b'a'),
+            Event::Migratable {
+                cause: MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: Some(lend()),
+            },
+        ]
+    });
+    let (second, second_engine) =
+        scripted_client(1, move |_| vec![token(b'b'), token(b'c'), finished(3)]);
+    let leader = crate::test_support::leader_over(
+        "sim-model".into(),
+        vec![Arc::new(first), Arc::new(second)],
+    );
+
+    let (mut events, _) = leader
+        .submit_routed(
+            Request::Generation(Box::new(request(3))),
+            Some((0, 0)),
+            Some((1, 0)),
+        )
+        .await
+        .unwrap();
+    let mut tokens = Vec::new();
+    let finished = loop {
+        match events.recv().await {
+            Some(Event::TextToken { id, .. }) => tokens.push(id),
+            Some(event) if event.is_terminal() => break event,
+            Some(_) => {}
+            None => panic!("the request ended without a finish"),
+        }
+    };
+    assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
+    assert_eq!(tokens, b"abc".map(u32::from));
+
+    let Ok(Request::Generation(submitted)) = first_engine.submitted.try_recv() else {
+        panic!("the prefill replica took no token request");
+    };
+    assert!(submitted.transfer && submitted.lend.is_none());
+    let Ok(Request::Generation(continued)) = second_engine.submitted.try_recv() else {
+        panic!("the decode replica took no token request");
+    };
+    assert!(!continued.transfer);
+    assert_eq!(continued.lend, Some(lend()));
+    assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+}
+
+#[tokio::test]
+async fn a_migration_whose_receive_is_dropped_goes_on_at_the_next_receive() {
+    let hold = Arc::new(RequestHold::new());
+    let (first, _) = scripted_client(1, |_| {
+        let token = |letter: u8| Event::TextToken {
+            id: u32::from(letter),
+            logprob: None,
+        };
+        vec![
+            scheduling(),
+            token(b'a'),
+            token(b'b'),
+            migratable(MigrationCause::Drain, 0, &[]),
+        ]
+    });
+    let first = Arc::new(first);
+    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    hold.set_target(HoldTarget::Holding);
+
+    let mut tokens = Vec::new();
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+        match event {
+            Some(Event::TextToken { id, .. }) => tokens.push(id),
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended before its engine drained"),
+        }
+    }
+    assert_eq!(tokens, b"ab".map(u32::from));
+
+    hold.set_target(HoldTarget::Engine(client()));
+    let end = read_to_end(&mut events, &mut tokens).await;
+    assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+    assert_eq!(tokens, b"abcd".map(u32::from));
+}
+
+#[tokio::test]
+async fn an_exec_after_a_handoff_step_continues_on_the_decode_replica() {
+    let token = |letter: u8| Event::TextToken {
+        id: u32::from(letter),
+        logprob: None,
+    };
+    let (first, _) = crate::test_support::scripted_steps_client(1, move |arrival| match arrival {
+        Arrival::Submitted(_) => vec![
+            vec![scheduling()],
+            vec![
+                token(b'a'),
+                Event::Migratable {
+                    cause: MigrationCause::Handoff,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: Some(lend()),
+                },
+            ],
+        ],
+        Arrival::TakenOver(_) => Vec::new(),
+    });
+    let (second, second_engine) = scripted_client(1, move |_| {
+        vec![scheduling(), token(b'b'), token(b'c'), finished(3)]
+    });
+    let leader = crate::test_support::leader_over(
+        "sim-model".into(),
+        vec![Arc::new(first), Arc::new(second)],
+    );
+    let (mut events, _) = leader
+        .submit_routed(
+            Request::Generation(Box::new(request(3))),
+            Some((0, 0)),
+            Some((1, 0)),
+        )
+        .await
+        .unwrap();
+
+    let mut tokens = Vec::new();
+    while tokens.is_empty() {
+        let event = events.recv().await.expect("the prefill replica serves");
+        for event in std::iter::once(event).chain(std::iter::from_fn(|| events.same_step())) {
+            match event {
+                Event::TextToken { id, .. } => tokens.push(id),
+                event if event.is_terminal() => panic!("{event:?}"),
+                _ => {}
+            }
+        }
+    }
+    let mut next = across_exec(&leader, 0, &mut events);
+    drop(events);
+
+    let end = read_to_end(&mut next, &mut tokens).await;
+    assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+    assert_eq!(tokens, b"abc".map(u32::from));
+    let Ok(Request::Generation(continued)) = second_engine.submitted.try_recv() else {
+        panic!("the decode replica took no token request");
+    };
+    assert_eq!(continued.lend, Some(lend()));
+    assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+}
+
+#[tokio::test]
+async fn an_exec_in_a_scoring_prefill_repeats_no_prompt_score() {
+    let prompt: Vec<u32> = b"abcdefgh".iter().copied().map(u32::from).collect();
+
+    let sent = prompt.clone();
+    let (first, _) = scripted_client(1, move |arrival| match arrival {
+        Arrival::Submitted(_) => vec![scheduling(), scores(&sent, 1..3)],
+        Arrival::TakenOver(_) => vec![
+            scores(&sent, 3..5),
+            migratable(MigrationCause::Drain, 0, &[]),
+        ],
+    });
+    let first = Arc::new(first);
+    let (leader, hold) = deployment(Arc::clone(&first));
+    let mut asking = request(1);
+    asking.prompt_token_ids = prompt.clone();
+    asking.sampling.return_prompt_logprobs = true;
+    asking.sampling.n_prompt_logprobs = 2;
+    let (mut events, _) = leader
+        .submit(Request::Generation(Box::new(asking)))
+        .await
+        .unwrap();
+
+    let leading = |positions: &[PositionLogprobs]| -> Vec<u32> {
+        positions
+            .iter()
+            .map(|position| position.entries[0].token_id)
+            .collect()
+    };
+    let mut received = Vec::new();
+    while received.len() < 2 {
+        match events.recv().await {
+            Some(Event::PromptLogprobs { positions }) => received.extend(leading(&positions)),
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended in its prefill"),
+        }
+    }
+    let mut next = across_exec(&leader, 0, &mut events);
+    drop(events);
+
+    let sent = prompt.clone();
+    let (following, _) = scripted_client(2, move |arrival| {
+        let asks = matches!(
+            arrival,
+            Arrival::Submitted(Request::Generation(request))
+                if request.sampling.prompt_logprobs_requested()
+        );
+        let mut events = vec![scheduling()];
+        if asks {
+            events.extend([scores(&sent, 1..4), scores(&sent, 4..8)]);
+        }
+        events.push(Event::TextToken {
+            id: u32::from(b'z'),
+            logprob: None,
+        });
+        events.push(finished(1));
+        events
+    });
+    let following = Arc::new(following);
+    hold.set_target(HoldTarget::Engine(Arc::clone(&following)));
+
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(5), next.recv())
+            .await
+            .expect("the request goes on")
+        {
+            Some(Event::PromptLogprobs { positions }) => received.extend(leading(&positions)),
+            Some(event) if event.is_terminal() => break event,
+            Some(_) => {}
+            None => panic!("the request ended without a terminal event"),
+        }
+    };
+    assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+    assert_eq!(received, prompt[1..], "every position once, in order");
+}
+
+#[tokio::test]
+async fn an_exec_keeps_the_migrations_a_request_survived() {
+    let token = |letter: u8| Event::TextToken {
+        id: u32::from(letter),
+        logprob: None,
+    };
+
+    let (engine, _) = scripted_client(1, move |arrival| match arrival {
+        Arrival::Submitted(Request::Generation(request)) => {
+            match request.generated_token_ids.len() {
+                0 => vec![
+                    scheduling(),
+                    token(b'a'),
+                    migratable(MigrationCause::Transfer, 0, &[]),
+                ],
+                1 => vec![scheduling(), token(b'b')],
+                _ => vec![scheduling(), token(b'c'), finished(3)],
+            }
+        }
+        Arrival::Submitted(_) => Vec::new(),
+        Arrival::TakenOver(_) => vec![migratable(MigrationCause::Transfer, 0, &[])],
+    });
+    let leader = crate::test_support::leader_serving(
+        crate::config::Config {
+            model: Some("sim-model".into()),
+            migration_config: crate::config::MigrationConfig { max_migrations: 1 },
+            ..crate::config::Config::default()
+        },
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(engine)],
+    );
+    let (mut events, _) = leader
+        .submit(Request::Generation(Box::new(request(3))))
+        .await
+        .unwrap();
+
+    let mut tokens = Vec::new();
+    while tokens.len() < 2 {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the request goes on")
+        {
+            Some(Event::TextToken { id, .. }) => tokens.push(id),
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended before its continuation's token"),
+        }
+    }
+    assert_eq!(tokens, b"ab".map(u32::from));
+
+    let mut next = across_exec(&leader, 0, &mut events);
+    drop(events);
+    let end = read_to_end(&mut next, &mut tokens).await;
+    match end {
+        Event::Error { message } => assert!(message.contains("failed 2 times"), "{message}"),
+        other => panic!("expected the second transfer to fail the request, got {other:?}"),
+    }
+    assert_eq!(tokens, b"ab".map(u32::from));
+}
+
+#[test]
+fn a_media_request_continues_from_the_calls_it_computed() {
+    let mut record = Request::Media(Box::new(proto::request::MediaRequest {
+        request_id: RequestId(3),
+        trace: 0,
+        priority: 0,
+        media: hlse::request::Media::default(),
+        cache: CachePolicy::default(),
+        containers: Vec::new(),
+    }));
+    let drained = Migration::of(&migratable(MigrationCause::Drain, 0, &[]), 4, None).unwrap();
+    let provenance = CacheResume {
+        epoch: 4,
+        request_id: 17,
+        num_computed_tokens: 0,
+    };
+
+    let first = continuation(&mut record, &drained, None, Some(provenance), 9);
+    assert_eq!(
+        first.cache().resume,
+        Some(CacheResume {
+            num_computed_tokens: 9,
+            ..provenance
+        })
+    );
+
+    let later = continuation(&mut record, &drained, None, None, 5);
+    assert_eq!(
+        later
+            .cache()
+            .resume
+            .map(|resume| resume.num_computed_tokens),
+        Some(9)
+    );
+}
+
+#[tokio::test]
+async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_records_replay() {
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
+    let (engine, _script) = scripted_client(1, |_| {
+        vec![
+            Event::Scheduled {
+                queued_at: 0.0,
+                scheduled_at: 0.0,
+                cached_tokens: 0,
+            },
+            Event::TextToken {
+                id: 101,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 102,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 103,
+                logprob: None,
+            },
+        ]
+    });
+    let engine = Arc::new(engine);
+    let hold = Arc::new(RequestHold::new());
+    hold.set_target(HoldTarget::Engine(Arc::clone(&engine)));
+    let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&replay),
+        64,
+        64,
+    );
+
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+
+    // Consume Scheduled + first clean token before trial.
+    assert!(matches!(events.recv().await, Some(Event::Scheduled { .. })));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 101, .. })
+    ));
+    assert_eq!(wal.active_count(), 1);
+
+    // Enter trial generation 9 and deliver a trial-tainted token past emitted_cursor.
+    wal.enter_trial(9);
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 102, .. })
+    ));
+
+    // Real prefill + decode rows were recorded into ReplayBuffer.
+    let batches = replay.snapshot(&proto::replay::ReplayFilter::default());
+    assert!(!batches.is_empty(), "real traffic populated ReplayBuffer");
+
+    // Soft-fault rollback detects emitted trial token and terminates stream cleanly.
+    let plan = wal.plan_soft_fault_recovery("trial NaN");
+    assert_eq!(plan.terminated_count(), 1);
+    match events.recv().await {
+        Some(Event::Error { message }) => {
+            assert!(message.contains("emitted past cursor"), "{message}");
+        }
+        other => panic!("expected clean WAL termination Event::Error, got {other:?}"),
+    }
+    assert_eq!(wal.active_count(), 0);
+}
+
+/// `RecoveryCursor` (committed block watermark, `emitted_cursor`, and active trial taint)
+/// crosses a daemon `exec` inside `Continuity`: dropping the old handed-over stream does not
+/// evict the taken-over WAL entry, and soft-fault rollback after the upgrade still terminates
+/// a stream whose trial token crossed `emitted_cursor` before the upgrade.
+#[tokio::test]
+async fn an_exec_preserves_recovery_cursor_and_trial_rollback_across_daemon_upgrade() {
+    let (engine, _) = scripted_client(1, |arrival| match arrival {
+        Arrival::Submitted(_) => vec![
+            Event::Scheduled {
+                queued_at: 0.0,
+                scheduled_at: 0.0,
+                cached_tokens: 64,
+            },
+            Event::TextToken {
+                id: 1001,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 1002,
+                logprob: None,
+            },
+        ],
+        Arrival::TakenOver(_) => vec![
+            Event::TextToken {
+                id: 1003,
+                logprob: None,
+            },
+            finished(3),
+        ],
+    });
+    let (leader, _hold) = deployment(Arc::new(engine));
+    let mut long_prompt = request(4);
+    long_prompt.prompt_token_ids = (0..70).collect();
+
+    let (mut events, _) = leader
+        .submit(Request::Generation(Box::new(long_prompt)))
+        .await
+        .unwrap();
+
+    // Consume Scheduled (64 cached tokens) + first clean token before entering a trial.
+    assert!(matches!(events.recv().await, Some(Event::Scheduled { .. })));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 1001, .. })
+    ));
+
+    leader.wal().enter_trial(5);
+    // Emit one trial-tainted token before daemon exec.
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 1002, .. })
+    ));
+
+    // Hand over across daemon exec and drop the old stream.
+    let mut next = across_exec(&leader, 0, &mut events);
+    drop(events);
+
+    // The taken-over stream remains registered in the WAL with its exact pre-exec cursor.
+    assert_eq!(leader.wal().active_count(), 1);
+    let cursor = leader
+        .wal()
+        .cursor(next.wal_id)
+        .expect("taken-over request registered in WAL");
+    assert_eq!(cursor.committed_len, 64);
+    assert_eq!(cursor.emitted_cursor, 2);
+    assert_eq!(cursor.trial_start_emitted, Some(1));
+    assert!(cursor.trial_tainted);
+    assert!(cursor.crossed_emitted_cursor());
+
+    // Soft-fault rollback after the upgrade cleanly terminates the stream instead of stitching.
+    let plan = leader.wal().plan_soft_fault_recovery("post-exec trial NaN");
+    assert_eq!(plan.terminated_count(), 1);
+    match next.recv().await {
+        Some(Event::Error { message }) => {
+            assert!(message.contains("emitted past cursor"), "{message}");
+        }
+        other => panic!("expected post-exec WAL termination Event::Error, got {other:?}"),
+    }
+    assert_eq!(leader.wal().active_count(), 0);
+}

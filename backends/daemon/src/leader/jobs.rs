@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::Leader;
-use super::migration::{Continuity, RequestEvents};
+use super::wal::{Continuity, RequestEvents};
 
 /// Where a running job's driver stopped its request's event stream for an exec, as a change
 /// stream's resume token (MongoDB's `resumeToken`) names where a consumer goes on: the engine
