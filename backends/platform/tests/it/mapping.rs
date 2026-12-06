@@ -14,7 +14,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use platform::{DeviceAllocation, Event, EventFlags, HandleType, SegmentedMapping, Stream};
+use platform::{CudaEvent, DeviceAllocation, EventFlags, HandleType, SegmentedMapping, Stream};
 
 use crate::at;
 
@@ -27,8 +27,8 @@ const FRAMES: usize = 512;
 /// 2 MiB state matrix and a 48 KiB convolution window.
 const STATE_BYTES: usize = 30 * ((2 << 20) + (48 << 10));
 
-fn timing() -> Event {
-    Event::new(EventFlags {
+fn timing() -> CudaEvent {
+    CudaEvent::new(EventFlags {
         timing: true,
         ..EventFlags::default()
     })

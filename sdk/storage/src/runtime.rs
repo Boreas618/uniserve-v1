@@ -433,7 +433,7 @@ mod tests {
     /// A rank's layout holding rows `start..start + count` of a `[rows, 4]`
     /// float32 tensor `name`, row-major from byte 0.
     fn rows(name: &str, rows: u64, (start, count): (u64, u64)) -> crate::manifest::StorageLayout {
-        use crate::manifest::{Encoding, Field, Logical, Segment, Span};
+        use crate::manifest::{Encoding, Field, IndexRange, Logical, Segment};
 
         let field = Field {
             tensor: name.to_owned(),
@@ -449,11 +449,11 @@ mod tests {
                 units: vec![1, 0],
                 segments: vec![
                     vec![Segment {
-                        span: Span::range(start, count),
+                        span: IndexRange::range(start, count),
                         local: 0,
                     }],
                     vec![Segment {
-                        span: Span::range(0, 4),
+                        span: IndexRange::range(0, 4),
                         local: 0,
                     }],
                 ],

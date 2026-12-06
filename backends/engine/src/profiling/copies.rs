@@ -11,21 +11,21 @@
 
 use std::sync::Mutex;
 
-use platform::{Event, EventFlags};
+use platform::{CudaEvent, EventFlags};
 use service::lock;
 
 /// The issues whose events have not both completed yet, as `(start, end)`, oldest first.
-static PENDING: Mutex<Vec<(Event, Event)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(CudaEvent, CudaEvent)>> = Mutex::new(Vec::new());
 
 /// Completed timing event pairs kept for reuse so frequent host-tier transfers do not churn
 /// `cuEventCreate` / `cuEventDestroy` on the hot step path.
-static RECYCLED: Mutex<Vec<(Event, Event)>> = Mutex::new(Vec::new());
+static RECYCLED: Mutex<Vec<(CudaEvent, CudaEvent)>> = Mutex::new(Vec::new());
 
 /// Cap on cached event pairs to keep driver handle count bounded.
 const MAX_RECYCLED: usize = 32;
 
 /// Returns a timing `(start, end)` event pair, reusing a completed pair when available.
-pub(crate) fn take_pair() -> (Event, Event) {
+pub(crate) fn take_pair() -> (CudaEvent, CudaEvent) {
     if let Some(pair) = lock(&RECYCLED).pop() {
         return pair;
     }
@@ -33,12 +33,12 @@ pub(crate) fn take_pair() -> (Event, Event) {
         timing: true,
         ..EventFlags::default()
     };
-    (Event::new(timing), Event::new(timing))
+    (CudaEvent::new(timing), CudaEvent::new(timing))
 }
 
 /// Counts the copies between `start` and `end`, two timing events recorded on one copy stream
 /// before and after them, once both completed.
-pub(crate) fn record(start: Event, end: Event) {
+pub(crate) fn record(start: CudaEvent, end: CudaEvent) {
     lock(&PENDING).push((start, end));
 }
 
@@ -105,7 +105,7 @@ mod tests {
             timing: true,
             ..EventFlags::default()
         };
-        let (start, end) = (Event::new(timing), Event::new(timing));
+        let (start, end) = (CudaEvent::new(timing), CudaEvent::new(timing));
         start.record(&stream)?;
         let half = (BYTES / 2) as u64;
         let (host, storage) = (host.lease(), storage.lease());

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use platform::nccl::Communicator;
 use platform::{
-    Capture, CaptureMode, CaptureNode, CaptureStatus, Event, EventFlags, Graph, Keeper, Lease,
+    Capture, CaptureMode, CaptureNode, CaptureStatus, CudaEvent, EventFlags, Graph, Keeper, Lease,
     Stream,
 };
 use tensor::{DType, DeviceLocation, Tensor};
@@ -1182,7 +1182,7 @@ pub(crate) fn hold(lease: &Lease) {
 }
 
 /// The keeper of the capture in progress on this thread: what a copy or fill recorded into its
-/// graph gives its leases to ([`platform::Recording`]), which the recording the capture makes
+/// graph gives its leases to ([`platform::CopyRecorder`]), which the recording the capture makes
 /// keeps until its last replay ended (`CudaRecording`).
 pub(crate) struct Captured(());
 
@@ -1331,9 +1331,9 @@ pub struct Group {
     /// overlaps the transfer. Inside a capture the events below make it a branch of the graph.
     side: Stream,
     /// Orders the side stream after what the forward's stream issued so far.
-    fork: Event,
+    fork: CudaEvent,
     /// The end of each started collective, which a forward's stream waits for.
-    ends: Vec<Event>,
+    ends: Vec<CudaEvent>,
     /// The end event the next started collective takes, modulo [`ENDS`].
     next: AtomicUsize,
     /// For each end event under a capture, the nodes its started collective ended the side
@@ -1358,9 +1358,9 @@ impl Group {
         Ok(Self {
             communicator: Arc::new(Mutex::new(communicator)),
             side,
-            fork: Event::new(EventFlags::default()),
+            fork: CudaEvent::new(EventFlags::default()),
             ends: (0..ENDS)
-                .map(|_| Event::new(EventFlags::default()))
+                .map(|_| CudaEvent::new(EventFlags::default()))
                 .collect(),
             next: AtomicUsize::new(0),
             end_nodes: Mutex::new(vec![Vec::new(); ENDS]),
@@ -1425,9 +1425,9 @@ impl Group {
         Ok(Self {
             communicator: Arc::clone(&self.communicator),
             side,
-            fork: Event::new(EventFlags::default()),
+            fork: CudaEvent::new(EventFlags::default()),
             ends: (0..ENDS)
-                .map(|_| Event::new(EventFlags::default()))
+                .map(|_| CudaEvent::new(EventFlags::default()))
                 .collect(),
             next: AtomicUsize::new(0),
             end_nodes: Mutex::new(vec![Vec::new(); ENDS]),
@@ -1562,8 +1562,8 @@ pub const BRANCH_STREAMS: usize = 4;
 /// it makes its own, so two forwards computing at once never share one.
 pub(crate) struct Branch {
     sides: Vec<Stream>,
-    fork: Event,
-    ends: Vec<Event>,
+    fork: CudaEvent,
+    ends: Vec<CudaEvent>,
     /// Which end events are taken and by which side, and each side's outstanding launches.
     held: Mutex<Held>,
 }
@@ -1587,9 +1587,9 @@ impl Branch {
             sides: (0..BRANCH_STREAMS)
                 .map(|_| Stream::with_priority(device, BRANCH_PRIORITY))
                 .collect::<std::result::Result<_, _>>()?,
-            fork: Event::new(EventFlags::default()),
+            fork: CudaEvent::new(EventFlags::default()),
             ends: (0..ENDS)
-                .map(|_| Event::new(EventFlags::default()))
+                .map(|_| CudaEvent::new(EventFlags::default()))
                 .collect(),
             held: Mutex::new(Held {
                 ends: vec![None; ENDS],

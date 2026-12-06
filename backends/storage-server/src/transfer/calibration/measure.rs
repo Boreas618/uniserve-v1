@@ -83,10 +83,10 @@ use ::storage::protocol::{
     ContextBytes, EndBandwidth, Link, LinkClass, LinkEnd, Pool, PoolBandwidth, RowBandwidth,
 };
 use anyhow::Context as _;
-use hlse::kv::Transport;
 use platform::{
-    DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease, Nvml,
-    PeerMapping, Pitched, PitchedBatch, PrimaryContext, ShareableHandle, SmCopier, Stream,
+    CudaEvent, DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration, Lease, Nvml,
+    PeerMapping, Pitched, PitchedBatch, PrimaryContext, Recording, ShareableHandle, SmCopier,
+    Stream,
 };
 
 use super::quiet::{self, Measured, Room, Stop, Verdict};
@@ -94,7 +94,8 @@ use super::{Calibration, Cost, LinkCost, Method, RemoteCost, RemotePath};
 use crate::Error;
 use crate::transfer::devices::{Gpu, Gpus};
 use crate::transfer::storage::HostMap;
-use crate::transfer::transport::{LoopbackPair, MemoryKind, remote_path};
+use crate::transfer::transport::{LoopbackPair, MemoryKind, Transport};
+use crate::transfer::{mooncake, nixl};
 
 /// Upper bound on any single calibration RDMA transfer wait so a wedged link fails promptly.
 const CALIBRATION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -419,10 +420,10 @@ pub fn calibrate(
             }
         }
         if arguments.reads {
-            remote.extend(timing.remote_reads(Transport::Nixl, &gpus, &scratch)?);
+            remote.extend(timing.remote_reads::<nixl::Agent>(&gpus, &scratch)?);
         }
         if arguments.mooncake_reads {
-            remote.extend(timing.remote_reads(Transport::Mooncake, &gpus, &scratch)?);
+            remote.extend(timing.remote_reads::<mooncake::Engine>(&gpus, &scratch)?);
         }
     }
     let copies = timing.copying();
@@ -500,10 +501,10 @@ fn probe(arguments: &Arguments) -> Result<Vec<RemoteCost>, Stop> {
             }
         }
         if arguments.reads {
-            remote.extend(timing.remote_reads(Transport::Nixl, &gpus, &scratch)?);
+            remote.extend(timing.remote_reads::<nixl::Agent>(&gpus, &scratch)?);
         }
         if arguments.mooncake_reads {
-            remote.extend(timing.remote_reads(Transport::Mooncake, &gpus, &scratch)?);
+            remote.extend(timing.remote_reads::<mooncake::Engine>(&gpus, &scratch)?);
         }
     }
     platform::reclaim::flush()?;
@@ -827,8 +828,9 @@ impl Timing {
     /// once, then the method's timed copies between two timing events; and the least time of
     /// one page's copy, from its submission until a blocking event recorded after it completed.
     ///
-    /// Both leases lend at least `bytes`. The copies' leases are gathered in one [`Issued`] and
-    /// returned after the timings, so no point is recorded between the timing events.
+    /// Both leases lend at least `bytes`. The copies' leases are gathered in one
+    /// [`Event<Recording>`] and returned after the timings, so no point is recorded between the
+    /// timing events.
     fn copies(
         &self,
         stream: &Stream,
@@ -841,7 +843,7 @@ impl Timing {
             timing: true,
             ..EventFlags::default()
         };
-        let (start, end) = (Event::new(timing), Event::new(timing));
+        let (start, end) = (CudaEvent::new(timing), CudaEvent::new(timing));
         let sample = bytes as u64;
         let (to, from) = (destination.slice(0, sample)?, source.slice(0, sample)?);
         let mut issued = platform::copy(&to, &from, stream)?;
@@ -854,7 +856,7 @@ impl Timing {
         let seconds = f64::from(start.elapsed_ms(&end)?) / 1e3;
         let bytes_per_second = self.rate(seconds, bytes)?;
 
-        let completion = Event::new(EventFlags {
+        let completion = CudaEvent::new(EventFlags {
             blocking: true,
             ..EventFlags::default()
         });
@@ -990,8 +992,8 @@ impl Timing {
     /// round, then the method's timed copies of every stream submitted in turn, timed on the
     /// host until every stream drained, their bytes over that time.
     ///
-    /// Each copy's leases are gathered per stream in one [`Issued`], which the drain waits for,
-    /// so the timed stretch records no point between submissions.
+    /// Each copy's leases are gathered per stream in one [`Event<Recording>`], which the drain
+    /// waits for, so the timed stretch records no point between submissions.
     fn concurrent(&self, copies: &[Concurrent<'_>]) -> Result<u64, Stop> {
         self.due()?;
         let slices = copies
@@ -1008,7 +1010,7 @@ impl Timing {
         // One round of every copy, each joined into its stream's issued work, and the drain of
         // every stream that work was issued on.
         let round = |rounds: u32| -> Result<(), Error> {
-            let mut issued: Vec<Issued> = Vec::new();
+            let mut issued: Vec<Event<Recording>> = Vec::new();
             for _ in 0..rounds {
                 for (stream, to, from) in &slices {
                     let copy = platform::copy(to, from, stream)?;
@@ -1227,11 +1229,11 @@ impl Timing {
             timing: true,
             ..EventFlags::default()
         };
-        let (start, end) = (Event::new(flags), Event::new(flags));
+        let (start, end) = (CudaEvent::new(flags), CudaEvent::new(flags));
         // The seconds `copies` copies of `rows` rows take back to back on the stream. Pre-build
         // the SM batch outside the timing events so the GPU clock does not include host slice
-        // construction, and gather every copy's leases in one `Issued` so no point is recorded
-        // between the events.
+        // construction, and gather every copy's leases in one `Event<Recording>` so no point is
+        // recorded between the events.
         let mut timed = |rows: usize, copies: u32| -> Result<f64, Stop> {
             let sm_batch = if sm.is_some() {
                 Some(crate::transfer::threads::sm_copy_batch(
@@ -1245,7 +1247,7 @@ impl Timing {
             } else {
                 None
             };
-            let mut copy = || -> Result<Issued, Stop> {
+            let mut copy = || -> Result<Event<Recording>, Stop> {
                 if let (Some(copier), Some(batch)) = (sm.as_deref_mut(), sm_batch.as_ref()) {
                     return Ok(copier.submit(batch, stream)?);
                 }
@@ -1370,12 +1372,11 @@ impl Timing {
         slowest.ok_or_else(|| Error::Calibration("step timed no fabric copy".into()).into())
     }
 
-    /// The cost of RDMA READs over `transport` (NIXL or Mooncake Transfer Engine) into host
-    /// storage (from host storage) and into each GPU's scratch (from a peer GPU's VRAM so
-    /// GPUDirect RDMA is timed rather than host-DRAM loopback).
-    fn remote_reads(
+    /// The cost of RDMA READs over transport `T` (NIXL or Mooncake Transfer Engine, statically
+    /// monomorphized) into host storage (from host storage) and into each GPU's scratch (from a
+    /// peer GPU's VRAM so GPUDirect RDMA is timed rather than host-DRAM loopback).
+    fn remote_reads<T: Transport>(
         &self,
-        transport: Transport,
         gpus: &Gpus,
         scratch: &[Scratch],
     ) -> Result<Vec<RemoteCost>, Stop> {
@@ -1388,35 +1389,32 @@ impl Timing {
                 HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?,
             ))
         })?;
-        let mut pair = self.preparing(|| LoopbackPair::new(transport))?;
+        let mut pair = self.preparing(LoopbackPair::<T>::new)?;
 
-        let (host_source_region, device_source_regions, peer) =
-            self.preparing(|| -> Result<_, Stop> {
-                // SAFETY: `host_source` and every `scratch[i].source` stay mapped writable until
-                // after `pair` drops, and nothing in Rust references their bytes.
-                let host_source_region = unsafe {
-                    pair.register_source(MemoryKind::Host, host_source.address(), self.sample)
-                }?;
-                let mut device_source_regions = Vec::with_capacity(scratch.len());
-                for own in scratch {
-                    // SAFETY: `own.source` stays mapped writable until after `pair` drops.
-                    let region = unsafe {
-                        pair.register_source(MemoryKind::Device, own.source.address(), self.sample)
-                    }?;
-                    device_source_regions.push(region);
-                }
-                // Connect after registering all sources so the remote peer metadata / segment
-                // description includes every host and device range.
-                let peer = pair.connect()?;
-                Ok((host_source_region, device_source_regions, peer))
-            })?;
+        let source_endpoints = self.preparing(|| -> Result<Vec<T::Endpoint>, Stop> {
+            let mut source_regions = Vec::with_capacity(1 + scratch.len());
+            // SAFETY: `host_source` and every `scratch[i].source` stay mapped writable until
+            // after `pair` drops, and nothing in Rust references their bytes.
+            source_regions.push(unsafe {
+                pair.register_source(MemoryKind::Host, host_source.address(), self.sample)
+            }?);
+            for own in scratch {
+                // SAFETY: `own.source` stays mapped writable until after `pair` drops.
+                source_regions.push(unsafe {
+                    pair.register_source(MemoryKind::Device, own.source.address(), self.sample)
+                }?);
+            }
+            // Connect after registering all sources so the remote peer metadata / segment
+            // description includes every host and device range.
+            Ok(pair.connect(&source_regions)?)
+        })?;
 
         let numa_nodes: Vec<Option<u32>> = gpus.iter().map(|gpu| gpu.numa_node).collect();
         let mut destinations = vec![(
             LinkEnd::Host,
             MemoryKind::Host,
             host_destination.address(),
-            host_source_region,
+            &source_endpoints[0],
         )];
         for (index, (gpu, own)) in gpus.iter().zip(scratch).enumerate() {
             let source_index = source_gpu_index(&numa_nodes, index);
@@ -1424,23 +1422,23 @@ impl Timing {
                 LinkEnd::Device { gpu: gpu.uuid },
                 MemoryKind::Device,
                 own.destination.address(),
-                device_source_regions[source_index],
+                &source_endpoints[1 + source_index],
             ));
         }
 
-        let path = remote_path(transport);
+        let path = T::REMOTE_PATH;
         let mut costs = Vec::with_capacity(destinations.len());
-        for (destination, kind, address, source_region) in destinations {
+        for (destination, kind, address, source_endpoint) in destinations {
             // SAFETY: `host_destination` or the GPU's scratch maps the range writable until after
             // `registration` drops, and nothing in Rust references its bytes.
             let registration =
                 self.preparing(|| unsafe { pair.register_reader(kind, address, self.sample) })?;
-            let destination_region = registration.region();
+            let destination_region = T::region(&registration);
             let read = |len: usize| -> Result<Duration, Stop> {
                 self.due()?;
                 let started = Instant::now();
-                pair.read(&peer, source_region, destination_region, len)?
-                    .wait(started, CALIBRATION_WAIT_TIMEOUT)?;
+                let mut transfer = pair.read(source_endpoint, destination_region, len)?;
+                T::wait(&mut transfer, started, CALIBRATION_WAIT_TIMEOUT)?;
                 Ok(started.elapsed())
             };
             // The first READ over the connection also sets it up, so it is prepared, not timed.

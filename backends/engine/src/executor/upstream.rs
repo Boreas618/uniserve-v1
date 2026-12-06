@@ -544,7 +544,7 @@ mod tests {
     use super::*;
     use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Columns, Shape};
     use crate::executor::tests::host_batch;
-    use crate::worker::Sequences;
+    use crate::worker::Watermark;
     use crate::worker::completion::Waker;
     use service::Listener;
     use storage::protocol::{Location, Segment, UnitRun};
@@ -630,15 +630,15 @@ mod tests {
     }
 
     /// The route of a node that holds no rank of [`GROUP`], whose one rank `remote` holds.
-    fn routed(remote: &Arc<Remote>) -> (Route, Arc<Sequences>) {
-        let sequences = Sequences::new(GROUP, 1, Vec::new());
+    fn routed(remote: &Arc<Remote>) -> (Route, Arc<Watermark>) {
+        let watermark = Watermark::new(GROUP, 1, Vec::new());
         let route = Route::new(
-            vec![Arc::clone(&sequences)],
+            vec![Arc::clone(&watermark)],
             Vec::new(),
             vec![(vec![GROUP], Arc::clone(remote))],
         )
         .expect("the route");
-        (route, sequences)
+        (route, watermark)
     }
 
     /// A text group's capacity: decode on two slots.
@@ -862,7 +862,7 @@ mod tests {
                 MainProcessRequest::Close
             ));
         });
-        let (route, sequences) = routed(&remote);
+        let (route, watermark) = routed(&remote);
 
         let submission = route.submit(batch(1)).expect("the batch is passed");
         let Status::Failed(fault) = submission.wait() else {
@@ -875,7 +875,7 @@ mod tests {
             .expect("the worker's own error");
         assert_eq!(error.finished(), [finish]);
         // What the peer's ranks ended counts towards the group's `completed`.
-        assert_eq!(sequences.completed(), 1);
+        assert_eq!(watermark.completed(), 1);
 
         remote.close();
         peer.join().expect("the peer");
@@ -934,12 +934,12 @@ mod tests {
             peer(false, [(1, false), (2, false)]),
         );
         let (second, second_peer) = linked(2, 3, liveness, peer(true, [(1, false), (2, true)]));
-        let sequences = Sequences::new(GROUP, 2, Vec::new());
+        let watermark = Watermark::new(GROUP, 2, Vec::new());
         let links = vec![
             (vec![GROUP], Arc::clone(&first)),
             (vec![GROUP], Arc::clone(&second)),
         ];
-        let route = Route::new(vec![Arc::clone(&sequences)], Vec::new(), links).expect("the route");
+        let route = Route::new(vec![Arc::clone(&watermark)], Vec::new(), links).expect("the route");
 
         let encode = host_batch(1, GROUP, "video_encode", true);
         let Status::Success((encoded, _)) = route.submit(encode).expect("passed").wait() else {
@@ -954,7 +954,7 @@ mod tests {
         };
         assert_eq!(muxed.calls.len(), 1);
         assert_eq!(muxed.calls[0].status, crate::batch::CallStatus::Ok);
-        assert_eq!(sequences.completed(), 2);
+        assert_eq!(watermark.completed(), 2);
 
         first.close();
         second.close();
@@ -990,7 +990,7 @@ mod tests {
                 MainProcessRequest::Close
             ));
         });
-        let (route, sequences) = routed(&remote);
+        let (route, watermark) = routed(&remote);
 
         let before = route.submit(batch(1)).expect("the first batch is passed");
         let switch = route.switch(2).expect("the switch is passed");
@@ -999,7 +999,7 @@ mod tests {
             assert!(matches!(submission.wait(), Status::Success(_)));
         }
         // The switch takes no number: the batch after it is the group's second.
-        assert_eq!(sequences.completed(), 2);
+        assert_eq!(watermark.completed(), 2);
 
         remote.close();
         peer.join().expect("the peer");
@@ -1085,10 +1085,10 @@ mod tests {
             channel.shutdown();
         });
 
-        let sequences = Sequences::new(GROUP, 1, Vec::new());
+        let watermark = Watermark::new(GROUP, 1, Vec::new());
         let submit = || MainProcessRequest::submit(1, false, batch(1));
         let submission = remote
-            .send(submit(), Some((&sequences, 0)))
+            .send(submit(), Some((&watermark, 0)))
             .expect("the batch is sent");
         assert!(matches!(submission.wait(), Status::Failed(_)));
         peer.join().expect("the peer");
@@ -1101,10 +1101,10 @@ mod tests {
         );
         assert!(liveness.lost().is_some());
         assert!(!liveness.closed());
-        assert!(remote.send(submit(), Some((&sequences, 0))).is_err());
+        assert!(remote.send(submit(), Some((&watermark, 0))).is_err());
 
         // Nothing the peer ran is counted as ended.
-        assert_eq!(sequences.completed(), 0);
+        assert_eq!(watermark.completed(), 0);
     }
 
     /// How long the peers of the closing tests take over their close.

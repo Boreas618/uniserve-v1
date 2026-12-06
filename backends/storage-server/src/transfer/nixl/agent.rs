@@ -9,7 +9,7 @@ use ::storage::settings::Transports;
 
 use super::capi::{self, Api, Handle};
 use super::check;
-use super::regions::{Access, Region, Span};
+use super::regions::{Access, CopyDesc, Region};
 use super::{Error, Result};
 
 /// A name no other agent takes, on any host or across restarts: 128 bits from the kernel's
@@ -506,7 +506,7 @@ impl Agent {
     /// Fails for an empty span list, spans of unequal or zero length or of
     /// mixed memory kinds, and spans NIXL does not find within storage this
     /// agent or `peer` registered under the span's key.
-    pub(crate) fn read(&self, peer: &str, spans: &[Span]) -> Result<Transfer> {
+    pub(crate) fn read(&self, peer: &str, spans: &[CopyDesc]) -> Result<Transfer> {
         self.post(peer, spans, Op::Read)
     }
 
@@ -518,13 +518,13 @@ impl Agent {
     /// # Errors
     ///
     /// As [`Agent::read`].
-    pub(crate) fn write(&self, peer: &str, spans: &[Span]) -> Result<Transfer> {
+    pub(crate) fn write(&self, peer: &str, spans: &[CopyDesc]) -> Result<Transfer> {
         self.post(peer, spans, Op::Write)
     }
 
     /// Posts one transfer of `spans` with `peer`: a READ of its storage into this agent's, or
     /// a WRITE of this agent's into its.
-    fn post(&self, peer: &str, spans: &[Span], op: Op) -> Result<Transfer> {
+    fn post(&self, peer: &str, spans: &[CopyDesc], op: Op) -> Result<Transfer> {
         let Some(first) = spans.first() else {
             return Err(Error::NixlArgument(
                 "a READ has at least one span".to_owned(),

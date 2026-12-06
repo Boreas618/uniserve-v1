@@ -17,7 +17,7 @@
 //! - **Numbers.** A batch reads and writes the group's device block tables, so the group
 //!   numbers them, from 1, in the order it hands them to its ranks. The number is the
 //!   group's for every rank; a peer's ranks take the number the scheduler node sent. Each rank
-//!   states the numbers it has ended to the group's [`Sequences`], whose smallest over the ranks
+//!   states the numbers it has ended to the group's [`Watermark`], whose smallest over the ranks
 //!   is the group's `completed`.
 //! - **One order.** A group's jobs are passed under one lock, so every rank's queue holds them in
 //!   the same order: the order their collectives need, and the order in which a completion
@@ -60,7 +60,7 @@ use super::peers::Remote;
 use crate::worker::capture::Key;
 use crate::worker::completion::Submission;
 use crate::worker::{Error, Result};
-use crate::worker::{PassGate, Sequences, Worker, alone};
+use crate::worker::{PassGate, Watermark, Worker, alone};
 use service::lock;
 
 /// A node's workers and peer links, by worker group, as the engine hands them its jobs.
@@ -70,8 +70,8 @@ pub struct Route {
 
 /// One worker group's ranks, as [`Route`] hands them the group's jobs.
 struct Group {
-    sequences: Arc<Sequences>,
-    /// This node's workers of the group: worker `i` reports to `sequences` as rank `i`.
+    watermark: Arc<Watermark>,
+    /// This node's workers of the group: worker `i` reports to `watermark` as rank `i`.
     workers: Vec<Arc<Worker>>,
     /// The links of the processes that hold the group's other ranks: link `j` reports as rank
     /// `workers.len() + j`.
@@ -83,27 +83,27 @@ struct Group {
 
 impl Route {
     /// The route over `workers`, this node's, and `remotes`, the links of the processes that
-    /// hold other ranks, each with the groups it holds ranks of, for the groups of `sequences`.
+    /// hold other ranks, each with the groups it holds ranks of, for the groups of `watermarks`.
     ///
-    /// A group's ranks report to its sequences in this order: this node's workers of the group
+    /// A group's ranks report to its watermark in this order: this node's workers of the group
     /// in the order given, each spawned as its rank there, then the links that hold ranks of it,
     /// in the order given. The workers are shared with the control thread, which reads their
     /// jobs in flight and their counters through the same handles.
     ///
     /// # Errors
     ///
-    /// Sequences of one group given twice, or of a group without ranks; sequences that count
-    /// other ranks than the group has; a worker of a group without sequences, or spawned as
+    /// Watermarks of one group given twice, or of a group without ranks; watermarks that count
+    /// other ranks than the group has; a worker of a group without a watermark, or spawned as
     /// another rank than its place.
     pub fn new(
-        sequences: Vec<Arc<Sequences>>,
+        watermarks: Vec<Arc<Watermark>>,
         workers: Vec<Arc<Worker>>,
         remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
     ) -> Result<Self> {
-        let mut groups: Vec<Group> = Vec::with_capacity(sequences.len());
+        let mut groups: Vec<Group> = Vec::with_capacity(watermarks.len());
 
-        for sequences in sequences {
-            let group = sequences.group();
+        for watermark in watermarks {
+            let group = watermark.group();
             let ranks: Vec<Arc<Worker>> = workers
                 .iter()
                 .filter(|worker| worker.group() == group)
@@ -116,15 +116,15 @@ impl Route {
                 .collect();
 
             let count = ranks.len() + links.len();
-            let twice = groups.iter().any(|route| route.sequences.group() == group);
-            if twice || count == 0 || sequences.ranks() != count {
+            let twice = groups.iter().any(|route| route.watermark.group() == group);
+            if twice || count == 0 || watermark.ranks() != count {
                 return Err(Error::Invalid(format!(
-                    "group {} is routed to {} workers and {} peer links, with sequences of {} \
+                    "group {} is routed to {} workers and {} peer links, with watermark of {} \
                      ranks, or more than once",
                     group.0,
                     ranks.len(),
                     links.len(),
-                    sequences.ranks()
+                    watermark.ranks()
                 )));
             }
 
@@ -141,7 +141,7 @@ impl Route {
             }
 
             groups.push(Group {
-                sequences,
+                watermark,
                 workers: ranks,
                 remotes: links,
                 next: Mutex::new(Sequencer::new()),
@@ -151,10 +151,10 @@ impl Route {
         if let Some(stray) = workers.iter().find(|worker| {
             !groups
                 .iter()
-                .any(|route| route.sequences.group() == worker.group())
+                .any(|route| route.watermark.group() == worker.group())
         }) {
             return Err(Error::Invalid(format!(
-                "a worker of group {} is routed without the group's sequences",
+                "a worker of group {} is routed without the group's watermark",
                 stray.group().0
             )));
         }
@@ -166,7 +166,7 @@ impl Route {
     fn group(&self, group: GroupId) -> Result<&Group> {
         self.groups
             .iter()
-            .find(|route| route.sequences.group() == group)
+            .find(|route| route.watermark.group() == group)
             .ok_or_else(|| {
                 Error::Invalid(format!(
                     "no worker of this node and no peer link serves worker group {}",
@@ -205,7 +205,7 @@ impl Route {
         let Some(sequence) = next.hand() else {
             return Err(Error::Invalid(format!(
                 "group {} has numbered every batch it can",
-                group.sequences.group().0
+                group.watermark.group().0
             )));
         };
         group.hand(sequence, batch, false)
@@ -260,7 +260,7 @@ impl Route {
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
             let frame = MainProcessRequest::map(group, slot, id, request.as_ref(), &completion);
-            let reporting = (&route.sequences, route.workers.len() + index);
+            let reporting = (&route.watermark, route.workers.len() + index);
             parts.push(remote.send(frame, Some(reporting))?);
         }
         for worker in &route.workers {
@@ -293,7 +293,7 @@ impl Route {
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
             let frame = MainProcessRequest::stamp(group, &requests);
-            let reporting = (&route.sequences, route.workers.len() + index);
+            let reporting = (&route.watermark, route.workers.len() + index);
             parts.push(remote.send(frame, Some(reporting))?);
         }
         for worker in &route.workers {
@@ -436,7 +436,7 @@ impl Route {
     ///
     /// A group nothing here serves.
     pub fn completed(&self, group: GroupId) -> Result<u64> {
-        Ok(self.group(group)?.sequences.completed())
+        Ok(self.group(group)?.watermark.completed())
     }
 }
 
@@ -493,7 +493,7 @@ impl Group {
                     "batch {} names rank {rank} of group {}, which no worker of this node that \
                      serves function {:?} is",
                     batch.id.0,
-                    self.sequences.group().0,
+                    self.watermark.group().0,
                     batch.function
                 )))
             }
@@ -535,7 +535,7 @@ impl Group {
         for (index, link) in self.remotes.iter().enumerate() {
             let link_pass = !link_runs(index);
             let frame = MainProcessRequest::submit(sequence, link_pass, (*batch).clone());
-            let reporting = (&self.sequences, self.workers.len() + index);
+            let reporting = (&self.watermark, self.workers.len() + index);
             let part = link.send(frame, Some(reporting))?;
 
             if link_pass {
@@ -637,6 +637,6 @@ fn route_refusal(group: &Group, function: &str) -> Error {
     Error::Invalid(format!(
         "no worker of this node in worker group {} serves function {function:?}; its workers of \
          the group serve {served:?}",
-        group.sequences.group().0
+        group.watermark.group().0
     ))
 }

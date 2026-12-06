@@ -83,7 +83,7 @@ use engine::runner::graphs::Graphs;
 use engine::runner::{Forward, HostForward, Runner};
 use engine::worker::completion::{Status, Submission};
 use engine::worker::{Error, Result};
-use engine::worker::{Sequences, Worker};
+use engine::worker::{Watermark, Worker};
 use service::lock;
 use storage::runtime::{Completion, GroupId, Medium, OwnerId, Page, Request, RequestId, Stamps};
 use storage::{Interest, Key, QueuePair};
@@ -979,7 +979,7 @@ struct Seen {
 /// What the ranks of one group share with the test: the group's `completed` as the scheduler
 /// node knows it, the word the buffer pool reads, and what a runner found wrong.
 struct Watch {
-    sequences: Arc<Sequences>,
+    watermark: Arc<Watermark>,
     /// The buffer pool's end of the queue pair whose register 0 holds the group's word.
     pool: Mutex<QueuePair>,
     /// A second handle of the buffer pool's end, whose doorbell the test sleeps on until the
@@ -996,7 +996,7 @@ impl Watch {
     /// Notes a breach of obligation 3 when the group's `completed`, or the word the buffer pool
     /// reads, has reached batch `batch`, whose end `rank` has not reported.
     fn below(&self, rank: usize, batch: u64) {
-        let completed = self.sequences.completed();
+        let completed = self.watermark.completed();
         let word = self.word();
 
         if completed >= batch || word >= batch {
@@ -1148,7 +1148,7 @@ impl Runner for Reader {
         &mut self,
         batch: &Arc<Batch>,
         tables: &BlockTables,
-        _copies: &mut Option<platform::Pending<()>>,
+        _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Resume,
     ) -> Result<bool> {
         if self.turns == Turns::One {
@@ -1173,7 +1173,7 @@ impl Runner for Reader {
         &mut self,
         batch: &Batch,
         tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         let number = batch.id.0;
 
         // The landing of a step `start` launched, which the test's release woke: it reads no
@@ -1193,7 +1193,7 @@ impl Runner for Reader {
         issued_nothing()
     }
 
-    fn write_tables(&mut self, changes: &[Change]) -> Result<platform::Pending<()>> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<platform::Event<platform::Pending>> {
         for change in changes {
             let position = (change.slot, change.class, change.position);
             match &change.pages {
@@ -1204,7 +1204,7 @@ impl Runner for Reader {
                 self.resets.insert(position);
             }
         }
-        Ok(platform::Pending::new((), Vec::new(), Vec::new()))
+        Ok(platform::Event::empty())
     }
 
     /// The rank's device arena and the host pool of its copies, which its tables map.
@@ -1212,20 +1212,20 @@ impl Runner for Reader {
         [KV, HOST].contains(&region)
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Pending<Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Event<platform::Pending, Result<()>> {
         self.copies.extend(
             copies
                 .iter()
                 .map(|copy| (copy.request.0, copy.pages.clone())),
         );
-        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
+        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
     }
 }
 
 /// The end of a batch of the reader, which holds no device and issues nothing: its work ends as
 /// it is made.
-fn issued_nothing() -> Result<platform::Done<BatchOutput>> {
-    platform::Pending::new(BatchOutput::default(), Vec::new(), Vec::new())
+fn issued_nothing() -> Result<platform::Event<platform::Completed, BatchOutput>> {
+    platform::Event::pending(BatchOutput::default(), Vec::new(), Vec::new())
         .wait()
         .map_err(Error::from)
 }
@@ -1242,7 +1242,7 @@ struct Ends {
 fn worker(
     rank: usize,
     place: usize,
-    sequences: &Arc<Sequences>,
+    watermark: &Arc<Watermark>,
     watch: &Arc<Watch>,
     turns: Turns,
 ) -> (Arc<Worker>, Ends) {
@@ -1279,7 +1279,7 @@ fn worker(
         vec![Box::new(runner)],
         kernels,
         BlockTables::new(GROUP, &PARTS, &[1]),
-        Arc::clone(sequences),
+        Arc::clone(watermark),
         place,
     )
     .unwrap();
@@ -1322,9 +1322,9 @@ impl Group {
         let pool = QueuePair::create(4096, 1).unwrap();
         let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let waiter = QueuePair::open(pool.duplicate().unwrap(), false).unwrap();
-        let sequences = Sequences::new(GROUP, RANKS, vec![(engine, 0)]);
+        let watermark = Watermark::new(GROUP, RANKS, vec![(engine, 0)]);
         let watch = Arc::new(Watch {
-            sequences: Arc::clone(&sequences),
+            watermark: Arc::clone(&watermark),
             pool: Mutex::new(pool),
             waiter: Mutex::new(waiter),
             violations: Mutex::default(),
@@ -1338,7 +1338,7 @@ impl Group {
             .unwrap()
             .pop()
             .unwrap();
-        let held = Sequences::new(GROUP, 1, Vec::new());
+        let held = Watermark::new(GROUP, 1, Vec::new());
         let (far, far_ends) = worker(PEER, 0, &held, &watch, turns);
         let ranks = Route::new(vec![held], vec![far], Vec::new()).unwrap();
         // The scheduler node runs no operation of the data plane here.
@@ -1353,10 +1353,10 @@ impl Group {
         .unwrap();
 
         // The scheduler node: its rank 0, and the link that holds rank 1.
-        let (near, near_ends) = worker(0, 0, &sequences, &watch, turns);
+        let (near, near_ends) = worker(0, 0, &watermark, &watch, turns);
         let remote = Remote::spawn(first, channel, Liveness::new(Arc::new(|| {}))).unwrap();
         let route = Route::new(
-            vec![sequences],
+            vec![watermark],
             vec![near],
             vec![(vec![GROUP], Arc::clone(&remote))],
         )

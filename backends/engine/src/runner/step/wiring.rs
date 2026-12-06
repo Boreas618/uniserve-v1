@@ -350,7 +350,7 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                     .flat_map(|copy| copy.pages.iter().copied())
                     .collect();
                 for issued in cache.copy(&pages, stream.as_ref())? {
-                    copied.join(issued.into_pending(()));
+                    copied.join(issued);
                 }
             }
             PageWork::BeforeReplay(batch, tables) => {

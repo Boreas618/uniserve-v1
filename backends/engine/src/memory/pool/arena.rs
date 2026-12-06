@@ -63,7 +63,7 @@ use hlse_core::dual_pool::{
     needs_publish_drain, owner_column, retire_source,
 };
 use hlse_core::machine::Machine;
-use platform::{DeviceId, DeviceRange, Lease, SegmentKind, Stream, WriteLease};
+use platform::{DeviceId, DeviceRange, Lease, ReadWrite, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -717,12 +717,12 @@ impl Arena {
         }
 
         // Zero newly created segments: `DualReadOnly` segments (`ImmutableArena`) MUST be zeroed
-        // through the base-private `WriteLease` (`rw_range`), never the hardware-RO kernel VA.
-        let mut zeroed = platform::Issued::new(stream);
+        // through the base-private `Lease<ReadWrite>` (`rw_range`), never the hardware-RO kernel VA.
+        let mut zeroed = platform::Event::recording(stream);
         for &(offset, bytes, dual_ro) in &created {
             if dual_ro {
                 let write = storage.write_lease_at(offset, bytes)?;
-                zeroed.join(platform::write_fill_u8(&write, 0, stream)?)?;
+                zeroed.join(platform::fill_u8(&write, 0, stream)?)?;
             } else {
                 let range = storage.lease().slice(offset, bytes)?;
                 zeroed.join(platform::fill_u8(&range, 0, stream)?)?;
@@ -782,9 +782,13 @@ impl Arena {
         self.guard_bytes
     }
 
-    /// Base-private [`WriteLease`] into `ImmutableArena`'s writable alias (`immut_rw`) for
+    /// Base-private `Lease<ReadWrite>` into `ImmutableArena`'s writable alias (`immut_rw`) for
     /// `[kernel_offset, kernel_offset + bytes)`.
-    pub(crate) fn write_lease_at(&self, kernel_offset: u64, bytes: u64) -> Result<WriteLease> {
+    pub(crate) fn write_lease_at(
+        &self,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<Lease<ReadWrite>> {
         let device = self.device()?;
         device.storage.write_lease_at(kernel_offset, bytes)
     }
@@ -863,11 +867,6 @@ impl Arena {
         Ok(page.offset)
     }
 
-    /// Migrates one physical segment directly between `ImmutableArena` and `MutableArena` using
-    /// [`Storage::move_segment`] (zero HBM allocation/deallocation churn) after draining every
-    /// in-flight launch lease covering the retiring segment.
-    ///
-    /// If `stream` is provided, zeroes the newly migrated segment via `write_fill_u8` (`RwToRo`)
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` read
     /// directly from [`DualPool`], or `None` outside `"always"` mode.
     pub(crate) fn dual_pool_units(&self) -> Option<(u32, u32, u32, u32)> {
@@ -1209,7 +1208,7 @@ impl Arena {
             };
             if dual_ro_dst {
                 let write = device.storage.write_lease_at(dst_offset, seg_bytes)?;
-                platform::write_fill_u8(&write, 0, stream)?.wait()?;
+                platform::fill_u8(&write, 0, stream)?.wait()?;
             } else {
                 let range = device.storage.lease().slice(dst_offset, seg_bytes)?;
                 platform::fill_u8(&range, 0, stream)?.wait()?;
@@ -2108,7 +2107,7 @@ impl SplitRestore {
 
     /// Creates the segments again at their addresses, then either parks them into the free pool
     /// (`park_into_free.is_some()`) or zeroes them on `stream` and synchronizes it (via
-    /// `write_fill_u8` for hardware-RO `DualReadOnly` segments). A failed zeroing gives the
+    /// `Lease<ReadWrite>` for hardware-RO `DualReadOnly` segments). A failed zeroing gives the
     /// segments back.
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
         let began = std::time::Instant::now();
@@ -2155,13 +2154,13 @@ impl SplitRestore {
         // Zero each restored segment at its own mapped base address inside one `Issued` so every
         // restored segment receives a direct filling write before waiting on a single point.
         let zeroed: Result<()> = (|| {
-            let mut filled = platform::Issued::new(stream);
+            let mut filled = platform::Event::recording(stream);
             let mut offset = first;
             for &index in &self.indices {
                 let length = self.parts[index].length as u64;
                 if self.dual_ro {
                     let write = self.storage.write_lease_at(offset, length)?;
-                    filled.join(platform::write_fill_u8(&write, 0, stream)?)?;
+                    filled.join(platform::fill_u8(&write, 0, stream)?)?;
                 } else {
                     let range = self.storage.lease().slice(offset, length)?;
                     filled.join(platform::fill_u8(&range, 0, stream)?)?;

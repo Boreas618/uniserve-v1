@@ -503,7 +503,7 @@ pub(crate) fn record(device: DeviceId, bytes: usize) -> StorageRecord {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
-    use ::storage::manifest::Span as LogicalSpan;
+    use ::storage::manifest::IndexRange as LogicalSpan;
     use ::storage::manifest::{
         Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment, Storage,
         StorageLayout,
@@ -638,7 +638,7 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
 #[test]
 #[ignore = "requires four CUDA devices"]
 fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
-    use ::storage::manifest::Span as LogicalSpan;
+    use ::storage::manifest::IndexRange as LogicalSpan;
     use ::storage::manifest::{
         Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment, Storage,
         StorageLayout,

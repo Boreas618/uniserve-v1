@@ -14,5 +14,5 @@ allow-expect-in-tests = true
 disallowed-methods = [
   { path = "hlse_core::decision::Candidates::split", reason = "a decision is a package's: the base lends candidates and never picks among them" },
   { path = "hlse_core::decision::Candidates::partition", reason = "a decision is a package's: the base lends candidates and never divides them" },
-  { path = "platform::WriteLease::launch_address", reason = "writable dual-mapping addresses are for trusted base micro-kernels only and must never enter ops tensors or Handles<ObjectEntry>" },
+  { path = "platform::Lease::launch_address", reason = "writable dual-mapping addresses are for trusted base micro-kernels only and must never enter ops tensors or Handles<ObjectEntry>" },
 ]

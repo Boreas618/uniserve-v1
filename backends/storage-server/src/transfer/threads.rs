@@ -75,14 +75,14 @@ use ::storage::protocol::{
     Throttle,
 };
 use hlse::kv::Transport;
-use platform::{Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, SmCopyBatch, Stream};
+use platform::{DeviceId, DeviceRange, Event, Pending, Pitched, PitchedBatch, SmCopyBatch, Stream};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
 use super::network::{Direction, Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
-use super::transport::{Flight, RowTransfer, remote_path};
+use super::transport::{ActiveTransfer, RowTransfer, remote_path};
 
 /// What runs a copy thread's copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1326,11 +1326,11 @@ struct DeviceCopier {
 
 impl Copier for DeviceCopier {
     /// The leases of the chunk's ends, behind the blocking point recorded after its copy.
-    type Flight = Behind;
+    type Flight = Event<Pending>;
 
     const ASYNCHRONOUS: bool = true;
 
-    fn submit(&mut self, piece: &Piece) -> Result<Behind, String> {
+    fn submit(&mut self, piece: &Piece) -> Result<Event<Pending>, String> {
         // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
         // pitches past the first.
         let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
@@ -1366,13 +1366,13 @@ impl Copier for DeviceCopier {
                 .and_then(|()| batch.submit(&self.stream))
         };
         // The thread blocks on the point when it waits for the copy, holding no core meanwhile.
-        match submitted.and_then(platform::Issued::behind) {
-            Ok(behind) => Ok(behind),
+        match submitted.and_then(Event::record) {
+            Ok(pending) => Ok(pending),
             Err(error) => fatal("submitting a copy", &error),
         }
     }
 
-    fn complete(&mut self, _piece: &Piece, completion: Behind) -> Copied {
+    fn complete(&mut self, _piece: &Piece, completion: Event<Pending>) -> Copied {
         if let Err(error) = completion.wait() {
             fatal("waiting for a copy", &error);
         }
@@ -1424,7 +1424,7 @@ struct NetworkCopier<'a> {
 
 impl Copier for NetworkCopier<'_> {
     /// The READ or WRITE, and when its bytes are due.
-    type Flight = (Flight, Instant);
+    type Flight = (ActiveTransfer, Instant);
 
     const ASYNCHRONOUS: bool = true;
 
@@ -1468,7 +1468,7 @@ impl Copier for NetworkCopier<'_> {
 /// Posts `piece` as one READ or WRITE over the transport named by its remote endpoint: registers
 /// this host's allocation if needed (device storage in its GPU session, host storage on the
 /// allocation) and submits the row-strided spans through [`Network::post`].
-fn post(network: &Network, piece: &Piece) -> Result<Flight, String> {
+fn post(network: &Network, piece: &Piece) -> Result<ActiveTransfer, String> {
     let (remote, mapped, hold, transfer) = match (&piece.source, &piece.destination) {
         (End::Remote(source), End::Given { mapped, hold }) => (
             source,
@@ -1507,7 +1507,7 @@ fn post(network: &Network, piece: &Piece) -> Result<Flight, String> {
     };
     let transport = remote.reach.transport();
     let local = network.register_local(transport, mapped, hold.as_ref())?;
-    let flight = network.post(&remote.endpoint, &remote.reach, local, transfer)?;
+    let flight = network.post(&remote.endpoint, &remote.reach, &local, transfer)?;
     tracing::debug!(
         task = piece.task,
         bytes = piece.bytes,

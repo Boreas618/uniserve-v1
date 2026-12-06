@@ -23,12 +23,12 @@
 //! `N = queue_depth + 1` slots backed by a single [`DualMapping`] whose segments are laid out as
 //! `[Guard | DualReadOnly(slot_0) | Guard | DualReadOnly(slot_1) | Guard | ... | Guard]`. Every
 //! kernel receives only the hardware `ReadOnly` alias (`table_ro`), while base writes flow
-//! strictly through the base-private [`WriteLease`] (`table_rw`) which cannot enter
+//! strictly through the base-private `Lease<ReadWrite>` (`table_rw`) which cannot enter
 //! `ops::Tensor` or `Handles<ObjectEntry>` at compile time.
 //!
-//! Slot reuse is gated by [`Behind`] read leases: [`TableRing::acquire_next`] drains the target
-//! slot's outstanding read leases before overwriting it, then replays coalesced host deltas
-//! accumulated since that slot's last synchronized generation via [`Staging`] (`CopyBatch::push_write`
+//! Slot reuse is gated by `Event<Pending>` read leases: [`TableRing::acquire_next`] drains the
+//! target slot's outstanding read leases before overwriting it, then replays coalesced host deltas
+//! accumulated since that slot's last synchronized generation via [`Staging`] (`CopyBatch::push`
 //! for contiguous runs, or `scatter_u32.ptx` with `LaunchConfig::pdl = false` for sparse updates).
 
 use std::collections::VecDeque;
@@ -39,8 +39,8 @@ use std::sync::atomic::{Ordering, fence};
 use hlse_core::dual_pool::{TableRingInput, TableRingModel, TableRingOutput, TableSync};
 use hlse_core::machine::Machine;
 use platform::{
-    Behind, CopyBatch, Device, DeviceId, DualMapping, Function, Issued, LaunchConfig, Lease,
-    Library, PinnedBuffer, SegmentKind, Stream, WriteLease,
+    Access, CopyBatch, Device, DeviceId, DualMapping, Event, Function, LaunchConfig, Lease,
+    Library, Pending, PinnedBuffer, ReadWrite, SegmentKind, Stream,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -421,11 +421,12 @@ pub struct StepDescView {
 }
 
 /// Device-mapped page-locked host ring (`CU_MEMHOSTALLOC_DEVICEMAP`) that applies table and
-/// `StepDesc` writes strictly through base-private [`WriteLease`] handles in stream order without
-/// copy-engine H2D handoffs on the compute stream for sparse or small updates.
+/// `StepDesc` writes strictly through base-private `Lease<ReadWrite>` handles in stream order
+/// without copy-engine H2D handoffs on the compute stream for sparse or small updates.
 ///
 /// A region returns only once the stream is observed past the point recorded after its copy or
-/// scatter launch, and the held [`Behind`] keeps the host ring and base-private [`WriteLease`]
+/// scatter launch, and the held `Event<Pending>` keeps the host ring and base-private
+/// `Lease<ReadWrite>`
 /// alive until that point. A write that finds no free region waits for the oldest held point.
 struct Staging {
     memory: Arc<PinnedBuffer>,
@@ -434,7 +435,7 @@ struct Staging {
     head: usize,
     /// The regions held, oldest first: their bytes `[start, end)` and their copy/scatter work
     /// behind the point recorded after it.
-    held: VecDeque<(usize, usize, Behind)>,
+    held: VecDeque<(usize, usize, Event<Pending>)>,
 }
 
 impl Staging {
@@ -470,7 +471,7 @@ impl Staging {
     fn region(&mut self, bytes: usize) -> Result<usize> {
         loop {
             while let Some((_, _, copies)) = self.held.front_mut() {
-                if !copies.poll()? {
+                if !copies.is_complete()? {
                     break;
                 }
                 self.held.pop_front();
@@ -492,7 +493,9 @@ impl Staging {
                 return Ok(start);
             }
             match self.held.pop_front() {
-                Some((_, _, copies)) => copies.wait()?,
+                Some((_, _, copies)) => {
+                    copies.wait()?;
+                }
                 None => {
                     return Err(Error::Invalid(format!(
                         "a table write of {bytes} bytes in a staging ring of {}",
@@ -503,12 +506,12 @@ impl Staging {
         }
     }
 
-    /// Copies arbitrary host `bytes` to `table_rw` at `offset` via the pinned ring in chunks of at
-    /// most `self.capacity()`, holding the ring and `table_rw` [`WriteLease`] until `stream`
-    /// passes each copy.
-    fn copy_bytes(
+    /// Copies arbitrary host `bytes` to `table_dst` (`Lease<ReadWrite>` or `Lease<ReadOnly>`) at
+    /// `offset` via the pinned ring in chunks of at most `self.capacity()`, holding the ring and
+    /// `table_dst` until `stream` passes each copy.
+    fn copy_bytes<A: Access>(
         &mut self,
-        table_rw: &WriteLease,
+        table_dst: &Lease<A>,
         offset: u64,
         bytes: &[u8],
         stream: &Stream,
@@ -532,45 +535,11 @@ impl Staging {
                 );
             }
             let mut batch = CopyBatch::new();
-            batch.push_write(
-                table_rw.slice(offset + done as u64, chunk.len() as u64)?,
-                ring.slice(start as u64, chunk.len() as u64)?,
-            )?;
-            let copies = batch.submit(stream)?.behind()?;
-            self.held.push_back((start, start + chunk.len(), copies));
-            done += chunk.len();
-        }
-        Ok(())
-    }
-
-    /// Copies `bytes` into a plain linear `Lease` at `offset` (`write_protection = "off"`).
-    fn copy_bytes_linear(
-        &mut self,
-        table_dst: &Lease,
-        offset: u64,
-        bytes: &[u8],
-        stream: &Stream,
-    ) -> Result<()> {
-        let mut done = 0;
-        let max_chunk = self.capacity();
-        while done < bytes.len() {
-            let chunk = &bytes[done..(done + max_chunk).min(bytes.len())];
-            let start = self.region(chunk.len())?;
-            let ring = self.memory.lease();
-            // SAFETY: `[start, start + chunk.len())` lies inside the unleased region from `region`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    chunk.as_ptr(),
-                    self.memory.as_ptr().add(start),
-                    chunk.len(),
-                );
-            }
-            let mut batch = CopyBatch::new();
             batch.push(
                 table_dst.slice(offset + done as u64, chunk.len() as u64)?,
                 ring.slice(start as u64, chunk.len() as u64)?,
             )?;
-            let copies = batch.submit(stream)?.behind()?;
+            let copies = batch.submit(stream)?.record()?;
             self.held.push_back((start, start + chunk.len(), copies));
             done += chunk.len();
         }
@@ -598,7 +567,7 @@ impl Staging {
             );
         }
         fence(Ordering::Release);
-        let mut issued = Issued::new(stream);
+        let mut issued = Event::recording(stream);
         issued.hold(ring.slice(start as u64, bytes as u64)?);
         issued.hold(table_dst.clone());
 
@@ -620,7 +589,7 @@ impl Staging {
         // linear table storage (leased above), and `pairs` lies in the device-mapped pinned ring.
         unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
 
-        let done = issued.behind()?;
+        let done = issued.record()?;
         self.held.push_back((start, start + bytes, done));
         Ok(())
     }
@@ -629,7 +598,7 @@ impl Staging {
     /// ring.
     fn copy_contiguous(
         &mut self,
-        table_rw: &WriteLease,
+        table_rw: &Lease<ReadWrite>,
         offset: u64,
         words: &[u32],
         stream: &Stream,
@@ -643,7 +612,7 @@ impl Staging {
     /// must be unique.
     fn scatter(
         &mut self,
-        table_rw: &WriteLease,
+        table_rw: &Lease<ReadWrite>,
         writes: &[WordWrite],
         stream: &Stream,
     ) -> Result<()> {
@@ -659,11 +628,11 @@ impl Staging {
             );
         }
         fence(Ordering::Release);
-        let mut issued = Issued::new(stream);
+        let mut issued = Event::recording(stream);
         // Hold the pinned host staging slice and `table_rw`'s write lease until `stream` passes
         // the `scatter_u32` launch below.
         issued.hold(ring.slice(start as u64, bytes as u64)?);
-        issued.hold_write(table_rw.clone());
+        issued.hold(table_rw.clone());
 
         let count = u32::try_from(writes.len())
             .map_err(|_| Error::Invalid("table scatter count exceeds u32".into()))?;
@@ -671,7 +640,7 @@ impl Staging {
         let grid = count.div_ceil(threads);
         #[expect(
             clippy::disallowed_methods,
-            reason = "base scatter_u32 micro-kernel writes table_rw via WriteLease"
+            reason = "base scatter_u32 micro-kernel writes table_rw via Lease<ReadWrite>"
         )]
         // SAFETY: address stays exclusively inside `scatter_u32` launch params and never enters
         // `ops::Tensor` or `Handles<ObjectEntry>`.
@@ -691,18 +660,18 @@ impl Staging {
         // `(offset, value)` entries in the device-mapped pinned host ring held by `issued`.
         unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
 
-        let done = issued.behind()?;
+        let done = issued.record()?;
         self.held.push_back((start, start + bytes, done));
         Ok(())
     }
 }
 
-/// Per-slot physical [`Behind`] read-lease handles inside [`TableRing`]; slot generation, cursor,
-/// and lease-count decisions are owned exclusively by [`TableRingModel`].
+/// Per-slot physical `Event<Pending>` read-lease handles inside [`TableRing`]; slot generation,
+/// cursor, and lease-count decisions are owned exclusively by [`TableRingModel`].
 struct RingSlot {
     /// Outstanding read leases recorded behind GPU work reading this slot's `table_ro`.
     /// This slot is not overwritten until every lease here has completed.
-    read_leases: Vec<Behind>,
+    read_leases: Vec<Event<Pending>>,
 }
 
 /// Hardware write-protected `N = queue_depth + 1` slot ring for `PageTables` and merged per-step
@@ -713,7 +682,8 @@ struct RingSlot {
 ///
 /// Every slot's `table_ro` is hardware `Protection::ReadOnly` and flanked before and after by
 /// unmapped `GuardPage` segments. Base writes flow strictly through the private `rw_lease(slot)`
-/// returning a [`WriteLease`], and slot reuse drains every attached [`Behind`] read lease first.
+/// returning a `Lease<ReadWrite>`, and slot reuse drains every attached `Event<Pending>` read
+/// lease first.
 pub(crate) struct TableRing {
     device: DeviceId,
     mapping: Arc<DualMapping>,
@@ -825,9 +795,9 @@ impl TableRing {
         Ok(self.mapping.segment_ro_lease(Self::segment_index(slot))?)
     }
 
-    /// Base-private writable [`WriteLease`] for `slot` (`table_rw`). Never exposed outside this
-    /// module.
-    fn rw_lease(&self, slot: usize) -> Result<WriteLease> {
+    /// Base-private writable `Lease<ReadWrite>` for `slot` (`table_rw`). Never exposed outside
+    /// this module.
+    fn rw_lease(&self, slot: usize) -> Result<Lease<ReadWrite>> {
         self.check_slot(slot)?;
         Ok(self
             .mapping
@@ -855,19 +825,19 @@ impl TableRing {
         Ok(unsafe { ops::external(&slice, shape, dtype, &ops::cuda(self.device.0 as usize)) }?)
     }
 
-    /// Records a [`Behind`] read lease on `stream` holding `slot`'s `table_ro` so `slot` cannot
-    /// be overwritten until `stream` passes every launch reading it.
+    /// Records an [`Event<Pending>`] read lease on `stream` holding `slot`'s `table_ro` so `slot`
+    /// cannot be overwritten until `stream` passes every launch reading it.
     pub(crate) fn record_read(&mut self, slot: usize, stream: &Stream) -> Result<()> {
         let ro = self.ro_lease(slot)?;
-        let mut issued = Issued::new(stream);
+        let mut issued = Event::recording(stream);
         issued.hold(ro);
-        let behind = issued.behind()?;
-        self.attach_read_lease(slot, behind)
+        let pending = issued.record()?;
+        self.attach_read_lease(slot, pending)
     }
 
-    /// Attaches an externally recorded [`Behind`] read lease to `slot`, pruning already-completed
-    /// leases and stepping [`TableRingModel`].
-    pub(crate) fn attach_read_lease(&mut self, slot: usize, behind: Behind) -> Result<()> {
+    /// Attaches an externally recorded `Event<Pending>` read lease to `slot`, pruning
+    /// already-completed leases and stepping [`TableRingModel`].
+    pub(crate) fn attach_read_lease(&mut self, slot: usize, pending: Event<Pending>) -> Result<()> {
         self.check_slot(slot)?;
         let _ = self.poll_slot(slot)?;
         self.model.take(TableRingInput::GrantReadLease { slot });
@@ -876,22 +846,22 @@ impl TableRing {
                 "TableRingModel refused GrantReadLease({slot}): {rule:?}"
             )));
         }
-        self.slots[slot].read_leases.push(behind);
+        self.slots[slot].read_leases.push(pending);
         Ok(())
     }
 
-    /// Polls completed [`Behind`] leases on `slot`, returning them to [`TableRingModel`], and
+    /// Polls completed `Event<Pending>` leases on `slot`, returning them to [`TableRingModel`], and
     /// returns whether any reader is still in flight.
     fn poll_slot(&mut self, slot: usize) -> Result<bool> {
         self.check_slot(slot)?;
         let leases = &mut self.slots[slot].read_leases;
         let mut completed = 0usize;
         let mut remaining = Vec::with_capacity(leases.len());
-        for mut behind in leases.drain(..) {
-            if behind.poll()? {
+        for mut pending in leases.drain(..) {
+            if pending.is_complete()? {
                 completed += 1;
             } else {
-                remaining.push(behind);
+                remaining.push(pending);
             }
         }
         *leases = remaining;
@@ -1265,28 +1235,28 @@ impl PageTables {
         let desc_layout = StepDescLayout::new(layout, width, step_desc)?;
         let ring = TableRing::open(device, tables_bytes, desc_layout, queue_depth)?;
 
-        // Initialize every slot in `TableRing` via its base-private `WriteLease` (`table_rw`) so
-        // every slot starts coherent at generation 0 before serving begins.
-        let mut issued = Issued::new(stream);
+        // Initialize every slot in `TableRing` via its base-private `Lease<ReadWrite>` (`table_rw`)
+        // so every slot starts coherent at generation 0 before serving begins.
+        let mut issued = Event::recording(stream);
         for slot in 0..ring.depth() {
             let rw = ring.rw_lease(slot)?;
             let whole = rw.slice(0, tables_bytes as u64)?;
-            issued.join(platform::write_fill_u32(&whole, NO_PAGE, stream)?)?;
+            issued.join(platform::fill_u32(&whole, NO_PAGE, stream)?)?;
             for index in 0..tables.appended.len() {
                 let offset = tables.writable_offset(index);
                 let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
                 let to = whole.slice(offset as u64, bits.len() as u64)?;
-                issued.join(platform::write_copy_from_host(&to, bits, stream)?)?;
+                issued.join(platform::copy_from_host(&to, bits, stream)?)?;
             }
             if !tables.aligns.is_empty() {
                 let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
                 let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
-                issued.join(platform::write_copy_from_host(&to, aligns, stream)?)?;
+                issued.join(platform::copy_from_host(&to, aligns, stream)?)?;
             }
             let desc_bytes = ring.step_desc.total_bytes();
             if desc_bytes > 0 {
                 let desc_rw = rw.slice(ring.step_desc_offset as u64, desc_bytes as u64)?;
-                issued.join(platform::write_fill_u8(&desc_rw, 0, stream)?)?;
+                issued.join(platform::fill_u8(&desc_rw, 0, stream)?)?;
             }
         }
         issued.wait()?;
@@ -1311,7 +1281,7 @@ impl PageTables {
         let tables_bytes = Self::bytes(layout, slots, width) as usize;
         let storage = Storage::linear(device, tables_bytes.max(4))?;
 
-        let mut issued = Issued::new(stream);
+        let mut issued = Event::recording(stream);
         let whole = storage.lease().slice(0, tables_bytes as u64)?;
         issued.join(platform::fill_u32(&whole, NO_PAGE, stream)?)?;
         for index in 0..tables.appended.len() {
@@ -1532,13 +1502,13 @@ impl PageTables {
         ring.record_read(slot, stream)
     }
 
-    /// Attaches an externally created [`Behind`] read lease to `slot`.
-    pub fn attach_read_lease(&mut self, slot: usize, behind: Behind) -> Result<()> {
+    /// Attaches an externally created [`Event<Pending>`] read lease to `slot`.
+    pub fn attach_read_lease(&mut self, slot: usize, pending: Event<Pending>) -> Result<()> {
         let ring = self
             .ring
             .as_mut()
             .ok_or(Error::State("meta PageTables hold no TableRing"))?;
-        ring.attach_read_lease(slot, behind)
+        ring.attach_read_lease(slot, pending)
     }
 
     /// Returns whether `slot` still has an in-flight read lease.
@@ -1673,7 +1643,7 @@ impl PageTables {
                 self.scratch_words.clear();
                 self.scratch_words
                     .extend(updates.iter().map(|write| write.value));
-                staging.copy_bytes_linear(
+                staging.copy_bytes(
                     &dst,
                     u64::from(first) * 4,
                     bytemuck::cast_slice(&self.scratch_words),

@@ -1032,7 +1032,7 @@ fn finish_small_packs(
             )));
         }
         let stream = store.stream();
-        let mut issued = platform::Issued::new(stream);
+        let mut issued = platform::Event::recording(stream);
         for (pack_idx, entries) in packs.iter().enumerate() {
             let dst_base = mappings[pack_idx].lease();
             for &(_, blob_offset, pack_offset, length) in entries {

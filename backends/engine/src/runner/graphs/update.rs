@@ -12,7 +12,7 @@ use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
 use platform::private::{self, PrivateAllocation};
-use platform::{Event, Lease, Stream};
+use platform::{CudaEvent, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::backend::Recording;
 use tensor::{DType, Device, Tensor};
@@ -156,7 +156,7 @@ pub(super) struct Cuda {
     pub(super) region: Lease,
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
-    pub(super) done: Event,
+    pub(super) done: CudaEvent,
     /// The device memory planning walks of these graphs' buckets walk in: the region the rank's
     /// load planning pass grew (`Graphs::hold_planning`), or one sized for the captured buckets of
     /// the generation it was made for ([`Graphs::planning_peak`]), made by the first
@@ -178,7 +178,7 @@ pub(super) struct Cuda {
     pub(super) load_planning: bool,
     /// The memory trace's lease of `region`, which these graphs' forwards hold and which is
     /// given back when the graphs drop.
-    pub(super) lease: platform::trace::Lease,
+    pub(super) lease: platform::trace::TraceId,
 }
 
 impl Cuda {

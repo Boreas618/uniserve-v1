@@ -75,4 +75,4 @@ pub fn socket(
 pub use handshake::{Claim, Claimant, Role, Scope};
 pub use quota::{Quota, QuotaClass, Reservation, StorageTag};
 pub use records::{HostStorage, Key, Location, Mode, Segment, Sharing, StorageRecord, TensorRecord};
-pub use transfer::{Listing, RetainedWeights, WeightsManifest};
+pub use transfer::{ByteSpan, Listing, RetainedWeights, WeightsManifest};

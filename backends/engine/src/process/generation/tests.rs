@@ -334,10 +334,11 @@ impl crate::runner::Runner for SourceCheckRunner {
         &mut self,
         _: &crate::batch::Batch,
         _: &crate::memory::tables::BlockTables,
-    ) -> crate::worker::Result<platform::Done<crate::batch::BatchOutput>> {
+    ) -> crate::worker::Result<platform::Event<platform::Completed, crate::batch::BatchOutput>>
+    {
         // The runner holds no device and issues nothing: its work ends as it is made.
         Ok(
-            platform::Pending::new(crate::batch::BatchOutput::default(), Vec::new(), Vec::new())
+            platform::Event::pending(crate::batch::BatchOutput::default(), Vec::new(), Vec::new())
                 .wait()?,
         )
     }
@@ -345,8 +346,8 @@ impl crate::runner::Runner for SourceCheckRunner {
     fn copy(
         &mut self,
         _: &[crate::memory::tables::BlockCopy],
-    ) -> platform::Pending<crate::worker::Result<()>> {
-        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
+    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
+        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
     }
 
     fn maps(&mut self, _: u8) -> bool {
@@ -401,7 +402,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
                 &[(0, 64)],
                 &[0],
             ),
-            crate::worker::Sequences::new(crate::executor::tests::GROUP, 1, Vec::new()),
+            crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
             0,
         )
         .unwrap(),

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ops::moe::ExpertLoad;
 use platform::private::{self, PrivateAllocation};
-use platform::{Behind, PinnedBuffer, Stream};
+use platform::{Event, Pending, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -36,7 +36,7 @@ pub(super) struct Counters {
     /// Where a read copies them.
     host: Arc<PinnedBuffer>,
     /// The read's copy issued that no take has consumed yet, behind its point.
-    reading: Option<Behind>,
+    reading: Option<Event<Pending>>,
     /// Every counter's value at the last read a take consumed.
     taken: Vec<u64>,
     /// The stream the counters are written and read on: the runner's.
@@ -124,7 +124,7 @@ impl Counters {
         let mut gained = BTreeMap::new();
 
         if let Some(reading) = &mut self.reading {
-            if !reading.poll()? {
+            if !reading.is_complete()? {
                 return Ok(gained);
             }
             self.reading = None;
@@ -139,7 +139,7 @@ impl Counters {
             &self.device.lease().slice(0, self.host.len() as u64)?,
             &self.stream,
         )?;
-        self.reading = Some(copied.behind()?);
+        self.reading = Some(copied.record()?);
 
         Ok(gained)
     }

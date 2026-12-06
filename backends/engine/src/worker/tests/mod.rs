@@ -19,7 +19,7 @@ use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Page, Request
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
-use super::{Change, Closing, Sequences, Worker};
+use super::{Change, Closing, Watermark, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
@@ -253,7 +253,7 @@ impl Runner for LoggingRunner {
         &mut self,
         batch: &Arc<Batch>,
         tables: &BlockTables,
-        _copies: &mut Option<platform::Pending<()>>,
+        _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Waker,
     ) -> Result<bool> {
         let _ = tables;
@@ -271,7 +271,7 @@ impl Runner for LoggingRunner {
         &mut self,
         batch: &Batch,
         tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         // The landing of a batch `start` launched, once its device work ended.
         if let Some(at) = self.launched.iter().position(|id| *id == batch.id.0) {
             self.launched.remove(at);
@@ -336,9 +336,9 @@ impl Runner for LoggingRunner {
     fn write_tables(
         &mut self,
         changes: &[crate::memory::tables::Change],
-    ) -> Result<platform::Pending<()>> {
+    ) -> Result<platform::Event<platform::Pending>> {
         let Some(refusing) = self.writes.as_mut() else {
-            return Ok(platform::Pending::new((), Vec::new(), Vec::new()));
+            return Ok(platform::Event::empty());
         };
         let positions: Vec<(u32, u32, Option<Run>)> = changes
             .iter()
@@ -354,7 +354,7 @@ impl Runner for LoggingRunner {
             return Err(Error::Invalid("the runner refuses the write".into()));
         }
         self.state(format!("write {positions:?}"));
-        Ok(platform::Pending::new((), Vec::new(), Vec::new()))
+        Ok(platform::Event::empty())
     }
 
     fn maps(&mut self, region: u8) -> bool {
@@ -363,7 +363,10 @@ impl Runner for LoggingRunner {
 
     /// Issues the moves through the page-work hook a step runner issues them through, when the
     /// test gave the runner one; refuses them otherwise, as a runner that maps no arena does.
-    fn move_pages(&mut self, moves: &[(Page, Page)]) -> Result<Option<platform::Pending<()>>> {
+    fn move_pages(
+        &mut self,
+        moves: &[(Page, Page)],
+    ) -> Result<Option<platform::Event<platform::Pending>>> {
         match self.page_work.as_mut() {
             Some(hook) => {
                 let mut completion = None;
@@ -376,7 +379,7 @@ impl Runner for LoggingRunner {
         }
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Pending<Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Event<platform::Pending, Result<()>> {
         let copies: Vec<(u64, Vec<(Run, Run)>)> = copies
             .iter()
             .map(|copy| {
@@ -389,14 +392,16 @@ impl Runner for LoggingRunner {
             .collect();
         self.state(format!("copy {copies:?}"));
         // The runner holds no device: its copies are issued on no stream.
-        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
+        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
     }
 }
 
 /// The output of a batch whose runner holds no device and issues nothing: its work ends as it is
 /// made.
-fn issued_nothing(output: BatchOutput) -> Result<platform::Done<BatchOutput>> {
-    Ok(platform::Pending::new(output, Vec::new(), Vec::new()).wait()?)
+fn issued_nothing(
+    output: BatchOutput,
+) -> Result<platform::Event<platform::Completed, BatchOutput>> {
+    Ok(platform::Event::pending(output, Vec::new(), Vec::new()).wait()?)
 }
 
 /// A call's output that sampled `token`.
@@ -446,18 +451,18 @@ fn replacing(serving: &Generation, number: u64, operator: &str) -> Arc<Generatio
 fn spawn(
     runners: Vec<Box<dyn Runner>>,
     kernels: &Arc<Generation>,
-    sequences: &Arc<Sequences>,
+    watermark: &Arc<Watermark>,
     rank: usize,
     regions: &[u8],
 ) -> Worker {
     let mapped: Vec<(u8, u64)> = regions.iter().map(|&region| (region, UNIT)).collect();
-    let tables = BlockTables::new(sequences.group(), &mapped, &[0; 4]);
+    let tables = BlockTables::new(watermark.group(), &mapped, &[0; 4]);
     Worker::spawn(
         None,
         runners,
         Arc::clone(kernels),
         tables,
-        Arc::clone(sequences),
+        Arc::clone(watermark),
         rank,
     )
     .unwrap()
@@ -480,8 +485,8 @@ fn worker(names: &[&'static str], log: &Log) -> (Worker, Arc<Generation>) {
         })
         .collect();
 
-    let sequences = Sequences::new(GROUP, 1, Vec::new());
-    let worker = spawn(runners, &kernels, &sequences, 0, &[DEVICE, HOST]);
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(runners, &kernels, &watermark, 0, &[DEVICE, HOST]);
     (worker, kernels)
 }
 
@@ -628,21 +633,21 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
 
 /// A worker of one rank over one runner `a` whose steps are in flight across two turns, the
 /// group's sequences, and the runner's launches with what lands each.
-fn in_flight(log: &Log) -> (Worker, Arc<Sequences>, Receiver<(u64, Waker)>) {
+fn in_flight(log: &Log) -> (Worker, Arc<Watermark>, Receiver<(u64, Waker)>) {
     let kernels = serving();
     let (launches, launched) = crossbeam_channel::unbounded();
     let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), log);
     runner.in_flight = Some(launches);
 
-    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(runner)],
         &kernels,
-        &sequences,
+        &watermark,
         0,
         &[DEVICE, HOST],
     );
-    (worker, sequences, launched)
+    (worker, watermark, launched)
 }
 
 #[test]
@@ -1132,11 +1137,11 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
     let (release_batch, released) = crossbeam_channel::bounded::<()>(1);
     let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
     runner.held = Some((vec![5], entered, released));
-    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
     let first = spawn(
         vec![Box::new(runner)],
         &kernels,
-        &sequences,
+        &watermark,
         0,
         &[DEVICE, HOST],
     );

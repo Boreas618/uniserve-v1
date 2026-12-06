@@ -11,8 +11,8 @@ use crate::driver::{Driver, driver, in_context, reserve_addresses};
 use crate::regions::Region;
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceGuard, DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Quiet, Result,
-    WriteLease, lock, reclaim,
+    DeviceGuard, DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Quiet, ReadWrite,
+    Result, lock, reclaim,
 };
 
 /// One owned reference to a CUDA VMM physical allocation (`CUmemGenericAllocationHandle`).
@@ -1779,7 +1779,7 @@ struct DualSegmentPlan {
 ///
 /// Adjacent [`SegmentKind::DualReadOnly`] segments remain contiguous in `rw_range` so multi-segment
 /// blocks (such as KV blocks straddling 2 MiB segments in `ImmutableArena`) resolve to one
-/// contiguous [`WriteLease`]. Runs of `DualReadOnly` segments separated by a `Guard` or
+/// contiguous `Lease<ReadWrite>`. Runs of `DualReadOnly` segments separated by a `Guard` or
 /// `ReadWrite` segment are separated by a `granularity`-byte guard hole in `rw_range`, and
 /// `rw_range` is flanked by leading and trailing `granularity`-byte guard holes whenever at least
 /// one `DualReadOnly` segment exists.
@@ -1991,7 +1991,7 @@ struct ParkedSegment {
 }
 
 /// Same-process single-handle VMM dual mapping with inline [`SegmentKind::Guard`] pages and
-/// compile-time isolation of the base-private writable alias ([`WriteLease`]).
+/// compile-time isolation of the base-private writable alias (`Lease<ReadWrite>`).
 ///
 /// Built directly on [`VirtualRange`] and [`PhysicalAllocation`]:
 ///
@@ -2002,7 +2002,7 @@ struct ParkedSegment {
 ///   segment with [`Protection::ReadWrite`] for `device` alone, backed by the **exact same single**
 ///   `CUmemGenericAllocationHandle` as its [`Protection::ReadOnly`] mapping in `kernel_range`.
 /// - The `rw` alias is never exposed as a [`Lease`], [`DevicePtr`], or raw address; callers reach
-///   it exclusively through [`WriteLease`], which cannot construct `ops` tensors or enter
+///   it exclusively through `Lease<ReadWrite>`, which cannot construct `ops` tensors or enter
 ///   `Handles<ObjectEntry>`.
 /// - On drop, `rw_range` unmaps and frees before `kernel_range` unmaps, frees, and releases the
 ///   backing physical handles in FIFO reclaimer order.
@@ -3303,17 +3303,17 @@ impl DualMapping {
         Ok(unsafe { Lease::new(owner, range) })
     }
 
-    /// Base-private [`WriteLease`] for [`SegmentKind::DualReadOnly`] segment `index`.
+    /// Base-private [`Lease<ReadWrite>`] for [`SegmentKind::DualReadOnly`] segment `index`.
     ///
-    /// The returned [`WriteLease`] cannot be converted into a [`Lease`], [`DevicePtr`],
-    /// `ops::Tensor`, or `Handles<ObjectEntry>`.
-    pub fn segment_write_lease(self: &Arc<Self>, index: usize) -> Result<WriteLease> {
+    /// The returned [`Lease<ReadWrite>`] cannot be converted into a kernel-facing [`Lease`],
+    /// [`DevicePtr`], `ops::Tensor`, or `Handles<ObjectEntry>`.
+    pub fn segment_write_lease(self: &Arc<Self>, index: usize) -> Result<Lease<ReadWrite>> {
         // SAFETY: `Arc<Self>` keeps `self` alive until every write lease drops.
         unsafe { self.segment_write_lease_with(Arc::clone(self), index) }
     }
 
-    /// Base-private [`WriteLease`] for [`SegmentKind::DualReadOnly`] segment `index`, sharing
-    /// `owner`.
+    /// Base-private [`Lease<ReadWrite>`] for [`SegmentKind::DualReadOnly`] segment `index`,
+    /// sharing `owner`.
     ///
     /// # Safety
     ///
@@ -3322,7 +3322,7 @@ impl DualMapping {
         &self,
         owner: Arc<T>,
         index: usize,
-    ) -> Result<WriteLease> {
+    ) -> Result<Lease<ReadWrite>> {
         let Some(seg) = self.segments.get(index) else {
             return Err(Error::invalid(format!("segment {index} does not exist")));
         };
@@ -3346,19 +3346,24 @@ impl DualMapping {
             seg.mapped,
         );
         // SAFETY: `range` lies exclusively in `rw_range` (`ReadWrite`), owned by `owner`.
-        Ok(unsafe { WriteLease::from_lease(Lease::new(owner, range)) })
+        Ok(unsafe { Lease::<ReadWrite>::new_read_write(owner, range) })
     }
 
-    /// Base-private [`WriteLease`] corresponding to kernel-range byte span
+    /// Base-private [`Lease<ReadWrite>`] corresponding to kernel-range byte span
     /// `[kernel_offset, kernel_offset + bytes)`, validated to lie entirely within a contiguous
     /// mapped [`SegmentKind::DualReadOnly`] run (supporting multi-segment blocks straddling 2 MiB
     /// boundaries in `ImmutableArena`).
-    pub fn write_lease_at(self: &Arc<Self>, kernel_offset: u64, bytes: u64) -> Result<WriteLease> {
+    pub fn write_lease_at(
+        self: &Arc<Self>,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<Lease<ReadWrite>> {
         // SAFETY: `Arc<Self>` keeps `self` alive until every write lease drops.
         unsafe { self.write_lease_at_with(Arc::clone(self), kernel_offset, bytes) }
     }
 
-    /// Base-private [`WriteLease`] for `[kernel_offset, kernel_offset + bytes)`, sharing `owner`.
+    /// Base-private [`Lease<ReadWrite>`] for `[kernel_offset, kernel_offset + bytes)`, sharing
+    /// `owner`.
     ///
     /// # Safety
     ///
@@ -3368,14 +3373,14 @@ impl DualMapping {
         owner: Arc<T>,
         kernel_offset: u64,
         bytes: u64,
-    ) -> Result<WriteLease> {
+    ) -> Result<Lease<ReadWrite>> {
         let rw_base = self
             .rw_address
             .ok_or_else(|| Error::invalid("dual mapping holds no write alias"))?;
         let (rw_offset, len) = resolve_write_span_offsets(&self.segments, kernel_offset, bytes)?;
         let range = DeviceRange::new(DevicePtr::from_address(rw_base + rw_offset), len);
         // SAFETY: `range` lies inside mapped contiguous `DualReadOnly` segments of `rw_range`.
-        Ok(unsafe { WriteLease::from_lease(Lease::new(owner, range)) })
+        Ok(unsafe { Lease::<ReadWrite>::new_read_write(owner, range) })
     }
 
     /// Validates that segment `index` exists, is not a [`SegmentKind::Guard`] hole, and is not

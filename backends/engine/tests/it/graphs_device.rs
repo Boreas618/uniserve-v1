@@ -326,7 +326,7 @@ impl Runner for TinyRunner {
         &mut self,
         _batch: &Batch,
         _tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
     }
 }
@@ -588,7 +588,7 @@ impl Runner for Copies {
         &mut self,
         _batch: &Batch,
         _tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
     }
 }

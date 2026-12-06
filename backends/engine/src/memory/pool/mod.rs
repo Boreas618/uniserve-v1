@@ -70,7 +70,9 @@ pub(crate) mod tables;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use platform::{Behind, CopyBatch, DeviceId, Issued, Lease, Pending, SmCopyBatch, Stream};
+use platform::{
+    CopyBatch, DeviceId, Event, Lease, Pending, ReadWrite, Recording, SmCopyBatch, Stream,
+};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -756,15 +758,15 @@ impl KvCacheMemory {
     }
 
     /// Marks `[first, first + count)` written (`1u8`) in appended class `class`'s per-page state
-    /// through the base-private `WriteLease` (for immutable pages) or RW `Lease` (for mutable
-    /// pages).
+    /// through the base-private `Lease<ReadWrite>` (for immutable pages) or RW `Lease` (for
+    /// mutable pages).
     pub fn mark_pages_written(
         &self,
         class: u8,
         first: usize,
         count: usize,
         stream: &Stream,
-    ) -> Result<Issued> {
+    ) -> Result<Event<Recording>> {
         self.per_page(class)?.mark_written(first, count, stream)
     }
 
@@ -1209,9 +1211,9 @@ impl KvCacheMemory {
                 platform::trace::try_place_batch(&places)?;
             }
 
-            let mut filled = Issued::new(stream);
+            let mut filled = Event::recording(stream);
 
-            // One fill per range of side-by-side placed blocks, using `write_fill_u8` if any
+            // One fill per range of side-by-side placed blocks, using `Lease<ReadWrite>` if any
             // cleared range falls in hardware-RO `ImmutableArena`.
             if !scratch.cleared_rw.is_empty() {
                 byte_runs_into(&mut scratch.cleared_rw, &mut scratch.byte_runs);
@@ -1224,7 +1226,7 @@ impl KvCacheMemory {
                 byte_runs_into(&mut scratch.cleared_ro, &mut scratch.byte_runs);
                 for &(start, end) in &scratch.byte_runs {
                     let write = self.arena.write_lease_at(start, end - start)?;
-                    filled.join(platform::write_fill_u8(&write, 0, stream)?)?;
+                    filled.join(platform::fill_u8(&write, 0, stream)?)?;
                 }
             }
             if trace_issues && !scratch.cleared_pages.is_empty() {
@@ -1339,7 +1341,7 @@ impl KvCacheMemory {
     ) -> Result<()> {
         let bytes = self.arena.held_bytes();
         let aligned_bytes = bytes & !3_u64;
-        let mut filled = Issued::new(stream);
+        let mut filled = Event::recording(stream);
         if aligned_bytes > 0 {
             filled.join(platform::fill_u32(
                 &self.arena.range(0, aligned_bytes)?,
@@ -1458,7 +1460,7 @@ impl KvCacheMemory {
         &mut self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Option<Pending<()>>> {
+    ) -> Result<Option<Event<Pending>>> {
         let (arena_rw, arena_ro) = self.region_ids();
         let mut translated = Vec::with_capacity(moves.len());
         for (from, to) in moves {
@@ -1495,16 +1497,14 @@ impl KvCacheMemory {
             for &(from_off, to_off, bytes, dst_is_ro) in &translated {
                 let src = self.arena.range(from_off, bytes)?;
                 if dst_is_ro {
-                    batch.push_write(self.arena.write_lease_at(to_off, bytes)?, src)?;
+                    batch.push(self.arena.write_lease_at(to_off, bytes)?, src)?;
                 } else {
                     batch.push(self.arena.range(to_off, bytes)?, src)?;
                 }
                 self.push_matching_per_page_sm_move(&mut batch, from_off, to_off, bytes)?;
             }
             if let Some(copier) = self.publisher.copier_mut() {
-                return Ok(Some(
-                    copier.submit(&batch, stream)?.behind()?.into_pending(()),
-                ));
+                return Ok(Some(copier.submit(&batch, stream)?.record()?));
             }
         }
 
@@ -1512,7 +1512,7 @@ impl KvCacheMemory {
         for &(from_off, to_off, bytes, dst_is_ro) in &translated {
             let src = self.arena.range(from_off, bytes)?;
             if dst_is_ro {
-                batch.push_write(self.arena.write_lease_at(to_off, bytes)?, src)?;
+                batch.push(self.arena.write_lease_at(to_off, bytes)?, src)?;
             } else {
                 batch.push(self.arena.range(to_off, bytes)?, src)?;
             }
@@ -1552,7 +1552,7 @@ impl KvCacheMemory {
                 }
             }
         }
-        Ok(Some(batch.submit(stream)?.behind()?.into_pending(())))
+        Ok(Some(batch.submit(stream)?.record()?))
     }
 
     /// Issues `restores`, a batch's state restores, each the pages of a checkpoint (which may live
@@ -1616,7 +1616,7 @@ impl KvCacheMemory {
             for (source, _, src_off, dst_off, dst_is_ro) in pairs {
                 let src = self.arena.range(src_off, source.bytes)?;
                 if dst_is_ro {
-                    batch.push_write(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
+                    batch.push(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
                 } else {
                     batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
                 }
@@ -1633,7 +1633,7 @@ impl KvCacheMemory {
         for (source, _, src_off, dst_off, dst_is_ro) in pairs {
             let src = self.arena.range(src_off, source.bytes)?;
             if dst_is_ro {
-                batch.push_write(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
+                batch.push(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
             } else {
                 batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
             }
@@ -1756,7 +1756,7 @@ impl KvCacheMemory {
         &mut self,
         copies: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Vec<Behind>> {
+    ) -> Result<Vec<Event<Pending>>> {
         if copies.is_empty() {
             return Ok(Vec::new());
         }
@@ -1779,7 +1779,7 @@ impl KvCacheMemory {
 
         enum CopyDst {
             Lease(Lease),
-            Write(platform::WriteLease),
+            Write(Lease<ReadWrite>),
         }
 
         // Every copy as `(destination, source, inside the arena)`.
@@ -1837,7 +1837,7 @@ impl KvCacheMemory {
                 if *held == inside {
                     match to {
                         CopyDst::Lease(dst) => batch.push(dst.clone(), from.clone())?,
-                        CopyDst::Write(dst) => batch.push_write(dst.clone(), from.clone())?,
+                        CopyDst::Write(dst) => batch.push(dst.clone(), from.clone())?,
                     }
                 }
             }
@@ -1862,7 +1862,7 @@ impl KvCacheMemory {
                     )?;
                 }
             }
-            let result = (|| -> Result<Behind> {
+            let result = (|| -> Result<Event<Pending>> {
                 // The host tier's copy stream is timed by events around each issue
                 // (`profiling::copies`): CUPTI records no batch of copies.
                 let timed = (!inside).then(crate::profiling::copies::take_pair);
@@ -1875,7 +1875,7 @@ impl KvCacheMemory {
                     ended.record(on)?;
                     crate::profiling::copies::record(started, ended);
                 }
-                Ok(submitted.behind()?)
+                Ok(submitted.record()?)
             })();
             match result {
                 Ok(copied) => events.push(copied),

@@ -42,7 +42,8 @@ use nn::{Layout, Region, WeightKey};
 use storage::Key;
 use storage::manifest::weights::{Fingerprints, RetainedStorage, VERSION};
 use storage::manifest::{
-    Binding, Canonical, Chunk, Encoding, Field, Logical, Segment, Span, Storage, StorageLayout,
+    Binding, Canonical, Chunk, Encoding, Field, IndexRange, Logical, Segment, Storage,
+    StorageLayout,
 };
 
 use crate::error::{Error, Result};
@@ -128,7 +129,7 @@ fn logical(region: &Region) -> Logical {
             runs.iter()
                 .map(|&(start, count)| {
                     let segment = Segment {
-                        span: Span::range(start, count),
+                        span: IndexRange::range(start, count),
                         local,
                     };
                     local += count;

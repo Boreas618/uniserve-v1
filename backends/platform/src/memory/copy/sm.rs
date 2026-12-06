@@ -21,10 +21,10 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
-use super::{require_batch_stream, require_same_length, trace_copy_ends};
-use crate::memory::lease::{Behind, Issued, Lease, Memory, WriteLease};
+use super::{require_batch_stream, require_same_length, trace_copy_raw};
+use crate::memory::lease::{Access, CopyDst, Event, Lease, Memory, Pending, Recording};
 use crate::{
-    Device, DeviceAllocation, DeviceId, Error, Event, Function, LaunchConfig, Library,
+    CudaEvent, Device, DeviceAllocation, DeviceId, Error, Function, LaunchConfig, Library,
     PinnedBuffer, Result, Stream,
 };
 
@@ -84,7 +84,7 @@ const _: () = {
 /// read by another entry in the same batch.
 #[derive(Clone, Debug, Default)]
 pub struct SmCopyBatch {
-    entries: Vec<(Lease, Lease)>,
+    entries: Vec<(CopyDst, Lease)>,
     total_bytes: u64,
 }
 
@@ -102,15 +102,16 @@ impl SmCopyBatch {
         }
     }
 
-    /// Adds a device-to-device copy from `from` into `to`. Zero-byte copies are ignored.
+    /// Adds a device-to-device copy from `from` into `to` (whether kernel-facing [`Lease`] or
+    /// base-private [`Lease<crate::ReadWrite>`]). Zero-byte copies are ignored.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when the leases differ in length or either end is not device
     /// memory (copies touching host memory use [`super::CopyBatch`]).
-    pub fn push(&mut self, to: Lease, from: Lease) -> Result<()> {
+    pub fn push<A: Access>(&mut self, to: Lease<A>, from: Lease) -> Result<()> {
         require_same_length(to.bytes(), from.bytes())?;
-        if to.memory() != Memory::Device || from.memory() != Memory::Device {
+        if to.raw_memory() != Memory::Device || from.memory() != Memory::Device {
             return Err(Error::invalid(
                 "batched SM copies operate only between device memory leases",
             ));
@@ -120,22 +121,8 @@ impl SmCopyBatch {
             return Ok(());
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.push((to, from));
+        self.entries.push((to.into_copy_dst(), from));
         Ok(())
-    }
-
-    /// Adds a device-to-device copy from `from` into the base-private writable alias `to`.
-    /// Zero-byte copies are ignored.
-    ///
-    /// Used by Layer 3 `Publisher` to publish committed KV blocks and recurrent checkpoints into
-    /// `ImmutableArena` through its private `immut_rw` alias without exposing writable addresses
-    /// to kernel interfaces.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::push`].
-    pub fn push_write(&mut self, to: WriteLease, from: Lease) -> Result<()> {
-        self.push(to.inner().clone(), from)
     }
 
     /// Number of non-empty copies in the batch.
@@ -157,11 +144,6 @@ impl SmCopyBatch {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
-    }
-
-    /// Iterates over `(destination, source)` lease pairs in insertion order.
-    pub fn iter(&self) -> impl Iterator<Item = &(Lease, Lease)> + '_ {
-        self.entries.iter()
     }
 
     /// Encodes every entry as an [`SmCopyDesc`] in insertion order.
@@ -242,7 +224,7 @@ const fn target_ctas_for_sms(multiprocessors: u32) -> u32 {
 ///
 /// Descriptors are written into a device-mapped page-locked host ring (`CU_MEMHOSTALLOC_DEVICEMAP`)
 /// and read directly by `batched_sm_copy` with zero `cuMemcpyAsync` H2D copy-engine handoffs on
-/// the compute stream. Each staged slice is reclaimed lazily once its [`Behind`] stream point has
+/// the compute stream. Each staged slice is reclaimed lazily once its `Event<Pending>` stream point has
 /// passed, so back-to-back batches never overwrite descriptors still being read by earlier
 /// launches.
 pub struct SmCopier {
@@ -254,7 +236,7 @@ pub struct SmCopier {
     /// contract); dynamic launches read descriptors zero-copy from `host_ring.device_address()`.
     _device_ring: Lease,
     head: usize,
-    held: VecDeque<(usize, usize, Behind)>,
+    held: VecDeque<(usize, usize, Event<Pending>)>,
 }
 
 impl SmCopier {
@@ -335,10 +317,10 @@ impl SmCopier {
     ///
     /// # Errors
     ///
-    /// Propagates any sticky CUDA error observed while polling a prior launch's [`Behind`] point.
+    /// Propagates any sticky CUDA error observed while polling a prior launch's `Event<Pending>` point.
     pub fn reclaim_completed(&mut self) -> Result<()> {
         while let Some((_, _, work)) = self.held.front_mut() {
-            if !work.poll()? {
+            if !work.is_complete()? {
                 break;
             }
             self.held.pop_front();
@@ -370,7 +352,9 @@ impl SmCopier {
                 return Ok(start);
             }
             match self.held.pop_front() {
-                Some((_, _, work)) => work.wait()?,
+                Some((_, _, work)) => {
+                    work.wait()?;
+                }
                 None => {
                     return Err(Error::invalid(format!(
                         "an SM copy descriptor slice of {bytes} bytes exceeds staging ring \
@@ -382,7 +366,7 @@ impl SmCopier {
         }
     }
 
-    /// Submits every copy in `batch` on `stream` in stream order, returning [`Issued`] holding
+    /// Submits every copy in `batch` on `stream` in stream order, returning `Event<Recording>` holding
     /// every operand's [`Lease`] until the device passes the launch(es).
     ///
     /// If `ready` is provided, `stream` waits on `ready` (`E_ready`) before executing the copy.
@@ -398,9 +382,9 @@ impl SmCopier {
         &mut self,
         batch: &SmCopyBatch,
         stream: &Stream,
-        ready: Option<&Event>,
-        published: Option<&Event>,
-    ) -> Result<Issued> {
+        ready: Option<&CudaEvent>,
+        published: Option<&CudaEvent>,
+    ) -> Result<Event<Recording>> {
         if stream.device() != self.device {
             return Err(Error::invalid(format!(
                 "SM copier belongs to {} but stream belongs to {}",
@@ -408,7 +392,7 @@ impl SmCopier {
                 stream.device()
             )));
         }
-        let mut issued = Issued::new(stream);
+        let mut issued = Event::recording(stream);
         if batch.is_empty() {
             if let Some(ready) = ready {
                 stream.wait_event(ready)?;
@@ -426,8 +410,8 @@ impl SmCopier {
         let max_descs = self.max_descriptors_per_launch().max(1);
         let mut total_descs = 0usize;
         for (to, from) in &batch.entries {
-            trace_copy_ends(stream, to, from, true)?;
-            issued.hold(to.clone());
+            trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
+            issued.hold_erased(to.clone().into_held());
             issued.hold(from.clone());
             total_descs = total_descs.saturating_add(
                 usize::try_from(to.bytes().div_ceil(SM_COPY_SLICE_BYTES)).unwrap_or(usize::MAX),
@@ -471,7 +455,7 @@ impl SmCopier {
             }
             fence(Ordering::Release);
 
-            let mut staging_issued = Issued::new(stream);
+            let mut staging_issued = Event::recording(stream);
             staging_issued.hold(host_lease.slice(start as u64, desc_bytes as u64)?);
 
             let count = u32::try_from(chunk_len)
@@ -492,7 +476,7 @@ impl SmCopier {
             // PDL overlap can occur.
             unsafe { self.kernel.launch_ex(stream, &config, &mut params) }?;
 
-            let staging_done = staging_issued.behind()?;
+            let staging_done = staging_issued.record()?;
             self.held
                 .push_back((start, start + desc_bytes, staging_done));
             remaining_descs -= chunk_len;
@@ -505,7 +489,7 @@ impl SmCopier {
     }
 
     /// Convenience wrapper over [`Self::submit_ordered`] with no explicit cross-stream events.
-    pub fn submit(&mut self, batch: &SmCopyBatch, stream: &Stream) -> Result<Issued> {
+    pub fn submit(&mut self, batch: &SmCopyBatch, stream: &Stream) -> Result<Event<Recording>> {
         self.submit_ordered(batch, stream, None, None)
     }
 
@@ -721,12 +705,13 @@ mod tests {
     }
 
     #[test]
-    fn sm_copy_batch_push_write_and_device_ring_validation() {
+    fn sm_copy_batch_push_read_write_and_device_ring_validation() {
         let mut batch = SmCopyBatch::new();
+        let range = DeviceRange::new(DevicePtr::from_address(0x5000), 128);
         // SAFETY: synthetic device lease for unit validation only.
-        let write_to = unsafe { WriteLease::from_lease(fake_lease(0x5000, 128, Memory::Device)) };
+        let write_to = unsafe { Lease::<crate::ReadWrite>::new_read_write(Arc::new(()), range) };
         let read_from = fake_lease(0x6000, 128, Memory::Device);
-        batch.push_write(write_to, read_from).unwrap();
+        batch.push(write_to, read_from).unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.total_bytes(), 128);
         assert_eq!(

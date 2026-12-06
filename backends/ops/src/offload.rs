@@ -46,7 +46,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use platform::{CaptureStatus, Event, EventFlags, Issued, Lease, Stream};
+use platform::{CaptureStatus, CudaEvent, Event, EventFlags, Lease, Recording, Stream};
 
 use crate::abi::Word;
 use crate::base::{Captured, Error, Result, hold};
@@ -432,30 +432,30 @@ pub(crate) struct Streaming {
     copy: Stream,
     ring: Ring,
     /// Per slot, recorded on the copy stream behind the copy of the layer the slot holds.
-    ready: Vec<Event>,
+    ready: Vec<CudaEvent>,
     /// Per slot, recorded on the computing stream behind the stretch's last launch that read the
     /// slot, which a copy into the slot waits for; `reads[slot]` once one was recorded since the
     /// copy stream last followed the computing stream.
-    read: Vec<Event>,
+    read: Vec<CudaEvent>,
     reads: Vec<bool>,
     /// Recorded on the computing stream when the first copy after a join is issued: every copy
     /// follows the work queued before it.
-    fork: Event,
+    fork: CudaEvent,
     forked: bool,
     /// Whether this state's eager stretch holds the stack's slots ([`claim`]).
     claimed: bool,
     /// Recorded on the copy stream behind the last copy, which the computing stream waits for at
     /// a join; `pending` while a copy was issued since the last join.
-    joined: Event,
+    joined: CudaEvent,
     pending: bool,
     /// The leases of the eager copies issued since the last join, returned behind a point on the
     /// copy stream at the join.
-    issued: Option<Issued>,
+    issued: Option<Event<Recording>>,
 }
 
 impl Streaming {
     fn new(stack: &Stack, compute: &Stream) -> Result<Self> {
-        let event = || Event::new(EventFlags::default());
+        let event = || CudaEvent::new(EventFlags::default());
         Ok(Self {
             base: stack.base,
             copy: Stream::new(compute.device())?,
@@ -505,7 +505,7 @@ impl Streaming {
                 } else {
                     // A capture: its graph copies at each replay, and keeps the leases.
                     let mut keeper = Captured::current()?;
-                    platform::Recording::new(&self.copy, &mut keeper)?.copy(&to, source)?;
+                    platform::CopyRecorder::new(&self.copy, &mut keeper)?.copy(&to, source)?;
                 }
             }
             self.ready[slot].record(&self.copy)?;

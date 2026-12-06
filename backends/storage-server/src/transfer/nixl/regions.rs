@@ -74,7 +74,7 @@ pub(crate) struct Region {
 /// agent registered. Both have the same, nonzero length, and each names the
 /// key of the registration it lies in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Span {
+pub(crate) struct CopyDesc {
     pub(crate) source: Region,
     pub(crate) destination: Region,
 }

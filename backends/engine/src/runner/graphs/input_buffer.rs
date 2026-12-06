@@ -18,7 +18,9 @@
 use std::sync::Arc;
 
 use ops::InputCopy;
-use platform::{CopyBatch, DeviceId, Event, EventFlags, Issued, Lease, PinnedBuffer, Stream};
+use platform::{
+    CopyBatch, CudaEvent, DeviceId, Event, EventFlags, Lease, PinnedBuffer, Recording, Stream,
+};
 
 use crate::error::{Error, Result};
 use ops::allocator::ALIGNMENT;
@@ -36,7 +38,7 @@ enum Memory {
 /// A slot whose event was never recorded, or has completed, is free.
 struct Slot {
     memory: Memory,
-    event: Event,
+    event: CudaEvent,
 }
 
 /// A pool of slots of host memory, each holding one replay's columns and host values.
@@ -106,7 +108,7 @@ impl InputBuffer {
 
         self.slots.push(Slot {
             memory,
-            event: Event::new(EventFlags::default()),
+            event: CudaEvent::new(EventFlags::default()),
         });
         Ok(self.slots.len() - 1)
     }
@@ -177,7 +179,7 @@ impl InputBuffer {
         inputs: Option<&Lease>,
         column_bytes: u64,
         copies: &[InputCopy],
-    ) -> Result<Issued> {
+    ) -> Result<Event<Recording>> {
         let Memory::Pinned(memory) = &self.slots[slot].memory else {
             return Err(Error::State(
                 "an input buffer over ordinary host memory issues no copy",

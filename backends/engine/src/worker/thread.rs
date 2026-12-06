@@ -9,15 +9,15 @@ use std::time::{Duration, Instant};
 use hlse_core::scheduler::Rank;
 use ops::Generation;
 use platform::cupti::blocking::{Calls, Watched};
-use platform::{DeviceId, Done, Pending};
+use platform::{Completed, DeviceId, Event, Pending};
 use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
-    BatchEnd, COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled,
-    Reshape, Result, Sequences, Started, admitted, alone, empty, forwards,
+    COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
+    Result, Started, Watermark, admitted, alone, empty, forwards,
 };
 use crate::batch::{Batch, BatchOutput};
 use crate::memory::tables::{BlockCopy, BlockTables};
@@ -71,8 +71,8 @@ pub(super) struct Thread {
     counts_stated: std::time::Instant,
     /// The rank's device block tables.
     tables: BlockTables,
-    /// Where the rank states its ended sequence, as rank `rank`.
-    sequences: Arc<Sequences>,
+    /// Where the rank advances its ended sequence, as rank `rank`.
+    watermark: Arc<Watermark>,
     rank: usize,
     /// The rank's numbered jobs (the executor's verified [`Rank`]): the last it launched, the stamp
     /// of a request it applies; those still open, since a job of several turns ends with its last,
@@ -92,19 +92,19 @@ pub(super) struct Thread {
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
 /// leases and completion points. The batch's stamp on a `Moved` lets the buffer pool give the
 /// move's source out again once the group's `completed` passes the batch, so the batch's end,
-/// and with it `completed`, is made from observing this pending work ([`BatchEnd`]): the batch
-/// itself may run no device work behind the copies (a batch with no rows), or end failed.
+/// and with it `completed`, is made from observing this pending work: the batch itself may run no
+/// device work behind the copies (a batch with no rows), or end failed.
 #[derive(Default)]
 struct Carried {
     moved: Vec<Request>,
-    copies: Vec<Pending<()>>,
+    copies: Vec<Event<Pending>>,
 }
 
 /// What a turn returns when its job ended: the job's value, and for a numbered job that
-/// succeeded, the observed end of its device work, which states it ended ([`Thread::end`]).
+/// succeeded, the observed end of its device work carrying the sequence number ([`Thread::end`]).
 struct Ended {
     value: (BatchOutput, Vec<Request>),
-    end: Option<Done<BatchEnd>>,
+    end: Option<Event<Completed, u64>>,
 }
 
 impl Ended {
@@ -128,7 +128,7 @@ impl Thread {
         counters: Arc<Counters>,
         fault: Arc<Fault>,
         tables: BlockTables,
-        sequences: Arc<Sequences>,
+        watermark: Arc<Watermark>,
         rank: usize,
     ) -> Self {
         Self {
@@ -146,7 +146,7 @@ impl Thread {
             forwards: (0, 0),
             counts_stated: Instant::now(),
             tables,
-            sequences,
+            watermark,
             rank,
             numbered: Rank::new(),
             pending_passes: Vec::new(),
@@ -410,7 +410,7 @@ impl Thread {
             // Drop the scope as soon as `perform` finishes so `end`, `end_failed`, and
             // between-batches counter reads run outside any batch scope.
             let _traced = sequence.map(|sequence| {
-                platform::trace::batch(self.sequences.trace_rank(self.rank), sequence)
+                platform::trace::batch(self.watermark.trace_rank(self.rank), sequence)
             });
             self.perform(job, queued)
         };
@@ -472,14 +472,14 @@ impl Thread {
         }
     }
 
-    /// The job whose observed end is `end` ended: the rank states the last number it has ended
-    /// with every earlier one ended, from that observation.
-    fn end(&mut self, end: Done<BatchEnd>) {
-        let sequence = end.value().sequence();
+    /// The job whose observed end is `completed` ended: the rank advances the watermark to the
+    /// last number it has ended with every earlier one ended, from that observation.
+    fn end(&mut self, completed: Event<Completed, u64>) {
+        let sequence = *completed.value();
         match self.numbered.end(sequence) {
             Some(through) => self
-                .sequences
-                .ended(self.rank, end.map(|end| end.through(through))),
+                .watermark
+                .advance(self.rank, completed.map(|_| through)),
             None => tracing::error!(
                 device = ?self.device,
                 sequence,
@@ -493,7 +493,7 @@ impl Thread {
     /// while that is unknown it stays open, and nothing after it counts as ended.
     fn end_failed(&mut self, sequence: u64) {
         match self.quiesce() {
-            Ok(quiet) => self.end(quiet.map(|()| BatchEnd::of(sequence))),
+            Ok(quiet) => self.end(quiet.map(|()| sequence)),
             Err(error) => tracing::error!(
                 device = ?self.device,
                 sequence,
@@ -534,7 +534,7 @@ impl Thread {
                     self.pending_passes.push(gate);
                 }
                 // A passed job issues nothing on this rank's device: it ends as it is passed.
-                let end = Pending::new(BatchEnd::of(sequence), Vec::new(), Vec::new()).wait()?;
+                let end = Event::pending(sequence, Vec::new(), Vec::new()).wait()?;
                 Ok(ControlFlow::Break(Ended {
                     value: (BatchOutput::default(), Vec::new()),
                     end: Some(end),
@@ -622,7 +622,7 @@ impl Thread {
             if let Request::Lend { owner, .. } = request
                 && let Some(slot) = self.tables.slot(*owner)
             {
-                let mut settled = Pending::new((), Vec::new(), Vec::new());
+                let mut settled = Event::empty();
                 for runner in &mut self.runners {
                     settled.join(runner.settle_slot(slot)?);
                 }
@@ -762,7 +762,7 @@ impl Thread {
         &mut self,
         batch: &Batch,
         sequence: u64,
-        output: Result<Done<BatchOutput>>,
+        output: Result<Event<Completed, BatchOutput>>,
         started: Started,
         (queued, turned): (Duration, Instant),
     ) -> Result<Ended> {
@@ -779,7 +779,7 @@ impl Thread {
         // once the batch ended.
         let output = output.and_then(|output| {
             let mut pending = written;
-            pending.join(copied.unwrap_or_else(|| Pending::new((), Vec::new(), Vec::new())));
+            pending.join(copied.unwrap_or_else(Event::empty));
             if let Some(carried) = self.moved.get_mut(&sequence) {
                 for move_copy in std::mem::take(&mut carried.copies) {
                     pending.join(move_copy);
@@ -788,7 +788,7 @@ impl Thread {
             let carried = pending.wait()?;
             let (end, output) = carried
                 .join(output)
-                .map(|((), output)| (BatchEnd::of(sequence), output))
+                .map(|((), output)| (sequence, output))
                 .split();
             Ok((output, end))
         });
@@ -965,8 +965,8 @@ impl Thread {
     ///
     /// What a runner's table write fails with; the failed job observes the device before it
     /// gives anything up.
-    fn write_tables(&mut self) -> Result<Pending<()>> {
-        let mut written = Pending::new((), Vec::new(), Vec::new());
+    fn write_tables(&mut self) -> Result<Event<Pending>> {
+        let mut written = Event::empty();
         let changes = self.tables.changes();
         if changes.is_empty() {
             return Ok(written);
@@ -1053,7 +1053,7 @@ impl Thread {
     /// ([`Thread::copier`]). Returns the copies with whether each was issued and the pending work
     /// of those issued, with `written`, the table writes before the batch: a copy its runner
     /// cannot issue, or that no runner maps, is reported failed, and the batch still runs.
-    fn start_copies(&mut self, index: usize, budget: u64, written: Pending<()>) -> Started {
+    fn start_copies(&mut self, index: usize, budget: u64, written: Event<Pending>) -> Started {
         // The queue's order and each copy's bytes over the group are the same on every rank, so
         // every rank starts the same copies with this batch.
         let admitted = admitted(self.tables.queued_copies().map(|(_, bytes)| bytes), budget);
@@ -1099,7 +1099,7 @@ impl Thread {
         // Each runner issues its copies in one call, in the order they were queued, and returns
         // the pending work of what it issued, also when it refused part of them.
         let mut issued = BTreeMap::new();
-        let mut copied = Pending::new((), Vec::new(), Vec::new());
+        let mut copied = Event::empty();
         for (&runner, copies) in &given {
             let mut pending = self.runners[runner].copy(copies);
             let result = std::mem::replace(pending.value_mut(), Ok(()));
@@ -1290,7 +1290,7 @@ impl Thread {
     fn capture_cold(&mut self) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
-        let ranks = self.sequences.ranks();
+        let ranks = self.watermark.ranks();
 
         let mut buckets = Vec::new();
         for (index, runner) in self.runners.iter().enumerate() {
@@ -1599,7 +1599,7 @@ impl Thread {
     )> {
         let number = next.number();
         let rank = self.rank;
-        let ranks = self.sequences.ranks();
+        let ranks = self.watermark.ranks();
         let runner = self
             .runners
             .get_mut(index)
@@ -2057,11 +2057,11 @@ impl Thread {
     /// A device fault: whether the work ended is unknown then, and nothing is stated ended; the
     /// moves' pending work stays with its batches, and what it holds is never released before
     /// its points are observed.
-    fn quiesce(&mut self) -> Result<Done<()>> {
+    fn quiesce(&mut self) -> Result<Event<Completed>> {
         if let Some(device) = self.device {
             platform::quiesce(device)?;
         }
-        let mut pending = Pending::new((), Vec::new(), Vec::new());
+        let mut pending = Event::empty();
         for carried in self.moved.values_mut() {
             for move_copy in std::mem::take(&mut carried.copies) {
                 pending.join(move_copy);

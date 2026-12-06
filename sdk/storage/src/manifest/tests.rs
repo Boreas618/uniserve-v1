@@ -85,14 +85,14 @@ fn field(
 
 fn whole(extent: u64) -> Vec<Segment> {
     vec![Segment {
-        span: Span::range(0, extent),
+        span: IndexRange::range(0, extent),
         local: 0,
     }]
 }
 
 fn part(start: u64, count: u64) -> Vec<Segment> {
     vec![Segment {
-        span: Span::range(start, count),
+        span: IndexRange::range(start, count),
         local: 0,
     }]
 }
@@ -151,11 +151,11 @@ fn moe_rank(tp: u64, t: u64, ep: u64, e: u64) -> Vec<Storage> {
             part(e * local_experts, local_experts),
             vec![
                 Segment {
-                    span: Span::range(channel * width, width),
+                    span: IndexRange::range(channel * width, width),
                     local: 0,
                 },
                 Segment {
-                    span: Span::range(intermediate + channel * width, width),
+                    span: IndexRange::range(intermediate + channel * width, width),
                     local: width,
                 },
             ],
@@ -941,7 +941,7 @@ fn position_mod_n_and_strided_indices_redistribute() {
                 "kv",
                 32,
                 vec![Segment {
-                    span: Span {
+                    span: IndexRange {
                         start: rank,
                         count: 16,
                         step: 2,
@@ -3285,9 +3285,9 @@ const TOKENS: u64 = 150;
 /// the heads.
 fn kv_heads(rank: u64, ranks: u64) -> Segment {
     let span = if ranks <= KV_HEADS {
-        Span::range(rank * KV_HEADS / ranks, KV_HEADS / ranks)
+        IndexRange::range(rank * KV_HEADS / ranks, KV_HEADS / ranks)
     } else {
-        Span::range(rank / (ranks / KV_HEADS), 1)
+        IndexRange::range(rank / (ranks / KV_HEADS), 1)
     };
     Segment { span, local: 0 }
 }

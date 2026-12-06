@@ -29,7 +29,7 @@ fn ranks(ranks: usize, log: &Log) -> (Vec<LoggingRunner>, Arc<Generation>) {
 fn group(
     ranks: (Vec<LoggingRunner>, Arc<Generation>),
     registers: Vec<(QueuePair, usize)>,
-) -> (Route, Vec<Arc<Worker>>, Arc<Sequences>) {
+) -> (Route, Vec<Arc<Worker>>, Arc<Watermark>) {
     let regions = vec![vec![DEVICE, HOST]; ranks.0.len()];
     mapping(ranks, registers, &regions)
 }
@@ -39,8 +39,8 @@ fn mapping(
     (runners, kernels): (Vec<LoggingRunner>, Arc<Generation>),
     registers: Vec<(QueuePair, usize)>,
     regions: &[Vec<u8>],
-) -> (Route, Vec<Arc<Worker>>, Arc<Sequences>) {
-    let sequences = Sequences::new(GROUP, runners.len(), registers);
+) -> (Route, Vec<Arc<Worker>>, Arc<Watermark>) {
+    let watermark = Watermark::new(GROUP, runners.len(), registers);
     let workers: Vec<Arc<Worker>> = runners
         .into_iter()
         .zip(regions)
@@ -49,15 +49,15 @@ fn mapping(
             Arc::new(spawn(
                 vec![Box::new(runner)],
                 &kernels,
-                &sequences,
+                &watermark,
                 rank,
                 regions,
             ))
         })
         .collect();
 
-    let route = Route::new(vec![Arc::clone(&sequences)], workers.clone(), Vec::new()).unwrap();
-    (route, workers, sequences)
+    let route = Route::new(vec![Arc::clone(&watermark)], workers.clone(), Vec::new()).unwrap();
+    (route, workers, watermark)
 }
 
 /// Maps `completion`, the response to `request` numbered `id`, into every rank of `GROUP` under
@@ -520,15 +520,15 @@ fn text_rank(log: &Log) -> Route {
     let mut vision = LoggingRunner::new("vision", "encode_image", Arc::clone(&kernels), log);
     vision.regions = vec![PRODUCTS[0]];
 
-    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(causal), Box::new(vision)],
         &kernels,
-        &sequences,
+        &watermark,
         0,
         &[DEVICE, HOST, PRODUCTS[0]],
     );
-    Route::new(vec![sequences], vec![Arc::new(worker)], Vec::new()).unwrap()
+    Route::new(vec![watermark], vec![Arc::new(worker)], Vec::new()).unwrap()
 }
 
 /// The `Finish` of `copy`, `ok` as stated, stamped with the batch numbered `sequence`.
@@ -778,9 +778,9 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     let liveness = Liveness::new(Arc::new(|| {}));
     let remote = Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap();
     let (pool, engine) = queue_pair(1);
-    let sequences = Sequences::new(GROUP, 1, vec![(engine, 0)]);
+    let watermark = Watermark::new(GROUP, 1, vec![(engine, 0)]);
     let node = Route::new(
-        vec![Arc::clone(&sequences)],
+        vec![Arc::clone(&watermark)],
         Vec::new(),
         vec![(vec![GROUP], Arc::clone(&remote))],
     )
@@ -1092,14 +1092,14 @@ fn carry_a_held_move(batch: Batch) -> (Submission, bool, Vec<u8>) {
         Arc::clone(&arena.cache),
         Some(arena.stream.clone()),
     ));
-    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
     let tables = BlockTables::new(GROUP, &[(DEVICE, PAGE_BYTES)], &[0; 4]);
     let worker = Worker::spawn(
         Some(platform::DeviceId(0)),
         vec![Box::new(runner)],
         Arc::clone(&kernels),
         tables,
-        Arc::clone(&sequences),
+        Arc::clone(&watermark),
         0,
     )
     .unwrap();
@@ -1124,7 +1124,7 @@ fn carry_a_held_move(batch: Batch) -> (Submission, bool, Vec<u8>) {
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut passed = false;
     while Instant::now() < deadline && !passed {
-        passed = sequences.completed() >= 1;
+        passed = watermark.completed() >= 1;
         std::thread::sleep(Duration::from_millis(5));
     }
     if passed {

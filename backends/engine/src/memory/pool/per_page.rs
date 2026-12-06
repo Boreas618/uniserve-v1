@@ -2,7 +2,7 @@
 //! classes.
 //!
 //! Immutable page indices `[0, immut_pages)` reside in a [`SegmentKind::DualReadOnly`] segment
-//! (hardware RO to kernels, writable only by the base via [`WriteLease`]); any unbacked gap up to
+//! (hardware RO to kernels, writable only by the base via `Lease<ReadWrite>`); any unbacked gap up to
 //! `mutable_index_base` is a zero-byte [`SegmentKind::Guard`] hole; and mutable indices
 //! `[mutable_index_base, virtual_indices)` reside in a [`SegmentKind::ReadWrite`] segment,
 //! flanked by leading and trailing [`SegmentKind::Guard`] holes. Zero kernel interface changes
@@ -11,7 +11,8 @@
 use std::sync::Arc;
 
 use platform::{
-    CopyBatch, DeviceId, DualMapping, Issued, Lease, SegmentKind, SmCopyBatch, Stream, WriteLease,
+    CopyBatch, DeviceId, DualMapping, Event, Lease, ReadWrite, Recording, SegmentKind, SmCopyBatch,
+    Stream,
 };
 use tensor::{DType, Tensor};
 
@@ -119,7 +120,7 @@ impl PerPageLayout {
 }
 
 enum EntryDst {
-    Write(WriteLease),
+    Write(Lease<ReadWrite>),
     Lease(Lease),
 }
 
@@ -224,13 +225,13 @@ impl SplitPerPageArray {
         }
         let mapping = Arc::new(mapping);
 
-        // Initialize every mapped entry (immutable prefix via WriteLease, mutable via RW Lease).
-        let mut issued = Issued::new(stream);
+        // Initialize every mapped entry (immutable prefix via Lease<ReadWrite>, mutable via RW Lease).
+        let mut issued = Event::recording(stream);
         if immut_mapped_bytes > 0 {
             let rw = mapping.segment_write_lease(1)?;
             issued.join(match elem_bytes {
-                1 => platform::write_fill_u8(&rw, fill_word as u8, stream)?,
-                _ => platform::write_fill_u32(&rw, fill_word, stream)?,
+                1 => platform::fill_u8(&rw, fill_word as u8, stream)?,
+                _ => platform::fill_u32(&rw, fill_word, stream)?,
             })?;
         }
         let mut_lease = mapping.segment_ro_lease(mut_segment)?;
@@ -278,15 +279,15 @@ impl SplitPerPageArray {
         }?)
     }
 
-    /// Resets every mapped entry (both immutable via `WriteLease` and mutable via RW `Lease`),
+    /// Resets every mapped entry (both immutable via `Lease<ReadWrite>` and mutable via RW `Lease`),
     /// cleanly skipping any unmapped guard gap.
-    fn reset_all(&self, fill_word: u32, stream: &Stream) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
+    fn reset_all(&self, fill_word: u32, stream: &Stream) -> Result<Event<Recording>> {
+        let mut issued = Event::recording(stream);
         if self.immut_mapped_indices > 0 {
             let rw = self.mapping.segment_write_lease(1)?;
             issued.join(match self.elem_bytes {
-                1 => platform::write_fill_u8(&rw, fill_word as u8, stream)?,
-                _ => platform::write_fill_u32(&rw, fill_word, stream)?,
+                1 => platform::fill_u8(&rw, fill_word as u8, stream)?,
+                _ => platform::fill_u32(&rw, fill_word, stream)?,
             })?;
         }
         let mut_indices = self.indices.saturating_sub(self.mutable_index_base);
@@ -305,16 +306,16 @@ impl SplitPerPageArray {
     }
 
     /// Fills a mapped run `[first, first + count)` of page indices with `fill_word`, routing
-    /// immutable indices through the base-private [`WriteLease`] and mutable indices through the
-    /// RW segment [`Lease`]. Refuses any range overlapping the unmapped guard gap.
+    /// immutable indices through the base-private `Lease<ReadWrite>` and mutable indices through
+    /// the RW segment [`Lease`]. Refuses any range overlapping the unmapped guard gap.
     fn fill_run(
         &self,
         first: usize,
         count: usize,
         fill_word: u32,
         stream: &Stream,
-    ) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
+    ) -> Result<Event<Recording>> {
+        let mut issued = Event::recording(stream);
         if count == 0 {
             return Ok(issued);
         }
@@ -342,8 +343,8 @@ impl SplitPerPageArray {
                 .segment_write_lease(1)?
                 .slice(byte_off, byte_len)?;
             issued.join(match self.elem_bytes {
-                1 => platform::write_fill_u8(&rw, fill_word as u8, stream)?,
-                _ => platform::write_fill_u32(&rw, fill_word, stream)?,
+                1 => platform::fill_u8(&rw, fill_word as u8, stream)?,
+                _ => platform::fill_u32(&rw, fill_word, stream)?,
             })?;
         } else {
             let byte_off = ((first - self.mutable_index_base) * self.elem_bytes) as u64;
@@ -424,7 +425,7 @@ impl SplitPerPageArray {
     ) -> Result<()> {
         let (dst, src) = self.resolve_copy_range(target, source, count)?;
         match dst {
-            EntryDst::Write(write) => batch.push_write(write, src)?,
+            EntryDst::Write(write) => batch.push(write, src)?,
             EntryDst::Lease(lease) => batch.push(lease, src)?,
         }
         Ok(())
@@ -439,7 +440,7 @@ impl SplitPerPageArray {
     ) -> Result<()> {
         let (dst, src) = self.resolve_copy_range(target, source, count)?;
         match dst {
-            EntryDst::Write(write) => batch.push_write(write, src)?,
+            EntryDst::Write(write) => batch.push(write, src)?,
             EntryDst::Lease(lease) => batch.push(lease, src)?,
         }
         Ok(())
@@ -713,14 +714,19 @@ impl PerPage {
     }
 
     /// Resets `[first, first + count)` (`written = 0`, `scales = 1.0f32`), routing immutable
-    /// ranges through base-private [`WriteLease`].
-    pub(crate) fn reset_run(&self, first: usize, count: usize, stream: &Stream) -> Result<Issued> {
+    /// ranges through base-private `Lease<ReadWrite>`.
+    pub(crate) fn reset_run(
+        &self,
+        first: usize,
+        count: usize,
+        stream: &Stream,
+    ) -> Result<Event<Recording>> {
         match &self.backing {
-            PerPageBacking::Meta => Ok(Issued::new(stream)),
+            PerPageBacking::Meta => Ok(Event::recording(stream)),
             PerPageBacking::Shared {
                 written, scales, ..
             } => {
-                let mut issued = Issued::new(stream);
+                let mut issued = Event::recording(stream);
                 if count == 0 {
                     return Ok(issued);
                 }
@@ -743,9 +749,9 @@ impl PerPage {
     }
 
     /// Resets every mapped page of this class (`written = 0`, `scales = 1.0f32`).
-    pub(crate) fn reset_all(&self, stream: &Stream) -> Result<Issued> {
+    pub(crate) fn reset_all(&self, stream: &Stream) -> Result<Event<Recording>> {
         match &self.backing {
-            PerPageBacking::Meta => Ok(Issued::new(stream)),
+            PerPageBacking::Meta => Ok(Event::recording(stream)),
             PerPageBacking::Shared { indices, .. } => self.reset_run(0, *indices, stream),
             PerPageBacking::Split { written, scales } => {
                 let mut issued = written.reset_all(0, stream)?;
@@ -757,19 +763,19 @@ impl PerPage {
         }
     }
 
-    /// Marks `[first, first + count)` written (`1u8`) via base-private [`WriteLease`] for
+    /// Marks `[first, first + count)` written (`1u8`) via base-private `Lease<ReadWrite>` for
     /// immutable pages or RW [`Lease`] for mutable pages.
     pub(crate) fn mark_written(
         &self,
         first: usize,
         count: usize,
         stream: &Stream,
-    ) -> Result<Issued> {
+    ) -> Result<Event<Recording>> {
         match &self.backing {
-            PerPageBacking::Meta => Ok(Issued::new(stream)),
+            PerPageBacking::Meta => Ok(Event::recording(stream)),
             PerPageBacking::Shared { written, .. } => {
                 if count == 0 {
-                    return Ok(Issued::new(stream));
+                    return Ok(Event::recording(stream));
                 }
                 let flags = written.lease().slice(first as u64, count as u64)?;
                 Ok(platform::fill_u8(&flags, 1, stream)?)
@@ -1109,7 +1115,7 @@ mod tests {
         let w_lease = w_op.lease().unwrap();
         let s_lease = s_op.lease().unwrap();
 
-        // Base marks immutable indices 10..20 written via WriteLease.
+        // Base marks immutable indices 10..20 written via Lease<ReadWrite>.
         drop(state.mark_written(10, 10, &stream).unwrap());
         stream.synchronize().unwrap();
         let mut immut_flags = [0_u8; 10];
@@ -1141,7 +1147,7 @@ mod tests {
         .unwrap();
         assert_eq!(f32::from_le_bytes(mut_scale), want_scale);
 
-        // Move mutable page `g + 5` metadata into immutable page `42` via base CopyBatch::push_write.
+        // Move mutable page `g + 5` metadata into immutable page `42` via base CopyBatch::push.
         let mut batch = CopyBatch::new();
         state.push_move(&mut batch, 42, mut_idx).unwrap();
         batch.submit(&stream).unwrap().wait().unwrap();

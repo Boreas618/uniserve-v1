@@ -32,11 +32,11 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
-use platform::{DeviceId, DeviceRange, Issued, Lease, Stream};
+use platform::{DeviceId, DeviceRange, Event, Lease, Recording, Stream};
 
 use super::contexts::{Hold, StagingReservation};
 use super::storage::Mapping;
-use super::transport::LocalRegion;
+use super::transport::RegionHandle;
 
 /// The least bytes of one chunk of a staging: a quarter of the bytes a peer's live exposures
 /// take at most on one host, so that a staging of a peer at that bound holds four chunks and a
@@ -79,7 +79,7 @@ struct Storage {
     /// Where this process's copies reach the storage.
     reach: Reach,
     /// The registration, which a peer's operations name.
-    region: LocalRegion,
+    region: RegionHandle,
 }
 
 /// Where a chunk's copies reach its storage.
@@ -101,15 +101,8 @@ pub(super) struct Place {
 impl Place {
     /// The registration a peer's operations name the place by: its storage's, from the place's
     /// first byte, as many bytes as the place.
-    pub(super) fn region(&self) -> LocalRegion {
-        match self.storage.region {
-            LocalRegion::Nixl(region) => LocalRegion::Nixl(super::nixl::Region {
-                address: region.address + self.offset,
-                len: self.bytes as usize,
-                ..region
-            }),
-            LocalRegion::Mooncake(address) => LocalRegion::Mooncake(address + self.offset),
-        }
+    pub(super) fn region(&self) -> RegionHandle {
+        self.storage.region.slice(self.offset, self.bytes)
     }
 
     /// The place's first byte in this process, host storage of its chunk.
@@ -158,7 +151,7 @@ impl Staging {
     pub(super) fn place(
         self: &Arc<Self>,
         bytes: u64,
-        register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<LocalRegion, String>,
+        register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<RegionHandle, String>,
     ) -> Result<Place, String> {
         let wanted = bytes.next_multiple_of(ALIGNMENT);
         let mut chunks = ::service::lock(&self.state);
@@ -205,7 +198,7 @@ impl Staging {
     fn create(
         &self,
         bytes: u64,
-        register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<LocalRegion, String>,
+        register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<RegionHandle, String>,
     ) -> Result<Storage, String> {
         let Origin {
             end,
@@ -311,7 +304,7 @@ pub(super) struct Range<'a> {
 /// CPU. Each range and its place lie at the same end, and the place holds the range's bytes.
 pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(), String> {
     let mut streams: Vec<(DeviceId, Stream)> = Vec::new();
-    let mut issued: Vec<Issued> = Vec::new();
+    let mut issued: Vec<Event<Recording>> = Vec::new();
     let copied = issue(ranges, places, way, &mut streams, &mut issued);
 
     // Every copy issued completes before this returns, whether or not a later one failed: the
@@ -332,7 +325,7 @@ fn issue(
     places: &[Place],
     way: Way,
     streams: &mut Vec<(DeviceId, Stream)>,
-    issued: &mut Vec<Issued>,
+    issued: &mut Vec<Event<Recording>>,
 ) -> Result<(), String> {
     for (range, place) in ranges.iter().zip(places) {
         let bytes =

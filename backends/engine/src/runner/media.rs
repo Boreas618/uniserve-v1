@@ -80,7 +80,7 @@ use std::sync::{Arc, Mutex};
 use hlse::model::Decoding;
 use hlse::processor::{Decoded, Muxing};
 use hlse::request::Media;
-use platform::{Done, Pending, Point, Stream};
+use platform::{Completed, Event, Pending, Point, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
 use proto::request::RequestId;
@@ -310,7 +310,7 @@ type Started = (MediaRow, Arc<Landed>, Vec<(String, u32, u32)>);
 
 /// What a started call's landing found: `None` until the device completed the call, then the
 /// wait's outcome.
-type Landed = Mutex<Option<std::result::Result<Done<()>, String>>>;
+type Landed = Mutex<Option<std::result::Result<Event<Completed>, String>>>;
 
 /// A started call to land: the event behind its last copy, where its outcome goes, and what wakes
 /// the worker once it is there.
@@ -323,7 +323,7 @@ struct Landing {
 
 impl Landing {
     fn land(self) {
-        let outcome = Pending::new((), Vec::new(), vec![self.point])
+        let outcome = Event::pending((), Vec::new(), vec![self.point])
             .wait()
             .map_err(|error| error.to_string());
         *lock(&self.landed) = Some(outcome);
@@ -749,12 +749,12 @@ impl MediaRunner {
 
     /// The pending work of everything issued on the runner's stream so far: a point behind it.
     /// A runner that holds no device issues nothing, and its work has no point.
-    fn behind(&self) -> Result<Pending<()>> {
+    fn behind(&self) -> Result<Event<Pending>> {
         let points = match &self.stream {
             Some(stream) => vec![Point::record(stream)?],
             None => Vec::new(),
         };
-        Ok(Pending::new((), Vec::new(), points))
+        Ok(Event::pending((), Vec::new(), points))
     }
 
     /// The buffers of `row`'s request on its slot: those it holds, or for a request the slot
@@ -2043,7 +2043,7 @@ impl Runner for MediaRunner {
         &mut self,
         batch: &Arc<Batch>,
         _tables: &BlockTables,
-        _copies: &mut Option<Pending<()>>,
+        _copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         let [row] = batch.media.as_slice() else {
@@ -2063,7 +2063,11 @@ impl Runner for MediaRunner {
             })
     }
 
-    fn execute(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Done<BatchOutput>> {
+    fn execute(
+        &mut self,
+        batch: &Batch,
+        _tables: &BlockTables,
+    ) -> Result<Event<Completed, BatchOutput>> {
         // A started call's device work ended: its landing observed it, or states why it could
         // not be observed, which fails the batch: its end is unknown.
         if let Some((row, landed, finished)) = self.started.remove(&batch.id) {
@@ -2130,7 +2134,7 @@ impl Runner for MediaRunner {
         }))
     }
 
-    fn write_tables(&mut self, changes: &[Change]) -> Result<Pending<()>> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<Event<Pending>> {
         // A slot whose live pages the arena gave back holds no request: its buffers go with it.
         for change in changes {
             if change.position == 0 && change.pages.is_none() {
@@ -2147,7 +2151,7 @@ impl Runner for MediaRunner {
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<Option<platform::Pending<()>>> {
+    ) -> Result<Option<Event<Pending>>> {
         lock(&self.cache).move_pages(moves, self.stream.as_ref())
     }
 }

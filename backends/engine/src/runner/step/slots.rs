@@ -74,7 +74,7 @@ use nn::family::TokenHistory;
 use crate::batch::{Columns, NewSlot};
 use hlse::sampling::ban_words;
 use ops::allocator::ALIGNMENT;
-use platform::{Behind, Issued, Lease, PinnedBuffer, Stream};
+use platform::{Event, Lease, Pending, PinnedBuffer, Recording, Stream};
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 use tensor::{DType, Shape, Tensor};
 
@@ -218,10 +218,10 @@ struct Turn {
     /// The bytes of the last block the turn's step has written.
     used: usize,
     /// The copies and fills the turn's step issued so far, holding their leases.
-    copies: Option<Issued>,
+    copies: Option<Event<Recording>>,
     /// Those copies behind the point recorded when the next step began, behind everything the
     /// turn's step enqueued: the turn is free once it was passed. `None` for a turn never used.
-    passed: Option<Behind>,
+    passed: Option<Event<Pending>>,
 }
 
 impl Turn {
@@ -235,7 +235,7 @@ impl Turn {
     }
 
     /// Adds `issued` to the turn's step's copies.
-    fn hold(&mut self, issued: Issued) -> Result<()> {
+    fn hold(&mut self, issued: Event<Recording>) -> Result<()> {
         match &mut self.copies {
             Some(copies) => copies.join(issued)?,
             None => self.copies = Some(issued),
@@ -609,7 +609,7 @@ impl Slots {
 
         // Every fill is `rows` rows of a table of `slots + 1` rows of `width` words; column 0
         // and the padding row are not written.
-        let mut filled = Issued::new(&device.stream);
+        let mut filled = Event::recording(&device.stream);
         if self.width > 1 {
             let words = self.width as usize - 1;
             let future = device.table(Table::Future, 4, span(words))?;
@@ -881,13 +881,13 @@ impl Slots {
             let copies = turn
                 .copies
                 .take()
-                .unwrap_or_else(|| Issued::new(&device.stream));
-            turn.passed = Some(copies.behind()?);
+                .unwrap_or_else(|| Event::recording(&device.stream));
+            turn.passed = Some(copies.record()?);
         }
         let mut free = None;
         for (index, turn) in device.turns.iter_mut().enumerate() {
             let passed = match &mut turn.passed {
-                Some(passed) => passed.poll()?,
+                Some(passed) => passed.is_complete()?,
                 None => true,
             };
             if passed {

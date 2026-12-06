@@ -301,8 +301,8 @@ BACKEND_GUARDS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "PendingBatchEnd",
-        "backends/engine/src/worker/sequences.rs",
-        "pub fn ended(&self, rank: usize, batch: Done<BatchEnd>)",
+        "backends/engine/src/worker/completion.rs",
+        "pub fn advance(&self, rank: usize, completed: Event<Completed, u64>)",
     ),
 )
 

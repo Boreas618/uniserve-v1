@@ -253,7 +253,7 @@ impl Engine {
     /// # Errors
     ///
     /// Fails for no span or an empty one, or when the engine refuses the batch.
-    pub(crate) fn read(&self, segment: SegmentId, spans: &[Span]) -> Result<Batch> {
+    pub(crate) fn read(&self, segment: SegmentId, spans: &[CopyDesc]) -> Result<Batch> {
         self.post(segment, spans, capi::OPCODE_READ)
     }
 
@@ -264,11 +264,11 @@ impl Engine {
     /// # Errors
     ///
     /// As [`Engine::read`].
-    pub(crate) fn write(&self, segment: SegmentId, spans: &[Span]) -> Result<Batch> {
+    pub(crate) fn write(&self, segment: SegmentId, spans: &[CopyDesc]) -> Result<Batch> {
         self.post(segment, spans, capi::OPCODE_WRITE)
     }
 
-    fn post(&self, segment: SegmentId, spans: &[Span], opcode: c_int) -> Result<Batch> {
+    fn post(&self, segment: SegmentId, spans: &[CopyDesc], opcode: c_int) -> Result<Batch> {
         if spans.is_empty() || spans.iter().any(|span| span.len == 0) {
             return Err(Error::TransferEngineArgument(
                 "a transfer has at least one span, none of them empty".to_owned(),
@@ -328,7 +328,7 @@ impl Drop for Shared {
 /// engine registered, and at `remote`, an address of storage the other engine registered, in
 /// the process that registered it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Span {
+pub(crate) struct CopyDesc {
     pub(crate) local: u64,
     pub(crate) remote: u64,
     pub(crate) len: u64,

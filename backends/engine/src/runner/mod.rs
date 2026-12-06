@@ -31,9 +31,10 @@
 //!    rank of the group runs; never with an expert join, or a batch one rank runs alone.
 //! 3. [`Runner::execute`] with the batch and the tables.
 //!
-//! Each of these returns the device work it issued as [`platform::Pending`] work: the leases it
-//! holds and a point behind it on each stream it was issued on, and [`Runner::execute`] the
-//! observed end of the batch's own work ([`platform::Done`]). The worker joins them, with the
+//! Each of these returns the device work it issued as [`platform::Event<platform::Pending>`] work:
+//! the leases it holds and a point behind it on each stream it was issued on, and
+//! [`Runner::execute`] the observed end of the batch's own work
+//! ([`platform::Event<platform::Completed, _>`]). The worker joins them, with the
 //! copies of the page moves the batch carries, and observes them once: that observation is the
 //! batch's end ([`crate::worker`]), and nothing ends a batch but it.
 //!
@@ -98,7 +99,7 @@ pub mod model;
 pub(crate) mod policy;
 pub mod step;
 
-use platform::{Done, Issued, Lease, Pending, Stream};
+use platform::{Completed, Event, Lease, Pending, Recording, Stream};
 use tensor::Tensor;
 
 pub use step::StepRunner;
@@ -488,7 +489,11 @@ pub trait Runner: Forward {
     /// # Errors
     ///
     /// As [`Runner::prepare_inputs`], or the device's failure.
-    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Done<BatchOutput>>;
+    fn execute(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+    ) -> Result<Event<Completed, BatchOutput>>;
 
     /// Starts the work of `batch`, a batch with rows, that runs on beyond this call, and returns
     /// whether it started any: host work on a thread that is not the worker's, whose reads of
@@ -511,7 +516,7 @@ pub trait Runner: Forward {
         &mut self,
         batch: &std::sync::Arc<Batch>,
         tables: &BlockTables,
-        copies: &mut Option<Pending<()>>,
+        copies: &mut Option<Event<Pending>>,
         resume: Waker,
     ) -> Result<bool> {
         let _ = (batch, tables, copies, resume);
@@ -541,9 +546,9 @@ pub trait Runner: Forward {
     /// What writing the device's table fails with; the batch then fails, and its failure observes
     /// the device before anything is given up. The default keeps no device table, accepts every
     /// change and issues nothing.
-    fn write_tables(&mut self, changes: &[Change]) -> Result<Pending<()>> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<Event<Pending>> {
         let _ = changes;
-        Ok(Pending::new((), Vec::new(), Vec::new()))
+        Ok(Event::empty())
     }
 
     /// Copies each page of `moves` to its new place, `(from, to)`, both in memory the runner holds
@@ -560,7 +565,7 @@ pub trait Runner: Forward {
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<Option<platform::Pending<()>>> {
+    ) -> Result<Option<Event<Pending>>> {
         match moves.first() {
             Some(_) => Err(crate::error::Error::Unsupported(
                 "this runner holds no arena to move pages in".into(),
@@ -588,7 +593,7 @@ pub trait Runner: Forward {
     /// whose end covers whatever was issued.
     ///
     /// The default refuses every copy: a runner that maps no region is passed none.
-    fn copy(&mut self, copies: &[BlockCopy]) -> Pending<Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> Event<Pending, Result<()>> {
         let issued = match copies.first() {
             Some(copy) => Err(crate::error::Error::Unsupported(format!(
                 "this runner holds no request memory to run the copies of request {}",
@@ -596,7 +601,7 @@ pub trait Runner: Forward {
             ))),
             None => Ok(()),
         };
-        Pending::new(issued, Vec::new(), Vec::new())
+        Event::pending(issued, Vec::new(), Vec::new())
     }
 
     /// Makes request slot `slot`'s live blocks hold the state the request continues from,
@@ -609,9 +614,9 @@ pub trait Runner: Forward {
     /// # Errors
     ///
     /// A slot outside the runner's; the driver's refusal.
-    fn settle_slot(&mut self, slot: u32) -> Result<Pending<()>> {
+    fn settle_slot(&mut self, slot: u32) -> Result<Event<Pending>> {
         let _ = slot;
-        Ok(Pending::new((), Vec::new(), Vec::new()))
+        Ok(Event::empty())
     }
 }
 
@@ -704,12 +709,15 @@ pub(crate) fn span(tensor: &Tensor, bytes: u64) -> Result<Lease> {
 /// Issues `copies` on `stream`, behind the work issued on it before, and returns them holding
 /// their leases until the device passed them; with no stream, for a runner whose memory holds
 /// no device, nothing is issued. Nothing but these copies writes the destinations meanwhile.
-pub(crate) fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Result<Option<Issued>> {
+pub(crate) fn issue(
+    copies: &[DeviceCopy],
+    stream: Option<&Stream>,
+) -> Result<Option<Event<Recording>>> {
     let Some(stream) = stream else {
         return Ok(None);
     };
 
-    let mut issued = Issued::new(stream);
+    let mut issued = Event::recording(stream);
     for (from, to) in copies {
         issued.join(platform::copy(to, from, stream)?)?;
     }

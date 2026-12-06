@@ -109,8 +109,8 @@
 //! The rank counts the numbered jobs it has *launched* (the stamp a request gets when the rank
 //! applies it) and the ones it has *ended*: the last number whose job, and every earlier one,
 //! completed on the device. The count is the executor's verified `hlse_core::scheduler::Rank`,
-//! which the group's [`Sequences`] word and the route's sequencer complete. The rank states its
-//! ended sequence to the group's [`Sequences`] before the job's submission completes, so the
+//! which the group's [`Watermark`] word and the route's sequencer complete. The rank states its
+//! ended sequence to the group's [`Watermark`] before the job's submission completes, so the
 //! group's `completed` word has passed a batch by the time its output is read. A numbered job that
 //! failed counts as ended only once the device has passed everything the runners issued; while
 //! that is unknown, nothing after it counts as ended either.
@@ -121,7 +121,7 @@
 //! the runner returned its output, which it does once the device completed the batch. The
 //! worker never polls: an idle worker blocks on its queue, and what must wait for the device
 //! waits on a stream event ([`Graphs::wait`](crate::runner::graphs::Graphs::wait),
-//! `platform::Event::synchronize`).
+//! `platform::CudaEvent::synchronize`).
 //!
 //! ## Failure
 //!
@@ -161,17 +161,15 @@
 //! | Module | Holds |
 //! | --- | --- |
 //! | [`queue`] | [`Queue`]: the jobs in submission order, the job in flight, the close |
-//! | [`sequences`] | [`Sequences`]: the ended sequences of a group's ranks and its `completed` word |
 //! | [`watchdog`] | [`Watchdog`](watchdog::Watchdog): when the control thread looks at the jobs in flight, and which it reports |
 //! | [`capture`] | The capture thread, and the readiness of what it captured |
-//! | [`completion`] | How an operation ended, the completion its waiters share, and the submission of a job to a worker or to every rank of a group |
+//! | [`completion`] | [`Submission`], [`Watermark`], and how operations settle |
 //! | [`error`] | The one error of device work |
 
 pub(crate) mod capture;
 pub mod completion;
 pub use crate::error::{Error, Result};
 pub(crate) mod queue;
-pub(crate) mod sequences;
 mod thread;
 pub(crate) mod watchdog;
 
@@ -197,8 +195,8 @@ use self::completion::{Status, Submission, Waker};
 /// The fault of a worker's device: settled once, failed with the sticky error the worker found on
 /// its context, and never otherwise. Its subscribers are told when it settles.
 pub(super) type Fault = self::completion::Completion<Waker, (), platform::Error>;
+pub use self::completion::Watermark;
 pub(crate) use self::queue::Queue;
-pub use self::sequences::{BatchEnd, Sequences};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Launches;
@@ -213,15 +211,15 @@ pub(super) struct Started {
     pub(super) copies: Vec<(RequestId, bool)>,
     /// The pending work of the copies issued; `None` once the batch's runner took it to observe
     /// on the thread that lands the batch ([`Runner::start`]).
-    pub(super) copied: Option<platform::Pending<()>>,
+    pub(super) copied: Option<platform::Event<platform::Pending>>,
     /// The pending work of the table writes and resets issued on each runner's stream before the
     /// batch.
-    pub(super) written: platform::Pending<()>,
+    pub(super) written: platform::Event<platform::Pending>,
 }
 
 impl Started {
     /// What a batch that starts no copy and follows `written` holds.
-    pub(super) fn written(written: platform::Pending<()>) -> Self {
+    pub(super) fn written(written: platform::Event<platform::Pending>) -> Self {
         Self {
             copies: Vec::new(),
             copied: None,
@@ -721,7 +719,7 @@ pub(super) struct Counters {
 pub struct Worker {
     device: Option<DeviceId>,
     /// The worker group the device is a rank of, and the rank's place among those that report to
-    /// the group's [`Sequences`].
+    /// the group's [`Watermark`].
     group: GroupId,
     rank: usize,
     /// The number of the generation the worker started serving: what warm-up captures.
@@ -738,7 +736,7 @@ pub struct Worker {
 impl Worker {
     /// Starts the worker of `device` over `runners`, whose graphs serve `kernels`, as rank
     /// `rank` of the worker group whose device block tables `tables` holds for this rank, and
-    /// which states its ended sequence to `sequences`.
+    /// which advances `watermark`.
     ///
     /// The copies a batch starts are those its copy budget admits ([`Batch::copy_budget`]); they
     /// run on the device's copy stream beside the batch's forward, and the batch ends with them.
@@ -753,24 +751,24 @@ impl Worker {
     ///
     /// # Errors
     ///
-    /// Tables and sequences of different groups, a rank that does not report to the sequences,
+    /// Tables and watermark of different groups, a rank that does not report to the watermark,
     /// or a thread that cannot start.
     pub fn spawn(
         device: Option<DeviceId>,
         runners: Vec<Box<dyn Runner>>,
         kernels: Arc<Generation>,
         tables: BlockTables,
-        sequences: Arc<Sequences>,
+        watermark: Arc<Watermark>,
         rank: usize,
     ) -> Result<Self> {
         let group = tables.group();
-        if sequences.group() != group || rank >= sequences.ranks() {
+        if watermark.group() != group || rank >= watermark.ranks() {
             return Err(Error::Invalid(format!(
-                "a worker of group {} as rank {rank} reports to the sequences of group {}, \
+                "a worker of group {} as rank {rank} reports to the watermark of group {}, \
                  which has {} ranks",
                 group.0,
-                sequences.group().0,
-                sequences.ranks()
+                watermark.group().0,
+                watermark.ranks()
             )));
         }
 
@@ -854,7 +852,7 @@ impl Worker {
             Arc::clone(&counters),
             Arc::clone(&fault),
             tables,
-            sequences,
+            watermark,
             rank,
         );
         let name = match device {
@@ -889,7 +887,7 @@ impl Worker {
         self.group
     }
 
-    /// The rank's place among those that report to the group's [`Sequences`].
+    /// The rank's place among those that report to the group's [`Watermark`].
     pub(crate) fn rank(&self) -> usize {
         self.rank
     }

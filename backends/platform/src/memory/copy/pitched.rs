@@ -4,7 +4,7 @@
 
 use super::{require_batch_stream, trace_copy_ends};
 use crate::driver::{Handle, driver};
-use crate::memory::lease::{Issued, Lease, Memory};
+use crate::memory::lease::{Event, Lease, Memory, Recording};
 use crate::sys::cuda as sys;
 use crate::{Error, Result, Stream};
 
@@ -172,8 +172,8 @@ impl PitchedBatch {
     ///
     /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy
     /// NULL stream; the driver's refusal, after which the copies submitted before it stay held.
-    pub fn submit(&self, stream: &Stream) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
+    pub fn submit(&self, stream: &Stream) -> Result<Event<Recording>> {
+        let mut issued = Event::recording(stream);
         if self.is_empty() {
             return Ok(issued);
         }

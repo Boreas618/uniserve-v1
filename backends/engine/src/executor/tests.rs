@@ -11,7 +11,7 @@ use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
-use crate::worker::Sequences;
+use crate::worker::Watermark;
 use crate::worker::completion::Status;
 use crossbeam_channel::Receiver;
 use proto::request::RequestId;
@@ -109,7 +109,7 @@ impl Runner for Stub {
         &mut self,
         batch: &Arc<Batch>,
         _: &BlockTables,
-        _: &mut Option<platform::Pending<()>>,
+        _: &mut Option<platform::Event<platform::Pending>>,
         resume: crate::error::Waker,
     ) -> crate::worker::Result<bool> {
         if batch.id.0 == RUNNING {
@@ -127,7 +127,7 @@ impl Runner for Stub {
         &mut self,
         batch: &Batch,
         _: &BlockTables,
-    ) -> crate::worker::Result<platform::Done<BatchOutput>> {
+    ) -> crate::worker::Result<platform::Event<platform::Completed, BatchOutput>> {
         if batch.id.0 == FAILING {
             return Err(crate::worker::Error::Invalid(
                 "the runner fails this batch".to_owned(),
@@ -139,11 +139,14 @@ impl Runner for Stub {
             calls: batch.requests.iter().map(|_| sampled(batch.id.0)).collect(),
             ..BatchOutput::default()
         };
-        Ok(platform::Pending::new(output, Vec::new(), Vec::new()).wait()?)
+        Ok(platform::Event::pending(output, Vec::new(), Vec::new()).wait()?)
     }
 
-    fn copy(&mut self, _: &[BlockCopy]) -> platform::Pending<crate::worker::Result<()>> {
-        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
+    fn copy(
+        &mut self,
+        _: &[BlockCopy],
+    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
+        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
     }
 
     /// The test's runner holds the device and host regions every copy of these tests names.
@@ -170,7 +173,7 @@ fn sampled(token: u64) -> CallOutput {
 /// the route over them.
 pub(crate) fn node(ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     let kernels = Arc::new(crate::modules::kernels::generation(1));
-    let sequences = Sequences::new(GROUP, ranks, Vec::new());
+    let watermark = Watermark::new(GROUP, ranks, Vec::new());
 
     let workers: Vec<Arc<crate::worker::Worker>> = (0..ranks)
         .map(|rank| {
@@ -184,14 +187,14 @@ pub(crate) fn node(ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>
                 Arc::clone(&kernels),
                 // One unit of each region is 64 bytes: the tests move no bytes.
                 BlockTables::new(GROUP, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
-                Arc::clone(&sequences),
+                Arc::clone(&watermark),
                 rank,
             );
             Arc::new(worker.unwrap())
         })
         .collect();
 
-    let route = Route::new(vec![sequences], workers.clone(), Vec::new()).unwrap();
+    let route = Route::new(vec![watermark], workers.clone(), Vec::new()).unwrap();
     (Arc::new(route), workers)
 }
 
@@ -584,10 +587,10 @@ fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
     let upstream = peer_handle.join().expect("peer thread");
     let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
 
-    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
     let head_route = Arc::new(
         Route::new(
-            vec![sequences],
+            vec![watermark],
             Vec::new(),
             vec![(vec![GROUP], Arc::clone(&remote))],
         )

@@ -1,5 +1,5 @@
 //! Stream-ordered publisher from `MutableArena` (`arena_rw`) into hardware read-only
-//! `ImmutableArena` (`arena_ro`) via the base-private `immut_rw` [`WriteLease`] alias.
+//! `ImmutableArena` (`arena_ro`) via the base-private `immut_rw` `Lease<ReadWrite>` alias.
 //!
 //! Locked to the shared [`platform::SmCopier`] batched SM copy kernel (`pdl: false` unconditionally)
 //! per the GB200 hardware gate: intra-GPU D2D `cuMemcpyBatchAsync_v2` falls back to SM on driver
@@ -11,14 +11,14 @@
 //!    any [`PublishOp`] tagged with `gen` is refused before any GPU work is issued — trial blocks
 //!    stay in `MutableArena` and never cross into `ImmutableArena` before `generation::commit`.
 //! 2. **Write-after-write hazard drain**: before overwriting any destination byte range in
-//!    `immut_rw`, every prior in-flight [`Behind`] lease overlapping that range is drained.
+//!    `immut_rw`, every prior in-flight `Event<Pending>` lease overlapping that range is drained.
 //! 3. **Cross-stream ordering without host stalls**: `E_ready` is recorded on `compute_stream`
 //!    before `copy_stream` waits on `E_ready` and launches `SmCopier` (`pdl: false`), and
 //!    `E_published` is recorded on `copy_stream` before `compute_stream` waits on `E_published`.
 
 use std::collections::VecDeque;
 
-use platform::{Behind, DeviceId, Event, EventFlags, SmCopier, SmCopyBatch, Stream};
+use platform::{CudaEvent, DeviceId, Event, EventFlags, Pending, SmCopier, SmCopyBatch, Stream};
 use storage::runtime::Page;
 
 use super::PerPage;
@@ -79,18 +79,18 @@ pub struct PublishResult {
 struct InFlightPublish {
     seq: u64,
     dst_ranges: Vec<(u64, u64)>,
-    behind: Behind,
+    pending: Event<Pending>,
 }
 
 /// Device resources backing a live [`Publisher`].
 struct DevicePublisher {
     copier: SmCopier,
     copy_stream: Stream,
-    e_ready: Event,
-    e_published: Event,
-    /// In-flight publish batches in submission order. Each `Behind` retains the `WriteLease`
-    /// (`immut_rw`), source `Lease` (`MutableArena`), and per-page metadata leases until
-    /// `copy_stream` completes.
+    e_ready: CudaEvent,
+    e_published: CudaEvent,
+    /// In-flight publish batches in submission order. Each `Event<Pending>` retains the
+    /// `Lease<ReadWrite>` (`immut_rw`), source `Lease` (`MutableArena`), and per-page metadata
+    /// leases until `copy_stream` completes.
     in_flight: VecDeque<InFlightPublish>,
 }
 
@@ -121,8 +121,8 @@ impl Publisher {
         let ring = platform::private::allocate(device, PUBLISHER_RING_BYTES)?;
         let copier = SmCopier::with_device_ring(device, ring.lease())?;
         let copy_stream = Stream::new(device)?;
-        let e_ready = Event::new(EventFlags::default());
-        let e_published = Event::new(EventFlags::default());
+        let e_ready = CudaEvent::new(EventFlags::default());
+        let e_published = CudaEvent::new(EventFlags::default());
         Ok(Self {
             device: Some(DevicePublisher {
                 copier,
@@ -164,14 +164,14 @@ impl Publisher {
         self.device.as_mut().map(|dev| &mut dev.copier)
     }
 
-    /// Polls completed in-flight publishes and frees their retained [`Behind`] leases without
-    /// blocking.
+    /// Polls completed in-flight publishes and frees their retained [`Event<Pending>`] leases
+    /// without blocking.
     pub(crate) fn reclaim_completed(&mut self) -> Result<()> {
         let Some(dev) = &mut self.device else {
             return Ok(());
         };
         while let Some(entry) = dev.in_flight.front_mut() {
-            if !entry.behind.poll()? {
+            if !entry.pending.is_complete()? {
                 break;
             }
             self.completed_seq = self.completed_seq.max(entry.seq);
@@ -198,7 +198,7 @@ impl Publisher {
             return Ok(());
         };
         while let Some(entry) = dev.in_flight.pop_front() {
-            entry.behind.wait()?;
+            entry.pending.wait()?;
             self.completed_seq = self.completed_seq.max(entry.seq);
             if entry.seq >= seq {
                 break;
@@ -221,7 +221,7 @@ impl Publisher {
             return Ok(());
         };
         while let Some(entry) = dev.in_flight.pop_front() {
-            entry.behind.wait()?;
+            entry.pending.wait()?;
             self.completed_seq = self.completed_seq.max(entry.seq);
         }
         dev.copier.reclaim_completed()?;
@@ -296,11 +296,11 @@ impl Publisher {
             });
         };
 
-        // Reclaim completed batches and wait-drain any in-flight `Behind` whose `immut_rw`
+        // Reclaim completed batches and wait-drain any in-flight `Event<Pending>` whose `immut_rw`
         // destination range overlaps a destination in this batch (prevents WAW hazard when an
         // evicted `ImmutableArena` address is reused).
         while let Some(entry) = dev.in_flight.front_mut() {
-            if !entry.behind.poll()? {
+            if !entry.pending.is_complete()? {
                 break;
             }
             self.completed_seq = self.completed_seq.max(entry.seq);
@@ -315,19 +315,20 @@ impl Publisher {
         if let Some(drain_through) = last_overlap {
             for _ in 0..=drain_through {
                 if let Some(entry) = dev.in_flight.pop_front() {
-                    entry.behind.wait()?;
+                    entry.pending.wait()?;
                     self.completed_seq = self.completed_seq.max(entry.seq);
                 }
             }
         }
 
         // Build one batched SM copy (`pdl: false` enforced by `SmCopier`) carrying all KV/state
-        // blocks (`MutableArena` Lease -> `immut_rw` WriteLease) plus appended per-page metadata.
+        // blocks (`MutableArena` Lease -> `immut_rw` Lease<ReadWrite>) plus appended per-page
+        // metadata.
         let mut batch = SmCopyBatch::new();
         for &(src_off, dst_off, bytes) in &resolved {
             let dst_write = arena.write_lease_at(dst_off, bytes)?;
             let src_read = arena.range(src_off, bytes)?;
-            batch.push_write(dst_write, src_read)?;
+            batch.push(dst_write, src_read)?;
 
             for meta in per_page {
                 let Some((_, appended)) = layout.appended().find(|(class, _)| *class == meta.class)
@@ -371,11 +372,11 @@ impl Publisher {
         )?;
         compute_stream.wait_event(&dev.e_published)?;
 
-        let behind = issued.behind()?;
+        let pending = issued.record()?;
         dev.in_flight.push_back(InFlightPublish {
             seq,
             dst_ranges,
-            behind,
+            pending,
         });
 
         Ok(PublishResult {

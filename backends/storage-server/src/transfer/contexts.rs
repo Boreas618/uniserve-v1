@@ -66,7 +66,7 @@ use hlse::kv::Transport;
 use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::storage::{HostMap, Mapping};
-use super::transport::{LocalRegion, PerTransport, RemoteRegistration};
+use super::transport::{RegionHandle, RegisteredRange};
 
 /// How long an idle GPU transfer session without cross-host RDMA registrations stays warm after
 /// its last hold drops before its CUDA context and mappings are torn down.
@@ -540,7 +540,7 @@ impl Slot {
                         device: self.gpu.device,
                         read_only_registration: self.gpu.read_only_registration,
                         live: Mutex::new(Some(Live {
-                            remote: PerTransport::default(),
+                            remote: HashMap::new(),
                             host: HashMap::new(),
                             mappings: HashMap::new(),
                             _context: context,
@@ -799,7 +799,7 @@ pub(super) struct Session {
 /// before the mappings they register, and mappings/host registrations before
 /// the CUDA context they live in.
 struct Live {
-    remote: PerTransport<HashMap<u64, Arc<Once<RemoteRegistration>>>>,
+    remote: HashMap<(Transport, u64), Arc<Once<RegisteredRange>>>,
     host: HashMap<u64, Arc<Once<HostRange>>>,
     mappings: HashMap<u64, Arc<Once<PeerMapping>>>,
     _context: PrimaryContext,
@@ -893,29 +893,30 @@ impl Session {
     }
 
     /// Registers `mapped` (a device allocation on this GPU) for `transport` on first use via
-    /// `register` and returns its [`LocalRegion`], the local end of this host's own READs and
+    /// `register` and returns its [`RegionHandle`], the local end of this host's own READs and
     /// WRITEs with another host. Registrations live in the session and drop before the underlying
     /// device mapping (`Live`'s field order and [`Session::forget`]).
     ///
     /// `register` receives `(address, len)` where `address..address + len` stays mapped in this
-    /// GPU's session until after the returned [`RemoteRegistration`] drops, and no Rust reference
+    /// GPU's session until after the returned [`RegisteredRange`] drops, and no Rust reference
     /// to those device bytes exists.
     pub(super) fn device_region(
         &self,
         transport: Transport,
         mapped: &Mapping,
-        register: impl FnOnce(u64, usize) -> Result<RemoteRegistration, String>,
-    ) -> Result<LocalRegion, String> {
+        register: impl FnOnce(u64, usize) -> Result<RegisteredRange, String>,
+    ) -> Result<RegionHandle, String> {
         // The registration names the bytes by address, a value the NIC's library takes.
         let address = self.device_range(mapped)?.ptr().address();
-        let entry = self.entry(
-            |live| live.remote.get_mut(transport),
-            mapped.id(),
-            || {
-                let len = mapped.length()?;
-                register(address, len)
-            },
-        )?;
+        let entry = {
+            let mut live = ::service::lock(&self.live);
+            let live = live.as_mut().ok_or("the GPU's transfer session closed")?;
+            Arc::clone(live.remote.entry((transport, mapped.id())).or_default())
+        };
+        entry.get_or_init(|| {
+            let len = mapped.length()?;
+            register(address, len)
+        });
         let made = entry.get().map(Result::as_ref);
         match made {
             Some(Ok(registration)) => Ok(registration.region()),
@@ -929,11 +930,17 @@ impl Session {
         let taken = {
             let mut live = ::service::lock(&self.live);
             live.as_mut().map(|live| {
-                (
-                    live.remote.map_both(|table| table.remove(&id)),
-                    live.host.remove(&id),
-                    live.mappings.remove(&id),
-                )
+                let remote_keys: Vec<(Transport, u64)> = live
+                    .remote
+                    .keys()
+                    .copied()
+                    .filter(|&(_, alloc_id)| alloc_id == id)
+                    .collect();
+                let remote: Vec<_> = remote_keys
+                    .into_iter()
+                    .filter_map(|key| live.remote.remove(&key))
+                    .collect();
+                (remote, live.host.remove(&id), live.mappings.remove(&id))
             })
         };
         // A tuple drops its fields in order, outside the table's lock.
@@ -944,7 +951,7 @@ impl Session {
     fn has_remote_registrations(&self) -> bool {
         ::service::lock(&self.live)
             .as_ref()
-            .is_some_and(|live| live.remote.any(|table| !table.is_empty()))
+            .is_some_and(|live| !live.remote.is_empty())
     }
 
     /// Release everything the session made, then the context.

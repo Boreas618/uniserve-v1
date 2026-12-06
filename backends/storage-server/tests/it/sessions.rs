@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ::storage::manifest::Segment as Held;
 use ::storage::manifest::pages::{EntryField, Part};
-use ::storage::manifest::region::Span as Indices;
+use ::storage::manifest::region::IndexRange as Indices;
 use ::storage::protocol::{
     ArenaClass, ArenaPage, BlockState, ErrorKind, Listing, UnitLayout, UnitRun, Waiting,
 };

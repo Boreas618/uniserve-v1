@@ -249,7 +249,7 @@ impl ContentState {
             return Ok(());
         };
         let marks = crate::runner::span(&self.marks, self.tokens as u64)?;
-        let mut issued = platform::Issued::new(stream);
+        let mut issued = platform::Event::recording(stream);
         if self.marked {
             issued.join(platform::fill_u8(&marks, 0, stream)?)?;
         }
@@ -276,7 +276,7 @@ impl ContentState {
         graphs: &crate::runner::graphs::Graphs,
         stream: &Stream,
         block: &VisionRows,
-    ) -> Result<platform::Issued> {
+    ) -> Result<platform::Event<platform::Recording>> {
         let (token, rows) = (block.token as usize, block.rows as usize);
         let (skip, encoded) = (block.skip as usize, block.encoded as usize);
         if rows == 0 || token + rows > self.tokens || skip + rows > encoded || encoded > self.tokens
@@ -317,7 +317,7 @@ impl ContentState {
         graphs.run_eager(model.packages(), staging_bytes, || {
             model.encode_content(&payload, &views)
         })?;
-        let mut issued = platform::Issued::new(stream);
+        let mut issued = platform::Event::recording(stream);
         if whole {
             return Ok(issued);
         }

@@ -58,7 +58,7 @@ use hlse::context::{Shard, Slice};
 use proto::config::ContextKind;
 use storage::manifest::Segment;
 use storage::manifest::pages::{self, EntryField};
-use storage::manifest::region::Span;
+use storage::manifest::region::IndexRange;
 use storage::protocol::{ArenaClass, ArenaPage};
 use tensor::DType;
 
@@ -907,7 +907,7 @@ fn described(
     let entry_bytes = before.iter().product::<u64>() * row * element;
     let whole = |extent: u64| {
         vec![Segment {
-            span: Span::range(0, extent),
+            span: IndexRange::range(0, extent),
             local: 0,
         }]
     };
@@ -922,7 +922,7 @@ fn described(
 
         let mut held: Vec<Vec<Segment>> = before.iter().map(|&extent| whole(extent)).collect();
         held.push(vec![Segment {
-            span: Span::range(start, count),
+            span: IndexRange::range(start, count),
             local: 0,
         }]);
         held.extend(after.iter().map(|&extent| whole(extent)));
@@ -1222,7 +1222,7 @@ mod tests {
         assert_eq!(plane.tensor, "kv/1/keys/0");
         assert_eq!((plane.dtype.as_str(), plane.element), ("bfloat16", 2));
         assert_eq!(plane.entry, [8, 64]);
-        assert_eq!(plane.held[0][0].span, Span::range(2, 2));
+        assert_eq!(plane.held[0][0].span, IndexRange::range(2, 2));
         assert_eq!(block.parts[3].offset, 6144);
 
         // A layer's window then its matrices, layer after layer, at the places the block lays
@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!((window.per_page, window.entry_bytes), (1, 600));
         assert_eq!(window.fields[0].tensor, "ple/0/conv/0");
         assert_eq!(window.fields[0].entry, [3, 100]);
-        assert_eq!(window.fields[0].held[0][0].span, Span::range(0, 3));
+        assert_eq!(window.fields[0].held[0][0].span, IndexRange::range(0, 3));
     }
 
     /// An overwritten context keeps one page per layer and field, each rounded to 256 bytes, in one

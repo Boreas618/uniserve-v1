@@ -5,7 +5,11 @@ use super::*;
 impl StepRunner {
     /// Serves one step of `batch` over `tables` and observes its end on the runner's stream:
     /// everything of [`Runner::execute`].
-    fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Done<BatchOutput>> {
+    fn serve(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+    ) -> Result<Event<Completed, BatchOutput>> {
         if !batch.media.is_empty() {
             return Err(Error::Invalid(format!(
                 "batch {} carries media rows, which a token step serves none of",
@@ -23,9 +27,7 @@ impl StepRunner {
         // copies alone, which reached the runner before it, and computes nothing. Its output
         // names no call, and the worker ends the copies with it. The runner issued nothing.
         if batch.requests.is_empty() && batch.columns.calls() == 0 {
-            return Ok(
-                platform::Pending::new(BatchOutput::default(), Vec::new(), Vec::new()).wait()?,
-            );
+            return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         }
 
         let flight = self.launch(batch, tables, started)?;
@@ -1367,7 +1369,7 @@ impl Runner for StepRunner {
         &mut self,
         batch: &Arc<Batch>,
         tables: &BlockTables,
-        copies: &mut Option<platform::Pending<()>>,
+        copies: &mut Option<Event<platform::Pending>>,
         resume: Waker,
     ) -> Result<bool> {
         if !self.overlaps(batch) {
@@ -1414,7 +1416,11 @@ impl Runner for StepRunner {
     /// One step of `batch` over `tables` (module documentation), or the settling of the step
     /// [`Runner::start`] launched for it, whose outputs its lander thread landed with the observed
     /// end of the step and of the copies that started with it.
-    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Done<BatchOutput>> {
+    fn execute(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+    ) -> Result<Event<Completed, BatchOutput>> {
         let launched = self
             .flights
             .iter()
@@ -1437,13 +1443,13 @@ impl Runner for StepRunner {
     ///
     /// What the hook refuses; [`Error::Invalid`] for changes given to a runner that was given
     /// nothing that writes its tables.
-    fn write_tables(&mut self, changes: &[Change]) -> Result<platform::Pending<()>> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<Event<platform::Pending>> {
         match self.page_work.as_mut() {
             Some(hook) => {
                 hook(PageWork::Tables(changes))?;
                 self.graphs.behind()
             }
-            None if changes.is_empty() => Ok(platform::Pending::new((), Vec::new(), Vec::new())),
+            None if changes.is_empty() => Ok(Event::empty()),
             None => Err(Error::Invalid(format!(
                 "{} changes of the device block table reach a runner that was given nothing \
                  that writes its page tables",
@@ -1458,7 +1464,7 @@ impl Runner for StepRunner {
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<Option<platform::Pending<()>>> {
+    ) -> Result<Option<Event<platform::Pending>>> {
         match self.page_work.as_mut() {
             Some(hook) => {
                 let mut copied = None;
@@ -1484,8 +1490,8 @@ impl Runner for StepRunner {
         cached.get()
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Pending<Result<()>> {
-        let mut copied = platform::Pending::new((), Vec::new(), Vec::new());
+    fn copy(&mut self, copies: &[BlockCopy]) -> Event<platform::Pending, Result<()>> {
+        let mut copied = Event::empty();
         let issued = match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Copies(copies, &mut copied)),
             None => match copies.iter().find(|copy| !copy.pages.is_empty()) {
@@ -1498,18 +1504,18 @@ impl Runner for StepRunner {
             },
         };
         // Whatever was issued before a refusal stays in the pending work the batch's end covers.
-        let mut pending = platform::Pending::new(issued, Vec::new(), Vec::new());
+        let mut pending = Event::pending(issued, Vec::new(), Vec::new());
         pending.join(copied);
         pending
     }
 
-    fn settle_slot(&mut self, slot: u32) -> Result<platform::Pending<()>> {
+    fn settle_slot(&mut self, slot: u32) -> Result<Event<platform::Pending>> {
         if self
             .state
             .as_ref()
             .is_none_or(|state| state.spares.is_none())
         {
-            return Ok(platform::Pending::new((), Vec::new(), Vec::new()));
+            return Ok(Event::empty());
         }
         self.settle(Some(slot))?;
         self.graphs.behind()

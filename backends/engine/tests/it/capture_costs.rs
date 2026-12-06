@@ -201,7 +201,7 @@ impl Runner for LayeredRunner {
         &mut self,
         _batch: &Batch,
         _tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the measurement drives the graphs itself"))
     }
 }
