@@ -24,6 +24,7 @@ pub mod contexts;
 pub mod decision;
 pub mod device;
 pub mod device_storage;
+pub mod dual_pool;
 pub mod fault;
 pub mod handles;
 #[cfg(any(test, feature = "verification"))]
@@ -51,6 +52,7 @@ pub use contexts::Contexts;
 pub use decision::{Brand, Candidates, Pick};
 pub use device::DeviceModel;
 pub use device_storage::DeviceStorage;
+pub use dual_pool::{DualPool, TableRingModel};
 pub use fault::Fault;
 pub use handles::{Access, Extent, Handle, HandleInfo, Handles};
 pub use key::Key;

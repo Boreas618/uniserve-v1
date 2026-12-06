@@ -2,7 +2,7 @@
 //! and mappings of other allocations into this process.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
@@ -1652,7 +1652,7 @@ impl From<&SegmentedMapping> for crate::DeviceRange {
 /// Consumes zero physical HBM. Any kernel read or write touching `[address, address + len)`
 /// triggers a hardware `CUDA_ERROR_ILLEGAL_ADDRESS` (700) fault. Built directly on
 /// [`VirtualRange`] so teardown and permission-map tracking match every other VMM reservation.
-pub struct GuardHole {
+pub struct GuardPage {
     device: DeviceId,
     address: u64,
     bytes: usize,
@@ -1660,14 +1660,14 @@ pub struct GuardHole {
     _range: VirtualRange,
 }
 
-impl GuardHole {
-    /// The minimum reservation granularity of a guard hole on `device` (2 MiB on GB200).
+impl GuardPage {
+    /// The minimum reservation granularity of a guard page on `device` (2 MiB on GB200).
     pub fn granularity(device: DeviceId) -> Result<usize> {
         HandleType::Descriptor.granularity(device)
     }
 
     /// Reserves an unmapped guard region of `bytes` (a positive multiple of
-    /// [`GuardHole::granularity`]) on `device`.
+    /// [`GuardPage::granularity`]) on `device`.
     ///
     /// # Errors
     ///
@@ -1676,7 +1676,7 @@ impl GuardHole {
         let granularity = Self::granularity(device)?;
         if bytes == 0 || !bytes.is_multiple_of(granularity) {
             return Err(Error::invalid(format!(
-                "a guard hole of {bytes} bytes must be a positive multiple of the \
+                "a guard page of {bytes} bytes must be a positive multiple of the \
                  {granularity}-byte granularity"
             )));
         }
@@ -1699,12 +1699,12 @@ impl GuardHole {
         Self::reserve(device, granularity)
     }
 
-    /// The device on which this guard hole is reserved.
+    /// The device on which this guard page is reserved.
     pub fn device(&self) -> DeviceId {
         self.device
     }
 
-    /// The first virtual address of the unmapped guard hole.
+    /// The first virtual address of the unmapped guard page.
     pub fn address(&self) -> u64 {
         self.address
     }
@@ -1890,18 +1890,22 @@ fn resolve_write_span_offsets(
     let len = usize::try_from(bytes)
         .map_err(|_| Error::invalid("write span larger than address space"))?;
 
-    let start_idx = segments
-        .iter()
-        .position(|seg| {
-            let seg_start = seg.kernel_offset as u64;
-            let seg_end = seg_start + seg.reserved as u64;
-            kernel_offset >= seg_start && kernel_offset < seg_end
-        })
-        .ok_or_else(|| {
-            Error::invalid(format!(
-                "kernel offset {kernel_offset:#x} lies outside the dual mapping"
-            ))
-        })?;
+    // `segments` is strictly sorted and contiguous by ascending `kernel_offset` (`reserved > 0`),
+    // so binary search locates the unique segment covering `kernel_offset` in O(log N) instead of
+    // linearly scanning thousands of VMM segments on every publish copy.
+    let idx = segments.partition_point(|seg| {
+        (seg.kernel_offset as u64).saturating_add(seg.reserved as u64) <= kernel_offset
+    });
+    let start_idx = (idx < segments.len()
+        && kernel_offset >= segments[idx].kernel_offset as u64
+        && kernel_offset
+            < (segments[idx].kernel_offset as u64).saturating_add(segments[idx].reserved as u64))
+    .then_some(idx)
+    .ok_or_else(|| {
+        Error::invalid(format!(
+            "kernel offset {kernel_offset:#x} lies outside the dual mapping"
+        ))
+    })?;
 
     let first = &segments[start_idx];
     if first.kind != SegmentKind::DualReadOnly {
@@ -1978,14 +1982,22 @@ fn resolve_write_span_offsets(
     )))
 }
 
-/// Same-process single-handle VMM dual mapping with inline [`SegmentKind::Guard`] holes and
+/// Unmapped physical segment parked in [`DualMapping`]'s shared free pool for zero-allocation
+/// on-demand mapping (`map_parked_segment`) or migration without HBM churn.
+struct ParkedSegment {
+    bytes: usize,
+    backing: SegmentBacking,
+    reservation: Option<crate::private::PrivateReservation>,
+}
+
+/// Same-process single-handle VMM dual mapping with inline [`SegmentKind::Guard`] pages and
 /// compile-time isolation of the base-private writable alias ([`WriteLease`]).
 ///
 /// Built directly on [`VirtualRange`] and [`PhysicalAllocation`]:
 ///
 /// - `kernel_range` holds one contiguous kernel-facing VA range of arbitrary [`SegmentKind`]
 ///   segments (such as `[Guard, DualReadOnly, Guard, ...]` for `TableRing` or
-///   `[DualReadOnly..., Guard, ReadWrite...]` for `[ImmutableArena | GuardHole | MutableArena]`).
+///   `[DualReadOnly..., Guard, ReadWrite...]` for `[ImmutableArena | GuardPage | MutableArena]`).
 /// - `rw_range` holds a separate guarded VA reservation mapping every [`SegmentKind::DualReadOnly`]
 ///   segment with [`Protection::ReadWrite`] for `device` alone, backed by the **exact same single**
 ///   `CUmemGenericAllocationHandle` as its [`Protection::ReadOnly`] mapping in `kernel_range`.
@@ -2002,6 +2014,9 @@ pub struct DualMapping {
     /// Devices granted access to `kernel_range` (`device` first).
     access: Vec<DeviceId>,
     segments: Vec<DualSegment>,
+    /// Unmapped physical handles parked in the shared free pool (zero VA mapping cost; `front`
+    /// serves low-ordinal `ImmutableArena` slots and `back` serves high-ordinal `MutableArena`).
+    parked: VecDeque<ParkedSegment>,
     // Declared in exact drop order: `DualMapping::drop` populates both ranges, then `rw_range`
     // drops first (queuing RW unmaps + address free) and `kernel_range` drops last (queuing RO/RW
     // unmaps + address free + physical handle releases after both aliases are unmapped).
@@ -2101,6 +2116,7 @@ impl DualMapping {
             rw_address,
             access: devices,
             segments,
+            parked: VecDeque::new(),
             rw_range,
             kernel_range,
         })
@@ -2615,125 +2631,524 @@ impl DualMapping {
                     crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
                 }
                 result = result.and(unmapped_kernel);
-
-                match backing {
-                    SegmentBacking::Owned(handle) => {
-                        if let Some(owned) = Arc::into_inner(handle) {
-                            // SAFETY: last owner of this physical handle after both aliases unmapped.
-                            let released = driver.check(
-                                unsafe { (driver.mem_release)(owned.into_raw()) },
-                                "cuMemRelease",
-                            );
-                            result = result.and(released);
-                        }
-                    }
-                    SegmentBacking::Created(created) => {
-                        if let Some(mut unique) = Arc::into_inner(created) {
-                            let (creating, created_bytes) = unique.take_created();
-                            if let Some(creating) = creating {
-                                // SAFETY: sole owner of creating handle after both aliases unmapped.
-                                let released = driver.check(
-                                    unsafe { (driver.mem_release)(creating) },
-                                    "cuMemRelease",
-                                );
-                                if released.is_ok() && created_bytes > 0 {
-                                    count_created(self.device, created_bytes, false);
-                                }
-                                result = result.and(released);
-                            }
-                            drop(unique);
-                        }
-                    }
-                }
             }
-            // Drop reservation after `cuMemRelease` so `Item::Private` and `nvml_counted_bytes`
-            // lower only after physical HBM returns to the driver.
-            drop(reservation);
+            result = result.and(release_backing(self.device, driver, backing, reservation));
         }
         result
     }
 
-    /// Migrates the physical backing of mapped segment `from` directly into unmapped segment `to`
-    /// of identical byte length without freeing or reallocating physical GPU memory (for dynamic
-    /// 2 MiB segment migration between `ImmutableArena` and `MutableArena`).
+    /// Unmaps every mapped segment in `[start, start + count)` in one context entry, coalescing
+    /// contiguous `cuMemUnmap` spans per alias, and returns their physical handles without
+    /// releasing them. Requires an active primary context for `self.device`.
+    fn unmap_range_backing_in_context(
+        &mut self,
+        driver: &Driver,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<ParkedSegment>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= self.segments.len())
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "segment range [{start}, {start} + {count}) out of bounds ({})",
+                    self.segments.len()
+                ))
+            })?;
+        for idx in start..end {
+            if self.segments[idx].backing.is_none() {
+                return Err(Error::invalid(format!("segment {idx} is not mapped")));
+            }
+        }
+
+        // Release every permission-map entry before unmapping any alias; roll back all already
+        // released entries on refusal so live mappings stay consistent.
+        let mut released_meta: Vec<(usize, u64, Option<u64>, usize)> = Vec::with_capacity(count);
+        for idx in start..end {
+            let seg = &mut self.segments[idx];
+            let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
+            let rw_addr = seg
+                .rw_offset
+                .and_then(|off| self.rw_address.map(|base| base + off as u64));
+            let mapped = seg.mapped;
+
+            if let Some(region) = seg.rw_region.take()
+                && let Err((region, error)) = region.release_owned()
+            {
+                seg.rw_region = Some(region);
+                for (prev_idx, prev_k, prev_rw, prev_len) in released_meta {
+                    let prev = &mut self.segments[prev_idx];
+                    prev.kernel_region = Region::map(self.device, prev_k, prev_len).ok();
+                    if let Some(rw) = prev_rw {
+                        prev.rw_region = Region::map(self.device, rw, prev_len).ok();
+                    }
+                }
+                return Err(error);
+            }
+            if let Some(region) = seg.kernel_region.take()
+                && let Err((region, error)) = region.release_owned()
+            {
+                seg.kernel_region = Some(region);
+                if let Some(rw_addr) = rw_addr {
+                    seg.rw_region = Region::map(self.device, rw_addr, mapped).ok();
+                }
+                for (prev_idx, prev_k, prev_rw, prev_len) in released_meta {
+                    let prev = &mut self.segments[prev_idx];
+                    prev.kernel_region = Region::map(self.device, prev_k, prev_len).ok();
+                    if let Some(rw) = prev_rw {
+                        prev.rw_region = Region::map(self.device, rw, prev_len).ok();
+                    }
+                }
+                return Err(error);
+            }
+            released_meta.push((idx, kernel_addr, rw_addr, mapped));
+        }
+
+        let mut items = Vec::with_capacity(count);
+        let mut kernel_runs: Vec<(u64, usize)> = Vec::new();
+        let mut rw_runs: Vec<(u64, usize)> = Vec::new();
+        let mut trace_addrs: Vec<u64> = Vec::with_capacity(count * 2);
+
+        for (idx, kernel_addr, rw_addr, mapped) in released_meta {
+            let seg = &mut self.segments[idx];
+            let backing = seg
+                .backing
+                .take()
+                .ok_or_else(|| Error::invalid(format!("segment {idx} is not mapped")))?;
+            let reservation = seg.reservation.take();
+            seg.mapped = seg.reserved;
+            items.push(ParkedSegment {
+                bytes: mapped,
+                backing,
+                reservation,
+            });
+
+            match kernel_runs.last_mut() {
+                Some((run_addr, run_len)) if *run_addr + *run_len as u64 == kernel_addr => {
+                    *run_len += mapped;
+                }
+                _ => kernel_runs.push((kernel_addr, mapped)),
+            }
+            trace_addrs.push(kernel_addr);
+
+            if let Some(rw_addr) = rw_addr {
+                match rw_runs.last_mut() {
+                    Some((run_addr, run_len)) if *run_addr + *run_len as u64 == rw_addr => {
+                        *run_len += mapped;
+                    }
+                    _ => rw_runs.push((rw_addr, mapped)),
+                }
+                trace_addrs.push(rw_addr);
+            }
+        }
+
+        // Coalesced `cuMemUnmap` across contiguous runs per alias (typically 1 call per alias).
+        {
+            let _gate = crate::driver_gate::enter_driver_op();
+            for (rw_addr, bytes) in rw_runs {
+                // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
+                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
+            }
+            for (kernel_addr, bytes) in kernel_runs {
+                driver.check(
+                    // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
+                    unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+                    "cuMemUnmap",
+                )?;
+            }
+            for addr in trace_addrs {
+                crate::trace::release(crate::trace::Range::Address(addr));
+                crate::trace::unmap(crate::trace::Range::Address(addr));
+            }
+        }
+
+        Ok(items)
+    }
+
+    /// Maps `items` into contiguous unmapped segments `[start, start + items.len())` inside an
+    /// active primary context, issuing one coalesced `cuMemSetAccess` per contiguous protection
+    /// run on each alias. Caller has validated bounds, unmapped state, and matching byte lengths.
+    fn map_range_backing_in_context(
+        &mut self,
+        driver: &Driver,
+        start: usize,
+        items: Vec<ParkedSegment>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut kernel_mapped: Vec<(usize, usize, Protection)> = Vec::with_capacity(items.len());
+        let mut rw_mapped: Vec<(usize, usize)> = Vec::new();
+
+        for (mapped_count, item) in items.into_iter().enumerate() {
+            let index = start + mapped_count;
+            let bytes = item.bytes;
+            let seg = &self.segments[index];
+            let kernel_offset = seg.kernel_offset;
+            let kernel_addr = self.kernel_address + kernel_offset as u64;
+            let kernel_protection = seg.kernel_protection;
+            let rw_target = if seg.kind == SegmentKind::DualReadOnly {
+                let rw_base = self.rw_address.ok_or_else(|| {
+                    Error::invalid("DualReadOnly segment missing base-private rw reservation")
+                })?;
+                let rw_off = seg
+                    .rw_offset
+                    .ok_or_else(|| Error::invalid("DualReadOnly segment missing rw offset"))?;
+                Some((rw_off, rw_base + rw_off as u64))
+            } else {
+                None
+            };
+
+            let kernel_region = match Region::map(self.device, kernel_addr, bytes) {
+                Ok(region) => region,
+                Err(error) => {
+                    let _ = self.unmap_range_backing_in_context(driver, start, mapped_count);
+                    return Err(error);
+                }
+            };
+            let rw_region = match rw_target {
+                Some((_, rw_addr)) => match Region::map(self.device, rw_addr, bytes) {
+                    Ok(region) => Some(region),
+                    Err(error) => {
+                        let _ = kernel_region.release_owned();
+                        let _ = self.unmap_range_backing_in_context(driver, start, mapped_count);
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
+
+            let raw = match item.backing.raw() {
+                Ok(raw) => raw,
+                Err(error) => {
+                    if let Some(region) = rw_region {
+                        let _ = region.release_owned();
+                    }
+                    let _ = kernel_region.release_owned();
+                    let _ = self.unmap_range_backing_in_context(driver, start, mapped_count);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = driver.check(
+                // SAFETY: `kernel_addr` lies inside `kernel_range`, unmapped, for `bytes`.
+                unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
+                "cuMemMap",
+            ) {
+                if let Some(region) = rw_region {
+                    let _ = region.release_owned();
+                }
+                let _ = kernel_region.release_owned();
+                let _ = self.unmap_range_backing_in_context(driver, start, mapped_count);
+                return Err(error);
+            }
+            if let Some((rw_off, rw_addr)) = rw_target {
+                if let Err(error) = driver.check(
+                    // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
+                    unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
+                    "cuMemMap",
+                ) {
+                    {
+                        let _gate = crate::driver_gate::enter_driver_op();
+                        // SAFETY: unwind kernel mapping made immediately above.
+                        let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                    }
+                    if let Some(region) = rw_region {
+                        let _ = region.release_owned();
+                    }
+                    let _ = kernel_region.release_owned();
+                    let _ = self.unmap_range_backing_in_context(driver, start, mapped_count);
+                    return Err(error);
+                }
+                crate::trace::map(crate::trace::Range::Address(rw_addr));
+                rw_mapped.push((rw_off, bytes));
+            }
+            let seg = &mut self.segments[index];
+            seg.mapped = bytes;
+            seg.backing = Some(item.backing);
+            seg.reservation = item.reservation;
+            seg.kernel_region = Some(kernel_region);
+            seg.rw_region = rw_region;
+            crate::trace::map(crate::trace::Range::Address(kernel_addr));
+            kernel_mapped.push((kernel_offset, bytes, kernel_protection));
+        }
+
+        // Coalesce contiguous runs with matching protection on `kernel_range` -> 1 `cuMemSetAccess`.
+        let mut kernel_runs: Vec<(usize, usize, Protection)> = Vec::new();
+        for (offset, bytes, protection) in kernel_mapped {
+            match kernel_runs.last_mut() {
+                Some((run_start, run_len, prot))
+                    if *run_start + *run_len == offset && *prot == protection =>
+                {
+                    *run_len += bytes;
+                }
+                _ => kernel_runs.push((offset, bytes, protection)),
+            }
+        }
+        for (offset, bytes, protection) in kernel_runs {
+            grant_devices(
+                self.kernel_address + offset as u64,
+                bytes,
+                &self.access,
+                protection,
+            )?;
+        }
+
+        // Coalesce contiguous runs on `rw_range` -> 1 `cuMemSetAccess`.
+        if let Some(rw_base) = self.rw_address {
+            let mut rw_runs: Vec<(usize, usize)> = Vec::new();
+            for (offset, bytes) in rw_mapped {
+                match rw_runs.last_mut() {
+                    Some((run_start, run_len)) if *run_start + *run_len == offset => {
+                        *run_len += bytes;
+                    }
+                    _ => rw_runs.push((offset, bytes)),
+                }
+            }
+            for (offset, bytes) in rw_runs {
+                grant_devices(
+                    rw_base + offset as u64,
+                    bytes,
+                    &[self.device],
+                    Protection::ReadWrite,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
+    /// unmapped segments `[dst_start, dst_start + count)` in LIFO tail order using one context
+    /// entry, one coalesced `cuMemUnmap` per alias, and one coalesced `cuMemSetAccess` per alias
+    /// (zero physical HBM allocation/deallocation churn).
     ///
-    /// The caller has drained all device accesses to `from` before calling.
-    pub fn move_segment(&mut self, from: usize, to: usize) -> Result<()> {
-        if from == to {
-            return Err(Error::invalid("cannot move a segment onto itself"));
+    /// The caller has observed every device access to `[src_start, src_start + count)` drained
+    /// before calling.
+    pub fn move_segments_range(
+        &mut self,
+        src_start: usize,
+        dst_start: usize,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
         }
-        let target_bytes = self.require_unmapped_mappable(to)?;
-        let Some(src) = self.segments.get(from) else {
-            return Err(Error::invalid(format!("segment {from} does not exist")));
-        };
-        if src.backing.is_none() {
-            return Err(Error::invalid(format!("segment {from} is not mapped")));
-        }
-        if src.mapped != target_bytes {
+        let src_end = src_start
+            .checked_add(count)
+            .filter(|&end| end <= self.segments.len())
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "source range [{src_start}, {src_start} + {count}) out of bounds ({})",
+                    self.segments.len()
+                ))
+            })?;
+        let dst_end = dst_start
+            .checked_add(count)
+            .filter(|&end| end <= self.segments.len())
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "destination range [{dst_start}, {dst_start} + {count}) out of bounds ({})",
+                    self.segments.len()
+                ))
+            })?;
+        if src_start < dst_end && dst_start < src_end {
             return Err(Error::invalid(format!(
-                "cannot move segment {from} ({} bytes) into segment {to} ({target_bytes} bytes)",
-                src.mapped
+                "source range [{src_start}, {src_end}) overlaps destination [{dst_start}, {dst_end})"
             )));
+        }
+        for k in 0..count {
+            let src_idx = src_start + count - 1 - k;
+            let dst_idx = dst_start + k;
+            let target_bytes = self.require_unmapped_mappable(dst_idx)?;
+            let src = &self.segments[src_idx];
+            if src.backing.is_none() {
+                return Err(Error::invalid(format!("segment {src_idx} is not mapped")));
+            }
+            if src.mapped != target_bytes {
+                return Err(Error::invalid(format!(
+                    "cannot move segment {src_idx} ({} bytes) into segment {dst_idx} \
+                     ({target_bytes} bytes)",
+                    src.mapped
+                )));
+            }
         }
 
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
 
-        let (kernel_addr, rw_addr, bytes, backing, reservation) = {
-            let src = &mut self.segments[from];
+        let mut items = self.unmap_range_backing_in_context(driver, src_start, count)?;
+        // Reverse so tail segments move in LIFO stack order (`src_end - 1` -> `dst_start`).
+        items.reverse();
+        self.map_range_backing_in_context(driver, dst_start, items)
+    }
 
-            let kernel_addr = self.kernel_address + src.kernel_offset as u64;
-            let rw_addr = src
-                .rw_offset
-                .and_then(|off| self.rw_address.map(|base| base + off as u64));
-            let mapped = src.mapped;
+    /// Migrates the physical backing of mapped segment `from` directly into unmapped segment `to`
+    /// of identical byte length without freeing or reallocating physical GPU memory.
+    ///
+    /// The caller has drained all device accesses to `from` before calling.
+    pub fn move_segment(&mut self, from: usize, to: usize) -> Result<()> {
+        self.move_segments_range(from, to, 1)
+    }
 
-            if let Some(region) = src.rw_region.take()
-                && let Err((region, error)) = region.release_owned()
-            {
-                src.rw_region = Some(region);
-                return Err(error);
+    /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one context entry
+    /// with coalesced `cuMemUnmap` and parks their physical handles in the free pool.
+    ///
+    /// `reverse = true` pushes in LIFO tail-retirement order (`start + count - 1` down to `start`);
+    /// `reverse = false` pushes in ascending slot order (`start` up to `start + count - 1`).
+    pub fn park_range(
+        &mut self,
+        start: usize,
+        count: usize,
+        front: bool,
+        reverse: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
+        let mut items = self.unmap_range_backing_in_context(driver, start, count)?;
+        if reverse {
+            items.reverse();
+        }
+        for parked in items {
+            if front {
+                self.parked.push_front(parked);
+            } else {
+                self.parked.push_back(parked);
             }
-            if let Some(region) = src.kernel_region.take()
-                && let Err((region, error)) = region.release_owned()
-            {
-                src.kernel_region = Some(region);
-                if let Some(rw_addr) = rw_addr {
-                    src.rw_region = Region::map(self.device, rw_addr, mapped).ok();
-                }
-                return Err(error);
-            }
+        }
+        Ok(())
+    }
 
-            let backing = src
-                .backing
-                .take()
-                .ok_or_else(|| Error::invalid(format!("segment {from} is not mapped")))?;
-            let reservation = src.reservation.take();
-            src.mapped = src.reserved;
-            (kernel_addr, rw_addr, mapped, backing, reservation)
-        };
+    /// Unmaps mapped segment `from` and parks its physical handle in the free pool
+    /// (`front = true` pushes to the low-ordinal `ImmutableArena` end; `front = false` pushes to
+    /// the high-ordinal `MutableArena` end).
+    pub fn park_segment(&mut self, from: usize, front: bool) -> Result<()> {
+        self.park_range(from, 1, front, false)
+    }
 
-        {
-            let _gate = crate::driver_gate::enter_driver_op();
-            if let Some(rw_addr) = rw_addr {
-                // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
-                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
-                crate::trace::release(crate::trace::Range::Address(rw_addr));
-                crate::trace::unmap(crate::trace::Range::Address(rw_addr));
+    /// Pops `count` parked physical handles from the free pool (`front = true` for
+    /// `ImmutableArena`, `front = false` for `MutableArena`) and maps them into contiguous
+    /// unmapped segments `[start, start + count)` in one context entry with one coalesced
+    /// `cuMemSetAccess` per alias.
+    pub fn map_parked_range(&mut self, start: usize, count: usize, front: bool) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.parked.len() < count {
+            return Err(Error::invalid(format!(
+                "dual mapping free pool has only {} parked segments (requested {count})",
+                self.parked.len()
+            )));
+        }
+        for k in 0..count {
+            let dst_idx = start + k;
+            let target_bytes = self.require_unmapped_mappable(dst_idx)?;
+            let parked_idx = if front { k } else { self.parked.len() - 1 - k };
+            let got = self.parked[parked_idx].bytes;
+            if got != target_bytes {
+                return Err(Error::invalid(format!(
+                    "parked segment ({got} bytes) does not match target segment {dst_idx} \
+                     ({target_bytes} bytes)"
+                )));
             }
-            driver.check(
-                // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
-                unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
-                "cuMemUnmap",
-            )?;
-            crate::trace::release(crate::trace::Range::Address(kernel_addr));
-            crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
         }
 
-        self.map_segment(to, bytes, backing)?;
-        self.segments[to].reservation = reservation;
-        Ok(())
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(parked) = (if front {
+                self.parked.pop_front()
+            } else {
+                self.parked.pop_back()
+            }) else {
+                break;
+            };
+            items.push(parked);
+        }
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        self.map_range_backing_in_context(driver, start, items)
+    }
+
+    /// Pops one parked physical handle from the free pool (`front = true` for `ImmutableArena`,
+    /// `front = false` for `MutableArena`) and maps it at unmapped segment `to`.
+    pub fn map_parked_segment(&mut self, to: usize, front: bool) -> Result<()> {
+        self.map_parked_range(to, 1, front)
+    }
+
+    /// Releases up to `count` parked physical handles from the shared free pool (`front = false`
+    /// pops from the back first) and returns how many handles were released.
+    pub fn release_parked(&mut self, count: usize, front: bool) -> Result<usize> {
+        let n = count.min(self.parked.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        let driver = driver()?;
+        let mut result = Ok(());
+        for _ in 0..n {
+            let Some(parked) = (if front {
+                self.parked.pop_front()
+            } else {
+                self.parked.pop_back()
+            }) else {
+                break;
+            };
+            result = result.and(release_backing(
+                self.device,
+                driver,
+                parked.backing,
+                parked.reservation,
+            ));
+        }
+        result.map(|()| n)
+    }
+
+    /// Releases parked physical handles at the given indices in `self.parked` (deduplicated and
+    /// removed in descending index order so indices stay stable) and returns how many handles were
+    /// released.
+    pub fn release_parked_indices(&mut self, indices: &[usize]) -> Result<usize> {
+        if indices.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&idx| idx < self.parked.len())
+            .collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        let driver = driver()?;
+        let mut released = 0usize;
+        let mut result = Ok(());
+        for idx in sorted {
+            if let Some(parked) = self.parked.remove(idx) {
+                released += 1;
+                result = result.and(release_backing(
+                    self.device,
+                    driver,
+                    parked.backing,
+                    parked.reservation,
+                ));
+            }
+        }
+        result.map(|()| released)
+    }
+
+    /// Number of unmapped physical handles currently held in the shared free pool.
+    pub fn parked_count(&self) -> usize {
+        self.parked.len()
     }
 
     /// Changes the kernel-facing access protection of a mapped [`SegmentKind::ReadWrite`] segment
@@ -3138,27 +3553,10 @@ impl Drop for DualMapping {
                 continue;
             }
 
-            match backing {
-                SegmentBacking::Owned(handle) => {
-                    if let Some(owned) = Arc::into_inner(handle) {
-                        self.kernel_range.adopt(owned.into_raw());
-                    }
-                }
-                SegmentBacking::Created(created) => {
-                    if let Some(mut unique) = Arc::into_inner(created) {
-                        let (creating, created_bytes) = unique.take_created();
-                        if let Some(creating) = creating {
-                            self.kernel_range.adopt(creating);
-                        }
-                        if created_bytes > 0 {
-                            self.kernel_range.track_created(created_bytes);
-                        }
-                    }
-                }
-            }
-            if let Some(reservation) = seg.reservation.take() {
-                self.kernel_range.defer_private_reservation(reservation);
-            }
+            defer_backing(&mut self.kernel_range, backing, seg.reservation.take());
+        }
+        for parked in self.parked.drain(..) {
+            defer_backing(&mut self.kernel_range, parked.backing, parked.reservation);
         }
 
         if rw_leaked && let Some(rw_range) = self.rw_range.as_mut() {
@@ -3170,8 +3568,85 @@ impl Drop for DualMapping {
     }
 }
 
+/// Immediately releases an already-unmapped physical handle (`cuMemRelease` + `count_created`)
+/// and drops its [`crate::private::PrivateReservation`] afterwards.
+fn release_backing(
+    device: DeviceId,
+    driver: &Driver,
+    backing: SegmentBacking,
+    reservation: Option<crate::private::PrivateReservation>,
+) -> Result<()> {
+    let result = {
+        let _gate = crate::driver_gate::enter_driver_op();
+        match backing {
+            SegmentBacking::Owned(handle) => {
+                if let Some(owned) = Arc::into_inner(handle) {
+                    // SAFETY: last owner of this physical handle after all aliases unmapped.
+                    driver.check(
+                        unsafe { (driver.mem_release)(owned.into_raw()) },
+                        "cuMemRelease",
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            SegmentBacking::Created(created) => {
+                if let Some(mut unique) = Arc::into_inner(created) {
+                    let (creating, created_bytes) = unique.take_created();
+                    let res = if let Some(creating) = creating {
+                        // SAFETY: sole owner of creating handle after all aliases unmapped.
+                        let released =
+                            driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                        if released.is_ok() && created_bytes > 0 {
+                            count_created(device, created_bytes, false);
+                        }
+                        released
+                    } else {
+                        Ok(())
+                    };
+                    drop(unique);
+                    res
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    };
+    drop(reservation);
+    result
+}
+
+/// Defers release of a physical handle and its private reservation onto `range`.
+fn defer_backing(
+    range: &mut VirtualRange,
+    backing: SegmentBacking,
+    reservation: Option<crate::private::PrivateReservation>,
+) {
+    match backing {
+        SegmentBacking::Owned(handle) => {
+            if let Some(owned) = Arc::into_inner(handle) {
+                range.adopt(owned.into_raw());
+            }
+        }
+        SegmentBacking::Created(created) => {
+            if let Some(mut unique) = Arc::into_inner(created) {
+                let (creating, created_bytes) = unique.take_created();
+                if let Some(creating) = creating {
+                    range.adopt(creating);
+                }
+                if created_bytes > 0 {
+                    range.track_created(created_bytes);
+                }
+            }
+        }
+    }
+    if let Some(reservation) = reservation {
+        range.defer_private_reservation(reservation);
+    }
+}
+
 impl From<&DualMapping> for crate::DeviceRange {
-    /// The whole reserved kernel-facing range, mapped segments and guard holes alike, never the
+    /// The whole reserved kernel-facing range, mapped segments and guard pages alike, never the
     /// base-private writable alias.
     fn from(mapping: &DualMapping) -> Self {
         Self::new(
@@ -3233,7 +3708,7 @@ mod tests {
         assert!(is_fabric_unsupported_error(&invalid));
     }
 
-    /// Pure layout test for guarded single-payload, TableRing, and `[ImmutableArena | GuardHole |
+    /// Pure layout test for guarded single-payload, TableRing, and `[ImmutableArena | GuardPage |
     /// MutableArena]` dual-mapping partitions: verifies guard holes, contiguous `rw_range` runs,
     /// and rejection of unaligned or empty segment lists without touching a GPU.
     #[test]

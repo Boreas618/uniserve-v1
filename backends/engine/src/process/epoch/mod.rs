@@ -232,7 +232,7 @@ pub(crate) fn grow(
         let mut round = 1_u32;
         loop {
             let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
-            let reached = grow_regions(schedulers, head)?;
+            let reached = grow_regions(schedulers, head, binding)?;
             if created == 0 {
                 return Ok(reached);
             }
@@ -267,6 +267,7 @@ pub(crate) fn state_growth(
     let regions: Vec<(usize, u8, u32, u32, Vec<GroupId>)> = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
+        let pairs = dual_pairs(open, opened);
         kv_regions(open)
             .into_iter()
             .filter_map(|index| {
@@ -274,10 +275,28 @@ pub(crate) fn state_growth(
                 let &(number, _) = opened.regions.get(index)?;
                 let scheduler = scheduler_of(open, opened, number).ok()?;
                 // The units the region serves, as a promotion resizes it ([`grow_regions`]),
-                // and the units its segments hold now.
+                // and the units its segments hold now. For a dual-arena `(kv_rw, kv_ro)` pair
+                // sharing one physical pool, compare combined `rw + ro` mapped units against the
+                // shared ceiling so a 100% full pool never reports false outstanding growth.
                 let numbered = stated.limit.saturating_sub(stated.reserved);
                 let serves = stated.units.min(numbered);
-                let held = mapped_units(stated.reserved, opened.segments.get(index));
+                let held = if let Some((_, rw_num, ro_num, _)) = pairs
+                    .iter()
+                    .find(|&&(_, rw, ro, _)| number == rw || number == ro)
+                {
+                    let peer_num = if number == *rw_num { *ro_num } else { *rw_num };
+                    let own_held = mapped_units(stated.reserved, opened.segments.get(index));
+                    let peer_held = index_of(opened, peer_num).ok().map_or(0, |peer_idx| {
+                        let peer_reserved = open
+                            .regions
+                            .get(peer_idx)
+                            .map_or(0, |region| region.reserved);
+                        mapped_units(peer_reserved, opened.segments.get(peer_idx))
+                    });
+                    own_held.saturating_add(peer_held)
+                } else {
+                    mapped_units(stated.reserved, opened.segments.get(index))
+                };
                 Some((scheduler, number, held, serves, groups_of(open, index)))
             })
             .collect()
@@ -507,7 +526,14 @@ pub(crate) fn create_fitting(
         // Where the peers' ranks keep the created units is stated before they are granted.
         binding.place_peers(head, Some(&groups))?;
         let granted = grant_held(head, index, &tables)?;
-        grew_groups.insert(groups);
+        grew_groups.insert(groups.clone());
+        if limit.is_none()
+            && let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+            && free > 0
+            && binding.premap_dual_buffers(&groups, number)?.is_some()
+        {
+            binding.place_peers(head, Some(&groups))?;
+        }
         progress += granted.max(1);
         tracing::info!(
             region = %name,
@@ -997,7 +1023,7 @@ pub(crate) fn promote(
 
     let began = Instant::now();
     let resizing =
-        ask_resizes(schedulers, head).context("resizing the promoted engine's regions")?;
+        ask_resizes(schedulers, head, binding).context("resizing the promoted engine's regions")?;
     opening.resize_ms = elapsed_ms(began);
 
     // An engine that was not readied states its growth outstanding before it admits, so the
@@ -1326,8 +1352,255 @@ pub(super) fn grant_held(
 pub(super) fn grow_regions(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
-    reached(ask_resizes(schedulers, head)?)
+    reached(ask_resizes(schedulers, head, binding)?)
+}
+
+/// Dual-arena `(scheduler, rw_number, ro_number, groups)` pairs declared in `open`/`opened`.
+type DualPair = (usize, u8, u8, Vec<GroupId>);
+
+fn dual_pairs(open: &Open, opened: &Opened) -> Vec<DualPair> {
+    let mut pairs: Vec<DualPair> = Vec::new();
+    for group in &open.groups {
+        for (class_idx, regions) in group.regions.iter().enumerate() {
+            let is_kv = open
+                .classes
+                .get(class_idx)
+                .is_some_and(|c| c.context.is_some() || c.units > 0);
+            if !is_kv || regions.len() < 2 {
+                continue;
+            }
+            let (rw_idx, ro_idx) = (usize::from(regions[0]), usize::from(regions[1]));
+            let (Some(&(rw_num, _)), Some(&(ro_num, _))) =
+                (opened.regions.get(rw_idx), opened.regions.get(ro_idx))
+            else {
+                continue;
+            };
+            if pairs
+                .iter()
+                .any(|&(_, rw, ro, _)| rw == rw_num && ro == ro_num)
+            {
+                continue;
+            }
+            let Ok(scheduler) = scheduler_of(open, opened, rw_num) else {
+                continue;
+            };
+            pairs.push((scheduler, rw_num, ro_num, groups_of(open, rw_idx)));
+        }
+    }
+    pairs
+}
+
+/// Whether another live epoch of this deployment still holds storage on any GPU of `groups`
+/// (`Room::elsewhere > 0`). While true, cross-frontier dual-arena segment migration is deferred so
+/// peer sessions never observe unmapped virtual addresses (`ExpandSingleSession`).
+fn dual_pair_shared(
+    binding: &WeightBinding,
+    groups: &[GroupId],
+    rw_num: u8,
+    ro_num: u8,
+) -> Result<bool> {
+    let rw_shared = binding
+        .device_rooms(groups, rw_num)?
+        .iter()
+        .any(|(_, room, _)| room.elsewhere > 0);
+    if rw_shared {
+        return Ok(true);
+    }
+    let ro_shared = binding
+        .device_rooms(groups, ro_num)?
+        .iter()
+        .any(|(_, room, _)| room.elsewhere > 0);
+    Ok(ro_shared)
+}
+
+/// Handles `Output::ExpandArena { target, donor, units }` on the operations thread (completely off
+/// the scheduler loop and worker step loop):
+/// - If the dual-arena free pool holds parked handles, batch-maps them into `target` in one
+///   coalesced VMM call (`map_free_segments`, 0 `unmap`, 0 `fill_u8`, 0 stream wait), refreshes
+///   `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolCapacity` +
+///   `Message::Resize`.
+/// - Once the free pool is empty (and no other live epoch shares the GPU), bounds `donor` via
+///   `Message::Bound` (`yields = false`, 150 ms deadline, zero request preemption), shifts whole
+///   freed tail segments across the frontier via non-blocking off-worker `migrate_dual_segments`
+///   (one coalesced `move_segments_range`, 0 `fill_u8`, 0 stream wait), refreshes `Place`, and
+///   updates both regions via `Message::Resize`. If another epoch shares the pair or pinned pages
+///   prevent freeing a whole segment, replies with `target`'s current units so the scheduler's
+///   verified [`hlse_core::buffer_pool::DualExpandPolicy`] marks the donor pinned cleanly.
+pub(crate) fn expand_arena(
+    inbox: &Sender<Message>,
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    target: u8,
+    donor: u8,
+    units: u32,
+) -> Result<()> {
+    let pair = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        dual_pairs(open, opened)
+            .into_iter()
+            .find(|&(_, rw, ro, _)| (target == rw && donor == ro) || (target == ro && donor == rw))
+    };
+    let Some((_, rw_num, ro_num, groups)) = pair else {
+        return Ok(());
+    };
+    let Some((ro_units, rw_units, free_units, seg_units)) =
+        binding.dual_pool_units(&groups, target)?
+    else {
+        return Ok(());
+    };
+    if seg_units == 0 {
+        return Ok(());
+    }
+
+    let target_is_ro = target == ro_num;
+    let cur_target = if target_is_ro { ro_units } else { rw_units };
+    let cur_donor = if target_is_ro { rw_units } else { ro_units };
+    let free_segs = free_units / seg_units;
+    let want_segs = units.div_ceil(seg_units).max(1);
+
+    let send_resize = |region: u8, new_units: u32| -> Result<u32> {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::Resize(region, new_units, reply))
+            .map_err(|_| anyhow!("scheduler stopped during dual-arena expand"))?;
+        replied
+            .recv()
+            .map_err(|_| anyhow!("scheduler dropped Resize reply during dual-arena expand"))
+    };
+
+    let shared = dual_pair_shared(binding, &groups, rw_num, ro_num)?;
+    let sessions = if shared { 2 } else { 1 };
+    let _ = inbox.send(Message::RegionSessions(rw_num, sessions));
+    let _ = inbox.send(Message::RegionSessions(ro_num, sessions));
+
+    if free_segs > 0 {
+        let map_segs = want_segs.min(free_segs);
+        let mapped = match binding.map_free_segments(&groups, target, map_segs) {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                let _ = send_resize(target, cur_target);
+                return Err(error.into());
+            }
+        };
+        let Some((new_ro, new_rw, new_free, _)) = mapped else {
+            let _ = send_resize(target, cur_target);
+            return Ok(());
+        };
+        binding.place_peers(&mut lock(head), Some(&groups))?;
+        let new_target = if target_is_ro { new_ro } else { new_rw };
+        let total_units = new_ro.saturating_add(new_rw).saturating_add(new_free);
+        let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+        let reached = send_resize(target, new_target)?;
+        tracing::info!(
+            target,
+            donor,
+            mapped_segs = map_segs,
+            reached,
+            new_ro,
+            new_rw,
+            new_free,
+            rw_num,
+            ro_num,
+            "expanded dual arena from free pool"
+        );
+        return Ok(());
+    }
+
+    if shared {
+        let _ = send_resize(target, cur_target)?;
+        tracing::info!(
+            target,
+            donor,
+            "deferred dual-arena frontier migration while another live epoch shares the GPU"
+        );
+        return Ok(());
+    }
+
+    // Free pool is empty: shrink `donor` non-preemptively (`yields = false`), migrate whole freed
+    // tail segments across the frontier off the worker step thread, refresh `Place`, then resize
+    // `target`. Keep the bound deadline tight (150 ms) so pinned tails fail fast and the verified
+    // `DualExpandPolicy` marks `donor_pinned` until `DonorFreed` arrives.
+    let cur_donor_segs = cur_donor / seg_units;
+    let bound_segs = cur_donor_segs.saturating_sub(want_segs);
+    let bound_units = bound_segs.saturating_mul(seg_units);
+    let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+    inbox
+        .send(Message::Bound(
+            donor,
+            bound_units,
+            Instant::now() + Duration::from_millis(150),
+            false,
+            bound_tx,
+        ))
+        .map_err(|_| anyhow!("scheduler stopped during dual-arena frontier bound"))?;
+    let bounded = bound_rx
+        .recv()
+        .map_err(|_| anyhow!("scheduler dropped Bound reply during dual-arena frontier shift"))?;
+    let new_donor_units = match bounded {
+        scheduler::Bounded::Reached(u)
+        | scheduler::Bounded::Held { units: u, .. }
+        | scheduler::Bounded::Ended(u) => u,
+        scheduler::Bounded::Unkept { .. } => cur_donor,
+    };
+
+    let keep_donor_segs = new_donor_units.div_ceil(seg_units);
+    let freed_segs = cur_donor_segs.saturating_sub(keep_donor_segs);
+    if freed_segs > 0 {
+        let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
+            Ok(migrated) => migrated,
+            Err(error) => {
+                if new_donor_units != cur_donor {
+                    let _ = send_resize(donor, cur_donor);
+                }
+                let _ = send_resize(target, cur_target);
+                return Err(error.into());
+            }
+        };
+        let Some((new_ro, new_rw, new_free, _)) = migrated else {
+            if new_donor_units != cur_donor {
+                let _ = send_resize(donor, cur_donor);
+            }
+            let _ = send_resize(target, cur_target);
+            return Ok(());
+        };
+        binding.place_peers(&mut lock(head), Some(&groups))?;
+        let new_donor_exact = if target_is_ro { new_rw } else { new_ro };
+        let new_target_exact = if target_is_ro { new_ro } else { new_rw };
+        let total_units = new_ro.saturating_add(new_rw).saturating_add(new_free);
+        let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+        if new_donor_units != new_donor_exact {
+            let _ = send_resize(donor, new_donor_exact)?;
+        }
+        let reached = send_resize(target, new_target_exact)?;
+        tracing::info!(
+            target,
+            donor,
+            migrated_segs = freed_segs,
+            reached,
+            new_ro,
+            new_rw,
+            new_free,
+            "migrated physical segments across dual-arena frontier"
+        );
+    } else {
+        // Donor pages pinned: restore any sub-segment shrink on `donor` and unblock `target`.
+        if new_donor_units != cur_donor {
+            let _ = send_resize(donor, cur_donor)?;
+        }
+        let _ = send_resize(target, cur_target)?;
+        tracing::debug!(
+            target,
+            donor,
+            cur_target,
+            cur_donor,
+            new_donor_units,
+            "dual-arena frontier shift yielded 0 whole segments; kept current bounds"
+        );
+    }
+    Ok(())
 }
 
 /// A region's resize a scheduler took ([`ask_resizes`]), by the scheduler's index and the
@@ -1388,42 +1661,82 @@ pub(super) fn unshared_kv_units(
 pub(super) fn ask_resizes(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
 ) -> Result<Resizing> {
-    let targets: Vec<(usize, u8, u32)> = {
+    let (mut targets, pairs) = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
         let kv = kv_regions(open);
+        let pairs = dual_pairs(open, opened);
 
         let mut targets = Vec::new();
         for (scheduler, number) in scheduler_regions(open, opened) {
-            {
-                let Ok(index) = index_of(opened, number) else {
-                    continue;
-                };
-                let Some(stated) = open.regions.get(index) else {
-                    continue;
-                };
-                if stated.tier == Medium::Remote {
-                    continue;
-                }
-                // The units the region serves, never past the numbering it shares with the
-                // epochs that named it before.
-                let numbered = stated.limit.saturating_sub(stated.reserved);
-                let mut units = stated.units.min(numbered);
-                // A region of the KV planes takes no unit past the segments this engine's ranks
-                // map; the buffer pool itself enforces any active-writer peer cap (`Resize`) and
-                // emits `Output::RegionCapLifted` once a peer's cap rises or disappears.
-                if kv.contains(&index) {
-                    units = units.min(mapped_units(stated.reserved, opened.segments.get(index)));
-                }
-                targets.push((scheduler, number, units));
+            let Ok(index) = index_of(opened, number) else {
+                continue;
+            };
+            let Some(stated) = open.regions.get(index) else {
+                continue;
+            };
+            if stated.tier == Medium::Remote {
+                continue;
             }
+            // The units the region serves, never past the numbering it shares with the
+            // epochs that named it before.
+            let numbered = stated.limit.saturating_sub(stated.reserved);
+            let max_served = stated.units.min(numbered);
+            let mut units = max_served;
+            // A region of the KV planes takes no unit past the segments this engine's ranks
+            // map: the space's free ranges may hold units of segments only another epoch's
+            // ranks created (a target's tail, which its promotion grew the shared region
+            // into), and a promotion of this engine at a rollback shrinks the region off
+            // them, so its blocks never lie in memory its ranks do not map, and the
+            // segments leave the space once their epoch's storage is gone.
+            if kv.contains(&index) {
+                units = units.min(mapped_units(stated.reserved, opened.segments.get(index)));
+            }
+            targets.push((scheduler, number, units, max_served));
         }
-        targets
+        (targets, pairs)
     };
 
+    // For single-pool dual-arena pairs, report active session sharing (`RegionSessions`) and total
+    // physical capacity (`ro + rw + free`) via `Message::PoolCapacity` FIRST, then bound `kv_rw`
+    // and `kv_ro` `Resize` to actual currently mapped segments so `BufferPool` never places a page
+    // into an unmapped VA slot.
+    for (scheduler, rw_num, ro_num, groups) in pairs {
+        if let Some((ro_units, rw_units, free_units, _)) =
+            binding.dual_pool_units(&groups, rw_num)?
+        {
+            let shared = dual_pair_shared(binding, &groups, rw_num, ro_num)?;
+            let sessions = if shared { 2 } else { 1 };
+            let total_units = ro_units.saturating_add(rw_units).saturating_add(free_units);
+            let inbox = schedulers
+                .get(scheduler)
+                .ok_or_else(|| stopped(scheduler))?;
+            inbox
+                .send(Message::RegionSessions(rw_num, sessions))
+                .map_err(|_| stopped(scheduler))?;
+            inbox
+                .send(Message::RegionSessions(ro_num, sessions))
+                .map_err(|_| stopped(scheduler))?;
+            inbox
+                .send(Message::PoolCapacity(rw_num, total_units))
+                .map_err(|_| stopped(scheduler))?;
+            for (sched, number, units, max_served) in &mut targets {
+                if *sched != scheduler {
+                    continue;
+                }
+                if *number == rw_num {
+                    *units = rw_units.min(*max_served);
+                } else if *number == ro_num {
+                    *units = ro_units.min(*max_served);
+                }
+            }
+        }
+    }
+
     let mut replies = Vec::with_capacity(targets.len());
-    for (scheduler, number, units) in targets {
+    for (scheduler, number, units, _) in targets {
         let inbox = schedulers
             .get(scheduler)
             .ok_or_else(|| stopped(scheduler))?;

@@ -898,7 +898,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     pub2.copy_of = Some(Location::Page(src2));
 
     // Publish 1 asks Allocate; while it is open, queue publish 2 AND a Step for block 3.
-    // Step (`pending`) must take strict priority over `pending_publishes`.
+    // On the normal hot path, active Step demands (`pending`) take priority over `pending_publishes`.
     arenas.take(Input::Publish {
         demands: vec![pub1],
     });
@@ -923,7 +923,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     });
 
     // Answer publish 1 with a valid offset in HOST: Move starts, AND next question is Step 3
-    // (NOT publish 2) because active Step demands preempt background publishes.
+    // (NOT publish 2) because active Step demands preempt background publishes on the normal path.
     arenas.take(q_pub1.answer(vec![Some(0)]));
     let mut outs = drain(&mut arenas).into_iter();
     let Some(Output::Move(mv1)) = outs.next() else {

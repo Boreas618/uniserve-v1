@@ -397,33 +397,77 @@ impl Storage {
         }
     }
 
-    /// Migrates the physical handle of mapped segment `from` directly into unmapped segment `to`
-    /// of identical byte length inside a [`DualMapping`] without freeing or reallocating HBM.
-    pub(crate) fn move_segment(&self, from: usize, to: usize) -> Result<()> {
+    /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
+    /// unmapped segments `[dst_start, dst_start + count)` in LIFO tail order in one batched VMM
+    /// call (`DualMapping::move_segments_range`).
+    pub(crate) fn move_segments_range(
+        &self,
+        src_start: usize,
+        dst_start: usize,
+        count: usize,
+    ) -> Result<()> {
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).move_segment(from, to)?),
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).move_segments_range(src_start, dst_start, count)?)
+            }
             _ => Err(Error::Invariant(
-                "segment migration requires a dual-segmented storage".into(),
+                "segment range migration requires a dual-segmented storage".into(),
             )),
         }
     }
 
-    /// Changes the kernel-facing access protection of mapped `ReadWrite` segments `indices` in
-    /// place (`cuMemSetAccess`), coalesced across contiguous runs for `"trial"` mode freeze/thaw.
-    /// `quiet` states that the device ran every use it was given (`platform::quiesce`), which the
-    /// region permission map checks before changing segment access in place.
-    pub(crate) fn protect_segments(
+    /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one batched VMM call
+    /// and parks their physical handles in the [`DualMapping`] shared free pool.
+    pub(crate) fn park_range(
         &self,
-        indices: &[usize],
-        protection: Protection,
-        quiet: &Quiet,
+        start: usize,
+        count: usize,
+        front: bool,
+        reverse: bool,
     ) -> Result<()> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).protect_segments(indices, protection, quiet)?)
+                Ok(lock(mapping).park_range(start, count, front, reverse)?)
             }
             _ => Err(Error::Invariant(
-                "in-place segment protection requires a dual-segmented storage".into(),
+                "segment parking requires a dual-segmented storage".into(),
+            )),
+        }
+    }
+
+    /// Maps `count` parked physical handles from the [`DualMapping`] shared free pool into
+    /// unmapped contiguous segments `[start, start + count)` in one batched VMM call.
+    pub(crate) fn map_parked_range(&self, start: usize, count: usize, front: bool) -> Result<()> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).map_parked_range(start, count, front)?)
+            }
+            _ => Err(Error::Invariant(
+                "free-pool mapping requires a dual-segmented storage".into(),
+            )),
+        }
+    }
+
+    /// Releases up to `count` parked physical handles from the [`DualMapping`] shared free pool
+    /// (`front = false` pops from the back first) and returns how many handles were released.
+    pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<usize> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).release_parked(count, front)?),
+            _ => Err(Error::Invariant(
+                "free-pool release requires a dual-segmented storage".into(),
+            )),
+        }
+    }
+
+    /// Releases parked physical handles at the given indices in the [`DualMapping`] shared free
+    /// pool and returns how many handles were released.
+    pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<usize> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).release_parked_indices(indices)?)
+            }
+            _ => Err(Error::Invariant(
+                "free-pool release requires a dual-segmented storage".into(),
             )),
         }
     }

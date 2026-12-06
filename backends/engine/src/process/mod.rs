@@ -2735,15 +2735,7 @@ impl MainProcess {
                 target,
                 donor,
                 units,
-            } => {
-                tracing::debug!(
-                    scheduler,
-                    target,
-                    donor,
-                    units,
-                    "scheduler requested dual-arena expansion"
-                );
-            }
+            } => self.expand_arena(scheduler, target, donor, units),
             Output::Idle(idle) => self.scheduler_idle(scheduler, idle),
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
@@ -4433,6 +4425,36 @@ impl MainProcess {
         if let Some(prepare) = self.waiting_prepare.take() {
             self.prepare(prepare);
         }
+    }
+
+    /// Handles a scheduler's proactive `Output::ExpandArena { target, donor, units }` on the
+    /// operations thread (off the scheduler and worker step loops): maps parked free-pool segments
+    /// or migrates freed tail segments across the dual-arena frontier in one batched VMM call.
+    fn expand_arena(&mut self, scheduler: usize, target: u8, donor: u8, units: u32) {
+        let Some((engine, head)) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| Some((engine, engine.head.clone()?)))
+        else {
+            return;
+        };
+        let Some(inbox) = engine.schedulers.get(scheduler).map(|s| s.inbox.clone()) else {
+            return;
+        };
+        let binding = Arc::clone(&engine.binding);
+        self.serial(Box::new(move || {
+            if let Err(error) = epoch::expand_arena(&inbox, &head, &binding, target, donor, units) {
+                tracing::warn!(
+                    scheduler,
+                    target,
+                    donor,
+                    units,
+                    error = %format!("{error:#}"),
+                    "dual-arena expansion failed"
+                );
+            }
+            Completed::Noop
+        }));
     }
 
     /// Leaves `generation` for `reason`: switched back at a batch boundary when it `executed`,

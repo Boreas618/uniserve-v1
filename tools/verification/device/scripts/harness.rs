@@ -4,7 +4,12 @@
 //! shipped `core/src/device.rs` (every check must pass, exiting 0) and single-guard mutations
 //! (the targeted guard's violation prints `VIOLATED:<PropertyName>` and exits non-zero).
 
+use hlse_core::buffer_pool::expand::{DualExpandPolicy, ExpandInput, ExpandOutput, ExpandRule};
 use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Rule};
+use hlse_core::dual_pool::{
+    DualPool, DualPoolInput, DualPoolOutput, DualPoolRule, MigrateDir, RetireKind, SlotHandle,
+    Subregion,
+};
 use hlse_core::machine::Machine;
 use hlse_core::replay::violate;
 
@@ -489,10 +494,323 @@ fn check_tables() {
     );
 }
 
+/// Dual-arena device rules (`NoWriteToReadOnlyAlias`, `GuardPageIsolation`,
+/// `NoTableOverwriteWhileLeased`).
+fn check_dual_arena_device() {
+    let mut m = DeviceModel::new(1, 0, &vec![], 0, &vec![]);
+    let ro = m.add_read_only_range(false).expect("ro range");
+    let guard = m.add_guard_range().expect("guard range");
+    let tslot = m.add_table_slot_range().expect("table slot range");
+
+    // 1. Hardware read-only alias write refusal (`NoWriteToReadOnlyAlias`).
+    expect_refused(
+        &mut m,
+        DeviceInput::Issue {
+            stream: 0,
+            rank: None,
+            batch: 0,
+            range: ro,
+            write: true,
+            fill: true,
+            moved: false,
+            lease: None,
+            tables: false,
+        },
+        Rule::ReadOnly,
+        "NoWriteToReadOnlyAlias",
+        "write to read-only alias range",
+    );
+
+    // 2. GuardPage mapping refusal (`GuardPageIsolation`).
+    expect_refused(
+        &mut m,
+        DeviceInput::Map { range: guard },
+        Rule::Guard,
+        "GuardPageIsolation",
+        "map guard page range",
+    );
+
+    // 3. TableRing slot overwrite while another lease is live (`NoTableOverwriteWhileLeased`).
+    expect_ok(&mut m, DeviceInput::Map { range: tslot }, "dual: map tslot");
+    expect_ok(
+        &mut m,
+        DeviceInput::Grant { range: tslot },
+        "dual: grant writer lease 0",
+    );
+    expect_ok(
+        &mut m,
+        DeviceInput::Issue {
+            stream: 0,
+            rank: None,
+            batch: 0,
+            range: tslot,
+            write: true,
+            fill: true,
+            moved: false,
+            lease: Some(0),
+            tables: false,
+        },
+        "dual: initial fill write under lease 0",
+    );
+    expect_ok(
+        &mut m,
+        DeviceInput::Grant { range: tslot },
+        "dual: grant reader lease 1",
+    );
+    expect_ok(
+        &mut m,
+        DeviceInput::Issue {
+            stream: 0,
+            rank: None,
+            batch: 0,
+            range: tslot,
+            write: false,
+            fill: false,
+            moved: false,
+            lease: Some(1),
+            tables: false,
+        },
+        "dual: read under lease 1",
+    );
+    expect_refused(
+        &mut m,
+        DeviceInput::Issue {
+            stream: 0,
+            rank: None,
+            batch: 0,
+            range: tslot,
+            write: true,
+            fill: true,
+            moved: false,
+            lease: Some(0),
+            tables: false,
+        },
+        Rule::TableLease,
+        "NoTableOverwriteWhileLeased",
+        "overwrite table slot while reader lease 1 is live",
+    );
+}
+
+fn drain_dual_pool(pool: &mut DualPool) -> Vec<DualPoolOutput> {
+    let mut out = Vec::new();
+    while let Some(item) = pool.next() {
+        out.push(item);
+    }
+    out
+}
+
+/// DualPool rules (`SlideGuardAfterObserved`, `OwnerExactDetach`).
+fn check_dual_pool() {
+    // 1. Two-phase retire must refuse completion before lease & publish drains are observed.
+    let mut pool = DualPool::new(4);
+    pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Immutable,
+        handle: SlotHandle {
+            handle_id: 1,
+            owner: Subregion::Immutable,
+            column: 0,
+        },
+    });
+    let _ = drain_dual_pool(&mut pool);
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 1,
+    });
+    let _ = drain_dual_pool(&mut pool);
+    pool.take(DualPoolInput::CompleteRetire);
+    let out = drain_dual_pool(&mut pool);
+    if out
+        != vec![DualPoolOutput::Refused {
+            rule: DualPoolRule::UnobservedDrain,
+        }]
+    {
+        violate(
+            "SlideGuardAfterObserved",
+            format_args!("CompleteRetire before drain observed got {out:?}"),
+        );
+    }
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = drain_dual_pool(&mut pool);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    let _ = drain_dual_pool(&mut pool);
+    pool.take(DualPoolInput::CompleteRetire);
+    let out = drain_dual_pool(&mut pool);
+    assert!(matches!(out.as_slice(), [DualPoolOutput::MoveRange { .. }]));
+
+    // 2. Owner-exact symmetrical detach must NEVER drop a peer-owned handle.
+    let mut dpool = DualPool::new(4);
+    for (id, owner, col) in [
+        (10u64, Subregion::Immutable, 0u8),
+        (11u64, Subregion::Mutable, 3u8),
+        (12u64, Subregion::Immutable, 0u8),
+    ] {
+        dpool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner,
+                column: col,
+            },
+        });
+        let _ = drain_dual_pool(&mut dpool);
+    }
+    dpool.take(DualPoolInput::Detach {
+        subregion: Subregion::Immutable,
+        keep_owned: 0,
+        lease_drained: true,
+        publish_drained: true,
+    });
+    let _ = drain_dual_pool(&mut dpool);
+    if dpool.owned_count(Subregion::Mutable) != 1 {
+        violate(
+            "OwnerExactDetach",
+            format_args!(
+                "Detach(Immutable) dropped peer Mutable handle: owned_count(Mutable)={}",
+                dpool.owned_count(Subregion::Mutable)
+            ),
+        );
+    }
+}
+
+fn drain_policy(policy: &mut DualExpandPolicy) -> Vec<ExpandOutput> {
+    let mut out = Vec::new();
+    while let Some(item) = policy.next() {
+        out.push(item);
+    }
+    out
+}
+
+/// DualExpandPolicy rules (`ExpandSingleSession`, `NoExpandDuringDrain`,
+/// `NoRwToRoStealWhileRoReclaimable`, `NoPinnedDonorSpin`).
+fn check_dual_expand_policy() {
+    let mut policy = DualExpandPolicy::new();
+    policy.take(ExpandInput::RegisterPair {
+        rw_arena: 1,
+        ro_arena: 2,
+        rw_mapped: 128,
+        ro_mapped: 128,
+        pool_units: 256,
+    });
+    assert!(drain_policy(&mut policy).is_empty());
+
+    // 1. ExpandDuringDrain -> NoExpandDuringDrain.
+    policy.take(ExpandInput::SetDraining { draining: true });
+    let _ = drain_policy(&mut policy);
+    policy.take(ExpandInput::RequestExpand {
+        target_arena: 1,
+        missing_units: 16,
+        ro_has_reclaimable: false,
+        rw_held_units: 0,
+        rw_reserve_units: 0,
+    });
+    let out = drain_policy(&mut policy);
+    if out
+        != vec![ExpandOutput::Refused {
+            rule: ExpandRule::Draining,
+        }]
+    {
+        violate(
+            "NoExpandDuringDrain",
+            format_args!("RequestExpand while draining got {out:?}"),
+        );
+    }
+    policy.take(ExpandInput::SetDraining { draining: false });
+    let _ = drain_policy(&mut policy);
+
+    // 2. ExpandWhileShared -> ExpandSingleSession.
+    policy.take(ExpandInput::SetSessions {
+        arena: 2,
+        sessions: 2,
+    });
+    let _ = drain_policy(&mut policy);
+    policy.take(ExpandInput::RequestExpand {
+        target_arena: 1,
+        missing_units: 16,
+        ro_has_reclaimable: false,
+        rw_held_units: 0,
+        rw_reserve_units: 0,
+    });
+    let out = drain_policy(&mut policy);
+    if out
+        != vec![ExpandOutput::Refused {
+            rule: ExpandRule::SharedSession,
+        }]
+    {
+        violate(
+            "ExpandSingleSession",
+            format_args!("cross-frontier RequestExpand while shared got {out:?}"),
+        );
+    }
+    policy.take(ExpandInput::SetSessions {
+        arena: 2,
+        sessions: 1,
+    });
+    let _ = drain_policy(&mut policy);
+
+    // 3. RwToRoStealWhileRoReclaimable -> NoRwToRoStealWhileRoReclaimable.
+    policy.take(ExpandInput::RequestExpand {
+        target_arena: 2,
+        missing_units: 16,
+        ro_has_reclaimable: true,
+        rw_held_units: 0,
+        rw_reserve_units: 0,
+    });
+    let out = drain_policy(&mut policy);
+    if out
+        != vec![ExpandOutput::Refused {
+            rule: ExpandRule::RoReclaimable,
+        }]
+    {
+        violate(
+            "NoRwToRoStealWhileRoReclaimable",
+            format_args!("RwToRo RequestExpand while RO reclaimable got {out:?}"),
+        );
+    }
+
+    // 4. SpinOnPinnedDonor -> NoPinnedDonorSpin.
+    policy.take(ExpandInput::RequestExpand {
+        target_arena: 1,
+        missing_units: 16,
+        ro_has_reclaimable: false,
+        rw_held_units: 0,
+        rw_reserve_units: 0,
+    });
+    let out = drain_policy(&mut policy);
+    assert!(matches!(out.as_slice(), [ExpandOutput::Expand { .. }]));
+    // Unchanged Resized pins donor arena 2 (ro).
+    policy.take(ExpandInput::Resized {
+        arena: 1,
+        units: 128,
+        given_units: 128,
+    });
+    let _ = drain_policy(&mut policy);
+    policy.take(ExpandInput::RequestExpand {
+        target_arena: 1,
+        missing_units: 16,
+        ro_has_reclaimable: false,
+        rw_held_units: 0,
+        rw_reserve_units: 0,
+    });
+    let out = drain_policy(&mut policy);
+    if out
+        != vec![ExpandOutput::Refused {
+            rule: ExpandRule::DonorPinned,
+        }]
+    {
+        violate(
+            "NoPinnedDonorSpin",
+            format_args!("RequestExpand on pinned donor got {out:?}"),
+        );
+    }
+}
+
 fn main() {
     check_completion();
     check_order();
     check_leases_and_address();
     check_contents();
     check_tables();
+    check_dual_arena_device();
+    check_dual_pool();
+    check_dual_expand_policy();
 }

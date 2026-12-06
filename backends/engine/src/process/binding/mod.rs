@@ -1599,6 +1599,26 @@ impl WeightBinding {
             Op::DeviceRooms { groups, region } => {
                 service::msgpack::encode(&self.device_rooms(&groups, region)?)
             }
+            Op::DualPoolUnits { groups, region } => {
+                service::msgpack::encode(&self.dual_pool_units(&groups, region)?)
+            }
+            Op::PremapDualBuffers { groups, region } => {
+                service::msgpack::encode(&self.premap_dual_buffers(&groups, region)?)
+            }
+            Op::MapFreeSegments {
+                groups,
+                region,
+                count,
+            } => service::msgpack::encode(&self.map_free_segments(&groups, region, count)?),
+            Op::MigrateDualSegments {
+                groups,
+                target_region,
+                count,
+            } => service::msgpack::encode(&self.migrate_dual_segments(
+                &groups,
+                target_region,
+                count,
+            )?),
             Op::LoweredLimits { fractions } => {
                 service::msgpack::encode(&self.lowered_here(&fractions)?)
             }

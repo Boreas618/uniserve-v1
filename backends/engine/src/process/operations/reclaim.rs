@@ -1473,7 +1473,7 @@ pub(crate) fn lift_reclaim(
     // transitions to passive read-only lender or closes while still holding non-KV reservations.
     // `epoch::grow_regions` allocates zero GPU segments and lets the buffer pool enforce any
     // remaining active-writer peer cap authoritatively.
-    if let Err(error) = epoch::grow_regions(schedulers, head) {
+    if let Err(error) = epoch::grow_regions(schedulers, head, binding) {
         tracing::warn!(
             gpu = %platform::DeviceUuid(gpu),
             %error,

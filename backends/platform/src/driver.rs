@@ -148,6 +148,7 @@ driver_table! {
     mem_get_info = "cuMemGetInfo_v2": fn(*mut usize, *mut usize);
     device_total_mem = "cuDeviceTotalMem_v2": fn(*mut usize, i32);
     mem_host_alloc = "cuMemHostAlloc": fn(*mut Handle, usize, u32);
+    mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2": fn(*mut u64, Handle, u32);
     mem_free_host = "cuMemFreeHost": fn(Handle);
     mem_host_register = "cuMemHostRegister_v2": fn(Handle, usize, u32);
     mem_host_unregister = "cuMemHostUnregister": fn(Handle);

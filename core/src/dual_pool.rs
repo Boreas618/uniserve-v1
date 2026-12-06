@@ -1,0 +1,2139 @@
+//! `DualPool` and `TableRingModel`: deterministic verified machines for rank-local single-pool
+//! dual-arena physical segment management (`[ImmutableArena | GuardPage | MutableArena]`) and
+//! hardware write-protected `TableRing` slot reuse.
+//!
+//! `backends/engine/src/memory/pool/{arena,tables}.rs` are stateless execution shells over these
+//! machines: every VMM segment map/park/migrate/detach/restore decision and every `TableRing`
+//! slot acquisition / delta-replay vs. full-rebuild decision is gated here and verified in place
+//! by Verus.
+
+use vstd::prelude::*;
+
+use crate::collections::FifoQueue;
+use crate::machine::Machine;
+
+verus! {
+
+/// Which subregion of a dual-arena mapping owns or maps a physical segment handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subregion {
+    /// Hardware read-only alias (`ImmutableArena`, `DualReadOnly`, Storage Server `column = 0`).
+    Immutable,
+    /// Writable alias (`MutableArena`, `ReadWrite`, Storage Server `column = 3`).
+    Mutable,
+}
+
+/// Direction of a physical segment migration across the `GuardPage` frontier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrateDir {
+    /// Shrink `ImmutableArena` and grow `MutableArena` without freeing or reallocating HBM.
+    RoToRw,
+    /// Shrink `MutableArena` and grow `ImmutableArena` without freeing or reallocating HBM.
+    RwToRo,
+}
+
+/// Kind of two-phase non-blocking retirement on a dual-arena subregion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireKind {
+    /// Shift physical handles across the `GuardPage` frontier.
+    Migrate(MigrateDir),
+    /// Unmap physical handles from `Subregion` and park them into `free_slots`.
+    Park(Subregion),
+}
+
+/// Executable structural equality on [`Subregion`] with an explicit Verus postcondition.
+pub fn subregion_eq(a: Subregion, b: Subregion) -> (eq: bool)
+    ensures
+        eq == (a == b),
+{
+    match (a, b) {
+        (Subregion::Immutable, Subregion::Immutable) => true,
+        (Subregion::Mutable, Subregion::Mutable) => true,
+        _ => false,
+    }
+}
+
+/// Authoritative column number in Storage Server for `owner`.
+pub open spec fn spec_owner_column(owner: Subregion) -> u8 {
+    match owner {
+        Subregion::Immutable => 0u8,
+        Subregion::Mutable => 3u8,
+    }
+}
+
+/// Executable counterpart of [`spec_owner_column`].
+pub fn owner_column(owner: Subregion) -> (col: u8)
+    ensures
+        col == spec_owner_column(owner),
+{
+    match owner {
+        Subregion::Immutable => 0u8,
+        Subregion::Mutable => 3u8,
+    }
+}
+
+/// Whether completing `kind` requires in-flight `Publisher` copies touching `immut_rw` / `src_rw`
+/// to have finished (`E_published` observed).
+pub open spec fn spec_needs_publish_drain(kind: RetireKind) -> bool {
+    match kind {
+        RetireKind::Migrate(_) => true,
+        RetireKind::Park(Subregion::Immutable) => true,
+        RetireKind::Park(Subregion::Mutable) => false,
+    }
+}
+
+/// Executable counterpart of [`spec_needs_publish_drain`].
+pub fn needs_publish_drain(kind: RetireKind) -> (needs: bool)
+    ensures
+        needs == spec_needs_publish_drain(kind),
+{
+    match kind {
+        RetireKind::Migrate(_) => true,
+        RetireKind::Park(Subregion::Immutable) => true,
+        RetireKind::Park(Subregion::Mutable) => false,
+    }
+}
+
+/// Source subregion whose tail segments are retired by `kind`.
+pub open spec fn spec_retire_source(kind: RetireKind) -> Subregion {
+    match kind {
+        RetireKind::Migrate(MigrateDir::RoToRw) => Subregion::Immutable,
+        RetireKind::Migrate(MigrateDir::RwToRo) => Subregion::Mutable,
+        RetireKind::Park(sub) => sub,
+    }
+}
+
+/// Executable counterpart of [`spec_retire_source`].
+pub fn retire_source(kind: RetireKind) -> (sub: Subregion)
+    ensures
+        sub == spec_retire_source(kind),
+{
+    match kind {
+        RetireKind::Migrate(MigrateDir::RoToRw) => Subregion::Immutable,
+        RetireKind::Migrate(MigrateDir::RwToRo) => Subregion::Mutable,
+        RetireKind::Park(sub) => sub,
+    }
+}
+
+/// One physical segment handle tracked by [`DualPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotHandle {
+    /// Unique opaque handle identifier matching backend physical-handle metadata.
+    pub handle_id: u64,
+    /// Owning Storage Server region (`Immutable` = `kv_ro`, `Mutable` = `kv_rw`).
+    pub owner: Subregion,
+    /// Storage Server plane column (`0` for `Immutable`, `3` for `Mutable`).
+    pub column: u8,
+}
+
+impl SlotHandle {
+    /// Whether this handle's column agrees with its owning subregion.
+    pub open spec fn wf(self) -> bool {
+        self.column == spec_owner_column(self.owner)
+    }
+}
+
+/// Active two-phase non-blocking retire/migration state inside [`DualPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetireState {
+    pub kind: RetireKind,
+    pub count: usize,
+    /// Extent (in segments) to which the retiring subregion has been shrunk in phase 1.
+    pub new_extent_units: usize,
+    /// Whether all launch leases covering the retiring range have been observed returned.
+    pub lease_drained: bool,
+    /// Whether all in-flight `Publisher` copies covering the retiring range have been observed ended.
+    pub publish_drained: bool,
+}
+
+/// Rule violated by a refused [`DualPoolInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DualPoolRule {
+    /// Physical handle count would exceed the pool capacity `N` or overflow VA indices.
+    Capacity,
+    /// Handle column disagrees with its owning subregion (`0` for `Immutable`, `3` for `Mutable`).
+    InvalidColumn,
+    /// Handle identifier already exists in `ro_slots`, `rw_slots`, or `free_slots`.
+    DuplicateHandle,
+    /// Operation requested zero segments where a positive count is required.
+    ZeroCount,
+    /// Operation cannot proceed while another retire/migration is pending.
+    ActiveRetire,
+    /// Operation requires an active retire/migration.
+    NoActiveRetire,
+    /// Source subregion or free pool has fewer segments than requested.
+    Underflow,
+    /// Launch leases or `Publisher` copies covering retiring segments were not observed drained.
+    UnobservedDrain,
+    /// Handle owner does not match the subregion being restored.
+    ForeignOwner,
+}
+
+/// Input accepted by [`DualPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DualPoolInput {
+    /// Seed an initially mapped handle directly into `subregion` during arena open.
+    SeedMapped { subregion: Subregion, handle: SlotHandle },
+    /// Add a freshly allocated or imported physical handle into `free_slots` (`front` if `true`,
+    /// `back` if `false`).
+    AllocateParked { handle: SlotHandle, front: bool },
+    /// Map `count` parked physical handles from `free_slots` into `target` (`Immutable` pops from
+    /// front; `Mutable` pops from back).
+    MapFree { target: Subregion, count: usize },
+    /// Phase 1 (non-blocking): shrink the retiring subregion's extent by `count` segments.
+    BeginRetire { kind: RetireKind, count: usize },
+    /// Record observation that every launch lease covering the retiring range has returned.
+    ObserveLeaseDrain,
+    /// Record observation that every in-flight `Publisher` batch has finished.
+    ObservePublishDrain,
+    /// Phase 2: execute the batched VMM range remap once all required drains are observed.
+    CompleteRetire,
+    /// Abort a pending retire before VMM remapping and restore the subregion extent.
+    CancelRetire,
+    /// Symmetrically detach `subregion` down to `keep_owned` owned handles: parks borrowed
+    /// peer-owned tail handles into `free_slots` and removes ONLY `subregion`-owned handles.
+    Detach {
+        subregion: Subregion,
+        keep_owned: usize,
+        lease_drained: bool,
+        publish_drained: bool,
+    },
+    /// Restore `subregion`-owned physical handles back into `subregion` (direct-mapped if no
+    /// borrowed peer handles occupy `subregion`'s slots, otherwise parked into `free_slots`).
+    Restore { subregion: Subregion, handles: Vec<SlotHandle> },
+}
+
+/// Linear VMM command or refusal emitted by [`DualPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DualPoolOutput {
+    /// Initial handle recorded directly in `subregion` at slot index `slot_idx`.
+    Seeded { subregion: Subregion, slot_idx: usize, handle_id: u64 },
+    /// Parked handle added to `free_slots`.
+    Parked { handle_id: u64, front: bool },
+    /// Map `count` parked handles from `free_slots` into `target` starting at VA part `dst_start`.
+    MapFree { target: Subregion, dst_start: usize, count: usize, from_front: bool },
+    /// Phase 1: shrink `source`'s live extent to `new_units` segments before waiting on drains.
+    ShrinkExtent { source: Subregion, new_units: usize },
+    /// Phase 2 (migrate): batched VMM `move_segments_range(src_start, dst_start, count)`.
+    MoveRange { direction: MigrateDir, src_start: usize, dst_start: usize, count: usize },
+    /// Phase 2 (park): batched VMM `park_range(src_start, count)` into `free_slots`.
+    ParkRange { source: Subregion, src_start: usize, count: usize, push_front: bool },
+    /// Pending retire cancelled: restore extents to `(ro_units, rw_units)`.
+    RestoreExtent { ro_units: usize, rw_units: usize },
+    /// Symmetrical detach plan: park `park_tail_count` borrowed peer handles (if any), release
+    /// `release_parked_indices` from `free_slots` (descending), and unmap/release
+    /// `release_mapped_count` owned tail handles from `subregion` starting at `release_mapped_start`.
+    Detached {
+        subregion: Subregion,
+        park_tail_start: usize,
+        park_tail_count: usize,
+        release_parked_indices: Vec<usize>,
+        release_mapped_start: usize,
+        release_mapped_count: usize,
+    },
+    /// Restored `count` `subregion`-owned handles: mapped directly at `dst_start` when
+    /// `direct_mapped == true`, or appended to `free_slots` when `false`.
+    Restored { subregion: Subregion, direct_mapped: bool, dst_start: usize, count: usize },
+    /// Input refused without mutating state.
+    Refused { rule: DualPoolRule },
+}
+
+/// Whether `id` appears in `slots`.
+pub open spec fn seq_contains_id(slots: Seq<SlotHandle>, id: u64) -> bool {
+    exists|i: int| 0 <= i < slots.len() && (#[trigger] slots[i]).handle_id == id
+}
+
+/// Whether all handles in `slots` have pairwise distinct `handle_id`s.
+pub open spec fn seq_unique_ids(slots: Seq<SlotHandle>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < slots.len() && 0 <= j < slots.len() && i != j ==> (#[trigger] slots[i]).handle_id
+            != (#[trigger] slots[j]).handle_id
+}
+
+/// Whether two slot sequences share no `handle_id`.
+pub open spec fn seqs_disjoint_ids(a: Seq<SlotHandle>, b: Seq<SlotHandle>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < a.len() && 0 <= j < b.len() ==> (#[trigger] a[i]).handle_id
+            != (#[trigger] b[j]).handle_id
+}
+
+/// Whether every slot in `slots` satisfies [`SlotHandle::wf`].
+pub open spec fn seq_slots_wf(slots: Seq<SlotHandle>) -> bool {
+    forall|i: int| 0 <= i < slots.len() ==> (#[trigger] slots[i]).wf()
+}
+
+/// Count of handles owned by `owner` in `slots`.
+pub open spec fn spec_count_owned(slots: Seq<SlotHandle>, owner: Subregion) -> nat
+    decreases slots.len(),
+{
+    if slots.len() == 0 {
+        0nat
+    } else {
+        let last = slots[slots.len() - 1];
+        spec_count_owned(slots.drop_last(), owner) + if last.owner == owner { 1nat } else { 0nat }
+    }
+}
+
+/// Proof helper: `spec_count_owned(s, owner) <= s.len()`.
+proof fn lemma_count_owned_le_len(s: Seq<SlotHandle>, owner: Subregion)
+    ensures
+        spec_count_owned(s, owner) <= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_count_owned_le_len(s.drop_last(), owner);
+    }
+}
+
+/// Proof helper: `spec_count_owned` distributes over `push`.
+proof fn lemma_count_owned_push(s: Seq<SlotHandle>, x: SlotHandle, owner: Subregion)
+    ensures
+        spec_count_owned(s.push(x), owner) == spec_count_owned(s, owner) + if x.owner == owner {
+            1nat
+        } else {
+            0nat
+        },
+{
+    assert(s.push(x).drop_last() =~= s);
+}
+
+/// Proof helper: `spec_count_owned` of a singleton sequence.
+proof fn lemma_count_owned_singleton(h: SlotHandle, owner: Subregion)
+    ensures
+        spec_count_owned(seq![h], owner) == if h.owner == owner { 1nat } else { 0nat },
+{
+    let one = seq![h];
+    assert(one.drop_last() =~= Seq::<SlotHandle>::empty());
+    assert(spec_count_owned(Seq::<SlotHandle>::empty(), owner) == 0nat);
+}
+
+/// Proof helper: `spec_count_owned` distributes over `subrange(0, n)` vs `subrange(n, len)`.
+proof fn lemma_count_owned_concat(a: Seq<SlotHandle>, b: Seq<SlotHandle>, owner: Subregion)
+    ensures
+        spec_count_owned(a + b, owner) == spec_count_owned(a, owner) + spec_count_owned(b, owner),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+    } else {
+        let b_init = b.drop_last();
+        assert((a + b).drop_last() =~= a + b_init);
+        assert((a + b)[(a + b).len() - 1] == b[b.len() - 1]);
+        lemma_count_owned_concat(a, b_init, owner);
+    }
+}
+
+/// Rank-local single-pool dual-arena physical segment and `GuardPage` state machine.
+#[derive(Clone)]
+pub struct DualPool {
+    /// Total physical segment capacity `N`; `GuardPage` sits permanently at VA part index `N`,
+    /// `ImmutableArena` occupies `0..N`, and `MutableArena` occupies `N+1..2*N+1`.
+    capacity: usize,
+    ro_slots: Vec<SlotHandle>,
+    rw_slots: Vec<SlotHandle>,
+    free_slots: Vec<SlotHandle>,
+    pending: Option<RetireState>,
+    outputs: FifoQueue<DualPoolOutput>,
+}
+
+impl DualPool {
+    /// Well-formedness and safety invariant of [`DualPool`].
+    pub closed spec fn spec_inv(&self) -> bool {
+        &&& self.capacity <= usize::MAX / 2 - 2
+        &&& self.outputs.wf()
+        &&& self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len() <= self.capacity
+        &&& seq_slots_wf(self.ro_slots@)
+        &&& seq_slots_wf(self.rw_slots@)
+        &&& seq_slots_wf(self.free_slots@)
+        &&& seq_unique_ids(self.ro_slots@)
+        &&& seq_unique_ids(self.rw_slots@)
+        &&& seq_unique_ids(self.free_slots@)
+        &&& seqs_disjoint_ids(self.ro_slots@, self.rw_slots@)
+        &&& seqs_disjoint_ids(self.ro_slots@, self.free_slots@)
+        &&& seqs_disjoint_ids(self.rw_slots@, self.free_slots@)
+        &&& match self.pending {
+            None => true,
+            Some(p) => {
+                let src_len = match spec_retire_source(p.kind) {
+                    Subregion::Immutable => self.ro_slots@.len(),
+                    Subregion::Mutable => self.rw_slots@.len(),
+                };
+                &&& p.count > 0
+                &&& p.count <= src_len
+                &&& p.new_extent_units == src_len - p.count
+            }
+        }
+    }
+
+    pub closed spec fn spec_capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// VA part index of the permanently unmapped `GuardPage`.
+    pub closed spec fn spec_guard_index(&self) -> usize {
+        self.capacity
+    }
+
+    /// First VA part index of `MutableArena` (`guard_index + 1`).
+    pub closed spec fn spec_rw_start(&self) -> usize {
+        (self.capacity + 1) as usize
+    }
+
+    pub closed spec fn spec_ro_slots(&self) -> Seq<SlotHandle> {
+        self.ro_slots@
+    }
+
+    pub closed spec fn spec_rw_slots(&self) -> Seq<SlotHandle> {
+        self.rw_slots@
+    }
+
+    pub closed spec fn spec_free_slots(&self) -> Seq<SlotHandle> {
+        self.free_slots@
+    }
+
+    pub closed spec fn spec_pending(&self) -> Option<RetireState> {
+        self.pending
+    }
+
+    pub closed spec fn spec_outputs(&self) -> Seq<DualPoolOutput> {
+        self.outputs.view()
+    }
+
+    /// Total handles owned by `owner` across all three queues (`ro_slots`, `rw_slots`, `free_slots`).
+    pub open spec fn spec_total_owned(&self, owner: Subregion) -> nat {
+        spec_count_owned(self.spec_ro_slots(), owner)
+            + spec_count_owned(self.spec_rw_slots(), owner)
+            + spec_count_owned(self.spec_free_slots(), owner)
+    }
+
+    /// GuardPage isolation: mapped `ImmutableArena` slots lie strictly below `guard_index` and
+    /// mapped `MutableArena` slots lie strictly above `guard_index`.
+    pub open spec fn spec_guard_isolated(&self) -> bool {
+        &&& self.spec_ro_slots().len() <= self.spec_guard_index()
+        &&& self.spec_rw_start() == self.spec_guard_index() + 1
+        &&& self.spec_rw_slots().len() <= self.spec_capacity()
+    }
+
+    /// Creates an empty dual-arena pool with physical capacity `capacity` (`GuardPage` at index
+    /// `capacity`, `MutableArena` starting at `capacity + 1`).
+    pub fn new(capacity: usize) -> (pool: Self)
+        requires
+            capacity <= usize::MAX / 2 - 2,
+        ensures
+            pool.inv(),
+            pool.spec_capacity() == capacity,
+            pool.spec_ro_slots().len() == 0,
+            pool.spec_rw_slots().len() == 0,
+            pool.spec_free_slots().len() == 0,
+            pool.spec_pending() is None,
+            pool.spec_guard_isolated(),
+    {
+        DualPool {
+            capacity,
+            ro_slots: Vec::new(),
+            rw_slots: Vec::new(),
+            free_slots: Vec::new(),
+            pending: None,
+            outputs: FifoQueue::new(),
+        }
+    }
+
+    pub fn capacity(&self) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n == self.spec_capacity(),
+    {
+        self.capacity
+    }
+
+    pub fn guard_index(&self) -> (idx: usize)
+        requires
+            self.inv(),
+        ensures
+            idx == self.spec_guard_index(),
+    {
+        self.capacity
+    }
+
+    pub fn rw_start_index(&self) -> (idx: usize)
+        requires
+            self.inv(),
+        ensures
+            idx == self.spec_rw_start(),
+    {
+        self.capacity + 1
+    }
+
+    pub fn ro_held(&self) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n == self.spec_ro_slots().len(),
+    {
+        self.ro_slots.len()
+    }
+
+    pub fn rw_held(&self) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n == self.spec_rw_slots().len(),
+    {
+        self.rw_slots.len()
+    }
+
+    pub fn free_held(&self) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n == self.spec_free_slots().len(),
+    {
+        self.free_slots.len()
+    }
+
+    pub fn total_held(&self) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n == self.spec_ro_slots().len() + self.spec_rw_slots().len() + self.spec_free_slots().len(),
+            n <= self.spec_capacity(),
+    {
+        self.ro_slots.len() + self.rw_slots.len() + self.free_slots.len()
+    }
+
+    pub fn pending(&self) -> (p: Option<RetireState>)
+        requires
+            self.inv(),
+        ensures
+            p == self.spec_pending(),
+    {
+        self.pending
+    }
+
+    pub fn ro_slots(&self) -> (s: &[SlotHandle])
+        requires
+            self.inv(),
+        ensures
+            s@ == self.spec_ro_slots(),
+    {
+        self.ro_slots.as_slice()
+    }
+
+    pub fn rw_slots(&self) -> (s: &[SlotHandle])
+        requires
+            self.inv(),
+        ensures
+            s@ == self.spec_rw_slots(),
+    {
+        self.rw_slots.as_slice()
+    }
+
+    pub fn free_slots(&self) -> (s: &[SlotHandle])
+        requires
+            self.inv(),
+        ensures
+            s@ == self.spec_free_slots(),
+    {
+        self.free_slots.as_slice()
+    }
+
+    fn count_owned_vec(slots: &Vec<SlotHandle>, owner: Subregion) -> (n: usize)
+        ensures
+            n as nat == spec_count_owned(slots@, owner),
+    {
+        let mut count: usize = 0;
+        let mut i: usize = 0;
+        while i < slots.len()
+            invariant
+                0 <= i <= slots@.len(),
+                count as nat == spec_count_owned(slots@.subrange(0, i as int), owner),
+                count <= i,
+            decreases slots@.len() - i,
+        {
+            let h = slots[i];
+            if subregion_eq(h.owner, owner) {
+                count = count + 1;
+            }
+            proof {
+                let prefix = slots@.subrange(0, i as int);
+                let next_prefix = slots@.subrange(0, (i + 1) as int);
+                assert(next_prefix =~= prefix.push(h));
+                lemma_count_owned_push(prefix, h, owner);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(slots@.subrange(0, slots@.len() as int) =~= slots@);
+        }
+        count
+    }
+
+    /// Total physical handles owned by `owner` across `ro_slots`, `rw_slots`, and `free_slots`.
+    pub fn owned_count(&self, owner: Subregion) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n as nat == self.spec_total_owned(owner),
+            n <= self.spec_capacity(),
+    {
+        let a = Self::count_owned_vec(&self.ro_slots, owner);
+        let b = Self::count_owned_vec(&self.rw_slots, owner);
+        let c = Self::count_owned_vec(&self.free_slots, owner);
+        proof {
+            lemma_count_owned_le_len(self.ro_slots@, owner);
+            lemma_count_owned_le_len(self.rw_slots@, owner);
+            lemma_count_owned_le_len(self.free_slots@, owner);
+        }
+        a + b + c
+    }
+
+    /// Number of contiguous borrowed peer-owned segments at the tail of `subregion`'s mapped slots.
+    pub fn borrowed_tail_count(&self, subregion: Subregion) -> (n: usize)
+        requires
+            self.inv(),
+        ensures
+            n <= match subregion {
+                Subregion::Immutable => self.spec_ro_slots().len(),
+                Subregion::Mutable => self.spec_rw_slots().len(),
+            },
+    {
+        let slots = match subregion {
+            Subregion::Immutable => &self.ro_slots,
+            Subregion::Mutable => &self.rw_slots,
+        };
+        let mut count: usize = 0;
+        let mut idx: usize = slots.len();
+        while idx > 0
+            invariant
+                0 <= idx <= slots@.len(),
+                slots@.len() <= usize::MAX / 2,
+                count == slots@.len() - idx,
+            decreases idx,
+        {
+            if subregion_eq(slots[idx - 1].owner, subregion) {
+                break;
+            }
+            count = count + 1;
+            idx = idx - 1;
+        }
+        count
+    }
+
+    fn vec_contains_id(slots: &Vec<SlotHandle>, id: u64) -> (found: bool)
+        ensures
+            found == seq_contains_id(slots@, id),
+    {
+        let mut i: usize = 0;
+        while i < slots.len()
+            invariant
+                0 <= i <= slots@.len(),
+                forall|k: int| 0 <= k < i ==> (#[trigger] slots@[k]).handle_id != id,
+            decreases slots@.len() - i,
+        {
+            if slots[i].handle_id == id {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn contains_id(&self, id: u64) -> (found: bool)
+        requires
+            self.inv(),
+        ensures
+            found == (seq_contains_id(self.spec_ro_slots(), id)
+                || seq_contains_id(self.spec_rw_slots(), id)
+                || seq_contains_id(self.spec_free_slots(), id)),
+    {
+        Self::vec_contains_id(&self.ro_slots, id)
+            || Self::vec_contains_id(&self.rw_slots, id)
+            || Self::vec_contains_id(&self.free_slots, id)
+    }
+
+    fn refuse(&mut self, rule: DualPoolRule)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).capacity == old(self).capacity,
+            final(self).ro_slots == old(self).ro_slots,
+            final(self).rw_slots == old(self).rw_slots,
+            final(self).free_slots == old(self).free_slots,
+            final(self).pending == old(self).pending,
+            final(self).spec_outputs() == old(self).spec_outputs().push(DualPoolOutput::Refused { rule }),
+    {
+        self.outputs.push_back(DualPoolOutput::Refused { rule });
+    }
+
+    fn seed_mapped(&mut self, subregion: Subregion, handle: SlotHandle)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        if handle.column != owner_column(handle.owner) {
+            return self.refuse(DualPoolRule::InvalidColumn);
+        }
+        if self.total_held() >= self.capacity {
+            return self.refuse(DualPoolRule::Capacity);
+        }
+        if self.contains_id(handle.handle_id) {
+            return self.refuse(DualPoolRule::DuplicateHandle);
+        }
+        let slot_idx = match subregion {
+            Subregion::Immutable => {
+                let idx = self.ro_slots.len();
+                self.ro_slots.push(handle);
+                idx
+            }
+            Subregion::Mutable => {
+                let idx = self.rw_slots.len();
+                self.rw_slots.push(handle);
+                idx
+            }
+        };
+        self.outputs.push_back(DualPoolOutput::Seeded {
+            subregion,
+            slot_idx,
+            handle_id: handle.handle_id,
+        });
+    }
+
+    fn allocate_parked(&mut self, handle: SlotHandle, front: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if handle.column != owner_column(handle.owner) {
+            return self.refuse(DualPoolRule::InvalidColumn);
+        }
+        if self.total_held() >= self.capacity {
+            return self.refuse(DualPoolRule::Capacity);
+        }
+        if self.contains_id(handle.handle_id) {
+            return self.refuse(DualPoolRule::DuplicateHandle);
+        }
+        if front {
+            self.free_slots.insert(0, handle);
+        } else {
+            self.free_slots.push(handle);
+        }
+        self.outputs.push_back(DualPoolOutput::Parked {
+            handle_id: handle.handle_id,
+            front,
+        });
+    }
+
+    fn map_free(&mut self, target: Subregion, count: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        if count == 0 {
+            return self.refuse(DualPoolRule::ZeroCount);
+        }
+        if count > self.free_slots.len() {
+            return self.refuse(DualPoolRule::Underflow);
+        }
+        match target {
+            Subregion::Immutable => {
+                let dst_start = self.ro_slots.len();
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.inv(),
+                        self.pending is None,
+                        0 <= i <= count,
+                        self.free_slots@.len() >= count - i,
+                    decreases count - i,
+                {
+                    let h = self.free_slots.remove(0);
+                    self.ro_slots.push(h);
+                    i = i + 1;
+                }
+                self.outputs.push_back(DualPoolOutput::MapFree {
+                    target,
+                    dst_start,
+                    count,
+                    from_front: true,
+                });
+            }
+            Subregion::Mutable => {
+                let dst_start = self.rw_start_index() + self.rw_slots.len();
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.inv(),
+                        self.pending is None,
+                        0 <= i <= count,
+                        self.free_slots@.len() >= count - i,
+                    decreases count - i,
+                {
+                    let popped = self.free_slots.pop();
+                    if let Some(h) = popped {
+                        self.rw_slots.push(h);
+                    }
+                    i = i + 1;
+                }
+                self.outputs.push_back(DualPoolOutput::MapFree {
+                    target,
+                    dst_start,
+                    count,
+                    from_front: false,
+                });
+            }
+        }
+    }
+
+    fn begin_retire(&mut self, kind: RetireKind, count: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        if count == 0 {
+            return self.refuse(DualPoolRule::ZeroCount);
+        }
+        let source = retire_source(kind);
+        let src_len = match source {
+            Subregion::Immutable => self.ro_slots.len(),
+            Subregion::Mutable => self.rw_slots.len(),
+        };
+        if count > src_len {
+            return self.refuse(DualPoolRule::Underflow);
+        }
+        let new_units = src_len - count;
+        self.pending = Some(RetireState {
+            kind,
+            count,
+            new_extent_units: new_units,
+            lease_drained: false,
+            publish_drained: !needs_publish_drain(kind),
+        });
+        self.outputs.push_back(DualPoolOutput::ShrinkExtent { source, new_units });
+    }
+
+    fn observe_lease_drain(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        match self.pending {
+            None => self.refuse(DualPoolRule::NoActiveRetire),
+            Some(mut p) => {
+                p.lease_drained = true;
+                self.pending = Some(p);
+            }
+        }
+    }
+
+    fn observe_publish_drain(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        match self.pending {
+            None => self.refuse(DualPoolRule::NoActiveRetire),
+            Some(mut p) => {
+                p.publish_drained = true;
+                self.pending = Some(p);
+            }
+        }
+    }
+
+    fn cancel_retire(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.pending.is_none() {
+            return self.refuse(DualPoolRule::NoActiveRetire);
+        }
+        self.pending = None;
+        self.outputs.push_back(DualPoolOutput::RestoreExtent {
+            ro_units: self.ro_slots.len(),
+            rw_units: self.rw_slots.len(),
+        });
+    }
+
+    fn complete_retire(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            // SlideGuardAfterObserved: completion is strictly refused if lease or publish drain
+            // was not observed.
+            match old(self).spec_pending() {
+                Some(p) if !p.lease_drained
+                    || (spec_needs_publish_drain(p.kind) && !p.publish_drained) => {
+                    &&& final(self).spec_ro_slots() == old(self).spec_ro_slots()
+                    &&& final(self).spec_rw_slots() == old(self).spec_rw_slots()
+                    &&& final(self).spec_free_slots() == old(self).spec_free_slots()
+                    &&& final(self).spec_outputs()
+                        == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                            rule: DualPoolRule::UnobservedDrain,
+                        })
+                }
+                _ => true,
+            },
+    {
+        let p = match self.pending {
+            None => return self.refuse(DualPoolRule::NoActiveRetire),
+            Some(p) => p,
+        };
+        if !p.lease_drained || (needs_publish_drain(p.kind) && !p.publish_drained) {
+            return self.refuse(DualPoolRule::UnobservedDrain);
+        }
+        let count = p.count;
+        self.pending = None;
+        match p.kind {
+            RetireKind::Migrate(MigrateDir::RoToRw) => {
+                let src_start = self.ro_slots.len() - count;
+                let dst_start = self.rw_start_index() + self.rw_slots.len();
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.inv(),
+                        self.pending is None,
+                        0 <= i <= count,
+                        self.ro_slots@.len() >= count - i,
+                    decreases count - i,
+                {
+                    let popped = self.ro_slots.pop();
+                    if let Some(h) = popped {
+                        self.rw_slots.push(h);
+                    }
+                    i = i + 1;
+                }
+                self.outputs.push_back(DualPoolOutput::MoveRange {
+                    direction: MigrateDir::RoToRw,
+                    src_start,
+                    dst_start,
+                    count,
+                });
+            }
+            RetireKind::Migrate(MigrateDir::RwToRo) => {
+                let src_start = self.rw_start_index() + (self.rw_slots.len() - count);
+                let dst_start = self.ro_slots.len();
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.inv(),
+                        self.pending is None,
+                        0 <= i <= count,
+                        self.rw_slots@.len() >= count - i,
+                    decreases count - i,
+                {
+                    let popped = self.rw_slots.pop();
+                    if let Some(h) = popped {
+                        self.ro_slots.push(h);
+                    }
+                    i = i + 1;
+                }
+                self.outputs.push_back(DualPoolOutput::MoveRange {
+                    direction: MigrateDir::RwToRo,
+                    src_start,
+                    dst_start,
+                    count,
+                });
+            }
+            RetireKind::Park(Subregion::Immutable) => {
+                let src_start = self.ro_slots.len() - count;
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.inv(),
+                        self.pending is None,
+                        0 <= i <= count,
+                        self.ro_slots@.len() >= count - i,
+                    decreases count - i,
+                {
+                    let popped = self.ro_slots.pop();
+                    if let Some(h) = popped {
+                        self.free_slots.insert(0, h);
+                    }
+                    i = i + 1;
+                }
+                self.outputs.push_back(DualPoolOutput::ParkRange {
+                    source: Subregion::Immutable,
+                    src_start,
+                    count,
+                    push_front: true,
+                });
+            }
+            RetireKind::Park(Subregion::Mutable) => {
+                let src_start = self.rw_start_index() + (self.rw_slots.len() - count);
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.inv(),
+                        self.pending is None,
+                        0 <= i <= count,
+                        self.rw_slots@.len() >= count - i,
+                    decreases count - i,
+                {
+                    let popped = self.rw_slots.pop();
+                    if let Some(h) = popped {
+                        self.free_slots.push(h);
+                    }
+                    i = i + 1;
+                }
+                self.outputs.push_back(DualPoolOutput::ParkRange {
+                    source: Subregion::Mutable,
+                    src_start,
+                    count,
+                    push_front: false,
+                });
+            }
+        }
+    }
+
+    /// Symmetrical detach of `subregion` down to `keep_owned` owned handles:
+    /// 1. Parks any contiguous borrowed peer-owned tail handles from `subregion` into `free_slots`.
+    /// 2. Removes owned handles from `free_slots` (descending indices).
+    /// 3. Removes owned tail handles from `subregion`'s mapped slots (stopping before any peer-owned
+    ///    handle — NEVER releasing a handle owned by the peer subregion!).
+    fn detach(
+        &mut self,
+        subregion: Subregion,
+        keep_owned: usize,
+        lease_drained: bool,
+        publish_drained: bool,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            // Owner-exact conservation: detaching `subregion` NEVER drops a single peer-owned handle.
+            final(self).spec_total_owned(match subregion {
+                Subregion::Immutable => Subregion::Mutable,
+                Subregion::Mutable => Subregion::Immutable,
+            }) == old(self).spec_total_owned(match subregion {
+                Subregion::Immutable => Subregion::Mutable,
+                Subregion::Mutable => Subregion::Immutable,
+            }),
+    {
+        let ghost peer = match subregion {
+            Subregion::Immutable => Subregion::Mutable,
+            Subregion::Mutable => Subregion::Immutable,
+        };
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        if !lease_drained || (subregion_eq(subregion, Subregion::Immutable) && !publish_drained) {
+            return self.refuse(DualPoolRule::UnobservedDrain);
+        }
+        let owned = self.owned_count(subregion);
+        if owned <= keep_owned {
+            self.outputs.push_back(DualPoolOutput::Detached {
+                subregion,
+                park_tail_start: 0,
+                park_tail_count: 0,
+                release_parked_indices: Vec::new(),
+                release_mapped_start: 0,
+                release_mapped_count: 0,
+            });
+            return;
+        }
+        let mut to_release = owned - keep_owned;
+
+        // Step 1: release `subregion`-owned handles already parked in `free_slots` (scanning from
+        // back so indices are strictly descending and remain valid for `release_parked_indices`).
+        // Releasing parked handles before touching mapped slots avoids unnecessary VMM unmaps when
+        // `free_slots` already satisfies `to_release`.
+        let mut release_parked_indices: Vec<usize> = Vec::new();
+        let mut fi: usize = self.free_slots.len();
+        while fi > 0 && to_release > 0
+            invariant
+                self.inv(),
+                self.pending is None,
+                0 <= fi <= self.free_slots@.len(),
+                to_release <= owned,
+                owned <= self.capacity,
+                peer != subregion,
+                self.spec_total_owned(peer) == old(self).spec_total_owned(peer),
+            decreases fi,
+        {
+            fi = fi - 1;
+            if subregion_eq(self.free_slots[fi].owner, subregion) {
+                let ghost pre_free = self.free_slots@;
+                let _h = self.free_slots.remove(fi);
+                proof {
+                    let left = pre_free.subrange(0, fi as int);
+                    let right = pre_free.subrange((fi + 1) as int, pre_free.len() as int);
+                    let one = seq![_h];
+                    assert(pre_free =~= left + (one + right));
+                    assert(self.free_slots@ =~= left + right);
+                    lemma_count_owned_concat(left, one + right, peer);
+                    lemma_count_owned_concat(one, right, peer);
+                    lemma_count_owned_singleton(_h, peer);
+                    lemma_count_owned_concat(left, right, peer);
+                }
+                release_parked_indices.push(fi);
+                to_release = to_release - 1;
+            }
+        }
+
+        // Step 2: if more `subregion`-owned handles must still be released from mapped slots, park
+        // any contiguous borrowed peer-owned tail handles from `subregion` into `free_slots` so
+        // owned tail handles below them are exposed without touching peer handles.
+        let park_tail_count = if to_release > 0 {
+            self.borrowed_tail_count(subregion)
+        } else {
+            0
+        };
+        let park_tail_start = match subregion {
+            Subregion::Immutable => self.ro_slots.len() - park_tail_count,
+            Subregion::Mutable => self.rw_start_index() + (self.rw_slots.len() - park_tail_count),
+        };
+        let mut pi: usize = 0;
+        while pi < park_tail_count
+            invariant
+                self.inv(),
+                self.pending is None,
+                0 <= pi <= park_tail_count,
+                match subregion {
+                    Subregion::Immutable => self.ro_slots@.len() >= park_tail_count - pi,
+                    Subregion::Mutable => self.rw_slots@.len() >= park_tail_count - pi,
+                },
+                self.spec_total_owned(peer) == old(self).spec_total_owned(peer),
+            decreases park_tail_count - pi,
+        {
+            match subregion {
+                Subregion::Immutable => {
+                    let ghost pre_ro = self.ro_slots@;
+                    let ghost pre_free = self.free_slots@;
+                    let popped = self.ro_slots.pop();
+                    if let Some(h) = popped {
+                        self.free_slots.insert(0, h);
+                        proof {
+                            assert(pre_ro =~= self.ro_slots@.push(h));
+                            lemma_count_owned_push(self.ro_slots@, h, peer);
+                            let one = seq![h];
+                            assert(self.free_slots@ =~= one + pre_free);
+                            lemma_count_owned_concat(one, pre_free, peer);
+                            lemma_count_owned_singleton(h, peer);
+                        }
+                    }
+                }
+                Subregion::Mutable => {
+                    let ghost pre_rw = self.rw_slots@;
+                    let ghost pre_free = self.free_slots@;
+                    let popped = self.rw_slots.pop();
+                    if let Some(h) = popped {
+                        self.free_slots.push(h);
+                        proof {
+                            assert(pre_rw =~= self.rw_slots@.push(h));
+                            lemma_count_owned_push(self.rw_slots@, h, peer);
+                            lemma_count_owned_push(pre_free, h, peer);
+                        }
+                    }
+                }
+            }
+            pi = pi + 1;
+        }
+
+        // Step 3: release contiguous `subregion`-owned tail handles from `subregion`'s mapped
+        // slots, stopping immediately before any peer-owned handle.
+        let mut release_mapped_count: usize = 0;
+        while to_release > 0
+            invariant
+                self.inv(),
+                self.pending is None,
+                peer != subregion,
+                release_mapped_count + to_release <= owned,
+                owned <= self.capacity,
+                self.spec_total_owned(peer) == old(self).spec_total_owned(peer),
+            decreases to_release,
+        {
+            let tail_is_owned = match subregion {
+                Subregion::Immutable => {
+                    let n = self.ro_slots.len();
+                    n > 0 && subregion_eq(self.ro_slots[n - 1].owner, subregion)
+                }
+                Subregion::Mutable => {
+                    let n = self.rw_slots.len();
+                    n > 0 && subregion_eq(self.rw_slots[n - 1].owner, subregion)
+                }
+            };
+            if !tail_is_owned {
+                break;
+            }
+            match subregion {
+                Subregion::Immutable => {
+                    let ghost pre_ro = self.ro_slots@;
+                    let popped = self.ro_slots.pop();
+                    if let Some(_h) = popped {
+                        proof {
+                            assert(pre_ro =~= self.ro_slots@.push(_h));
+                            assert(_h == pre_ro[pre_ro.len() - 1]);
+                            lemma_count_owned_push(self.ro_slots@, _h, peer);
+                        }
+                    }
+                }
+                Subregion::Mutable => {
+                    let ghost pre_rw = self.rw_slots@;
+                    let popped = self.rw_slots.pop();
+                    if let Some(_h) = popped {
+                        proof {
+                            assert(pre_rw =~= self.rw_slots@.push(_h));
+                            assert(_h == pre_rw[pre_rw.len() - 1]);
+                            lemma_count_owned_push(self.rw_slots@, _h, peer);
+                        }
+                    }
+                }
+            }
+            release_mapped_count = release_mapped_count + 1;
+            to_release = to_release - 1;
+        }
+        let release_mapped_start = match subregion {
+            Subregion::Immutable => self.ro_slots.len(),
+            Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
+        };
+        self.outputs.push_back(DualPoolOutput::Detached {
+            subregion,
+            park_tail_start,
+            park_tail_count,
+            release_parked_indices,
+            release_mapped_start,
+            release_mapped_count,
+        });
+    }
+
+    fn has_foreign_in_subregion(&self, subregion: Subregion) -> (has_foreign: bool)
+        requires
+            self.inv(),
+    {
+        let slots = match subregion {
+            Subregion::Immutable => &self.ro_slots,
+            Subregion::Mutable => &self.rw_slots,
+        };
+        let mut i: usize = 0;
+        while i < slots.len()
+            invariant
+                0 <= i <= slots@.len(),
+            decreases slots@.len() - i,
+        {
+            if !subregion_eq(slots[i].owner, subregion) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn validate_restore(&self, subregion: Subregion, handles: &Vec<SlotHandle>) -> (err: Option<DualPoolRule>)
+        requires
+            self.inv(),
+        ensures
+            err is None ==> {
+                &&& handles@.len() <= self.capacity - (self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len())
+                &&& forall|k: int| 0 <= k < handles@.len() ==> {
+                    &&& (#[trigger] handles@[k]).wf()
+                    &&& handles@[k].owner == subregion
+                    &&& !seq_contains_id(self.ro_slots@, handles@[k].handle_id)
+                    &&& !seq_contains_id(self.rw_slots@, handles@[k].handle_id)
+                    &&& !seq_contains_id(self.free_slots@, handles@[k].handle_id)
+                }
+                &&& forall|a: int, b: int|
+                    0 <= a < handles@.len() && 0 <= b < handles@.len() && a != b ==> (#[trigger] handles@[a]).handle_id
+                        != (#[trigger] handles@[b]).handle_id
+            },
+    {
+        let count = handles.len();
+        if count > self.capacity - self.total_held() {
+            return Some(DualPoolRule::Capacity);
+        }
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                0 <= i <= count,
+                count == handles@.len(),
+                self.inv(),
+                forall|k: int| 0 <= k < i ==> {
+                    &&& (#[trigger] handles@[k]).wf()
+                    &&& handles@[k].owner == subregion
+                    &&& !seq_contains_id(self.ro_slots@, handles@[k].handle_id)
+                    &&& !seq_contains_id(self.rw_slots@, handles@[k].handle_id)
+                    &&& !seq_contains_id(self.free_slots@, handles@[k].handle_id)
+                },
+                forall|a: int, b: int|
+                    0 <= a < i && 0 <= b < i && a != b ==> (#[trigger] handles@[a]).handle_id
+                        != (#[trigger] handles@[b]).handle_id,
+            decreases count - i,
+        {
+            let h = handles[i];
+            if !subregion_eq(h.owner, subregion) {
+                return Some(DualPoolRule::ForeignOwner);
+            }
+            if h.column != owner_column(h.owner) {
+                return Some(DualPoolRule::InvalidColumn);
+            }
+            if self.contains_id(h.handle_id) {
+                return Some(DualPoolRule::DuplicateHandle);
+            }
+            let mut j: usize = 0;
+            while j < i
+                invariant
+                    0 <= j <= i,
+                    i < handles@.len(),
+                    forall|k: int| 0 <= k < j ==> (#[trigger] handles@[k]).handle_id != h.handle_id,
+                decreases i - j,
+            {
+                if handles[j].handle_id == h.handle_id {
+                    return Some(DualPoolRule::DuplicateHandle);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    fn restore(&mut self, subregion: Subregion, handles: Vec<SlotHandle>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        let count = handles.len();
+        if count == 0 {
+            self.outputs.push_back(DualPoolOutput::Restored {
+                subregion,
+                direct_mapped: true,
+                dst_start: match subregion {
+                    Subregion::Immutable => self.ro_slots.len(),
+                    Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
+                },
+                count: 0,
+            });
+            return;
+        }
+        if let Some(rule) = self.validate_restore(subregion, &handles) {
+            return self.refuse(rule);
+        }
+
+        let direct_mapped = !self.has_foreign_in_subregion(subregion);
+        let dst_start = match subregion {
+            Subregion::Immutable => self.ro_slots.len(),
+            Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
+        };
+        let mut k: usize = 0;
+        while k < count
+            invariant
+                self.inv(),
+                self.pending is None,
+                0 <= k <= count,
+                count == handles@.len(),
+                self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len()
+                    + (count - k) <= self.capacity,
+                forall|m: int| k <= m < count ==> {
+                    &&& (#[trigger] handles@[m]).wf()
+                    &&& !seq_contains_id(self.ro_slots@, handles@[m].handle_id)
+                    &&& !seq_contains_id(self.rw_slots@, handles@[m].handle_id)
+                    &&& !seq_contains_id(self.free_slots@, handles@[m].handle_id)
+                },
+                forall|a: int, b: int|
+                    k <= a < count && k <= b < count && a != b ==> (#[trigger] handles@[a]).handle_id
+                        != (#[trigger] handles@[b]).handle_id,
+            decreases count - k,
+        {
+            let h = handles[k];
+            if direct_mapped {
+                match subregion {
+                    Subregion::Immutable => self.ro_slots.push(h),
+                    Subregion::Mutable => self.rw_slots.push(h),
+                }
+            } else {
+                match subregion {
+                    Subregion::Immutable => self.free_slots.insert(0, h),
+                    Subregion::Mutable => self.free_slots.push(h),
+                }
+            }
+            k = k + 1;
+        }
+        self.outputs.push_back(DualPoolOutput::Restored {
+            subregion,
+            direct_mapped,
+            dst_start,
+            count,
+        });
+    }
+}
+
+impl Machine for DualPool {
+    type Input = DualPoolInput;
+    type Output = DualPoolOutput;
+
+    closed spec fn inv(&self) -> bool {
+        self.spec_inv()
+    }
+
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& post.spec_guard_isolated()
+        &&& match input {
+            DualPoolInput::CompleteRetire => match pre.spec_pending() {
+                Some(p) if !p.lease_drained
+                    || (spec_needs_publish_drain(p.kind) && !p.publish_drained) => {
+                    &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                    &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                    &&& post.spec_free_slots() == pre.spec_free_slots()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(DualPoolOutput::Refused {
+                        rule: DualPoolRule::UnobservedDrain,
+                    })
+                }
+                _ => true,
+            },
+            DualPoolInput::Detach { subregion, .. } => {
+                let peer = match subregion {
+                    Subregion::Immutable => Subregion::Mutable,
+                    Subregion::Mutable => Subregion::Immutable,
+                };
+                post.spec_total_owned(peer) == pre.spec_total_owned(peer)
+            }
+            _ => true,
+        }
+    }
+
+    fn take(&mut self, input: Self::Input) {
+        match input {
+            DualPoolInput::SeedMapped { subregion, handle } => self.seed_mapped(subregion, handle),
+            DualPoolInput::AllocateParked { handle, front } => self.allocate_parked(handle, front),
+            DualPoolInput::MapFree { target, count } => self.map_free(target, count),
+            DualPoolInput::BeginRetire { kind, count } => self.begin_retire(kind, count),
+            DualPoolInput::ObserveLeaseDrain => self.observe_lease_drain(),
+            DualPoolInput::ObservePublishDrain => self.observe_publish_drain(),
+            DualPoolInput::CompleteRetire => self.complete_retire(),
+            DualPoolInput::CancelRetire => self.cancel_retire(),
+            DualPoolInput::Detach { subregion, keep_owned, lease_drained, publish_drained } => {
+                self.detach(subregion, keep_owned, lease_drained, publish_drained)
+            }
+            DualPoolInput::Restore { subregion, handles } => self.restore(subregion, handles),
+        }
+    }
+
+    fn next(&mut self) -> Option<Self::Output> {
+        self.outputs.pop_front()
+    }
+}
+
+// =================================================================================================
+// `TableRingModel`: hardware write-protected `TableRing` slot-lease and `DeltaHistory` sync machine
+// =================================================================================================
+
+/// How `TableRing` must synchronize an acquired ring slot with host table generation `to_gen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSync {
+    /// Slot already matches `host_gen` — zero writes needed.
+    UpToDate,
+    /// Replay coalesced host deltas from `from_gen` (inclusive) to `to_gen` (exclusive).
+    ReplayDelta { from_gen: u64, to_gen: u64 },
+    /// Slot fell behind bounded `DeltaHistory` window (`from_gen < history_base_gen`) — upload full
+    /// table snapshot to reach `to_gen`.
+    FullRebuild { to_gen: u64 },
+}
+
+/// Rule violated by a refused [`TableRingInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableRingRule {
+    /// Slot index out of bounds (`slot >= depth`).
+    UnknownSlot,
+    /// Slot still holds one or more active read leases (`NoTableOverwriteWhileLeased`).
+    SlotLeased,
+    /// Attempted to return a read lease on a slot with zero active leases.
+    LeaseUnderflow,
+    /// Lease count or host generation would overflow.
+    Capacity,
+}
+
+/// Input accepted by [`TableRingModel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableRingInput {
+    /// Host page/state tables advanced by one coalesced delta generation.
+    HostDelta,
+    /// Bounded `DeltaHistory` overflowed/cleared: advance `history_base_gen = host_gen`.
+    HostOverflow,
+    /// Grant one read lease on `table_ro[slot]` for an in-flight batch launch.
+    GrantReadLease { slot: usize },
+    /// Return one read lease on `table_ro[slot]` after its `Behind` GPU point was observed.
+    ReturnReadLease { slot: usize },
+    /// Attempt to acquire the current cursor slot for writing via base-private `table_rw`.
+    AcquireNext,
+    /// Synchronize an already-active `slot` in place without advancing `cursor` (requires zero
+    /// active read leases on `slot`, enforcing `NoTableOverwriteWhileLeased`).
+    SyncSlot { slot: usize },
+}
+
+/// Output emitted by [`TableRingModel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableRingOutput {
+    /// Slot `slot` acquired with zero active read leases and exact synchronization command `sync`.
+    Acquired { slot: usize, sync: TableSync },
+    /// Input refused without mutating state.
+    Refused { rule: TableRingRule },
+}
+
+/// Deterministic verified machine governing `TableRing` slot lease reuse and `DeltaHistory`
+/// synchronization (`NoTableOverwriteWhileLeased`, `DeltaSyncExact`).
+#[derive(Clone)]
+pub struct TableRingModel {
+    depth: usize,
+    cursor: usize,
+    slot_leases: Vec<u32>,
+    slot_gen: Vec<u64>,
+    host_gen: u64,
+    history_base_gen: u64,
+    history_cap: usize,
+    history_len: usize,
+    outputs: FifoQueue<TableRingOutput>,
+}
+
+impl TableRingModel {
+    pub closed spec fn spec_inv(&self) -> bool {
+        &&& self.depth >= 1
+        &&& self.cursor < self.depth
+        &&& self.slot_leases@.len() == self.depth
+        &&& self.slot_gen@.len() == self.depth
+        &&& self.history_cap >= 1
+        &&& self.history_len <= self.history_cap
+        &&& self.history_base_gen <= self.host_gen
+        &&& (self.host_gen - self.history_base_gen) == self.history_len as int
+        &&& forall|k: int| 0 <= k < self.depth ==> (#[trigger] self.slot_gen@[k]) <= self.host_gen
+        &&& self.outputs.wf()
+    }
+
+    pub closed spec fn spec_depth(&self) -> usize {
+        self.depth
+    }
+
+    pub closed spec fn spec_cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub closed spec fn spec_slot_leases(&self) -> Seq<u32> {
+        self.slot_leases@
+    }
+
+    pub closed spec fn spec_slot_gen(&self) -> Seq<u64> {
+        self.slot_gen@
+    }
+
+    pub closed spec fn spec_host_gen(&self) -> u64 {
+        self.host_gen
+    }
+
+    pub closed spec fn spec_history_base_gen(&self) -> u64 {
+        self.history_base_gen
+    }
+
+    pub closed spec fn spec_outputs(&self) -> Seq<TableRingOutput> {
+        self.outputs.view()
+    }
+
+    /// Creates a `TableRingModel` with `depth` slots (all initially synchronized at generation 0)
+    /// and bounded delta history capacity `history_cap`.
+    pub fn new(depth: usize, history_cap: usize) -> (m: Self)
+        requires
+            depth >= 1,
+            history_cap >= 1,
+        ensures
+            m.inv(),
+            m.spec_depth() == depth,
+            m.spec_cursor() == 0,
+            m.spec_host_gen() == 0,
+            m.spec_history_base_gen() == 0,
+    {
+        let mut slot_leases: Vec<u32> = Vec::new();
+        let mut slot_gen: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < depth
+            invariant
+                0 <= i <= depth,
+                slot_leases@.len() == i,
+                slot_gen@.len() == i,
+                forall|k: int| 0 <= k < i ==> (#[trigger] slot_gen@[k]) == 0u64,
+            decreases depth - i,
+        {
+            slot_leases.push(0);
+            slot_gen.push(0);
+            i = i + 1;
+        }
+        TableRingModel {
+            depth,
+            cursor: 0,
+            slot_leases,
+            slot_gen,
+            host_gen: 0,
+            history_base_gen: 0,
+            history_cap,
+            history_len: 0,
+            outputs: FifoQueue::new(),
+        }
+    }
+
+    pub fn depth(&self) -> (d: usize)
+        requires
+            self.inv(),
+        ensures
+            d == self.spec_depth(),
+    {
+        self.depth
+    }
+
+    pub fn cursor(&self) -> (c: usize)
+        requires
+            self.inv(),
+        ensures
+            c == self.spec_cursor(),
+            c < self.spec_depth(),
+    {
+        self.cursor
+    }
+
+    pub fn host_gen(&self) -> (g: u64)
+        requires
+            self.inv(),
+        ensures
+            g == self.spec_host_gen(),
+    {
+        self.host_gen
+    }
+
+    pub fn slot_leases(&self, slot: usize) -> (n: u32)
+        requires
+            self.inv(),
+            slot < self.spec_depth(),
+        ensures
+            n == self.spec_slot_leases()[slot as int],
+    {
+        self.slot_leases[slot]
+    }
+
+    pub fn slot_gen(&self, slot: usize) -> (g: u64)
+        requires
+            self.inv(),
+            slot < self.spec_depth(),
+        ensures
+            g == self.spec_slot_gen()[slot as int],
+    {
+        self.slot_gen[slot]
+    }
+
+    /// Smallest synchronized generation across all ring slots.
+    pub fn min_slot_gen(&self) -> (g: u64)
+        requires
+            self.inv(),
+        ensures
+            forall|k: int| 0 <= k < self.spec_depth() ==> g <= (#[trigger] self.spec_slot_gen()[k]),
+    {
+        let mut min_g = self.slot_gen[0];
+        let mut i: usize = 1;
+        while i < self.depth
+            invariant
+                1 <= i <= self.depth,
+                self.slot_gen@.len() == self.depth,
+                forall|k: int| 0 <= k < i ==> min_g <= (#[trigger] self.slot_gen@[k]),
+            decreases self.depth - i,
+        {
+            if self.slot_gen[i] < min_g {
+                min_g = self.slot_gen[i];
+            }
+            i = i + 1;
+        }
+        min_g
+    }
+
+    fn refuse(&mut self, rule: TableRingRule)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_cursor() == old(self).spec_cursor(),
+            final(self).spec_slot_leases() == old(self).spec_slot_leases(),
+            final(self).spec_slot_gen() == old(self).spec_slot_gen(),
+            final(self).spec_host_gen() == old(self).spec_host_gen(),
+            final(self).spec_outputs() == old(self).spec_outputs().push(TableRingOutput::Refused { rule }),
+    {
+        self.outputs.push_back(TableRingOutput::Refused { rule });
+    }
+
+    fn host_delta(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if self.host_gen == u64::MAX {
+            return self.refuse(TableRingRule::Capacity);
+        }
+        self.host_gen = self.host_gen + 1;
+        if self.history_len == self.history_cap {
+            self.history_base_gen = self.history_base_gen + 1;
+        } else {
+            self.history_len = self.history_len + 1;
+        }
+    }
+
+    fn host_overflow(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_history_base_gen() == final(self).spec_host_gen(),
+    {
+        self.history_base_gen = self.host_gen;
+        self.history_len = 0;
+    }
+
+    fn grant_read_lease(&mut self, slot: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if slot >= self.depth {
+            return self.refuse(TableRingRule::UnknownSlot);
+        }
+        if self.slot_leases[slot] == u32::MAX {
+            return self.refuse(TableRingRule::Capacity);
+        }
+        let next = self.slot_leases[slot] + 1;
+        self.slot_leases.set(slot, next);
+    }
+
+    fn return_read_lease(&mut self, slot: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+    {
+        if slot >= self.depth {
+            return self.refuse(TableRingRule::UnknownSlot);
+        }
+        if self.slot_leases[slot] == 0 {
+            return self.refuse(TableRingRule::LeaseUnderflow);
+        }
+        let next = self.slot_leases[slot] - 1;
+        self.slot_leases.set(slot, next);
+    }
+
+    fn acquire_next(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            // NoTableOverwriteWhileLeased: acquiring a slot with any live read lease is refused.
+            old(self).spec_slot_leases()[old(self).spec_cursor() as int] > 0 ==> {
+                &&& final(self).spec_cursor() == old(self).spec_cursor()
+                &&& final(self).spec_slot_gen() == old(self).spec_slot_gen()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::SlotLeased,
+                    })
+            },
+            // DeltaSyncExact: when zero leases hold the cursor slot, sync mode matches window exactness
+            // and the slot reaches `host_gen`.
+            old(self).spec_slot_leases()[old(self).spec_cursor() as int] == 0 ==> {
+                let s = old(self).spec_cursor();
+                let old_g = old(self).spec_slot_gen()[s as int];
+                let h = old(self).spec_host_gen();
+                let base = old(self).spec_history_base_gen();
+                let expected_sync = if old_g == h {
+                    TableSync::UpToDate
+                } else if old_g >= base {
+                    TableSync::ReplayDelta { from_gen: old_g, to_gen: h }
+                } else {
+                    TableSync::FullRebuild { to_gen: h }
+                };
+                &&& final(self).spec_slot_gen()[s as int] == h
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Acquired {
+                        slot: s,
+                        sync: expected_sync,
+                    })
+            },
+    {
+        let slot = self.cursor;
+        if self.slot_leases[slot] > 0 {
+            return self.refuse(TableRingRule::SlotLeased);
+        }
+        let old_gen = self.slot_gen[slot];
+        let sync = if old_gen == self.host_gen {
+            TableSync::UpToDate
+        } else if old_gen >= self.history_base_gen {
+            TableSync::ReplayDelta { from_gen: old_gen, to_gen: self.host_gen }
+        } else {
+            TableSync::FullRebuild { to_gen: self.host_gen }
+        };
+        self.slot_gen.set(slot, self.host_gen);
+        self.cursor = if slot + 1 == self.depth { 0 } else { slot + 1 };
+        self.outputs.push_back(TableRingOutput::Acquired { slot, sync });
+    }
+
+    fn sync_slot(&mut self, slot: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            slot >= old(self).spec_depth() ==> {
+                &&& final(self).spec_cursor() == old(self).spec_cursor()
+                &&& final(self).spec_slot_gen() == old(self).spec_slot_gen()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::UnknownSlot,
+                    })
+            },
+            slot < old(self).spec_depth() && old(self).spec_slot_leases()[slot as int] > 0 ==> {
+                &&& final(self).spec_cursor() == old(self).spec_cursor()
+                &&& final(self).spec_slot_gen() == old(self).spec_slot_gen()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::SlotLeased,
+                    })
+            },
+            slot < old(self).spec_depth() && old(self).spec_slot_leases()[slot as int] == 0 ==> {
+                let old_g = old(self).spec_slot_gen()[slot as int];
+                let h = old(self).spec_host_gen();
+                let base = old(self).spec_history_base_gen();
+                let expected_sync = if old_g == h {
+                    TableSync::UpToDate
+                } else if old_g >= base {
+                    TableSync::ReplayDelta { from_gen: old_g, to_gen: h }
+                } else {
+                    TableSync::FullRebuild { to_gen: h }
+                };
+                &&& final(self).spec_cursor() == old(self).spec_cursor()
+                &&& final(self).spec_slot_gen()[slot as int] == h
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Acquired {
+                        slot,
+                        sync: expected_sync,
+                    })
+            },
+    {
+        if slot >= self.depth {
+            return self.refuse(TableRingRule::UnknownSlot);
+        }
+        if self.slot_leases[slot] > 0 {
+            return self.refuse(TableRingRule::SlotLeased);
+        }
+        let old_gen = self.slot_gen[slot];
+        let sync = if old_gen == self.host_gen {
+            TableSync::UpToDate
+        } else if old_gen >= self.history_base_gen {
+            TableSync::ReplayDelta { from_gen: old_gen, to_gen: self.host_gen }
+        } else {
+            TableSync::FullRebuild { to_gen: self.host_gen }
+        };
+        self.slot_gen.set(slot, self.host_gen);
+        self.outputs.push_back(TableRingOutput::Acquired { slot, sync });
+    }
+}
+
+impl Machine for TableRingModel {
+    type Input = TableRingInput;
+    type Output = TableRingOutput;
+
+    closed spec fn inv(&self) -> bool {
+        self.spec_inv()
+    }
+
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        match input {
+            TableRingInput::AcquireNext => {
+                if pre.spec_slot_leases()[pre.spec_cursor() as int] > 0 {
+                    &&& post.spec_cursor() == pre.spec_cursor()
+                    &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::SlotLeased,
+                    })
+                } else {
+                    let s = pre.spec_cursor();
+                    let old_g = pre.spec_slot_gen()[s as int];
+                    let h = pre.spec_host_gen();
+                    let base = pre.spec_history_base_gen();
+                    let expected_sync = if old_g == h {
+                        TableSync::UpToDate
+                    } else if old_g >= base {
+                        TableSync::ReplayDelta { from_gen: old_g, to_gen: h }
+                    } else {
+                        TableSync::FullRebuild { to_gen: h }
+                    };
+                    &&& post.spec_slot_gen()[s as int] == h
+                    &&& post.spec_outputs() == pre.spec_outputs().push(TableRingOutput::Acquired {
+                        slot: s,
+                        sync: expected_sync,
+                    })
+                }
+            }
+            TableRingInput::SyncSlot { slot } => {
+                if slot >= pre.spec_depth() {
+                    &&& post.spec_cursor() == pre.spec_cursor()
+                    &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::UnknownSlot,
+                    })
+                } else if pre.spec_slot_leases()[slot as int] > 0 {
+                    &&& post.spec_cursor() == pre.spec_cursor()
+                    &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::SlotLeased,
+                    })
+                } else {
+                    let old_g = pre.spec_slot_gen()[slot as int];
+                    let h = pre.spec_host_gen();
+                    let base = pre.spec_history_base_gen();
+                    let expected_sync = if old_g == h {
+                        TableSync::UpToDate
+                    } else if old_g >= base {
+                        TableSync::ReplayDelta { from_gen: old_g, to_gen: h }
+                    } else {
+                        TableSync::FullRebuild { to_gen: h }
+                    };
+                    &&& post.spec_cursor() == pre.spec_cursor()
+                    &&& post.spec_slot_gen()[slot as int] == h
+                    &&& post.spec_outputs() == pre.spec_outputs().push(TableRingOutput::Acquired {
+                        slot,
+                        sync: expected_sync,
+                    })
+                }
+            }
+            _ => true,
+        }
+    }
+
+    fn take(&mut self, input: Self::Input) {
+        match input {
+            TableRingInput::HostDelta => self.host_delta(),
+            TableRingInput::HostOverflow => self.host_overflow(),
+            TableRingInput::GrantReadLease { slot } => self.grant_read_lease(slot),
+            TableRingInput::ReturnReadLease { slot } => self.return_read_lease(slot),
+            TableRingInput::AcquireNext => self.acquire_next(),
+            TableRingInput::SyncSlot { slot } => self.sync_slot(slot),
+        }
+    }
+
+    fn next(&mut self) -> Option<Self::Output> {
+        self.outputs.pop_front()
+    }
+}
+
+} // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain<M: Machine>(m: &mut M) -> Vec<M::Output> {
+        let mut out = Vec::new();
+        while let Some(o) = m.next() {
+            out.push(o);
+        }
+        out
+    }
+
+    fn ro_handle(id: u64) -> SlotHandle {
+        SlotHandle {
+            handle_id: id,
+            owner: Subregion::Immutable,
+            column: 0,
+        }
+    }
+
+    fn rw_handle(id: u64) -> SlotHandle {
+        SlotHandle {
+            handle_id: id,
+            owner: Subregion::Mutable,
+            column: 3,
+        }
+    }
+
+    #[test]
+    fn dual_pool_enforces_conservation_guard_isolation_drain_and_owner_exact_detach() {
+        let mut pool = DualPool::new(4);
+        assert_eq!(pool.guard_index(), 4);
+        assert_eq!(pool.rw_start_index(), 5);
+
+        // Seed 2 RO handles and 1 RW handle, plus 1 parked handle (total = 4 == capacity).
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: ro_handle(10),
+        });
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: ro_handle(11),
+        });
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: rw_handle(20),
+        });
+        pool.take(DualPoolInput::AllocateParked {
+            handle: rw_handle(21),
+            front: false,
+        });
+        let _ = drain(&mut pool);
+        assert_eq!(
+            (pool.ro_held(), pool.rw_held(), pool.free_held()),
+            (2, 1, 1)
+        );
+
+        // 5th handle refused by capacity conservation.
+        pool.take(DualPoolInput::AllocateParked {
+            handle: rw_handle(22),
+            front: false,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::Capacity
+            }]
+        );
+
+        // Map free handle into MutableArena (now ro=2, rw=2, free=0).
+        pool.take(DualPoolInput::MapFree {
+            target: Subregion::Mutable,
+            count: 1,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::MapFree {
+                target: Subregion::Mutable,
+                dst_start: 6,
+                count: 1,
+                from_front: false,
+            }]
+        );
+        assert_eq!(
+            (pool.ro_held(), pool.rw_held(), pool.free_held()),
+            (2, 2, 0)
+        );
+
+        // Migrate 1 segment RoToRw: refuses CompleteRetire before both lease and publish drains!
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::ShrinkExtent {
+                source: Subregion::Immutable,
+                new_units: 1,
+            }]
+        );
+        pool.take(DualPoolInput::CompleteRetire);
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::UnobservedDrain
+            }]
+        );
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::UnobservedDrain
+            }]
+        );
+        pool.take(DualPoolInput::ObservePublishDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::MoveRange {
+                direction: MigrateDir::RoToRw,
+                src_start: 1,
+                dst_start: 7,
+                count: 1,
+            }]
+        );
+        // Handle 11 (Immutable-owned) now sits at the tail of MutableArena!
+        assert_eq!(pool.borrowed_tail_count(Subregion::Mutable), 1);
+        assert_eq!(pool.owned_count(Subregion::Immutable), 2);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 2);
+
+        // Detach MutableArena down to 1 owned handle: parks borrowed RO handle 11 into free_slots
+        // and releases ONLY Mutable-owned handle 21 (Immutable owned count stays 2!).
+        pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Mutable,
+            keep_owned: 1,
+            lease_drained: true,
+            publish_drained: false,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Detached {
+                subregion: Subregion::Mutable,
+                park_tail_start: 7,
+                park_tail_count: 1,
+                release_parked_indices: vec![],
+                release_mapped_start: 6,
+                release_mapped_count: 1,
+            }]
+        );
+        assert_eq!(pool.owned_count(Subregion::Immutable), 2);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 1);
+        assert_eq!(
+            (pool.ro_held(), pool.rw_held(), pool.free_held()),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn table_ring_refuses_leased_overwrite_and_tracks_delta_window_exactness() {
+        let mut ring = TableRingModel::new(2, 2);
+        ring.take(TableRingInput::GrantReadLease { slot: 0 });
+        ring.take(TableRingInput::HostDelta);
+        ring.take(TableRingInput::AcquireNext);
+        assert_eq!(
+            drain(&mut ring),
+            vec![TableRingOutput::Refused {
+                rule: TableRingRule::SlotLeased
+            }]
+        );
+
+        ring.take(TableRingInput::ReturnReadLease { slot: 0 });
+        ring.take(TableRingInput::AcquireNext);
+        assert_eq!(
+            drain(&mut ring),
+            vec![TableRingOutput::Acquired {
+                slot: 0,
+                sync: TableSync::ReplayDelta {
+                    from_gen: 0,
+                    to_gen: 1,
+                },
+            }]
+        );
+
+        // Advance 3 deltas (overflowing history_cap=2): slot 1 (still at gen 0) must FullRebuild!
+        ring.take(TableRingInput::HostDelta);
+        ring.take(TableRingInput::HostDelta);
+        ring.take(TableRingInput::HostDelta);
+        ring.take(TableRingInput::AcquireNext);
+        assert_eq!(
+            drain(&mut ring),
+            vec![TableRingOutput::Acquired {
+                slot: 1,
+                sync: TableSync::FullRebuild { to_gen: 4 },
+            }]
+        );
+    }
+}

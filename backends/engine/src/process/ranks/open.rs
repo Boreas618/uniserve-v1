@@ -212,34 +212,11 @@ fn open_rank(
                 } else {
                     existing_total
                 };
-                let kv_cfg = &model_runner.engine_config().kv_cache;
-                let (ideal_ro, _) =
-                    crate::memory::pool::initial_dual_split(target_total, kv_cfg.mutable_fraction);
-                let (target_ro, target_rw) =
-                    if existing_ro == 0 && existing_rw == 0 && target_total > 0 {
-                        // When starting a fresh dual-arena region with fewer than `units` segments,
-                        // fund `MutableArena` first (leaving 1 segment for `ImmutableArena` when
-                        // `target_total >= 2`) so switch imports and precopy do not starve behind an
-                        // empty `ImmutableArena`. Derive `rw_share` from `ideal_ro` without repeating
-                        // config field lookups.
-                        let rw_share = if target_total > 0 {
-                            f64::from(target_total.saturating_sub(ideal_ro))
-                                / f64::from(target_total)
-                        } else {
-                            0.0
-                        };
-                        crate::memory::pool::initial_dual_targets(
-                            units,
-                            (existing_ro, existing_rw),
-                            target_total,
-                            rw_share,
-                        )
-                    } else {
-                        let ro = ideal_ro
-                            .max(existing_ro)
-                            .min(target_total.saturating_sub(existing_rw));
-                        (ro, target_total.saturating_sub(ro))
-                    };
+                let (target_ro, target_rw) = crate::memory::pool::initial_dual_seed(
+                    units,
+                    (existing_ro, existing_rw),
+                    target_total,
+                );
 
                 let (ro_segs, ro_new) = if target_ro == 0 && ro_table.is_empty() && target_rw > 0 {
                     // With `target_total == 1`, all physical segments belong to `MutableArena`;

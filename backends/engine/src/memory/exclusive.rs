@@ -88,8 +88,8 @@ pub struct SegmentedConfig<'a> {
     /// (`Storage::create_within`). Nothing retains or keys them, and no other process maps them.
     pub spares: &'a [usize],
     /// When true, reserves a [`platform::DualMapping`] honoring each part's [`SegmentPart::kind`]
-    /// (enabling `DualReadOnly` + `Guard` holes for `"always"` mode and `protect_segments` for
-    /// `"trial"` mode); when false, uses plain [`platform::SegmentedMapping`].
+    /// (enabling `DualReadOnly` + `Guard` pages for `"always"` mode); when false, uses plain
+    /// [`platform::SegmentedMapping`].
     pub dual: bool,
 }
 

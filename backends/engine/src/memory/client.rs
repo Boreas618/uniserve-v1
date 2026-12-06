@@ -1098,10 +1098,9 @@ impl StorageClient {
             .map(|(layout, opened)| (layout, opened))
     }
 
-    /// Updates the served unit count recorded in this head's session layout for region `index`.
-    /// Used in `"always"` dual-arena mode so `kv_rw` and `kv_ro` partition the physical unit
-    /// budget (`rw_units + ro_units == total`) while keeping `limit == total` for dynamic 2 MiB
-    /// segment migration.
+    /// Updates the served unit count recorded in this head's session layout for region `index`,
+    /// clamped to `limit - reserved` (used when same-epoch rollback or deferred shared-segment
+    /// import maps more units than startup division initially stated).
     pub(crate) fn set_region_units(&mut self, index: usize, units: u32) -> anyhow::Result<()> {
         let (layout, _) = self
             .session

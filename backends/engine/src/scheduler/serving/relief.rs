@@ -429,7 +429,7 @@ impl Scheduler {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
                 if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) {
-                    self.request_arena_expansion(rw, bytes, true);
+                    self.request_arena_expansion(rw, bytes, false, 0);
                 }
             }
         }
@@ -632,7 +632,7 @@ impl Scheduler {
             if let Some((rw, ro)) = dual {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 if self.free_pool_bytes(rw, ro) > 0
-                    || (self.expanding_active(rw) && ro_size > ro_held)
+                    || (self.expand.is_expanding(rw) && ro_size > ro_held)
                 {
                     continue;
                 }
@@ -1058,14 +1058,17 @@ impl Scheduler {
         let contexts = self.serving.contexts();
         let mut unheld: Vec<usize> = Vec::new();
         for class in classes {
+            // In dual-arena mode (`[rw, ro]`), published blocks live in `ro`, not `rw`: evicting
+            // them frees zero bytes in `rw` while destroying the preempted request's own published
+            // prefix in `ro` (which otherwise lets it resume with a prefix hit instead of
+            // recomputing its entire history in `rw`).
             let cache_role = if self
                 .groups
                 .get(index)
                 .and_then(|g| g.regions(class).first().copied())
                 .and_then(|r| self.dual_pair(self.arena(r)))
-                .is_some_and(|(rw, ro)| {
-                    self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0
-                }) {
+                .is_some()
+            {
                 ArenaRole::Immutable
             } else {
                 ArenaRole::Mutable
@@ -1446,11 +1449,7 @@ impl Scheduler {
     /// size, or ended at capacity, for a bound that its own pages may still be holding off.
     fn reach(&self, arena: u32) -> u64 {
         if let Some((rw, ro)) = self.dual_pair(arena) {
-            let mapped = self
-                .allocator
-                .bytes(rw)
-                .saturating_add(self.allocator.bytes(ro));
-            let pool = self.pool_bytes.get(&rw).copied().unwrap_or(0).max(mapped);
+            let (_, pool) = self.joint_usage(rw);
             let growing = self
                 .growth
                 .get(&rw)
@@ -1478,8 +1477,7 @@ impl Scheduler {
                         .allocator
                         .bytes(rw)
                         .saturating_add(self.allocator.bytes(ro));
-                    mapped < self.reach(rw)
-                        || (self.pool_bytes.contains_key(&rw) && self.expanding_active(rw))
+                    mapped < self.reach(rw) || self.expand.is_expanding(rw)
                 } else {
                     self.allocator.bytes(arena) < self.reach(arena)
                 }

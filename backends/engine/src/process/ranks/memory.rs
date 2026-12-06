@@ -235,7 +235,6 @@ impl ModelRunner {
             step,
             queue_depth: self.queue_depth().unwrap_or(2),
             write_protection: kv.write_protection,
-            mutable_fraction: kv.mutable_fraction,
         }
     }
 

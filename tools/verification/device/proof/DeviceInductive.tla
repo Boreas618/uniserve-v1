@@ -15,6 +15,9 @@ Design == Hazards = {}
 
 Sizes ==
     /\ Direct \subseteq Ranges
+    /\ ReadOnly \subseteq Ranges
+    /\ Guard \subseteq Direct
+    /\ TableSlot \subseteq Direct
     /\ NoRank \notin Ranks
     /\ NoUnit \notin Units
     /\ EntryStream \in [Entries -> Streams]
@@ -195,7 +198,12 @@ IssuedAfterRemap ==
     /\ \A x \in Ranges : remapped[x] \in 0..Len(uses)
     /\ \A u \in UseIds : (uses[u].range \in Direct /\ ~Ended(u)) => u > remapped[uses[u].range]
 
-Ind == IndInv /\ IssuedAfterRemap
+DualArenaInv ==
+    /\ NoWriteToReadOnlyAlias
+    /\ GuardPageIsolation
+    /\ NoTableOverwriteWhileLeased
+
+Ind == IndInv /\ IssuedAfterRemap /\ DualArenaInv
 
 (***************************************************************************)
 (* Helper Lemmas for IsWaitMax and IsTblAt.                                *)
@@ -252,11 +260,16 @@ LEMMA InitImpliesInd == Init => IndInv
 LEMMA InitImpliesRemapped == Init => IssuedAfterRemap
     BY DEF Init, IssuedAfterRemap, UseIds
 
+LEMMA InitImpliesDualArena == Init => DualArenaInv
+    BY Assumptions DEF Init, DualArenaInv, NoWriteToReadOnlyAlias, GuardPageIsolation,
+                       NoTableOverwriteWhileLeased, UseIds, Sizes
+
 LEMMA IndImpliesSafety == Ind => Safety
-    <1> SUFFICES ASSUME IndInv, IssuedAfterRemap PROVE Safety
+    <1> SUFFICES ASSUME IndInv, IssuedAfterRemap, DualArenaInv PROVE Safety
         BY DEF Ind
     <1>1. TypeOK /\ Rules /\ NoStaleEntry
-        BY DEF IndInv, Rules
+          /\ NoWriteToReadOnlyAlias /\ GuardPageIsolation /\ NoTableOverwriteWhileLeased
+        BY DEF IndInv, DualArenaInv, Rules
     <1>2. NoUnmappedUse
         <2> SUFFICES ASSUME NEW u \in UseIds, uses[u].range \in Direct, ~UsePassed(u)
                      PROVE  /\ mapping[uses[u].range] # "free"

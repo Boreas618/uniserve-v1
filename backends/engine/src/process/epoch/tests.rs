@@ -208,7 +208,7 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
     );
     // Once alone on the shared region (`sessions == 1`), `grow_regions` expands cleanly into
     // segment 2.
-    super::grow_regions(&node.schedulers, &node.head).unwrap();
+    super::grow_regions(&node.schedulers, &node.head, &node.binding).unwrap();
     assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
 }
 

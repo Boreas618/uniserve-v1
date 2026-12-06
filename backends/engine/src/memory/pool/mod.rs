@@ -70,16 +70,16 @@ pub(crate) mod tables;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use platform::{
-    Behind, CopyBatch, DeviceId, Issued, Lease, Pending, Protection, SmCopyBatch, Stream,
-};
-use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
+use platform::{Behind, CopyBatch, DeviceId, Issued, Lease, Pending, SmCopyBatch, Stream};
+use proto::config::WriteProtection;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
-use self::arena::{Arena, ArenaProtection, ArenaSubregion, TrialSpare};
-pub(crate) use self::arena::{ArenaSubregion as Subregion, initial_dual_targets};
-pub(crate) use self::arena::{Extent, SplitRelease, SplitRestore, initial_dual_split};
+use self::arena::{Arena, ArenaProtection};
+pub(crate) use self::arena::{
+    ArenaSubregion, ArenaSubregion as Subregion, Extent, SplitRelease, SplitRestore,
+    initial_dual_seed,
+};
 pub use self::arena::{MigrationDirection, View};
 pub use self::blocks::Blocks;
 pub(crate) use self::host::{HostTier, MappedTemporaryHost};
@@ -130,10 +130,8 @@ pub struct KvCacheConfig {
     /// Scheduler pipeline depth sizing the hardware-RO [`tables::TableRing`] (`depth = max(1) + 1`,
     /// defaulting to [`DEFAULT_QUEUE_DEPTH`] when zero).
     pub queue_depth: usize,
-    /// Hardware write-protection mode (`"always"`, `"trial"`, or `"off"`).
+    /// Hardware write-protection mode (`"always"` or `"off"`).
     pub write_protection: WriteProtection,
-    /// Initial fraction of physical KV segments allocated to `MutableArena` in `"always"` mode.
-    pub mutable_fraction: f64,
 }
 
 impl KvCacheConfig {
@@ -151,22 +149,19 @@ impl KvCacheConfig {
         let region = u64::from(self.units) * self.unit_bytes;
         let step_start = match self.write_protection {
             WriteProtection::Always => region + layout::MAX_ALIGN + region,
-            WriteProtection::Trial | WriteProtection::Off => region,
+            WriteProtection::Off => region,
         };
         StepPages::new(&self.layout, self.step, step_start)
     }
 
     /// The exact device bytes the arena holds beside the region's memory and its per-page state:
-    /// the step pages, the table backing (`TableRing` when protected, linear tables when `"off"`),
-    /// the publisher SM copy ring (when protected), and the attention workspace. In `"off"` and
-    /// `"always"` modes the per-page state spans the region's page indices alone (plus the dual-
-    /// arena guard in `"always"`), excluding step pages; in `"trial"` mode it spans through the
-    /// reserved evacuation spare past the step pages.
+    /// the step pages, the table backing (`TableRing` when `"always"`, linear tables when `"off"`),
+    /// the publisher SM copy ring (when `"always"`), and the attention workspace.
     pub(crate) fn fixed_bytes(&self) -> u64 {
         let step = self.step_pages().bytes();
         let tables_bytes = match self.write_protection {
             WriteProtection::Off => PageTables::bytes(&self.layout, self.slots, self.width),
-            WriteProtection::Always | WriteProtection::Trial => PageTables::ring_bytes(
+            WriteProtection::Always => PageTables::ring_bytes(
                 &self.layout,
                 self.slots,
                 self.width,
@@ -177,9 +172,6 @@ impl KvCacheConfig {
         };
         let extra = match self.write_protection {
             WriteProtection::Off => 0,
-            WriteProtection::Trial => {
-                publisher::PUBLISHER_RING_BYTES as u64 + self.layout.per_page_bytes(step)
-            }
             WriteProtection::Always => {
                 publisher::PUBLISHER_RING_BYTES as u64
                     + self.layout.per_page_bytes(layout::MAX_ALIGN)
@@ -190,8 +182,7 @@ impl KvCacheConfig {
     }
 
     /// Checks what the arena's tensors rely on: a class, the attention workspace of an arena of
-    /// appended classes (which attention reads beside its pages), a region of units, and valid
-    /// `mutable_fraction`.
+    /// appended classes (which attention reads beside its pages), and a region of units.
     fn check(&self) -> Result<()> {
         if self.layout.classes.is_empty() {
             return Err(Error::Invalid("an arena needs a context class".into()));
@@ -205,15 +196,6 @@ impl KvCacheConfig {
         if self.units == 0 || self.unit_bytes == 0 {
             return Err(Error::Invalid("an arena needs units of bytes".into()));
         }
-        if !self.mutable_fraction.is_finite()
-            || self.mutable_fraction <= 0.0
-            || self.mutable_fraction >= 1.0
-        {
-            return Err(Error::Invalid(format!(
-                "mutable_fraction must be finite in (0.0, 1.0), got {}",
-                self.mutable_fraction
-            )));
-        }
         Ok(())
     }
 }
@@ -224,10 +206,10 @@ impl KvCacheConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheRegions {
     /// The primary writable device arena region (`arena_rw` in `"always"` mode; the single device
-    /// arena in `"trial"`/`"off"` mode).
+    /// arena in `"off"` mode).
     pub arena: u8,
     /// The hardware read-only device arena region (`arena_ro`, `ImmutableArena`) in `"always"`
-    /// mode; `None` in single-arena modes (`"trial"` / `"off"`).
+    /// mode; `None` in single-arena `"off"` mode.
     pub arena_ro: Option<u8>,
     /// Per class, the host region its pages are copied through; `None` for a class whose pages
     /// have no host copy.
@@ -286,23 +268,67 @@ impl ShapePages {
     }
 }
 
-/// One evacuated active writable block or live overwritten state column during `"trial"` mode.
-struct EvacuatedEntry {
-    slot: u32,
-    class: u8,
-    position: u32,
-    writable: bool,
-    orig_pages: Vec<Page>,
-    spare_pages: Vec<Page>,
+/// Reusable per-step scratch buffers for [`KvCacheMemory::apply`] so steady-state table/reset
+/// application performs zero per-step heap allocations.
+#[derive(Default)]
+struct ApplyScratch {
+    held: Vec<Change>,
+    /// Recycled `Vec<Page>` buffers returned from `held` between steps.
+    page_pool: Vec<Vec<Page>>,
+    resets: Vec<(u8, usize)>,
+    raised: Vec<(u8, usize)>,
+    cleared_rw: Vec<(u64, u64)>,
+    cleared_ro: Vec<(u64, u64)>,
+    cleared_pages: Vec<Page>,
+    byte_runs: Vec<(u64, u64)>,
+    index_runs: Vec<(u8, usize, usize)>,
 }
 
-/// Active `"trial"` evacuation state (only populated during an uncommitted trial when
-/// `write_protection == WriteProtection::Trial`).
-struct TrialEvacuation {
-    generation: u64,
-    spare: Option<TrialSpare>,
-    saved_extent: u64,
-    entries: Vec<EvacuatedEntry>,
+impl ApplyScratch {
+    /// Clears all scratch vectors while retaining their heap capacities and recycling `held`'s
+    /// inner `Vec<Page>` allocations into `page_pool`.
+    fn clear(&mut self) {
+        for change in self.held.drain(..) {
+            if let Some(mut pages) = change.pages {
+                pages.clear();
+                if self.page_pool.len() < 256 {
+                    self.page_pool.push(pages);
+                }
+            }
+        }
+        self.resets.clear();
+        self.raised.clear();
+        self.cleared_rw.clear();
+        self.cleared_ro.clear();
+        self.cleared_pages.clear();
+        self.byte_runs.clear();
+        self.index_runs.clear();
+    }
+
+    /// Populates `self.held` with cloned changes whose class `< classes`, reusing pooled
+    /// `Vec<Page>` capacities instead of allocating per change.
+    fn populate_held(&mut self, changes: &[Change], classes: usize) {
+        self.clear();
+        for change in changes {
+            if usize::from(change.class) >= classes {
+                continue;
+            }
+            let pages = change.pages.as_ref().map(|src| {
+                let mut buf = self.page_pool.pop().unwrap_or_default();
+                buf.extend_from_slice(src);
+                buf
+            });
+            self.held.push(Change {
+                slot: change.slot,
+                class: change.class,
+                position: change.position,
+                pages,
+                reset: change.reset,
+                imported: change.imported,
+                writable: change.writable,
+            });
+        }
+    }
 }
 
 /// The arena of one rank: its storage, tables, per-page state, publisher, workspace and host tier.
@@ -312,8 +338,7 @@ pub struct KvCacheMemory {
     step: StepPages,
     tables: PageTables,
     per_page: Vec<PerPage>,
-    /// Stream-ordered `MutableArena -> ImmutableArena` publisher (and shared `SmCopier` for
-    /// `"trial"` evacuation).
+    /// Stream-ordered `MutableArena -> ImmutableArena` publisher.
     publisher: Publisher,
     /// The attention workspace on the device; `None` for an arena that holds no device or no
     /// appended class.
@@ -331,16 +356,10 @@ pub struct KvCacheMemory {
     /// memory tracing or the live device ledger is active (`platform::trace::wants("issue")`).
     pending_reads: HashMap<(u32, u8), Vec<Page>>,
     /// Currently writable blocks per `(slot, class)`, maintained while memory tracing / live
-    /// device ledger is active OR when `write_protection == WriteProtection::Trial` (so
-    /// `begin_trial` evacuates only active tail blocks in O(active requests)).
+    /// device ledger is active.
     writable_blocks: HashMap<(u32, u8), BTreeMap<u32, Vec<Page>>>,
-    /// Currently live overwritten-context state pages (column 0 per `(slot, class)`), maintained
-    /// when `write_protection == WriteProtection::Trial` so `begin_trial` evacuates live recurrent
-    /// (e.g. GatedDeltaNet) state pages before freezing the main arena read-only.
-    live_state_pages: HashMap<(u32, u8), Vec<Page>>,
-    /// Active `"trial"` evacuation state (`Some` only between `begin_trial` and commit/rollback in
-    /// `"trial"` mode).
-    trial_evacuation: Option<TrialEvacuation>,
+    /// Reusable scratch buffers for [`Self::apply`].
+    apply_scratch: ApplyScratch,
 }
 
 impl KvCacheMemory {
@@ -377,7 +396,6 @@ impl KvCacheMemory {
         let step = config.step_pages();
         let protection = ArenaProtection {
             mode: config.write_protection,
-            mutable_fraction: config.mutable_fraction,
             initial_rw_segments: None,
             defer_shared_prefix: None,
         };
@@ -398,8 +416,7 @@ impl KvCacheMemory {
             host: None,
             pending_reads: HashMap::new(),
             writable_blocks: HashMap::new(),
-            live_state_pages: HashMap::new(),
-            trial_evacuation: None,
+            apply_scratch: ApplyScratch::default(),
         })
     }
 
@@ -431,7 +448,6 @@ impl KvCacheMemory {
         let nominal_step = config.step_pages();
         let protection = ArenaProtection {
             mode: config.write_protection,
-            mutable_fraction: config.mutable_fraction,
             initial_rw_segments,
             defer_shared_prefix,
         };
@@ -487,9 +503,7 @@ impl KvCacheMemory {
         let step = StepPages::new(&config.layout, config.step, arena.step_va_start());
         // The per-page state is keyed as the region's memory is: by the epoch of its first
         // segment, so every epoch that maps the region maps the same flags and scales of the
-        // pages it shares. In `"off"` and `"always"` modes it spans the region's page indices
-        // alone (`arena.step_va_start()`), excluding step pages; in `"trial"` mode it spans
-        // through the reserved evacuation spare (`arena.bytes()`).
+        // pages it shares, spanning the region's page indices alone (`arena.step_va_start()`).
         let region_epoch = config
             .segments
             .as_deref()
@@ -519,12 +533,11 @@ impl KvCacheMemory {
             host: None,
             pending_reads: HashMap::new(),
             writable_blocks: HashMap::new(),
-            live_state_pages: HashMap::new(),
-            trial_evacuation: None,
+            apply_scratch: ApplyScratch::default(),
         })
     }
 
-    /// Configured hardware write-protection mode (`"always"`, `"trial"`, `"off"`).
+    /// Configured hardware write-protection mode (`"always"` or `"off"`).
     pub fn write_protection(&self) -> WriteProtection {
         self.config.write_protection
     }
@@ -539,13 +552,55 @@ impl KvCacheMemory {
         self.arena.dual_held_segments()
     }
 
+    /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` in `"always"`
+    /// mode, or `None` in single-arena mode.
+    pub(crate) fn dual_pool_units(&self) -> Option<(u32, u32, u32, u32)> {
+        self.arena.dual_pool_units()
+    }
+
+    /// Maps up to `count` parked physical segments from the dual-arena free pool into `subregion`.
+    pub(crate) fn map_free(&mut self, subregion: ArenaSubregion, count: u32) -> Result<u32> {
+        self.arena.map_free(subregion, count)
+    }
+
+    /// Pre-maps any parked free-pool buffers into initial `Mutable`/`Immutable` working space.
+    pub(crate) fn premap_initial_buffers(&mut self) -> Result<()> {
+        self.arena.premap_initial_buffers()
+    }
+
+    /// Phase 1 (non-blocking) of a dual-arena frontier migration driven by [`hlse_core::DualPool`].
+    pub(crate) fn begin_migrate_segments(
+        &mut self,
+        direction: MigrationDirection,
+        count: u32,
+    ) -> Result<()> {
+        self.arena.begin_migrate_segments(direction, count)
+    }
+
+    /// Non-blocking drain poll for an active dual-arena frontier migration (checks both launch
+    /// leases and `Publisher` in-flight batches).
+    pub(crate) fn poll_dual_retire_drained(&mut self) -> Result<bool> {
+        let publish_drained = self.publisher.is_drained()?;
+        self.arena.poll_retire_drained(publish_drained)
+    }
+
+    /// Phase 2 of a dual-arena frontier migration: completes the batched VMM range remap.
+    pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
+        self.arena.complete_dual_retire()
+    }
+
+    /// Cancels an active two-phase dual-arena retire before VMM remapping and restores extents.
+    pub(crate) fn cancel_dual_retire(&mut self) {
+        self.arena.cancel_dual_retire();
+    }
+
     /// Unified kernel VA byte offset where `MutableArena` begins (`region_bytes + guard_bytes` in
     /// `"always"` mode, `0` otherwise).
     pub fn mutable_base_offset(&self) -> u64 {
         self.arena.mut_va_start()
     }
 
-    /// GuardHole length in bytes (`2 MiB` on GB200 in `"always"` mode, `0` otherwise).
+    /// GuardPage length in bytes (`2 MiB` on GB200 in `"always"` mode, `0` otherwise).
     pub fn guard_bytes(&self) -> u64 {
         self.arena.guard_bytes()
     }
@@ -593,134 +648,12 @@ impl KvCacheMemory {
 
     /// Enters hardware write-protection for kernel trial `generation`:
     /// - `"always"`: blocks trial blocks from publishing into `ImmutableArena` before commit;
-    /// - `"trial"`: evacuates active writable tail blocks + live overwritten state pages to a
-    ///   lazily-mapped `TrialSpare` via `SmCopier`, updates `PageTables`, drains `stream` once,
-    ///   and freezes main `Arena` segments `Protection::ReadOnly` in one coalesced call;
     /// - `"off"`: no-op.
-    pub fn begin_trial(&mut self, generation: u64, stream: Option<&Stream>) -> Result<()> {
+    pub fn begin_trial(&mut self, generation: u64, _stream: Option<&Stream>) -> Result<()> {
         match self.config.write_protection {
             WriteProtection::Off => Ok(()),
             WriteProtection::Always => {
                 self.publisher.begin_trial(generation);
-                Ok(())
-            }
-            WriteProtection::Trial => {
-                if self.trial_evacuation.is_some() {
-                    return Err(Error::State(
-                        "a trial write-protection window is already active",
-                    ));
-                }
-                let arena_num = self.regions.as_ref().map_or(0, |r| u32::from(r.arena));
-
-                // Gather every active writable appended tail block and every active live
-                // overwritten-context state column (column 0).
-                let mut active: Vec<(u32, u8, u32, bool, Vec<Page>, u64)> = Vec::new();
-                for (&(slot, class), blocks) in &self.writable_blocks {
-                    let align = self.class_align(class);
-                    for (&position, pages) in blocks {
-                        active.push((slot, class, position, true, pages.clone(), align));
-                    }
-                }
-                for (&(slot, class), pages) in &self.live_state_pages {
-                    let align = self.class_align(class);
-                    active.push((slot, class, 0, true, pages.clone(), align));
-                }
-
-                // Compute exact packed layout inside `TrialSpare` honoring each block's alignment.
-                let mut cursor = 0u64;
-                let mut rel_offsets = Vec::with_capacity(active.len());
-                for (_, _, _, _, pages, align) in &active {
-                    let mut per_page_rel = Vec::with_capacity(pages.len());
-                    for page in pages {
-                        let aligned = cursor.next_multiple_of((*align).max(1));
-                        per_page_rel.push(aligned);
-                        cursor = aligned + page.bytes;
-                    }
-                    rel_offsets.push(per_page_rel);
-                }
-
-                let saved_extent = self.arena.extent().bytes();
-                let mut entries = Vec::with_capacity(active.len());
-                let spare = if cursor > 0 {
-                    let spare = self.arena.map_trial_spare(cursor)?;
-                    let spare_base = spare.offset();
-                    let mut batch = SmCopyBatch::new();
-                    let mut remap_changes = Vec::with_capacity(active.len());
-
-                    for ((slot, class, position, writable, orig_pages, _), rels) in
-                        active.into_iter().zip(rel_offsets)
-                    {
-                        let mut spare_pages = Vec::with_capacity(orig_pages.len());
-                        for (orig, rel) in orig_pages.iter().zip(rels) {
-                            let dst_off = spare_base + rel;
-                            let spare_page = Page {
-                                arena: arena_num,
-                                offset: dst_off,
-                                bytes: orig.bytes,
-                            };
-                            if stream.is_some() {
-                                let dst_lease =
-                                    self.arena.trial_spare_range(&spare, dst_off, orig.bytes)?;
-                                let src_lease = self.arena.range(orig.offset, orig.bytes)?;
-                                batch.push(dst_lease, src_lease)?;
-                                self.push_block_per_page_sm_move(
-                                    &mut batch,
-                                    class,
-                                    orig.offset,
-                                    dst_off,
-                                    orig.bytes,
-                                )?;
-                            }
-                            spare_pages.push(spare_page);
-                        }
-                        remap_changes.push(Change {
-                            slot,
-                            class,
-                            position,
-                            pages: Some(spare_pages.clone()),
-                            reset: false,
-                            imported: false,
-                            writable,
-                        });
-                        entries.push(EvacuatedEntry {
-                            slot,
-                            class,
-                            position,
-                            writable,
-                            orig_pages,
-                            spare_pages,
-                        });
-                    }
-
-                    if let Some(stream) = stream {
-                        if !batch.is_empty()
-                            && let Some(copier) = self.publisher.copier_mut()
-                        {
-                            drop(copier.submit(&batch, stream)?);
-                        }
-                        self.tables.apply(&remap_changes, Some(stream))?;
-                    } else {
-                        self.tables.apply(&remap_changes, None)?;
-                    }
-                    self.arena
-                        .extent()
-                        .set(saved_extent.max(spare.offset() + spare.bytes()));
-                    Some(spare)
-                } else {
-                    None
-                };
-
-                // Drain compute stream ONCE before freezing main Arena to hardware ReadOnly.
-                if let Some(stream) = stream {
-                    stream.synchronize()?;
-                }
-                self.arena.protect_main(Protection::ReadOnly)?;
-                self.trial_evacuation = Some(TrialEvacuation {
-                    generation,
-                    spare,
-                    saved_extent,
-                    entries,
-                });
                 Ok(())
             }
         }
@@ -728,75 +661,12 @@ impl KvCacheMemory {
 
     /// Commits hardware write-protection for kernel trial `generation`:
     /// - `"always"`: lifts the trial publication barrier so new blocks may publish;
-    /// - `"trial"`: drains once, thaws main `Arena` to `Protection::ReadWrite`, copies evacuated
-    ///   active blocks + live states back from `TrialSpare` via `SmCopier`, restores `PageTables`,
-    ///   synchronizes, and frees `TrialSpare`;
     /// - `"off"`: no-op.
-    pub fn commit_trial(&mut self, generation: u64, stream: Option<&Stream>) -> Result<()> {
+    pub fn commit_trial(&mut self, generation: u64, _stream: Option<&Stream>) -> Result<()> {
         match self.config.write_protection {
             WriteProtection::Off => Ok(()),
             WriteProtection::Always => {
                 self.publisher.commit_trial(generation);
-                Ok(())
-            }
-            WriteProtection::Trial => {
-                let Some(evac) = self.trial_evacuation.take() else {
-                    return Ok(());
-                };
-                if evac.generation != generation {
-                    self.trial_evacuation = Some(evac);
-                    return Err(Error::Invalid(format!(
-                        "commit_trial generation {generation} does not match active trial"
-                    )));
-                }
-                if let Some(stream) = stream {
-                    stream.synchronize()?;
-                }
-                self.arena.protect_main(Protection::ReadWrite)?;
-
-                if let Some(spare) = &evac.spare {
-                    let mut batch = SmCopyBatch::new();
-                    let mut restore_changes = Vec::with_capacity(evac.entries.len());
-                    for entry in &evac.entries {
-                        for (orig, sp) in entry.orig_pages.iter().zip(&entry.spare_pages) {
-                            if stream.is_some() {
-                                let dst_lease = self.arena.range(orig.offset, orig.bytes)?;
-                                let src_lease =
-                                    self.arena.trial_spare_range(spare, sp.offset, sp.bytes)?;
-                                batch.push(dst_lease, src_lease)?;
-                                self.push_block_per_page_sm_move(
-                                    &mut batch,
-                                    entry.class,
-                                    sp.offset,
-                                    orig.offset,
-                                    orig.bytes,
-                                )?;
-                            }
-                        }
-                        restore_changes.push(Change {
-                            slot: entry.slot,
-                            class: entry.class,
-                            position: entry.position,
-                            pages: Some(entry.orig_pages.clone()),
-                            reset: false,
-                            imported: false,
-                            writable: entry.writable,
-                        });
-                    }
-                    if let Some(stream) = stream {
-                        if !batch.is_empty()
-                            && let Some(copier) = self.publisher.copier_mut()
-                        {
-                            drop(copier.submit(&batch, stream)?);
-                        }
-                        self.tables.apply(&restore_changes, Some(stream))?;
-                        stream.synchronize()?;
-                    } else {
-                        self.tables.apply(&restore_changes, None)?;
-                    }
-                }
-                self.arena.extent().set(evac.saved_extent);
-                drop(evac.spare);
                 Ok(())
             }
         }
@@ -804,117 +674,15 @@ impl KvCacheMemory {
 
     /// Rolls back hardware write-protection for kernel trial `generation`:
     /// - `"always"`: lifts the trial barrier after discarding trial `MutableState`;
-    /// - `"trial"`: drains once, O(1)-remaps `PageTables` back to original main-arena offsets,
-    ///   drops `TrialSpare` (discarding all trial writes to tail blocks & live delta states), and
-    ///   thaws main `Arena` back to `Protection::ReadWrite` with committed state untouched;
     /// - `"off"`: no-op.
-    pub fn rollback_trial(&mut self, generation: u64, stream: Option<&Stream>) -> Result<()> {
+    pub fn rollback_trial(&mut self, generation: u64, _stream: Option<&Stream>) -> Result<()> {
         match self.config.write_protection {
             WriteProtection::Off => Ok(()),
             WriteProtection::Always => {
                 self.publisher.rollback_trial(generation);
                 Ok(())
             }
-            WriteProtection::Trial => {
-                let Some(evac) = self.trial_evacuation.take() else {
-                    return Ok(());
-                };
-                if evac.generation != generation {
-                    self.trial_evacuation = Some(evac);
-                    return Err(Error::Invalid(format!(
-                        "rollback_trial generation {generation} does not match active trial"
-                    )));
-                }
-                if let Some(stream) = stream {
-                    stream.synchronize()?;
-                }
-                if !evac.entries.is_empty() {
-                    let restore_changes: Vec<Change> = evac
-                        .entries
-                        .iter()
-                        .map(|entry| Change {
-                            slot: entry.slot,
-                            class: entry.class,
-                            position: entry.position,
-                            pages: Some(entry.orig_pages.clone()),
-                            reset: false,
-                            imported: false,
-                            writable: entry.writable,
-                        })
-                        .collect();
-                    self.tables.apply(&restore_changes, stream)?;
-                    if let Some(stream) = stream {
-                        stream.synchronize()?;
-                    }
-                }
-                self.arena.extent().set(evac.saved_extent);
-                drop(evac.spare);
-                self.arena.protect_main(Protection::ReadWrite)?;
-                Ok(())
-            }
         }
-    }
-
-    /// Minimum alignment required for blocks of `class` (used when packing `"trial"` evacuation
-    /// buffers in `TrialSpare`).
-    fn class_align(&self, class: u8) -> u64 {
-        if let Some((_, appended)) = self
-            .config
-            .layout
-            .appended()
-            .find(|(held, _)| *held == class)
-        {
-            return appended.align;
-        }
-        if let Some((_, overwritten)) = self
-            .config
-            .layout
-            .overwritten()
-            .find(|(held, _)| *held == class)
-        {
-            return overwritten
-                .pages()
-                .map(|p| p.align)
-                .max()
-                .unwrap_or(layout::MAX_ALIGN);
-        }
-        layout::MAX_ALIGN
-    }
-
-    /// Pushes appended-class per-page `written`/`scales` copies for a block copy `src_off ->
-    /// dst_off` onto `batch`.
-    fn push_block_per_page_sm_move(
-        &self,
-        batch: &mut SmCopyBatch,
-        class: u8,
-        src_off: u64,
-        dst_off: u64,
-        bytes: u64,
-    ) -> Result<()> {
-        let Ok(meta) = self.per_page(class) else {
-            return Ok(());
-        };
-        let Some((_, appended)) = self
-            .config
-            .layout
-            .appended()
-            .find(|(held, _)| *held == class)
-        else {
-            return Ok(());
-        };
-        if appended.block_bytes() != bytes
-            || !src_off.is_multiple_of(appended.align)
-            || !dst_off.is_multiple_of(appended.align)
-        {
-            return Ok(());
-        }
-        for layer in 0..appended.layers {
-            let layer_off = appended.layer_offset(layer);
-            let source = (src_off + layer_off) / appended.align;
-            let target = (dst_off + layer_off) / appended.align;
-            meta.push_sm_move(batch, target, source)?;
-        }
-        Ok(())
     }
 
     /// The arena's layout.
@@ -1175,7 +943,7 @@ impl KvCacheMemory {
 
     /// Resolves `region` to the corresponding [`ArenaSubregion`] (`Main`, `Immutable`, `Mutable`),
     /// or `None` if `region` is not a device region of this arena.
-    fn arena_subregion(&self, region: u8) -> Option<ArenaSubregion> {
+    pub(crate) fn arena_subregion(&self, region: u8) -> Option<ArenaSubregion> {
         let regions = self.regions.as_ref()?;
         if self.arena.is_dual() {
             if regions.arena_ro == Some(region) {
@@ -1350,15 +1118,24 @@ impl KvCacheMemory {
     pub fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
         let classes = self.config.layout.classes.len();
         let (arena_rw, arena_ro) = self.region_ids();
-        let mut held: Vec<Change> = changes
-            .iter()
-            .filter(|change| usize::from(change.class) < classes)
-            .cloned()
-            .collect();
+        let mut scratch = std::mem::take(&mut self.apply_scratch);
+        scratch.populate_held(changes, classes);
+        let result = self.apply_with_scratch(&mut scratch, arena_rw, arena_ro, stream);
+        scratch.clear();
+        self.apply_scratch = scratch;
+        result
+    }
 
+    fn apply_with_scratch(
+        &mut self,
+        scratch: &mut ApplyScratch,
+        arena_rw: Option<u32>,
+        arena_ro: Option<u32>,
+        stream: Option<&Stream>,
+    ) -> Result<()> {
         // Validate every page against its sub-arena's held extent and translate `page.offset`
         // into unified `VA_ARENA_BASE` offsets before touching per-page state or `PageTables`.
-        for change in &mut held {
+        for change in &mut scratch.held {
             if let Some(pages) = &mut change.pages {
                 for page in pages.iter_mut() {
                     if self.arena.is_dual() && change.writable && arena_ro == Some(page.arena) {
@@ -1374,34 +1151,24 @@ impl KvCacheMemory {
             }
         }
 
-        // The resets: a placed block of the region's memory, each page a kernel reads in it at
-        // its place there.
-        let mut resets = Vec::new();
-        // The pages an import's copies filled: their written flags are raised, as a batch's
-        // write raises them, since the import copied each page's content and its scale.
-        let mut raised = Vec::new();
-        let mut cleared_rw: Vec<(u64, u64)> = Vec::new();
-        let mut cleared_ro: Vec<(u64, u64)> = Vec::new();
-        let mut cleared_pages: Vec<Page> = Vec::new();
         let clears = self.config.layout.clears_placed_pages();
         let trace_issues = platform::trace::wants("issue");
         let trace_places = platform::trace::wants("place");
-        let track_trial = self.config.write_protection == WriteProtection::Trial;
-        for change in held.iter().filter(|change| change.imported) {
+        for change in scratch.held.iter().filter(|change| change.imported) {
             let Ok(per_page) = self.per_page(change.class) else {
                 continue;
             };
             let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
             for page in change.pages.iter().flatten() {
                 for offset in &offsets {
-                    raised.push((
+                    scratch.raised.push((
                         change.class,
                         ((page.offset + offset) / per_page.align) as usize,
                     ));
                 }
             }
         }
-        for change in held.iter().filter(|change| change.reset) {
+        for change in scratch.held.iter().filter(|change| change.reset) {
             let Ok(per_page) = self.per_page(change.class) else {
                 continue;
             };
@@ -1409,17 +1176,21 @@ impl KvCacheMemory {
             for page in change.pages.iter().flatten() {
                 for offset in &offsets {
                     let index = (page.offset + offset) / per_page.align;
-                    resets.push((change.class, index as usize));
+                    scratch.resets.push((change.class, index as usize));
                 }
                 // The whole block is cleared: every page of it lies inside it.
                 if clears {
                     if self.arena.is_dual() && arena_ro == Some(page.arena) {
-                        cleared_ro.push((page.offset, page.offset + page.bytes));
+                        scratch
+                            .cleared_ro
+                            .push((page.offset, page.offset + page.bytes));
                     } else {
-                        cleared_rw.push((page.offset, page.offset + page.bytes));
+                        scratch
+                            .cleared_rw
+                            .push((page.offset, page.offset + page.bytes));
                     }
                     if trace_places || trace_issues {
-                        cleared_pages.push(*page);
+                        scratch.cleared_pages.push(*page);
                     }
                 }
             }
@@ -1429,8 +1200,9 @@ impl KvCacheMemory {
             // State placements before their clearing fills so `DeviceModel` (`NoUninitRead`)
             // enforces that placed pages in mixed/hybrid arenas are cleared before any forward
             // reads them.
-            if trace_places && !cleared_pages.is_empty() {
-                let places: Vec<platform::trace::Range> = cleared_pages
+            if trace_places && !scratch.cleared_pages.is_empty() {
+                let places: Vec<platform::trace::Range> = scratch
+                    .cleared_pages
                     .iter()
                     .map(|page| self.traced_arena(page))
                     .collect();
@@ -1441,16 +1213,23 @@ impl KvCacheMemory {
 
             // One fill per range of side-by-side placed blocks, using `write_fill_u8` if any
             // cleared range falls in hardware-RO `ImmutableArena`.
-            for (start, end) in byte_runs(cleared_rw) {
-                let range = self.arena.range(start, end - start)?;
-                filled.join(platform::fill_u8(&range, 0, stream)?)?;
+            if !scratch.cleared_rw.is_empty() {
+                byte_runs_into(&mut scratch.cleared_rw, &mut scratch.byte_runs);
+                for &(start, end) in &scratch.byte_runs {
+                    let range = self.arena.range(start, end - start)?;
+                    filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                }
             }
-            for (start, end) in byte_runs(cleared_ro) {
-                let write = self.arena.write_lease_at(start, end - start)?;
-                filled.join(platform::write_fill_u8(&write, 0, stream)?)?;
+            if !scratch.cleared_ro.is_empty() {
+                byte_runs_into(&mut scratch.cleared_ro, &mut scratch.byte_runs);
+                for &(start, end) in &scratch.byte_runs {
+                    let write = self.arena.write_lease_at(start, end - start)?;
+                    filled.join(platform::write_fill_u8(&write, 0, stream)?)?;
+                }
             }
-            if trace_issues && !cleared_pages.is_empty() {
-                let fills: Vec<platform::trace::IssueOp> = cleared_pages
+            if trace_issues && !scratch.cleared_pages.is_empty() {
+                let fills: Vec<platform::trace::IssueOp> = scratch
+                    .cleared_pages
                     .iter()
                     .map(|page| platform::trace::IssueOp {
                         range: self.traced_arena(page),
@@ -1464,27 +1243,31 @@ impl KvCacheMemory {
             }
 
             // One fill per run of consecutive page indices of a class.
-            for (class, first, count) in index_runs(resets) {
-                let per_page = self.per_page(class)?;
-                filled.join(per_page.reset_run(first, count, stream)?)?;
+            if !scratch.resets.is_empty() {
+                index_runs_into(&mut scratch.resets, &mut scratch.index_runs);
+                for &(class, first, count) in &scratch.index_runs {
+                    let per_page = self.per_page(class)?;
+                    filled.join(per_page.reset_run(first, count, stream)?)?;
+                }
             }
-            for (class, first, count) in index_runs(raised) {
-                let per_page = self.per_page(class)?;
-                filled.join(per_page.mark_written(first, count, stream)?)?;
+            if !scratch.raised.is_empty() {
+                index_runs_into(&mut scratch.raised, &mut scratch.index_runs);
+                for &(class, first, count) in &scratch.index_runs {
+                    let per_page = self.per_page(class)?;
+                    filled.join(per_page.mark_written(first, count, stream)?)?;
+                }
             }
         }
-        if trace_issues || track_trial {
-            for change in &held {
+        if trace_issues {
+            for change in &scratch.held {
                 let key = (change.slot, change.class);
                 if self.per_page(change.class).is_ok() {
                     match &change.pages {
                         Some(pages) => {
-                            if trace_issues {
-                                self.pending_reads
-                                    .entry(key)
-                                    .or_default()
-                                    .extend(pages.iter().copied());
-                            }
+                            self.pending_reads
+                                .entry(key)
+                                .or_default()
+                                .extend(pages.iter().copied());
                             if change.writable {
                                 self.writable_blocks
                                     .entry(key)
@@ -1498,9 +1281,7 @@ impl KvCacheMemory {
                             }
                         }
                         None => {
-                            if trace_issues {
-                                self.pending_reads.remove(&key);
-                            }
+                            self.pending_reads.remove(&key);
                             if let Some(blocks) = self.writable_blocks.get_mut(&key) {
                                 blocks.remove(&change.position);
                                 if blocks.is_empty() {
@@ -1509,28 +1290,17 @@ impl KvCacheMemory {
                             }
                         }
                     }
-                } else if track_trial && change.position == 0 {
-                    // Column 0 of an overwritten class holds the slot's live recurrent state
-                    // (e.g. GatedDeltaNet), which `"trial"` mode evacuates to `TrialSpare` before
-                    // freezing the main arena read-only.
-                    match &change.pages {
-                        Some(pages) => {
-                            self.live_state_pages.insert(key, pages.clone());
-                        }
-                        None => {
-                            self.live_state_pages.remove(&key);
-                        }
-                    }
                 }
             }
         }
         // The memory trace states each entry written, naming the unit its block's pages lie in.
         if let Some(stream) = stream
             && platform::trace::wants("entry")
-            && !held.is_empty()
+            && !scratch.held.is_empty()
         {
             let unit_bytes = self.arena.unit_bytes();
-            let entries: Vec<platform::trace::EntryWrite> = held
+            let entries: Vec<platform::trace::EntryWrite> = scratch
+                .held
                 .iter()
                 .map(|change| {
                     let unit = change
@@ -1546,7 +1316,7 @@ impl KvCacheMemory {
                 .collect();
             platform::trace::try_entry_batch(stream.raw(), self.arena.address(0), &entries)?;
         }
-        self.tables.apply(&held, stream)
+        self.tables.apply(&scratch.held, stream)
     }
 
     /// Resets the arena on `stream`: every byte of the region's units it holds to zero (via
@@ -1578,10 +1348,51 @@ impl KvCacheMemory {
         Ok(())
     }
 
-    /// Copies each page of `moves` to its new place, `(from, to)` across the arena's sub-region(s),
-    /// with the per-page state of every page in an appended class's block, on `stream`.
-    pub(crate) fn move_pages(
+    /// Pushes matching appended-class per-page `written`/`scales` copies for an intra-arena block
+    /// move (`from_off -> to_off`, `bytes`) onto `batch`.
+    fn push_matching_per_page_sm_move(
         &self,
+        batch: &mut SmCopyBatch,
+        from_off: u64,
+        to_off: u64,
+        bytes: u64,
+    ) -> Result<()> {
+        for per_page in &self.per_page {
+            let Some((_, appended)) = self
+                .config
+                .layout
+                .appended()
+                .find(|(class, _)| *class == per_page.class)
+            else {
+                continue;
+            };
+            if appended.block_bytes() != bytes
+                || !from_off.is_multiple_of(appended.align)
+                || !to_off.is_multiple_of(appended.align)
+            {
+                continue;
+            }
+            if appended.bytes == appended.align && appended.layers > 0 {
+                let source = from_off / appended.align;
+                let target = to_off / appended.align;
+                per_page.push_sm_move_range(batch, target, source, u64::from(appended.layers))?;
+            } else {
+                for layer in 0..appended.layers {
+                    let offset = appended.layer_offset(layer);
+                    let source = (from_off + offset) / appended.align;
+                    let target = (to_off + offset) / appended.align;
+                    per_page.push_sm_move(batch, target, source)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies each page of `moves` to its new place, `(from, to)` across the arena's sub-region(s),
+    /// with the per-page state of every page in an appended class's block, on `stream` (using the
+    /// shared batched SM copy kernel in protected mode, never `cuMemcpyBatchAsync_v2`).
+    pub(crate) fn move_pages(
+        &mut self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
     ) -> Result<Option<Pending<()>>> {
@@ -1615,6 +1426,25 @@ impl KvCacheMemory {
             )?;
             platform::trace::try_issue(stream.raw(), self.traced_arena(to), (true, true), true, 0)?;
         }
+
+        if self.publisher.copier_mut().is_some() {
+            let mut batch = SmCopyBatch::new();
+            for &(from_off, to_off, bytes, dst_is_ro) in &translated {
+                let src = self.arena.range(from_off, bytes)?;
+                if dst_is_ro {
+                    batch.push_write(self.arena.write_lease_at(to_off, bytes)?, src)?;
+                } else {
+                    batch.push(self.arena.range(to_off, bytes)?, src)?;
+                }
+                self.push_matching_per_page_sm_move(&mut batch, from_off, to_off, bytes)?;
+            }
+            if let Some(copier) = self.publisher.copier_mut() {
+                return Ok(Some(
+                    copier.submit(&batch, stream)?.behind()?.into_pending(()),
+                ));
+            }
+        }
+
         let mut batch = CopyBatch::new();
         for &(from_off, to_off, bytes, dst_is_ro) in &translated {
             let src = self.arena.range(from_off, bytes)?;
@@ -1640,11 +1470,22 @@ impl KvCacheMemory {
                 {
                     continue;
                 }
-                for layer in 0..appended.layers {
-                    let offset = appended.layer_offset(layer);
-                    let source = (from_off + offset) / appended.align;
-                    let target = (to_off + offset) / appended.align;
-                    per_page.push_move(&mut batch, target, source)?;
+                if appended.bytes == appended.align && appended.layers > 0 {
+                    let source = from_off / appended.align;
+                    let target = to_off / appended.align;
+                    per_page.push_move_range(
+                        &mut batch,
+                        target,
+                        source,
+                        u64::from(appended.layers),
+                    )?;
+                } else {
+                    for layer in 0..appended.layers {
+                        let offset = appended.layer_offset(layer);
+                        let source = (from_off + offset) / appended.align;
+                        let target = (to_off + offset) / appended.align;
+                        per_page.push_move_range(&mut batch, target, source, 1)?;
+                    }
                 }
             }
         }
@@ -1655,7 +1496,7 @@ impl KvCacheMemory {
     /// in `ImmutableArena` or `MutableArena`) and the live pages of the request that continues
     /// from it (in `MutableArena` / main arena), field by field.
     pub(crate) fn copy_states(
-        &self,
+        &mut self,
         restores: &[(Vec<Page>, Vec<Page>)],
         stream: Option<&Stream>,
     ) -> Result<()> {
@@ -1706,6 +1547,24 @@ impl KvCacheMemory {
                 false,
                 0,
             )?;
+        }
+        if self.publisher.copier_mut().is_some() {
+            let mut batch = SmCopyBatch::new();
+            for (source, _, src_off, dst_off, dst_is_ro) in pairs {
+                let src = self.arena.range(src_off, source.bytes)?;
+                if dst_is_ro {
+                    batch.push_write(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
+                } else {
+                    batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
+                }
+            }
+            if let Some(copier) = self.publisher.copier_mut() {
+                drop(copier.submit(&batch, stream)?);
+                return Ok(());
+            }
+            return Err(Error::State(
+                "publisher SmCopier missing during copy_states",
+            ));
         }
         let mut batch = CopyBatch::new();
         for (source, _, src_off, dst_off, dst_is_ro) in pairs {
@@ -1978,10 +1837,11 @@ impl KvCacheMemory {
         self.arena.prepare_restore_subregion(subregion, to)
     }
 
-    /// Records the segments `[0, held)` of `region` as held once a [`SplitRestore`] ran.
-    pub(crate) fn commit_wake(&mut self, region: u8, held: u32) {
+    /// Records the segments restored by [`SplitRestore`] into [`DualPool`] (or single-arena
+    /// `released_from`).
+    pub(crate) fn commit_wake(&mut self, region: u8, held: u32, parked: Option<bool>) {
         if let Some(subregion) = self.arena_subregion(region) {
-            self.arena.commit_restore_subregion(subregion, held);
+            self.arena.commit_restore_subregion(subregion, held, parked);
         }
     }
 
@@ -2208,34 +2068,29 @@ pub fn meta_arena(
         step,
         queue_depth: DEFAULT_QUEUE_DEPTH,
         write_protection: WriteProtection::Off,
-        mutable_fraction: DEFAULT_MUTABLE_FRACTION,
     })
 }
 
-/// The byte ranges `[start, end)` of `pages`, side-by-side and overlapping ranges joined, in
-/// order: each range one fill.
-fn byte_runs(mut pages: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+/// Coalesces `[start, end)` byte ranges in `pages` into sorted, non-overlapping runs inside
+/// `runs` (reusing `runs`'s allocation).
+fn byte_runs_into(pages: &mut [(u64, u64)], runs: &mut Vec<(u64, u64)>) {
     pages.sort_unstable();
-
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in pages {
+    runs.clear();
+    for &(start, end) in pages.iter() {
         match runs.last_mut() {
             Some((_, last)) if start <= *last => *last = (*last).max(end),
             _ => runs.push((start, end)),
         }
     }
-    runs
 }
 
-/// The runs of consecutive page indices among `resets`, `(class, index)` pairs in any order with
-/// repeats: each `(class, first, count)` names the indices `first..first + count` of the class,
-/// every index of `resets` lies in exactly one run, and the runs are ordered by class and index.
-fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
+/// Coalesces `(class, index)` pairs in `resets` into deduplicated consecutive runs
+/// `(class, first, count)` inside `runs` (reusing `runs`'s allocation).
+fn index_runs_into(resets: &mut Vec<(u8, usize)>, runs: &mut Vec<(u8, usize, usize)>) {
     resets.sort_unstable();
     resets.dedup();
-
-    let mut runs: Vec<(u8, usize, usize)> = Vec::new();
-    for (class, index) in resets {
+    runs.clear();
+    for &(class, index) in resets.iter() {
         match runs.last_mut() {
             Some((held, first, count)) if *held == class && *first + *count == index => {
                 *count += 1;
@@ -2243,7 +2098,6 @@ fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
             _ => runs.push((class, index, 1)),
         }
     }
-    runs
 }
 
 /// The per-page state of `layout`'s appended classes over the region's `bytes`: Storage
@@ -2493,8 +2347,7 @@ mod tests {
             workspace_bytes: 1 << 20,
             step: StepCounts::default(),
             queue_depth: 2,
-            write_protection: proto::config::WriteProtection::Trial,
-            mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
+            write_protection: proto::config::WriteProtection::Always,
         };
         let mut cache = KvCacheMemory::open(
             config,
@@ -2503,6 +2356,13 @@ mod tests {
             &stream,
         )
         .unwrap();
+        cache
+            .set_regions(super::CacheRegions {
+                arena: 0,
+                arena_ro: Some(1),
+                host: vec![None],
+            })
+            .unwrap();
 
         assert_eq!(cache.tables().ring_depth(), 3);
         assert_eq!(cache.tables().mapped_bytes(), 3 * g);
@@ -2521,9 +2381,11 @@ mod tests {
         let w_op = ops::operand(&written).unwrap();
         let w_lease = w_op.lease().unwrap();
 
-        // Mark pages 0..8 written, then apply a placement at page 1 (2 layers -> pages 1 and 2).
-        drop(cache.mark_pages_written(0, 0, 8, &stream).unwrap());
         let appended = layout.appended().next().unwrap().1;
+        let base_idx = (cache.arena.mut_va_start() / appended.align) as usize;
+        // Mark mutable pages base_idx..base_idx+8 written, then apply a placement at page 1 (2
+        // layers -> pages base_idx+1 and base_idx+2).
+        drop(cache.mark_pages_written(0, base_idx, 8, &stream).unwrap());
         let block = |first: u64| Page {
             arena: 0,
             offset: first * appended.align,
@@ -2542,7 +2404,12 @@ mod tests {
         stream.synchronize().unwrap();
 
         let mut flags = [0_u8; 8];
-        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
+        platform::copy_to_host(
+            &mut flags,
+            &w_lease.slice(base_idx as u64, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
         assert_eq!(flags, [1, 0, 0, 1, 1, 1, 1, 1]);
 
         // Move block from page 4 (flags [1, 1]) to page 1 (flags [0, 0]): metadata follows move.
@@ -2552,7 +2419,12 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
+        platform::copy_to_host(
+            &mut flags,
+            &w_lease.slice(base_idx as u64, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
         assert_eq!(flags, [1, 1, 1, 1, 1, 1, 1, 1]);
 
         // Rotate TableRing with a Behind read lease and reset_arena.
@@ -2561,17 +2433,22 @@ mod tests {
         assert_eq!(next, 1);
         cache.reset_arena(&stream).unwrap();
         stream.synchronize().unwrap();
-        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
+        platform::copy_to_host(
+            &mut flags,
+            &w_lease.slice(base_idx as u64, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
         assert_eq!(flags, [0_u8; 8]);
     }
 
     /// Dual-arena (`write_protection = "always"`) partitions one contiguous `VA_ARENA_BASE` into
-    /// `[ImmutableArena | GuardHole | MutableArena]`, translating `arena_ro` to `[0, region)` and
+    /// `[ImmutableArena | GuardPage | MutableArena]`, translating `arena_ro` to `[0, region)` and
     /// `arena_rw` to `[region + guard, 2*region + guard)` across both appended KV and overwritten
     /// gated-delta classes while enforcing the uncommitted-trial publication barrier.
     #[test]
     fn dual_arena_meta_layout_translates_ro_and_rw_and_enforces_trial_publish_barrier() {
-        use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
+        use proto::config::WriteProtection;
 
         let kv_field = |name: &str| StateField {
             name: name.to_owned(),
@@ -2608,7 +2485,6 @@ mod tests {
             step: StepCounts { pages: 4 },
             queue_depth: 2,
             write_protection: WriteProtection::Always,
-            mutable_fraction: DEFAULT_MUTABLE_FRACTION,
         };
         let mut cache = KvCacheMemory::meta(config).unwrap();
         cache
@@ -2691,149 +2567,6 @@ mod tests {
         assert_eq!(res.published, 1);
     }
 
-    /// `"trial"` mode evacuates ONLY active writable tail blocks and live column-0 overwritten
-    /// states to `TrialSpare` on `begin_trial`, leaves committed blocks and checkpoints untouched,
-    /// and O(1)-remaps `PageTables` back to original offsets on `rollback_trial` and `commit_trial`.
-    #[test]
-    fn trial_mode_meta_evacuates_active_tail_and_live_state_and_restores_on_rollback() {
-        use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
-
-        let kv_field = |name: &str| StateField {
-            name: name.to_owned(),
-            dtype: DType::BF16,
-            dims: vec![2, 256],
-        };
-        let kv = ContextLayout::appended_planes(
-            "kv",
-            (0, 0),
-            1,
-            vec![kv_field("keys"), kv_field("values")],
-        );
-        let delta = ContextLayout::overwritten(
-            "gdn",
-            0,
-            vec![vec![StateField {
-                name: "recurrent".to_owned(),
-                dtype: DType::F32,
-                dims: vec![2, 128],
-            }]],
-        );
-        let layout =
-            std::sync::Arc::new(super::CacheLayout::new(&[kv, delta], 64, DType::BF16).unwrap());
-        let unit = super::layout::MAX_ALIGN;
-        let units = 4;
-        let mut cache = KvCacheMemory::meta(super::KvCacheConfig {
-            layout: std::sync::Arc::clone(&layout),
-            units,
-            unit_bytes: unit,
-            slots: 2,
-            width: 4,
-            segments: None,
-            workspace_bytes: 1 << 20,
-            step: StepCounts { pages: 4 },
-            queue_depth: 2,
-            write_protection: WriteProtection::Trial,
-            mutable_fraction: DEFAULT_MUTABLE_FRACTION,
-        })
-        .unwrap();
-        cache
-            .set_regions(super::CacheRegions {
-                arena: 0,
-                arena_ro: None,
-                host: vec![None, None],
-            })
-            .unwrap();
-
-        let app = layout.appended().next().unwrap().1;
-        let ovw = layout.overwritten().next().unwrap().1;
-        let committed_kv = Page {
-            arena: 0,
-            offset: 0,
-            bytes: app.block_bytes(),
-        };
-        let tail_kv = Page {
-            arena: 0,
-            offset: app.align,
-            bytes: app.block_bytes(),
-        };
-        let live_state = Page {
-            arena: 0,
-            offset: 2 * app.align,
-            bytes: ovw.bytes,
-        };
-        let ckpt_state = Page {
-            arena: 0,
-            offset: 3 * app.align,
-            bytes: ovw.bytes,
-        };
-        cache
-            .apply(
-                &[
-                    Change {
-                        slot: 1,
-                        class: 0,
-                        position: 0,
-                        pages: Some(vec![committed_kv]),
-                        reset: false,
-                        imported: false,
-                        writable: false,
-                    },
-                    Change {
-                        slot: 1,
-                        class: 0,
-                        position: 1,
-                        pages: Some(vec![tail_kv]),
-                        reset: true,
-                        imported: false,
-                        writable: true,
-                    },
-                    Change {
-                        slot: 1,
-                        class: 1,
-                        position: 0,
-                        pages: Some(vec![live_state]),
-                        reset: false,
-                        imported: false,
-                        writable: true,
-                    },
-                    Change {
-                        slot: 1,
-                        class: 1,
-                        position: 1,
-                        pages: Some(vec![ckpt_state]),
-                        reset: false,
-                        imported: false,
-                        writable: false,
-                    },
-                ],
-                None,
-            )
-            .unwrap();
-
-        let orig_tail_idx = cache.tables().host_pages(0)[1];
-        let orig_live_idx = cache.tables().live(1, 0).unwrap().unwrap();
-        let orig_ckpt_idx = cache.tables().host_state()[1];
-
-        cache.begin_trial(11, None).unwrap();
-        // Committed KV block & checkpoint stay in main arena; tail KV & live state moved to Spare.
-        assert_eq!(cache.tables().host_pages(0)[0], 0);
-        assert!(cache.tables().host_pages(0)[1] > orig_tail_idx);
-        assert!(cache.tables().live(1, 0).unwrap().unwrap() > orig_live_idx);
-        assert_eq!(cache.tables().host_state()[1], orig_ckpt_idx);
-
-        // Rollback restores original PageTables indices in O(1).
-        cache.rollback_trial(11, None).unwrap();
-        assert_eq!(cache.tables().host_pages(0)[1], orig_tail_idx);
-        assert_eq!(cache.tables().live(1, 0).unwrap().unwrap(), orig_live_idx);
-
-        // Commit path also restores original indices cleanly.
-        cache.begin_trial(12, None).unwrap();
-        assert!(cache.tables().host_pages(0)[1] > orig_tail_idx);
-        cache.commit_trial(12, None).unwrap();
-        assert_eq!(cache.tables().host_pages(0)[1], orig_tail_idx);
-        assert_eq!(cache.tables().live(1, 0).unwrap().unwrap(), orig_live_idx);
-    }
-
     /// Hybrid full-attention + gated-delta layout used by the Layer 3 GPU tests.
     fn hybrid_gpu_layout() -> std::sync::Arc<super::CacheLayout> {
         let kv_field = |name: &str| StateField {
@@ -2887,53 +2620,8 @@ mod tests {
             .unwrap();
     }
 
-    fn read_trial_spare_bytes(
-        cache: &KvCacheMemory,
-        unified_offset: u64,
-        len: usize,
-        stream: &platform::Stream,
-    ) -> Vec<u8> {
-        let mut out = vec![0_u8; len];
-        let spare = cache
-            .trial_evacuation
-            .as_ref()
-            .expect("trial evacuation active")
-            .spare
-            .as_ref()
-            .expect("trial spare mapped");
-        let lease = cache
-            .arena
-            .trial_spare_range(spare, unified_offset, len as u64)
-            .unwrap();
-        platform::copy_to_host(&mut out, &lease, stream).unwrap();
-        out
-    }
-
-    fn write_trial_spare_bytes(
-        cache: &KvCacheMemory,
-        unified_offset: u64,
-        bytes: &[u8],
-        stream: &platform::Stream,
-    ) {
-        let spare = cache
-            .trial_evacuation
-            .as_ref()
-            .expect("trial evacuation active")
-            .spare
-            .as_ref()
-            .expect("trial spare mapped");
-        let lease = cache
-            .arena
-            .trial_spare_range(spare, unified_offset, bytes.len() as u64)
-            .unwrap();
-        platform::copy_from_host(&lease, bytes, stream)
-            .unwrap()
-            .wait()
-            .unwrap();
-    }
-
     /// End-to-end GB200 GPU test of `write_protection = "always"`:
-    /// - Contiguous `[ImmutableArena | GuardHole | MutableArena]` conserving exact physical HBM;
+    /// - Contiguous `[ImmutableArena | GuardPage | MutableArena]` conserving exact physical HBM;
     /// - `Publisher` locked to `SmCopier` (pdl=false, `E_ready`/`E_published`, WAW overlap drain,
     ///   uncommitted-trial publish barrier, `PerPage` metadata move);
     /// - Soft-fault checkpoint restore via `copy_states` (`ImmutableArena` -> `MutableArena`);
@@ -2964,7 +2652,6 @@ mod tests {
             step: StepCounts { pages: 4 },
             queue_depth: 2,
             write_protection: WriteProtection::Always,
-            mutable_fraction: 0.25,
         };
         let storage = crate::memory::exclusive::LocalStorage;
         let mut cache = KvCacheMemory::open(config, (device, &[], 1), &storage, &stream).unwrap();
@@ -3124,8 +2811,9 @@ mod tests {
         assert_eq!(cache.dual_held_segments(), Some((6, 1)));
         rel.run(&storage).unwrap();
         let wake = cache.prepare_wake(0, Some(2)).unwrap().unwrap();
+        let parked = wake.parked();
         wake.run(&storage, &stream).unwrap();
-        cache.commit_wake(0, wake.count());
+        cache.commit_wake(0, wake.count(), parked);
         assert_eq!(cache.dual_held_segments(), Some((6, 2)));
         assert!(
             read_arena_bytes(&cache, mut_base + granularity, 4096, &stream)
@@ -3137,16 +2825,15 @@ mod tests {
     /// Hardware write-protection fault proofs (subprocess-isolated so CUDA context poisoning never
     /// affects sibling tests):
     /// 1. Stray GPU store to `ImmutableArena` kernel VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700);
-    /// 2. Stray GPU store to `GuardHole` VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700);
-    /// 3. Stray GPU store to frozen main `Arena` during `"trial"` mode -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
+    /// 2. Stray GPU store to `GuardPage` VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
     #[test]
     #[ignore = "requires a CUDA device"]
-    fn dual_arena_immutable_and_guard_hole_fault_on_stray_kernel_write_on_gpu() {
-        use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
+    fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
+        use proto::config::WriteProtection;
         use std::ffi::c_void;
 
         const ENV: &str = "HLSE_DUAL_ARENA_FAULT_MODE";
-        const TEST_NAME: &str = "memory::pool::tests::dual_arena_immutable_and_guard_hole_fault_on_stray_kernel_write_on_gpu";
+        const TEST_NAME: &str = "memory::pool::tests::dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu";
         const WRITE_PTX: &str = "\
 .version 7.0
 .target sm_80
@@ -3170,12 +2857,7 @@ mod tests {
             let stream = platform::Stream::new(device).unwrap();
             let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
             let layout = hybrid_gpu_layout();
-            let wp = match mode.as_str() {
-                "immutable" | "guard_hole" => WriteProtection::Always,
-                "trial_frozen_main" => WriteProtection::Trial,
-                other => panic!("unknown fault mode {other}"),
-            };
-            let mut cache = KvCacheMemory::open(
+            let cache = KvCacheMemory::open(
                 super::KvCacheConfig {
                     layout,
                     units: 4,
@@ -3186,22 +2868,17 @@ mod tests {
                     workspace_bytes: 1 << 20,
                     step: StepCounts { pages: 4 },
                     queue_depth: 2,
-                    write_protection: wp,
-                    mutable_fraction: DEFAULT_MUTABLE_FRACTION,
+                    write_protection: WriteProtection::Always,
                 },
                 (device, &[], 1),
                 &crate::memory::exclusive::LocalStorage,
                 &stream,
             )
             .unwrap();
-            if wp == WriteProtection::Trial {
-                cache.begin_trial(1, Some(&stream)).unwrap();
-            }
             let target_addr = match mode.as_str() {
                 "immutable" => cache.arena.address(0),
-                "guard_hole" => cache.arena.address(4 * granularity),
-                "trial_frozen_main" => cache.arena.address(0),
-                _ => unreachable!(),
+                "guard_page" => cache.arena.address(4 * granularity),
+                other => panic!("unknown fault mode {other}"),
             };
             let handle = platform::Device::new(device).unwrap();
             let lib = platform::Library::load(&handle, WRITE_PTX.as_bytes()).unwrap();
@@ -3230,7 +2907,7 @@ mod tests {
         }
 
         let exe = std::env::current_exe().expect("current test binary");
-        for mode in ["immutable", "guard_hole", "trial_frozen_main"] {
+        for mode in ["immutable", "guard_page"] {
             let output = std::process::Command::new(&exe)
                 .arg("--exact")
                 .arg(TEST_NAME)
@@ -3248,247 +2925,12 @@ mod tests {
         }
     }
 
-    /// End-to-end GB200 GPU test of `write_protection = "trial"`:
-    /// steady-state single RW arena (0 dual split, 0 steady-state spare HBM), active tail + live
-    /// gated-delta evacuation into lazy-mapped `TrialSpare` via `SmCopier`, hardware RO freeze of
-    /// main arena, bit-exact preservation on `rollback_trial` despite corruption in `TrialSpare`,
-    /// and bit-exact write-back on `commit_trial`.
-    #[test]
-    #[ignore = "requires a CUDA device"]
-    fn trial_mode_evacuates_freezes_main_ro_and_preserves_state_on_rollback_and_commit_on_gpu() {
-        use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
-
-        let device = platform::DeviceId(0);
-        let stream = platform::Stream::new(device).unwrap();
-        let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
-        let layout = hybrid_gpu_layout();
-
-        let mut cache = KvCacheMemory::open(
-            super::KvCacheConfig {
-                layout: std::sync::Arc::clone(&layout),
-                units: 4,
-                unit_bytes: granularity,
-                slots: 2,
-                width: 4,
-                segments: None,
-                workspace_bytes: 1 << 20,
-                step: StepCounts { pages: 4 },
-                queue_depth: 2,
-                write_protection: WriteProtection::Trial,
-                mutable_fraction: DEFAULT_MUTABLE_FRACTION,
-            },
-            (device, &[], 1),
-            &crate::memory::exclusive::LocalStorage,
-            &stream,
-        )
-        .unwrap();
-        cache
-            .set_regions(super::CacheRegions {
-                arena: 0,
-                arena_ro: None,
-                host: vec![None, None],
-            })
-            .unwrap();
-
-        assert!(cache.is_table_dual_protected());
-        assert_eq!(cache.dual_held_segments(), None);
-        assert_eq!(cache.guard_bytes(), 0);
-
-        let app = layout.appended().next().unwrap().1;
-        let ovw = layout.overwritten().next().unwrap().1;
-        let gdn_align = layout.fields[0].align;
-        let committed_kv = Page {
-            arena: 0,
-            offset: 0,
-            bytes: app.block_bytes(),
-        };
-        let tail_kv = Page {
-            arena: 0,
-            offset: 2 * app.align,
-            bytes: app.block_bytes(),
-        };
-        let live_state = Page {
-            arena: 0,
-            offset: granularity,
-            bytes: ovw.bytes,
-        };
-        let ckpt_state = Page {
-            arena: 0,
-            offset: granularity + ovw.bytes.next_multiple_of(gdn_align),
-            bytes: ovw.bytes,
-        };
-        cache
-            .apply(
-                &[
-                    Change {
-                        slot: 1,
-                        class: 0,
-                        position: 0,
-                        pages: Some(vec![committed_kv]),
-                        reset: false,
-                        imported: false,
-                        writable: false,
-                    },
-                    Change {
-                        slot: 1,
-                        class: 0,
-                        position: 1,
-                        pages: Some(vec![tail_kv]),
-                        reset: true,
-                        imported: false,
-                        writable: true,
-                    },
-                    Change {
-                        slot: 1,
-                        class: 1,
-                        position: 0,
-                        pages: Some(vec![live_state]),
-                        reset: false,
-                        imported: false,
-                        writable: true,
-                    },
-                    Change {
-                        slot: 1,
-                        class: 1,
-                        position: 1,
-                        pages: Some(vec![ckpt_state]),
-                        reset: false,
-                        imported: false,
-                        writable: false,
-                    },
-                ],
-                Some(&stream),
-            )
-            .unwrap();
-        stream.synchronize().unwrap();
-
-        let p_committed = vec![0x11u8; committed_kv.bytes as usize];
-        let p_tail = vec![0x22u8; tail_kv.bytes as usize];
-        let p_live = vec![0x33u8; live_state.bytes as usize];
-        let p_ckpt = vec![0x44u8; ckpt_state.bytes as usize];
-        write_arena_bytes(&cache, committed_kv.offset, &p_committed, &stream);
-        write_arena_bytes(&cache, tail_kv.offset, &p_tail, &stream);
-        write_arena_bytes(&cache, live_state.offset, &p_live, &stream);
-        write_arena_bytes(&cache, ckpt_state.offset, &p_ckpt, &stream);
-
-        let orig_tail_idx = cache.tables().host_pages(0)[1];
-        let orig_live_idx = cache.tables().live(1, 0).unwrap().unwrap();
-        let orig_live_off = u64::from(orig_live_idx) * gdn_align;
-
-        // Enter trial 1: tail_kv + live_state evacuate to TrialSpare; main arena freezes RO.
-        cache.begin_trial(1, Some(&stream)).unwrap();
-        let spare_tail_off = u64::from(cache.tables().host_pages(0)[1]) * app.align;
-        let spare_live_off = u64::from(cache.tables().live(1, 0).unwrap().unwrap()) * gdn_align;
-        assert_eq!(cache.tables().host_pages(0)[0], 0);
-        assert!(spare_tail_off > tail_kv.offset);
-        assert!(spare_live_off > orig_live_off);
-        assert_eq!(
-            read_trial_spare_bytes(&cache, spare_tail_off, tail_kv.bytes as usize, &stream),
-            p_tail
-        );
-        assert_eq!(
-            read_trial_spare_bytes(&cache, spare_live_off, live_state.bytes as usize, &stream),
-            p_live
-        );
-
-        // Corrupt evacuated copies in TrialSpare (simulating bad trial kernel), then rollback.
-        write_trial_spare_bytes(
-            &cache,
-            spare_tail_off,
-            &vec![0xEEu8; tail_kv.bytes as usize],
-            &stream,
-        );
-        write_trial_spare_bytes(
-            &cache,
-            spare_live_off,
-            &vec![0xDDu8; live_state.bytes as usize],
-            &stream,
-        );
-        cache.rollback_trial(1, Some(&stream)).unwrap();
-        assert_eq!(cache.tables().host_pages(0)[1], orig_tail_idx);
-        assert_eq!(cache.tables().live(1, 0).unwrap().unwrap(), orig_live_idx);
-        assert_eq!(
-            read_arena_bytes(
-                &cache,
-                committed_kv.offset,
-                committed_kv.bytes as usize,
-                &stream
-            ),
-            p_committed
-        );
-        assert_eq!(
-            read_arena_bytes(&cache, tail_kv.offset, tail_kv.bytes as usize, &stream),
-            p_tail
-        );
-        assert_eq!(
-            read_arena_bytes(
-                &cache,
-                live_state.offset,
-                live_state.bytes as usize,
-                &stream
-            ),
-            p_live
-        );
-        assert_eq!(
-            read_arena_bytes(
-                &cache,
-                ckpt_state.offset,
-                ckpt_state.bytes as usize,
-                &stream
-            ),
-            p_ckpt
-        );
-
-        // Enter trial 2: write valid updates in TrialSpare, then commit -> copied back to main.
-        cache.begin_trial(2, Some(&stream)).unwrap();
-        let spare_tail_off = u64::from(cache.tables().host_pages(0)[1]) * app.align;
-        let spare_live_off = u64::from(cache.tables().live(1, 0).unwrap().unwrap()) * gdn_align;
-        let p_tail_v2 = vec![0x66u8; tail_kv.bytes as usize];
-        let p_live_v2 = vec![0x77u8; live_state.bytes as usize];
-        write_trial_spare_bytes(&cache, spare_tail_off, &p_tail_v2, &stream);
-        write_trial_spare_bytes(&cache, spare_live_off, &p_live_v2, &stream);
-        cache.commit_trial(2, Some(&stream)).unwrap();
-
-        assert_eq!(cache.tables().host_pages(0)[1], orig_tail_idx);
-        assert_eq!(
-            read_arena_bytes(&cache, tail_kv.offset, tail_kv.bytes as usize, &stream),
-            p_tail_v2
-        );
-        assert_eq!(
-            read_arena_bytes(
-                &cache,
-                live_state.offset,
-                live_state.bytes as usize,
-                &stream
-            ),
-            p_live_v2
-        );
-        assert_eq!(
-            read_arena_bytes(
-                &cache,
-                committed_kv.offset,
-                committed_kv.bytes as usize,
-                &stream
-            ),
-            p_committed
-        );
-        assert_eq!(
-            read_arena_bytes(
-                &cache,
-                ckpt_state.offset,
-                ckpt_state.bytes as usize,
-                &stream
-            ),
-            p_ckpt
-        );
-    }
-
     /// `write_protection = "off"` disables both KV dual-arena mapping and hardware-RO `TableRing`
     /// while keeping normal `apply`, `move_pages`, `copy_states`, and `reset_arena` working.
     #[test]
     #[ignore = "requires a CUDA device"]
     fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
-        use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
+        use proto::config::WriteProtection;
 
         let device = platform::DeviceId(0);
         let stream = platform::Stream::new(device).unwrap();
@@ -3507,7 +2949,6 @@ mod tests {
                 step: StepCounts { pages: 4 },
                 queue_depth: 2,
                 write_protection: WriteProtection::Off,
-                mutable_fraction: DEFAULT_MUTABLE_FRACTION,
             },
             (device, &[], 1),
             &crate::memory::exclusive::LocalStorage,

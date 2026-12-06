@@ -37,13 +37,12 @@ pub use media::{
 pub use serving::{
     ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_HOST_RATIO, DEFAULT_LEASE, DEFAULT_LOAD_FORMAT, DEFAULT_MAX_MIGRATIONS,
-    DEFAULT_MUTABLE_FRACTION, DEFAULT_PREFETCH_TIMEOUT_BASE,
-    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, DEFAULT_REPLAY_BATCHES, DEFAULT_SPAN_WINDOW,
-    DraftSampleMethod, KvCacheConfig, KvEventsConfig, LoadConfig, LoggingConfig, MigrationConfig,
-    ProfilingConfig, REQUEST_BODY_BYTES, REQUEST_HEAD_BYTES, REQUEST_ID_BYTES, RETRY_AFTER,
-    RejectionSampleMethod, STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE, ServerConfig, SpeculativeConfig,
-    VIDEO_JOBS, VideoJobs, WriteProtection, chunked_body_bytes, dialable, request_buffer_bytes,
-    switched_off, video_body_bytes,
+    DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, DEFAULT_REPLAY_BATCHES,
+    DEFAULT_SPAN_WINDOW, DraftSampleMethod, KvCacheConfig, KvEventsConfig, LoadConfig,
+    LoggingConfig, MigrationConfig, ProfilingConfig, REQUEST_BODY_BYTES, REQUEST_HEAD_BYTES,
+    REQUEST_ID_BYTES, RETRY_AFTER, RejectionSampleMethod, STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE,
+    ServerConfig, SpeculativeConfig, VIDEO_JOBS, VideoJobs, WriteProtection, chunked_body_bytes,
+    dialable, request_buffer_bytes, switched_off, video_body_bytes,
 };
 pub use values::positive;
 pub use worker_group::{

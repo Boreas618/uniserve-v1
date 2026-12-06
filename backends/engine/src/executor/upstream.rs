@@ -40,6 +40,7 @@ enum ReplyKind {
     LoweredLimits,
     WeightsUpdated,
     ServingOrder,
+    DualPool,
     Rank,
 }
 
@@ -54,6 +55,10 @@ impl ReplyKind {
             DataOperation::Places { .. } => Self::Places,
             DataOperation::FittingSegments { .. } => Self::Reach,
             DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
+            DataOperation::DualPoolUnits { .. }
+            | DataOperation::PremapDualBuffers { .. }
+            | DataOperation::MapFreeSegments { .. }
+            | DataOperation::MigrateDualSegments { .. } => Self::DualPool,
             DataOperation::LoweredLimits { .. } => Self::LoweredLimits,
             DataOperation::SetFractions { .. }
             | DataOperation::SuspendGraphs
@@ -106,6 +111,9 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::ServingOrder => service::msgpack::decode(bytes)
                 .map(OperatedReply::ServingOrder)
+                .map_err(decode_err),
+            Self::DualPool => service::msgpack::decode(bytes)
+                .map(OperatedReply::DualPool)
                 .map_err(decode_err),
             Self::Rank => service::msgpack::decode(bytes)
                 .map(OperatedReply::Rank)

@@ -379,10 +379,11 @@ impl WeightBinding {
                         };
                         if let Some(restore) = restore {
                             let held = restore.count();
+                            let parked = restore.parked();
                             platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
                             let table = {
                                 let mut cache = lock(&cache);
-                                cache.commit_wake(region, held);
+                                cache.commit_wake(region, held, parked);
                                 publish(gauge.as_deref(), &cache);
                                 crate::profiling::storage_remapped();
                                 segment_table(&cache, region)
@@ -483,7 +484,7 @@ impl WeightBinding {
                                     .segment_table(region)
                                     .map_or(0, |(table, _)| table.held);
                                 if held > current {
-                                    cache.commit_wake(region, held);
+                                    cache.commit_wake(region, held, None);
                                 }
                                 publish(gauge.as_deref(), &cache);
                                 crate::profiling::storage_remapped();
@@ -992,6 +993,345 @@ impl WeightBinding {
         }
         Ok(())
     }
+
+    /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across every
+    /// rank of `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
+    pub(crate) fn dual_pool_units(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DualPoolUnits {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.dual_pool_units_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn dual_pool_units_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let mut expected: Option<(u32, u32, u32, u32)> = None;
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let cache = lock(cache);
+            if cache.arena_subregion(region).is_none() {
+                continue;
+            }
+            let Some(pool) = cache.dual_pool_units() else {
+                continue;
+            };
+            if let Some(prev) = expected
+                && prev != pool
+            {
+                return Err(Error::Invariant(format!(
+                    "ranks of dual-arena region {region} disagree on pool units: {prev:?} vs {pool:?}"
+                )));
+            }
+            expected = Some(pool);
+        }
+        Ok(expected)
+    }
+
+    /// Cold-start working-buffer pre-mapping for any parked free-pool handles across every rank of
+    /// `groups` (here and on peers).
+    pub(crate) fn premap_dual_buffers(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::PremapDualBuffers {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.premap_dual_buffers_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn premap_dual_buffers_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let (changed, pool) = {
+                let mut guard = lock(cache);
+                if guard.arena_subregion(region).is_none() {
+                    return Ok(None);
+                }
+                let before = guard.dual_pool_units();
+                if before.is_none_or(|(_, _, free, _)| free == 0) {
+                    return Ok(before);
+                }
+                platform::reclaim::relaxed(|| guard.premap_initial_buffers())?;
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                (true, guard.dual_pool_units())
+            };
+            if changed {
+                place_units(client, cache)?;
+            }
+            Ok(pool)
+        })
+    }
+
+    /// Maps `count` physical segments from the dual-arena free pool into `region`'s subregion
+    /// across every rank of `groups` (here and on peers) in one batched VMM call per rank,
+    /// returning the resulting `(ro_units, rw_units, free_units, seg_units)`.
+    pub(crate) fn map_free_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::MapFreeSegments {
+            groups: groups.to_vec(),
+            region,
+            count,
+        })?;
+        let here = self.map_free_segments_here(groups, region, count);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn map_free_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let pool = {
+                let mut guard = lock(cache);
+                let Some(subregion) = guard.arena_subregion(region) else {
+                    return Ok(None);
+                };
+                if guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                platform::reclaim::relaxed(|| guard.map_free(subregion, count))?;
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                guard.dual_pool_units()
+            };
+            place_units(client, cache)?;
+            Ok(pool)
+        })
+    }
+
+    /// Migrates `count` physical segments across the dual-arena frontier into `target_region`
+    /// across every rank of `groups` (here and on peers) completely off the worker step loop:
+    /// shrinks retiring extent -> polls non-blocking `poll_dual_retire_drained` outside the cache
+    /// lock -> executes one batched `move_segments_range` -> updates `Place`.
+    pub(crate) fn migrate_dual_segments(
+        &self,
+        groups: &[GroupId],
+        target_region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::MigrateDualSegments {
+            groups: groups.to_vec(),
+            target_region,
+            count,
+        })?;
+        let here = self.migrate_dual_segments_here(groups, target_region, count);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn migrate_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        target_region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        use crate::memory::pool::{ArenaSubregion, MigrationDirection};
+        const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
+        const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let direction = {
+                let mut guard = lock(cache);
+                let Some(target) = guard.arena_subregion(target_region) else {
+                    return Ok(None);
+                };
+                if guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                let direction = match target {
+                    ArenaSubregion::Immutable => MigrationDirection::RwToRo,
+                    ArenaSubregion::Mutable => MigrationDirection::RoToRw,
+                    ArenaSubregion::Main => return Ok(None),
+                };
+                guard.begin_migrate_segments(direction, count)?;
+                direction
+            };
+
+            // Non-blocking drain poll outside the cache lock so inference steps continue unblocked.
+            let deadline = std::time::Instant::now() + DRAIN_BOUND;
+            loop {
+                let drained = {
+                    let mut guard = lock(cache);
+                    match guard.poll_dual_retire_drained() {
+                        Ok(done) => done,
+                        Err(error) => {
+                            guard.cancel_dual_retire();
+                            return Err(error);
+                        }
+                    }
+                };
+                if drained {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    lock(cache).cancel_dual_retire();
+                    return Err(Error::Invalid(format!(
+                        "timed out waiting for in-flight launches to drain before {direction:?} \
+                         migration of {count} segments"
+                    )));
+                }
+                std::thread::sleep(DRAIN_POLL);
+            }
+
+            let pool = {
+                let mut guard = lock(cache);
+                if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
+                    guard.cancel_dual_retire();
+                    return Err(error);
+                }
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                guard.dual_pool_units()
+            };
+            place_units(client, cache)?;
+            Ok(pool)
+        })
+    }
+
+    fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let _worker = rank.worker()?;
+            if let Some(cache) = rank.cache.as_ref() {
+                selected.push((
+                    Arc::clone(cache),
+                    Arc::clone(&rank.client),
+                    self.kv_gauge(index),
+                ));
+            }
+        }
+        Ok(selected)
+    }
+
+    fn run_dual_pool_op<F>(
+        &self,
+        selected: Vec<DualRankTarget>,
+        op: F,
+    ) -> Result<Option<(u32, u32, u32, u32)>>
+    where
+        F: Fn(
+                &Mutex<KvCacheMemory>,
+                &StorageClient,
+                Option<&AtomicU64>,
+            ) -> Result<Option<(u32, u32, u32, u32)>>
+            + Sync,
+    {
+        let mut results = Vec::with_capacity(selected.len());
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|(cache, client, gauge)| {
+                    let op = &op;
+                    scope.spawn(move || op(&cache, &client, gauge.as_deref()))
+                })
+                .collect();
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant(
+                        "a dual-arena pool worker thread panicked".into(),
+                    ))
+                });
+                match ended {
+                    Ok(pool) => results.push(pool),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let first = results.iter().flatten().copied().next();
+        if let Some(expected) = first
+            && results.iter().flatten().any(|&got| got != expected)
+        {
+            return Err(Error::Invariant(format!(
+                "ranks disagree on dual-arena pool state: {results:?}"
+            )));
+        }
+        Ok(first)
+    }
+}
+
+type DualRankTarget = (
+    Arc<Mutex<KvCacheMemory>>,
+    Arc<StorageClient>,
+    Option<Arc<AtomicU64>>,
+);
+
+fn agree_dual_pool(
+    here: Option<(u32, u32, u32, u32)>,
+    peers: Vec<Option<(u32, u32, u32, u32)>>,
+) -> Result<Option<(u32, u32, u32, u32)>> {
+    let mut expected = here;
+    for peer in peers {
+        match (expected, peer) {
+            (None, Some(pool)) => expected = Some(pool),
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::Invariant(format!(
+                    "hosts disagree on dual-arena pool state: {a:?} vs {b:?}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(expected)
 }
 
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena

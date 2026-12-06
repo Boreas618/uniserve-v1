@@ -289,14 +289,21 @@ impl DeviceAllocation {
     }
 }
 
-/// Page-locked host storage (`cuMemHostAlloc`, portable to every context).
+/// `CU_MEMHOSTALLOC_DEVICEMAP` (`cuda.h`): maps page-locked host storage into the device address
+/// space so GPU kernels can read descriptors directly (zero-copy) without a `cuMemcpyAsync` H2D
+/// round-trip through the copy engine.
+const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
+
+/// Page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across contexts).
 ///
-/// The buffer is addressable by copies on any device. Its owner drains every
-/// copy that reads or writes it before reading it on the host, resizing or
-/// dropping it. Dropping queues `cuMemFreeHost` to the [`crate::reclaim`]er.
+/// The buffer is addressable both by DMA copies and directly by device kernels via
+/// [`Self::device_address`]. Its owner drains every copy or kernel that reads or writes it before
+/// reading it on the host, resizing or dropping it. Dropping queues `cuMemFreeHost` to the
+/// [`crate::reclaim`]er.
 pub struct PinnedBuffer {
     context: PrimaryContext,
     pointer: NonNull<u8>,
+    device_address: u64,
     bytes: usize,
 }
 
@@ -308,7 +315,7 @@ unsafe impl Send for PinnedBuffer {}
 unsafe impl Sync for PinnedBuffer {}
 
 impl PinnedBuffer {
-    /// Allocates `bytes` of pinned host storage. `device`'s primary context
+    /// Allocates `bytes` of device-mapped pinned host storage. `device`'s primary context
     /// performs the allocation and is retained until the buffer is freed.
     pub fn new(device: DeviceId, bytes: usize) -> Result<Self> {
         require_bytes(bytes)?;
@@ -320,15 +327,39 @@ impl PinnedBuffer {
         driver.check(
             // SAFETY: the driver writes the base of a new host allocation to the
             // local `pointer`.
-            unsafe { (driver.mem_host_alloc)(&mut pointer, bytes, sys::CU_MEMHOSTALLOC_PORTABLE) },
+            unsafe {
+                (driver.mem_host_alloc)(
+                    &mut pointer,
+                    bytes,
+                    sys::CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+                )
+            },
             "cuMemHostAlloc",
         )?;
         let pointer = NonNull::new(pointer.cast::<u8>())
             .ok_or_else(|| Error::invalid("cuMemHostAlloc returned a null pointer"))?;
 
+        let mut device_address = 0_u64;
+        if let Err(error) = driver.check(
+            // SAFETY: `pointer` is a valid `CU_MEMHOSTALLOC_DEVICEMAP` allocation in `context`.
+            unsafe {
+                (driver.mem_host_get_device_pointer)(
+                    &mut device_address,
+                    pointer.as_ptr().cast(),
+                    0,
+                )
+            },
+            "cuMemHostGetDevicePointer_v2",
+        ) {
+            // SAFETY: release the allocation we just created before propagating the error.
+            let _ = unsafe { (driver.mem_free_host)(pointer.as_ptr().cast()) };
+            return Err(error);
+        }
+
         Ok(Self {
             context,
             pointer,
+            device_address,
             bytes,
         })
     }
@@ -337,10 +368,15 @@ impl PinnedBuffer {
         self.pointer.as_ptr()
     }
 
-    /// The address as copy operands take it (host and device share one
-    /// unified address space).
+    /// The host-side address as DMA copy operands take it.
     pub fn address(&self) -> u64 {
         self.pointer.as_ptr() as u64
+    }
+
+    /// The device-mapped address (`cuMemHostGetDevicePointer_v2`) directly readable by GPU
+    /// kernels without an intermediate host-to-device copy.
+    pub fn device_address(&self) -> u64 {
+        self.device_address
     }
 
     pub fn len(&self) -> usize {

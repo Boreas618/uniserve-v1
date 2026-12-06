@@ -8,6 +8,7 @@ modules=(
     ResourceOwnershipProof
     DeviceInductive
     DeviceStep
+    DualPoolProof
 )
 (($#)) && modules=("$@")
 tlaps_prove "$(cd "$(dirname "$0")/.." && pwd)" -- "${modules[@]}"

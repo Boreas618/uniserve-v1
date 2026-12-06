@@ -764,9 +764,6 @@ pub(crate) fn start(
         None => None,
     };
     let pairs = head.open(layout(launch, &ranks)?)?;
-    if launch.engine_config.kv_cache.write_protection == proto::config::WriteProtection::Always {
-        partition_dual_region_units(&mut head, launch.engine_config.kv_cache.mutable_fraction)?;
-    }
     let (open, opened) = head
         .session()
         .map(|(open, opened)| (open.clone(), opened.clone()))
@@ -916,54 +913,6 @@ pub(crate) fn start(
     }
     engine.remotes = remotes.into_iter().map(|(_, remote)| remote).collect();
     Ok(engine)
-}
-
-/// Partitions each dual-arena `(kv_rw, kv_ro)` pair's served units in `head`'s local session view
-/// so `rw_units + ro_units == total` (conserving exact physical HBM while retaining full `limit`
-/// on both regions for dynamic 2 MiB segment migration).
-fn partition_dual_region_units(head: &mut StorageClient, mutable_fraction: f64) -> Result<()> {
-    let pairs: Vec<(usize, usize, u32, u32)> = {
-        let (open, opened) = head
-            .session()
-            .context("the session with the buffer pool is not open")?;
-        let mut seen = Vec::new();
-        for group in &open.groups {
-            for (class_idx, regions) in group.regions.iter().enumerate() {
-                let is_kv = open
-                    .classes
-                    .get(class_idx)
-                    .is_some_and(|c| c.context.is_some() || c.units > 0);
-                if !is_kv || regions.len() < 2 {
-                    continue;
-                }
-                let (rw_idx, ro_idx) = (usize::from(regions[0]), usize::from(regions[1]));
-                if seen.iter().any(|&(r, o, _, _)| r == rw_idx && o == ro_idx) {
-                    continue;
-                }
-                let total = open.regions[rw_idx].units;
-                let existing_rw: u32 = opened
-                    .segments
-                    .get(rw_idx)
-                    .map_or(0, |s| s.iter().map(|&(_, _, u)| u).sum());
-                let existing_ro: u32 = opened
-                    .segments
-                    .get(ro_idx)
-                    .map_or(0, |s| s.iter().map(|&(_, _, u)| u).sum());
-                let (ro_units, rw_units) = if existing_rw + existing_ro == total && total > 0 {
-                    (existing_ro, existing_rw)
-                } else {
-                    crate::memory::pool::initial_dual_split(total, mutable_fraction)
-                };
-                seen.push((rw_idx, ro_idx, rw_units, ro_units));
-            }
-        }
-        seen
-    };
-    for (rw_idx, ro_idx, rw_units, ro_units) in pairs {
-        head.set_region_units(rw_idx, rw_units)?;
-        head.set_region_units(ro_idx, ro_units)?;
-    }
-    Ok(())
 }
 
 /// Whether a device region of the session `open` (as the buffer pool responded to it, `opened`)

@@ -528,7 +528,7 @@ impl Scheduler {
                 Completion::Copy { group, .. },
             ) => {
                 self.cloning.insert(number.0, (*owner, *class, *at, *key));
-                self.pending_carriers.insert(*group);
+                self.pending_carriers.insert(*group, true);
                 return;
             }
             (
@@ -658,7 +658,7 @@ impl Scheduler {
                 Completion::Copy { group, .. },
             ) => {
                 self.load_copies.insert(number.0, (*owner, *class, *at));
-                self.pending_carriers.insert(*group);
+                self.pending_carriers.insert(*group, true);
             }
             (
                 Some(runtime::Request::Load {
@@ -717,7 +717,7 @@ impl Scheduler {
                     self.stored(skipped);
                 }
                 self.store_copies.insert(number.0, copied.clone());
-                self.pending_carriers.insert(*group);
+                self.pending_carriers.insert(*group, true);
             }
             // Answered at once, the store copied nothing but the keys it names.
             (Some(runtime::Request::Store { keys, .. }), Completion::Stored { keys: held }) => {

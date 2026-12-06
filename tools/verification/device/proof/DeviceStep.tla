@@ -1748,12 +1748,165 @@ LEMMA RemappedStep == IndInv /\ IssuedAfterRemap /\ [Next]_vars => IssuedAfterRe
     <1> QED
         BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
+(* The dual-arena conjunct: read-only aliases, guard pages, and TableRing slot leases. *)
+LEMMA DualArenaStep == IndInv /\ DualArenaInv /\ [Next]_vars => DualArenaInv'
+    <1> SUFFICES ASSUME IndInv, DualArenaInv, [Next]_vars PROVE DualArenaInv'
+        OBVIOUS
+    <1>1. CASE uses' = uses /\ mapping' = mapping /\ passed' = passed
+        BY <1>1 DEF DualArenaInv, NoWriteToReadOnlyAlias, GuardPageIsolation,
+                    NoTableOverwriteWhileLeased, UseIds, UsePassed
+    <1>2. CASE \E s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
+                  w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases,
+                  E \in SUBSET Entries :
+                  Issue(s, r, b, x, w, f, m, l, E)
+        <2>1. PICK s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
+                   w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases,
+                   E \in SUBSET Entries :
+                   Issue(s, r, b, x, w, f, m, l, E)
+            BY <1>2
+        <2>2. ~("MapGuardPage" \in Hazards)
+              /\ ~("WriteToReadOnlyAlias" \in Hazards)
+              /\ ~("TableOverwriteWhileLeased" \in Hazards)
+            BY Assumptions DEF Design
+        <2> DEFINE nu == [stream |-> s, rank |-> r, batch |-> b, range |-> x, write |-> w,
+                          fill |-> f, moved |-> m, lease |-> l, epoch |-> epoch[x],
+                          pos |-> Len(items[s]),
+                          source |-> IF w THEN 0 ELSE written[x], entries |-> E]
+        <2>3. /\ Len(uses) \in Nat
+              /\ Len(uses') = Len(uses) + 1
+              /\ \A a \in UseIds : uses'[a] = uses[a]
+              /\ uses'[Len(uses) + 1] = nu
+              /\ mapping' = mapping /\ passed' = passed
+            BY <2>1, AppendProps DEF IndInv, TypeOK, Issue, UseIds, nu
+        <2>4. NoWriteToReadOnlyAlias'
+            <3> SUFFICES ASSUME NEW u \in UseIds', uses'[u].range \in ReadOnly
+                         PROVE  ~uses'[u].write
+                BY DEF NoWriteToReadOnlyAlias
+            <3>1. CASE u \in UseIds
+                BY <2>3, <3>1 DEF DualArenaInv, NoWriteToReadOnlyAlias
+            <3>2. CASE u = Len(uses) + 1
+                BY <2>1, <2>2, <2>3, <3>2 DEF Issue, nu
+            <3> QED
+                BY <2>3, <3>1, <3>2 DEF UseIds
+        <2>5. GuardPageIsolation'
+            <3>1. \A g \in Guard : mapping'[g] = "free"
+                BY <2>3 DEF DualArenaInv, GuardPageIsolation
+            <3>2. \A u \in UseIds' : uses'[u].range \notin Guard
+                <4> SUFFICES ASSUME NEW u \in UseIds' PROVE uses'[u].range \notin Guard
+                    OBVIOUS
+                <4>1. CASE u \in UseIds
+                    BY <2>3, <4>1 DEF DualArenaInv, GuardPageIsolation
+                <4>2. CASE u = Len(uses) + 1
+                    BY <2>1, <2>2, <2>3, <4>2 DEF Issue, nu
+                <4> QED
+                    BY <2>3, <4>1, <4>2 DEF UseIds
+            <3> QED
+                BY <3>1, <3>2 DEF GuardPageIsolation
+        <2>6. NoTableOverwriteWhileLeased'
+            <3> SUFFICES ASSUME NEW r0 \in UseIds', NEW u \in UseIds',
+                                r0 < u, uses'[u].range \in TableSlot,
+                                uses'[u].range = uses'[r0].range,
+                                uses'[u].write, uses'[r0].lease # uses'[u].lease
+                         PROVE  UsePassed(r0)'
+                BY DEF NoTableOverwriteWhileLeased
+            <3>1. r0 \in UseIds /\ uses'[r0] = uses[r0]
+                BY <2>3 DEF UseIds
+            <3>2. CASE u \in UseIds
+                BY <2>3, <3>1, <3>2 DEF DualArenaInv, NoTableOverwriteWhileLeased, UsePassed
+            <3>3. CASE u = Len(uses) + 1
+                <4>1. x \in TableSlot /\ x \in Direct /\ w /\ uses[r0].range = x /\ uses[r0].lease # l
+                    BY <2>3, <3>1, <3>3, Assumptions DEF nu, Sizes
+                <4>2. /\ uses[r0].lease \in LeaseIds
+                      /\ leases[uses[r0].lease].range = x
+                      /\ (Ended(r0) \/ leases[uses[r0].lease].live)
+                    BY <3>1, <4>1 DEF IndInv, LeaseRule
+                <4>3. ~leases[uses[r0].lease].live
+                    BY <2>1, <2>2, <4>1, <4>2 DEF Issue
+                <4>4. Ended(r0)
+                    BY <4>2, <4>3
+                <4>5. UsePassed(r0)
+                    BY <3>1, <4>4 DEF IndInv, TypeOK, Truth, Ended, UsePassed, Use, UseIds
+                <4> QED
+                    BY <2>3, <3>1, <4>5 DEF UsePassed
+            <3> QED
+                BY <2>3, <3>2, <3>3 DEF UseIds
+        <2> QED
+            BY <2>4, <2>5, <2>6 DEF DualArenaInv
+    <1>3. CASE \E s \in Streams : Pass(s)
+        <2>1. PICK s \in Streams : Pass(s)
+            BY <1>3
+        <2>2. \A u \in UseIds : UsePassed(u) => UsePassed(u)'
+            <3> SUFFICES ASSUME NEW u \in UseIds, UsePassed(u) PROVE UsePassed(u)'
+                OBVIOUS
+            <3>1. uses[u].stream \in Streams /\ uses[u].pos \in Nat
+                  /\ passed[uses[u].stream] \in Nat
+                BY DEF IndInv, TypeOK, Use, UseIds
+            <3>2. passed[uses[u].stream] <= passed'[uses[u].stream] /\ passed'[uses[u].stream] \in Nat
+                <4>1. CASE uses[u].stream = s
+                    BY <2>1, <3>1, <4>1 DEF IndInv, TypeOK, Pass
+                <4>2. CASE uses[u].stream # s
+                    BY <2>1, <3>1, <4>2 DEF IndInv, TypeOK, Pass
+                <4> QED
+                    BY <4>1, <4>2
+            <3> QED
+                BY <2>1, <3>1, <3>2 DEF Pass, UsePassed
+        <2> QED
+            BY <2>1, <2>2 DEF DualArenaInv, NoWriteToReadOnlyAlias, GuardPageIsolation,
+                              NoTableOverwriteWhileLeased, Pass, UseIds
+    <1>4. CASE \E x \in Ranges : Map(x)
+        <2>1. PICK x \in Ranges : Map(x)
+            BY <1>4
+        <2>2. ~("MapGuardPage" \in Hazards)
+            BY Assumptions DEF Design
+        <2>3. x \notin Guard
+            BY <2>1, <2>2 DEF Map
+        <2> QED
+            BY <2>1, <2>3, Assumptions DEF IndInv, TypeOK, DualArenaInv, NoWriteToReadOnlyAlias,
+                                          GuardPageIsolation, NoTableOverwriteWhileLeased,
+                                          Map, UseIds, UsePassed, Sizes
+    <1>5. CASE \E x \in Ranges : Release(x)
+        <2>1. PICK x \in Ranges : Release(x)
+            BY <1>5
+        <2>2. x \notin Guard
+            BY <2>1 DEF DualArenaInv, GuardPageIsolation, Release
+        <2> QED
+            BY <2>1, <2>2, Assumptions DEF IndInv, TypeOK, DualArenaInv, NoWriteToReadOnlyAlias,
+                                          GuardPageIsolation, NoTableOverwriteWhileLeased,
+                                          Release, UseIds, UsePassed, Sizes
+    <1>6. CASE \E x \in Ranges : Unmap(x)
+        <2>1. PICK x \in Ranges : Unmap(x)
+            BY <1>6
+        <2> QED
+            BY <2>1, Assumptions DEF IndInv, TypeOK, DualArenaInv, NoWriteToReadOnlyAlias,
+                                     GuardPageIsolation, NoTableOverwriteWhileLeased,
+                                     Unmap, UseIds, UsePassed, Sizes
+    <1>7. CASE \E s \in Streams : Record(s) \/ Lose(s)
+        BY <1>1, <1>7 DEF Record, Lose
+    <1>8. CASE \E s \in Streams, p \in PointIds : Wait(s, p)
+        BY <1>1, <1>8 DEF Wait
+    <1>9. CASE \E p \in PointIds : Observe(p)
+        BY <1>1, <1>9 DEF Observe
+    <1>10. CASE \E r \in Ranks, n \in 1..MaxBatch : Report(r, n)
+        BY <1>1, <1>10 DEF Report
+    <1>11. CASE \E x \in Ranges : Grant(x) \/ Place(x) \/ Remap(x)
+        BY <1>1, <1>11 DEF Grant, Place, Remap
+    <1>12. CASE \E l \in LeaseIds : Return(l)
+        BY <1>1, <1>12 DEF Return
+    <1>13. CASE \E e \in Entries, u \in Units \cup {NoUnit} : SetEntry(e, u)
+        BY <1>1, <1>13 DEF SetEntry
+    <1>14. CASE \E u \in Units : GiveBack(u) \/ Grow(u)
+        BY <1>1, <1>14 DEF GiveBack, Grow
+    <1>15. CASE UNCHANGED vars
+        BY <1>1, <1>15 DEF vars
+    <1> QED
+        BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15 DEF Next
+
 THEOREM Safe == Spec => []Safety
     <1>1. Spec => []Ind
         <2>1. Init => Ind
-            BY InitImpliesInd, InitImpliesRemapped DEF Ind
+            BY InitImpliesInd, InitImpliesRemapped, InitImpliesDualArena DEF Ind
         <2>2. Ind /\ [Next]_vars => Ind'
-            BY NextPreservesInd, RemappedStep DEF Ind
+            BY NextPreservesInd, RemappedStep, DualArenaStep DEF Ind
         <2> QED
             BY <2>1, <2>2, PTL DEF Spec
     <1> QED

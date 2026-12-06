@@ -10,29 +10,40 @@
 //   offset 16: u64 bytes (byte count)
 //
 // Grid: [param_count * param_blocks_per_desc, 1, 1], Block: [256, 1, 1].
-// Fast path: 16-byte vectorized ld.global.v4.u32 / st.global.v4.u32 when both
-// dst and src are 16-byte aligned, with byte-wise handling for any <16-byte
-// tail or unaligned range.
+// Fast path: 4x strided-unrolled 16-byte vectorized streaming ld.global.cs.v4.u32 /
+// st.global.cs.v4.u32 when both dst and src are 16-byte aligned (100% coalesced
+// across warp lanes with 4x memory-level parallelism and evict-first L2 policy so
+// cold publish copies do not evict hot model weights/KV from L2), falling through
+// to a 16-byte tail loop and byte-wise handling for any <16-byte tail or unaligned
+// range.
 .visible .entry batched_sm_copy(
     .param .u64 param_descs,
     .param .u32 param_count,
     .param .u32 param_blocks_per_desc
 )
 {
-    .reg .pred %p<6>;
-    .reg .b32  %r<12>;
-    .reg .b64  %rd<16>;
+    .shared .align 8 .b64 s_desc[3];
+    .reg .pred %p<7>;
+    .reg .b32  %r<24>;
+    .reg .b64  %rd<24>;
 
     mov.u32        %r0, %ctaid.x;
     ld.param.u32   %r1, [param_blocks_per_desc];
     setp.eq.u32    %p0, %r1, 0;
     @%p0 bra       DONE;
 
-    div.u32        %r2, %r0, %r1;       // desc_idx
-    rem.u32        %r3, %r0, %r1;       // sub_block
+    div.u32        %r2, %r0, %r1;       // desc_idx (CTA-uniform)
+    rem.u32        %r3, %r0, %r1;       // sub_block (CTA-uniform)
     ld.param.u32   %r4, [param_count];
     setp.ge.u32    %p0, %r2, %r4;
     @%p0 bra       DONE;
+
+    // Only thread 0 loads the 24-byte descriptor from device-mapped pinned host
+    // memory (or device staging buffer) and broadcasts it to the CTA via shared
+    // memory, eliminating 255x redundant cross-C2C descriptor loads per CTA.
+    mov.u32        %r6, %tid.x;
+    setp.ne.u32    %p1, %r6, 0;
+    @%p1 bra       SYNC_DESC;
 
     ld.param.u64   %rd0, [param_descs];
     mul.wide.u32   %rd1, %r2, 24;
@@ -41,11 +52,19 @@
     ld.global.u64  %rd3, [%rd2];        // dst
     ld.global.u64  %rd4, [%rd2+8];      // src
     ld.global.u64  %rd5, [%rd2+16];     // bytes
+    st.shared.u64  [s_desc], %rd3;
+    st.shared.u64  [s_desc+8], %rd4;
+    st.shared.u64  [s_desc+16], %rd5;
+
+SYNC_DESC:
+    bar.sync       0;
+    ld.shared.u64  %rd3, [s_desc];      // dst
+    ld.shared.u64  %rd4, [s_desc+8];    // src
+    ld.shared.u64  %rd5, [s_desc+16];   // bytes
     setp.eq.u64    %p1, %rd5, 0;
     @%p1 bra       DONE;
 
     mov.u32        %r5, %ntid.x;
-    mov.u32        %r6, %tid.x;
     mad.lo.u32     %r7, %r3, %r5, %r6;  // idx = sub_block * blockDim.x + tid.x
     mul.lo.u32     %r8, %r1, %r5;       // stride = blocks_per_desc * blockDim.x
     cvt.u64.u32    %rd6, %r7;           // idx (u64)
@@ -57,17 +76,48 @@
     setp.ne.u64    %p2, %rd9, 0;
     @%p2 bra       BYTE_FALLBACK;
 
-    // 16-byte vectorized grid-stride copy loop.
+    // 4x strided-unrolled 16-byte streaming vectorized copy loop (full warp coalescing).
     shr.u64        %rd10, %rd5, 4;      // vec_count = bytes / 16
     mov.u64        %rd11, %rd6;         // i = idx
+    mul.lo.u64     %rd16, %rd7, 3;      // 3 * stride
+    setp.lt.u64    %p6, %rd10, %rd16;
+    @%p6 bra       VEC_LOOP;
+    sub.u64        %rd17, %rd10, %rd16; // limit4 = vec_count - 3 * stride
+    shl.b64        %rd18, %rd7, 4;      // stride_bytes = stride * 16
+    shl.b64        %rd19, %rd7, 2;      // step4 = 4 * stride
+
+VEC4_LOOP:
+    setp.ge.u64    %p3, %rd11, %rd17;
+    @%p3 bra       VEC_LOOP;
+    shl.b64        %rd12, %rd11, 4;     // byte_off0 = i * 16
+    add.u64        %rd13, %rd4, %rd12;  // src0
+    add.u64        %rd14, %rd3, %rd12;  // dst0
+    add.u64        %rd20, %rd13, %rd18; // src1
+    add.u64        %rd21, %rd20, %rd18; // src2
+    add.u64        %rd22, %rd21, %rd18; // src3
+    ld.global.cs.v4.u32 {%r8,  %r9,  %r10, %r11}, [%rd13];
+    ld.global.cs.v4.u32 {%r12, %r13, %r14, %r15}, [%rd20];
+    ld.global.cs.v4.u32 {%r16, %r17, %r18, %r19}, [%rd21];
+    ld.global.cs.v4.u32 {%r20, %r21, %r22, %r23}, [%rd22];
+    st.global.cs.v4.u32 [%rd14], {%r8,  %r9,  %r10, %r11};
+    add.u64        %rd14, %rd14, %rd18; // dst1
+    st.global.cs.v4.u32 [%rd14], {%r12, %r13, %r14, %r15};
+    add.u64        %rd14, %rd14, %rd18; // dst2
+    st.global.cs.v4.u32 [%rd14], {%r16, %r17, %r18, %r19};
+    add.u64        %rd14, %rd14, %rd18; // dst3
+    st.global.cs.v4.u32 [%rd14], {%r20, %r21, %r22, %r23};
+    add.u64        %rd11, %rd11, %rd19; // i += 4 * stride
+    bra            VEC4_LOOP;
+
+    // Remainder 16-byte streaming vectorized grid-stride copy loop.
 VEC_LOOP:
     setp.ge.u64    %p3, %rd11, %rd10;
     @%p3 bra       VEC_TAIL;
     shl.b64        %rd12, %rd11, 4;     // byte_off = i * 16
     add.u64        %rd13, %rd4, %rd12;
     add.u64        %rd14, %rd3, %rd12;
-    ld.global.v4.u32 {%r8, %r9, %r10, %r11}, [%rd13];
-    st.global.v4.u32 [%rd14], {%r8, %r9, %r10, %r11};
+    ld.global.cs.v4.u32 {%r8, %r9, %r10, %r11}, [%rd13];
+    st.global.cs.v4.u32 [%rd14], {%r8, %r9, %r10, %r11};
     add.u64        %rd11, %rd11, %rd7;
     bra            VEC_LOOP;
 

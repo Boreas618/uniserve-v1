@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use platform::{
-    Device, DeviceAllocation, DualMapping, GuardHole, HandleType, LaunchConfig, Library,
+    Device, DeviceAllocation, DualMapping, GuardPage, HandleType, LaunchConfig, Library,
     PhysicalAllocation, PinnedBuffer, Protection, SegmentKind, SegmentedMapping, Stream,
 };
 
@@ -357,12 +357,12 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
     }
 }
 
-/// Child helper for [`dual_mapping_and_guard_hole_enforce_hardware_isolation`]: imports a shared
+/// Child helper for [`dual_mapping_and_guard_page_enforce_hardware_isolation`]: imports a shared
 /// descriptor into [`DualMapping::import_guarded`], writes via `WriteLease`, verifies readback via
 /// `segment_ro_lease`, and then executes the requested fault case (`ro_write`, `inline_lead_guard`,
 /// `inline_trail_guard`, `standalone_guard_read`, `standalone_guard_write`).
 #[test]
-#[ignore = "child helper invoked by dual_mapping_and_guard_hole_enforce_hardware_isolation"]
+#[ignore = "child helper invoked by dual_mapping_and_guard_page_enforce_hardware_isolation"]
 fn dual_mapping_guard_fault_child() {
     let Ok(case) = std::env::var("HLSE_DUAL_FAULT_CASE") else {
         return;
@@ -416,26 +416,26 @@ fn dual_mapping_guard_fault_child() {
         "inline_lead_guard" => {
             let dual = Arc::new(DualMapping::create_local_guarded(DEVICE, bytes, &[]).unwrap());
             let ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
-            // 4 bytes before payload lies inside segment 0 (leading GuardHole).
+            // 4 bytes before payload lies inside segment 0 (leading GuardPage).
             (ro.address() - 4, false, Some(dual), None, None)
         }
         "inline_trail_guard" => {
             let dual = Arc::new(DualMapping::create_local_guarded(DEVICE, bytes, &[]).unwrap());
             let ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
-            // Byte right after payload lies inside segment 2 (trailing GuardHole).
+            // Byte right after payload lies inside segment 2 (trailing GuardPage).
             (ro.address() + bytes as u64, false, Some(dual), None, None)
         }
         "standalone_guard_write" => {
-            let hole = GuardHole::reserve_min(DEVICE).unwrap();
-            assert!(!hole.is_empty());
-            assert!(hole.contains(hole.address()));
-            assert!(!hole.contains(hole.address() + hole.len() as u64));
-            (hole.address(), false, None, Some(hole), None)
+            let page = GuardPage::reserve_min(DEVICE).unwrap();
+            assert!(!page.is_empty());
+            assert!(page.contains(page.address()));
+            assert!(!page.contains(page.address() + page.len() as u64));
+            (page.address(), false, None, Some(page), None)
         }
         "standalone_guard_read" => {
-            let hole = GuardHole::reserve_min(DEVICE).unwrap();
+            let page = GuardPage::reserve_min(DEVICE).unwrap();
             let dst = Arc::new(DeviceAllocation::linear(DEVICE, 64).unwrap());
-            (hole.address(), true, None, Some(hole), Some(dst))
+            (page.address(), true, None, Some(page), Some(dst))
         }
         other => panic!("unexpected HLSE_DUAL_FAULT_CASE={other}"),
     };
@@ -444,7 +444,7 @@ fn dual_mapping_guard_fault_child() {
         let mut src = fault_addr;
         let mut dst = _keep_dst.as_ref().unwrap().address();
         let mut params: [*mut c_void; 2] = [(&raw mut src).cast(), (&raw mut dst).cast()];
-        // SAFETY: `read_copy(u64, u64)` intentionally reads unmapped GuardHole VA.
+        // SAFETY: `read_copy(u64, u64)` intentionally reads unmapped GuardPage VA.
         unsafe {
             read_copy.launch_ex(
                 &stream,
@@ -457,7 +457,7 @@ fn dual_mapping_guard_fault_child() {
         let mut out = fault_addr;
         let mut poison = 0xDEAD_BEEF_u32;
         let mut params: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut poison).cast()];
-        // SAFETY: `write(u64, u32)` intentionally writes RO or unmapped GuardHole VA.
+        // SAFETY: `write(u64, u32)` intentionally writes RO or unmapped GuardPage VA.
         unsafe {
             write.launch_ex(
                 &stream,
@@ -482,12 +482,12 @@ fn dual_mapping_guard_fault_child() {
     std::process::exit(0);
 }
 
-/// End-to-end GPU verification of Layer 2 [`DualMapping`], [`WriteLease`], and [`GuardHole`]:
+/// End-to-end GPU verification of Layer 2 [`DualMapping`], [`WriteLease`], and [`GuardPage`]:
 ///
 /// 1. `DualMapping::create_guarded` / `import_guarded`: writes via `WriteLease` are visible via
 ///    `segment_ro_lease`, kernel writes to `segment_ro_lease` fault (700) in an isolated child,
 ///    and every physical byte in the parent's unpoisoned context stays bit-identical.
-/// 2. Inline guard holes (`ro - 4`, `ro + bytes`) and standalone `GuardHole` (both read and write)
+/// 2. Inline guard pages (`ro - 4`, `ro + bytes`) and standalone `GuardPage` (both read and write)
 ///    all independently trigger `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
 /// 3. Contiguous multi-segment `DualMapping` (`[DualReadOnly, DualReadOnly, Guard, ReadWrite,
 ///    ReadWrite]`): verifies cross-segment `write_lease_at`, `move_segment` (`ReadWrite <->
@@ -495,7 +495,7 @@ fn dual_mapping_guard_fault_child() {
 ///    `protect_segments` freeze/thaw on contiguous `ReadWrite` segments.
 #[test]
 #[ignore = "requires a CUDA device"]
-fn dual_mapping_and_guard_hole_enforce_hardware_isolation() {
+fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     let _driver = exclusive_driver();
     let g = DualMapping::granularity(DEVICE).unwrap();
     let stream = Stream::new(DEVICE).unwrap();
@@ -539,7 +539,7 @@ fn dual_mapping_and_guard_hole_enforce_hardware_isolation() {
         "DualMapping bytes corrupted after faulting RO kernel write"
     );
 
-    // 2. Inline leading/trailing GuardHole writes + standalone GuardHole read & write faults.
+    // 2. Inline leading/trailing GuardPage writes + standalone GuardPage read & write faults.
     for case in [
         "inline_lead_guard",
         "inline_trail_guard",
