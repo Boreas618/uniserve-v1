@@ -43,12 +43,12 @@ pub use pages::{Allocate, Migrate, Move, Reply};
 use std::time::Duration;
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue};
+use crate::collections::{DenseMap, FifoQueue, TableKey, mix64};
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     lemma_seq_sum_add, lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_ext,
     lemma_seq_sum_insert, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_reverse,
-    lemma_seq_sum_swap_remove, lemma_seq_sum_update, lemma_seq_sum_zero, seq_sum,
+    lemma_seq_sum_swap_remove, lemma_seq_sum_update, lemma_seq_sum_zero, seq_sum, spec_mix64,
 };
 use crate::key::Key;
 use crate::storage::{
@@ -87,6 +87,82 @@ pub type QueueId = (ClientId, u16);
 
 /// Arena index of a live [`Block`] inside [`BufferPool::blocks`].
 pub(crate) type BlockId = usize;
+
+/// Tuple wire form of [`ImportSourceKey`] used inside portable [`image::Snapshot`] and in-flight
+/// [`lends::Import`] records so no extra `serde` derives are required on new domain structs.
+pub(crate) type ImportSourceTuple = (ClientId, GroupId, u8, ClientId, u64);
+
+/// Session-scoped key for cross-layout import deduplication (`BufferPool::imported_sources`):
+/// identifies one immutable source block (by `source_client` and monotonic `source_uid`) imported
+/// into destination session `client`'s `(group, class)` representation without touching `cache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportSourceKey {
+    /// Destination session that owns the deduplicated target block (`SessionScopedImportDedup`).
+    pub client: ClientId,
+    /// Destination worker group whose representation the target block holds.
+    pub group: GroupId,
+    /// Destination block class.
+    pub class: u8,
+    /// Source (predecessor) session that held the immutable source block.
+    pub source_client: ClientId,
+    /// Monotonic unique identity of the source [`Block`] (prevents `BlockId` reuse aliasing and
+    /// survives snapshot compaction).
+    pub source_uid: u64,
+}
+
+impl ImportSourceKey {
+    pub(crate) open spec fn from_tuple_spec(t: ImportSourceTuple) -> Self {
+        Self {
+            client: t.0,
+            group: t.1,
+            class: t.2,
+            source_client: t.3,
+            source_uid: t.4,
+        }
+    }
+
+    pub(crate) fn to_tuple(self) -> (res: ImportSourceTuple)
+        ensures
+            Self::from_tuple_spec(res) == self,
+    {
+        (self.client, self.group, self.class, self.source_client, self.source_uid)
+    }
+
+    pub(crate) fn from_tuple(t: ImportSourceTuple) -> (res: Self)
+        ensures
+            res == Self::from_tuple_spec(t),
+    {
+        Self {
+            client: t.0,
+            group: t.1,
+            class: t.2,
+            source_client: t.3,
+            source_uid: t.4,
+        }
+    }
+}
+
+impl TableKey for ImportSourceKey {
+    open spec fn spec_hash(self) -> u64 {
+        let h1 = spec_mix64(((self.client as u64) << 32) | (self.source_client as u64));
+        let h2 = spec_mix64(((self.group.0 as u64) << 8) | (self.class as u64));
+        spec_mix64(h1 ^ h2 ^ spec_mix64(self.source_uid))
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        let h1 = mix64(((self.client as u64) << 32) | (self.source_client as u64));
+        let h2 = mix64(((self.group.0 as u64) << 8) | (self.class as u64));
+        mix64(h1 ^ h2 ^ mix64(self.source_uid))
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        self.client == other.client
+            && self.group.0 == other.group.0
+            && self.class == other.class
+            && self.source_client == other.source_client
+            && self.source_uid == other.source_uid
+    }
+}
 
 /// The encoding a host copy is written in: the digests of the tensors and of
 /// the layout of the class that wrote it (`Class::tensors`,
@@ -615,6 +691,9 @@ pub struct Block {
     /// shared block's, so that a running owner's committed blocks are read by their positions
     /// whether or not the cache took them.
     pub(crate) committed: bool,
+    /// Monotonic unique identity assigned at block creation (`0` only if saturated) to prevent
+    /// `BlockId` reuse aliasing in session-scoped import deduplication.
+    pub(crate) uid: u64,
 }
 
 impl Block {
@@ -645,6 +724,7 @@ impl Block {
         valid: Validity,
         owned: u32,
         refs: u32,
+        uid: u64,
     ) -> (res: Self)
         ensures
             res.class == class,
@@ -656,6 +736,7 @@ impl Block {
             res.owned == owned,
             res.refs == refs,
             !res.committed,
+            res.uid == uid,
     {
         Self {
             class,
@@ -667,6 +748,7 @@ impl Block {
             owned,
             refs,
             committed: false,
+            uid,
         }
     }
 
@@ -2138,7 +2220,7 @@ pub(crate) open spec fn f_copy_list_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> 
     |cs: Vec<Copy>| copy_list_refs(cs@, bid)
 }
 
-/// Total references to `bid` across all 7 principal tables (matching `blocks_scan`).
+/// Total references to `bid` across all 8 principal tables (matching `blocks_scan`).
 pub(crate) open spec fn principal_refs_fields(
     cache: Seq<Entry>,
     owners: Seq<Owner>,
@@ -2147,6 +2229,7 @@ pub(crate) open spec fn principal_refs_fields(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     bid: BlockId,
 ) -> nat {
     seq_sum(cache, f_entry_refs(bid))
@@ -2156,6 +2239,7 @@ pub(crate) open spec fn principal_refs_fields(
         + seq_sum(borrows, f_vec_bid_refs(bid))
         + seq_sum(placing, f_placing_refs(bid))
         + seq_sum(copies, f_copy_list_refs(bid))
+        + seq_sum(imported, f_bid_count(bid))
 }
 
 /// Empty temporary ghost reference map (0 for every `BlockId`).
@@ -2242,10 +2326,12 @@ pub(crate) open spec fn block_refs_ok_fields(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     bid: BlockId,
 ) -> bool {
-    let total = principal_refs_fields(cache, owners, groups, holds, borrows, placing, copies, bid)
-        + held_at(ghost_held, bid);
+    let total = principal_refs_fields(
+        cache, owners, groups, holds, borrows, placing, copies, imported, bid,
+    ) + held_at(ghost_held, bid);
     if (bid as int) < blocks.len() {
         match blocks[bid as int] {
             Some(b) => b.refs > 0 && (b.refs < u32::MAX ==> total == b.refs as nat),
@@ -2376,7 +2462,7 @@ pub(crate) proof fn lemma_regions_covered_same_nonfree(
     };
 }
 
-/// Global 7-table refcount conservation across every `BlockId`.
+/// Global 8-table refcount conservation across every `BlockId`.
 pub(crate) open spec fn refs_balanced_fields(
     blocks: Seq<Option<Block>>,
     ghost_held: spec_fn(BlockId) -> nat,
@@ -2387,10 +2473,11 @@ pub(crate) open spec fn refs_balanced_fields(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
 ) -> bool {
     forall|bid: BlockId|
         #[trigger] block_refs_ok_fields(
-            blocks, ghost_held, cache, owners, groups, holds, borrows, placing, copies, bid,
+            blocks, ghost_held, cache, owners, groups, holds, borrows, placing, copies, imported, bid,
         )
 }
 
@@ -2778,6 +2865,7 @@ pub(crate) open spec fn block_roles_ok_fields(
     groups: Seq<Group>,
     holds: Seq<Vec<BlockId>>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     ghost_held: spec_fn(BlockId) -> nat,
     ghost_priv: spec_fn(BlockId) -> nat,
     ghost_commit: spec_fn(BlockId) -> nat,
@@ -2786,6 +2874,7 @@ pub(crate) open spec fn block_roles_ok_fields(
     let cd = seq_sum(cache, f_entry_device_refs(bid));
     let ch = seq_sum(cache, f_entry_host_refs(bid));
     let cr = cd + ch;
+    let imp = seq_sum(imported, f_bid_count(bid));
     let sl = seq_sum(owners, f_owner_slot_refs(bid));
     let pr = seq_sum(owners, f_owner_priv_refs(bid));
     let sh = seq_sum(owners, f_owner_shared_refs(bid));
@@ -2803,14 +2892,16 @@ pub(crate) open spec fn block_roles_ok_fields(
     &&& gp <= gh
     &&& gcm <= gh
     &&& priv_total <= 1
-    &&& (priv_total > 0 ==> cr == 0 && sh == 0)
+    &&& (priv_total > 0 ==> cr == 0 && sh == 0 && imp == 0)
     &&& sw <= 1
-    &&& (sw > 0 ==> cr == 0 && sh == 0 && pr == 0 && cw == 0 && gp == 0 && dc == 0)
+    &&& (sw > 0 ==> cr == 0 && sh == 0 && imp == 0 && pr == 0 && cw == 0 && gp == 0 && dc == 0)
     &&& cr <= 1
-    &&& (sh > 0 ==> cd == 1)
+    &&& imp <= 1
+    &&& (cr > 0 ==> imp == 0)
+    &&& (sh > 0 ==> cd == 1 || imp == 1)
     &&& (hld > 0 ==> ch == 1)
     &&& dc <= 1
-    &&& (dc > 0 ==> cr == 0 && sh == 0 && sl == 0 && cw == 0 && gp == 0 && sw == 0)
+    &&& (dc > 0 ==> cr == 0 && sh == 0 && imp == 0 && sl == 0 && cw == 0 && gp == 0 && sw == 0)
     &&& (pr > 0 || cw > 0 || gp > 0 || dc > 0) ==> wrd == 0
     &&& (cw > 0 || gp > 0) ==> put == 0 && cfl == 0
 }
@@ -2822,13 +2913,14 @@ pub(crate) open spec fn roles_ok_fields(
     groups: Seq<Group>,
     holds: Seq<Vec<BlockId>>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     ghost_held: spec_fn(BlockId) -> nat,
     ghost_priv: spec_fn(BlockId) -> nat,
     ghost_commit: spec_fn(BlockId) -> nat,
 ) -> bool {
     forall|bid: BlockId|
         #[trigger] block_roles_ok_fields(
-            cache, owners, groups, holds, copies, ghost_held, ghost_priv, ghost_commit, bid,
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit, bid,
         )
 }
 
@@ -2839,13 +2931,14 @@ pub(crate) proof fn lemma_roles_ok_drop_ghost_priv(
     groups: Seq<Group>,
     holds: Seq<Vec<BlockId>>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     ghost_held: spec_fn(BlockId) -> nat,
     ghost_priv: spec_fn(BlockId) -> nat,
     ghost_commit: spec_fn(BlockId) -> nat,
     id: BlockId,
 )
     requires
-        roles_ok_fields(cache, owners, groups, holds, copies, ghost_held, ghost_priv, ghost_commit),
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit),
     ensures
         roles_ok_fields(
             cache,
@@ -2853,6 +2946,7 @@ pub(crate) proof fn lemma_roles_ok_drop_ghost_priv(
             groups,
             holds,
             copies,
+            imported,
             ghost_held,
             held_dec(ghost_priv, id, 1),
             ghost_commit,
@@ -2861,11 +2955,11 @@ pub(crate) proof fn lemma_roles_ok_drop_ghost_priv(
     let new_gp = held_dec(ghost_priv, id, 1);
     assert forall|bid: BlockId|
         #[trigger] block_roles_ok_fields(
-            cache, owners, groups, holds, copies, ghost_held, new_gp, ghost_commit, bid,
+            cache, owners, groups, holds, copies, imported, ghost_held, new_gp, ghost_commit, bid,
         )
     by {
         assert(block_roles_ok_fields(
-            cache, owners, groups, holds, copies, ghost_held, ghost_priv, ghost_commit, bid,
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit, bid,
         ));
     };
 }
@@ -2877,13 +2971,14 @@ pub(crate) proof fn lemma_roles_ok_drop_ghost_commit(
     groups: Seq<Group>,
     holds: Seq<Vec<BlockId>>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     ghost_held: spec_fn(BlockId) -> nat,
     ghost_priv: spec_fn(BlockId) -> nat,
     ghost_commit: spec_fn(BlockId) -> nat,
     id: BlockId,
 )
     requires
-        roles_ok_fields(cache, owners, groups, holds, copies, ghost_held, ghost_priv, ghost_commit),
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit),
     ensures
         roles_ok_fields(
             cache,
@@ -2891,6 +2986,7 @@ pub(crate) proof fn lemma_roles_ok_drop_ghost_commit(
             groups,
             holds,
             copies,
+            imported,
             ghost_held,
             ghost_priv,
             held_dec(ghost_commit, id, 1),
@@ -2899,11 +2995,11 @@ pub(crate) proof fn lemma_roles_ok_drop_ghost_commit(
     let new_gc = held_dec(ghost_commit, id, 1);
     assert forall|bid: BlockId|
         #[trigger] block_roles_ok_fields(
-            cache, owners, groups, holds, copies, ghost_held, ghost_priv, new_gc, bid,
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, new_gc, bid,
         )
     by {
         assert(block_roles_ok_fields(
-            cache, owners, groups, holds, copies, ghost_held, ghost_priv, ghost_commit, bid,
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit, bid,
         ));
     };
 }
@@ -2916,26 +3012,27 @@ pub(crate) proof fn lemma_roles_ok_ghost_held_monotone(
     groups: Seq<Group>,
     holds: Seq<Vec<BlockId>>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     old_gh: spec_fn(BlockId) -> nat,
     new_gh: spec_fn(BlockId) -> nat,
     ghost_priv: spec_fn(BlockId) -> nat,
     ghost_commit: spec_fn(BlockId) -> nat,
 )
     requires
-        roles_ok_fields(cache, owners, groups, holds, copies, old_gh, ghost_priv, ghost_commit),
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, old_gh, ghost_priv, ghost_commit),
         forall|bid: BlockId|
             held_at(ghost_priv, bid) <= held_at(new_gh, bid)
                 && held_at(ghost_commit, bid) <= held_at(new_gh, bid),
     ensures
-        roles_ok_fields(cache, owners, groups, holds, copies, new_gh, ghost_priv, ghost_commit),
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, new_gh, ghost_priv, ghost_commit),
 {
     assert forall|bid: BlockId|
         #[trigger] block_roles_ok_fields(
-            cache, owners, groups, holds, copies, new_gh, ghost_priv, ghost_commit, bid,
+            cache, owners, groups, holds, copies, imported, new_gh, ghost_priv, ghost_commit, bid,
         )
     by {
         assert(block_roles_ok_fields(
-            cache, owners, groups, holds, copies, old_gh, ghost_priv, ghost_commit, bid,
+            cache, owners, groups, holds, copies, imported, old_gh, ghost_priv, ghost_commit, bid,
         ));
     };
 }
@@ -3379,6 +3476,7 @@ proof fn lemma_owner_table_insert_commits(
                 pre.groups.vals_spec(),
                 pre.holds.vals_spec(),
                 pre.copies.vals_spec(),
+                pre.imported_sources.vals_spec(),
                 pre.ghost_held@,
                 pre.ghost_priv@,
                 pre.ghost_commit@,
@@ -3414,6 +3512,7 @@ proof fn lemma_owner_table_insert_commits(
                         pre.groups.vals_spec(),
                         pre.holds.vals_spec(),
                         pre.copies.vals_spec(),
+                        pre.imported_sources.vals_spec(),
                         pre.ghost_held@,
                         pre.ghost_priv@,
                         pre.ghost_commit@,
@@ -3558,6 +3657,7 @@ pub(crate) open spec fn copies_valid_mem_wf(
                     &&& (cp.write as int) < blocks.len()
                     &&& blocks[cp.write as int].is_some()
                     &&& blocks[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& blocks[cp.write as int].unwrap().has_storage_spec()
                 }
                 _ => true,
             }
@@ -3626,6 +3726,431 @@ pub(crate) open spec fn block_seen_spec(
         0 <= ci < cache.len() && 0 <= d < cache[ci].device@.len()
             && (#[trigger] cache[ci].device@[d]).0 == bid
             ==> spec_visible_client(sessions, cache[ci].device@[d].1, client)
+}
+
+/// Per-entry predicate for [`imported_sources_wf`]: `bid` is live with non-empty validity and
+/// backing storage, `key.client` is an open session, and every owner pinning `bid` belongs to
+/// `key.client`.
+pub(crate) open spec fn imported_entry_wf(
+    key: ImportSourceKey,
+    bid: BlockId,
+    blocks: Seq<Option<Block>>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+) -> bool {
+    &&& (bid as int) < blocks.len()
+    &&& blocks[bid as int].is_some()
+    &&& blocks[bid as int].unwrap().valid.nonempty_spec()
+    &&& blocks[bid as int].unwrap().has_storage_spec()
+    &&& sessions.dom().contains(key.client)
+    &&& forall|o: (ClientId, OwnerId)|
+        #[trigger] owner_pins(owners, o, bid) ==> o.0 == key.client
+}
+
+/// Session-scoped cross-layout import deduplication invariant (`SessionScopedImportDedup`):
+/// every entry `(key, bid)` in `imported_sources` points to a live block with non-empty validity
+/// and backing storage, belongs to an open destination session (`LeakedImportDedupOnClose`
+/// prevented), and is shared-mounted only by owners of `key.client` (`CrossSessionDedupLeak`
+/// prevented).
+#[verifier::opaque]
+pub(crate) open spec fn imported_sources_wf(
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    blocks: Seq<Option<Block>>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+) -> bool {
+    &&& imported_keys.len() == imported_vals.len()
+    &&& forall|i: int| 0 <= i < imported_keys.len() ==>
+        imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], blocks, owners, sessions)
+}
+
+/// [`imported_sources_wf`] carries over an owner-map change when any newly added pin `(o, b)` is
+/// either absent from `imported_sources` or belongs to the entry's own destination session.
+pub(crate) proof fn lemma_imported_sources_owners(
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    blocks: Seq<Option<Block>>,
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+    client: ClientId,
+    added: spec_fn(BlockId) -> bool,
+)
+    requires
+        imported_sources_wf(imported_keys, imported_vals, blocks, pre, sessions),
+        forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post, o, b)
+            ==> owner_pins(pre, o, b) || (o.0 == client && added(b)),
+        forall|i: int| 0 <= i < imported_keys.len() && i < imported_vals.len() && added(imported_vals[i])
+            ==> (#[trigger] imported_keys[i]).client == client,
+    ensures
+        imported_sources_wf(imported_keys, imported_vals, blocks, post, sessions),
+{
+    reveal(imported_sources_wf);
+    assert forall|i: int| 0 <= i < imported_keys.len() implies
+        imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], blocks, post, sessions)
+    by {
+        let key = imported_keys[i];
+        let bid = imported_vals[i];
+        assert(imported_entry_wf(key, bid, blocks, pre, sessions));
+        assert forall|o: (ClientId, OwnerId)|
+            #[trigger] owner_pins(post, o, bid) implies o.0 == key.client
+        by {
+            if !owner_pins(pre, o, bid) {
+                assert(o.0 == client && added(bid));
+                assert(imported_keys[i].client == client);
+            }
+        };
+    };
+}
+
+/// Isolated proof helper for `BufferPool::pin`: pinning cached device blocks never adds a pin to
+/// any block indexed by `imported_sources` (`block_roles_ok_fields` forbids `cr > 0 && imp > 0`).
+pub(crate) proof fn lemma_pin_imported_sources(
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    blocks_vec: Seq<Option<Block>>,
+    pre_owners_map: Map<(ClientId, OwnerId), Owner>,
+    post_owners_map: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+    cache_vals: Seq<Entry>,
+    pre_owners_vals: Seq<Owner>,
+    groups_vals: Seq<Group>,
+    holds_vals: Seq<Vec<BlockId>>,
+    copies_vals: Seq<Vec<Copy>>,
+    pre_gh: spec_fn(BlockId) -> nat,
+    gp: spec_fn(BlockId) -> nat,
+    gc: spec_fn(BlockId) -> nat,
+    pinned: Seq<BlockId>,
+    client: ClientId,
+)
+    requires
+        imported_sources_wf(imported_keys, imported_vals, blocks_vec, pre_owners_map, sessions),
+        forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post_owners_map, o, b)
+            ==> owner_pins(pre_owners_map, o, b) || (o.0 == client && pinned.contains(b)),
+        forall|j: int| 0 <= j < pinned.len() ==>
+            seq_sum(cache_vals, f_entry_device_refs(#[trigger] pinned[j])) == 1,
+        forall|b: BlockId| #[trigger] block_roles_ok_fields(
+            cache_vals,
+            pre_owners_vals,
+            groups_vals,
+            holds_vals,
+            copies_vals,
+            imported_vals,
+            pre_gh,
+            gp,
+            gc,
+            b,
+        ),
+    ensures
+        imported_sources_wf(imported_keys, imported_vals, blocks_vec, post_owners_map, sessions),
+{
+    reveal(imported_sources_wf);
+    let added = |b: BlockId| pinned.contains(b);
+    assert forall|i: int| 0 <= i < imported_keys.len() && i < imported_vals.len() && added(imported_vals[i])
+        implies (#[trigger] imported_keys[i]).client == client
+    by {
+        let b = imported_vals[i];
+        let j = choose|j: int| 0 <= j < pinned.len() && pinned[j] == b;
+        lemma_seq_sum_at(imported_vals, i, f_bid_count(b));
+        assert(block_roles_ok_fields(
+            cache_vals,
+            pre_owners_vals,
+            groups_vals,
+            holds_vals,
+            copies_vals,
+            imported_vals,
+            pre_gh,
+            gp,
+            gc,
+            b,
+        ));
+        assert(seq_sum(cache_vals, f_entry_device_refs(pinned[j])) == 1);
+    };
+    lemma_imported_sources_owners(
+        imported_keys,
+        imported_vals,
+        blocks_vec,
+        pre_owners_map,
+        post_owners_map,
+        sessions,
+        client,
+        added,
+    );
+}
+
+/// Isolated proof helper for `BufferPool::owner_table_insert`: preserves both P5 pin visibility
+/// (`pins_visible_wf`) and session-scoped import deduplication (`imported_sources_wf`) when
+/// inserting `held` into `okey`'s table.
+pub(crate) proof fn lemma_owner_table_insert_visibility(
+    cache: &crate::collections::DenseMap<Key, Entry>,
+    imported_sources: &crate::collections::DenseMap<ImportSourceKey, BlockId>,
+    blocks: Seq<Option<Block>>,
+    pre_owners: Seq<Owner>,
+    pre_owners_map: Map<(ClientId, OwnerId), Owner>,
+    post_owners_map: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+    groups_vals: Seq<Group>,
+    holds_vals: Seq<Vec<BlockId>>,
+    copies_vals: Seq<Vec<Copy>>,
+    pre_gh: spec_fn(BlockId) -> nat,
+    pre_gp: spec_fn(BlockId) -> nat,
+    gc: spec_fn(BlockId) -> nat,
+    okey: (ClientId, OwnerId),
+    pre_owner: Owner,
+    new_owner: Owner,
+    class: int,
+    held: Held,
+)
+    requires
+        cache.wf(),
+        imported_sources.wf(),
+        pins_visible_wf(pre_owners_map, cache.map_view(), sessions),
+        imported_sources_wf(
+            imported_sources.keys_spec(),
+            imported_sources.vals_spec(),
+            blocks,
+            pre_owners_map,
+            sessions,
+        ),
+        post_owners_map =~= pre_owners_map.insert(okey, new_owner),
+        pre_owners_map.dom().contains(okey),
+        pre_owners_map[okey] == pre_owner,
+        0 <= class < pre_owner.tables@.len(),
+        class < new_owner.tables@.len(),
+        new_owner.tables@ =~= pre_owner.tables@.update(class, new_owner.tables@[class]),
+        forall|b: BlockId| #[trigger] owner_table_shared_refs(new_owner.tables@[class]@, b) > 0 ==>
+            owner_table_shared_refs(pre_owner.tables@[class]@, b) > 0 || held == Held::Shared(b),
+        match held {
+            Held::Private(_) => true,
+            Held::Shared(b) => (
+                seq_sum(cache.vals_spec(), f_entry_device_refs(b)) == 1
+                    && block_seen_map(cache.map_view(), sessions, b, okey.0)
+            ) || (
+                exists|k: ImportSourceKey|
+                    imported_sources.dom_spec().contains(k)
+                        && (#[trigger] imported_sources.map_view()[k]) == b
+                        && k.client == okey.0
+            ),
+        },
+        forall|b: BlockId| #[trigger] block_roles_ok_fields(
+            cache.vals_spec(),
+            pre_owners,
+            groups_vals,
+            holds_vals,
+            copies_vals,
+            imported_sources.vals_spec(),
+            pre_gh,
+            pre_gp,
+            gc,
+            b,
+        ),
+    ensures
+        pins_visible_wf(post_owners_map, cache.map_view(), sessions),
+        imported_sources_wf(
+            imported_sources.keys_spec(),
+            imported_sources.vals_spec(),
+            blocks,
+            post_owners_map,
+            sessions,
+        ),
+{
+    cache.lemma_wf_lens();
+    imported_sources.lemma_wf_lens();
+    let added = |b: BlockId| held == Held::Shared(b);
+    assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post_owners_map, o, b)
+        implies owner_pins(pre_owners_map, o, b) || (o.0 == okey.0 && added(b))
+    by {
+        if o == okey {
+            lemma_seq_sum_update(
+                pre_owner.tables@,
+                class,
+                new_owner.tables@[class],
+                f_owner_table_shared_refs(b),
+            );
+            if !owner_pins(pre_owners_map, o, b) {
+                lemma_seq_sum_at(pre_owner.tables@, class, f_owner_table_shared_refs(b));
+                assert(owner_table_shared_refs(pre_owner.tables@[class]@, b) == 0);
+                assert(owner_table_shared_refs(new_owner.tables@[class]@, b) > 0);
+                assert(held == Held::Shared(b));
+            }
+        } else {
+            assert(post_owners_map[o] == pre_owners_map[o]);
+        }
+    };
+    assert forall|k: Key, d: int|
+        cache.map_view().dom().contains(k)
+            && 0 <= d < cache.map_view()[k].device@.len()
+            && added((#[trigger] cache.map_view()[k].device@[d]).0)
+    implies spec_visible_client(sessions, cache.map_view()[k].device@[d].1, okey.0)
+    by {
+        let b = cache.map_view()[k].device@[d].0;
+        let ci = choose|ci: int| 0 <= ci < cache.keys_spec().len() && cache.keys_spec()[ci] == k;
+        cache.lemma_map_view_at(ci);
+        lemma_seq_sum_at(cache.vals_spec()[ci].device@, d, f_device_refs(b));
+        lemma_seq_sum_at(cache.vals_spec(), ci, f_entry_device_refs(b));
+        if !block_seen_map(cache.map_view(), sessions, b, okey.0) {
+            let ik = choose|ik: ImportSourceKey|
+                imported_sources.dom_spec().contains(ik)
+                    && (#[trigger] imported_sources.map_view()[ik]) == b
+                    && ik.client == okey.0;
+            let ii = choose|ii: int| 0 <= ii < imported_sources.keys_spec().len()
+                && imported_sources.keys_spec()[ii] == ik;
+            imported_sources.lemma_map_view_at(ii);
+            lemma_seq_sum_at(imported_sources.vals_spec(), ii, f_bid_count(b));
+            assert(block_roles_ok_fields(
+                cache.vals_spec(),
+                pre_owners,
+                groups_vals,
+                holds_vals,
+                copies_vals,
+                imported_sources.vals_spec(),
+                pre_gh,
+                pre_gp,
+                gc,
+                b,
+            ));
+        }
+        assert(block_seen_map(cache.map_view(), sessions, b, okey.0));
+    };
+    lemma_pins_visible_owners(
+        pre_owners_map,
+        post_owners_map,
+        cache.map_view(),
+        sessions,
+        okey.0,
+        added,
+    );
+    assert forall|i: int|
+        0 <= i < imported_sources.keys_spec().len()
+            && i < imported_sources.vals_spec().len()
+            && added(imported_sources.vals_spec()[i])
+    implies (#[trigger] imported_sources.keys_spec()[i]).client == okey.0
+    by {
+        let b = imported_sources.vals_spec()[i];
+        lemma_seq_sum_at(imported_sources.vals_spec(), i, f_bid_count(b));
+        assert(block_roles_ok_fields(
+            cache.vals_spec(),
+            pre_owners,
+            groups_vals,
+            holds_vals,
+            copies_vals,
+            imported_sources.vals_spec(),
+            pre_gh,
+            pre_gp,
+            gc,
+            b,
+        ));
+        let ik = choose|ik: ImportSourceKey|
+            imported_sources.dom_spec().contains(ik)
+                && (#[trigger] imported_sources.map_view()[ik]) == b
+                && ik.client == okey.0;
+        let ii = choose|ii: int| 0 <= ii < imported_sources.keys_spec().len()
+            && imported_sources.keys_spec()[ii] == ik;
+        imported_sources.lemma_map_view_at(ii);
+        if i != ii {
+            if i < ii {
+                crate::collections::lemma_seq_sum_two_at(
+                    imported_sources.vals_spec(),
+                    i,
+                    ii,
+                    f_bid_count(b),
+                );
+            } else {
+                crate::collections::lemma_seq_sum_two_at(
+                    imported_sources.vals_spec(),
+                    ii,
+                    i,
+                    f_bid_count(b),
+                );
+            }
+        }
+        assert(imported_sources.keys_spec()[i] == ik);
+    };
+    lemma_imported_sources_owners(
+        imported_sources.keys_spec(),
+        imported_sources.vals_spec(),
+        blocks,
+        pre_owners_map,
+        post_owners_map,
+        sessions,
+        okey.0,
+        added,
+    );
+}
+
+/// [`imported_sources_wf`] carries over a change of one owner `key` to `next` whose tables add
+/// no shared pins.
+pub(crate) proof fn lemma_imported_sources_owner_same(
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    blocks: Seq<Option<Block>>,
+    pre: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+    key: (ClientId, OwnerId),
+    next: Owner,
+)
+    requires
+        imported_sources_wf(imported_keys, imported_vals, blocks, pre, sessions),
+        pre.dom().contains(key),
+        forall|b: BlockId| #[trigger] owner_shared_refs(next, b) > 0 ==> owner_shared_refs(pre[key], b) > 0,
+    ensures
+        imported_sources_wf(imported_keys, imported_vals, blocks, pre.insert(key, next), sessions),
+{
+    let post = pre.insert(key, next);
+    assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post, o, b)
+        implies owner_pins(pre, o, b)
+    by {
+        if o == key {
+            assert(owner_shared_refs(next, b) > 0);
+        }
+    };
+    lemma_imported_sources_owners(
+        imported_keys,
+        imported_vals,
+        blocks,
+        pre,
+        post,
+        sessions,
+        key.0,
+        |_b: BlockId| false,
+    );
+}
+
+/// [`imported_sources_wf`] carries over block-metadata updates that preserve liveness, non-empty
+/// validity, and backing storage of every previously live block.
+pub(crate) proof fn lemma_blocks_meta_preserves_imported_sources(
+    old_blocks: Seq<Option<Block>>,
+    new_blocks: Seq<Option<Block>>,
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+)
+    requires
+        imported_sources_wf(imported_keys, imported_vals, old_blocks, owners, sessions),
+        new_blocks.len() >= old_blocks.len(),
+        forall|bid: int| 0 <= bid < old_blocks.len() && old_blocks[bid].is_some() ==> {
+            &&& new_blocks[bid].is_some()
+            &&& (old_blocks[bid].unwrap().valid.nonempty_spec()
+                ==> new_blocks[bid].unwrap().valid.nonempty_spec())
+            &&& (old_blocks[bid].unwrap().has_storage_spec()
+                ==> new_blocks[bid].unwrap().has_storage_spec())
+        },
+    ensures
+        imported_sources_wf(imported_keys, imported_vals, new_blocks, owners, sessions),
+{
+    reveal(imported_sources_wf);
+    assert forall|i: int| 0 <= i < imported_keys.len() implies
+        imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], new_blocks, owners, sessions)
+    by {
+        let key = imported_keys[i];
+        let bid = imported_vals[i];
+        assert(imported_entry_wf(key, bid, old_blocks, owners, sessions));
+        assert(old_blocks[bid as int].is_some());
+        assert(old_blocks[bid as int].unwrap().valid.nonempty_spec());
+        assert(old_blocks[bid as int].unwrap().has_storage_spec());
+    };
 }
 
 /// P5 pin visibility: a device copy that an epoch on trial made is pinned only by owners of
@@ -3779,6 +4304,7 @@ pub(crate) proof fn lemma_pins_visible_entry(
             }
         } else {
             assert(post[k] == pre[k]);
+            assert(device_pins_visible(owners, sessions, pre[k].device@[d]));
         }
     };
     let gone = pre.remove(key);
@@ -4542,6 +5068,7 @@ proof fn lemma_share_swap_refs_and_roles(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     pre_gh: spec_fn(BlockId) -> nat,
     new_gh: spec_fn(BlockId) -> nat,
     gp: spec_fn(BlockId) -> nat,
@@ -4549,8 +5076,8 @@ proof fn lemma_share_swap_refs_and_roles(
     new_gc: spec_fn(BlockId) -> nat,
 )
     requires
-        refs_balanced_fields(blocks, pre_gh, pre_cache, pre_owners, groups, holds, borrows, placing, copies),
-        roles_ok_fields(pre_cache, pre_owners, groups, holds, copies, pre_gh, gp, pre_gc),
+        refs_balanced_fields(blocks, pre_gh, pre_cache, pre_owners, groups, holds, borrows, placing, copies, imported),
+        roles_ok_fields(pre_cache, pre_owners, groups, holds, copies, imported, pre_gh, gp, pre_gc),
         held_at(pre_gh, block) >= 1,
         held_at(pre_gc, block) >= 1,
         new_gh == held_dec(pre_gh, block, 1),
@@ -4579,8 +5106,8 @@ proof fn lemma_share_swap_refs_and_roles(
             None => new_owners == pre_owners && seq_sum(pre_owners, f_owner_priv_refs(block)) == 0,
         },
     ensures
-        refs_balanced_fields(blocks, new_gh, new_cache, new_owners, groups, holds, borrows, placing, copies),
-        roles_ok_fields(new_cache, new_owners, groups, holds, copies, new_gh, gp, new_gc),
+        refs_balanced_fields(blocks, new_gh, new_cache, new_owners, groups, holds, borrows, placing, copies, imported),
+        roles_ok_fields(new_cache, new_owners, groups, holds, copies, imported, new_gh, gp, new_gc),
         forall|b: BlockId| #[trigger] seq_sum(new_owners, f_owner_priv_refs(b))
             + (if new_owner_ghost.is_some() && b == block { 1nat } else { 0nat })
             == seq_sum(pre_owners, f_owner_priv_refs(b)),
@@ -4589,7 +5116,7 @@ proof fn lemma_share_swap_refs_and_roles(
         forall|b: BlockId| #[trigger] seq_sum(new_cache, f_entry_host_refs(b))
             == seq_sum(pre_cache, f_entry_host_refs(b)),
 {
-    assert(block_roles_ok_fields(pre_cache, pre_owners, groups, holds, copies, pre_gh, gp, pre_gc, block));
+    assert(block_roles_ok_fields(pre_cache, pre_owners, groups, holds, copies, imported, pre_gh, gp, pre_gc, block));
     assert forall|b: BlockId| #[trigger] seq_sum(new_owners, f_owner_refs(b))
         == seq_sum(pre_owners, f_owner_refs(b))
     by {
@@ -4644,17 +5171,17 @@ proof fn lemma_share_swap_refs_and_roles(
         lemma_seq_sum_update(pre_cache, cidx, new_entry, f_entry_host_refs(b));
     };
     assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-        blocks, new_gh, new_cache, new_owners, groups, holds, borrows, placing, copies, b,
+        blocks, new_gh, new_cache, new_owners, groups, holds, borrows, placing, copies, imported, b,
     ) by {
         assert(block_refs_ok_fields(
-            blocks, pre_gh, pre_cache, pre_owners, groups, holds, borrows, placing, copies, b,
+            blocks, pre_gh, pre_cache, pre_owners, groups, holds, borrows, placing, copies, imported, b,
         ));
     };
     assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-        new_cache, new_owners, groups, holds, copies, new_gh, gp, new_gc, b,
+        new_cache, new_owners, groups, holds, copies, imported, new_gh, gp, new_gc, b,
     ) by {
         assert(block_roles_ok_fields(
-            pre_cache, pre_owners, groups, holds, copies, pre_gh, gp, pre_gc, b,
+            pre_cache, pre_owners, groups, holds, copies, imported, pre_gh, gp, pre_gc, b,
         ));
     };
 }
@@ -5073,6 +5600,7 @@ pub(crate) proof fn lemma_blocks_meta_preserves_roles_inv(
                     &&& (cp.write as int) < new_blocks.len()
                     &&& new_blocks[cp.write as int].is_some()
                     &&& new_blocks[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& new_blocks[cp.write as int].unwrap().has_storage_spec()
                 }
                 _ => true,
             }
@@ -5106,6 +5634,9 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    sessions: Map<ClientId, u64>,
     id: BlockId,
 )
     requires
@@ -5113,7 +5644,10 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
         deferred_commits_wf(groups, owners_vals, owners_map, old_blocks),
         owners_priv_valid_wf(owners_vals, old_blocks),
         copies_valid_mem_wf(copies, old_blocks),
-        principal_refs_fields(cache, owners_vals, groups, holds, borrows, placing, copies, id) == 0,
+        imported_sources_wf(imported_keys, imported_vals, old_blocks, owners_map, sessions),
+        principal_refs_fields(
+            cache, owners_vals, groups, holds, borrows, placing, copies, imported_vals, id,
+        ) == 0,
         new_blocks.len() == old_blocks.len(),
         forall|bid: int| 0 <= bid < old_blocks.len() && bid != id as int ==>
             new_blocks[bid] == old_blocks[bid],
@@ -5122,6 +5656,7 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
         deferred_commits_wf(groups, owners_vals, owners_map, new_blocks),
         owners_priv_valid_wf(owners_vals, new_blocks),
         copies_valid_mem_wf(copies, new_blocks),
+        imported_sources_wf(imported_keys, imported_vals, new_blocks, owners_map, sessions),
 {
     assert(cache_entries_wf(cache, new_blocks)) by {
         assert forall|ci: int| 0 <= ci < cache.len() implies {
@@ -5208,6 +5743,7 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
                     &&& (cp.write as int) < new_blocks.len()
                     &&& new_blocks[cp.write as int].is_some()
                     &&& new_blocks[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& new_blocks[cp.write as int].unwrap().has_storage_spec()
                 }
                 _ => true,
             }
@@ -5217,6 +5753,20 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
                 lemma_seq_sum_at(copies[ti]@, ci, f_copy_refs(id));
                 lemma_seq_sum_at(copies, ti, f_copy_list_refs(id));
             }
+        };
+    };
+    assert(imported_sources_wf(imported_keys, imported_vals, new_blocks, owners_map, sessions)) by {
+        reveal(imported_sources_wf);
+        assert forall|i: int| 0 <= i < imported_keys.len() implies
+            imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], new_blocks, owners_map, sessions)
+        by {
+            let key = imported_keys[i];
+            let bid = imported_vals[i];
+            assert(imported_entry_wf(key, bid, old_blocks, owners_map, sessions));
+            if bid == id {
+                lemma_seq_sum_at(imported_vals, i, f_bid_count(id));
+            }
+            assert(bid != id);
         };
     };
 }
@@ -5241,13 +5791,14 @@ pub(crate) proof fn lemma_cache_remove_single_ref_refs(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     pre_gh: spec_fn(BlockId) -> nat,
     post_gh: spec_fn(BlockId) -> nat,
     id: BlockId,
 )
     requires
         forall|b: BlockId| #[trigger] block_refs_ok_fields(
-            blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, b),
+            blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, imported, b),
         0 <= cidx < pre_cache.len(),
         pre_entry == pre_cache[cidx],
         match dev_at {
@@ -5273,12 +5824,12 @@ pub(crate) proof fn lemma_cache_remove_single_ref_refs(
         post_gh == held_inc(pre_gh, id, 1),
     ensures
         forall|b: BlockId| #[trigger] block_refs_ok_fields(
-            blocks, post_gh, post_cache, owners, groups, holds, borrows, placing, copies, b),
+            blocks, post_gh, post_cache, owners, groups, holds, borrows, placing, copies, imported, b),
 {
     assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-        blocks, post_gh, post_cache, owners, groups, holds, borrows, placing, copies, b)
+        blocks, post_gh, post_cache, owners, groups, holds, borrows, placing, copies, imported, b)
     by {
-        assert(block_refs_ok_fields(blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, b));
+        assert(block_refs_ok_fields(blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, imported, b));
         match dev_at {
             Some(at) => {
                 lemma_seq_sum_remove(pre_entry.device@, at, f_device_refs(b));
@@ -5312,6 +5863,7 @@ pub(crate) proof fn lemma_cache_remove_single_ref_preserves_roles_inv(
     borrows: Seq<Vec<BlockId>>,
     placing: Seq<Placing>,
     copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
     pre_gh: spec_fn(BlockId) -> nat,
     post_gh: spec_fn(BlockId) -> nat,
     ghost_priv: spec_fn(BlockId) -> nat,
@@ -5319,11 +5871,11 @@ pub(crate) proof fn lemma_cache_remove_single_ref_preserves_roles_inv(
     id: BlockId,
 )
     requires
-        block_refs_ok_fields(blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, id),
+        block_refs_ok_fields(blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, imported, id),
         (id as int) < blocks.len(),
         blocks[id as int].is_some(),
         blocks[id as int].unwrap().refs == 1,
-        roles_ok_fields(pre_cache, owners, groups, holds, copies, pre_gh, ghost_priv, ghost_commit),
+        roles_ok_fields(pre_cache, owners, groups, holds, copies, imported, pre_gh, ghost_priv, ghost_commit),
         cache_entries_wf(pre_cache, blocks),
         fill_copies_cache_wf(copies, pre_cache),
         0 <= cidx < pre_cache.len(),
@@ -5358,7 +5910,7 @@ pub(crate) proof fn lemma_cache_remove_single_ref_preserves_roles_inv(
             && seq_sum(post_cache, f_entry_host_refs(bid))
                 + (if dev_at.is_none() && bid == id { 1nat } else { 0nat })
                 == seq_sum(pre_cache, f_entry_host_refs(bid)),
-        roles_ok_fields(post_cache, owners, groups, holds, copies, post_gh, ghost_priv, ghost_commit),
+        roles_ok_fields(post_cache, owners, groups, holds, copies, imported, post_gh, ghost_priv, ghost_commit),
         cache_entries_wf(post_cache, blocks),
         fill_copies_cache_wf(copies, post_cache),
 {
@@ -5397,12 +5949,12 @@ pub(crate) proof fn lemma_cache_remove_single_ref_preserves_roles_inv(
         }
     };
 
-    assert(roles_ok_fields(post_cache, owners, groups, holds, copies, post_gh, ghost_priv, ghost_commit)) by {
+    assert(roles_ok_fields(post_cache, owners, groups, holds, copies, imported, post_gh, ghost_priv, ghost_commit)) by {
         assert forall|bid: BlockId| #[trigger] block_roles_ok_fields(
-            post_cache, owners, groups, holds, copies, post_gh, ghost_priv, ghost_commit, bid,
+            post_cache, owners, groups, holds, copies, imported, post_gh, ghost_priv, ghost_commit, bid,
         ) by {
             assert(block_roles_ok_fields(
-                pre_cache, owners, groups, holds, copies, pre_gh, ghost_priv, ghost_commit, bid,
+                pre_cache, owners, groups, holds, copies, imported, pre_gh, ghost_priv, ghost_commit, bid,
             ));
         };
     };
@@ -5634,6 +6186,12 @@ pub struct BufferPool {
     pub(crate) lends: DenseMap<(ClientId, OwnerId), (u64, u16)>,
     /// What each import keeps until its task starts and ends.
     pub(crate) imports: DenseMap<(QueueId, RequestId), lends::Import>,
+    /// Session-scoped cross-layout import deduplication index: maps an immutable source block
+    /// imported into `(dst_client, dst_group, dst_class)` to its target [`BlockId`] without
+    /// touching `self.cache`.
+    pub(crate) imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    /// Monotonic counter assigning each newly created [`Block`] a unique `uid` (`>= 1`).
+    pub(crate) next_block_uid: u64,
     /// The blocks of a lend another host's Storage Server borrowed.
     pub(crate) borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
 
@@ -5754,6 +6312,7 @@ impl BufferPool {
         &&& self.holds.wf()
         &&& self.lends.wf()
         &&& self.imports.wf()
+        &&& self.imported_sources.wf()
         &&& self.borrows.wf()
         &&& self.traces.wf()
         &&& self.completions.wf()
@@ -5769,7 +6328,7 @@ impl BufferPool {
         &&& self.asked.wf()
     }
 
-    /// Exact 7-table principal reference count for `bid`.
+    /// Exact 8-table principal reference count for `bid`.
     pub open(crate) spec fn principal_refs(&self, bid: BlockId) -> nat {
         principal_refs_fields(
             self.cache.vals_spec(),
@@ -5779,11 +6338,12 @@ impl BufferPool {
             self.borrows.vals_spec(),
             self.placing.vals_spec(),
             self.copies.vals_spec(),
+            self.imported_sources.vals_spec(),
             bid,
         )
     }
 
-    /// Exact 7-table reference-count balance across every `BlockId` (including in-flight
+    /// Exact 8-table reference-count balance across every `BlockId` (including in-flight
     /// temporary references tracked in `ghost_held`).
     pub open(crate) spec fn refs_balanced(&self) -> bool {
         refs_balanced_fields(
@@ -5796,6 +6356,7 @@ impl BufferPool {
             self.borrows.vals_spec(),
             self.placing.vals_spec(),
             self.copies.vals_spec(),
+            self.imported_sources.vals_spec(),
         )
     }
 
@@ -5808,6 +6369,7 @@ impl BufferPool {
             self.groups.vals_spec(),
             self.holds.vals_spec(),
             self.copies.vals_spec(),
+            self.imported_sources.vals_spec(),
             self.ghost_held@,
             self.ghost_priv@,
             self.ghost_commit@,
@@ -5835,6 +6397,13 @@ impl BufferPool {
         )
         &&& pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())
         &&& fills_visible_wf(self.copies.map_view(), self.cache.map_view(), self.sessions.map_view())
+        &&& imported_sources_wf(
+            self.imported_sources.keys_spec(),
+            self.imported_sources.vals_spec(),
+            self.blocks@,
+            self.owners.map_view(),
+            self.sessions.map_view(),
+        )
     }
 
     /// No session is part-way through `close` (between the removal of its groups and of its
@@ -5891,6 +6460,7 @@ impl BufferPool {
             self.borrows.vals_spec(),
             self.placing.vals_spec(),
             self.copies.vals_spec(),
+            self.imported_sources.vals_spec(),
             bid,
         ));
     }
@@ -5958,6 +6528,8 @@ impl BufferPool {
             holds: DenseMap::new(),
             lends: DenseMap::new(),
             imports: DenseMap::new(),
+            imported_sources: DenseMap::new(),
+            next_block_uid: 1,
             borrows: DenseMap::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
@@ -5979,6 +6551,7 @@ impl BufferPool {
             // An empty pool has no cache entries, so no device copy to check.
             reveal(pins_visible_wf);
             reveal(fills_visible_wf);
+            reveal(imported_sources_wf);
             res.lemma_new_refines_spec_safety();
         }
         res
@@ -6443,6 +7016,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).ghost_priv@ == old(self).ghost_priv@,
             final(self).ghost_commit@ == old(self).ghost_commit@,
             final(self).blocks@.len() == old(self).blocks@.len(),
@@ -6486,6 +7060,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -6498,6 +7073,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -6510,6 +7086,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -6522,6 +7099,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_held@,
                         self.ghost_priv@,
@@ -6535,6 +7113,14 @@ impl BufferPool {
                         self.owners.map_view(),
                         self.groups.vals_spec(),
                         self.copies.vals_spec(),
+                    );
+                    lemma_blocks_meta_preserves_imported_sources(
+                        pre_blocks,
+                        self.blocks@,
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
                     );
                 } else {
                     assert(self.blocks@ =~= pre_blocks);
@@ -6564,6 +7150,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
                 &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -6594,6 +7181,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -6606,6 +7194,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
@@ -6617,6 +7206,14 @@ impl BufferPool {
                     self.owners.map_view(),
                     self.groups.vals_spec(),
                     self.copies.vals_spec(),
+                );
+                lemma_blocks_meta_preserves_imported_sources(
+                    pre_blocks,
+                    self.blocks@,
+                    self.imported_sources.keys_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
                 );
             }
         }
@@ -6644,6 +7241,7 @@ impl BufferPool {
             final(self).classes == old(self).classes,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
                 &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -6677,6 +7275,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -6689,6 +7288,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
@@ -6700,6 +7300,14 @@ impl BufferPool {
                     self.owners.map_view(),
                     self.groups.vals_spec(),
                     self.copies.vals_spec(),
+                );
+                lemma_blocks_meta_preserves_imported_sources(
+                    pre_blocks,
+                    self.blocks@,
+                    self.imported_sources.keys_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
                 );
             }
         }
@@ -6733,6 +7341,7 @@ impl BufferPool {
             final(self).borrows == old(self).borrows,
             final(self).placing == old(self).placing,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() && b != id as int ==>
                 final(self).blocks@[b] == old(self).blocks@[b],
@@ -6766,6 +7375,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -6778,6 +7388,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
@@ -6794,6 +7405,14 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.copies.vals_spec(),
                     );
+                    lemma_blocks_meta_preserves_imported_sources(
+                        pre_blocks,
+                        self.blocks@,
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                    );
                 } else {
                     assert(block_roles_ok_fields(
                         self.cache.vals_spec(),
@@ -6801,6 +7420,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -6922,6 +7542,7 @@ impl BufferPool {
                                     &&& (cp.write as int) < self.blocks@.len()
                                     && self.blocks@[cp.write as int].is_some()
                                     && self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                                    && self.blocks@[cp.write as int].unwrap().has_storage_spec()
                                 }
                                 _ => true,
                             }
@@ -6945,6 +7566,39 @@ impl BufferPool {
                                 }
                                 _ => {}
                             }
+                        };
+                    };
+                    assert(imported_sources_wf(
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.blocks@,
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                    )) by {
+                        reveal(imported_sources_wf);
+                        self.imported_sources.lemma_wf_lens();
+                        assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                            imported_entry_wf(
+                                #[trigger] self.imported_sources.keys_spec()[i],
+                                self.imported_sources.vals_spec()[i],
+                                self.blocks@,
+                                self.owners.map_view(),
+                                self.sessions.map_view(),
+                            )
+                        by {
+                            let key = self.imported_sources.keys_spec()[i];
+                            let bid = self.imported_sources.vals_spec()[i];
+                            assert(imported_entry_wf(
+                                key,
+                                bid,
+                                pre_blocks,
+                                self.owners.map_view(),
+                                self.sessions.map_view(),
+                            ));
+                            if bid == id {
+                                lemma_seq_sum_at(self.imported_sources.vals_spec(), i, f_bid_count(id));
+                            }
+                            assert(bid != id);
                         };
                     };
                 }
@@ -6977,6 +7631,7 @@ impl BufferPool {
             final(self).borrows == old(self).borrows,
             final(self).placing == old(self).placing,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
                 &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -7012,6 +7667,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -7024,6 +7680,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -7037,6 +7694,14 @@ impl BufferPool {
                         self.owners.map_view(),
                         self.groups.vals_spec(),
                         self.copies.vals_spec(),
+                    );
+                    lemma_blocks_meta_preserves_imported_sources(
+                        pre_blocks,
+                        self.blocks@,
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
                     );
                 }
             }
@@ -7069,6 +7734,7 @@ impl BufferPool {
             final(self).borrows == old(self).borrows,
             final(self).placing == old(self).placing,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             (id as int) < final(self).blocks@.len() && final(self).blocks@[id as int].is_some()
                 ==> final(self).blocks@[id as int].unwrap().committed,
@@ -7109,6 +7775,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -7121,6 +7788,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -7134,6 +7802,14 @@ impl BufferPool {
                         self.owners.map_view(),
                         self.groups.vals_spec(),
                         self.copies.vals_spec(),
+                    );
+                    lemma_blocks_meta_preserves_imported_sources(
+                        pre_blocks,
+                        self.blocks@,
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
                     );
                 }
             }
@@ -7164,6 +7840,7 @@ impl BufferPool {
             final(self).borrows == old(self).borrows,
             final(self).placing == old(self).placing,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
                 &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -7199,6 +7876,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -7211,6 +7889,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -7224,6 +7903,14 @@ impl BufferPool {
                         self.owners.map_view(),
                         self.groups.vals_spec(),
                         self.copies.vals_spec(),
+                    );
+                    lemma_blocks_meta_preserves_imported_sources(
+                        pre_blocks,
+                        self.blocks@,
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
                     );
                 }
             }
@@ -7256,6 +7943,7 @@ impl BufferPool {
             final(self).borrows == old(self).borrows,
             final(self).placing == old(self).placing,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() && b != id as int ==>
                 final(self).blocks@[b] == old(self).blocks@[b],
@@ -7290,6 +7978,14 @@ impl BufferPool {
                         self.owners.map_view(),
                         self.groups.vals_spec(),
                         self.copies.vals_spec(),
+                    );
+                    lemma_blocks_meta_preserves_imported_sources(
+                        pre_blocks,
+                        self.blocks@,
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
                     );
                 }
             }
@@ -7460,6 +8156,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 bid,
             ) by {
                 assert(block_refs_ok_fields(
@@ -7472,6 +8169,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ));
             };
@@ -7481,6 +8179,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -7491,6 +8190,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -7502,6 +8202,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
@@ -7518,6 +8219,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             id,
                         ));
                         lemma_subcounts_from_principal_refs(
@@ -7538,6 +8240,14 @@ impl BufferPool {
                 self.owners.map_view(),
                 self.groups.vals_spec(),
                 self.copies.vals_spec(),
+            );
+            lemma_blocks_meta_preserves_imported_sources(
+                old_blocks,
+                self.blocks@,
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.owners.map_view(),
+                self.sessions.map_view(),
             );
         }
         id
@@ -7635,7 +8345,11 @@ impl BufferPool {
         }
         let mut runs: Vec<Run> = Vec::with_capacity(1);
         runs.push(run);
-        let block = Block::new(Some(class), runs, encoding, valid, owned, 1);
+        let uid = self.next_block_uid;
+        if self.next_block_uid < u64::MAX {
+            self.next_block_uid = self.next_block_uid + 1;
+        }
+        let block = Block::new(Some(class), runs, encoding, valid, owned, 1, uid);
         proof {
             assert(block.wf(self.regions@));
             assert(regions_covered_except(self.regions@, self.blocks@, block.runs@)) by {
@@ -7753,7 +8467,11 @@ impl BufferPool {
         }
         let mut runs: Vec<Run> = Vec::with_capacity(1);
         runs.push(run);
-        let block = Block::new(None, runs, ([0u8; 32], [0u8; 32]), Validity::Everywhere, 1, 1);
+        let uid = self.next_block_uid;
+        if self.next_block_uid < u64::MAX {
+            self.next_block_uid = self.next_block_uid + 1;
+        }
+        let block = Block::new(None, runs, ([0u8; 32], [0u8; 32]), Validity::Everywhere, 1, 1, uid);
         proof {
             assert(block.wf(self.regions@));
             assert(regions_covered_except(self.regions@, self.blocks@, block.runs@)) by {
@@ -7952,6 +8670,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 bid,
             ) by {
                 assert(block_refs_ok_fields(
@@ -7964,6 +8683,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ));
             };
@@ -7975,6 +8695,14 @@ impl BufferPool {
                 self.owners.map_view(),
                 self.groups.vals_spec(),
                 self.copies.vals_spec(),
+            );
+            lemma_blocks_meta_preserves_imported_sources(
+                old_blocks,
+                self.blocks@,
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.owners.map_view(),
+                self.sessions.map_view(),
             );
         }
         true
@@ -8013,6 +8741,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources.dom_spec().subset_of(old(self).imported_sources.dom_spec()),
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b) >= 1 ==> {
                 &&& (b as int) < final(self).blocks@.len()
@@ -8056,6 +8785,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -8068,6 +8798,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
@@ -8080,6 +8811,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -8092,6 +8824,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     self.ghost_held@,
                     self.ghost_priv@,
@@ -8121,6 +8854,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -8133,6 +8867,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
@@ -8145,6 +8880,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -8157,6 +8893,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     self.ghost_held@,
                     self.ghost_priv@,
@@ -8168,8 +8905,9 @@ impl BufferPool {
                     self.lemma_held_is_live(b);
                 };
             }
-            // The holder left was the cache: in a closed region it lets go too.
-            if refs != 2 || !self.uncache_closed(id) {
+            // The holder left was the cache (in a closed region) or a stale import-dedup entry:
+            // let go of that last reference too so the block frees immediately.
+            if refs != 2 || (!self.uncache_closed(id) && !self.unimport_stale(id)) {
                 return;
             }
         }
@@ -8198,6 +8936,7 @@ impl BufferPool {
         ensures
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
             held_at(final(self).ghost_held@, id) == 0,
@@ -8229,6 +8968,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 id,
             ));
             assert(held_at(pre_gh, id) >= 1);
@@ -8250,6 +8990,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 bid,
             ) by {
                 assert(block_refs_ok_fields(
@@ -8262,6 +9003,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ));
             };
@@ -8274,6 +9016,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -8286,6 +9029,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_held@,
                 self.ghost_priv@,
@@ -8302,6 +9046,9 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.sessions.map_view(),
                 id,
             );
         }
@@ -8344,6 +9091,7 @@ impl BufferPool {
             invariant
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
+                self.imported_sources == old(self).imported_sources,
                 self.struct_inv(),
                 self.refs_balanced(),
                 regions_covered_except(self.regions@, self.blocks@, runs@.subrange(i as int, runs@.len() as int)),
@@ -8493,6 +9241,7 @@ impl BufferPool {
             invariant
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
+                self.imported_sources == old(self).imported_sources,
                 self.inv(),
                 held_eq(self.ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
                 self.ghost_priv@ == old(self).ghost_priv@,
@@ -8533,6 +9282,7 @@ impl BufferPool {
             res ==> forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             res ==> (
                 held_at(old(self).ghost_held@, id) == 0
@@ -8592,6 +9342,7 @@ impl BufferPool {
                 self.ghost_held@ == old(self).ghost_held@,
                 self.blocks@ == old(self).blocks@,
                 self.cache == old(self).cache,
+                self.imported_sources == old(self).imported_sources,
                 cidx < self.cache.keys_spec().len(),
                 dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
                 0 <= i <= dev_len,
@@ -8662,7 +9413,11 @@ impl BufferPool {
             forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                 ==> final(self).blocks@[b] == old(self).blocks@[b],
     {
-        let mut block = Block::new(Some(class), Vec::new(), encoding, valid, 1, 2);
+        let uid = self.next_block_uid;
+        if self.next_block_uid < u64::MAX {
+            self.next_block_uid = self.next_block_uid + 1;
+        }
+        let mut block = Block::new(Some(class), Vec::new(), encoding, valid, 1, 2, uid);
         block.paged = Some(paged);
         self.insert_arena_block(block)
     }
@@ -9038,6 +9793,7 @@ impl BufferPool {
         ensures
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -9067,6 +9823,7 @@ impl BufferPool {
             invariant
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
+                self.imported_sources == old(self).imported_sources,
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
@@ -9132,6 +9889,7 @@ impl BufferPool {
             invariant
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
+                self.imported_sources == old(self).imported_sources,
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
@@ -9254,6 +10012,7 @@ impl BufferPool {
         ensures
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -9510,6 +10269,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -9522,6 +10282,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                     assert(entry_refs(new_e, bid) == 0);
@@ -9542,6 +10303,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -9552,6 +10314,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -9563,6 +10326,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -9655,6 +10419,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -9667,6 +10432,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(entry_refs(new_e, b) == entry_refs(pre_e, b));
@@ -9689,6 +10455,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -9699,6 +10466,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -9710,6 +10478,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -9816,6 +10585,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -9828,6 +10598,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 lemma_seq_sum_push(pre_entry.device@, (bid, maker), f_device_refs(b));
@@ -9851,6 +10622,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 pre_gp,
                 self.ghost_commit@,
@@ -9862,6 +10634,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -9872,6 +10645,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -9883,6 +10657,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
@@ -9973,6 +10748,7 @@ impl BufferPool {
                                     self.groups.vals_spec(),
                                     self.holds.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     pre_gh,
                                     pre_gp,
                                     self.ghost_commit@,
@@ -10000,6 +10776,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 pre_gp,
                 self.ghost_commit@,
@@ -10147,6 +10924,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -10159,6 +10937,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(self.cache.vals_spec() =~= pre_cache.update(cidx as int, new_entry));
@@ -10184,6 +10963,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
                     self.ghost_commit@,
@@ -10196,6 +10976,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -10206,6 +10987,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -10217,6 +10999,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
@@ -10276,6 +11059,7 @@ impl BufferPool {
                                             self.groups.vals_spec(),
                                             self.holds.vals_spec(),
                                             self.copies.vals_spec(),
+                                            self.imported_sources.vals_spec(),
                                             pre_gh,
                                             pre_gp,
                                             self.ghost_commit@,
@@ -10316,14 +11100,21 @@ impl BufferPool {
                     && (b as int) < old(self).blocks@.len()
                     && old(self).blocks@[b as int].is_some()
                     && old(self).blocks@[b as int].unwrap().valid.nonempty_spec(),
-                Held::Shared(b) => seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1
-                    // The owner's session sees the block's device copy (P5).
-                    && block_seen_map(
-                        old(self).cache.map_view(),
-                        old(self).sessions.map_view(),
-                        b,
-                        old(self).owners.keys_spec()[oidx as int].0,
-                    ),
+                Held::Shared(b) => (
+                    seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1
+                        // The owner's session sees the block's device copy (P5).
+                        && block_seen_map(
+                            old(self).cache.map_view(),
+                            old(self).sessions.map_view(),
+                            b,
+                            old(self).owners.keys_spec()[oidx as int].0,
+                        )
+                ) || (
+                    exists|k: ImportSourceKey|
+                        old(self).imported_sources.dom_spec().contains(k)
+                            && (#[trigger] old(self).imported_sources.map_view()[k]) == b
+                            && k.client == old(self).owners.keys_spec()[oidx as int].0
+                ),
             },
         ensures
             final(self).inv(),
@@ -10351,6 +11142,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).cache == old(self).cache,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@ == old(self).blocks@,
             final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
     {
@@ -10403,6 +11195,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -10415,6 +11208,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
             };
@@ -10424,6 +11218,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -10434,6 +11229,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -10445,11 +11241,25 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
                         b,
                     ));
+                    if held == Held::Shared(b)
+                        && seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) != 1
+                    {
+                        old(self).imported_sources.lemma_wf_lens();
+                        let ik = choose|ik: ImportSourceKey|
+                            old(self).imported_sources.dom_spec().contains(ik)
+                                && (#[trigger] old(self).imported_sources.map_view()[ik]) == b
+                                && ik.client == okey.0;
+                        let ii = choose|ii: int| 0 <= ii < old(self).imported_sources.keys_spec().len()
+                            && old(self).imported_sources.keys_spec()[ii] == ik;
+                        old(self).imported_sources.lemma_map_view_at(ii);
+                        lemma_seq_sum_at(old(self).imported_sources.vals_spec(), ii, f_bid_count(b));
+                    }
                 };
             };
             if let Some(h) = prev {
@@ -10460,11 +11270,29 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
                     self.ghost_commit@,
                     pb,
                 ));
+                if held == Held::Shared(pb)
+                    && seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(pb)) != 1
+                {
+                    old(self).imported_sources.lemma_wf_lens();
+                    let ik = choose|ik: ImportSourceKey|
+                        old(self).imported_sources.dom_spec().contains(ik)
+                            && (#[trigger] old(self).imported_sources.map_view()[ik]) == pb
+                            && ik.client == okey.0;
+                    let ii = choose|ii: int| 0 <= ii < old(self).imported_sources.keys_spec().len()
+                        && old(self).imported_sources.keys_spec()[ii] == ik;
+                    old(self).imported_sources.lemma_map_view_at(ii);
+                    lemma_seq_sum_at(old(self).imported_sources.vals_spec(), ii, f_bid_count(pb));
+                }
+                lemma_seq_sum_at(pre_owners, oidx as int, f_owner_shared_refs(pb));
+                lemma_seq_sum_at(pre_owners, oidx as int, f_owner_priv_refs(pb));
+                lemma_seq_sum_at(pre_owner.tables@, class as int, f_owner_table_shared_refs(pb));
+                lemma_seq_sum_at(pre_owner.tables@, class as int, f_owner_table_priv_refs(pb));
             }
             assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
             assert(pre_owners_map[okey] == pre_owner) by {
@@ -10489,29 +11317,27 @@ impl BufferPool {
                 pos,
                 held,
             );
-            // A pin the insert adds is of a block whose device copy the owner's session sees.
-            let added = |b: BlockId| held == Held::Shared(b);
-            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
-                implies owner_pins(pre_owners_map, o, b) || (o.0 == okey.0 && added(b))
-            by {
-                if o == okey {
-                    lemma_seq_sum_update(
-                        pre_owner.tables@,
-                        class as int,
-                        new_owner.tables@[class as int],
-                        f_owner_table_shared_refs(b),
-                    );
-                } else {
-                    assert(self.owners.map_view()[o] == pre_owners_map[o]);
-                }
-            };
-            lemma_pins_visible_owners(
+            // A pin the insert adds is either a cached device copy the owner's session sees (P5)
+            // or a session-scoped imported source block belonging to this session (`okey.0`).
+            lemma_owner_table_insert_visibility(
+                &self.cache,
+                &self.imported_sources,
+                self.blocks@,
+                pre_owners,
                 pre_owners_map,
                 self.owners.map_view(),
-                self.cache.map_view(),
                 self.sessions.map_view(),
-                okey.0,
-                added,
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                pre_gh,
+                pre_gp,
+                self.ghost_commit@,
+                okey,
+                pre_owner,
+                new_owner,
+                class as int,
+                held,
             );
         }
         prev
@@ -10525,6 +11351,7 @@ impl BufferPool {
         ensures
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -10536,6 +11363,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).cache == old(self).cache,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@ == old(self).blocks@,
             final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
     {
@@ -10567,6 +11395,26 @@ impl BufferPool {
                     new_owner,
                 );
             };
+            assert(imported_sources_wf(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+            )) by {
+                old(self).owners.lemma_map_view_at(oidx as int);
+                assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+                assert(new_owner.tables == pre_owners_map[okey].tables);
+                lemma_imported_sources_owner_same(
+                    self.imported_sources.keys_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.blocks@,
+                    pre_owners_map,
+                    self.sessions.map_view(),
+                    okey,
+                    new_owner,
+                );
+            };
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.blocks@,
                 self.ghost_held@,
@@ -10577,6 +11425,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -10589,6 +11438,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
@@ -10613,6 +11463,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -10623,6 +11474,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -10634,6 +11486,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -10841,6 +11694,16 @@ impl BufferPool {
                 client,
                 none,
             );
+            lemma_imported_sources_owners(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                pre_owners_map,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+                client,
+                none,
+            );
             reveal(crate::collections::dense_remove_vals_spec);
             if res.is_some() {
                 let o = res.unwrap();
@@ -10864,6 +11727,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -10876,6 +11740,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_owners, idx, f_owner_refs(b));
@@ -10898,6 +11763,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -10908,6 +11774,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -10919,6 +11786,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -10957,6 +11825,7 @@ impl BufferPool {
                                         self.groups.vals_spec(),
                                         self.holds.vals_spec(),
                                         self.copies.vals_spec(),
+                                        self.imported_sources.vals_spec(),
                                         pre_gh,
                                         self.ghost_priv@,
                                         self.ghost_commit@,
@@ -10996,6 +11865,7 @@ impl BufferPool {
                                 self.groups.vals_spec(),
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 pre_gh,
                                 self.ghost_priv@,
                                 self.ghost_commit@,
@@ -11172,6 +12042,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         pre_gc,
@@ -11233,6 +12104,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -11245,6 +12117,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ));
                         assert(group_refs(new_g, b) == 0);
@@ -11256,6 +12129,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -11266,6 +12140,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -11277,6 +12152,7 @@ impl BufferPool {
                                 pre_groups,
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 pre_gh,
                                 pre_gp,
                                 pre_gc,
@@ -11307,6 +12183,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -11319,6 +12196,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ));
                         assert(group_refs(new_g, b) == 0);
@@ -11330,6 +12208,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -11340,6 +12219,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -11351,6 +12231,7 @@ impl BufferPool {
                                 pre_groups,
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 pre_gh,
                                 pre_gp,
                                 pre_gc,
@@ -11392,6 +12273,7 @@ impl BufferPool {
                             pre_groups,
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             pre_gp,
                             pre_gc,
@@ -11406,6 +12288,7 @@ impl BufferPool {
                             pre_groups,
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             pre_gp,
                             pre_gc,
@@ -11513,6 +12396,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -11525,6 +12409,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_groups, idx, f_group_refs(b));
@@ -11535,6 +12420,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -11545,6 +12431,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -11556,6 +12443,7 @@ impl BufferPool {
                             pre_groups,
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             self.ghost_priv@,
                             pre_gc,
@@ -11660,6 +12548,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -11672,6 +12561,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
@@ -11683,6 +12573,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -11693,6 +12584,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -11704,6 +12596,7 @@ impl BufferPool {
                         pre_groups,
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -11845,6 +12738,21 @@ impl BufferPool {
             };
             // Every existing session keeps its epoch, so every load fill stays visible.
             lemma_fills_visible_sessions(self.copies.map_view(), self.cache.map_view(), pre_sessions, sm);
+            reveal(imported_sources_wf);
+            assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                imported_entry_wf(
+                    #[trigger] self.imported_sources.keys_spec()[i],
+                    self.imported_sources.vals_spec()[i],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    sm,
+                )
+            by {
+                let ik = old(self).imported_sources.keys_spec()[i];
+                let bid = old(self).imported_sources.vals_spec()[i];
+                assert(imported_entry_wf(ik, bid, self.blocks@, self.owners.map_view(), pre_sessions));
+                assert(pre_sessions.dom().contains(ik.client));
+            };
         }
     }
 
@@ -11853,6 +12761,7 @@ impl BufferPool {
             old(self).inv(),
             forall|g: GroupId| !old(self).groups.dom_spec().contains((client, g)),
             forall|o: OwnerId| !old(self).owners.dom_spec().contains((client, o)),
+            forall|k: ImportSourceKey| old(self).imported_sources.dom_spec().contains(k) ==> k.client != client,
             forall|task: (QueueId, RequestId), ci: int|
                 old(self).copies.dom_spec().contains(task)
                     && task.0.0 == client
@@ -11928,6 +12837,25 @@ impl BufferPool {
                 }
             };
             lemma_fills_visible_sessions(self.copies.map_view(), self.cache.map_view(), pre.sessions.map_view(), sm);
+            // Every `imported_sources` entry for `client` was cleared before `sessions_remove`.
+            reveal(imported_sources_wf);
+            assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                imported_entry_wf(
+                    #[trigger] self.imported_sources.keys_spec()[i],
+                    self.imported_sources.vals_spec()[i],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    sm,
+                )
+            by {
+                self.imported_sources.lemma_map_view_at(i);
+                let ik = pre.imported_sources.keys_spec()[i];
+                let bid = pre.imported_sources.vals_spec()[i];
+                assert(imported_entry_wf(ik, bid, self.blocks@, self.owners.map_view(), pre.sessions.map_view()));
+                assert(pre.imported_sources.dom_spec().contains(ik));
+                assert(ik.client != client);
+                assert(pre.sessions.map_view().dom().contains(ik.client));
+            };
             assert forall|k: (ClientId, OwnerId)| #[trigger] self.owners.map_view().dom().contains(k)
                 implies sm.dom().contains(k.0)
             by {
@@ -12126,6 +13054,7 @@ impl BufferPool {
                 && held_at(old(self).ghost_priv@, b) == 0
                 && seq_sum(old(self).groups.vals_spec(), f_group_commit_refs(b)) == 0
                 && held_at(old(self).ghost_commit@, b) == 0
+                && seq_sum(old(self).imported_sources.vals_spec(), f_bid_count(b)) == 0
             ),
             forall|ci: int| 0 <= ci < copies@.len() ==> match (#[trigger] copies@[ci]).to {
                 Target::Slot { owner } => !copies@[ci].fill && (
@@ -12154,7 +13083,8 @@ impl BufferPool {
                         && old(self).blocks@[copies@[ci].write as int].unwrap().has_storage_spec()),
                 Target::Import { .. } => (copies@[ci].write as int) < old(self).blocks@.len()
                     && old(self).blocks@[copies@[ci].write as int].is_some()
-                    && old(self).blocks@[copies@[ci].write as int].unwrap().valid.nonempty_spec(),
+                    && old(self).blocks@[copies@[ci].write as int].unwrap().valid.nonempty_spec()
+                    && old(self).blocks@[copies@[ci].write as int].unwrap().has_storage_spec(),
                 _ => true,
             },
             copy_list_fill_disjoint(copies@),
@@ -12206,6 +13136,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@ == old(self).blocks@,
             final(self).copies.map_view() =~= old(self).copies.map_view().insert(task, copies),
     {
@@ -12251,6 +13182,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -12263,6 +13195,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     pre_vals,
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 lemma_seq_sum_push(pre_vals, ins_cs, f_copy_list_refs(b));
@@ -12273,6 +13206,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -12283,6 +13217,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -12294,6 +13229,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         pre_vals,
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
@@ -12413,6 +13349,7 @@ impl BufferPool {
     /// Pops and returns the first copy from `self.copies` at `cidx`, transferring its references
     /// to `ghost_held` (and its private write token, if any, to `ghost_priv`), along with whether
     /// the remaining list is empty.
+    #[verifier::spinoff_prover]
     pub(crate) fn copies_pop_first(&mut self, cidx: usize) -> (res: (Copy, bool))
         requires
             old(self).inv(),
@@ -12464,6 +13401,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -12476,6 +13414,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     pre_copies_vals,
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 lemma_seq_sum_remove(pre_list, 0, f_copy_refs(b));
@@ -12488,6 +13427,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -12498,6 +13438,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -12509,6 +13450,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         pre_copies_vals,
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
@@ -12713,6 +13655,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -12725,6 +13668,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         pre_vals,
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_vals, idx, f_copy_list_refs(b));
@@ -12735,6 +13679,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -12745,6 +13690,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -12756,6 +13702,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             pre_vals,
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             pre_gp,
                             self.ghost_commit@,
@@ -12932,6 +13879,7 @@ impl BufferPool {
         ensures
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -12989,6 +13937,7 @@ impl BufferPool {
         ensures
             final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
             final(self).sessions == old(self).sessions,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -13002,6 +13951,703 @@ impl BufferPool {
             final(self).blocks@ == old(self).blocks@,
     {
         self.imports.remove(&task)
+    }
+
+    /// Monotonic unique identity of live block `id` (`0` if absent or saturated).
+    pub(crate) fn block_uid(&self, id: BlockId) -> u64 {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.uid,
+                None => 0,
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Number of active session-scoped cross-layout import deduplication entries across all open
+    /// sessions (read-only observability for tests and verification harnesses).
+    pub fn imported_source_count(&self) -> usize
+        requires
+            self.inv(),
+    {
+        self.imported_sources.len()
+    }
+
+    /// Number of active session-scoped cross-layout import deduplication entries owned by
+    /// destination session `client`.
+    pub fn imported_sources_for(&self, client: ClientId) -> usize
+        requires
+            self.inv(),
+    {
+        let mut count: usize = 0;
+        let mut i: usize = 0;
+        while i < self.imported_sources.len()
+            invariant
+                self.imported_sources.wf(),
+                0 <= i <= self.imported_sources.keys_spec().len(),
+                count <= i,
+            decreases self.imported_sources.keys_spec().len() - i,
+        {
+            if self.imported_sources.key_at(i).client == client {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        count
+    }
+
+    /// Looks up a session-scoped cross-layout import deduplication entry by `key`.
+    pub(crate) fn imported_sources_find(&self, key: &ImportSourceKey) -> (res: Option<usize>)
+        requires
+            self.imported_sources.wf(),
+        ensures
+            match res {
+                Some(idx) => idx < self.imported_sources.keys_spec().len()
+                    && self.imported_sources.keys_spec()[idx as int] == *key
+                    && self.imported_sources.dom_spec().contains(*key)
+                    && self.imported_sources.map_view()[*key] == self.imported_sources.vals_spec()[idx as int],
+                None => !self.imported_sources.dom_spec().contains(*key),
+            },
+    {
+        let res = self.imported_sources.find(key);
+        proof {
+            if let Some(idx) = res {
+                self.imported_sources.lemma_map_view_at(idx as int);
+            }
+        }
+        res
+    }
+
+    /// Inserts `(key, bid)` into `self.imported_sources`, consuming one reference from
+    /// `ghost_held(bid)`. The block must be freshly finished (neither private nor cached nor
+    /// already indexed) and `key.client` must be an open session.
+    pub(crate) fn imported_sources_insert(&mut self, key: ImportSourceKey, bid: BlockId)
+        requires
+            old(self).inv(),
+            !old(self).imported_sources.dom_spec().contains(key),
+            old(self).sessions.dom_spec().contains(key.client),
+            held_at(old(self).ghost_held@, bid) >= 1,
+            held_at(old(self).ghost_priv@, bid) == 0,
+            held_at(old(self).ghost_commit@, bid) == 0,
+            seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(bid)) == 0,
+            seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(bid)) == 0,
+            seq_sum(old(self).owners.vals_spec(), f_owner_slot_refs(bid)) == 0,
+            seq_sum(old(self).owners.vals_spec(), f_owner_priv_refs(bid)) == 0,
+            seq_sum(old(self).owners.vals_spec(), f_owner_shared_refs(bid)) == 0,
+            seq_sum(old(self).groups.vals_spec(), f_group_commit_refs(bid)) == 0,
+            seq_sum(old(self).copies.vals_spec(), f_copy_list_priv_write_refs(bid)) == 0,
+            seq_sum(old(self).copies.vals_spec(), f_copy_list_slot_write_refs(bid)) == 0,
+            seq_sum(old(self).imported_sources.vals_spec(), f_bid_count(bid)) == 0,
+            (bid as int) < old(self).blocks@.len(),
+            old(self).blocks@[bid as int].is_some(),
+            old(self).blocks@[bid as int].unwrap().valid.nonempty_spec(),
+            old(self).blocks@[bid as int].unwrap().has_storage_spec(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self).imported_sources.dom_spec().contains(key),
+            final(self).imported_sources.map_view()[key] == bid,
+            forall|k: ImportSourceKey| old(self).imported_sources.dom_spec().contains(k) ==>
+                final(self).imported_sources.dom_spec().contains(k)
+                && final(self).imported_sources.map_view()[k] == old(self).imported_sources.map_view()[k],
+            keeps_pending_commits(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let ghost pre_keys = self.imported_sources.keys_spec();
+        let ghost pre_vals = self.imported_sources.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        let _ = self.imported_sources.insert(key, bid);
+        proof {
+            reveal(crate::collections::dense_insert_vals_spec);
+            self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
+            assert(self.imported_sources.keys_spec() =~= pre_keys.push(key));
+            assert(self.imported_sources.vals_spec() =~= pre_vals.push(bid));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    pre_gh,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_vals,
+                    b,
+                ));
+                lemma_seq_sum_push(pre_vals, bid, f_bid_count(b));
+            };
+            assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+                b,
+            ) by {
+                assert(block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_vals,
+                    pre_gh,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ));
+                lemma_seq_sum_push(pre_vals, bid, f_bid_count(b));
+            };
+            reveal(imported_sources_wf);
+            assert forall|o: (ClientId, OwnerId)| !#[trigger] owner_pins(self.owners.map_view(), o, bid) by {
+                lemma_no_owner_pins(&self.owners, o, bid);
+            };
+            assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                imported_entry_wf(
+                    #[trigger] self.imported_sources.keys_spec()[i],
+                    self.imported_sources.vals_spec()[i],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                )
+            by {
+                if i < pre_keys.len() {
+                    assert(self.imported_sources.keys_spec()[i] == pre_keys[i]);
+                    assert(self.imported_sources.vals_spec()[i] == pre_vals[i]);
+                    assert(imported_entry_wf(
+                        pre_keys[i],
+                        pre_vals[i],
+                        self.blocks@,
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                    ));
+                } else {
+                    assert(self.imported_sources.keys_spec()[i] == key);
+                    assert(self.imported_sources.vals_spec()[i] == bid);
+                }
+            };
+        }
+    }
+
+    /// Removes `key` from `self.imported_sources`, transferring its reference into `ghost_held`.
+    /// Requires no owner currently mounts the indexed block as `Held::Shared`.
+    pub(crate) fn imported_sources_remove(&mut self, key: &ImportSourceKey) -> (res: Option<BlockId>)
+        requires
+            old(self).inv(),
+            old(self).imported_sources.dom_spec().contains(*key) ==>
+                seq_sum(
+                    old(self).owners.vals_spec(),
+                    f_owner_shared_refs(old(self).imported_sources.map_view()[*key]),
+                ) == 0,
+        ensures
+            final(self).inv(),
+            !final(self).imported_sources.dom_spec().contains(*key),
+            final(self).imported_sources.dom_spec().subset_of(old(self).imported_sources.dom_spec()),
+            match res {
+                Some(bid) => {
+                    &&& old(self).imported_sources.dom_spec().contains(*key)
+                    &&& old(self).imported_sources.map_view()[*key] == bid
+                    &&& held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, bid, 1))
+                    &&& held_at(final(self).ghost_priv@, bid) < held_at(final(self).ghost_held@, bid)
+                    &&& held_at(final(self).ghost_commit@, bid) < held_at(final(self).ghost_held@, bid)
+                }
+                None => {
+                    &&& !old(self).imported_sources.dom_spec().contains(*key)
+                    &&& final(self).ghost_held@ == old(self).ghost_held@
+                }
+            },
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_pending_commits(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let _idx = match self.imported_sources.find(key) {
+            Some(i) => i,
+            None => return None,
+        };
+        let ghost pre_keys = self.imported_sources.keys_spec();
+        let ghost pre_vals = self.imported_sources.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        proof {
+            self.imported_sources.lemma_map_view_at(_idx as int);
+        }
+        let bid = match self.imported_sources.remove(key) {
+            Some(b) => b,
+            None => return None,
+        };
+        proof {
+            reveal(crate::collections::dense_remove_vals_spec);
+            let rm_idx = choose|idx: int|
+                0 <= idx < pre_vals.len()
+                && pre_keys[idx] == *key
+                && pre_vals[idx] == bid
+                && self.imported_sources.vals_spec() =~= if idx == pre_vals.len() - 1 {
+                    pre_vals.drop_last()
+                } else {
+                    pre_vals.update(idx, pre_vals.last()).drop_last()
+                };
+            self.ghost_held = Ghost(held_inc(pre_gh, bid, 1));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    pre_gh,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_vals,
+                    b,
+                ));
+                lemma_seq_sum_swap_remove(pre_vals, rm_idx, f_bid_count(b));
+            };
+            assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+                b,
+            ) by {
+                assert(block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_vals,
+                    pre_gh,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ));
+                lemma_seq_sum_swap_remove(pre_vals, rm_idx, f_bid_count(b));
+            };
+            assert(block_roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                pre_vals,
+                pre_gh,
+                self.ghost_priv@,
+                self.ghost_commit@,
+                bid,
+            ));
+            self.imported_sources.lemma_wf_lens();
+            reveal(imported_sources_wf);
+            assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                imported_entry_wf(
+                    #[trigger] self.imported_sources.keys_spec()[i],
+                    self.imported_sources.vals_spec()[i],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                )
+            by {
+                self.imported_sources.lemma_map_view_at(i);
+                let k2 = self.imported_sources.keys_spec()[i];
+                assert(old(self).imported_sources.dom_spec().contains(k2));
+                let src = choose|j: int| 0 <= j < pre_keys.len() && pre_keys[j] == k2;
+                old(self).imported_sources.lemma_map_view_at(src);
+                assert(imported_entry_wf(
+                    pre_keys[src],
+                    pre_vals[src],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                ));
+                assert(self.imported_sources.vals_spec()[i] == pre_vals[src]);
+            };
+        }
+        Some(bid)
+    }
+
+    /// Releases a stale `imported_sources` entry when `id` has only that one reference left
+    /// (`refs == 1`) and either its predecessor session closed, its destination session closed, or
+    /// its region is closed — transferring its reference to `ghost_held` so `reclaim` frees it.
+    fn unimport_stale(&mut self, id: BlockId) -> (res: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).imported_sources.dom_spec().subset_of(old(self).imported_sources.dom_spec()),
+            final(self).inv(),
+            res ==> (
+                held_at(old(self).ghost_held@, id) == 0
+                && held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, 1))
+                && (id as int) < final(self).blocks@.len()
+                && final(self).blocks@[id as int].is_some()
+                && final(self).blocks@[id as int].unwrap().refs == 1
+            ),
+            !res ==> final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).cache == old(self).cache,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if self.block_refs(id) != 1 {
+            return false;
+        }
+        let mut found: Option<ImportSourceKey> = None;
+        let mut i: usize = 0;
+        while i < self.imported_sources.len()
+            invariant
+                self.inv(),
+                (id as int) < self.blocks@.len()
+                    && self.blocks@[id as int].is_some()
+                    && self.blocks@[id as int].unwrap().refs == 1,
+                0 <= i <= self.imported_sources.keys_spec().len(),
+                match found {
+                    Some(k) => self.imported_sources.dom_spec().contains(k)
+                        && self.imported_sources.map_view()[k] == id,
+                    None => true,
+                },
+            decreases self.imported_sources.keys_spec().len() - i,
+        {
+            if *self.imported_sources.val_at(i) == id {
+                proof {
+                    self.imported_sources.lemma_map_view_at(i as int);
+                }
+                found = Some(*self.imported_sources.key_at(i));
+                break;
+            }
+            i = i + 1;
+        }
+        let key = match found {
+            Some(k) => k,
+            None => return false,
+        };
+        let region = self.block_region(id) as usize;
+        let region_closed = region < self.regions.len() && self.regions[region].is_closed();
+        let src_closed = self.sessions_find(key.source_client).is_none();
+        let dst_closed = self.sessions_find(key.client).is_none();
+        if !src_closed && !dst_closed && !region_closed {
+            return false;
+        }
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            let idx = choose|idx: int| 0 <= idx < self.imported_sources.keys_spec().len()
+                && self.imported_sources.keys_spec()[idx] == key;
+            self.imported_sources.lemma_map_view_at(idx);
+            lemma_seq_sum_at(self.imported_sources.vals_spec(), idx, f_bid_count(id));
+            assert(block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                id,
+            ));
+            lemma_subcounts_from_principal_refs(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.copies.vals_spec(),
+                id,
+            );
+            assert(held_at(self.ghost_held@, id) == 0);
+            assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(id)) == 0);
+        }
+        let _ = self.imported_sources_remove(&key);
+        true
+    }
+
+    /// Removes and reclaims every `imported_sources` entry owned by closing session `client`
+    /// (`LeakedImportDedupOnClose` prevented), plus any unpinned (`refs == 1`) entry whose
+    /// predecessor `source_client == client` is closing.
+    pub(crate) fn clear_imported_for_client(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+            forall|o: OwnerId| !old(self).owners.dom_spec().contains((client, o)),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            forall|k: ImportSourceKey|
+                final(self).imported_sources.dom_spec().contains(k) ==> k.client != client,
+    {
+        let mut drop_keys: Vec<ImportSourceKey> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.imported_sources.len()
+            invariant
+                self.inv(),
+                self.imported_sources == old(self).imported_sources,
+                0 <= i <= self.imported_sources.keys_spec().len(),
+                forall|j: int| 0 <= j < i && (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                    ==> drop_keys@.contains(self.imported_sources.keys_spec()[j]),
+            decreases self.imported_sources.keys_spec().len() - i,
+        {
+            let key = *self.imported_sources.key_at(i);
+            let bid = *self.imported_sources.val_at(i);
+            if key.client == client || (key.source_client == client && self.block_refs(bid) == 1) {
+                let ghost pre_drop = drop_keys@;
+                drop_keys.push(key);
+                proof {
+                    assert(drop_keys@[pre_drop.len() as int] == key);
+                    assert(drop_keys@.contains(key));
+                    assert forall|j: int| 0 <= j < i && (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                        implies drop_keys@.contains(self.imported_sources.keys_spec()[j])
+                    by {
+                        let m = choose|m: int| 0 <= m < pre_drop.len()
+                            && pre_drop[m] == self.imported_sources.keys_spec()[j];
+                        assert(drop_keys@[m] == self.imported_sources.keys_spec()[j]);
+                    };
+                }
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < drop_keys.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.imported_sources.dom_spec().subset_of(old(self).imported_sources.dom_spec()),
+                forall|o: OwnerId| !self.owners.dom_spec().contains((client, o)),
+                0 <= k <= drop_keys@.len(),
+                forall|m: int| 0 <= m < k && (#[trigger] drop_keys@[m]).client == client
+                    ==> !self.imported_sources.dom_spec().contains(drop_keys@[m]),
+            decreases drop_keys@.len() - k,
+        {
+            let key = drop_keys[k];
+            if let Some(idx) = self.imported_sources_find(&key) {
+                let bid = *self.imported_sources.val_at(idx);
+                if key.client == client {
+                    proof {
+                        self.owners.lemma_wf_lens();
+                        reveal(imported_sources_wf);
+                        assert forall|oi: int| 0 <= oi < self.owners.vals_spec().len()
+                            implies owner_shared_refs(#[trigger] self.owners.vals_spec()[oi], bid) == 0
+                        by {
+                            self.owners.lemma_map_view_at(oi);
+                            let ok = self.owners.keys_spec()[oi];
+                            if owner_shared_refs(self.owners.vals_spec()[oi], bid) > 0 {
+                                assert(owner_pins(self.owners.map_view(), ok, bid));
+                                assert(ok.0 == client);
+                                assert(!self.owners.dom_spec().contains((client, ok.1)));
+                            }
+                        };
+                        lemma_seq_sum_zero(self.owners.vals_spec(), f_owner_shared_refs(bid));
+                    }
+                    if let Some(rm) = self.imported_sources_remove(&key) {
+                        self.reclaim(rm);
+                    }
+                } else if self.block_refs(bid) == 1 {
+                    proof {
+                        self.imported_sources.lemma_wf_lens();
+                        lemma_seq_sum_at(self.imported_sources.vals_spec(), idx as int, f_bid_count(bid));
+                        assert(block_refs_ok_fields(
+                            self.blocks@,
+                            self.ghost_held@,
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.holds.vals_spec(),
+                            self.borrows.vals_spec(),
+                            self.placing.vals_spec(),
+                            self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
+                            bid,
+                        ));
+                        lemma_subcounts_from_principal_refs(
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.copies.vals_spec(),
+                            bid,
+                        );
+                        assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
+                    }
+                    if let Some(rm) = self.imported_sources_remove(&key) {
+                        self.reclaim(rm);
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        proof {
+            assert forall|key: ImportSourceKey|
+                self.imported_sources.dom_spec().contains(key) implies key.client != client
+            by {
+                if key.client == client {
+                    assert(old(self).imported_sources.dom_spec().contains(key));
+                    let j = choose|j: int| 0 <= j < old(self).imported_sources.keys_spec().len()
+                        && old(self).imported_sources.keys_spec()[j] == key;
+                    assert(drop_keys@.contains(old(self).imported_sources.keys_spec()[j]));
+                    let m = choose|m: int| 0 <= m < drop_keys@.len() && drop_keys@[m] == key;
+                    assert(!self.imported_sources.dom_spec().contains(drop_keys@[m]));
+                }
+            };
+        }
+    }
+
+    /// Evicts unpinned (`refs == 1`) `imported_sources` entries whose pages reach past `bytes` in
+    /// `region` so an arena shrink is never blocked by an unheld import-dedup reference.
+    pub(crate) fn evict_imported_past(&mut self, region: u8, bytes: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
+    {
+        let mut past: Vec<ImportSourceKey> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.imported_sources.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.imported_sources.keys_spec().len(),
+            decreases self.imported_sources.keys_spec().len() - i,
+        {
+            let bid = *self.imported_sources.val_at(i);
+            if self.block_refs(bid) == 1 && self.reaches_past(bid, region as u32, bytes) {
+                past.push(*self.imported_sources.key_at(i));
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < past.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                regions_units_le(old(self).regions@, self.regions@),
+                0 <= k <= past@.len(),
+            decreases past@.len() - k,
+        {
+            let key = past[k];
+            if let Some(idx) = self.imported_sources_find(&key) {
+                let bid = *self.imported_sources.val_at(idx);
+                if self.block_refs(bid) == 1 {
+                    proof {
+                        lemma_seq_sum_at(self.imported_sources.vals_spec(), idx as int, f_bid_count(bid));
+                        assert(block_refs_ok_fields(
+                            self.blocks@,
+                            self.ghost_held@,
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.holds.vals_spec(),
+                            self.borrows.vals_spec(),
+                            self.placing.vals_spec(),
+                            self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
+                            bid,
+                        ));
+                        lemma_subcounts_from_principal_refs(
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.copies.vals_spec(),
+                            bid,
+                        );
+                        assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
+                    }
+                    if let Some(rm) = self.imported_sources_remove(&key) {
+                        self.reclaim(rm);
+                    }
+                }
+            }
+            k = k + 1;
+        }
     }
 
     pub(crate) fn traces_get(&self, task: (QueueId, RequestId)) -> Option<u64>
@@ -13037,6 +14683,7 @@ impl BufferPool {
         ensures
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -13048,8 +14695,205 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
             final(self).blocks@ == old(self).blocks@,
+            final(self).completions == old(self).completions,
+            final(self).asked == old(self).asked,
     {
         self.traces.remove(&task)
+    }
+
+    fn holds_push_existing(&mut self, idx: usize, bid: BlockId)
+        requires
+            old(self).inv(),
+            idx < old(self).holds.keys_spec().len(),
+            held_at(old(self).ghost_held@, bid) >= 1,
+            seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(bid)) == 1,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+    {
+        let ghost pre_holds = self.holds.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_v = pre_holds[idx as int];
+        let mut v: Vec<BlockId> = Vec::new();
+        self.holds.swap_val(idx, &mut v);
+        v.push(bid);
+        let ghost new_v = v;
+        self.holds.swap_val(idx, &mut v);
+        proof {
+            self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    pre_gh,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    pre_holds,
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    b,
+                ));
+                lemma_seq_sum_push(pre_v@, bid, f_bid_count(b));
+                assert(self.holds.vals_spec() =~= pre_holds.update(idx as int, new_v));
+                lemma_seq_sum_update(pre_holds, idx as int, new_v, f_vec_bid_refs(b));
+            };
+            assert(roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+            )) by {
+                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ) by {
+                    assert(block_roles_ok_fields(
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        pre_holds,
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        pre_gh,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ));
+                    lemma_seq_sum_push(pre_v@, bid, f_bid_count(b));
+                    assert(self.holds.vals_spec() =~= pre_holds.update(idx as int, new_v));
+                    lemma_seq_sum_update(pre_holds, idx as int, new_v, f_vec_bid_refs(b));
+                };
+            };
+        }
+    }
+
+    fn holds_push_new(&mut self, holder: u64, bid: BlockId)
+        requires
+            old(self).inv(),
+            !old(self).holds.dom_spec().contains(holder),
+            held_at(old(self).ghost_held@, bid) >= 1,
+            seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(bid)) == 1,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+    {
+        let ghost pre_holds = self.holds.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        let mut v: Vec<BlockId> = Vec::with_capacity(1);
+        v.push(bid);
+        let ghost new_v = v;
+        let _ = self.holds.insert(holder, v);
+        proof {
+            reveal(crate::collections::dense_insert_vals_spec);
+            self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    pre_gh,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    pre_holds,
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    b,
+                ));
+                lemma_seq_sum_push(Seq::empty(), bid, f_bid_count(b));
+                lemma_seq_sum_push(pre_holds, new_v, f_vec_bid_refs(b));
+            };
+            assert(roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+            )) by {
+                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ) by {
+                    assert(block_roles_ok_fields(
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        pre_holds,
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        pre_gh,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ));
+                    lemma_seq_sum_push(Seq::empty(), bid, f_bid_count(b));
+                    lemma_seq_sum_push(pre_holds, new_v, f_vec_bid_refs(b));
+                };
+            };
+        }
     }
 
     pub(crate) fn holds_push(&mut self, holder: u64, bid: BlockId)
@@ -13067,158 +14911,9 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
     {
-        let ghost pre_holds = self.holds.vals_spec();
-        let ghost pre_gh = self.ghost_held@;
         match self.holds.find(&holder) {
-            Some(idx) => {
-                let ghost pre_v = pre_holds[idx as int];
-                let mut v: Vec<BlockId> = Vec::new();
-                self.holds.swap_val(idx, &mut v);
-                v.push(bid);
-                let ghost new_v = v;
-                self.holds.swap_val(idx, &mut v);
-                proof {
-                    self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
-                    assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        b,
-                    ) by {
-                        assert(block_refs_ok_fields(
-                            self.blocks@,
-                            pre_gh,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            pre_holds,
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            b,
-                        ));
-                        lemma_seq_sum_push(pre_v@, bid, f_bid_count(b));
-                        assert(self.holds.vals_spec() =~= pre_holds.update(idx as int, new_v));
-                        lemma_seq_sum_update(pre_holds, idx as int, new_v, f_vec_bid_refs(b));
-                    };
-                    assert(roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
-                    )) by {
-                        assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.ghost_held@,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
-                            b,
-                        ) by {
-                            assert(block_roles_ok_fields(
-                                self.cache.vals_spec(),
-                                self.owners.vals_spec(),
-                                self.groups.vals_spec(),
-                                pre_holds,
-                                self.copies.vals_spec(),
-                                pre_gh,
-                                self.ghost_priv@,
-                                self.ghost_commit@,
-                                b,
-                            ));
-                            lemma_seq_sum_push(pre_v@, bid, f_bid_count(b));
-                            assert(self.holds.vals_spec() =~= pre_holds.update(idx as int, new_v));
-                            lemma_seq_sum_update(pre_holds, idx as int, new_v, f_vec_bid_refs(b));
-                        };
-                    };
-                }
-            }
-            None => {
-                let mut v: Vec<BlockId> = Vec::with_capacity(1);
-                v.push(bid);
-                let ghost new_v = v;
-                let _ = self.holds.insert(holder, v);
-                proof {
-                    reveal(crate::collections::dense_insert_vals_spec);
-                    self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
-                    assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        b,
-                    ) by {
-                        assert(block_refs_ok_fields(
-                            self.blocks@,
-                            pre_gh,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            pre_holds,
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            b,
-                        ));
-                        lemma_seq_sum_push(Seq::empty(), bid, f_bid_count(b));
-                        lemma_seq_sum_push(pre_holds, new_v, f_vec_bid_refs(b));
-                    };
-                    assert(roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
-                    )) by {
-                        assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.ghost_held@,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
-                            b,
-                        ) by {
-                            assert(block_roles_ok_fields(
-                                self.cache.vals_spec(),
-                                self.owners.vals_spec(),
-                                self.groups.vals_spec(),
-                                pre_holds,
-                                self.copies.vals_spec(),
-                                pre_gh,
-                                self.ghost_priv@,
-                                self.ghost_commit@,
-                                b,
-                            ));
-                            lemma_seq_sum_push(Seq::empty(), bid, f_bid_count(b));
-                            lemma_seq_sum_push(pre_holds, new_v, f_vec_bid_refs(b));
-                        };
-                    };
-                }
-            }
+            Some(idx) => self.holds_push_existing(idx, bid),
+            None => self.holds_push_new(holder, bid),
         }
     }
 
@@ -13267,6 +14962,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -13279,6 +14975,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_holds, idx, f_vec_bid_refs(b));
@@ -13289,6 +14986,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -13299,6 +14997,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -13310,6 +15009,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             pre_holds,
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -13461,6 +15161,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -13473,6 +15174,7 @@ impl BufferPool {
                         pre_borrows,
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_push(pre_borrows, ins_held, f_vec_bid_refs(b));
@@ -13494,6 +15196,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -13506,6 +15209,7 @@ impl BufferPool {
                         pre_borrows,
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_update(pre_borrows, idx, ins_held, f_vec_bid_refs(b));
@@ -13517,6 +15221,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_held@,
                 self.ghost_priv@,
@@ -13575,6 +15280,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -13587,6 +15293,7 @@ impl BufferPool {
                         pre_borrows,
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_borrows, idx, f_vec_bid_refs(b));
@@ -13601,6 +15308,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -13613,6 +15321,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     self.ghost_held@,
                     self.ghost_priv@,
@@ -13642,8 +15351,11 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).imports == old(self).imports,
             final(self).blocks@ == old(self).blocks@,
+            final(self).completions.view() == old(self).completions.view().push((queue, request, completion)),
+            final(self).asked.view() == old(self).asked.view(),
     {
         // A transfer refused or failed before its task started has no span to end.
         let _ = self.traces_remove((queue, request));
@@ -13722,7 +15434,7 @@ impl BufferPool {
                 },
                 Request::Evict { keys } => Ok(Some(self.evict(queue, keys.as_slice()))),
                 Request::List => Ok(Some(self.list(queue.0))),
-                Request::Resize { arena, bytes } => self.resize(queue, arena, bytes),
+                Request::Resize { arena, bytes } => self.resize(queue, id, arena, bytes),
                 Request::Clone {
                     owner,
                     class,
@@ -13812,6 +15524,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).imports == old(self).imports,
             res.is_ok() ==> (
                 final(self).sessions.dom_spec().contains(queue.0)
@@ -14475,6 +16188,16 @@ impl BufferPool {
                 client,
                 none,
             );
+            lemma_imported_sources_owners(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                pre_owners_map,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+                client,
+                none,
+            );
             self.ghost_held = Ghost(held_dec(pre_gh, block_id, 1));
             self.ghost_priv = Ghost(held_dec(pre_gp, block_id, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -14487,6 +16210,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -14499,6 +16223,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert forall|c: int| 0 <= c < ins_o.tables@.len() implies
@@ -14532,6 +16257,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -14542,6 +16268,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -14553,6 +16280,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
                         self.ghost_commit@,
@@ -14614,6 +16342,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
                     self.ghost_commit@,
@@ -14829,6 +16558,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ) by {
                             assert(block_refs_ok_fields(
@@ -14841,6 +16571,7 @@ impl BufferPool {
                                 self.borrows.vals_spec(),
                                 self.placing.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 b,
                             ));
                             assert(new_grp.deferred@ =~= pre_grp.deferred@.insert(at as int, ins_item));
@@ -14854,6 +16585,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -14864,6 +16596,7 @@ impl BufferPool {
                                 self.groups.vals_spec(),
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 self.ghost_held@,
                                 self.ghost_priv@,
                                 self.ghost_commit@,
@@ -14875,6 +16608,7 @@ impl BufferPool {
                                     pre_groups,
                                     self.holds.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     pre_gh,
                                     self.ghost_priv@,
                                     self.ghost_commit@,
@@ -15007,6 +16741,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_rem_gh,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -15021,6 +16756,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_rem_gh,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -15184,6 +16920,7 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).imports == old(self).imports,
     {
         proof {
@@ -15274,6 +17011,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_held@,
                 left,
@@ -15284,6 +17022,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -15305,6 +17044,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_held@,
                 self.ghost_priv@,
@@ -15573,6 +17313,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -15628,6 +17369,7 @@ impl BufferPool {
                 self.blocks@ == old(self).blocks@,
                 self.owners == old(self).owners,
                 self.cache == old(self).cache,
+                self.imported_sources == old(self).imported_sources,
                 keeps_outputs(*old(self), *self),
                 0 <= ki <= keys@.len(),
                 self.sessions == old(self).sessions,
@@ -15679,6 +17421,7 @@ impl BufferPool {
                 self.blocks@ == old(self).blocks@,
                 self.owners == old(self).owners,
                 self.cache == old(self).cache,
+                self.imported_sources == old(self).imported_sources,
                 keeps_outputs(*old(self), *self),
                 0 <= hi <= keys@.len(),
             decreases keys@.len() - hi,
@@ -15895,6 +17638,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -15907,6 +17651,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
@@ -15951,6 +17696,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -15961,6 +17707,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -15972,6 +17719,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -16059,7 +17807,14 @@ impl BufferPool {
                     };
                 };
                 // Every new pin is of a block whose one device copy the pinning session sees.
-                assert(pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())) by {
+                assert(pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())
+                    && imported_sources_wf(
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.blocks@,
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                    )) by {
                     let added = |b: BlockId| blocks@.contains(b);
                     assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
                     assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
@@ -16103,6 +17858,24 @@ impl BufferPool {
                         self.sessions.map_view(),
                         client,
                         added,
+                    );
+                    lemma_pin_imported_sources(
+                        self.imported_sources.keys_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.blocks@,
+                        pre_owners_map,
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                        self.cache.vals_spec(),
+                        pre_owners,
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.copies.vals_spec(),
+                        pre_gh,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        blocks@,
+                        client,
                     );
                 };
             }
@@ -16306,6 +18079,15 @@ impl BufferPool {
                 okey,
                 new_owner,
             );
+            lemma_imported_sources_owner_same(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                pre_owners_map,
+                self.sessions.map_view(),
+                okey,
+                new_owner,
+            );
             self.ghost_held = Ghost(held_map_add(
                 pre_gh,
                 |b: BlockId| seq_sum(removed@, |h: Held| if h.block_id_spec() == b { 1nat } else { 0nat }),
@@ -16320,6 +18102,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -16332,6 +18115,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
@@ -16378,6 +18162,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -16388,6 +18173,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -16399,6 +18185,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -16436,6 +18223,7 @@ impl BufferPool {
                                     self.groups.vals_spec(),
                                     self.holds.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     pre_gh,
                                     self.ghost_priv@,
                                     self.ghost_commit@,
@@ -16513,6 +18301,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -16527,6 +18316,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -16803,6 +18593,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -16900,6 +18691,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -16910,6 +18702,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -16921,6 +18714,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         pre_gc,
@@ -17140,6 +18934,7 @@ impl BufferPool {
                                 self.borrows.vals_spec(),
                                 self.placing.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 b,
                             ) by {
                                 assert(block_refs_ok_fields(
@@ -17152,6 +18947,7 @@ impl BufferPool {
                                     self.borrows.vals_spec(),
                                     self.placing.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     b,
                                 ));
                                 assert(deferred_refs(ins_work, b) == deferred_refs(orig_work, b));
@@ -17165,6 +18961,7 @@ impl BufferPool {
                                 self.groups.vals_spec(),
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 self.ghost_held@,
                                 self.ghost_priv@,
                                 self.ghost_commit@,
@@ -17175,6 +18972,7 @@ impl BufferPool {
                                     self.groups.vals_spec(),
                                     self.holds.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     self.ghost_held@,
                                     self.ghost_priv@,
                                     self.ghost_commit@,
@@ -17186,6 +18984,7 @@ impl BufferPool {
                                         pre_groups,
                                         self.holds.vals_spec(),
                                         self.copies.vals_spec(),
+                                        self.imported_sources.vals_spec(),
                                         pre_gh,
                                         self.ghost_priv@,
                                         pre_gc,
@@ -17387,6 +19186,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -17399,6 +19199,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_insert(pre_def, 0, (0u64, ins_work), f_deferred_pair_refs(b));
@@ -17410,6 +19211,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -17420,6 +19222,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -17431,6 +19234,7 @@ impl BufferPool {
                             pre_groups,
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             pre_gh,
                             self.ghost_priv@,
                             pre_gc,
@@ -17514,6 +19318,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -17526,6 +19331,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ));
                         assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
@@ -17537,6 +19343,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -17547,6 +19354,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -17558,6 +19366,7 @@ impl BufferPool {
                                 pre_groups,
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 self.ghost_held@,
                                 self.ghost_priv@,
                                 self.ghost_commit@,
@@ -17659,6 +19468,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -17673,6 +19483,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -17773,6 +19584,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ) by {
                             assert(block_refs_ok_fields(
@@ -17785,6 +19597,7 @@ impl BufferPool {
                                 self.borrows.vals_spec(),
                                 self.placing.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 b,
                             ));
                             lemma_seq_sum_remove(pre_def, 0, f_deferred_pair_refs(b));
@@ -17796,6 +19609,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -17806,6 +19620,7 @@ impl BufferPool {
                                 self.groups.vals_spec(),
                                 self.holds.vals_spec(),
                                 self.copies.vals_spec(),
+                                self.imported_sources.vals_spec(),
                                 self.ghost_held@,
                                 self.ghost_priv@,
                                 self.ghost_commit@,
@@ -17817,6 +19632,7 @@ impl BufferPool {
                                     pre_groups,
                                     self.holds.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     pre_gh,
                                     self.ghost_priv@,
                                     pre_gc,
@@ -18231,6 +20047,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     pre_gc,
@@ -18243,6 +20060,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     pre_gc,
@@ -18465,6 +20283,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_priv@,
                 pre_gc,
@@ -18523,6 +20342,38 @@ impl BufferPool {
                 new_entry,
                 block,
                 maker,
+            );
+            // `block` was just pushed into `cache` (`cd == 1 ==> imp == 0`), so it is absent from
+            // `imported_sources`.
+            self.imported_sources.lemma_wf_lens();
+            assert forall|i: int|
+                0 <= i < self.imported_sources.keys_spec().len()
+                    && self.imported_sources.vals_spec()[i] == block
+            implies (#[trigger] self.imported_sources.keys_spec()[i]).client == client
+            by {
+                lemma_seq_sum_at(self.imported_sources.vals_spec(), i, f_bid_count(block));
+                assert(block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    block,
+                ));
+            };
+            lemma_imported_sources_owners(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                pre_owners_map,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+                client,
+                |b: BlockId| b == block,
             );
             // No load fill writes `block`, which had no device copy, so every load fill stays
             // visible (P5).
@@ -18584,6 +20435,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_held@,
                 self.ghost_priv@,
@@ -18596,6 +20448,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_priv@,
                 pre_gc,
@@ -18607,6 +20460,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,

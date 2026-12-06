@@ -94,6 +94,7 @@ proof fn lemma_cached_reads_unowned(pool: BufferPool, copies: Seq<Copy>)
             pool.groups.vals_spec(),
             pool.holds.vals_spec(),
             pool.copies.vals_spec(),
+            pool.imported_sources.vals_spec(),
             pool.ghost_held@,
             pool.ghost_priv@,
             pool.ghost_commit@,
@@ -129,6 +130,7 @@ proof fn lemma_cached_fills_unowned(pool: BufferPool, copies: Seq<Copy>)
             pool.groups.vals_spec(),
             pool.holds.vals_spec(),
             pool.copies.vals_spec(),
+            pool.imported_sources.vals_spec(),
             pool.ghost_held@,
             pool.ghost_priv@,
             pool.ghost_commit@,
@@ -165,6 +167,7 @@ impl BufferPool {
                 && held_at(old(self).ghost_priv@, b) == 0
                 && seq_sum(old(self).groups.vals_spec(), f_group_commit_refs(b)) == 0
                 && held_at(old(self).ghost_commit@, b) == 0
+                && seq_sum(old(self).imported_sources.vals_spec(), f_bid_count(b)) == 0
             ),
             forall|ci: int| 0 <= ci < copies@.len() ==> match (#[trigger] copies@[ci]).to {
                 Target::Slot { owner } => !copies@[ci].fill && (
@@ -193,7 +196,8 @@ impl BufferPool {
                         && old(self).blocks@[copies@[ci].write as int].unwrap().has_storage_spec()),
                 Target::Import { .. } => (copies@[ci].write as int) < old(self).blocks@.len()
                     && old(self).blocks@[copies@[ci].write as int].is_some()
-                    && old(self).blocks@[copies@[ci].write as int].unwrap().valid.nonempty_spec(),
+                    && old(self).blocks@[copies@[ci].write as int].unwrap().valid.nonempty_spec()
+                    && old(self).blocks@[copies@[ci].write as int].unwrap().has_storage_spec(),
                 _ => true,
             },
             super::copy_list_fill_disjoint(copies@),
@@ -257,6 +261,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
                 &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -285,6 +290,7 @@ impl BufferPool {
                 self.copies == old(self).copies,
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
+                self.imported_sources == old(self).imported_sources,
                 self.blocks@.len() == old(self).blocks@.len(),
                 forall|b: int| 0 <= b < self.blocks@.len() ==> {
                     &&& self.blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -313,6 +319,7 @@ impl BufferPool {
                     self.copies == old(self).copies,
                     self.sessions == old(self).sessions,
                     self.imports == old(self).imports,
+                    self.imported_sources == old(self).imported_sources,
                     self.blocks@.len() == old(self).blocks@.len(),
                     forall|b: int| 0 <= b < self.blocks@.len() ==> {
                         &&& self.blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -441,6 +448,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     pre_gp,
                     self.ghost_commit@,
@@ -920,6 +928,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -937,6 +946,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -1101,6 +1111,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     pre_gp,
                     self.ghost_commit@,
@@ -1243,6 +1254,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -1301,6 +1313,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -1555,6 +1568,7 @@ impl BufferPool {
                         old(self).groups.vals_spec(),
                         old(self).holds.vals_spec(),
                         old(self).copies.vals_spec(),
+                        old(self).imported_sources.vals_spec(),
                         old(self).ghost_held@,
                         old(self).ghost_priv@,
                         old(self).ghost_commit@,
@@ -1703,6 +1717,7 @@ impl BufferPool {
                             old(self).groups.vals_spec(),
                             old(self).holds.vals_spec(),
                             old(self).copies.vals_spec(),
+                            old(self).imported_sources.vals_spec(),
                             old(self).ghost_held@,
                             old(self).ghost_priv@,
                             old(self).ghost_commit@,
@@ -1760,6 +1775,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1905,6 +1921,7 @@ impl BufferPool {
                 self.groups == old(self).groups,
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
+                self.imported_sources == old(self).imported_sources,
                 self.blocks@.len() == old(self).blocks@.len(),
                 forall|b: int| 0 <= b < self.blocks@.len() ==> {
                     &&& self.blocks@[b].is_some() == old(self).blocks@[b].is_some()
@@ -2247,6 +2264,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -2318,6 +2336,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             self.ghost_held@,
                             self.ghost_priv@,
                             self.ghost_commit@,
@@ -2451,6 +2470,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -2465,6 +2485,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -2699,6 +2720,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     pre_gp,
                     self.ghost_commit@,
@@ -2769,6 +2791,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -2826,6 +2849,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -2964,6 +2988,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -2981,6 +3006,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -3040,6 +3066,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -3175,6 +3202,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -3190,6 +3218,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -3202,6 +3231,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -3312,6 +3342,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -3326,6 +3357,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -3432,6 +3464,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -3455,6 +3488,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -3469,6 +3503,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -3583,6 +3618,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -3601,6 +3637,7 @@ impl BufferPool {
             let ghost pre_iter_groups = self.groups.vals_spec();
             let ghost pre_iter_holds = self.holds.vals_spec();
             let ghost pre_iter_copies = self.copies.vals_spec();
+            let ghost pre_iter_imported = self.imported_sources.vals_spec();
             let ghost pre_iter_gc = self.ghost_commit@;
             let ghost pre_iter_map = self.cache.map_view();
             proof {
@@ -3649,6 +3686,7 @@ impl BufferPool {
                             pre_iter_groups,
                             pre_iter_holds,
                             pre_iter_copies,
+                            pre_iter_imported,
                             pre_iter_gh,
                             pre_iter_gp,
                             pre_iter_gc,
@@ -3703,6 +3741,7 @@ impl BufferPool {
                                 pre_iter_groups,
                                 pre_iter_holds,
                                 pre_iter_copies,
+                                pre_iter_imported,
                                 pre_iter_gh,
                                 pre_iter_gp,
                                 pre_iter_gc,

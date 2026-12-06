@@ -1,0 +1,311 @@
+//! Standalone Rust safety harness for `hlse_core::serving::Serving` rolling-wave
+//! lending drain (`DrainWave.tla`).
+//!
+//! Driven by `tools/verification/scheduler/scripts/rust_hazards.py` against both
+//! the unmutated shipped `core/src/serving/` (exiting 0) and single-guard mutations
+//! (`DoubleLend`, `WaveExceedsBound`, `ExpandDuringDrain`, `NoDeadlineFallback`),
+//! each printing `VIOLATED:<PropertyName>` and exiting non-zero.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use hlse_core::contexts::{ContextDecl, Kind};
+use hlse_core::fault::RequestId;
+use hlse_core::machine::{Machine, drain};
+use hlse_core::replay::violate;
+use hlse_core::requests::Stop;
+use hlse_core::scheduler::Budget;
+use hlse_core::serving::{Arrival, Input, Launch, Output, RowOutcome, Serving};
+
+fn make_serving() -> Serving {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: 1,
+    };
+    Serving::try_new(
+        4,
+        budget,
+        1000,
+        4,
+        64,
+        16,
+        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        Vec::new(),
+    )
+    .expect("valid serving parameters")
+}
+
+fn stop_spec() -> Stop {
+    Stop {
+        max_tokens: 100,
+        min_tokens: 0,
+        eos: vec![99],
+        ignore_eos: false,
+    }
+}
+
+fn answer_next(s: &mut Serving, outputs: Vec<Output>, positions: u32) {
+    for out in outputs {
+        if let Output::Next(next) = out {
+            s.take(next.answer(Some((0, positions))));
+            let _ = drain(s);
+        }
+    }
+}
+
+fn dispatch_one(s: &mut Serving, req: RequestId, group: u32, tokens: u32) -> Launch {
+    let mut picked = false;
+    s.dispatch(|requests, groups| {
+        let g_pick = groups
+            .split()
+            .into_iter()
+            .find(|(_, gid)| *gid == group)
+            .map(|(p, _)| p);
+        let r_pick = requests
+            .split()
+            .into_iter()
+            .find(|(_, rid)| *rid == req)
+            .map(|(p, _)| p);
+        match (g_pick, r_pick) {
+            (Some(gp), Some(rp)) => {
+                picked = true;
+                vec![(gp, vec![(rp, NonZeroU32::new(tokens).unwrap())])]
+            }
+            _ => Vec::new(),
+        }
+    });
+    assert!(picked, "dispatch request {req}");
+    let mut launch = None;
+    let mut extra = Vec::new();
+    for o in drain(s) {
+        match o {
+            Output::Grow(g) => {
+                s.take(g.placed());
+                for o2 in drain(s) {
+                    match o2 {
+                        Output::Launch(l) => launch = Some(l),
+                        other => extra.push(other),
+                    }
+                }
+            }
+            Output::Launch(l) => launch = Some(l),
+            other => extra.push(other),
+        }
+    }
+    answer_next(s, extra, 1);
+    launch.expect("launch")
+}
+
+fn finish_launch(s: &mut Serving, launch: Launch, token: u32) -> Vec<Output> {
+    s.take(launch.finished(vec![RowOutcome::Done {
+        tokens: vec![token],
+        named: BTreeMap::new(),
+    }]));
+    drain(s)
+}
+
+fn setup_four_idle() -> Serving {
+    let mut s = make_serving();
+    for req in 1u64..=4 {
+        let group = (req - 1) as u32;
+        s.take(Input::Arrived(Arrival {
+            request: req,
+            prompt: vec![req as u32, req as u32 + 10, req as u32 + 20, req as u32 + 30],
+            seed: 0,
+            stop: stop_spec(),
+            home: group,
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            continues: false,
+            import: None,
+            chain: None,
+        }));
+        let out = drain(&mut s);
+        answer_next(&mut s, out, 4);
+        let launch = dispatch_one(&mut s, req, group, 4);
+        let out = finish_launch(&mut s, launch, 10 + req as u32);
+        answer_next(&mut s, out, 1);
+    }
+    s
+}
+
+/// Checks `NoExpandDuringDrain`, `WaveWidthBound`, `LendAtMostOnce`, and peer decoding
+/// across Waves 1 -> 2 -> 3.
+fn check_rolling_waves() {
+    let mut s = setup_four_idle();
+    if !s.allows_arena_expansion() {
+        violate("UncordonRestores", "uncordoned serving forbade expansion");
+    }
+
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(100),
+    });
+    if s.allows_arena_expansion() {
+        violate(
+            "NoExpandDuringDrain",
+            "allows_arena_expansion() returned true while cordoned",
+        );
+    }
+
+    let out = drain(&mut s);
+    let mut lent_once = BTreeSet::new();
+    let mut wave1 = Vec::new();
+    for o in out {
+        if let Output::Lend(l) = o {
+            let r = l.request();
+            if !lent_once.insert(r) {
+                violate("LendAtMostOnce", "request lent twice in Wave 1");
+            }
+            wave1.push(l);
+        }
+    }
+    if s.wave_active().len() > 1 || wave1.len() != 1 {
+        violate(
+            "WaveWidthBound",
+            &format!(
+                "Wave 1 exceeded seed width 1: wave_active={:?}, lends={}",
+                s.wave_active(),
+                wave1.len()
+            ),
+        );
+    }
+    let seed = wave1.pop().unwrap();
+    let seed_id = seed.request();
+
+    // Calling Tick while Wave 1 is still active must NEVER double-lend `seed_id`
+    // or widen Wave 1 beyond 1.
+    s.take(Input::Tick { now: 10 });
+    for o in drain(&mut s) {
+        if let Output::Lend(l) = o {
+            if !lent_once.insert(l.request()) {
+                violate("LendAtMostOnce", "Tick re-lent an already-lent Wave 1 request");
+            }
+            violate("WaveWidthBound", "Tick emitted extra lend while Wave 1 full");
+        }
+    }
+    if s.wave_active().len() > 1 {
+        violate("WaveWidthBound", "Wave 1 exceeded bound 1 after Tick");
+    }
+
+    // Complete Wave 1 lend and return it -> Wave 2 widens to at most 2.
+    s.take(seed.taken());
+    for o in drain(&mut s) {
+        if let Output::Lend(l) = o {
+            if !lent_once.insert(l.request()) {
+                violate("LendAtMostOnce", "request lent twice after taken()");
+            }
+            violate("WaveWidthBound", "Wave 2 started before LendReturned");
+        }
+    }
+
+    s.take(Input::LendReturned { request: seed_id });
+    let mut wave2 = Vec::new();
+    for o in drain(&mut s) {
+        if let Output::Lend(l) = o {
+            let r = l.request();
+            if !lent_once.insert(r) {
+                violate("LendAtMostOnce", "request lent twice in Wave 2");
+            }
+            wave2.push(l);
+        }
+    }
+    if s.wave_active().len() > 2 || wave2.len() != 2 {
+        violate(
+            "WaveWidthBound",
+            &format!(
+                "Wave 2 exceeded steady width 2: wave_active={:?}, lends={}",
+                s.wave_active(),
+                wave2.len()
+            ),
+        );
+    }
+    // Check uniqueness in `wave_active` (DoubleLend guard).
+    let unique_active: BTreeSet<u64> = s.wave_active().iter().copied().collect();
+    if unique_active.len() != s.wave_active().len() {
+        violate("LendAtMostOnce", "duplicate request id inside wave_active");
+    }
+}
+
+/// Checks `DeadlineFallbackSafe` / `DrainFinality`: once `now >= fallback`, every
+/// remaining running request is lent immediately even if Wave 1 never returns.
+fn check_hard_fallback() {
+    let mut s = setup_four_idle();
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(50),
+    });
+    let mut lent = BTreeSet::new();
+    for o in drain(&mut s) {
+        if let Output::Lend(l) = o {
+            let r = l.request();
+            if !lent.insert(r) {
+                violate("LendAtMostOnce", "duplicate lend before fallback");
+            }
+            s.take(l.taken());
+            let _ = drain(&mut s);
+        }
+    }
+    assert_eq!(lent.len(), 1);
+
+    // Advance clock to hard fallback without returning Wave 1.
+    s.take(Input::Tick { now: 50 });
+    for o in drain(&mut s) {
+        if let Output::Lend(l) = o {
+            let r = l.request();
+            if !lent.insert(r) {
+                violate("LendAtMostOnce", "duplicate lend at hard fallback");
+            }
+            s.take(l.taken());
+            let _ = drain(&mut s);
+        }
+    }
+    if lent.len() != 4 {
+        violate(
+            "Progress",
+            &format!(
+                "NoDeadlineFallback: only {}/4 requests lent at hard fallback",
+                lent.len()
+            ),
+        );
+    }
+}
+
+/// Checks `UncordonRestores`: uncordoning clears wave state and restores held requests.
+fn check_uncordon_restores() {
+    let mut s = setup_four_idle();
+    // Put a decode step in flight on request 4 so Wave 1 holds it (`lend_due = true`).
+    let l4 = dispatch_one(&mut s, 4, 3, 1);
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(100),
+    });
+    let _ = drain(&mut s);
+    if s.wave_active() != [4] {
+        violate("WaveWidthBound", "expected request 4 held in Wave 1");
+    }
+
+    s.take(Input::Uncordon);
+    let _ = drain(&mut s);
+    if !s.allows_arena_expansion() || !s.wave_active().is_empty() || s.wave_done() != 0 {
+        violate("UncordonRestores", "Uncordon left drain/wave state dirty");
+    }
+
+    let out = finish_launch(&mut s, l4, 77);
+    if out.iter().any(|o| matches!(o, Output::Lend(_))) {
+        violate("UncordonRestores", "Uncordoned request still lent after step finished");
+    }
+}
+
+fn main() {
+    check_rolling_waves();
+    check_hard_fallback();
+    check_uncordon_restores();
+}

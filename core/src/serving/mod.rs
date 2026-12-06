@@ -449,7 +449,16 @@ pub enum Input {
     /// a lend of its committed positions instead ([`Lend::drains`]): it is asked nothing more,
     /// its steps in flight land, and it lends once it is idle, ending [`End::Handed`] once the
     /// copy is taken and [`End::Evicted`] when it is refused; a preempted one is evicted.
-    Drain { deadline: Option<u64>, lend: bool },
+    ///
+    /// When `lend` is `true` and `fallback` is `Some(hard_deadline)`, requests lend in bounded
+    /// rolling waves (`1` in flight for Wave 1 so the successor seeds its session-scoped import
+    /// deduplication cache, then at most `2` concurrently as [`Input::LendReturned`] arrives) while
+    /// all other running requests continue decoding uninterrupted; once `now >= hard_deadline`,
+    /// every remaining running request lends at once as a liveness fallback.
+    Drain { deadline: Option<u64>, lend: bool, fallback: Option<u64> },
+    /// The pool notified that a drain-lent request's lend ended (`Completion::Returned`), advancing
+    /// the rolling-wave lending drain to the next wave.
+    LendReturned { request: RequestId },
     /// The scheduler admits requests again; a deadline of a drain no longer applies, and a
     /// request a drain held for its lend that has not lent yet runs on.
     Uncordon,
@@ -1399,6 +1408,16 @@ pub struct Serving {
     /// Whether the drain lends the requests it still runs at its deadline instead of evicting
     /// them.
     pub(crate) lend: bool,
+    /// Hard fallback deadline for a rolling-wave lending drain: while `Some(fb)` and `now < fb`,
+    /// at most `spec_wave_limit()` requests are held/lent concurrently (`WaveWidthBound`); once
+    /// `now >= fb`, all remaining running requests lend immediately (`DrainFinality`).
+    pub(crate) fallback: Option<u64>,
+    /// Requests currently selected by the rolling-wave lending drain (held awaiting idle, lending,
+    /// or handed off and awaiting [`Input::LendReturned`]). Pairwise distinct (`LendAtMostOnce`).
+    pub(crate) wave_active: Vec<RequestId>,
+    /// Number of rolling-wave lends whose pool lend returned ([`Input::LendReturned`]); once
+    /// `>= 1`, wave concurrency widens from `1` (Wave 1 seed) to `2`.
+    pub(crate) wave_done: usize,
     /// The time of the last [`Input::Tick`].
     pub(crate) now: u64,
     /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
@@ -1407,7 +1426,30 @@ pub struct Serving {
     pub(crate) outputs: FifoQueue<Output>,
 }
 
+/// Whether every request id in `s` appears at most once (`LendAtMostOnce` wave selection).
+pub(crate) open spec fn seq_distinct_reqs(s: Seq<RequestId>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> (#[trigger] s[i]) != (#[trigger] s[j])
+}
+
 impl Serving {
+    /// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline:
+    /// `1` for Wave 1 (seeding cross-layout shared-prefix dedup), `2` for subsequent waves.
+    pub(crate) open spec fn spec_wave_limit(&self) -> usize {
+        if self.wave_done == 0 { 1usize } else { 2usize }
+    }
+
+    /// Rolling-wave lending drain safety invariant: `wave_active` holds distinct request ids
+    /// (`LendAtMostOnce`), is empty outside a rolling-wave lending drain, and stays within
+    /// `spec_wave_limit()` (`WaveWidthBound`).
+    pub(crate) open spec fn spec_wave_inv(&self) -> bool {
+        &&& seq_distinct_reqs(self.wave_active@)
+        &&& if self.cordoned && self.lend && self.fallback.is_some() {
+            self.wave_active@.len() <= self.spec_wave_limit() as nat
+        } else {
+            self.wave_active@.len() == 0 && self.wave_done == 0
+        }
+    }
+
     /// Structural well-formedness: every machine's invariant, and the tables of `Serving`.
     pub open(crate) spec fn wf(&self) -> bool {
         &&& self.requests.inv()
@@ -1415,6 +1457,7 @@ impl Serving {
         &&& self.scheduler.inv()
         &&& self.ids.wf()
         &&& self.outputs.wf()
+        &&& self.spec_wave_inv()
     }
 
     /// What every input of `Serving` keeps: each machine stepped only through its own
@@ -1731,6 +1774,9 @@ impl Serving {
             cordoned: false,
             deadline: None,
             lend: false,
+            fallback: None,
+            wave_active: Vec::new(),
+            wave_done: 0,
             now: 0,
             refused: 0,
             outputs: FifoQueue::new(),

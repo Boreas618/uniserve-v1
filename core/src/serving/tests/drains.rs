@@ -26,6 +26,7 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
     s.take(Input::Drain {
         deadline: Some(100),
         lend: false,
+        fallback: None,
     });
     let out = settled(&mut s);
     assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
@@ -91,6 +92,7 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
     first.take(Input::Drain {
         deadline: Some(0),
         lend: false,
+        fallback: None,
     });
     let out = settled(&mut first);
     assert!(contains(
@@ -353,6 +355,7 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
     s.take(Input::Drain {
         deadline: Some(100),
         lend: true,
+        fallback: None,
     });
     assert!(told(&settled(&mut s)).is_empty());
     s.take(Input::Preempt { request: 8 });
@@ -427,6 +430,7 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
     s.take(Input::Drain {
         deadline: Some(0),
         lend: true,
+        fallback: None,
     });
     let out = settled(&mut s);
     assert!(
@@ -482,6 +486,7 @@ fn an_invalidation_asks_a_request_held_for_a_drain_s_lend_nothing() {
     s.take(Input::Drain {
         deadline: Some(0),
         lend: true,
+        fallback: None,
     });
     assert!(lends(settled(&mut s)).is_empty());
 
@@ -525,6 +530,7 @@ fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordon
     s.take(Input::Drain {
         deadline: Some(100),
         lend: true,
+        fallback: None,
     });
     let out = settled(&mut s);
     assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
@@ -538,4 +544,204 @@ fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordon
     let out = answer_next(&mut s, questions, 1);
     assert!(lends(out).is_empty());
     assert_eq!(s.stated(7), Some(1));
+}
+
+/// A rolling-wave lending drain (`fallback: Some(fb)`) lends at most `1` running request in
+/// Wave 1 while all other running requests keep decoding uninterrupted; Wave 2 widens to at most
+/// `2` concurrent lends only after `Input::LendReturned` reports the Wave 1 lend ended.
+#[test]
+fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
+    let mut s = serving(2);
+    for request in [1, 2, 3, 4] {
+        let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
+        let _ = answer_next(&mut s, out, 5);
+    }
+    let out = decide(&mut s, &[(1, 5), (2, 5), (3, 5), (4, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompts launch");
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, launch, &[&[10], &[11], &[12], &[13]]);
+    let _ = answer_next(&mut s, out, 1);
+    assert!(s.allows_arena_expansion());
+
+    // Start a rolling-wave lending drain due immediately, with fallback at t = 1000.
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(1000),
+    });
+    assert!(!s.allows_arena_expansion());
+    assert_eq!(s.wave_limit(), 1);
+    let out = settled(&mut s);
+    let mut wave1 = lends(out);
+    assert_eq!(wave1.len(), 1, "Wave 1 lends exactly one seed request");
+    let first = wave1.pop().expect("wave 1 lend");
+    assert_eq!(
+        first.request(),
+        4,
+        "highest-slot running request seeds Wave 1"
+    );
+    assert!(first.drains());
+    assert_eq!(s.wave_active(), &[4]);
+
+    // Requests 1, 2, 3 remain runnable and decode uninterrupted while Wave 1 is open.
+    let out = decide(&mut s, &[(1, 1), (2, 1), (3, 1)]);
+    let mut out = place(&mut s, out);
+    let decode = launches(&mut out).pop_front().expect("peers keep decoding");
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, decode, &[&[20], &[21], &[22]]);
+    assert!(
+        !contains(&out, |o| matches!(o, Output::Lend(_))),
+        "peers do not lend while Wave 1 is active"
+    );
+    let _ = answer_next(&mut s, out, 1);
+
+    // Wave 1's lend stands (`taken()` -> `End::Handed`), but Wave 2 must wait until
+    // `Input::LendReturned` proves the successor finished importing Wave 1.
+    s.take(first.taken());
+    let out = settled(&mut s);
+    assert_eq!(told(&out), vec![(4, &Event::End(End::Handed))]);
+    assert!(lends(out).is_empty(), "Wave 2 waits for LendReturned");
+    assert_eq!(s.wave_active(), &[4]);
+    assert_eq!(s.wave_done(), 0);
+
+    // Duplicate or unrelated LendReturned before Wave 1 returns does nothing.
+    s.take(Input::LendReturned { request: 99 });
+    assert!(lends(settled(&mut s)).is_empty());
+
+    // Wave 1 returns: wave limit widens to 2 and Wave 2 lends 3 and 2 concurrently while 1 runs.
+    s.take(Input::LendReturned { request: 4 });
+    let out = settled(&mut s);
+    assert_eq!(s.wave_done(), 1);
+    assert_eq!(s.wave_limit(), 2);
+    let wave2 = lends(out);
+    assert_eq!(
+        wave2.iter().map(|l| l.request()).collect::<Vec<_>>(),
+        vec![3, 2],
+        "Wave 2 lends at most two requests"
+    );
+    assert_eq!(s.wave_active(), &[3, 2]);
+    assert_eq!(
+        s.stated(1),
+        Some(1),
+        "request 1 still decodes during Wave 2"
+    );
+
+    // Duplicate LendReturned for request 4 is idempotent.
+    s.take(Input::LendReturned { request: 4 });
+    assert!(lends(settled(&mut s)).is_empty());
+    assert_eq!(s.wave_done(), 1);
+
+    // Finish Wave 2 and advance to Wave 3 (request 1).
+    for l in wave2 {
+        s.take(l.taken());
+        let _ = settled(&mut s);
+    }
+    assert!(lends(settled(&mut s)).is_empty());
+    s.take(Input::LendReturned { request: 3 });
+    let mut wave3 = lends(settled(&mut s));
+    assert_eq!(wave3.len(), 1);
+    let last = wave3.pop().expect("wave 3 lend");
+    assert_eq!(last.request(), 1);
+    s.take(last.taken());
+    let _ = settled(&mut s);
+    assert!(s.drained());
+    s.take(Input::LendReturned { request: 2 });
+    s.take(Input::LendReturned { request: 1 });
+    let _ = settled(&mut s);
+    assert!(s.wave_active().is_empty());
+}
+
+/// If a rolling-wave lending drain reaches its hard `fallback` deadline while an earlier wave is
+/// still waiting on `LendReturned`, every remaining running request lends at once (`DrainFinality`).
+#[test]
+fn a_rolling_wave_drain_falls_back_to_all_requests_at_the_hard_deadline() {
+    let mut s = serving(2);
+    for request in [1, 2, 3] {
+        let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
+        let _ = answer_next(&mut s, out, 5);
+    }
+    let out = decide(&mut s, &[(1, 5), (2, 5), (3, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompts launch");
+    let _ = answer_next(&mut s, out, 1);
+    let _ = finish(&mut s, launch, &[&[10], &[11], &[12]]);
+
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(500),
+    });
+    let mut wave1 = lends(settled(&mut s));
+    assert_eq!(wave1.len(), 1);
+    let first = wave1.pop().expect("wave 1");
+    assert_eq!(first.request(), 3);
+    s.take(first.taken());
+    let _ = settled(&mut s);
+
+    // Before fallback, requests 1 and 2 stay running because Wave 1 has not returned.
+    s.take(Input::Tick { now: 499 });
+    assert!(lends(settled(&mut s)).is_empty());
+
+    // At fallback, both remaining running requests lend immediately.
+    s.take(Input::Tick { now: 500 });
+    let rest = lends(settled(&mut s));
+    assert_eq!(
+        rest.iter().map(|l| l.request()).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    for l in rest {
+        s.take(l.taken());
+        let _ = settled(&mut s);
+    }
+    assert!(s.drained());
+}
+
+/// When a wave-selected request finishes naturally or is cancelled while held, its wave slot is
+/// released immediately so the drain never stalls; uncordoning restores held requests and
+/// re-enables arena expansion (`UncordonRestores`).
+#[test]
+fn a_rolling_wave_drain_recovers_from_cancellation_and_uncordon() {
+    let mut s = serving(2);
+    for request in [1, 2, 3] {
+        let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
+        let _ = answer_next(&mut s, out, 5);
+    }
+    let out = decide(&mut s, &[(1, 5), (2, 5), (3, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompts launch");
+    let _ = answer_next(&mut s, out, 1);
+
+    // All three have a step in flight: Wave 1 holds request 3 only, leaving 1 and 2 unheld.
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(500),
+    });
+    assert!(lends(settled(&mut s)).is_empty());
+    assert_eq!(s.wave_active(), &[3]);
+    assert_eq!(s.stated(3), Some(0));
+    assert_eq!(s.stated(2), Some(1));
+    assert_eq!(s.stated(1), Some(1));
+
+    // Cancelling request 3 frees its wave slot immediately without advancing `wave_done`, so
+    // request 2 is held as the new Wave 1 seed.
+    s.take(Input::Cancelled { request: 3 });
+    let _ = settled(&mut s);
+    assert_eq!(s.wave_done(), 0);
+    assert_eq!(s.wave_active(), &[2]);
+    assert_eq!(s.stated(2), Some(0));
+    assert_eq!(s.stated(1), Some(1));
+
+    // Uncordoning cancels the rolling-wave drain, clears wave state, and restores expansion.
+    s.take(Input::Uncordon);
+    let _ = settled(&mut s);
+    assert!(s.allows_arena_expansion());
+    assert!(s.wave_active().is_empty());
+    assert_eq!(s.wave_done(), 0);
+
+    // When the prompt step lands after uncordon, nothing lends and both 1 and 2 continue.
+    let out = finish(&mut s, launch, &[&[10], &[11], &[12]]);
+    assert!(lends(out).is_empty());
+    assert_eq!(s.stated(1), Some(1));
 }

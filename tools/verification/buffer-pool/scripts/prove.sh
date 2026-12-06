@@ -11,7 +11,7 @@ export TLAPS_THREADS=${TLAPS_THREADS:-48}
 modules=(
     KvProof KvFrame KvStep1 KvStep2 KvStep3 KvStep4 KvStep5 KvStep6 KvStep7 KvStep8 KvStep9
     KvStep10 KvStep11 KvStep12 KvStep KvProofP7 KvSafeP7 KvProofP4 KvCopyP4 KvCrossP4
-    SharedCapTailProof
+    SharedCapTailProof ResizeOrderProof ImportDedupProof
 )
 (($#)) && modules=("$@")
 tlaps_prove "$(cd "$(dirname "$0")/.." && pwd)" -- "${modules[@]}"

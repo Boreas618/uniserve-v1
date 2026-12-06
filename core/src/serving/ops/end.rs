@@ -133,6 +133,15 @@ impl Serving {
         if idle {
             self.forget(slot, Ghost(l.remove(slot as int)));
         }
+        // A wave-selected request that ended without handing off (`End::Handed`) will never
+        // receive `Input::LendReturned`; release its wave slot immediately so the drain advances.
+        if !matches!(cause, End::Handed) {
+            let ghost before_rm = *self;
+            self.wave_remove(id);
+            proof {
+                lemma_same_links(before_rm, *self, l.remove(slot as int));
+            }
+        }
     }
 
     /// The request in `slot` ended and nothing of it runs on the device: what it released is

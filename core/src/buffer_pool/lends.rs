@@ -43,20 +43,25 @@ use crate::storage::{
 use super::pages::{Continuation, Effect};
 use super::util::{bytes32_eq, clone_lender, devices_meet, sat_add_u32, sat_add_u64, str_eq};
 use super::{
-    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
+    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, ImportSourceKey,
+    ImportSourceTuple, QueueId, Taken, Target, Validity,
 };
 #[cfg(verus_keep_ghost)]
 use super::{
     bid_seq_count, block_roles_ok_fields, copy_is_priv_write, copy_list_priv_write_refs,
     copy_list_refs, copy_priv_write_refs, f_bid_count, f_copy_priv_write_refs, f_copy_refs,
-    f_held_refs, f_owner_refs, f_owner_table_refs, f_vec_bid_refs, held_at, held_eq,
-    keeps_pending_commits, lemma_bid_seq_count_suffix_step,
+    f_entry_device_refs, f_entry_host_refs, f_group_commit_refs, f_held_refs, f_owner_priv_refs,
+    f_owner_refs, f_owner_shared_refs, f_owner_slot_refs, f_owner_table_refs, f_vec_bid_refs,
+    held_at, held_dec, held_eq, keeps_pending_commits, lemma_bid_seq_count_suffix_step,
+    lemma_roles_ok_drop_ghost_priv,
 };
 
 verus! {
 
-/// A lent block by its class and position.
-type LentBlock = (u8, u32, BlockId);
+/// A lent or committed source block: `(class, position, block_id, shareable)`, where `shareable`
+/// is `true` for immutable committed blocks (eligible for session-scoped cross-layout dedup) and
+/// `false` for live/partial private tail blocks that the successor continues writing.
+type LentBlock = (u8, u32, BlockId, bool);
 
 /// The `k`-th reference of run `s` that a release gives back one at a time, from counts `before`
 /// (the counts at the start, `start`, plus every reference of `s`) down to `now` (the first `k`
@@ -106,6 +111,15 @@ pub struct ImportWork {
     pub lent: bool,
 }
 
+/// Per-position disposition of an in-flight [`Import`] task, preserving the exact order of the
+/// requesting `tables` runs: `(class, at, copy_index, dedup_source)`.
+/// - `copy_index = Some(ci)`: copied by `copies[ci]`; if `dedup_source` is `Some(t)`, the source
+///   block was immutable and enters `BufferPool::imported_sources` on `ok == true` (`Held::Shared`),
+///   otherwise mounts `Held::Private`.
+/// - `copy_index = None`: already deduplicated in `BufferPool::imported_sources` under
+///   `dedup_source = Some(t)`; zero-copy mounted `Held::Shared` on `ok == true`.
+pub(crate) type ImportSlot = (u8, u32, Option<usize>, Option<ImportSourceTuple>);
+
 /// An import a task of the pool runs: what it keeps beside its copies until the task starts.
 #[derive(Clone, Debug)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
@@ -118,6 +132,8 @@ pub(crate) struct Import {
     /// Whether it reads a running owner's committed blocks rather than a standing lend
     /// ([`BufferPool::committed_blocks`]).
     pub(crate) live: bool,
+    /// Per-position copy/reuse plan in original `tables` order.
+    pub(crate) slots: Vec<ImportSlot>,
 }
 
 /// The blocks a lent owner holds, by class and position, as a borrow states them
@@ -262,6 +278,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -276,6 +293,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -355,6 +373,7 @@ impl BufferPool {
                         old(self).groups.vals_spec(),
                         old(self).holds.vals_spec(),
                         old(self).copies.vals_spec(),
+                        old(self).imported_sources.vals_spec(),
                         old(self).ghost_held@,
                         old(self).ghost_priv@,
                         old(self).ghost_commit@,
@@ -573,6 +592,7 @@ impl BufferPool {
             {
                 let (position, ref held) = table[k];
                 let bid = held.block_id();
+                let shareable = !held.is_private() || self.block_committed(bid);
                 proof {
                     self.owners.lemma_wf_lens();
                     lemma_seq_sum_at(table@, k as int, f_held_refs(bid));
@@ -580,7 +600,7 @@ impl BufferPool {
                     lemma_seq_sum_at(self.owners.vals_spec(), oidx as int, f_owner_refs(bid));
                     self.lemma_held_is_live(bid);
                 }
-                blocks.push((c as u8, position, bid));
+                blocks.push((c as u8, position, bid, shareable));
                 k = k + 1;
             }
             c = c + 1;
@@ -658,7 +678,7 @@ impl BufferPool {
                     self.lemma_held_is_live(bid);
                 }
                 if !held.is_private() || self.block_committed(bid) {
-                    blocks.push((c as u8, position, bid));
+                    blocks.push((c as u8, position, bid, true));
                 }
                 k = k + 1;
             }
@@ -909,6 +929,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -924,6 +945,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -982,6 +1004,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -997,6 +1020,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1079,7 +1103,7 @@ impl BufferPool {
                 0 <= j <= blocks@.len(),
             decreases blocks@.len() - j,
         {
-            let (class, position, block_id) = blocks[j];
+            let (class, position, block_id, _) = blocks[j];
             stated.push((class, position, self.named_pages(block_id)));
             j = j + 1;
         }
@@ -1145,6 +1169,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1160,6 +1185,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1193,6 +1219,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1207,6 +1234,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1345,6 +1373,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1360,6 +1389,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1497,11 +1527,11 @@ impl BufferPool {
         (memories, pages)
     }
 
-    /// Looks up `(class, pos)` in a lent-blocks slice.
-    fn find_lent_block(reads: &[(u8, u32, BlockId)], class: u8, pos: u32) -> (res: Option<BlockId>)
+    /// Looks up `(class, pos)` in a lent-blocks slice, returning `(block_id, shareable)`.
+    fn find_lent_block(reads: &[LentBlock], class: u8, pos: u32) -> (res: Option<(BlockId, bool)>)
         ensures
             match res {
-                Some(bid) => exists|i: int| 0 <= i < reads@.len() && reads@[i].2 == bid,
+                Some((bid, _)) => exists|i: int| 0 <= i < reads@.len() && reads@[i].2 == bid,
                 None => true,
             },
     {
@@ -1512,11 +1542,101 @@ impl BufferPool {
             decreases reads@.len() - i,
         {
             if reads[i].0 == class && reads[i].1 == pos {
-                return Some(reads[i].2);
+                return Some((reads[i].2, reads[i].3));
             }
             i = i + 1;
         }
         None
+    }
+
+    /// Zero-copy fast path for `import`: every requested position already has an entry in
+    /// `self.imported_sources` for `client`, so mount each block directly as `Held::Shared`.
+    fn mount_reused_import(
+        &mut self,
+        client: ClientId,
+        owner: OwnerId,
+        slots: &Vec<ImportSlot>,
+    ) -> (runs: Vec<crate::storage::Page>)
+        requires
+            old(self).inv(),
+            forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
+                Some(t) => t.0 == client,
+                None => true,
+            },
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut runs: Vec<crate::storage::Page> = Vec::new();
+        let mut si: usize = 0;
+        while si < slots.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                self.ghost_commit@ == old(self).ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= si <= slots@.len(),
+                forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
+                    Some(t) => t.0 == client,
+                    None => true,
+                },
+            decreases slots@.len() - si,
+        {
+            let (class, at, copy_idx, source_tup) = slots[si];
+            if copy_idx.is_none() {
+                if let Some(tup) = source_tup {
+                    let key = ImportSourceKey::from_tuple(tup);
+                    if let Some(iidx) = self.imported_sources_find(&key) {
+                        let dst_bid = *self.imported_sources.val_at(iidx);
+                        proof {
+                            reveal(super::imported_sources_wf);
+                            assert((dst_bid as int) < self.blocks@.len()
+                                && self.blocks@[dst_bid as int].is_some());
+                        }
+                        let stated = self.block_stated(dst_bid);
+                        let mut pi: usize = 0;
+                        while pi < stated.len()
+                            invariant
+                                0 <= pi <= stated@.len(),
+                            decreases stated@.len() - pi,
+                        {
+                            runs.push(stated[pi]);
+                            pi = pi + 1;
+                        }
+                        if let Some(oi) = self.owners_find(client, owner) {
+                            if (class as usize) < self.owners.val_at(oi).tables.len() {
+                                self.retain_block(dst_bid);
+                                proof {
+                                    self.owners.lemma_map_view_at(oi as int);
+                                    assert(self.owners.keys_spec()[oi as int].0 == client);
+                                    assert(self.imported_sources.dom_spec().contains(key));
+                                    assert(self.imported_sources.map_view()[key] == dst_bid);
+                                    assert(key.client == client);
+                                }
+                                if let Some(prev) =
+                                    self.owner_table_insert(oi, class, at, Held::Shared(dst_bid))
+                                {
+                                    if prev.is_private() {
+                                        self.disown_block(prev.block_id());
+                                    }
+                                    self.reclaim(prev.block_id());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            si = si + 1;
+        }
+        runs
     }
 
     /// See [`crate::storage::Request::Import`]. R1: every position named is free, all or
@@ -1538,7 +1658,7 @@ impl BufferPool {
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self).ghost_commit@, old(self).ghost_commit@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1559,6 +1679,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1574,6 +1695,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1682,47 +1804,183 @@ impl BufferPool {
             }
         }
 
-        // All or none: every region has room for all its classes' block sizes simultaneously
+        // Partition requested positions into session-scoped dedup hits (`copy_index = None`) and
+        // misses (`copy_index = Some(ci)`), coalescing consecutive misses into `miss_runs` so only
+        // miss blocks are allocated, page-placed, and copied by the Transfer Server.
+        let mut slots: Vec<ImportSlot> = Vec::new();
+        let mut miss_runs: Vec<(u8, u32, u32, u8, u32)> = Vec::new();
+        let mut miss_count: usize = 0;
+        let mut swi: usize = 0;
+        while swi < wanted.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                self.copies == old(self).copies,
+                self.groups == old(self).groups,
+                self.classes == old(self).classes,
+                self.blocks@ == old(self).blocks@,
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                wanted@.len() > 0 ==> memory.0 != 0,
+                miss_runs@.len() > 0 ==> memory.0 != 0,
+                0 <= swi <= wanted@.len(),
+                forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
+                    Some(t) => t.0 == client,
+                    None => true,
+                },
+            decreases wanted@.len() - swi,
+        {
+            let (class, at, count, region, size) = wanted[swi];
+            let mut offset: u32 = 0;
+            while offset < count
+                invariant
+                    self.inv(),
+                    self.ghost_held@ == old(self).ghost_held@,
+                    self.ghost_priv@ == old(self).ghost_priv@,
+                    self.ghost_commit@ == old(self).ghost_commit@,
+                    self.copies == old(self).copies,
+                    self.groups == old(self).groups,
+                    self.classes == old(self).classes,
+                    self.blocks@ == old(self).blocks@,
+                    super::keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    swi < wanted@.len(),
+                    wanted@.len() > 0 ==> memory.0 != 0,
+                    miss_runs@.len() > 0 ==> memory.0 != 0,
+                    0 <= offset <= count,
+                    forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
+                        Some(t) => t.0 == client,
+                        None => true,
+                    },
+                decreases count - offset,
+            {
+                let pos = sat_add_u32(at, offset);
+                // Session-scoped cross-layout dedup applies only to cross-session imports
+                // (`lender.session != client`); same-session group moves (`MoveGroup`) keep
+                // `Held::Private` copies so the destination group can `Commit` them to `cache`.
+                let dedup_key: Option<ImportSourceKey> =
+                    if lender.endpoint.is_none() && lender.session != client {
+                    match Self::find_lent_block(reads.as_slice(), class, pos) {
+                        Some((src_bid, true)) => {
+                            let src_uid = self.block_uid(src_bid);
+                            if src_uid != 0 {
+                                Some(ImportSourceKey {
+                                    client,
+                                    group,
+                                    class,
+                                    source_client: lender.session,
+                                    source_uid: src_uid,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let hit = match dedup_key {
+                    Some(key) => self.imported_sources_find(&key).is_some(),
+                    None => false,
+                };
+                if hit {
+                    if let Some(key) = dedup_key {
+                        slots.push((class, pos, None, Some(key.to_tuple())));
+                    }
+                } else {
+                    let copy_index = miss_count;
+                    if miss_count < usize::MAX {
+                        miss_count = miss_count + 1;
+                    }
+                    let dedup_tup = match dedup_key {
+                        Some(key) => Some(key.to_tuple()),
+                        None => None,
+                    };
+                    slots.push((class, pos, Some(copy_index), dedup_tup));
+                    let mlen = miss_runs.len();
+                    let coalesced = if mlen > 0 {
+                        let (c0, a0, n0, r0, s0) = miss_runs[mlen - 1];
+                        if c0 == class
+                            && r0 == region
+                            && s0 == size
+                            && (a0 as u64) + (n0 as u64) == (pos as u64)
+                            && n0 < u32::MAX
+                        {
+                            miss_runs.set(mlen - 1, (c0, a0, n0 + 1, r0, s0));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !coalesced {
+                        miss_runs.push((class, pos, 1, region, size));
+                    }
+                }
+                offset = offset + 1;
+            }
+            swi = swi + 1;
+        }
+
+        // Fast path: every requested position hit `imported_sources` — zero allocations, zero
+        // Transfer Server copies. Mount all blocks directly as `Held::Shared` and return any
+        // standing lend immediately so the lender receives `Completion::Returned`.
+        if !slots.is_empty() && miss_runs.is_empty() {
+            let runs = self.mount_reused_import(client, owner, &slots);
+            if !live && lender.endpoint.is_none() {
+                let _ = self.give_back(lender.session, lender.owner);
+            }
+            return Ok(Some(Completion::Imported { pages: runs }));
+        }
+
+        // All or none: every region has room for all miss classes' block sizes simultaneously
         // before any is taken (sorted by region id for determinism matching `BTreeMap`).
         // A class of a region takes units of the region now, as long as its free runs hold them;
         // a context class's blocks are pages its group's allocator places, and the import's task
         // starts once every one of them is placed.
-        let mut taken: Vec<Vec<BlockId>> = Vec::with_capacity(wanted.len());
+        let mut taken: Vec<Vec<BlockId>> = Vec::with_capacity(miss_runs.len());
         let mut wi: usize = 0;
-        while wi < wanted.len()
+        while wi < miss_runs.len()
             invariant
                 self.inv(),
                 self.copies == old(self).copies,
                 self.ghost_commit@ == old(self).ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
-                wanted@.len() > 0 ==> memory.0 != 0,
+                miss_runs@.len() > 0 ==> memory.0 != 0,
                 self.blocks@.len() >= old(self).blocks@.len(),
                 forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                     ==> self.blocks@[b].is_some(),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                0 <= wi <= wanted@.len(),
+                0 <= wi <= miss_runs@.len(),
                 taken@.len() == wi,
-                forall|x: int| 0 <= x < wi ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
-                forall|x: int| 0 <= x < wi && self.paged_class_spec(client, wanted@[x].0) ==>
+                forall|x: int| 0 <= x < wi ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
+                forall|x: int| 0 <= x < wi && self.paged_class_spec(client, miss_runs@[x].0) ==>
                     (#[trigger] taken@[x])@.len() == 0,
                 forall|x: int, j: int| 0 <= x < wi && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
                     let bid = (#[trigger] taken@[x]@[j]);
                     &&& (bid as int) < self.blocks@.len()
                     &&& self.blocks@[bid as int].is_some()
                     &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                    &&& self.blocks@[bid as int].unwrap().has_storage_spec()
                 },
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
                     == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
                 self.classes == old(self).classes,
-            decreases wanted@.len() - wi,
+            decreases miss_runs@.len() - wi,
         {
             let ghost pre_taken = taken@;
-            let (class, _, count, region, size) = wanted[wi];
+            let (class, _, count, region, size) = miss_runs[wi];
             let mut allocated: Vec<BlockId> = Vec::new();
             if !self.paged_class(client, class) {
                 let encoding = self.representation(client, class);
@@ -1767,7 +2025,7 @@ impl BufferPool {
         let mut effects: Vec<Effect> = Vec::new();
         let mut waits = false;
         let mut wp: usize = 0;
-        while wp < wanted.len()
+        while wp < miss_runs.len()
             invariant
                 self.inv(),
                 self.copies == old(self).copies,
@@ -1781,24 +2039,25 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                taken@.len() == wanted@.len(),
-                0 <= wp <= wanted@.len(),
-                forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
-                forall|x: int| wp <= x < taken@.len() && self.paged_class_spec(client, wanted@[x].0) ==>
+                taken@.len() == miss_runs@.len(),
+                0 <= wp <= miss_runs@.len(),
+                forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
+                forall|x: int| wp <= x < taken@.len() && self.paged_class_spec(client, miss_runs@[x].0) ==>
                     (#[trigger] taken@[x])@.len() == 0,
                 forall|x: int, j: int| 0 <= x < taken@.len() && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
                     let bid = (#[trigger] taken@[x]@[j]);
                     &&& (bid as int) < self.blocks@.len()
                     &&& self.blocks@[bid as int].is_some()
                     &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                    &&& self.blocks@[bid as int].unwrap().has_storage_spec()
                 },
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
                     == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
-            decreases wanted@.len() - wp,
+            decreases miss_runs@.len() - wp,
         {
-            let (class, at, count, _, _) = wanted[wp];
+            let (class, at, count, _, _) = miss_runs[wp];
             if self.paged_class(client, class) {
                 let mut sources: Vec<Option<Vec<Page>>> = Vec::new();
                 let mut c: u32 = 0;
@@ -1851,7 +2110,7 @@ impl BufferPool {
         let deadline = Some(Deadline::At(sat_add_u64(self.now, self.limits.0)));
         let mut copies: Vec<Copy> = Vec::new();
         let mut wi2: usize = 0;
-        while wi2 < wanted.len()
+        while wi2 < miss_runs.len()
             invariant
                 self.inv(),
                 self.copies == old(self).copies,
@@ -1867,14 +2126,15 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                taken@.len() == wanted@.len(),
-                0 <= wi2 <= wanted@.len(),
-                forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
+                taken@.len() == miss_runs@.len(),
+                0 <= wi2 <= miss_runs@.len(),
+                forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
                 forall|x: int, j: int| 0 <= x < taken@.len() && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
                     let bid = (#[trigger] taken@[x]@[j]);
                     &&& (bid as int) < self.blocks@.len()
                     &&& self.blocks@[bid as int].is_some()
                     &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                    &&& self.blocks@[bid as int].unwrap().has_storage_spec()
                 },
                 forall|b: BlockId| #[trigger] held_at(after_alloc, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
@@ -1892,10 +2152,11 @@ impl BufferPool {
                     &&& (cp.write as int) < self.blocks@.len()
                     &&& self.blocks@[cp.write as int].is_some()
                     &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& self.blocks@[cp.write as int].unwrap().has_storage_spec()
                 },
-            decreases wanted@.len() - wi2,
+            decreases miss_runs@.len() - wi2,
         {
-            let (class, at, count, _, _) = wanted[wi2];
+            let (class, at, count, _, _) = miss_runs[wi2];
             let blk_list_len = taken[wi2].len();
             let mut bi: usize = 0;
             while bi < blk_list_len && (bi as u64) < (count as u64)
@@ -1912,8 +2173,8 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    taken@.len() == wanted@.len(),
-                    wi2 < wanted@.len(),
+                    taken@.len() == miss_runs@.len(),
+                    wi2 < miss_runs@.len(),
                     blk_list_len == taken@[wi2 as int]@.len(),
                     blk_list_len <= count as nat,
                     0 <= bi <= blk_list_len,
@@ -1922,6 +2183,7 @@ impl BufferPool {
                         &&& (bid as int) < self.blocks@.len()
                         &&& self.blocks@[bid as int].is_some()
                         &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                        &&& self.blocks@[bid as int].unwrap().has_storage_spec()
                     },
                     forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
                         == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
@@ -1939,6 +2201,7 @@ impl BufferPool {
                         &&& (cp.write as int) < self.blocks@.len()
                         &&& self.blocks@[cp.write as int].is_some()
                         &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                        &&& self.blocks@[cp.write as int].unwrap().has_storage_spec()
                     },
                 decreases blk_list_len - bi,
             {
@@ -1947,7 +2210,7 @@ impl BufferPool {
                 let write_id = taken[wi2][bi];
                 let mut copy_reads: Vec<BlockId> = Vec::new();
                 let found_read = Self::find_lent_block(reads.as_slice(), class, position);
-                if let Some(read_id) = found_read {
+                if let Some((read_id, _)) = found_read {
                     proof {
                         let ri = choose|ri: int| 0 <= ri < reads@.len() && reads@[ri].2 == read_id;
                         assert((reads@[ri].2 as int) < old(self).blocks@.len()
@@ -1976,7 +2239,7 @@ impl BufferPool {
                     assert(taken@[wi2 as int]@.subrange(0, bi as int).push(write_id)
                         =~= taken@[wi2 as int]@.subrange(0, bi + 1));
                     match found_read {
-                        Some(read_id) => {
+                        Some((read_id, _)) => {
                             assert(pushed_cp.reads@ =~= Seq::empty().push(read_id));
                         }
                         None => {
@@ -1989,7 +2252,7 @@ impl BufferPool {
                         == held_at(after_alloc, b) + copy_list_refs(copies@, b)
                     by {
                         match found_read {
-                            Some(read_id) => {
+                            Some((read_id, _)) => {
                                 lemma_seq_sum_push(Seq::empty(), read_id, f_bid_count(b));
                             }
                             None => {}
@@ -2056,6 +2319,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -2083,6 +2347,7 @@ impl BufferPool {
                 push,
                 transport,
                 live,
+                slots,
             },
         );
         self.responses_insert(task, Vec::new());
@@ -2175,9 +2440,438 @@ impl BufferPool {
         })
     }
 
+    /// Mounts one pre-deduplicated `imported_sources` entry into `owner`'s table as `Held::Shared`
+    /// and appends its stated pages to `runs`, preserving metadata of all `ghost_held` blocks.
+    fn mount_imported_reused(
+        &mut self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        key: ImportSourceKey,
+        runs: &mut Vec<crate::storage::Page>,
+    )
+        requires
+            old(self).inv(),
+            key.client == client,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                    && (b as int) < old(self).blocks@.len()
+                    && old(self).blocks@[b as int].is_some()
+                ==> {
+                    &&& (b as int) < final(self).blocks@.len()
+                    &&& final(self).blocks@[b as int].is_some()
+                    &&& final(self).blocks@[b as int].unwrap().valid
+                        == old(self).blocks@[b as int].unwrap().valid
+                    &&& final(self).blocks@[b as int].unwrap().has_storage_spec()
+                        == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                },
+    {
+        if let Some(iidx) = self.imported_sources_find(&key) {
+            let dst_bid = *self.imported_sources.val_at(iidx);
+            proof {
+                reveal(super::imported_sources_wf);
+                assert((dst_bid as int) < self.blocks@.len()
+                    && self.blocks@[dst_bid as int].is_some());
+            }
+            let stated = self.block_stated(dst_bid);
+            let mut pi: usize = 0;
+            while pi < stated.len()
+                invariant
+                    0 <= pi <= stated@.len(),
+                decreases stated@.len() - pi,
+            {
+                runs.push(stated[pi]);
+                pi = pi + 1;
+            }
+            if let Some(oi) = self.owners_find(client, owner) {
+                if (class as usize) < self.owners.val_at(oi).tables.len() {
+                    let ghost pre_blocks = self.blocks@;
+                    self.retain_block(dst_bid);
+                    proof {
+                        self.owners.lemma_map_view_at(oi as int);
+                        assert(self.owners.keys_spec()[oi as int].0 == client);
+                        assert(self.imported_sources.dom_spec().contains(key));
+                        assert(self.imported_sources.map_view()[key] == dst_bid);
+                    }
+                    if let Some(prev) =
+                        self.owner_table_insert(oi, class, at, Held::Shared(dst_bid))
+                    {
+                        let ghost mid_blocks = self.blocks@;
+                        if prev.is_private() {
+                            self.disown_block(prev.block_id());
+                        }
+                        let ghost pre_rec_blocks = self.blocks@;
+                        self.reclaim(prev.block_id());
+                        proof {
+                            assert forall|b: BlockId|
+                                #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                                    && (b as int) < old(self).blocks@.len()
+                                    && old(self).blocks@[b as int].is_some()
+                                implies {
+                                    &&& (b as int) < self.blocks@.len()
+                                    &&& self.blocks@[b as int].is_some()
+                                    &&& self.blocks@[b as int].unwrap().valid
+                                        == old(self).blocks@[b as int].unwrap().valid
+                                    &&& self.blocks@[b as int].unwrap().has_storage_spec()
+                                        == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                                }
+                            by {
+                                assert(held_at(self.ghost_held@, b) >= 1);
+                                assert(pre_blocks[b as int].is_some());
+                                assert(mid_blocks[b as int].is_some());
+                                assert(pre_rec_blocks[b as int].is_some());
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Registers freshly copied immutable block `write_id` into session-scoped `imported_sources`
+    /// under `key` (or reuses an existing entry if a concurrent import raced ahead), mounts it
+    /// `Held::Shared` into `owner`'s table, and appends its stated pages to `runs`.
+    fn mount_imported_dedup_copy(
+        &mut self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        write_id: BlockId,
+        key: ImportSourceKey,
+        runs: &mut Vec<crate::storage::Page>,
+    )
+        requires
+            old(self).inv(),
+            key.client == client,
+            old(self).sessions.dom_spec().contains(client),
+            held_at(old(self).ghost_held@, write_id) >= 1,
+            held_at(old(self).ghost_priv@, write_id) >= 1,
+            (write_id as int) < old(self).blocks@.len(),
+            old(self).blocks@[write_id as int].is_some(),
+            old(self).blocks@[write_id as int].unwrap().valid.nonempty_spec(),
+            old(self).blocks@[write_id as int].unwrap().has_storage_spec(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| b != write_id ==>
+                held_at(final(self).ghost_priv@, b) == held_at(old(self).ghost_priv@, b),
+            held_at(final(self).ghost_priv@, write_id) <= held_at(old(self).ghost_priv@, write_id),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                    && (b as int) < old(self).blocks@.len()
+                    && old(self).blocks@[b as int].is_some()
+                ==> {
+                    &&& (b as int) < final(self).blocks@.len()
+                    &&& final(self).blocks@[b as int].is_some()
+                    &&& final(self).blocks@[b as int].unwrap().valid
+                        == old(self).blocks@[b as int].unwrap().valid
+                    &&& final(self).blocks@[b as int].unwrap().has_storage_spec()
+                        == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                },
+    {
+        let mount_bid = if let Some(iidx) = self.imported_sources_find(&key) {
+            *self.imported_sources.val_at(iidx)
+        } else {
+            proof {
+                assert(block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    write_id,
+                ));
+                let pre_gp = self.ghost_priv@;
+                self.ghost_priv = Ghost(held_dec(pre_gp, write_id, 1));
+                lemma_roles_ok_drop_ghost_priv(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    pre_gp,
+                    self.ghost_commit@,
+                    write_id,
+                );
+                assert(held_at(self.ghost_priv@, write_id) == 0);
+                assert(held_at(self.ghost_commit@, write_id) == 0);
+                assert(seq_sum(self.cache.vals_spec(), f_entry_device_refs(write_id)) == 0);
+                assert(seq_sum(self.cache.vals_spec(), f_entry_host_refs(write_id)) == 0);
+                assert(seq_sum(self.owners.vals_spec(), f_owner_slot_refs(write_id)) == 0);
+                assert(seq_sum(self.owners.vals_spec(), f_owner_priv_refs(write_id)) == 0);
+                assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(write_id)) == 0);
+                assert(seq_sum(self.groups.vals_spec(), f_group_commit_refs(write_id)) == 0);
+                assert(seq_sum(self.copies.vals_spec(), super::f_copy_list_priv_write_refs(write_id)) == 0);
+                assert(seq_sum(self.copies.vals_spec(), super::f_copy_list_slot_write_refs(write_id)) == 0);
+                assert(seq_sum(self.imported_sources.vals_spec(), f_bid_count(write_id)) == 0);
+            }
+            self.retain_block(write_id);
+            self.imported_sources_insert(key, write_id);
+            write_id
+        };
+        let ghost after_ins_blocks = self.blocks@;
+        proof {
+            reveal(super::imported_sources_wf);
+            assert(self.imported_sources.dom_spec().contains(key));
+            assert(self.imported_sources.map_view()[key] == mount_bid);
+            let idx = choose|idx: int|
+                0 <= idx < self.imported_sources.keys_spec().len()
+                    && self.imported_sources.keys_spec()[idx] == key;
+            self.imported_sources.lemma_map_view_at(idx);
+            assert((mount_bid as int) < self.blocks@.len()
+                && self.blocks@[mount_bid as int].is_some());
+        }
+        let stated = self.block_stated(mount_bid);
+        let mut pi: usize = 0;
+        while pi < stated.len()
+            invariant
+                0 <= pi <= stated@.len(),
+            decreases stated@.len() - pi,
+        {
+            runs.push(stated[pi]);
+            pi = pi + 1;
+        }
+        if let Some(oi) = self.owners_find(client, owner) {
+            if (class as usize) < self.owners.val_at(oi).tables.len() {
+                self.retain_block(mount_bid);
+                let ghost post_ret_blocks = self.blocks@;
+                proof {
+                    self.owners.lemma_map_view_at(oi as int);
+                    assert(self.owners.keys_spec()[oi as int].0 == client);
+                    assert(self.imported_sources.dom_spec().contains(key));
+                    assert(self.imported_sources.map_view()[key] == mount_bid);
+                }
+                if let Some(prev) =
+                    self.owner_table_insert(oi, class, at, Held::Shared(mount_bid))
+                {
+                    let ghost mid_blocks = self.blocks@;
+                    if prev.is_private() {
+                        self.disown_block(prev.block_id());
+                    }
+                    let ghost pre_rec_blocks = self.blocks@;
+                    self.reclaim(prev.block_id());
+                    proof {
+                        assert forall|b: BlockId|
+                            #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                                && (b as int) < old(self).blocks@.len()
+                                && old(self).blocks@[b as int].is_some()
+                            implies {
+                                &&& (b as int) < self.blocks@.len()
+                                &&& self.blocks@[b as int].is_some()
+                                &&& self.blocks@[b as int].unwrap().valid
+                                    == old(self).blocks@[b as int].unwrap().valid
+                                &&& self.blocks@[b as int].unwrap().has_storage_spec()
+                                    == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                            }
+                        by {
+                            assert(held_at(self.ghost_held@, b) >= 1);
+                            assert(after_ins_blocks[b as int].is_some());
+                            assert(post_ret_blocks[b as int].is_some());
+                            assert(mid_blocks[b as int].is_some());
+                            assert(pre_rec_blocks[b as int].is_some());
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mounts freshly copied private/live block `write_id` into `owner`'s table as `Held::Private`
+    /// and appends its stated pages to `runs`.
+    fn mount_imported_private_copy(
+        &mut self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        write_id: BlockId,
+        runs: &mut Vec<crate::storage::Page>,
+    )
+        requires
+            old(self).inv(),
+            held_at(old(self).ghost_held@, write_id) >= 1,
+            held_at(old(self).ghost_priv@, write_id) >= 1,
+            (write_id as int) < old(self).blocks@.len(),
+            old(self).blocks@[write_id as int].is_some(),
+            old(self).blocks@[write_id as int].unwrap().valid.nonempty_spec(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| b != write_id ==>
+                held_at(final(self).ghost_priv@, b) == held_at(old(self).ghost_priv@, b),
+            held_at(final(self).ghost_priv@, write_id) <= held_at(old(self).ghost_priv@, write_id),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                    && (b as int) < old(self).blocks@.len()
+                    && old(self).blocks@[b as int].is_some()
+                ==> {
+                    &&& (b as int) < final(self).blocks@.len()
+                    &&& final(self).blocks@[b as int].is_some()
+                    &&& final(self).blocks@[b as int].unwrap().valid
+                        == old(self).blocks@[b as int].unwrap().valid
+                    &&& final(self).blocks@[b as int].unwrap().has_storage_spec()
+                        == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                },
+    {
+        let stated = self.block_stated(write_id);
+        let mut pi: usize = 0;
+        while pi < stated.len()
+            invariant
+                0 <= pi <= stated@.len(),
+            decreases stated@.len() - pi,
+        {
+            runs.push(stated[pi]);
+            pi = pi + 1;
+        }
+        if let Some(oi) = self.owners_find(client, owner) {
+            if (class as usize) < self.owners.val_at(oi).tables.len() {
+                let ghost pre_owners = self.owners;
+                self.own_block(write_id);
+                let ghost post_own_blocks = self.blocks@;
+                self.retain_block(write_id);
+                let ghost post_ret_blocks = self.blocks@;
+                proof {
+                    assert(self.owners == pre_owners);
+                }
+                if let Some(prev) =
+                    self.owner_table_insert(oi, class, at, Held::Private(write_id))
+                {
+                    let ghost mid_blocks = self.blocks@;
+                    if prev.is_private() {
+                        self.disown_block(prev.block_id());
+                    }
+                    let ghost pre_rec_blocks = self.blocks@;
+                    self.reclaim(prev.block_id());
+                    proof {
+                        assert forall|b: BlockId|
+                            #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                                && (b as int) < old(self).blocks@.len()
+                                && old(self).blocks@[b as int].is_some()
+                            implies {
+                                &&& (b as int) < self.blocks@.len()
+                                &&& self.blocks@[b as int].is_some()
+                                &&& self.blocks@[b as int].unwrap().valid
+                                    == old(self).blocks@[b as int].unwrap().valid
+                                &&& self.blocks@[b as int].unwrap().has_storage_spec()
+                                    == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                            }
+                        by {
+                            assert(held_at(self.ghost_held@, b) >= 1);
+                            assert(post_own_blocks[b as int].is_some());
+                            assert(post_ret_blocks[b as int].is_some());
+                            assert(mid_blocks[b as int].is_some());
+                            assert(pre_rec_blocks[b as int].is_some());
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mounts one freshly copied slot of a finished import task: registers into `imported_sources`
+    /// (`Held::Shared`) when `source_opt` names an immutable shareable source block of open session
+    /// `client`, otherwise mounts `Held::Private`.
+    #[verifier::spinoff_prover]
+    fn mount_imported_copy_slot(
+        &mut self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        write_id: BlockId,
+        source_opt: Option<ImportSourceTuple>,
+        runs: &mut Vec<crate::storage::Page>,
+    )
+        requires
+            old(self).inv(),
+            held_at(old(self).ghost_held@, write_id) >= 1,
+            held_at(old(self).ghost_priv@, write_id) >= 1,
+            (write_id as int) < old(self).blocks@.len(),
+            old(self).blocks@[write_id as int].is_some(),
+            old(self).blocks@[write_id as int].unwrap().valid.nonempty_spec(),
+            old(self).blocks@[write_id as int].unwrap().has_storage_spec(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| b != write_id ==>
+                held_at(final(self).ghost_priv@, b) == held_at(old(self).ghost_priv@, b),
+            held_at(final(self).ghost_priv@, write_id) <= held_at(old(self).ghost_priv@, write_id),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_held@, b) >= 1
+                    && (b as int) < old(self).blocks@.len()
+                    && old(self).blocks@[b as int].is_some()
+                ==> {
+                    &&& (b as int) < final(self).blocks@.len()
+                    &&& final(self).blocks@[b as int].is_some()
+                    &&& final(self).blocks@[b as int].unwrap().valid
+                        == old(self).blocks@[b as int].unwrap().valid
+                    &&& final(self).blocks@[b as int].unwrap().has_storage_spec()
+                        == old(self).blocks@[b as int].unwrap().has_storage_spec()
+                },
+    {
+        let dedup_key = match source_opt {
+            Some(t) if t.0 == client && self.sessions_find(client).is_some() => {
+                Some(ImportSourceKey::from_tuple(t))
+            }
+            _ => None,
+        };
+        if let Some(key) = dedup_key {
+            self.mount_imported_dedup_copy(
+                client,
+                owner,
+                class,
+                at,
+                write_id,
+                key,
+                runs,
+            );
+        } else {
+            self.mount_imported_private_copy(
+                client,
+                owner,
+                class,
+                at,
+                write_id,
+                runs,
+            );
+        }
+    }
+
     /// An import's task ended: the owner takes requests again, and with every page copied its
-    /// blocks enter its table, private, responded to with `Imported` with their runs; otherwise they
-    /// are released when the copies are dropped, responded to with `Failed`.
+    /// blocks enter its table — immutable shareable source blocks entering session-scoped
+    /// `imported_sources` and mounting `Held::Shared`, private tail/live blocks mounting
+    /// `Held::Private`, and pre-deduplicated positions zero-copy mounting `Held::Shared` —
+    /// responded to with `Imported` with their runs in exact request order; otherwise nothing
+    /// enters `imported_sources` (`UnfinishedImportDedup`) or the owner's table, responded to
+    /// with `Failed`.
     #[verifier::spinoff_prover]
     pub(crate) fn imported(
         &mut self,
@@ -2195,6 +2889,7 @@ impl BufferPool {
                     &&& (cp.write as int) < old(self).blocks@.len()
                     &&& old(self).blocks@[cp.write as int].is_some()
                     &&& old(self).blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& old(self).blocks@[cp.write as int].unwrap().has_storage_spec()
                 })
             },
             forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b)
@@ -2224,9 +2919,55 @@ impl BufferPool {
         if !ok {
             return Some(Completion::Failed);
         }
+
+        // All-or-nothing validation: verify every reused dedup entry still stands for `client`
+        // and every copied slot matches `copies` in order before mutating `imported_sources` or
+        // the owner's table.
+        let mut check_ci: usize = 0;
+        let mut vi: usize = 0;
+        while vi < importing.slots.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= vi <= importing.slots@.len(),
+                0 <= check_ci <= copies@.len(),
+            decreases importing.slots@.len() - vi,
+        {
+            let (_class, _at, copy_opt, source_opt) = importing.slots[vi];
+            match copy_opt {
+                None => {
+                    let key = match source_opt {
+                        Some(t) => ImportSourceKey::from_tuple(t),
+                        None => return Some(Completion::Failed),
+                    };
+                    if key.client != client || self.imported_sources_find(&key).is_none() {
+                        return Some(Completion::Failed);
+                    }
+                }
+                Some(copy_index) => {
+                    if copy_index != check_ci || copy_index >= copies.len() {
+                        return Some(Completion::Failed);
+                    }
+                    if let Some(t) = source_opt {
+                        if t.0 != client {
+                            return Some(Completion::Failed);
+                        }
+                    }
+                    check_ci = check_ci + 1;
+                }
+            }
+            vi = vi + 1;
+        }
+
         let mut runs: Vec<crate::storage::Page> = Vec::new();
-        let mut ci: usize = 0;
-        while ci < copies.len()
+        let mut next_ci: usize = 0;
+        let mut si: usize = 0;
+        while si < importing.slots.len()
             invariant
                 self.inv(),
                 old(self).inv(),
@@ -2240,149 +2981,145 @@ impl BufferPool {
                         &&& (cp.write as int) < self.blocks@.len()
                         &&& self.blocks@[cp.write as int].is_some()
                         &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                        &&& self.blocks@[cp.write as int].unwrap().has_storage_spec()
                     })
                 },
                 forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b)
                     >= copy_list_priv_write_refs(copies@, b),
                 forall|b: BlockId|
-                    (copy_list_priv_write_refs(copies@.subrange(0, ci as int), b) == 0
+                    (copy_list_priv_write_refs(copies@.subrange(0, next_ci as int), b) == 0
                         ==> held_at(self.ghost_priv@, b) == held_at(old(self).ghost_priv@, b))
                     && held_at(self.ghost_priv@, b) <= held_at(old(self).ghost_priv@, b),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                0 <= ci <= copies@.len(),
-            decreases copies@.len() - ci,
+                0 <= si <= importing.slots@.len(),
+                0 <= next_ci <= copies@.len(),
+            decreases importing.slots@.len() - si,
         {
-            if let Target::Import { class, at,.. } = copies[ci].to {
-                let write_id = copies[ci].write;
-                proof {
-                    assert(copies@[ci as int].write == write_id);
-                    assert(held_at(old(self).ghost_held@, write_id) >= 1);
-                    assert(held_at(self.ghost_held@, write_id) >= 1);
-                    self.lemma_held_is_live(write_id);
-                    assert(block_roles_ok_fields(
-                        old(self).cache.vals_spec(),
-                        old(self).owners.vals_spec(),
-                        old(self).groups.vals_spec(),
-                        old(self).holds.vals_spec(),
-                        old(self).copies.vals_spec(),
-                        old(self).ghost_held@,
-                        old(self).ghost_priv@,
-                        old(self).ghost_commit@,
-                        write_id,
-                    ));
-                    assert(copies@ =~= copies@.subrange(0, ci as int)
-                        + copies@.subrange(ci as int, copies@.len() as int));
-                    lemma_seq_sum_concat(
-                        copies@.subrange(0, ci as int),
-                        copies@.subrange(ci as int, copies@.len() as int),
-                        f_copy_priv_write_refs(write_id),
-                    );
-                    assert(copies@.subrange(ci as int, copies@.len() as int)[0] == copies@[ci as int]);
-                    assert(copy_is_priv_write(copies@[ci as int]));
-                    lemma_seq_sum_at(
-                        copies@.subrange(ci as int, copies@.len() as int),
-                        0,
-                        f_copy_priv_write_refs(write_id),
-                    );
-                    assert(copy_list_priv_write_refs(copies@.subrange(0, ci as int), write_id) == 0);
-                    assert(held_at(self.ghost_priv@, write_id) >= 1);
+            let ghost pre_step_gh = self.ghost_held@;
+            let ghost pre_step_blocks = self.blocks@;
+            let (class, at, copy_opt, source_opt) = importing.slots[si];
+            match copy_opt {
+                None => {
+                    if let Some(tup) = source_opt {
+                        let key = ImportSourceKey::from_tuple(tup);
+                        if key.client == client {
+                            self.mount_imported_reused(
+                                client,
+                                importing.owner,
+                                class,
+                                at,
+                                key,
+                                &mut runs,
+                            );
+                        }
+                    }
                 }
-                let stated = self.block_stated(write_id);
-                let mut si: usize = 0;
-                while si < stated.len()
-                    invariant
-                        0 <= si <= stated@.len(),
-                    decreases stated@.len() - si,
-                {
-                    runs.push(stated[si]);
-                    si = si + 1;
-                }
-                if let Some(oi) = self.owners_find(client, importing.owner) {
-                    if (class as usize) < self.owners.val_at(oi).tables.len() {
-                        let ghost pre_owners = self.owners;
-                        let ghost pre_blocks = self.blocks@;
-                        self.own_block(write_id);
-                        self.retain_block(write_id);
+                Some(copy_index) => {
+                    if copy_index == next_ci && next_ci < copies.len() {
+                        let ci = next_ci;
+                        if let Target::Import { .. } = copies[ci].to {
+                            let write_id = copies[ci].write;
+                            proof {
+                                assert(copies@[ci as int].write == write_id);
+                                assert(held_at(old(self).ghost_held@, write_id) >= 1);
+                                assert(held_at(self.ghost_held@, write_id) >= 1);
+                                self.lemma_held_is_live(write_id);
+                                assert(block_roles_ok_fields(
+                                    old(self).cache.vals_spec(),
+                                    old(self).owners.vals_spec(),
+                                    old(self).groups.vals_spec(),
+                                    old(self).holds.vals_spec(),
+                                    old(self).copies.vals_spec(),
+                                    old(self).imported_sources.vals_spec(),
+                                    old(self).ghost_held@,
+                                    old(self).ghost_priv@,
+                                    old(self).ghost_commit@,
+                                    write_id,
+                                ));
+                                assert(held_at(old(self).ghost_priv@, write_id) <= 1);
+                                assert(copies@ =~= copies@.subrange(0, ci as int)
+                                    + copies@.subrange(ci as int, copies@.len() as int));
+                                lemma_seq_sum_concat(
+                                    copies@.subrange(0, ci as int),
+                                    copies@.subrange(ci as int, copies@.len() as int),
+                                    f_copy_priv_write_refs(write_id),
+                                );
+                                assert(copies@.subrange(ci as int, copies@.len() as int)[0] == copies@[ci as int]);
+                                assert(copy_is_priv_write(copies@[ci as int]));
+                                lemma_seq_sum_at(
+                                    copies@.subrange(ci as int, copies@.len() as int),
+                                    0,
+                                    f_copy_priv_write_refs(write_id),
+                                );
+                                assert(copy_list_priv_write_refs(copies@.subrange(0, ci as int), write_id) == 0);
+                                assert(held_at(self.ghost_priv@, write_id) >= 1);
+                            }
+                            self.mount_imported_copy_slot(
+                                client,
+                                importing.owner,
+                                class,
+                                at,
+                                write_id,
+                                source_opt,
+                                &mut runs,
+                            );
+                        }
                         proof {
-                            assert(self.owners == pre_owners);
+                            assert(copies@.subrange(0, ci as int).push(copies@[ci as int])
+                                =~= copies@.subrange(0, ci + 1));
+                            assert forall|b: BlockId|
+                                copy_list_priv_write_refs(copies@.subrange(0, ci + 1), b)
+                                    == copy_list_priv_write_refs(copies@.subrange(0, ci as int), b)
+                                        + copy_priv_write_refs(copies@[ci as int], b)
+                            by {
+                                lemma_seq_sum_push(
+                                    copies@.subrange(0, ci as int),
+                                    copies@[ci as int],
+                                    f_copy_priv_write_refs(b),
+                                );
+                            };
                         }
-                        if let Some(prev) =
-                            self.owner_table_insert(oi, class, at, Held::Private(write_id))
-                        {
-                            let ghost mid_blocks = self.blocks@;
-                            if prev.is_private() {
-                                self.disown_block(prev.block_id());
-                            }
-                            let ghost pre_rec_blocks = self.blocks@;
-                            self.reclaim(prev.block_id());
-                            proof {
-                                assert forall|j: int| 0 <= j < copies@.len() implies {
-                                    let cp = #[trigger] copies@[j];
-                                    cp.to is Import ==> {
-                                        &&& !cp.fill
-                                        &&& (cp.write as int) < self.blocks@.len()
-                                        &&& self.blocks@[cp.write as int].is_some()
-                                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
-                                    }
-                                } by {
-                                    let cp = copies@[j];
-                                    if cp.to is Import {
-                                        assert(held_at(old(self).ghost_held@, cp.write) >= 1);
-                                        assert(held_at(self.ghost_held@, cp.write) >= 1);
-                                        assert(pre_blocks[cp.write as int].is_some());
-                                        assert(mid_blocks[cp.write as int].unwrap().valid
-                                            == pre_blocks[cp.write as int].unwrap().valid);
-                                        assert(pre_rec_blocks[cp.write as int].unwrap().valid
-                                            == mid_blocks[cp.write as int].unwrap().valid);
-                                        assert(self.blocks@[cp.write as int].unwrap().valid
-                                            == pre_rec_blocks[cp.write as int].unwrap().valid);
-                                    }
-                                };
-                            }
-                        } else {
-                            proof {
-                                assert forall|j: int| 0 <= j < copies@.len() implies {
-                                    let cp = #[trigger] copies@[j];
-                                    cp.to is Import ==> {
-                                        &&& !cp.fill
-                                        &&& (cp.write as int) < self.blocks@.len()
-                                        &&& self.blocks@[cp.write as int].is_some()
-                                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
-                                    }
-                                } by {
-                                    let cp = copies@[j];
-                                    if cp.to is Import {
-                                        assert(pre_blocks[cp.write as int].is_some());
-                                        assert(self.blocks@[cp.write as int].unwrap().valid
-                                            == pre_blocks[cp.write as int].unwrap().valid);
-                                    }
-                                };
-                            }
-                        }
+                        next_ci = next_ci + 1;
                     }
                 }
             }
             proof {
-                assert(copies@.subrange(0, ci as int).push(copies@[ci as int])
-                    =~= copies@.subrange(0, ci + 1));
-                assert forall|b: BlockId|
-                    copy_list_priv_write_refs(copies@.subrange(0, ci + 1), b)
-                        == copy_list_priv_write_refs(copies@.subrange(0, ci as int), b)
-                            + copy_priv_write_refs(copies@[ci as int], b)
-                by {
-                    lemma_seq_sum_push(
-                        copies@.subrange(0, ci as int),
-                        copies@[ci as int],
-                        f_copy_priv_write_refs(b),
-                    );
+                assert forall|j: int| 0 <= j < copies@.len() implies {
+                    let cp = #[trigger] copies@[j];
+                    &&& held_at(old(self).ghost_held@, cp.write) >= 1
+                    &&& (cp.to is Import ==> {
+                        &&& !cp.fill
+                        &&& (cp.write as int) < self.blocks@.len()
+                        &&& self.blocks@[cp.write as int].is_some()
+                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                        &&& self.blocks@[cp.write as int].unwrap().has_storage_spec()
+                    })
+                } by {
+                    let cp = copies@[j];
+                    assert(held_at(pre_step_gh, cp.write) >= 1);
+                    if cp.to is Import {
+                        assert((cp.write as int) < pre_step_blocks.len()
+                            && pre_step_blocks[cp.write as int].is_some());
+                    }
                 };
             }
-            ci = ci + 1;
+            si = si + 1;
         }
         proof {
-            assert(copies@.subrange(0, copies@.len() as int) =~= copies@);
+            assert(copies@ =~= copies@.subrange(0, next_ci as int)
+                + copies@.subrange(next_ci as int, copies@.len() as int));
+            assert forall|b: BlockId|
+                copy_list_priv_write_refs(copies@, b) == 0
+                implies copy_list_priv_write_refs(copies@.subrange(0, next_ci as int), b) == 0
+            by {
+                lemma_seq_sum_concat(
+                    copies@.subrange(0, next_ci as int),
+                    copies@.subrange(next_ci as int, copies@.len() as int),
+                    f_copy_priv_write_refs(b),
+                );
+            };
         }
         Some(Completion::Imported { pages: runs })
     }

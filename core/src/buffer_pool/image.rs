@@ -34,8 +34,8 @@ use super::util::{Queue, push_u64};
 #[cfg(verus_keep_ghost)]
 use super::util::{range_end_spec, ranges_wf};
 use super::{
-    Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, Memories, Owner,
-    QueueId, Validity,
+    Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, ImportSourceKey,
+    ImportSourceTuple, Memories, Owner, QueueId, Validity,
 };
 
 /// The snapshot formats this build reads, of which it writes the newest.
@@ -73,6 +73,8 @@ pub struct Snapshot {
     /// Each lend as `((session, owner), (end_of_lease, queue_pair_index))`.
     pub(crate) lends: Vec<((ClientId, OwnerId), (u64, u16))>,
     pub(crate) imports: Vec<((QueueId, RequestId), Import)>,
+    pub(crate) imported_sources: Vec<(ImportSourceTuple, BlockId)>,
+    pub(crate) next_block_uid: u64,
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
     /// The ledger of every queue pair that owns arenas.
     pub(crate) ledgers: Vec<LedgerSnapshot>,
@@ -121,6 +123,7 @@ pub ghost struct BlockState {
     pub(crate) encoding: ([u8; 32], [u8; 32]),
     pub(crate) valid: Validity,
     pub(crate) committed: bool,
+    pub(crate) uid: u64,
 }
 
 /// The state of a pool: its tables, regions, blocks, queues and words, without the counts the
@@ -152,6 +155,8 @@ pub ghost struct PoolState {
     pub(crate) holds: Map<u64, Vec<BlockId>>,
     pub(crate) lends: Map<(ClientId, OwnerId), (u64, u16)>,
     pub(crate) imports: Map<(QueueId, RequestId), Import>,
+    pub(crate) imported_sources: Map<ImportSourceKey, BlockId>,
+    pub(crate) next_block_uid: u64,
     pub(crate) borrows: Map<(u64, ClientId, OwnerId), Vec<BlockId>>,
     pub(crate) traces: Map<(QueueId, RequestId), u64>,
     pub(crate) spans: Seq<SpanEvent>,
@@ -226,6 +231,7 @@ impl Block {
             encoding: self.encoding,
             valid: self.valid,
             committed: self.committed,
+            uid: self.uid,
         }
     }
 }
@@ -288,6 +294,8 @@ impl Snapshot {
             holds: pairs_map(self.holds@),
             lends: pairs_map(self.lends@),
             imports: pairs_map(self.imports@),
+            imported_sources: pairs_map(snapshot_imported_pairs(self.imported_sources@)),
+            next_block_uid: self.next_block_uid,
             borrows: pairs_map(self.borrows@),
             traces: Map::empty(),
             spans: Seq::empty(),
@@ -329,6 +337,8 @@ impl BufferPool {
             holds: self.holds.map_view(),
             lends: self.lends.map_view(),
             imports: self.imports.map_view(),
+            imported_sources: self.imported_sources.map_view(),
+            next_block_uid: self.next_block_uid,
             borrows: self.borrows.map_view(),
             traces: self.traces.map_view(),
             spans: self.spans.view(),
@@ -374,6 +384,8 @@ impl BufferPool {
         &&& self.holds == other.holds
         &&& self.lends == other.lends
         &&& self.imports == other.imports
+        &&& self.imported_sources == other.imported_sources
+        &&& self.next_block_uid == other.next_block_uid
         &&& self.borrows == other.borrows
         &&& self.traces == other.traces
         &&& self.spans == other.spans
@@ -794,6 +806,62 @@ fn check_block_list_pairs<K>(pairs: &Vec<(K, Vec<BlockId>)>, num_blocks: usize) 
         decreases pairs@.len() - i,
     {
         check_block_ids(&pairs[i].1, num_blocks)?;
+        i = i + 1;
+    }
+    Ok(())
+}
+
+/// Converts raw snapshot `(ImportSourceTuple, BlockId)` pairs into `(ImportSourceKey, BlockId)`.
+pub(crate) open spec fn snapshot_imported_pairs(
+    pairs: Seq<(ImportSourceTuple, BlockId)>,
+) -> Seq<(ImportSourceKey, BlockId)> {
+    Seq::new(
+        pairs.len(),
+        |i: int| (ImportSourceKey::from_tuple_spec(pairs[i].0), pairs[i].1),
+    )
+}
+
+/// Builds `imported_sources` from raw snapshot tuple pairs.
+fn imported_sources_from_tuples(
+    pairs: Vec<(ImportSourceTuple, BlockId)>,
+) -> (res: DenseMap<ImportSourceKey, BlockId>)
+    ensures
+        res.wf(),
+        res.map_view() == pairs_map(snapshot_imported_pairs(pairs@)),
+{
+    let mut converted: Vec<(ImportSourceKey, BlockId)> = Vec::with_capacity(pairs.len());
+    let mut i: usize = 0;
+    while i < pairs.len()
+        invariant
+            0 <= i <= pairs@.len(),
+            converted@.len() == i,
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] converted@[j]
+                    == (ImportSourceKey::from_tuple_spec(pairs@[j].0), pairs@[j].1),
+        decreases pairs@.len() - i,
+    {
+        let (t, bid) = pairs[i];
+        converted.push((ImportSourceKey::from_tuple(t), bid));
+        i = i + 1;
+    }
+    proof {
+        assert(converted@ =~= snapshot_imported_pairs(pairs@));
+    }
+    pairs_into_map(converted)
+}
+
+/// Validates every block id in `imported_sources` lies in `0..num_blocks`.
+fn check_imported_sources(
+    pairs: &Vec<(ImportSourceTuple, BlockId)>,
+    num_blocks: usize,
+) -> Result<(), String> {
+    let mut i: usize = 0;
+    while i < pairs.len()
+        invariant
+            0 <= i <= pairs@.len(),
+        decreases pairs@.len() - i,
+    {
+        check_block_id(pairs[i].1, num_blocks)?;
         i = i + 1;
     }
     Ok(())
@@ -1449,6 +1517,8 @@ impl BufferPool {
             holds: raw_holds,
             lends: raw_lends,
             imports: raw_imports,
+            imported_sources: raw_imported_sources,
+            next_block_uid: raw_next_block_uid,
             borrows: raw_borrows,
             ledgers: raw_ledgers,
             placing: raw_placing,
@@ -1604,6 +1674,7 @@ impl BufferPool {
         check_groups(&raw_groups, num_blocks)?;
         check_copies(&raw_copies, num_blocks)?;
         check_block_list_pairs(&raw_holds, num_blocks)?;
+        check_imported_sources(&raw_imported_sources, num_blocks)?;
         check_block_list_pairs(&raw_borrows, num_blocks)?;
         check_placing(&raw_placing, num_blocks)?;
         check_places(&raw_places, num_blocks)?;
@@ -1623,6 +1694,7 @@ impl BufferPool {
         let holds = pairs_into_map(raw_holds);
         let lends = pairs_into_map(raw_lends);
         let imports = pairs_into_map(raw_imports);
+        let imported_sources = imported_sources_from_tuples(raw_imported_sources);
         let borrows = pairs_into_map(raw_borrows);
         let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         let placing = pairs_into_map(raw_placing);
@@ -1658,6 +1730,8 @@ impl BufferPool {
             holds,
             lends,
             imports,
+            imported_sources,
+            next_block_uid: raw_next_block_uid,
             borrows,
             ledgers,
             placing,
@@ -1728,6 +1802,7 @@ impl BufferPool {
                 owned: 0,
                 refs: 0,
                 committed: block.committed,
+                uid: block.uid,
             });
         }
         let remap = |bid: BlockId| -> Result<BlockId, String> {
@@ -1970,6 +2045,13 @@ impl BufferPool {
             self.lends.iter().map(|(&k, &v)| (k, v)).collect();
         lends.sort_unstable_by_key(|&((c, o), _)| (c, o));
 
+        let mut imported_sources: Vec<(ImportSourceTuple, BlockId)> =
+            Vec::with_capacity(self.imported_sources.len());
+        for (&k, &bid) in self.imported_sources.iter() {
+            imported_sources.push((k.to_tuple(), remap(bid)?));
+        }
+        imported_sources.sort_unstable_by_key(|&(k, _)| (k.0, k.1.0, k.2, k.3, k.4));
+
         Ok(Snapshot {
             classes: self
                 .classes
@@ -2040,6 +2122,8 @@ impl BufferPool {
                 .iter()
                 .map(|(&key, imp)| (key, imp.clone()))
                 .collect(),
+            imported_sources,
+            next_block_uid: self.next_block_uid,
             borrows,
             ledgers,
             placing,

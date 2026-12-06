@@ -6,20 +6,73 @@ use super::*;
 
 verus! {
 
+/// Whether `wave` already contains `request`.
+fn wave_contains(wave: &Vec<RequestId>, request: RequestId) -> (res: bool)
+    ensures
+        res <==> wave@.contains(request),
+{
+    let mut i: usize = 0;
+    while i < wave.len()
+        invariant
+            0 <= i <= wave@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] wave@[k]) != request,
+        decreases wave@.len() - i,
+    {
+        if wave[i] == request {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Copies `wave` so iteration over selected wave requests does not alias `&mut self`.
+fn copy_wave(wave: &Vec<RequestId>) -> (res: Vec<RequestId>)
+    ensures
+        res@ == wave@,
+{
+    let mut out: Vec<RequestId> = Vec::with_capacity(wave.len());
+    let mut i: usize = 0;
+    while i < wave.len()
+        invariant
+            0 <= i <= wave@.len(),
+            out@ == wave@.subrange(0, i as int),
+        decreases wave@.len() - i,
+    {
+        out.push(wave[i]);
+        i += 1;
+        proof {
+            assert(out@ =~= wave@.subrange(0, i as int));
+        }
+    }
+    proof {
+        assert(out@ =~= wave@);
+    }
+    out
+}
+
 impl Serving {
     /// The scheduler admits nothing from now on; every preempted request leaves at once, and
     /// every request, once `deadline` passed; with `lend`, a request still running then leaves
-    /// through a lend of its positions ([`Serving::lend_due`]).
-    pub(super) fn drain(&mut self, deadline: Option<u64>, lend: bool)
+    /// through a lend of its positions ([`Serving::lend_due`]). When `lend` is `true` and
+    /// `fallback` is `Some(hard_deadline)`, running requests lend in bounded rolling waves
+    /// (`1` for Wave 1, `2` thereafter as [`Input::LendReturned`] arrives) until `hard_deadline`.
+    pub(super) fn drain(&mut self, deadline: Option<u64>, lend: bool, fallback: Option<u64>)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
         let ghost pre = *self;
+        let keep_wave = self.cordoned && self.lend && self.fallback.is_some() && lend && fallback.is_some();
         self.cordoned = true;
         self.deadline = deadline;
         self.lend = lend;
+        self.fallback = if lend { fallback } else { None };
+        if !keep_wave {
+            self.wave_active = Vec::new();
+            self.wave_done = 0;
+        }
         proof {
             lemma_same_links(pre, *self, Set::empty());
         }
@@ -39,6 +92,9 @@ impl Serving {
         self.cordoned = false;
         self.deadline = None;
         self.lend = false;
+        self.fallback = None;
+        self.wave_active = Vec::new();
+        self.wave_done = 0;
         proof {
             lemma_same_links(pre, *self, Set::empty());
         }
@@ -66,10 +122,197 @@ impl Serving {
         }
     }
 
+    /// Removes `request` from `self.wave_active` if present (used when a wave-selected request
+    /// finishes naturally or is cancelled before lending, without advancing `wave_done`).
+    pub(super) fn wave_remove(&mut self, request: RequestId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_tables(*old(self), *final(self)),
+            !final(self).wave_active@.contains(request),
+    {
+        let mut i: usize = 0;
+        while i < self.wave_active.len()
+            invariant
+                self.wf(),
+                Self::spec_same_tables(*old(self), *self),
+                self.wave_active@ == old(self).wave_active@,
+                0 <= i <= self.wave_active@.len(),
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.wave_active@[k]) != request,
+            decreases self.wave_active@.len() - i,
+        {
+            if self.wave_active[i] == request {
+                let ghost before = self.wave_active@;
+                let _ = self.wave_active.remove(i);
+                proof {
+                    assert forall|a: int, b: int| 0 <= a < b < self.wave_active@.len()
+                        implies (#[trigger] self.wave_active@[a]) != (#[trigger] self.wave_active@[b])
+                    by {
+                        let a0 = if a < i as int { a } else { a + 1 };
+                        let b0 = if b < i as int { b } else { b + 1 };
+                        assert(self.wave_active@[a] == before[a0]);
+                        assert(self.wave_active@[b] == before[b0]);
+                        assert(0 <= a0 < b0 < before.len());
+                    };
+                    assert(!self.wave_active@.contains(request)) by {
+                        if self.wave_active@.contains(request) {
+                            let j = choose|j: int|
+                                0 <= j < self.wave_active@.len() && self.wave_active@[j] == request;
+                            let j0 = if j < i as int { j } else { j + 1 };
+                            assert(before[j0] == request);
+                            assert(before[i as int] == request);
+                            assert(j0 != i as int);
+                        }
+                    };
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// The pool notified that a drain-lent request's lend ended (`Completion::Returned`): frees
+    /// its rolling-wave slot and increments `wave_done` so subsequent waves widen from `1` to `2`.
+    pub(super) fn lend_returned(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if !self.cordoned || !self.lend || self.fallback.is_none() {
+            return;
+        }
+        let mut i: usize = 0;
+        while i < self.wave_active.len()
+            invariant
+                self.spec_inv(),
+                self.cordoned && self.lend && self.fallback.is_some(),
+                0 <= i <= self.wave_active@.len(),
+            decreases self.wave_active@.len() - i,
+        {
+            if self.wave_active[i] == request {
+                let ghost pre = *self;
+                let ghost before = self.wave_active@;
+                let _ = self.wave_active.remove(i);
+                if self.wave_done < usize::MAX {
+                    self.wave_done += 1;
+                }
+                proof {
+                    assert forall|a: int, b: int| 0 <= a < b < self.wave_active@.len()
+                        implies (#[trigger] self.wave_active@[a]) != (#[trigger] self.wave_active@[b])
+                    by {
+                        let a0 = if a < i as int { a } else { a + 1 };
+                        let b0 = if b < i as int { b } else { b + 1 };
+                        assert(self.wave_active@[a] == before[a0]);
+                        assert(self.wave_active@[b] == before[b0]);
+                        assert(0 <= a0 < b0 < before.len());
+                    };
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Selects up to `spec_wave_limit()` highest-slot running requests into `self.wave_active`
+    /// while a rolling-wave lending drain is active before its hard fallback deadline.
+    fn advance_wave(&mut self)
+        requires
+            old(self).spec_inv(),
+            old(self).cordoned && old(self).lend && old(self).fallback.is_some(),
+        ensures
+            final(self).spec_inv(),
+            final(self).cordoned == old(self).cordoned,
+            final(self).lend == old(self).lend,
+            final(self).fallback == old(self).fallback,
+    {
+        let limit: usize = if self.wave_done == 0 { 1 } else { 2 };
+        while self.wave_active.len() < limit
+            invariant
+                self.spec_inv(),
+                self.cordoned && self.lend && self.fallback.is_some(),
+                limit == self.spec_wave_limit(),
+            decreases limit - self.wave_active@.len(),
+        {
+            let mut picked: Option<RequestId> = None;
+            let mut cursor: usize = self.entries.len();
+            while cursor > 0
+                invariant
+                    self.spec_inv(),
+                    0 <= cursor <= self.entries@.len(),
+                    match picked {
+                        Some(req) => !self.wave_active@.contains(req),
+                        None => true,
+                    },
+                decreases cursor,
+            {
+                let slot = cursor - 1;
+                cursor = slot;
+                if slot >= self.contexts.reqs.len() {
+                    continue;
+                }
+                let candidate = match &self.entries[slot] {
+                    Some(e) if e.ended.is_none() && e.handoff.is_none() && !e.lend_due => Some(e.id),
+                    _ => None,
+                };
+                if let Some(id) = candidate {
+                    let runs = match self.contexts.reqs[slot].state {
+                        RequestState::Running => true,
+                        _ => false,
+                    };
+                    let held = match self.slot_of(id) {
+                        Some(s) => s == slot,
+                        None => false,
+                    };
+                    if runs && held && !wave_contains(&self.wave_active, id) {
+                        picked = Some(id);
+                        break;
+                    }
+                }
+            }
+            match picked {
+                Some(id) => {
+                    let ghost pre = *self;
+                    let ghost before = self.wave_active@;
+                    self.wave_active.push(id);
+                    proof {
+                        assert forall|a: int, b: int| 0 <= a < b < self.wave_active@.len()
+                            implies (#[trigger] self.wave_active@[a]) != (#[trigger] self.wave_active@[b])
+                        by {
+                            if b < before.len() {
+                                assert(self.wave_active@[a] == before[a]);
+                                assert(self.wave_active@[b] == before[b]);
+                            } else {
+                                assert(self.wave_active@[a] == before[a]);
+                                assert(self.wave_active@[b] == id);
+                                assert(!before.contains(id));
+                            }
+                        };
+                        lemma_same_links(pre, *self, Set::empty());
+                    }
+                },
+                None => break,
+            }
+        }
+    }
+
     /// Whether a draining scheduler's deadline passed.
-    pub(super) fn deadline_passed(&self) -> bool {
+    pub(super) fn deadline_passed(&self) -> (res: bool)
+        ensures
+            res ==> self.cordoned,
+    {
         self.cordoned && match self.deadline {
             Some(deadline) => self.now >= deadline,
+            None => false,
+        }
+    }
+
+    /// Whether a rolling-wave lending drain's hard fallback deadline passed.
+    pub(super) fn fallback_passed(&self) -> bool {
+        self.cordoned && self.lend && match self.fallback {
+            Some(fb) => self.now >= fb,
             None => false,
         }
     }
@@ -88,13 +331,11 @@ impl Serving {
         }
     }
 
-    /// Once a lending drain's deadline passed, holds every running request for its lend and
-    /// lends each one that is idle: no step in flight, no reservation, no row on the device and
-    /// no withdrawn reservation the pool has not answered (the preconditions of
-    /// [`Serving::lend`]). It runs after every input, so a request lends with the input that
-    /// made it idle (the landing of its last step, the pool's refusal of its reservation, its
-    /// answer to a withdrawn one, the end of its import), never a tick later; it never keeps a
-    /// tail ([`Serving::evict`] does not reach it).
+    /// Once a lending drain's deadline passed, holds and lends running requests: in rolling-wave
+    /// mode (`fallback.is_some() && !fallback_passed()`), holds and lends only requests selected
+    /// in `self.wave_active` (at most `1` for Wave 1, `2` thereafter) while all other running
+    /// requests keep decoding; once `fallback_passed()` (or `fallback.is_none()`), holds and lends
+    /// every remaining running request at once.
     pub(super) fn lend_due(&mut self)
         requires
             old(self).spec_inv(),
@@ -102,6 +343,23 @@ impl Serving {
             final(self).spec_inv(),
     {
         if !self.lend || !self.deadline_passed() {
+            return;
+        }
+        if self.fallback.is_some() && !self.fallback_passed() {
+            self.advance_wave();
+            let selected = copy_wave(&self.wave_active);
+            let mut i: usize = 0;
+            while i < selected.len()
+                invariant
+                    self.spec_inv(),
+                    0 <= i <= selected@.len(),
+                decreases selected@.len() - i,
+            {
+                if let Some(slot) = self.slot_of(selected[i]) {
+                    self.lend_slot(slot);
+                }
+                i += 1;
+            }
             return;
         }
         let n = self.entries.len();

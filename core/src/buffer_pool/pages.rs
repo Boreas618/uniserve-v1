@@ -75,23 +75,24 @@ use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, Requ
 use crate::machine::Machine;
 
 use super::arena;
+use super::machine::Output;
 use super::util::contains_u8;
+use super::{
+    BlockId, BufferPool, ClientId, Held, QueueId, Taken, Validity, table_get, table_remove,
+};
 #[cfg(verus_keep_ghost)]
 use super::{
     bid_seq_count, block_refs_ok_fields, block_roles_ok_fields, copy_is_priv_write,
     copy_list_priv_write_refs, copy_list_refs, copy_priv_write_refs, deferred_commits_wf,
     f_bid_count, f_copy_priv_write_refs, f_copy_refs, f_held_priv_refs, f_held_shared_refs,
     f_owner_priv_refs, f_owner_refs, f_owner_shared_refs, f_owner_slot_refs,
-    f_owner_table_priv_refs, f_owner_table_refs, f_owner_table_shared_refs,
-    f_placing_block_refs, f_placing_refs, f_vec_bid_refs, held_at, held_dec, held_eq, held_inc,
-    held_map_add, held_map_sub, keeps_outputs, lemma_bid_seq_count_suffix_step,
-    lemma_blocks_meta_preserves_roles_inv, lemma_placing_blocks_suffix_step,
+    f_owner_table_priv_refs, f_owner_table_refs, f_owner_table_shared_refs, f_placing_block_refs,
+    f_placing_refs, f_vec_bid_refs, held_at, held_dec, held_eq, held_inc, held_map_add,
+    held_map_sub, keeps_outputs, lemma_bid_seq_count_suffix_step,
+    lemma_blocks_meta_preserves_imported_sources, lemma_blocks_meta_preserves_roles_inv,
+    lemma_imported_sources_owner_same, lemma_placing_blocks_suffix_step,
     lemma_roles_ok_drop_ghost_priv, lemma_roles_ok_ghost_held_monotone, owners_priv_valid_wf,
     placing_refs, roles_ok_fields, slot_copies_wf, table_lookup_spec, table_sorted,
-};
-use super::machine::Output;
-use super::{
-    BlockId, BufferPool, ClientId, Held, QueueId, Taken, Validity, table_get, table_remove,
 };
 use crate::storage::Cause;
 
@@ -456,6 +457,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
@@ -468,6 +470,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         pre_placing,
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_placing, idx, f_placing_refs(b));
@@ -481,6 +484,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -493,6 +497,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     self.ghost_held@,
                     self.ghost_priv@,
@@ -527,6 +532,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
@@ -549,6 +555,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -561,6 +568,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     pre_placing,
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 lemma_seq_sum_push(pre_placing, ins_p, f_placing_refs(b));
@@ -571,6 +579,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_held@,
                 self.ghost_priv@,
@@ -624,6 +633,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -636,6 +646,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             pre_placing,
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ));
                         lemma_seq_sum_push(pre_placing, ins_p, f_placing_refs(b));
@@ -646,6 +657,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_held@,
                         self.ghost_priv@,
@@ -672,6 +684,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
@@ -684,6 +697,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             pre_placing,
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ));
                         lemma_seq_sum_update(pre_placing, idx, ins_p, f_placing_refs(b));
@@ -694,6 +708,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_held@,
                         self.ghost_priv@,
@@ -781,6 +796,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
@@ -896,6 +912,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
@@ -1059,6 +1076,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1073,6 +1091,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -1343,6 +1362,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -1355,6 +1375,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
             };
@@ -1366,6 +1387,14 @@ impl BufferPool {
                 self.owners.map_view(),
                 self.groups.vals_spec(),
                 self.copies.vals_spec(),
+            );
+            lemma_blocks_meta_preserves_imported_sources(
+                pre_blocks,
+                self.blocks@,
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.owners.map_view(),
+                self.sessions.map_view(),
             );
         }
         let mut k: usize = 0;
@@ -1462,6 +1491,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -1474,6 +1504,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
             };
@@ -1485,6 +1516,14 @@ impl BufferPool {
                 self.owners.map_view(),
                 self.groups.vals_spec(),
                 self.copies.vals_spec(),
+            );
+            lemma_blocks_meta_preserves_imported_sources(
+                pre_blocks,
+                self.blocks@,
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.owners.map_view(),
+                self.sessions.map_view(),
             );
         }
         if let Some(class) = republish {
@@ -1563,6 +1602,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             after_rm,
                             pre_gp,
                             pre_gc,
@@ -1577,6 +1617,7 @@ impl BufferPool {
                             self.groups.vals_spec(),
                             self.holds.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             after_rm,
                             pre_gp,
                             pre_gc,
@@ -1591,6 +1632,7 @@ impl BufferPool {
                             pre_rm.groups.vals_spec(),
                             pre_rm.holds.vals_spec(),
                             pre_rm.copies.vals_spec(),
+                            pre_rm.imported_sources.vals_spec(),
                             pre_rm.ghost_held@,
                             pre_rm.ghost_priv@,
                             pre_rm.ghost_commit@,
@@ -1605,6 +1647,7 @@ impl BufferPool {
                             pre_rm.groups.vals_spec(),
                             pre_rm.holds.vals_spec(),
                             pre_rm.copies.vals_spec(),
+                            pre_rm.imported_sources.vals_spec(),
                             pre_rm.ghost_held@,
                             pre_rm.ghost_priv@,
                             pre_rm.ghost_commit@,
@@ -1807,6 +1850,15 @@ impl BufferPool {
                 (client, owner),
                 new_owner,
             );
+            lemma_imported_sources_owner_same(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                pre_owners_map,
+                self.sessions.map_view(),
+                (client, owner),
+                new_owner,
+            );
             assert(_removed == Some(Held::Private(bid)));
             self.ghost_held = Ghost(held_inc(pre_gh, bid, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -1819,6 +1871,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
@@ -1831,6 +1884,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
@@ -1876,6 +1930,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -1886,6 +1941,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -1897,6 +1953,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -1910,6 +1967,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 pre_gh,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -1945,6 +2003,7 @@ impl BufferPool {
                                     self.groups.vals_spec(),
                                     self.holds.vals_spec(),
                                     self.copies.vals_spec(),
+                                    self.imported_sources.vals_spec(),
                                     pre_gh,
                                     self.ghost_priv@,
                                     self.ghost_commit@,
@@ -2202,6 +2261,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_item_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -2216,6 +2276,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         pre_item_gh,
                         self.ghost_priv@,
                         self.ghost_commit@,
@@ -2404,6 +2465,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -2416,6 +2478,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     pre_gp,
                     self.ghost_commit@,
@@ -3343,6 +3406,7 @@ impl BufferPool {
             let _ = self.evict_in(&past[k].0, past[k].1);
             k = k + 1;
         }
+        self.evict_imported_past(region, bytes);
     }
 
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
@@ -3352,7 +3416,7 @@ impl BufferPool {
     /// units past it. A shrink of an arena first evicts the cached blocks past the new end that
     /// nothing but the cache holds ([`Self::evict_past`]). The response states the bytes it takes
     /// now. Only the queue pair whose ledger holds an arena resizes it.
-    pub(crate) fn resize(&mut self, queue: QueueId, arena: u32, bytes: u64) -> (res: Taken)
+    pub(crate) fn resize(&mut self, queue: QueueId, id: RequestId, arena: u32, bytes: u64) -> (res: Taken)
         requires
             old(self).inv(),
         ensures
@@ -3375,6 +3439,15 @@ impl BufferPool {
                         || final(self).regions@[arena as int].units_spec()
                             <= old(self).peer_effective_mapped_spec(peer, arena as u8)
                     ),
+            // On a growing resize, `Completion::Resized` is queued on `completions` before
+            // `retry_unpublished` enqueues any `Output::Allocate` on `asked`, so `Machine::next`
+            // delivers `Resized` strictly ahead of publish retry upcalls (`ResizeBeforeUpcall`).
+            res == Ok(None) ==> exists|k: int|
+                old(self).completions.view().len() <= k
+                    && k < final(self).completions.view().len()
+                    && (#[trigger] final(self).completions.view()[k]).0 == queue
+                    && final(self).completions.view()[k].1 == id
+                    && final(self).completions.view()[k].2 is Resized,
     {
         if arena > 255 || (arena as usize) >= self.regions.len() {
             return Err(Cause::Class);
@@ -3401,24 +3474,39 @@ impl BufferPool {
                 Some(cap) if cap < wanted => cap,
                 _ => wanted,
             };
+            let mut grown: u32 = 0;
             if eff_wanted > now {
                 let delta = eff_wanted - now;
-                let mut grown = self.grow_region_from_quota(region, delta);
+                grown = self.grow_region_from_quota(region, delta);
                 if grown < delta {
                     if let Some(peer) = self.dual_peer(region) {
                         let extra = self.grow_dual_from_peer(region, peer, delta - grown);
                         grown = grown + extra;
                     }
                 }
-                if owner.is_some() {
-                    let bytes_now = self.arena_bytes(region);
-                    let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: bytes_now });
-                    self.apply(effects);
-                }
-                if grown > 0 {
-                    self.retry_unpublished(region);
-                }
             }
+            let bytes_now = self.arena_bytes(region);
+            if owner.is_some() {
+                let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes: bytes_now });
+                self.apply(effects);
+            }
+            // Queue `Completion::Resized` strictly before `retry_unpublished` emits any
+            // `Output::Allocate` upcall so allocators always observe grown capacity first.
+            let ghost before_resized = self.completions.view().len();
+            self.complete(queue, id, Completion::Resized { bytes: bytes_now });
+            let ghost after_resized = self.completions.view();
+            if grown > 0 {
+                self.retry_unpublished(region);
+            }
+            proof {
+                assert(old(self).completions.view().len() <= before_resized);
+                assert(before_resized < after_resized.len());
+                assert(after_resized[before_resized as int]
+                    == (queue, id, Completion::Resized { bytes: bytes_now }));
+                assert(self.completions.view()[before_resized as int]
+                    == after_resized[before_resized as int]);
+            }
+            return Ok(None);
         } else if wanted < now {
             if owner.is_some() {
                 self.evict_past(region, bytes);
@@ -3548,6 +3636,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -3563,6 +3652,7 @@ impl BufferPool {
                     old(self).groups.vals_spec(),
                     old(self).holds.vals_spec(),
                     old(self).copies.vals_spec(),
+                    old(self).imported_sources.vals_spec(),
                     old(self).ghost_held@,
                     old(self).ghost_priv@,
                     old(self).ghost_commit@,
@@ -3731,6 +3821,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
                     pre_gc,
@@ -3822,6 +3913,7 @@ impl BufferPool {
                         self.groups.vals_spec(),
                         self.holds.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         self.ghost_held@,
                         step_gp,
                         self.ghost_commit@,
@@ -3969,6 +4061,7 @@ impl BufferPool {
             final(self).copies == old(self).copies,
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).blocks@ == old(self).blocks@,
@@ -3989,6 +4082,7 @@ impl BufferPool {
                     self.copies == old(self).copies,
                     self.owners == old(self).owners,
                     self.cache == old(self).cache,
+                    self.imported_sources == old(self).imported_sources,
                     self.blocks@ == old(self).blocks@,
                     0 <= i <= paged.pages@.len(),
                 decreases paged.pages@.len() - i,

@@ -216,6 +216,10 @@ impl Scheduler {
             return;
         };
         let mut reserved: HashMap<u32, u64> = HashMap::new();
+        // Seed Round 0 with a single holder when multiple predecessor owners are listed so the
+        // pool populates session-scoped `imported_sources` on its completion before Round 1
+        // submits the remaining holders for zero-copy shared-prefix deduplication.
+        let seed_only = self.holders.is_empty() && missing.len() > 1;
         for ((session, lent), runs) in missing {
             let home = match self.holders.get(&(session, lent)) {
                 Some(holder) => holder.home,
@@ -280,6 +284,9 @@ impl Scheduler {
                 transport,
                 trace: 0,
             });
+            if seed_only {
+                break;
+            }
         }
     }
 

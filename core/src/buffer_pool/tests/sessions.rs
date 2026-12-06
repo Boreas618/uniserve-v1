@@ -3152,3 +3152,94 @@ fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
         "unpinned retained RO (1) must precede RW (0), which precedes fully pinned RO (2)"
     );
 }
+/// On a growing dual-arena `Resize` with a parked unpublished publish demand, `Machine::next()`
+/// MUST deliver `Output::Completion { completion: Completion::Resized { .. }, .. }` strictly
+/// before any retried `Output::Allocate` upcall (`ResizeBeforeUpcall`).
+#[test]
+fn dual_arena_resize_delivers_resized_strictly_before_retry_allocate() {
+    let (mut pool, _rw_num, ro_num) = dual_arena_pool(2, 0, 2, false);
+    let q = (SERVING, 0);
+
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_rw)) = pool.next_asked() else {
+        panic!("grow asks rw allocate");
+    };
+    crate::machine::Machine::take(&mut pool, alloc_rw.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+
+    // Commit while `ro` has 0 bytes -> allocator answers `None` -> block parks in `unpublished`.
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(42),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(12), Completion::Committed))
+    );
+    let Some(Output::Allocate(pub0)) = pool.next_asked() else {
+        panic!("commit asks ro publish");
+    };
+    crate::machine::Machine::take(&mut pool, pub0.answer(vec![None]));
+    while pool.next_completion().is_some() {}
+    while pool.next_asked().is_some() {}
+
+    // Grow `ro` to 1 page and drain `Machine::next()` in exact delivery order.
+    pool.take(
+        q,
+        RequestId(13),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    let mut saw_resized = false;
+    let mut saw_retry = false;
+    while let Some(out) = crate::machine::Machine::next(&mut pool) {
+        match out {
+            Output::Completion {
+                id,
+                completion: Completion::Resized { bytes },
+                ..
+            } if id == RequestId(13) && bytes == PAGE => {
+                assert!(!saw_retry, "Allocate arrived before Completion::Resized");
+                saw_resized = true;
+            }
+            Output::Allocate(retry) => {
+                assert!(
+                    saw_resized,
+                    "ResizeBeforeUpcall violated: retry Allocate delivered before Resized"
+                );
+                assert_eq!(retry.demands()[0].arena, u32::from(ro_num));
+                saw_retry = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_resized && saw_retry);
+    assert!(pool.check().is_ok());
+}

@@ -1803,6 +1803,127 @@ impl BufferPool {
         Ok(())
     }
 
+    /// Accumulates all references from `self.imported_sources` into `counts`.
+    #[allow(unused_variables)]
+    fn count_imported_sources(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid)
+                                + seq_sum(
+                                    self.imported_sources.vals_spec(),
+                                    super::f_bid_count(bid),
+                                )
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(
+                        self.imported_sources.vals_spec().subrange(0, 0),
+                        super::f_bid_count(bid),
+                    )
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(
+                    self.imported_sources.vals_spec().subrange(0, 0)
+                        =~= Seq::<BlockId>::empty()
+                );
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut ii: usize = 0;
+        while ii < self.imported_sources.len()
+            invariant
+                self.struct_inv(),
+                counts@.len() == old(counts)@.len(),
+                0 <= ii <= self.imported_sources.keys_spec().len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.imported_sources.vals_spec().subrange(0, ii as int),
+                                super::f_bid_count(bid),
+                            )
+                    },
+                ),
+            decreases self.imported_sources.keys_spec().len() - ii,
+        {
+            let b_val = *self.imported_sources.val_at(ii);
+            let ghost pre_counts = counts@;
+            let ghost pre_f = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(
+                        self.imported_sources.vals_spec().subrange(0, ii as int),
+                        super::f_bid_count(bid),
+                    )
+            };
+            count_inc(counts, b_val)?;
+            proof {
+                self.imported_sources.lemma_wf_lens();
+                let next_f = |bid: BlockId| {
+                    base@(bid)
+                        + seq_sum(
+                            self.imported_sources.vals_spec().subrange(0, (ii + 1) as int),
+                            super::f_bid_count(bid),
+                        )
+                };
+                assert(self.imported_sources.vals_spec().subrange(0, ii as int).push(b_val)
+                    =~= self.imported_sources.vals_spec().subrange(0, (ii + 1) as int));
+                assert forall|bid: BlockId|
+                    #[trigger] next_f(bid) == pre_f(bid) + (if bid == b_val { 1nat } else { 0nat })
+                by {
+                    lemma_seq_sum_push(
+                        self.imported_sources.vals_spec().subrange(0, ii as int),
+                        b_val,
+                        super::f_bid_count(bid),
+                    );
+                };
+                lemma_counts_match_inc(pre_counts, counts@, b_val, pre_f, next_f);
+            }
+            ii = ii + 1;
+        }
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            let f_end = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(
+                        self.imported_sources
+                            .vals_spec()
+                            .subrange(0, self.imported_sources.vals_spec().len() as int),
+                        super::f_bid_count(bid),
+                    )
+            };
+            let f_full = |bid: BlockId| {
+                base@(bid) + seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(bid))
+            };
+            assert(
+                self.imported_sources
+                    .vals_spec()
+                    .subrange(0, self.imported_sources.vals_spec().len() as int)
+                    =~= self.imported_sources.vals_spec()
+            );
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
     /// Accumulates all references from `self.copies` into `counts`.
     #[allow(unused_variables)]
     fn count_copies(
@@ -2022,6 +2143,10 @@ impl BufferPool {
         self.count_copies(&mut counts, Ghost(f6))?;
         let ghost f7 =
             |b: BlockId| f6(b) + seq_sum(self.copies.vals_spec(), super::f_copy_list_refs(b));
+        self.count_imported_sources(&mut counts, Ghost(f7))?;
+        let ghost f8 = |b: BlockId| {
+            f7(b) + seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(b))
+        };
         let ghost total_f = |b: BlockId| {
             super::principal_refs_fields(
                 self.cache.vals_spec(),
@@ -2031,11 +2156,12 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             )
         };
         proof {
-            lemma_counts_match_ext(counts@, f7, total_f);
+            lemma_counts_match_ext(counts@, f8, total_f);
         }
 
         let mut bid: usize = 0;
@@ -2053,6 +2179,7 @@ impl BufferPool {
                 self.borrows == old(self).borrows,
                 self.placing == old(self).placing,
                 self.copies == old(self).copies,
+                self.imported_sources == old(self).imported_sources,
                 self.blocks@.len() == n,
                 counts@.len() == n,
                 counts_match(counts@, total_f),
@@ -2064,6 +2191,7 @@ impl BufferPool {
                     self.borrows.vals_spec(),
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     b,
                 ),
                 super::image::same_state(*old(self), *self),
@@ -2082,6 +2210,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ),
             decreases n - bid,
@@ -2110,6 +2239,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         bid,
                     ));
                     assert forall|b: BlockId| (b as int) < bid implies #[trigger] super::block_refs_ok_fields(
@@ -2122,6 +2252,7 @@ impl BufferPool {
                         self.borrows.vals_spec(),
                         self.placing.vals_spec(),
                         self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(super::block_refs_ok_fields(
@@ -2134,6 +2265,7 @@ impl BufferPool {
                             self.borrows.vals_spec(),
                             self.placing.vals_spec(),
                             self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
                             b,
                         ));
                     };
@@ -2161,6 +2293,7 @@ impl BufferPool {
                 self.borrows.vals_spec(),
                 self.placing.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 b,
             ) by {
                 if (b as int) < n {
@@ -4052,7 +4185,8 @@ impl BufferPool {
                                     && self.blocks@[cp.write as int].unwrap().has_storage_spec()),
                             Target::Import { .. } => (cp.write as int) < self.blocks@.len()
                                 && self.blocks@[cp.write as int].is_some()
-                                && self.blocks@[cp.write as int].unwrap().valid.nonempty_spec(),
+                                && self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                                && self.blocks@[cp.write as int].unwrap().has_storage_spec(),
                             _ => true,
                         }
                     },
@@ -4101,7 +4235,8 @@ impl BufferPool {
                                     && self.blocks@[cp.write as int].unwrap().has_storage_spec()),
                             Target::Import { .. } => (cp.write as int) < self.blocks@.len()
                                 && self.blocks@[cp.write as int].is_some()
-                                && self.blocks@[cp.write as int].unwrap().valid.nonempty_spec(),
+                                && self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                                && self.blocks@[cp.write as int].unwrap().has_storage_spec(),
                             _ => true,
                         }
                     },
@@ -4201,8 +4336,8 @@ impl BufferPool {
                             return Err("invalid import copy".to_owned());
                         }
                         match &self.blocks[cp.write] {
-                            Some(b) if validity_nonempty(b.valid) => {}
-                            _ => return Err("import copy block missing or empty validity".to_owned()),
+                            Some(b) if validity_nonempty(b.valid) && (b.paged.is_some() || b.runs.len() > 0) => {}
+                            _ => return Err("import copy block missing, empty validity, or no storage".to_owned()),
                         }
                     }
                     Target::Memory { .. } => {}
@@ -4268,6 +4403,15 @@ impl BufferPool {
         }
         let (cw, sw) = self.count_copies_roles()?;
         let (wrd, put, cfl) = self.count_copies_extra_roles()?;
+        let mut imp = zero_counts(n);
+        self.count_imported_sources(&mut imp, Ghost(f0))?;
+        proof {
+            lemma_counts_match_ext(
+                imp@,
+                |b: BlockId| f0(b) + seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(b)),
+                |b: BlockId| seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(b)),
+            );
+        }
 
         let mut bid: usize = 0;
         while bid < n
@@ -4290,6 +4434,7 @@ impl BufferPool {
                 wrd@.len() == n,
                 put@.len() == n,
                 cfl@.len() == n,
+                imp@.len() == n,
                 counts_match(cd@, |b: BlockId| seq_sum(self.cache.vals_spec(), super::f_entry_device_refs(b))),
                 counts_match(ch@, |b: BlockId| seq_sum(self.cache.vals_spec(), super::f_entry_host_refs(b))),
                 counts_match(sl@, |b: BlockId| seq_sum(self.owners.vals_spec(), super::f_owner_slot_refs(b))),
@@ -4302,6 +4447,7 @@ impl BufferPool {
                 counts_match(wrd@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(b))),
                 counts_match(put@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(b))),
                 counts_match(cfl@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(b))),
+                counts_match(imp@, |b: BlockId| seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(b))),
                 0 <= bid <= n,
                 forall|b: BlockId| (b as int) < bid ==> #[trigger] super::block_roles_ok_fields(
                     self.cache.vals_spec(),
@@ -4309,6 +4455,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -4328,11 +4475,13 @@ impl BufferPool {
             let v_wrd = wrd[bid];
             let v_put = put[bid];
             let v_cfl = cfl[bid];
-            if v_cd > 1 || v_ch > 1 || v_cd + v_ch > 1
+            let v_imp = imp[bid];
+            if v_cd > 1 || v_ch > 1 || v_cd + v_ch > 1 || v_imp > 1
                 || v_sl > 1 || v_pr > 1 || v_cw > 1 || v_sl + v_pr + v_cw > 1
                 || v_sw > 1 || v_dc > 1
-                || (v_cd + v_ch > 0 && (v_sl + v_pr + v_cw > 0 || v_sw > 0 || v_dc > 0))
-                || (v_sh > 0 && v_cd != 1)
+                || (v_cd + v_ch > 0 && (v_sl + v_pr + v_cw > 0 || v_sw > 0 || v_dc > 0 || v_imp > 0))
+                || (v_imp > 0 && (v_sl + v_pr + v_cw > 0 || v_sw > 0 || v_dc > 0))
+                || (v_sh > 0 && v_cd != 1 && v_imp != 1)
                 || (v_hld > 0 && v_ch != 1)
                 || (v_sw > 0 && (v_pr > 0 || v_cw > 0 || v_dc > 0))
                 || (v_dc > 0 && (v_sl > 0 || v_cw > 0 || v_sw > 0))
@@ -4354,6 +4503,7 @@ impl BufferPool {
                 assert(count_matches_at(wrd@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(b)), bid));
                 assert(count_matches_at(put@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(b)), bid));
                 assert(count_matches_at(cfl@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(b)), bid));
+                assert(count_matches_at(imp@, |b: BlockId| seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(b)), bid));
                 assert(super::held_at(self.ghost_held@, bid) == 0);
                 assert(super::held_at(self.ghost_priv@, bid) == 0);
                 assert(super::held_at(self.ghost_commit@, bid) == 0);
@@ -4363,6 +4513,7 @@ impl BufferPool {
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
                     self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
@@ -4378,6 +4529,7 @@ impl BufferPool {
                 self.groups.vals_spec(),
                 self.holds.vals_spec(),
                 self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
                 self.ghost_held@,
                 self.ghost_priv@,
                 self.ghost_commit@,
@@ -4398,6 +4550,7 @@ impl BufferPool {
                     assert(count_matches_at(wrd@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(x)), b));
                     assert(count_matches_at(put@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(x)), b));
                     assert(count_matches_at(cfl@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(x)), b));
+                    assert(count_matches_at(imp@, |x: BlockId| seq_sum(self.imported_sources.vals_spec(), super::f_bid_count(x)), b));
                     assert(super::held_at(self.ghost_held@, b) == 0);
                     assert(super::held_at(self.ghost_priv@, b) == 0);
                     assert(super::held_at(self.ghost_commit@, b) == 0);
@@ -4410,6 +4563,161 @@ impl BufferPool {
         let makers = self.trial_makers();
         self.validate_pins_visible(&makers)?;
         self.validate_fills_visible(&makers)?;
+        self.validate_imported_sources()?;
+        Ok(())
+    }
+
+    /// Validates `imported_sources_wf` on a restored pool image: every indexed block is live with
+    /// non-empty validity and backing storage, belongs to an open destination session, and is
+    /// shared-mounted only by owners of that destination session (`SessionScopedImportDedup`).
+    fn validate_imported_sources(&self) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+        ensures
+            res.is_ok() ==> super::imported_sources_wf(
+                self.imported_sources.keys_spec(),
+                self.imported_sources.vals_spec(),
+                self.blocks@,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+            ),
+    {
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            self.owners.lemma_wf_lens();
+        }
+        let mut i: usize = 0;
+        while i < self.imported_sources.len()
+            invariant
+                self.struct_inv(),
+                self.imported_sources.keys_spec().len() == self.imported_sources.vals_spec().len(),
+                self.owners.keys_spec().len() == self.owners.vals_spec().len(),
+                0 <= i <= self.imported_sources.keys_spec().len(),
+                forall|k: int| 0 <= k < i ==>
+                    super::imported_entry_wf(
+                        #[trigger] self.imported_sources.keys_spec()[k],
+                        self.imported_sources.vals_spec()[k],
+                        self.blocks@,
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                    ),
+            decreases self.imported_sources.keys_spec().len() - i,
+        {
+            let key = *self.imported_sources.key_at(i);
+            let bid = *self.imported_sources.val_at(i);
+            if bid >= self.blocks.len() {
+                return Err("imported source block out of range".to_owned());
+            }
+            match &self.blocks[bid] {
+                Some(b) if validity_nonempty(b.valid) && (b.paged.is_some() || b.runs.len() > 0) => {}
+                _ => return Err("imported source block missing, empty validity, or no storage".to_owned()),
+            }
+            let _sidx = match self.sessions_find(key.client) {
+                Some(idx) => idx,
+                None => return Err("imported source entry belongs to a closed session".to_owned()),
+            };
+            proof {
+                self.sessions.lemma_map_view_at(_sidx as int);
+                self.owners.lemma_wf_lens();
+                self.imported_sources.lemma_wf_lens();
+            }
+            let mut oi: usize = 0;
+            while oi < self.owners.len()
+                invariant
+                    self.struct_inv(),
+                    self.imported_sources.keys_spec().len() == self.imported_sources.vals_spec().len(),
+                    self.owners.keys_spec().len() == self.owners.vals_spec().len(),
+                    i < self.imported_sources.keys_spec().len(),
+                    key == self.imported_sources.keys_spec()[i as int],
+                    bid == self.imported_sources.vals_spec()[i as int],
+                    0 <= oi <= self.owners.keys_spec().len(),
+                    forall|a: int| 0 <= a < oi ==> {
+                        let ok = #[trigger] self.owners.keys_spec()[a];
+                        super::owner_shared_refs(self.owners.vals_spec()[a], bid) > 0
+                            ==> ok.0 == key.client
+                    },
+                decreases self.owners.keys_spec().len() - oi,
+            {
+                let okey = *self.owners.key_at(oi);
+                if okey.0 != key.client {
+                    let owner = self.owners.val_at(oi);
+                    let mut cls: usize = 0;
+                    while cls < owner.tables.len()
+                        invariant
+                            self.struct_inv(),
+                            oi < self.owners.keys_spec().len(),
+                            *owner == self.owners.vals_spec()[oi as int],
+                            0 <= cls <= owner.tables@.len(),
+                            forall|c: int| 0 <= c < cls ==>
+                                super::owner_table_shared_refs((#[trigger] owner.tables@[c])@, bid) == 0,
+                        decreases owner.tables@.len() - cls,
+                    {
+                        let table = &owner.tables[cls];
+                        let mut j: usize = 0;
+                        while j < table.len()
+                            invariant
+                                self.struct_inv(),
+                                cls < owner.tables@.len(),
+                                *table == owner.tables@[cls as int],
+                                0 <= j <= table@.len(),
+                                forall|e: int| 0 <= e < j ==> (#[trigger] table@[e]).1 != Held::Shared(bid),
+                            decreases table@.len() - j,
+                        {
+                            if let Held::Shared(b) = table[j].1 {
+                                if b == bid {
+                                    return Err("cross-session pin of imported source block".to_owned());
+                                }
+                            }
+                            j = j + 1;
+                        }
+                        proof {
+                            assert forall|e: int| 0 <= e < table@.len()
+                                implies super::f_held_shared_refs(bid)(#[trigger] table@[e]) == 0
+                            by {};
+                            crate::collections::lemma_seq_sum_zero(
+                                table@,
+                                super::f_held_shared_refs(bid),
+                            );
+                        }
+                        cls = cls + 1;
+                    }
+                    proof {
+                        assert forall|c: int| 0 <= c < owner.tables@.len()
+                            implies super::f_owner_table_shared_refs(bid)(#[trigger] owner.tables@[c]) == 0
+                        by {};
+                        crate::collections::lemma_seq_sum_zero(
+                            owner.tables@,
+                            super::f_owner_table_shared_refs(bid),
+                        );
+                    }
+                }
+                oi = oi + 1;
+            }
+            proof {
+                self.owners.lemma_wf_lens();
+                assert forall|o: (ClientId, crate::storage::OwnerId)|
+                    #[trigger] super::owner_pins(self.owners.map_view(), o, bid)
+                    implies o.0 == key.client
+                by {
+                    let a = choose|a: int|
+                        0 <= a < self.owners.keys_spec().len() && self.owners.keys_spec()[a] == o;
+                    self.owners.lemma_map_view_at(a);
+                    assert(super::owner_shared_refs(self.owners.vals_spec()[a], bid) > 0);
+                };
+                assert(super::imported_entry_wf(
+                    key,
+                    bid,
+                    self.blocks@,
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                ));
+            }
+            i = i + 1;
+        }
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            reveal(super::imported_sources_wf);
+        }
         Ok(())
     }
 
@@ -4640,6 +4948,18 @@ impl BufferPool {
                 cpj = cpj + 1;
             }
             cpi = cpi + 1;
+        }
+
+        let mut ii: usize = 0;
+        while ii < self.imported_sources.len()
+            invariant
+                self.struct_inv(),
+                states@.len() == n,
+                0 <= ii <= self.imported_sources.keys_spec().len(),
+            decreases self.imported_sources.keys_spec().len() - ii,
+        {
+            scan_record(&mut states, *self.imported_sources.val_at(ii), BlockState::Shared);
+            ii = ii + 1;
         }
 
         let mut out: Vec<(BlockId, BlockState, u32)> = Vec::new();
