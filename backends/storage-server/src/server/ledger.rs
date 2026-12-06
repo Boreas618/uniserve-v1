@@ -32,8 +32,8 @@ use ::storage::protocol::{
     Claimant, ErrorKind, Key, Location, Mode, Scope, Sharing, StorageRecord, TensorRecord,
 };
 use hlse_core::device_storage::{
-    Allocate, ClaimantId, Close, DeploymentId, GetMode, Kill, LocationId, Output, ProcId, Refusal,
-    ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
+    Allocate, AllocateBatch, ClaimantId, Close, DeploymentId, GetMode, Kill, LocationId, Output,
+    ProcId, Refusal, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
 use hlse_core::machine::{self, Machine as _};
 use serde::{Deserialize, Serialize};
@@ -452,8 +452,10 @@ pub(super) enum Answer {
     Wait,
     Grant(hlse_core::device_storage::Grant),
     Granting(hlse_core::device_storage::Granting),
+    GrantingBatch(hlse_core::device_storage::GrantingBatch),
     Open(hlse_core::device_storage::Open),
     Allocate(hlse_core::device_storage::Allocate),
+    AllocateBatch(hlse_core::device_storage::AllocateBatch),
     Moves(Vec<hlse_core::device_storage::Move>),
     Derive(hlse_core::device_storage::Derive),
     /// The input changed what it names and answered nothing (a session's close).
@@ -487,8 +489,10 @@ impl Server {
                 Output::Wait => answer = Answer::Wait,
                 Output::Grant(grant) => answer = Answer::Grant(grant),
                 Output::Granting(granting) => answer = Answer::Granting(granting),
+                Output::GrantingBatch(granting) => answer = Answer::GrantingBatch(granting),
                 Output::Open(open) => answer = Answer::Open(open),
                 Output::Allocate(allocate) => answer = Answer::Allocate(allocate),
+                Output::AllocateBatch(allocate) => answer = Answer::AllocateBatch(allocate),
                 Output::Derive(derive) => answer = Answer::Derive(derive),
             }
         }
@@ -530,6 +534,21 @@ impl Server {
                 );
             }
             _ => tracing::error!("the ledger answered the report of a failed allocation"),
+        }
+    }
+
+    /// Reports that the allocator failed to make `allocate`'s batch. The ledger frees every
+    /// pending storage of the batch atomically and answers with `NotAllocated`.
+    pub(super) fn allocation_batch_failed(&mut self, allocate: AllocateBatch) {
+        match self.take(allocate.failed()) {
+            Answer::Refused(Refusal::NotAllocated) => {}
+            Answer::Refused(reason) => {
+                tracing::error!(
+                    ?reason,
+                    "the ledger refused the report of a failed batch allocation"
+                );
+            }
+            _ => tracing::error!("the ledger answered the report of a failed batch allocation"),
         }
     }
 

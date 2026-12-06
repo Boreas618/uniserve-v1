@@ -152,6 +152,15 @@ HiddenMerge == H("HiddenMerge")
 \* A head reclaims an epoch it previously discarded on trial under the same claim, and
 \* publishing does not clear it from `disc`, leaving the committed epoch permanently private.
 DiscardedReuse == H("DiscardedReuse")
+\* A batch allocation is made without combined admission against the quota.
+NoBatchAdmission == H("NoBatchAdmission")
+\* A batch allocation's observed sizes are taken without combined admission against the quota.
+BatchStatedAdmission == H("BatchStatedAdmission")
+\* A batch allocation is made without combined admission against its GPU's room.
+NoBatchDeviceAdmission == H("NoBatchDeviceAdmission")
+\* A batch allocation whose combined observed sizes exceed the quota grants a fitting subset
+\* and drops the rest, violating atomic all-or-nothing settlement.
+PartialBatchGrant == H("PartialBatchGrant")
 
 VARIABLES
     dep,     \* [Deployments -> [claim, head, epochs, pub, disc, named]]
@@ -563,6 +572,72 @@ Unallocate(s) ==
     /\ sto[s].on /\ Pending(s)
     /\ sto[s].holder # "derive"
     /\ sto' = [sto EXCEPT ![s] = NoStorage]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs, room>>
+
+(* `allocate_batch`: p asks for a non-empty batch of storages `B` (a        *)
+(* function from fresh storage numbers to their requested bytes) at l,      *)
+(* counted together on its deployment's quota and on l's room; refused      *)
+(* whole past either.                                                       *)
+AllocateBatch(p, l, B) ==
+    LET d == Dep(p)
+        S == DOMAIN B
+        total == SumOf(S, B)
+    IN
+    /\ Connected(p) /\ Held(p)
+    /\ S \subseteq Storages /\ S # {}
+    /\ \A s \in S : ~sto[s].on
+    /\ NoBatchAdmission \/ Admits(d, l, total, 0)
+    /\ NoBatchDeviceAdmission \/ DeviceAdmits(l, total, 0)
+    /\ sto' = [s \in Storages |->
+                IF s \in S
+                THEN [on |-> TRUE, size |-> B[s], loc |-> l, dep |-> d, st |-> "allocating",
+                      holder |-> p, origin |-> None]
+                ELSE sto[s]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs, room>>
+
+(* The allocator created every storage in `DOMAIN B` at the observed size   *)
+(* `B[s]` for one connected worker at one location: either all storages of  *)
+(* the batch are granted together if their combined observed size fits both *)
+(* the quota and the GPU's room, or none are granted here (under            *)
+(* `PartialBatchGrant`, an overflowing batch grants a fitting subset and    *)
+(* drops the rest, violating `BatchAtomicity`).                             *)
+AllocatedBatch(B) ==
+    LET S == DOMAIN B
+        s0 == CHOOSE s \in S : TRUE
+        p == sto[s0].holder
+        d == sto[s0].dep
+        l == sto[s0].loc
+        asked == SumOf(S, [s \in Storages |-> sto[s].size])
+        obs == SumOf(S, B)
+    IN
+    /\ S \subseteq Storages /\ S # {}
+    /\ \A s \in S :
+          /\ sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs
+          /\ sto[s].holder = p /\ sto[s].dep = d /\ sto[s].loc = l
+          /\ B[s] >= sto[s].size
+    /\ Connected(p)
+    /\ \/ /\ BatchStatedAdmission \/ Admits(d, l, obs, asked)
+          /\ BatchStatedAdmission \/ NoBatchDeviceAdmission \/ DeviceAdmits(l, obs, asked)
+          /\ sto' = [s \in Storages |->
+                      IF s \in S THEN [sto[s] EXCEPT !.st = "allocated", !.size = B[s]] ELSE sto[s]]
+       \/ /\ PartialBatchGrant
+          /\ ~Admits(d, l, obs, asked)
+          /\ \E G \in SUBSET S :
+                /\ G # {} /\ G # S
+                /\ Admits(d, l, SumOf(G, B), asked)
+                /\ DeviceAdmits(l, SumOf(G, B), asked)
+                /\ sto' = [s \in Storages |->
+                            IF s \in G THEN [sto[s] EXCEPT !.st = "allocated", !.size = B[s]]
+                            ELSE IF s \in S THEN NoStorage
+                            ELSE sto[s]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs, room>>
+
+(* A pending batch allocation is freed atomically: its allocator failed,    *)
+(* its holder left, or its combined observed size exceeded a quota or room. *)
+UnallocateBatch(S) ==
+    /\ S \subseteq Storages /\ S # {}
+    /\ \A s \in S : sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs
+    /\ sto' = [s \in Storages |-> IF s \in S THEN NoStorage ELSE sto[s]]
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs, room>>
 
 (***************************************************************************)
@@ -1180,6 +1255,8 @@ Next ==
         \/ "fail" \in Env /\ ShootFail(p)
         \/ "prune" \in Env /\ Prune({p}, {})
         \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+        \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+              s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
         \/ \E K \in SUBSET Ids :
               \/ Retain(p, K) \/ GetWait(p, K)
               \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -1201,6 +1278,10 @@ Next ==
     \/ \E s \in Storages :
           \/ "unallocate" \in Env /\ Unallocate(s)
           \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+    \/ "batch" \in Env /\ \E s1, s2 \in Storages :
+          s1 < s2 /\
+          ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+            \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
     \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
     \/ \E k \in Sessions : SessionEnd(k)
     \/ TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle

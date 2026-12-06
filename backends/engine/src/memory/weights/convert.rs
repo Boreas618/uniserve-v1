@@ -92,27 +92,44 @@ impl Converter {
     /// # Errors
     ///
     /// When `index` is shorter than the runs' index or the copy fails.
-    pub(crate) fn upload<'a>(
+    pub(crate) fn upload(
         &self,
         runs: &nn::Runs,
-        index: &'a Lease,
+        index: &Lease,
         stream: &Stream,
-    ) -> Result<DeviceRuns<'a>> {
-        let bytes: Vec<u8> = runs
+    ) -> Result<DeviceRuns> {
+        let byte_len = runs.index.len() as u64 * 4;
+        let to = index.slice(0, byte_len)?;
+        if !runs.index.is_empty() {
+            #[cfg(target_endian = "little")]
+            {
+                let bytes: &[u8] = bytemuck::cast_slice(&runs.index);
+                platform::copy_from_host(&to, bytes, stream)?.wait()?;
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let bytes: Vec<u8> = runs
+                    .index
+                    .iter()
+                    .flat_map(|index| index.to_le_bytes())
+                    .collect();
+                platform::copy_from_host(&to, &bytes, stream)?.wait()?;
+            }
+        }
+        let max_run_end = runs
             .index
             .iter()
-            .flat_map(|index| index.to_le_bytes())
-            .collect();
-        if !bytes.is_empty() {
-            let to = index.slice(0, bytes.len() as u64)?;
-            platform::copy_from_host(&to, &bytes, stream)?.wait()?;
-        }
+            .filter(|&&slot| slot != nn::Runs::ZERO)
+            .copied()
+            .max()
+            .map_or(0, |slot| (u64::from(slot) + 1) * runs.run as u64);
         Ok(DeviceRuns {
             runs: runs.index.len() as u64,
             run: runs.run as u64,
             input: runs.input as u64,
             output: runs.output() as u64,
-            index,
+            max_run_end,
+            index: to,
         })
     }
 
@@ -127,7 +144,7 @@ impl Converter {
     /// When either lease is shorter than the matrices converted or the launch fails.
     pub(crate) fn convert(
         &self,
-        runs: &DeviceRuns<'_>,
+        runs: &DeviceRuns,
         (source, target): (&Lease, &Lease),
         matrices: u64,
         stream: &Stream,
@@ -154,12 +171,22 @@ impl Converter {
             return Ok(());
         }
 
-        let index = Operand::leased(
-            &runs.index.slice(0, runs.runs * 4)?,
-            DType::U8,
-            &[runs.runs * 4],
-        )?;
-        let source_bytes = runs.input * matrices;
+        let required_source = if runs.max_run_end == 0 {
+            0
+        } else {
+            (matrices - 1)
+                .checked_mul(runs.input)
+                .and_then(|base| base.checked_add(runs.max_run_end))
+                .ok_or_else(|| Error::Invariant("gather source span overflows u64".into()))?
+        };
+        if source.bytes() < required_source {
+            return Err(Error::Invalid(format!(
+                "gather source lease ({} bytes) is shorter than required {required_source} bytes",
+                source.bytes()
+            )));
+        }
+        let source_bytes = source.bytes();
+        let index = Operand::leased(&runs.index, DType::U8, &[runs.runs * 4])?;
         let target_bytes = runs.output * matrices;
         let source = Operand::leased(&source.slice(0, source_bytes)?, DType::U8, &[source_bytes])?;
         let target = Operand::leased(&target.slice(0, target_bytes)?, DType::U8, &[target_bytes])?;
@@ -183,17 +210,19 @@ impl Converter {
 }
 
 /// The runs of one matrix's conversion on a device ([`Converter::upload`]).
-pub(crate) struct DeviceRuns<'a> {
+pub(crate) struct DeviceRuns {
     /// The runs of one converted matrix.
     runs: u64,
     /// The bytes of a run.
     run: u64,
-    /// The bytes of one input and one output matrix.
+    /// The bytes of one input matrix stride and one output matrix.
     input: u64,
     output: u64,
+    /// One byte past the highest input run read by matrix 0 (`0` if every run is `ZERO`).
+    max_run_end: u64,
     /// Each output run's input run, `u32` each, [`nn::Runs::ZERO`] for zeros, in device storage
-    /// the caller holds.
-    index: &'a Lease,
+    /// retained by this lease.
+    index: Lease,
 }
 
 #[cfg(test)]

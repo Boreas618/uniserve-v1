@@ -220,6 +220,29 @@ fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
                 };
                 client.submit(&report, &[storage.as_fd()])?;
             }
+            Event::AllocateBatch {
+                request, storages, ..
+            } => {
+                let mut entries = Vec::with_capacity(storages.len());
+                let mut fds = Vec::with_capacity(storages.len());
+                for (storage_id, bytes) in storages {
+                    let made = bytes.div_ceil(GRANULARITY) * GRANULARITY;
+                    let fd = rustix::fs::memfd_create(
+                        "stand-in-device",
+                        rustix::fs::MemfdFlags::CLOEXEC,
+                    )?;
+                    rustix::fs::ftruncate(&fd, made)?;
+                    entries.push((storage_id, made, None));
+                    fds.push(fd);
+                }
+                let borrowed: Vec<_> = fds.iter().map(|fd| fd.as_fd()).collect();
+                let report = ServerRequest::AllocatedBatch {
+                    request,
+                    storages: entries,
+                    failure: None,
+                };
+                client.submit(&report, &borrowed)?;
+            }
             Event::Allocation { allocation, .. } => {
                 if let Some(descriptor) = descriptors.into_iter().next() {
                     allocations.insert(allocation, descriptor);

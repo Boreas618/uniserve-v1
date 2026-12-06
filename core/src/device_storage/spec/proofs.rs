@@ -1769,6 +1769,16 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
     } else if exists|sto: StorageId| spec_unallocate(pre, post, sto) {
         let sto = choose|sto: StorageId| spec_unallocate(pre, post, sto);
         lemma_step_unallocate_preserves(pre, post, sto);
+    } else if exists|p: ProcId, loc: LocationId, batch: Map<StorageId, nat>| spec_allocate_batch(pre, post, p, loc, batch) {
+        let (p, loc, batch) = choose|p: ProcId, loc: LocationId, batch: Map<StorageId, nat>|
+            spec_allocate_batch(pre, post, p, loc, batch);
+        lemma_step_allocate_batch_preserves(pre, post, p, loc, batch);
+    } else if exists|batch: Map<StorageId, nat>| spec_allocated_batch(pre, post, batch) {
+        let batch = choose|batch: Map<StorageId, nat>| spec_allocated_batch(pre, post, batch);
+        lemma_step_allocated_batch_preserves(pre, post, batch);
+    } else if exists|stos: Set<StorageId>| spec_unallocate_batch(pre, post, stos) {
+        let stos = choose|stos: Set<StorageId>| spec_unallocate_batch(pre, post, stos);
+        lemma_step_unallocate_batch_preserves(pre, post, stos);
     } else if exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_retain(pre, post, p, ks) {
         let (p, ks) = choose|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_retain(pre, post, p, ks);
         lemma_step_retain_preserves(pre, post, p, ks);

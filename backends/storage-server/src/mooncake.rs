@@ -251,6 +251,7 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
                 | Event::PeerEnded { .. }
                 | Event::Peers { .. }
                 | Event::Allocate { .. }
+                | Event::AllocateBatch { .. }
                 | Event::Session { .. }
                 | Event::Reclaim { .. }
                 | Event::LiftReclaim { .. } => {}

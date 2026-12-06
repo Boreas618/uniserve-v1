@@ -502,6 +502,9 @@ class Run:
         elif name == "Allocate":
             self.locs.add(self.loc(m["location"]))
             self.bytes.append(m["bytes"])
+        elif name == "AllocateBatch":
+            self.locs.add(self.loc(m["location"]))
+            self.bytes.extend(m["sizes"])
         elif name in ("Allocated", "Moved"):
             inner = m["args"][0]
             if inner.get("bytes") is not None:
@@ -509,6 +512,12 @@ class Run:
             for field in ("storage", "source", "target"):
                 if field in inner:
                     self.storages.add(inner[field])
+        elif name == "AllocatedBatch":
+            inner = m["args"][0]
+            if inner.get("bytes") is not None:
+                self.bytes.extend(inner["bytes"])
+            for s in inner.get("storages", []):
+                self.storages.add(s)
         elif name == "Put":
             for put in m["tensors"]:
                 self.key(put["key"])
@@ -943,6 +952,7 @@ class Run:
         if (
             name == "Fenced"
             or name == "Allocated"
+            or name == "AllocatedBatch"
             or name == "Moved"
             or name == "Session"
         ):
@@ -1021,6 +1031,31 @@ class Run:
             return step(
                 "Allocate", p=p, l=self.loc(m["location"]), b=self.b(m["bytes"])
             )
+        if name == "AllocateBatch":
+            if not changed:
+                if not m["sizes"]:
+                    return step(
+                        "AllocateBatch",
+                        p=p,
+                        l=self.loc(m["location"]),
+                        B=Fn([]),
+                    )
+                total = sum(self.b(x) for x in m["sizes"])
+                return step("Allocate", p=p, l=self.loc(m["location"]), b=total)
+            before_stos = dict(before["storages"])
+            created = [
+                (s, entry)
+                for s, entry in after["storages"]
+                if s not in before_stos
+            ]
+            return step(
+                "AllocateBatch",
+                p=p,
+                l=self.loc(m["location"]),
+                B=Fn(
+                    (self.sto(s), self.b(entry["size"])) for s, entry in created
+                ),
+            )
         if name == "Allocated":
             if inner["bytes"] is None:
                 return step("Unallocate", s=self.sto(inner["storage"]))
@@ -1028,6 +1063,18 @@ class Run:
                 "Allocated",
                 s=self.sto(inner["storage"]),
                 b=self.b(inner["bytes"]),
+            )
+        if name == "AllocatedBatch":
+            stos = inner["storages"]
+            obs = inner["bytes"]
+            if obs is None or len(obs) != len(stos) or not stos:
+                return step(
+                    "UnallocateBatch",
+                    S=frozenset(self.sto(s) for s in stos),
+                )
+            return step(
+                "AllocatedBatch",
+                B=Fn((self.sto(s), self.b(b)) for s, b in zip(stos, obs)),
             )
         if name == "Put":
             storages = dict(before["storages"])

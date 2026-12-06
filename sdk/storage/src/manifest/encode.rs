@@ -92,6 +92,10 @@ impl<'a> CanonicalHasher<'a> {
     }
 
     fn put_varint(&mut self, mut value: u64) {
+        if value < 0x80 {
+            self.put_u8(value as u8);
+            return;
+        }
         // Minimal unsigned LEB128: every u64 maps to a unique 1..=10-byte sequence.
         let mut encoded = [0_u8; 10];
         let mut count = 0;
@@ -255,6 +259,13 @@ impl<'a> CanonicalHasher<'a> {
             serde_json::Value::Object(map) => {
                 self.put_u8(7);
                 self.put_varint(map.len() as u64);
+                if map.len() <= 1 {
+                    if let Some((key, entry)) = map.iter().next() {
+                        self.put_str(key);
+                        self.put_json(entry);
+                    }
+                    return;
+                }
                 // Sort keys explicitly so the digest is independent of serde_json's map order.
                 let mut entries: Vec<(&'a str, &'a serde_json::Value)> =
                     map.iter().map(|(k, v)| (k.as_str(), v)).collect();

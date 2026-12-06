@@ -450,6 +450,563 @@ THEOREM StepUnallocate ==
     BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
+(* Generalization of StoSumSplit to an arbitrary finite batch B of storages: *)
+(* every storage outside B stays or is freed, so the quota's storages grow   *)
+(* by the post-step sum over S' \cap B at most, beyond the pre-step sum over *)
+(* S \cap B.                                                                 *)
+LEMMA StoSumSplitBatch ==
+  ASSUME StoType, StoType', NEW B \in SUBSET Storages,
+         \A t \in Storages \ B : sto'[t] = sto[t] \/ ~sto'[t].on,
+         NEW d \in Deployments, NEW g \in Gpus
+  PROVE  LET f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             S == StoragesOf(d, g)
+             SP == StoragesOf(d, g)'
+         IN  /\ SumOf(S, f) \in Nat /\ SumOf(SP, fP) \in Nat
+             /\ SumOf(S \cap B, f) \in Nat /\ SumOf(SP \cap B, fP) \in Nat
+             /\ SumOf(SP, fP) + SumOf(S \cap B, f) <= SumOf(S, f) + SumOf(SP \cap B, fP)
+  <1> DEFINE f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             S == StoragesOf(d, g)
+             SP == StoragesOf(d, g)'
+  <1>2. /\ IsFiniteSet(S) /\ IsFiniteSet(SP)
+        /\ IsFiniteSet(S \ B) /\ IsFiniteSet(SP \ B)
+        /\ IsFiniteSet(S \cap B) /\ IsFiniteSet(SP \cap B)
+    <2>1. IsFiniteSet(S) /\ IsFiniteSet(SP)
+      BY QuotaFiniteness, QuotaFinitenessP
+    <2>2. (S \ B) \subseteq S /\ (SP \ B) \subseteq SP /\ (S \cap B) \subseteq S /\ (SP \cap B) \subseteq SP
+      OBVIOUS
+    <2> QED
+      BY <2>1, <2>2, FS_Subset
+  <1>3. \A t \in S : f[t] \in Nat
+    BY DEF StoType, StoRec, StoragesOf
+  <1>4. \A t \in SP : fP[t] \in Nat
+    BY DEF StoType, StoRec, StoragesOf
+  <1>5. SP \ B \subseteq S \ B /\ \A t \in SP \ B : fP[t] = f[t]
+    BY DEF StoragesOf
+  <1>6. SumOf(SP \ B, fP) <= SumOf(S \ B, f)
+    <2>1. SumOf(SP \ B, fP) = SumOf(SP \ B, f)
+      BY <1>2, <1>4, <1>5, SumOfEq
+    <2>2. SumOf(SP \ B, f) <= SumOf(S \ B, f)
+      BY <1>2, <1>3, <1>5, SumOfSubset
+    <2>3. SumOf(SP \ B, f) \in Nat /\ SumOf(S \ B, f) \in Nat
+      BY <1>2, <1>3, <1>5, SumOfNat
+    <2> QED
+      BY <2>1, <2>2, <2>3
+  <1>7. /\ SumOf(S, f) = SumOf(S \cap B, f) + SumOf(S \ B, f)
+        /\ SumOf(SP, fP) = SumOf(SP \cap B, fP) + SumOf(SP \ B, fP)
+        /\ SumOf(S \ B, f) \in Nat /\ SumOf(SP \ B, fP) \in Nat
+        /\ SumOf(S \cap B, f) \in Nat /\ SumOf(SP \cap B, fP) \in Nat
+    <2>1. (S \cap B) \cup (S \ B) = S /\ (S \cap B) \cap (S \ B) = {}
+      OBVIOUS
+    <2>2. (SP \cap B) \cup (SP \ B) = SP /\ (SP \cap B) \cap (SP \ B) = {}
+      OBVIOUS
+    <2>3. SumOf(S, f) = SumOf(S \cap B, f) + SumOf(S \ B, f)
+      BY <1>2, <1>3, <2>1, SumOfDisjointUnion
+    <2>4. SumOf(SP, fP) = SumOf(SP \cap B, fP) + SumOf(SP \ B, fP)
+      BY <1>2, <1>4, <2>2, SumOfDisjointUnion
+    <2>5. /\ SumOf(S \ B, f) \in Nat /\ SumOf(SP \ B, fP) \in Nat
+          /\ SumOf(S \cap B, f) \in Nat /\ SumOf(SP \cap B, fP) \in Nat
+      BY <1>2, <1>3, <1>4, SumOfNat
+    <2> QED
+      BY <2>3, <2>4, <2>5
+  <1>8. SumOf(S, f) \in Nat /\ SumOf(SP, fP) \in Nat
+    BY <1>2, <1>3, <1>4, SumOfNat
+  <1> QED
+    BY <1>6, <1>7, <1>8
+
+(* Quotas across a batch storage step touching B alone at one (d0, l0).      *)
+LEMMA QuotaStoragesBatch ==
+  ASSUME TypeInv, TypeInv', QuotaBound, UNCHANGED <<proc, res, lost, ts, limits>>,
+         NEW B \in SUBSET Storages, NEW d0 \in Deployments, NEW l0 \in Locs,
+         \A t \in Storages \ B : sto'[t] = sto[t] \/ ~sto'[t].on,
+         \A s \in B :
+           /\ (sto'[s].on => sto'[s].dep = d0 /\ sto'[s].loc = l0)
+           /\ (sto[s].on => sto[s].dep = d0 /\ sto[s].loc = l0),
+         (l0 \in Gpus /\ HasLimit(d0, l0)) =>
+           Usage(d0, l0) + SumOf({s \in B : sto'[s].on}, [t \in Storages |-> sto'[t].size])
+             <= Limit(d0, l0) + SumOf({s \in B : sto[s].on}, [t \in Storages |-> sto[t].size])
+  PROVE  QuotaBound'
+  <1> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE Fits(d, g)'
+    BY DEF QuotaBound
+  <1> DEFINE f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             S == StoragesOf(d, g)
+             SP == StoragesOf(d, g)'
+             old == SumOf(S \cap B, f)
+             new == SumOf(SP \cap B, fP)
+  <1>1. /\ SumOf(S, f) \in Nat /\ SumOf(SP, fP) \in Nat
+        /\ Usage(d, g) \in Nat /\ Usage(d, g)' \in Nat
+        /\ Usage(d, g)' + SumOf(S, f) = Usage(d, g) + SumOf(SP, fP)
+    BY UsageStorages
+  <1>2. old \in Nat /\ new \in Nat /\ SumOf(SP, fP) + old <= SumOf(S, f) + new
+    BY StoSumSplitBatch DEF TypeInv
+  <1>3. Usage(d, g)' + old <= Usage(d, g) + new
+    <2> HIDE DEF f, fP, S, SP, old, new
+    <2> QED
+      BY <1>1, <1>2
+  <1>4. CASE d = d0 /\ g = l0
+    <2>1. S \cap B = {s \in B : sto[s].on} /\ SP \cap B = {s \in B : sto'[s].on}
+      BY <1>4 DEF StoragesOf
+    <2>2. HasLimit(d, g) => Usage(d, g) + new <= Limit(d, g) + old
+      BY <1>4, <2>1
+    <2> QED
+      BY <1>2, <1>3, <2>2, FitsAdmitted
+  <1>5. CASE ~(d = d0 /\ g = l0)
+    <2>1. SP \cap B = {}
+      BY <1>5 DEF StoragesOf
+    <2>2. new = 0
+      BY <2>1, SumOfEmpty
+    <2>3. Usage(d, g)' <= Usage(d, g)
+      BY <1>1, <1>2, <1>3, <2>2
+    <2>4. HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+      BY DEF HasLimit, Limit, Stated
+    <2>5. Fits(d, g)
+      BY DEF QuotaBound
+    <2>6. HasLimit(d, g) => Limit(d, g) \in Nat
+      BY LimitNat DEF TypeInv
+    <2> QED
+      BY <1>1, <2>3, <2>4, <2>5, <2>6 DEF Fits
+  <1> QED
+    BY <1>4, <1>5
+
+(* GPU rooms across a batch storage step touching B alone at one (d0, l0).   *)
+LEMMA DeviceStoragesBatch ==
+  ASSUME TypeInv, TypeInv', DeviceInv, UNCHANGED <<proc, res, lost, ts, room>>,
+         NEW B \in SUBSET Storages, NEW d0 \in Deployments, NEW l0 \in Locs,
+         \A t \in Storages \ B : sto'[t] = sto[t] \/ ~sto'[t].on,
+         \A s \in B :
+           /\ (sto'[s].on => sto'[s].dep = d0 /\ sto'[s].loc = l0)
+           /\ (sto[s].on => sto[s].dep = d0 /\ sto[s].loc = l0),
+         (l0 \in Gpus /\ room[l0].on) =>
+           DeviceUsage(l0) + SumOf({s \in B : sto'[s].on}, [t \in Storages |-> sto'[t].size])
+             <= room[l0].bytes + SumOf({s \in B : sto[s].on}, [t \in Storages |-> sto[t].size])
+  PROVE  DeviceInv'
+  <1> SUFFICES ASSUME NEW g \in Gpus, room[g].on PROVE DeviceUsage(g)' <= room[g].bytes
+    BY DeviceEach
+  <1> DEFINE f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             F == [d \in Deployments |-> DeviceShare(d, g, res, lost)]
+             FP == [d \in Deployments |-> DeviceShare(d, g, res, lost)']
+             T == SumOf(Items, [i \in Items |-> ts.res[<<g, i>>]])
+             old(d) == SumOf(StoragesOf(d, g) \cap B, f)
+             new(d) == SumOf(StoragesOf(d, g)' \cap B, fP)
+  <1>1. \A d \in Deployments : /\ F[d] \in Nat /\ FP[d] \in Nat /\ old(d) \in Nat /\ new(d) \in Nat
+                              /\ FP[d] + old(d) <= F[d] + new(d)
+    <2> SUFFICES ASSUME NEW d \in Deployments
+                 PROVE  /\ F[d] \in Nat /\ FP[d] \in Nat /\ old(d) \in Nat /\ new(d) \in Nat
+                        /\ FP[d] + old(d) <= F[d] + new(d)
+      OBVIOUS
+    <2>1. /\ SumOf(StoragesOf(d, g), f) \in Nat /\ SumOf(StoragesOf(d, g)', fP) \in Nat
+          /\ DeviceShare(d, g, res, lost) \in Nat /\ DeviceShare(d, g, res, lost)' \in Nat
+          /\ DeviceShare(d, g, res, lost)' + SumOf(StoragesOf(d, g), f)
+               = DeviceShare(d, g, res, lost) + SumOf(StoragesOf(d, g)', fP)
+      BY UsageStorages
+    <2>2. /\ old(d) \in Nat /\ new(d) \in Nat
+          /\ SumOf(StoragesOf(d, g)', fP) + old(d) <= SumOf(StoragesOf(d, g), f) + new(d)
+      BY StoSumSplitBatch DEF TypeInv
+    <2> HIDE DEF f, fP, old, new
+    <2> QED
+      BY <2>1, <2>2
+  <1>2. /\ DeviceUsage(g) = SumOf(Deployments, F) + T /\ DeviceUsage(g)' = SumOf(Deployments, FP) + T
+        /\ SumOf(Deployments, F) \in Nat /\ SumOf(Deployments, FP) \in Nat /\ T \in Nat
+    <2>1. SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) = T
+      OBVIOUS
+    <2>2. SumOf(Deployments, F) \in Nat /\ SumOf(Deployments, FP) \in Nat /\ T \in Nat
+      BY DeviceOfNat, DeviceNatP DEF TypeInv, ResType, LostType, TsType, TsRec
+    <2> QED
+      BY <2>1, <2>2 DEF DeviceUsage, DeviceUsageOf
+  <1>3. DeviceUsage(g) <= room[g].bytes /\ room[g].bytes \in Nat
+    BY DEF DeviceInv, DeviceBound, DeviceFits, RoomType
+  <1>4. CASE g = l0
+    <2>1. StoragesOf(d0, g) \cap B = {s \in B : sto[s].on} /\ StoragesOf(d0, g)' \cap B = {s \in B : sto'[s].on}
+      BY <1>4 DEF StoragesOf
+    <2>2. \A d \in Deployments \ {d0} : FP[d] <= F[d]
+      <3> SUFFICES ASSUME NEW d \in Deployments \ {d0} PROVE FP[d] <= F[d]
+        OBVIOUS
+      <3>1. StoragesOf(d, g)' \cap B = {}
+        BY <1>4 DEF StoragesOf
+      <3>2. new(d) = 0
+        BY <3>1, SumOfEmpty
+      <3> QED
+        BY <1>1, <3>2
+    <2>3. IsFiniteSet(Deployments \ {d0})
+      BY FS_Subset
+    <2>4. /\ SumOf(Deployments, FP) = FP[d0] + SumOf(Deployments \ {d0}, FP)
+          /\ SumOf(Deployments, F) = F[d0] + SumOf(Deployments \ {d0}, F)
+          /\ SumOf(Deployments \ {d0}, FP) \in Nat /\ SumOf(Deployments \ {d0}, F) \in Nat
+      <3>1. \A d \in Deployments : FP[d] \in Nat /\ F[d] \in Nat
+        BY <1>1
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>3, <3>1, SumOfRemove, SumOfNat
+    <2>5. SumOf(Deployments \ {d0}, FP) <= SumOf(Deployments \ {d0}, F)
+      <3>1. \A d \in Deployments \ {d0} : FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+        BY <1>1, <2>2
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>3, <3>1, SumOfLe
+    <2>6. DeviceUsage(g) + new(d0) <= room[g].bytes + old(d0)
+      BY <1>4, <2>1
+    <2>7. FP[d0] + old(d0) <= F[d0] + new(d0) /\ F[d0] \in Nat /\ FP[d0] \in Nat
+          /\ old(d0) \in Nat /\ new(d0) \in Nat
+      BY <1>1
+    <2> HIDE DEF F, FP, T, old, new
+    <2> QED
+      BY <1>2, <1>3, <2>4, <2>5, <2>6, <2>7
+  <1>5. CASE g # l0
+    <2>1. \A d \in Deployments : FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+      <3> SUFFICES ASSUME NEW d \in Deployments PROVE FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+        OBVIOUS
+      <3>1. StoragesOf(d, g)' \cap B = {}
+        BY <1>5 DEF StoragesOf
+      <3>2. new(d) = 0
+        BY <3>1, SumOfEmpty
+      <3> QED
+        BY <1>1, <3>2
+    <2>2. SumOf(Deployments, FP) <= SumOf(Deployments, F)
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>1, SumOfLe
+    <2> HIDE DEF F, FP, T
+    <2> QED
+      BY <1>2, <1>3, <2>2
+  <1> QED
+    BY <1>4, <1>5
+
+-----------------------------------------------------------------------------
+THEOREM StepAllocateBatch ==
+  ASSUME IndInv, NEW p \in Procs, NEW l \in Locs, NEW B,
+         DOMAIN B \in SUBSET Storages, \A s \in DOMAIN B : B[s] \in Nat,
+         AllocateBatch(p, l, B)
+  PROVE  CoreInv'
+  <1>0. TypeInv /\ TensorInv /\ QuotaBound /\ DeviceInv
+    BY DEF IndInv, CoreInv
+  <1> DEFINE d == Dep(p)
+             S == DOMAIN B
+             total == SumOf(S, B)
+  <1>1. /\ S \subseteq Storages /\ S # {}
+        /\ \A s \in S : ~sto[s].on
+        /\ Admits(d, l, total, 0)
+        /\ DeviceAdmits(l, total, 0)
+        /\ sto' = [s \in Storages |->
+                    IF s \in S
+                    THEN [on |-> TRUE, size |-> B[s], loc |-> l, dep |-> d, st |-> "allocating",
+                          holder |-> p, origin |-> None]
+                    ELSE sto[s]]
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+    BY DesignOff DEF AllocateBatch
+  <1>2. d \in Deployments /\ IsFiniteSet(S)
+    BY ProcOfTypes, FS_Subset
+  <1>3. /\ \A t \in Storages \ S : sto'[t] = sto[t]
+        /\ \A s \in S : sto'[s].on /\ sto'[s].dep = d /\ sto'[s].loc = l /\ sto'[s].size = B[s]
+                        /\ sto'[s].st = "allocating"
+    BY <1>0, <1>1 DEF TypeInv, StoType
+  <1>4. StoType'
+    BY <1>0, <1>1, <1>2 DEF TypeInv, StoType, StoRec
+  <1>5. TypeInv'
+    BY <1>0, <1>1, <1>4 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType,
+       LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
+  <1>6. TensorInv'
+    <2>1. \A id \in Ids : ten[id].on => ten[id].sto \notin S /\ ten[id].sto \in Storages
+      BY <1>0, <1>1 DEF TensorInv
+    <2>2. \A id \in Ids : ten[id].on => sto'[ten[id].sto] = sto[ten[id].sto]
+      BY <1>3, <2>1
+    <2>3. \A t \in Storages : sto'[t].on =>
+            /\ sto'[t].dep \in Deployments /\ sto'[t].loc \in Locs /\ sto'[t].st # "none"
+            /\ sto'[t].st = "retained" => \E id \in Ids : ten[id].on /\ ten[id].sto = t
+      <3> SUFFICES ASSUME NEW t \in Storages, sto'[t].on
+                   PROVE  /\ sto'[t].dep \in Deployments /\ sto'[t].loc \in Locs /\ sto'[t].st # "none"
+                          /\ sto'[t].st = "retained" => \E id \in Ids : ten[id].on /\ ten[id].sto = t
+        OBVIOUS
+      <3>1. CASE t \in S
+        BY <1>2, <1>3, <3>1
+      <3>2. CASE t \notin S
+        BY <1>0, <1>3, <3>2 DEF TensorInv
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <1>0, <1>1, <2>2, <2>3, StoragesOnly
+  <1>7. /\ {s \in S : sto'[s].on} = S /\ {s \in S : sto[s].on} = {}
+        /\ SumOf({s \in S : sto'[s].on}, [t \in Storages |-> sto'[t].size]) = total
+        /\ SumOf({s \in S : sto[s].on}, [t \in Storages |-> sto[t].size]) = 0
+    <2>1. {s \in S : sto'[s].on} = S /\ {s \in S : sto[s].on} = {}
+      BY <1>1, <1>3
+    <2>2. SumOf(S, [t \in Storages |-> sto'[t].size]) = SumOf(S, B)
+      <3>1. \A s \in S : [t \in Storages |-> sto'[t].size][s] \in Nat
+                         /\ [t \in Storages |-> sto'[t].size][s] = B[s]
+        BY <1>3
+      <3> QED
+        BY <1>2, <3>1, SumOfEq
+    <2>3. SumOf({}, [t \in Storages |-> sto[t].size]) = 0
+      BY SumOfEmpty
+    <2> QED
+      BY <2>1, <2>2, <2>3
+  <1>8. QuotaBound'
+    <2>1. \A t \in Storages \ S : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2>2. \A s \in S : (sto'[s].on => sto'[s].dep = d /\ sto'[s].loc = l)
+                       /\ (sto[s].on => sto[s].dep = d /\ sto[s].loc = l)
+      BY <1>1, <1>3
+    <2>3. (l \in Gpus /\ HasLimit(d, l)) =>
+            Usage(d, l) + SumOf({s \in S : sto'[s].on}, [t \in Storages |-> sto'[t].size])
+              <= Limit(d, l) + SumOf({s \in S : sto[s].on}, [t \in Storages |-> sto[t].size])
+      BY <1>1, <1>7 DEF Admits
+    <2> QED
+      BY <1>0, <1>1, <1>2, <1>5, <2>1, <2>2, <2>3, QuotaStoragesBatch
+  <1>9. DeviceInv'
+    <2>1. \A t \in Storages \ S : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2>2. \A s \in S : (sto'[s].on => sto'[s].dep = d /\ sto'[s].loc = l)
+                       /\ (sto[s].on => sto[s].dep = d /\ sto[s].loc = l)
+      BY <1>1, <1>3
+    <2>3. (l \in Gpus /\ room[l].on) =>
+            DeviceUsage(l) + SumOf({s \in S : sto'[s].on}, [t \in Storages |-> sto'[t].size])
+              <= room[l].bytes + SumOf({s \in S : sto[s].on}, [t \in Storages |-> sto[t].size])
+      BY <1>1, <1>7 DEF DeviceAdmits
+    <2> QED
+      BY <1>0, <1>1, <1>2, <1>5, <2>1, <2>2, <2>3, DeviceStoragesBatch
+  <1>10. ProcInv' /\ TaskInv' /\ ReservedLive'
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1> QED
+    BY <1>5, <1>6, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
+
+-----------------------------------------------------------------------------
+THEOREM StepAllocatedBatch ==
+  ASSUME IndInv, NEW B,
+         DOMAIN B \in SUBSET Storages, \A s \in DOMAIN B : B[s] \in Nat,
+         AllocatedBatch(B)
+  PROVE  CoreInv'
+  <1>0. TypeInv /\ TensorInv /\ QuotaBound /\ DeviceInv
+    BY DEF IndInv, CoreInv
+  <1> DEFINE S == DOMAIN B
+             s0 == CHOOSE s \in S : TRUE
+             p == sto[s0].holder
+             d == sto[s0].dep
+             l == sto[s0].loc
+             asked == SumOf(S, [s \in Storages |-> sto[s].size])
+             obs == SumOf(S, B)
+  <1>1. /\ S \subseteq Storages /\ S # {}
+        /\ \A s \in S :
+              /\ sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs
+              /\ sto[s].holder = p /\ sto[s].dep = d /\ sto[s].loc = l
+              /\ B[s] >= sto[s].size
+        /\ Admits(d, l, obs, asked)
+        /\ DeviceAdmits(l, obs, asked)
+        /\ sto' = [s \in Storages |->
+                    IF s \in S THEN [sto[s] EXCEPT !.st = "allocated", !.size = B[s]] ELSE sto[s]]
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+    BY DesignOff DEF AllocatedBatch
+  <1>2. s0 \in S /\ IsFiniteSet(S) /\ d \in Deployments /\ l \in Locs
+    <2>1. s0 \in S
+      BY <1>1
+    <2>2. IsFiniteSet(S)
+      BY FS_Subset
+    <2>3. sto[s0].on
+      BY <1>1, <2>1
+    <2>4. d \in Deployments /\ l \in Locs
+      BY <1>0, <2>1, <2>3 DEF TensorInv
+    <2> QED
+      BY <2>1, <2>2, <2>4
+  <1>3. /\ \A t \in Storages \ S : sto'[t] = sto[t]
+        /\ \A s \in S : sto[s] \in StoRec /\ sto'[s] \in StoRec
+                        /\ sto'[s].on /\ sto'[s].dep = d /\ sto'[s].loc = l
+                        /\ sto'[s].size = B[s] /\ sto'[s].st = "allocated"
+    BY <1>0, <1>1, <1>2 DEF TypeInv, StoType, StoRec
+  <1>4. StoType'
+    BY <1>0, <1>1, <1>3 DEF TypeInv, StoType
+  <1>5. TypeInv'
+    BY <1>0, <1>1, <1>4 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType,
+       LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
+  <1>6. TensorInv'
+    <2>1. \A id \in Ids : ten[id].on => ten[id].sto \notin S /\ ten[id].sto \in Storages
+      BY <1>0, <1>1 DEF TensorInv
+    <2>2. \A id \in Ids : ten[id].on => sto'[ten[id].sto] = sto[ten[id].sto]
+      BY <1>3, <2>1
+    <2>3. \A t \in Storages : sto'[t].on =>
+            /\ sto'[t].dep \in Deployments /\ sto'[t].loc \in Locs /\ sto'[t].st # "none"
+            /\ sto'[t].st = "retained" => \E id \in Ids : ten[id].on /\ ten[id].sto = t
+      <3> SUFFICES ASSUME NEW t \in Storages, sto'[t].on
+                   PROVE  /\ sto'[t].dep \in Deployments /\ sto'[t].loc \in Locs /\ sto'[t].st # "none"
+                          /\ sto'[t].st = "retained" => \E id \in Ids : ten[id].on /\ ten[id].sto = t
+        OBVIOUS
+      <3>1. CASE t \in S
+        BY <1>2, <1>3, <3>1
+      <3>2. CASE t \notin S
+        BY <1>0, <1>3, <3>2 DEF TensorInv
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <1>0, <1>1, <2>2, <2>3, StoragesOnly
+  <1>7. /\ {s \in S : sto'[s].on} = S /\ {s \in S : sto[s].on} = S
+        /\ SumOf({s \in S : sto'[s].on}, [t \in Storages |-> sto'[t].size]) = obs
+        /\ SumOf({s \in S : sto[s].on}, [t \in Storages |-> sto[t].size]) = asked
+    <2>1. {s \in S : sto'[s].on} = S /\ {s \in S : sto[s].on} = S
+      BY <1>1, <1>3
+    <2>2. SumOf(S, [t \in Storages |-> sto'[t].size]) = SumOf(S, B)
+      <3>1. \A s \in S : [t \in Storages |-> sto'[t].size][s] \in Nat
+                         /\ [t \in Storages |-> sto'[t].size][s] = B[s]
+        BY <1>3
+      <3> QED
+        BY <1>2, <3>1, SumOfEq
+    <2> QED
+      BY <2>1, <2>2
+  <1>8. QuotaBound'
+    <2>1. \A t \in Storages \ S : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2>2. \A s \in S : (sto'[s].on => sto'[s].dep = d /\ sto'[s].loc = l)
+                       /\ (sto[s].on => sto[s].dep = d /\ sto[s].loc = l)
+      BY <1>1, <1>3
+    <2>3. (l \in Gpus /\ HasLimit(d, l)) =>
+            Usage(d, l) + SumOf({s \in S : sto'[s].on}, [t \in Storages |-> sto'[t].size])
+              <= Limit(d, l) + SumOf({s \in S : sto[s].on}, [t \in Storages |-> sto[t].size])
+      BY <1>1, <1>7 DEF Admits
+    <2> QED
+      BY <1>0, <1>1, <1>2, <1>5, <2>1, <2>2, <2>3, QuotaStoragesBatch
+  <1>9. DeviceInv'
+    <2>1. \A t \in Storages \ S : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2>2. \A s \in S : (sto'[s].on => sto'[s].dep = d /\ sto'[s].loc = l)
+                       /\ (sto[s].on => sto[s].dep = d /\ sto[s].loc = l)
+      BY <1>1, <1>3
+    <2>3. (l \in Gpus /\ room[l].on) =>
+            DeviceUsage(l) + SumOf({s \in S : sto'[s].on}, [t \in Storages |-> sto'[t].size])
+              <= room[l].bytes + SumOf({s \in S : sto[s].on}, [t \in Storages |-> sto[t].size])
+      BY <1>1, <1>7 DEF DeviceAdmits
+    <2> QED
+      BY <1>0, <1>1, <1>2, <1>5, <2>1, <2>2, <2>3, DeviceStoragesBatch
+  <1>10. ProcInv' /\ TaskInv' /\ ReservedLive'
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1> QED
+    BY <1>5, <1>6, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
+
+-----------------------------------------------------------------------------
+THEOREM StepUnallocateBatch ==
+  ASSUME IndInv, NEW S \in SUBSET Storages, UnallocateBatch(S)
+  PROVE  CoreInv'
+  <1>0. TypeInv /\ TensorInv /\ QuotaBound /\ DeviceInv
+    BY DEF IndInv, CoreInv
+  <1>1. /\ S # {}
+        /\ \A s \in S : sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs
+        /\ sto' = [s \in Storages |-> IF s \in S THEN NoStorage ELSE sto[s]]
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+    BY DEF UnallocateBatch
+  <1>2. /\ \A t \in Storages \ S : sto'[t] = sto[t]
+        /\ \A s \in S : sto'[s] = NoStorage /\ ~sto'[s].on
+    BY <1>1 DEF NoStorage
+  <1>3. StoType'
+    BY <1>0, <1>1, NoStorageType DEF TypeInv, StoType
+  <1>4. TypeInv'
+    BY <1>0, <1>1, <1>3 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType,
+       LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
+  <1>5. TensorInv'
+    <2>1. \A id \in Ids : ten[id].on => ten[id].sto \notin S /\ ten[id].sto \in Storages
+      BY <1>0, <1>1 DEF TensorInv
+    <2>2. \A id \in Ids : ten[id].on => sto'[ten[id].sto] = sto[ten[id].sto]
+      BY <1>2, <2>1
+    <2>3. \A t \in Storages : sto'[t].on =>
+            /\ sto'[t].dep \in Deployments /\ sto'[t].loc \in Locs /\ sto'[t].st # "none"
+            /\ sto'[t].st = "retained" => \E id \in Ids : ten[id].on /\ ten[id].sto = t
+      BY <1>0, <1>2 DEF TensorInv
+    <2> QED
+      BY <1>0, <1>1, <2>2, <2>3, StoragesOnly
+  <1>6. \A t \in Storages : sto'[t] = sto[t] \/ ~sto'[t].on
+    BY <1>2
+  <1>7. QuotaBound'
+    <2> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE Fits(d, g)'
+      BY DEF QuotaBound
+    <2>1. /\ SumOf(StoragesOf(d, g), [t \in Storages |-> sto[t].size]) \in Nat
+          /\ SumOf(StoragesOf(d, g)', [t \in Storages |-> sto'[t].size]) \in Nat
+          /\ Usage(d, g) \in Nat /\ Usage(d, g)' \in Nat
+          /\ Usage(d, g)' + SumOf(StoragesOf(d, g), [t \in Storages |-> sto[t].size])
+               = Usage(d, g) + SumOf(StoragesOf(d, g)', [t \in Storages |-> sto'[t].size])
+      BY <1>0, <1>1, <1>4, UsageStorages
+    <2>2. StoragesOf(d, g)' \subseteq StoragesOf(d, g) /\ \A t \in StoragesOf(d, g)' : sto'[t].size = sto[t].size
+      BY <1>6 DEF StoragesOf
+    <2>3. SumOf(StoragesOf(d, g)', [t \in Storages |-> sto'[t].size])
+            <= SumOf(StoragesOf(d, g), [t \in Storages |-> sto[t].size])
+      <3>1. IsFiniteSet(StoragesOf(d, g)) /\ IsFiniteSet(StoragesOf(d, g)')
+        BY QuotaFiniteness, QuotaFinitenessP
+      <3>2. \A t \in StoragesOf(d, g) : [u \in Storages |-> sto[u].size][t] \in Nat
+        BY <1>0 DEF TypeInv, StoType, StoRec, StoragesOf
+      <3>3. \A t \in StoragesOf(d, g)' : [u \in Storages |-> sto'[u].size][t] \in Nat
+                                         /\ [u \in Storages |-> sto'[u].size][t] = [u \in Storages |-> sto[u].size][t]
+        BY <1>4, <2>2 DEF TypeInv, StoType, StoRec, StoragesOf
+      <3>4. SumOf(StoragesOf(d, g)', [u \in Storages |-> sto'[u].size])
+              = SumOf(StoragesOf(d, g)', [u \in Storages |-> sto[u].size])
+        BY <3>1, <3>3, SumOfEq
+      <3>5. SumOf(StoragesOf(d, g)', [u \in Storages |-> sto[u].size])
+              <= SumOf(StoragesOf(d, g), [u \in Storages |-> sto[u].size])
+        BY <3>1, <2>2, <3>2, SumOfSubset
+      <3> QED
+        BY <3>4, <3>5
+    <2>4. Usage(d, g)' <= Usage(d, g)
+      BY <2>1, <2>3
+    <2>5. HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+      BY <1>1 DEF HasLimit, Limit, Stated
+    <2>6. Fits(d, g) /\ (HasLimit(d, g) => Limit(d, g) \in Nat)
+      BY <1>0, LimitNat DEF QuotaBound, TypeInv
+    <2> QED
+      BY <2>1, <2>4, <2>5, <2>6 DEF Fits
+  <1>8. DeviceInv'
+    <2> SUFFICES ASSUME NEW g \in Gpus, room[g].on PROVE DeviceUsage(g)' <= room[g].bytes
+      BY <1>0, <1>1, <1>4, DeviceEach
+    <2> DEFINE F == [d \in Deployments |-> DeviceShare(d, g, res, lost)]
+               FP == [d \in Deployments |-> DeviceShare(d, g, res, lost)']
+               T == SumOf(Items, [i \in Items |-> ts.res[<<g, i>>]])
+    <2>1. \A d \in Deployments : FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+      <3> SUFFICES ASSUME NEW d \in Deployments PROVE FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+        OBVIOUS
+      <3>1. /\ SumOf(StoragesOf(d, g), [t \in Storages |-> sto[t].size]) \in Nat
+            /\ SumOf(StoragesOf(d, g)', [t \in Storages |-> sto'[t].size]) \in Nat
+            /\ F[d] \in Nat /\ FP[d] \in Nat
+            /\ FP[d] + SumOf(StoragesOf(d, g), [t \in Storages |-> sto[t].size])
+                 = F[d] + SumOf(StoragesOf(d, g)', [t \in Storages |-> sto'[t].size])
+        BY <1>0, <1>1, <1>4, UsageStorages
+      <3>2. StoragesOf(d, g)' \subseteq StoragesOf(d, g) /\ \A t \in StoragesOf(d, g)' : sto'[t].size = sto[t].size
+        BY <1>6 DEF StoragesOf
+      <3>3. SumOf(StoragesOf(d, g)', [t \in Storages |-> sto'[t].size])
+              <= SumOf(StoragesOf(d, g), [t \in Storages |-> sto[t].size])
+        <4>1. IsFiniteSet(StoragesOf(d, g)) /\ IsFiniteSet(StoragesOf(d, g)')
+          BY QuotaFiniteness, QuotaFinitenessP
+        <4>2. \A t \in StoragesOf(d, g) : [u \in Storages |-> sto[u].size][t] \in Nat
+          BY <1>0 DEF TypeInv, StoType, StoRec, StoragesOf
+        <4>3. \A t \in StoragesOf(d, g)' : [u \in Storages |-> sto'[u].size][t] \in Nat
+                                           /\ [u \in Storages |-> sto'[u].size][t] = [u \in Storages |-> sto[u].size][t]
+          BY <1>4, <3>2 DEF TypeInv, StoType, StoRec, StoragesOf
+        <4>4. SumOf(StoragesOf(d, g)', [u \in Storages |-> sto'[u].size])
+                = SumOf(StoragesOf(d, g)', [u \in Storages |-> sto[u].size])
+          BY <4>1, <4>3, SumOfEq
+        <4>5. SumOf(StoragesOf(d, g)', [u \in Storages |-> sto[u].size])
+                <= SumOf(StoragesOf(d, g), [u \in Storages |-> sto[u].size])
+          BY <4>1, <3>2, <4>2, SumOfSubset
+        <4> QED
+          BY <4>4, <4>5
+      <3> QED
+        BY <3>1, <3>3
+    <2>2. SumOf(Deployments, FP) <= SumOf(Deployments, F)
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>1, SumOfLe
+    <2>3. /\ DeviceUsage(g) = SumOf(Deployments, F) + T /\ DeviceUsage(g)' = SumOf(Deployments, FP) + T
+          /\ SumOf(Deployments, F) \in Nat /\ SumOf(Deployments, FP) \in Nat /\ T \in Nat
+      <3>1. SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) = T
+        BY <1>1
+      <3>2. SumOf(Deployments, F) \in Nat /\ SumOf(Deployments, FP) \in Nat /\ T \in Nat
+        BY <1>0, <1>1, <1>4, DeviceOfNat, DeviceNatP DEF TypeInv, ResType, LostType, TsType, TsRec
+      <3> QED
+        BY <3>1, <3>2 DEF DeviceUsage, DeviceUsageOf
+    <2>4. DeviceUsage(g) <= room[g].bytes /\ room[g].bytes \in Nat
+      BY <1>0 DEF DeviceInv, DeviceBound, DeviceFits, RoomType
+    <2> HIDE DEF F, FP, T
+    <2> QED
+      BY <2>2, <2>3, <2>4
+  <1>9. ProcInv' /\ TaskInv' /\ ReservedLive'
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
+  <1> QED
+    BY <1>4, <1>5, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
+
+-----------------------------------------------------------------------------
 THEOREM StepFenced ==
   ASSUME IndInv, NEW p \in Procs, Fenced(p)
   PROVE  CoreInv'

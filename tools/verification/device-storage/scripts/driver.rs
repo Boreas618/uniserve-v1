@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Write};
 use std::str::FromStr;
 
 use hlse_core::device_storage::{
-    Allocate, Close, DeploymentId, Derive, DeviceStorage, GetMode, Input, Kill, LocationId, Move, Open,
+    Allocate, AllocateBatch, Close, DeploymentId, Derive, DeviceStorage, GetMode, Input, Kill, LocationId, Move, Open,
     Output, ProcId, ProcIdentity, Put, SessionId, StorageId, TensorAccess,
 };
 use hlse_core::key::Key;
@@ -14,6 +14,7 @@ use hlse_core::machine::{Machine, drain};
 struct Held {
     kill: BTreeMap<ProcId, Kill>,
     allocate: BTreeMap<StorageId, Allocate>,
+    allocate_batch: BTreeMap<StorageId, AllocateBatch>,
     moves: BTreeMap<StorageId, Move>,
     derives: BTreeMap<StorageId, Derive>,
     open: BTreeMap<SessionId, Open>,
@@ -74,6 +75,7 @@ fn input(w: &[&str]) -> Input {
         "disconnect" => Input::DisconnectProc { proc_id: num(w[1]) },
         "died" => Input::ProcDied { proc_id: num(w[1]) },
         "allocate" => Input::Allocate { proc_id: num(w[1]), location: num(w[2]), bytes: num(w[3]), tag: num(w[4]) },
+        "allocate_batch" => Input::AllocateBatch { proc_id: num(w[1]), location: num(w[2]), sizes: list(w[3]), tag: num(w[4]) },
         // `put P TENSORS STORAGES`: the tensors `key:access:storage:offset:len` and the storages
         // the put names, each comma-separated, `-` for none.
         "put" => Input::Put {
@@ -158,6 +160,7 @@ fn answer(held: &mut Held, w: &[&str]) -> Option<Input> {
     match w[0] {
         "kill" => held.kill.remove(&num(w[1])).map(|k| if w[2] == "exited" { k.exited() } else { k.failed() }),
         "allocate" => held.allocate.remove(&num(w[1])).map(|a| if w[2] == "done" { a.done(num(w[3])) } else { a.failed() }),
+        "allocate_batch" => held.allocate_batch.remove(&num(w[1])).map(|a| if w[2] == "done" { a.done(list(w[3])) } else { a.failed() }),
         "move" => held.moves.remove(&num(w[1])).map(|m| if w[2] == "done" { m.done(num(w[3])) } else { m.failed() }),
         "derive" => held.derives.remove(&num(w[1])).map(|d| if w[2] == "done" { d.done(num(w[3])) } else { d.failed() }),
         "open" => held.open.remove(&session(w[1])).map(|o| o.refused()),
@@ -178,6 +181,7 @@ fn hold(held: &mut Held, outputs: Vec<Output>) {
         let fresh = match out {
             Output::Kill(k) => held.kill.insert(k.proc_id(), k).is_none(),
             Output::Allocate(a) => held.allocate.insert(a.storage(), a).is_none(),
+            Output::AllocateBatch(a) => held.allocate_batch.insert(a.storages()[0].0, a).is_none(),
             Output::Move(m) => held.moves.insert(m.target(), m).is_none(),
             Output::Derive(d) => held.derives.insert(d.storage(), d).is_none(),
             Output::Open(o) => held.open.insert(o.session(), o).is_none(),

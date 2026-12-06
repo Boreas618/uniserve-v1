@@ -22,6 +22,8 @@
 use std::collections::BTreeMap;
 
 use super::Copy;
+use crate::protocol::{EndBandwidth, LinkBandwidth, LinkEnd, Region, Rounds, Span as TransferSpan};
+use crate::records::Location;
 
 /// Cells below this share of the bound are rounding, not time.
 const EPSILON: f64 = 1e-9;
@@ -306,6 +308,206 @@ fn split(copy: Copy, bytes: u64) -> (Option<Copy>, Copy) {
     (Some(head), tail)
 }
 
+/// Schedules contiguous transfer [`TransferSpan`]s across local GPUs into permutation [`Rounds`]
+/// using the same Birkhoff-von Neumann decomposition as [`schedule`], so multi-GPU conversion
+/// waves do not contend at shared NVLink ingress/egress ports.
+pub fn schedule_spans(
+    spans: Vec<TransferSpan>,
+    links: &[LinkBandwidth],
+    ends: &[EndBandwidth],
+) -> (Vec<TransferSpan>, Rounds) {
+    let gpu_of = |region: &Region| match region {
+        Region::Tensor {
+            at: Some(Location::Device { gpu }),
+            ..
+        } => Some(*gpu),
+        _ => None,
+    };
+    let mut gpus: Vec<[u8; 16]> = Vec::new();
+    let mut index_of = |gpu: [u8; 16]| match gpus.iter().position(|known| *known == gpu) {
+        Some(pos) => pos,
+        None => {
+            gpus.push(gpu);
+            gpus.len() - 1
+        }
+    };
+
+    let mut pairs: BTreeMap<(usize, usize), Vec<TransferSpan>> = BTreeMap::new();
+    let mut others: Vec<TransferSpan> = Vec::new();
+    for span in spans {
+        match (gpu_of(&span.source), gpu_of(&span.destination)) {
+            (Some(src), Some(dst)) if src != dst => {
+                let pair = (index_of(src), index_of(dst));
+                pairs.entry(pair).or_default().push(span);
+            }
+            _ => others.push(span),
+        }
+    }
+    if pairs.len() < 2 {
+        let mut all: Vec<TransferSpan> = pairs.into_values().flatten().collect();
+        all.extend(others);
+        return (all, Rounds::default());
+    }
+
+    let rate = |source: usize, destination: usize| -> f64 {
+        let from = LinkEnd::Device { gpu: gpus[source] };
+        let into = LinkEnd::Device {
+            gpu: gpus[destination],
+        };
+        let link = links
+            .iter()
+            .filter(|measured| {
+                let src_match = match &measured.link.source {
+                    LinkEnd::Remote { gpu: Some(gpu), .. } => *gpu == gpus[source],
+                    end => *end == from,
+                };
+                src_match && measured.link.destination == into
+            })
+            .map(|measured| measured.bytes_per_second as f64)
+            .fold(0.0_f64, f64::max);
+        let egress = ends
+            .iter()
+            .find(|e| e.end == from && e.egress > 0)
+            .map_or(f64::INFINITY, |e| e.egress as f64);
+        let ingress = ends
+            .iter()
+            .find(|e| e.end == into && e.ingress > 0)
+            .map_or(f64::INFINITY, |e| e.ingress as f64);
+        let effective = link.min(egress).min(ingress);
+        if effective > 0.0 { effective } else { 1.0 }
+    };
+
+    let n = gpus.len();
+    let mut time = vec![vec![0.0; n]; n];
+    for (&(source, destination), held) in &pairs {
+        let bytes: u64 = held.iter().map(|span| span.bytes * span.rows).sum();
+        time[source][destination] = bytes as f64 / rate(source, destination);
+    }
+
+    let rounds = decompose(&time);
+    if rounds.len() < 2 {
+        let mut all: Vec<TransferSpan> = pairs.into_values().flatten().collect();
+        all.extend(others);
+        return (all, Rounds::default());
+    }
+
+    let mut by_round: Vec<Vec<TransferSpan>> = vec![Vec::new(); rounds.len()];
+    for (&(source, destination), held) in &pairs {
+        let mut left = time[source][destination];
+        let shares: Vec<f64> = rounds
+            .iter()
+            .map(|(matching, duration)| {
+                if matching[source] != destination {
+                    return 0.0;
+                }
+                let real = duration.min(left);
+                left -= real;
+                real
+            })
+            .collect();
+        for (round, part) in cut_spans(held, &shares).into_iter().enumerate() {
+            by_round[round].extend(part);
+        }
+    }
+    let durations: Vec<f64> = rounds.iter().map(|(_, duration)| *duration).collect();
+    for (round, part) in cut_spans(&others, &durations).into_iter().enumerate() {
+        by_round[round].extend(part);
+    }
+
+    let mut ordered = Vec::new();
+    let mut starts = Vec::new();
+    for part in by_round.into_iter().filter(|part| !part.is_empty()) {
+        if !ordered.is_empty() {
+            starts.push(ordered.len() as u32);
+        }
+        ordered.extend(part);
+    }
+    (ordered, Rounds(starts))
+}
+
+fn cut_spans(spans: &[TransferSpan], shares: &[f64]) -> Vec<Vec<TransferSpan>> {
+    let mut parts: Vec<Vec<TransferSpan>> = vec![Vec::new(); shares.len()];
+    let total_share: f64 = shares.iter().sum();
+    let total: u64 = spans.iter().map(|s| s.bytes * s.rows).sum();
+    if total == 0 || total_share <= 0.0 {
+        return parts;
+    }
+    let last = shares.iter().rposition(|share| *share > 0.0).unwrap_or(0);
+    let mut pending: std::collections::VecDeque<TransferSpan> = spans.iter().cloned().collect();
+    let mut taken = 0.0;
+    for (index, &share) in shares.iter().enumerate() {
+        if share <= 0.0 {
+            continue;
+        }
+        taken += share;
+        let mut room = if index == last {
+            u64::MAX
+        } else {
+            let through = (total as f64 * taken / total_share).round() as u64;
+            let placed: u64 = parts.iter().flatten().map(|s| s.bytes * s.rows).sum();
+            through.saturating_sub(placed)
+        };
+        while room > 0 {
+            let Some(span) = pending.pop_front() else {
+                break;
+            };
+            let span_bytes = span.bytes * span.rows;
+            if span_bytes <= room {
+                room -= span_bytes;
+                parts[index].push(span);
+                continue;
+            }
+            let (head, tail) = split_span(span, room);
+            if let Some(head) = head {
+                room -= head.bytes * head.rows;
+                parts[index].push(head);
+            }
+            pending.push_front(tail);
+            break;
+        }
+    }
+    parts
+}
+
+fn split_span(span: TransferSpan, bytes: u64) -> (Option<TransferSpan>, TransferSpan) {
+    if span.rows > 1 {
+        let rows = bytes / span.bytes;
+        if rows == 0 {
+            return (None, span);
+        }
+        let head = TransferSpan {
+            rows,
+            ..span.clone()
+        };
+        let tail = TransferSpan {
+            source_offset: span.source_offset + rows * span.source_pitch,
+            destination_offset: span.destination_offset + rows * span.destination_pitch,
+            rows: span.rows - rows,
+            ..span
+        };
+        return (Some(head), tail);
+    }
+    if bytes == 0 {
+        return (None, span);
+    }
+    let head = TransferSpan {
+        bytes,
+        source_pitch: bytes,
+        destination_pitch: bytes,
+        ..span.clone()
+    };
+    let tail_bytes = span.bytes - bytes;
+    let tail = TransferSpan {
+        source_offset: span.source_offset + bytes,
+        destination_offset: span.destination_offset + bytes,
+        bytes: tail_bytes,
+        source_pitch: tail_bytes,
+        destination_pitch: tail_bytes,
+        ..span
+    };
+    (Some(head), tail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +528,67 @@ mod tests {
             source_pitch: 16,
             target_pitch: 16,
         }
+    }
+
+    #[test]
+    fn schedule_spans_preserves_full_coverage_across_permutation_rounds() {
+        use crate::Key;
+        use crate::protocol::{Link, LinkBandwidth};
+
+        let gpu = |i: u8| [i + 1; 16];
+        let mut links = Vec::new();
+        for s in 0..4u8 {
+            for d in 0..4u8 {
+                links.push(LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: gpu(s) },
+                        destination: LinkEnd::Device { gpu: gpu(d) },
+                    },
+                    bytes_per_second: 100_000_000_000,
+                });
+            }
+        }
+        // TP4 -> TP2 wave: GPU 0 receives from GPU 0 + GPU 1; GPU 1 receives from GPU 2 + GPU 3.
+        let dst0 = Key([0x10; 32]);
+        let dst1 = Key([0x11; 32]);
+        let span =
+            |src_gpu: u8, dst_gpu: u8, dst_key: Key, dst_off: u64, bytes: u64| TransferSpan {
+                source: Region::Tensor {
+                    key: Key([src_gpu; 32]),
+                    at: Some(Location::Device { gpu: gpu(src_gpu) }),
+                },
+                source_offset: 0,
+                destination: Region::Tensor {
+                    key: dst_key,
+                    at: Some(Location::Device { gpu: gpu(dst_gpu) }),
+                },
+                destination_offset: dst_off,
+                bytes,
+                rows: 1,
+                source_pitch: bytes,
+                destination_pitch: bytes,
+            };
+        let input = vec![
+            span(0, 0, dst0, 0, 1024),
+            span(1, 0, dst0, 1024, 1024),
+            span(2, 1, dst1, 0, 1024),
+            span(3, 1, dst1, 1024, 1024),
+        ];
+        let (ordered, rounds) = schedule_spans(input, &links, &[]);
+        // GPU 1 has two inter-GPU senders (GPU 2 and GPU 3) -> 2 permutation rounds.
+        assert_eq!(rounds.0.len(), 1, "expected 2 rounds, got {:?}", rounds.0);
+        let total_dst0: u64 = ordered
+            .iter()
+            .filter(|s| matches!(s.destination, Region::Tensor { key, .. } if key == dst0))
+            .map(|s| s.bytes)
+            .sum();
+        let total_dst1: u64 = ordered
+            .iter()
+            .filter(|s| matches!(s.destination, Region::Tensor { key, .. } if key == dst1))
+            .map(|s| s.bytes)
+            .sum();
+        assert_eq!(total_dst0, 2048);
+        assert_eq!(total_dst1, 2048);
     }
 
     /// The bytes each round moves between each pair, by round.

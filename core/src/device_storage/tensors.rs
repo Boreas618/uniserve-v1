@@ -14,9 +14,12 @@ use super::retention::*;
 use super::spec::*;
 use super::types::*;
 
+mod batch;
 mod puts;
 
 // The part's free items are proofs and specifications, which are erased outside Verus.
+#[cfg(verus_keep_ghost)]
+pub(crate) use batch::*;
 #[cfg(verus_keep_ghost)]
 pub(crate) use puts::*;
 
@@ -620,9 +623,11 @@ pub(crate) proof fn lemma_effects_allocate(pre: DeviceStorageSpec, post: DeviceS
     assert(out[0] == Output::Allocate(a));
     assert forall|t: StorageId| created_for(pre, post, t, false) implies exists|i: int| 0 <= i < out.len() && match #[trigger] out[i] {
         Output::Allocate(x) => x.storage == t,
+        Output::AllocateBatch(ab) => batch_contains_storage(ab.storages@, t),
         _ => false,
     } by {
         assert(t == a.storage);
+        assert(out[0] == Output::Allocate(a));
     };
     assert forall|t: StorageId| !created_for(pre, post, t, true) && !freed(pre, post, t) by {};
     assert forall|p: ProcId| !newly_killing(pre, post, p) by {};

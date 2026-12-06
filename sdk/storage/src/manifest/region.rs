@@ -63,6 +63,19 @@ impl Span {
     /// The indices both spans hold: again a progression, of the least
     /// common multiple of their steps.
     pub fn intersect(&self, other: &Self) -> Option<Self> {
+        if self.count == 0 || other.count == 0 {
+            return None;
+        }
+        // Contiguous spans (`step == 1`) are the common case in tensor slicing; avoid CRT/GCD.
+        if self.step == 1 && other.step == 1 {
+            let low = self.start.max(other.start);
+            let high = (self.start + self.count - 1).min(other.start + other.count - 1);
+            return (low <= high).then(|| Self {
+                start: low,
+                count: high - low + 1,
+                step: 1,
+            });
+        }
         let (Some(last), Some(other_last)) = (self.last(), other.last()) else {
             return None;
         };
@@ -90,9 +103,16 @@ impl Span {
 
     /// Whether every index of `self` lies in `other`.
     pub fn within(&self, other: &Self) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if self.step == 1 && other.step == 1 {
+            return other.count > 0
+                && self.start >= other.start
+                && self.start + self.count <= other.start + other.count;
+        }
         self.intersect(other)
             .is_some_and(|shared| shared.count == self.count)
-            || self.is_empty()
     }
 }
 
@@ -156,6 +176,15 @@ fn inverse(a: i128, m: i128) -> Option<i128> {
 pub fn atoms(target: &Span, spans: &[Span]) -> Vec<Span> {
     if target.is_empty() {
         return Vec::new();
+    }
+    // Common case along unsplit dimensions (e.g. expert index or hidden dim): every overlapping
+    // span covers the entire target, so the coarsest partition is the target itself.
+    if target.step == 1
+        && spans
+            .iter()
+            .all(|span| span.step == 1 && (target.within(span) || span.intersect(target).is_none()))
+    {
+        return vec![*target];
     }
     let relevant: Vec<Span> = spans
         .iter()

@@ -104,6 +104,9 @@ use crate::memory::room::RoomAsk;
 pub(crate) use crate::memory::storage_key;
 use service::lock;
 
+/// One granted storage in a batch allocation: `(storage_id, record, descriptor)`.
+pub(crate) type BatchEntry = (u64, StorageRecord, OwnedFd);
+
 /// A rank's read-only mapping of one retained weight.
 ///
 /// The mapping is the weight's own, also when its allocation is shared with other weights, so
@@ -356,6 +359,19 @@ impl WeightStore {
         tensors: Vec<(Location, TensorRecord)>,
         (spans, rounds): (Vec<storage::protocol::Span>, storage::protocol::Rounds),
     ) -> Result<u64> {
+        self.try_derive_within_room(what, tensors, (spans, rounds))?
+            .map_err(Error::Unsupported)
+    }
+
+    /// Like [`Self::derive_within_room`], returning `Ok(Err(reason))` when the GPU's quota still
+    /// refuses after asking [`RoomAsk`] (if any), so bounded-staging callers can halve their wave
+    /// budget without losing typed quota-refusal distinction.
+    pub(crate) fn try_derive_within_room(
+        &self,
+        what: &str,
+        tensors: Vec<(Location, TensorRecord)>,
+        (spans, rounds): (Vec<storage::protocol::Span>, storage::protocol::Rounds),
+    ) -> Result<std::result::Result<u64, String>> {
         let mut taken: BTreeMap<[u8; 16], u64> = BTreeMap::new();
         for (location, tensor) in &tensors {
             if let Location::Device { gpu } = location {
@@ -366,87 +382,77 @@ impl WeightStore {
         let derive = |client: &mut storage::Client| {
             client.derive(tensors.clone(), spans.clone(), rounds.clone())
         };
-        let Some(room) = &self.room else {
-            return self.client.call(what, derive);
-        };
         let refused = match self.client.call_within_quota(what, derive)? {
-            Ok(derived) => return Ok(derived),
+            Ok(derived) => return Ok(Ok(derived)),
             Err(refused) => refused,
+        };
+        let Some(room) = &self.room else {
+            return Ok(Err(format!(
+                "{what}: the GPUs' quotas refused {bytes} bytes ({refused})"
+            )));
         };
 
         let exact: Vec<([u8; 16], u64)> = taken.into_iter().collect();
-        room.ask(&exact).map_err(|reason| {
-            Error::Unsupported(format!(
+        if let Err(reason) = room.ask(&exact) {
+            return Ok(Err(format!(
                 "{what}: the GPUs' quotas refused {bytes} bytes ({refused}), and no room was made \
                  for them: {reason}"
-            ))
-        })?;
-        self.client
-            .call_within_quota(what, derive)?
-            .map_err(|refused| {
-                Error::Unsupported(format!(
-                    "{what}: the GPUs' quotas refused {bytes} bytes again once room was made for \
-                     them: {refused}"
-                ))
-            })
+            )));
+        }
+        match self.client.call_within_quota(what, derive)? {
+            Ok(derived) => Ok(Ok(derived)),
+            Err(refused) => Ok(Err(format!(
+                "{what}: the GPUs' quotas refused {bytes} bytes again once room was made for \
+                 them: {refused}"
+            ))),
+        }
+    }
+
+    /// Submits `spans` as one background transfer task writing into already-published exclusive
+    /// tensors and waits synchronously until the Transfer Server reports `TaskStatus::Complete`.
+    pub(crate) fn copy_spans(
+        &self,
+        what: &str,
+        spans: Vec<storage::protocol::Span>,
+    ) -> Result<u64> {
+        self.client.call(what, |client| {
+            let task = client.copy(spans, storage::protocol::Priority::Background, 0)?;
+            match client.wait_task(task, None, None)? {
+                storage::client::Wait::Done((bytes, status)) => match status {
+                    storage::protocol::TaskStatus::Complete => Ok(bytes),
+                    storage::protocol::TaskStatus::Cancelled => Err(storage::Error::Server {
+                        kind: storage::protocol::ErrorKind::Invalid,
+                        message: format!("transfer task {task} was cancelled"),
+                    }),
+                    storage::protocol::TaskStatus::Failed { failure, message } => {
+                        Err(storage::Error::Server {
+                            kind: storage::protocol::ErrorKind::Unavailable,
+                            message: format!(
+                                "transfer task {task} failed ({failure:?}): {message}"
+                            ),
+                        })
+                    }
+                    storage::protocol::TaskStatus::Lost { message } => {
+                        Err(storage::Error::Server {
+                            kind: storage::protocol::ErrorKind::Unavailable,
+                            message: format!("transfer task {task} lost: {message}"),
+                        })
+                    }
+                },
+                storage::client::Wait::Interrupted | storage::client::Wait::TimedOut => {
+                    Err(storage::Error::Server {
+                        kind: storage::protocol::ErrorKind::Unavailable,
+                        message: format!("waiting for transfer task {task} was interrupted"),
+                    })
+                }
+            }
+        })
     }
 
     /// The device bytes the GPU's quota counts for a storage of `length` bytes of its own: its
     /// length rounded up to the granularity the server creates storage in.
     pub(crate) fn storage_bytes(&self, length: u64) -> u64 {
         crate::memory::division::allocation_bytes(length, self.granularity as u64)
-    }
-
-    /// Runs `work` over a writable lease of `bytes` of device storage the Storage Server creates
-    /// on the store's GPU for the call alone, doing `what`, and on the store's stream; the
-    /// storage is freed once the stream passed what `work` issued. The GPU's quota counts the
-    /// storage while it exists, so no device memory a load uses lies outside it; the storage is
-    /// not counted against the load's planned weights.
-    ///
-    /// # Errors
-    ///
-    /// As the allocation ([`Self::allocate`]), the mapping, `work` or freeing the storage fail.
-    pub(crate) fn with_scratch<T>(
-        &self,
-        what: &str,
-        bytes: u64,
-        work: impl FnOnce(&platform::Lease, &Stream) -> Result<T>,
-    ) -> Result<T> {
-        let (storage, record, descriptor) =
-            self.allocate_storage(what, self.storage_bytes(bytes.max(1)), false)?;
-        let mapped = Storage::map_device(
-            &descriptor,
-            record.bytes as usize,
-            self.device,
-            &[],
-            Protection::ReadWrite,
-        )?;
-        let worked = mapped
-            .lease()
-            .slice(0, bytes.max(1))
-            .map_err(Error::from)
-            .and_then(|lease| work(&lease, &self.stream));
-        let passed = self.stream.synchronize();
-        // Once the stream passed every access, the mapping goes at once rather than through the
-        // reclaimer, so the storage has left the GPU when the server's free returns and the
-        // next allocation finds it free. A stream that failed leaves the mapping to the reclaimer.
-        let unmapped = match &passed {
-            Ok(()) => mapped.release_mapping(),
-            Err(_) => {
-                drop(mapped);
-                Ok(())
-            }
-        };
-        // A put that names the storage and places no tensor in it frees it
-        // (`storage::protocol::Request::Put`).
-        let freed = self.client.call("freeing a scratch storage", |client| {
-            client.put(vec![storage], Vec::new())
-        });
-        let worked = worked?;
-        passed?;
-        unmapped?;
-        freed?;
-        Ok(worked)
     }
 
     /// Runs `read` over the lease of the record `key` the Storage Server retains on the store's
@@ -483,30 +489,6 @@ impl WeightStore {
         self.client
             .end_retention(&BTreeSet::from([key]), "releasing a record read once")?;
         read.map(Some)
-    }
-
-    /// Publishes the weight `key` of `length` bytes in an allocation of its own, its bytes
-    /// written on the device by `write` (the allocation's writable lease and the store's stream),
-    /// read-only and retained by this rank's epoch, without mapping it: the load maps it as any
-    /// weight its GPU retains. `write` observes the completion of what it issued before it returns
-    /// ([`Self::publish_own`] synchronizes the stream again before the put).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::publish_own`].
-    pub(crate) fn publish_device(
-        &self,
-        key: &WeightKey,
-        length: u64,
-        write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
-    ) -> Result<()> {
-        let record = self.key(key);
-        if lock(&self.state).mapped.contains_key(&record) {
-            return Ok(());
-        }
-        let length = usize::try_from(length)
-            .map_err(|_| Error::Invalid(format!("the weight {key} exceeds the address space")))?;
-        self.publish_own(record, length, write).map(drop)
     }
 
     /// Has the Storage Server create device storage of at least `bytes` on the store's GPU, the
@@ -590,6 +572,114 @@ impl WeightStore {
     /// The device this store's weights are mapped on.
     pub(crate) fn device(&self) -> DeviceId {
         self.device
+    }
+
+    /// The VMM allocation granularity of this store's device, in bytes.
+    pub(crate) fn granularity(&self) -> u64 {
+        self.granularity as u64
+    }
+
+    /// The dedicated CUDA stream this store uses for weight copies and layout conversions.
+    pub(crate) fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    /// Atomically allocates `sizes` device storages on this store's GPU in one request
+    /// (`Request::AllocateBatch`), triggering at most one reclaim (or [`RoomAsk`] round) for the
+    /// combined size.
+    pub(crate) fn allocate_batch(&self, what: &str, sizes: &[u64]) -> Result<Vec<BatchEntry>> {
+        self.try_allocate_batch(what, sizes)?
+            .map_err(Error::Unsupported)
+    }
+
+    /// Like [`Self::allocate_batch`], returning `Ok(Err(reason))` when the GPU's quota still
+    /// refuses after asking [`RoomAsk`] (if any), so callers with optional staging can halve or
+    /// drop the staging entry cleanly.
+    pub(crate) fn try_allocate_batch(
+        &self,
+        what: &str,
+        sizes: &[u64],
+    ) -> Result<std::result::Result<Vec<BatchEntry>, String>> {
+        let total: u64 = sizes.iter().copied().fold(0_u64, u64::saturating_add);
+        let location = Location::Device { gpu: self.gpu };
+        let allocate =
+            |client: &mut storage::Client| client.allocate_batch(location, sizes.to_vec());
+        let consume = || {
+            let _ =
+                self.planned_remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+                        Some(rem.saturating_sub(total))
+                    });
+        };
+        let refused = match self.client.call_within_quota(what, allocate)? {
+            Ok(granted) => {
+                consume();
+                return Ok(Ok(granted));
+            }
+            Err(refused) => refused,
+        };
+        let Some(room) = &self.room else {
+            return Ok(Err(format!(
+                "{what}: the GPU's quota refused {total} bytes ({refused})"
+            )));
+        };
+        let ask = total.max(self.planned_remaining.load(Ordering::Relaxed));
+        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
+            if ask > total {
+                if let Err(exact_reason) = room.ask(&[(self.gpu, total)]) {
+                    return Ok(Err(format!(
+                        "{what}: the GPU's quota refused {total} bytes ({refused}), and no room \
+                         was made for them: {exact_reason}"
+                    )));
+                }
+            } else {
+                return Ok(Err(format!(
+                    "{what}: the GPU's quota refused {total} bytes ({refused}), and no room was \
+                     made for them: {reason}"
+                )));
+            }
+        }
+        match self.client.call_within_quota(what, allocate)? {
+            Ok(granted) => {
+                consume();
+                Ok(Ok(granted))
+            }
+            Err(refused) => Ok(Err(format!(
+                "{what}: the GPU's quota refused {total} bytes again once room was made for \
+                 them: {refused}"
+            ))),
+        }
+    }
+
+    /// Maps an allocated device descriptor writable on this store's GPU.
+    pub(crate) fn map_writable(&self, descriptor: &OwnedFd, bytes: usize) -> Result<Arc<Storage>> {
+        Storage::map_device(descriptor, bytes, self.device, &[], Protection::ReadWrite)
+    }
+
+    /// Publishes `tensors` placed inside `storages` (read-only, retained by this rank's epoch)
+    /// without mapping them immediately: `Model::open` maps each weight as it loads.
+    pub(crate) fn publish_batch(
+        &self,
+        what: &str,
+        storages: Vec<u64>,
+        tensors: Vec<TensorRecord>,
+    ) -> Result<()> {
+        let keys: Vec<Key> = tensors.iter().map(|tensor| tensor.key).collect();
+        self.client
+            .call(what, |client| client.put(storages, tensors))?;
+        self.client.record_retained(keys);
+        Ok(())
+    }
+
+    /// Frees unpublished storages allocated by this rank via an empty `Request::Put`.
+    pub(crate) fn free_storages(&self, storages: Vec<u64>) -> Result<()> {
+        if storages.is_empty() {
+            return Ok(());
+        }
+        self.client
+            .call("freeing unpublished weight storages", |client| {
+                client.put(storages, Vec::new())
+            })
     }
 
     /// Total bytes held in process-owned writable tables (including `load/dummy` weights).

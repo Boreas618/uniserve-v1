@@ -99,6 +99,8 @@ THEOREM StepPriority ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -121,6 +123,8 @@ THEOREM StepPriority ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -158,8 +162,10 @@ THEOREM StepPriority ==
                \/ ("fail" \in Env /\ ShootFail(p))
                \/ ("prune" \in Env /\ Prune({p}, {}))
                \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+               \/ ("batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]))
       <3>1. UNCHANGED task
-        BY <2>3 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate
+        BY <2>3 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, AllocateBatch
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE (\E K \in SUBSET Ids :
@@ -183,11 +189,15 @@ THEOREM StepPriority ==
         BY <1>1, <3>1
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5
-  <1>5. CASE \E s \in Storages :
-               \/ "unallocate" \in Env /\ Unallocate(s)
-               \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+  <1>5. CASE (\E s \in Storages :
+                  \/ "unallocate" \in Env /\ Unallocate(s)
+                  \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b))
+             \/ ("batch" \in Env /\ \E s1, s2 \in Storages :
+                  s1 < s2 /\
+                  ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                    \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) ))
     <2>1. UNCHANGED task
-      BY <1>5 DEF Unallocate, Allocated
+      BY <1>5 DEF Unallocate, Allocated, UnallocateBatch, AllocatedBatch
     <2> QED
       BY <1>1, <2>1
   <1>6. CASE (\E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)) \/ (\E k \in Sessions : SessionEnd(k))
@@ -374,6 +384,8 @@ THEOREM StepRetired ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -396,6 +408,8 @@ THEOREM StepRetired ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -418,8 +432,10 @@ THEOREM StepRetired ==
                \/ ("fail" \in Env /\ ShootFail(p))
                \/ ("prune" \in Env /\ Prune({p}, {}))
                \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+               \/ ("batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]))
       <3>1. UNCHANGED dep
-        BY <2>2 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate
+        BY <2>2 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, AllocateBatch
       <3> QED
         BY <1>1, <3>1
     <2>3. CASE (\E K \in SUBSET Ids :
@@ -451,10 +467,14 @@ THEOREM StepRetired ==
   <1>5. CASE \/ \E s \in Storages :
                   \/ "unallocate" \in Env /\ Unallocate(s)
                   \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+             \/ "batch" \in Env /\ \E s1, s2 \in Storages :
+                  s1 < s2 /\
+                  ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                    \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
              \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
              \/ \E k \in Sessions : SessionEnd(k)
     <2>1. UNCHANGED dep
-      BY <1>5 DEF Unallocate, Allocated, Relocate, SessionEnd
+      BY <1>5 DEF Unallocate, Allocated, UnallocateBatch, AllocatedBatch, Relocate, SessionEnd
     <2> QED
       BY <1>1, <2>1
   <1>6. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
@@ -575,6 +595,8 @@ THEOREM StepSessionScoped ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -597,6 +619,8 @@ THEOREM StepSessionScoped ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -619,8 +643,10 @@ THEOREM StepSessionScoped ==
                \/ ("fail" \in Env /\ ShootFail(p))
                \/ ("prune" \in Env /\ Prune({p}, {}))
                \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+               \/ ("batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]))
       <3>1. UNCHANGED sess
-        BY <2>2 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate
+        BY <2>2 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, AllocateBatch
       <3> QED
         BY <1>1, <3>1
     <2>3. CASE (\E K \in SUBSET Ids :
@@ -652,9 +678,13 @@ THEOREM StepSessionScoped ==
   <1>5. CASE \/ \E s \in Storages :
                   \/ "unallocate" \in Env /\ Unallocate(s)
                   \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+             \/ "batch" \in Env /\ \E s1, s2 \in Storages :
+                  s1 < s2 /\
+                  ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                    \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
              \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
     <2>1. UNCHANGED sess
-      BY <1>5 DEF Unallocate, Allocated, Relocate
+      BY <1>5 DEF Unallocate, Allocated, UnallocateBatch, AllocatedBatch, Relocate
     <2> QED
       BY <1>1, <2>1
   <1>6. CASE \E k \in Sessions : SessionEnd(k)
@@ -818,6 +848,8 @@ LEMMA ScopedProcNoGrant ==
          \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
          \/ ShootFail(p) \/ Prune({p}, {})
          \/ \E l \in Locs, b \in Sizes : Allocate(p, FreeStorage, l, b)
+         \/ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+               s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
          \/ \E K \in SUBSET Ids : GetWait(p, K)
          \/ \E I \in SUBSET Ids : PromoteWait(p, I)
          \/ \E k \in Keys : ReleaseWrite(p, {k})
@@ -845,7 +877,7 @@ LEMMA ScopedProcNoGrant ==
       BY <2>0, <2>2 DEF ReleaseWrite, Exists, NoTensor, TenRec
     <2>3. CASE ~ShootDone(p) /\ ~Fenced(p) /\ ~(\E k \in Keys : ReleaseWrite(p, {k}))
       <3>1. UNCHANGED ten
-        BY <2>3 DEF Launch, Connect, Die, Disconnect, Kill, ShootFail, Prune, Allocate, GetWait,
+        BY <2>3 DEF Launch, Connect, Die, Disconnect, Kill, ShootFail, Prune, Allocate, AllocateBatch, GetWait,
                     PromoteWait, Cancel
       <3> QED
         BY <3>1
@@ -858,7 +890,7 @@ LEMMA ScopedProcNoGrant ==
       BY <1>0, <2>1 DEF Disconnect, TypeInv, ResType
     <2>2. CASE ~Disconnect(p)
       <3>1. UNCHANGED res
-        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, GetWait,
+        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, AllocateBatch, GetWait,
                     PromoteWait, ReleaseWrite, Cancel
       <3> QED
         BY <1>0, <3>1 DEF TypeInv, ResType
@@ -874,7 +906,7 @@ LEMMA ScopedProcNoGrant ==
         BY <1>0, <2>1, <3>1 DEF Disconnect, Cancel, TypeInv, TaskType, TaskRec
     <2>2. CASE ~Disconnect(p) /\ ~(\E u \in Tasks : Cancel(p, u))
       <3>1. UNCHANGED task
-        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, GetWait,
+        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, AllocateBatch, GetWait,
                     PromoteWait, ReleaseWrite
       <3> QED
         BY <3>1
@@ -950,9 +982,13 @@ THEOREM StepScoped ==
   <1>4. CASE \/ \E s \in Storages :
                   \/ "unallocate" \in Env /\ Unallocate(s)
                   \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+             \/ "batch" \in Env /\ \E s1, s2 \in Storages :
+                  s1 < s2 /\
+                  ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                    \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
              \/ \E k \in Sessions : SessionEnd(k)
     <2>1. UNCHANGED <<ten, res, task>>
-      BY <1>4 DEF Unallocate, Allocated, SessionEnd
+      BY <1>4 DEF Unallocate, Allocated, UnallocateBatch, AllocatedBatch, SessionEnd
     <2>2. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
       BY <1>0, <2>1 DEF TypeInv, ResType
     <2> QED
@@ -1070,6 +1106,8 @@ THEOREM StepScoped ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -1092,6 +1130,8 @@ THEOREM StepScoped ==
                \/ "fail" \in Env /\ ShootFail(p)
                \/ "prune" \in Env /\ Prune({p}, {})
                \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
@@ -1115,6 +1155,8 @@ THEOREM StepScoped ==
                \/ ("fail" \in Env /\ ShootFail(p))
                \/ ("prune" \in Env /\ Prune({p}, {}))
                \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+               \/ ("batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]))
                \/ (\E K \in SUBSET Ids : GetWait(p, K))
                \/ (\E I \in SUBSET Ids : I # {} /\ PromoteWait(p, I))
                \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
@@ -1596,4 +1638,225 @@ THEOREM SafeDeriveComplete == Spec => DeriveComplete
     BY StepDeriveComplete
   <1> QED
     BY <1>1, Invariant, PTL DEF Spec, DeriveComplete
+
+-----------------------------------------------------------------------------
+(* S11 BatchAtomicity: only Allocated and AllocatedBatch transition an      *)
+(* allocating storage to allocated, and under Design neither drops any      *)
+(* other allocating storage.                                                *)
+THEOREM StepBatchAtomicity ==
+  ASSUME IndInv, [Next]_vars
+  PROVE  [BatchAtomicityStep]_vars
+  <1>0. TypeInv
+    BY DEF IndInv, CoreInv
+  (* Any step that never turns an allocating worker storage into allocated  *)
+  (* satisfies BatchAtomicityStep vacuously.                                *)
+  <1>1. (\A s \in Storages : (sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs)
+                             => ~(sto'[s].on /\ sto'[s].st = "allocated"))
+        => BatchAtomicityStep
+    BY DEF BatchAtomicityStep
+  <1>2. CASE UNCHANGED vars
+    BY <1>2
+  <1>3. CASE \E h \in Heads :
+               \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R)
+               \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+               \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+    <2>1. PICK h \in Heads :
+               \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R)
+               \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+               \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+      BY <1>3
+    <2>2. CASE HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ (\E E \in SUBSET Epochs : E # {} /\ Publish(h, E))
+               \/ (\E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c))
+               \/ (\E k \in Sessions : CloseSession(h, k))
+      <3>1. UNCHANGED sto
+        BY <2>2 DEF HeadConnect, HeadDisconnect, ClaimWait, Publish, OpenSession, CloseSession
+      <3> QED
+        BY <1>1, <3>1
+    <2>3. CASE (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R))
+               \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
+               \/ (\E E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {}))
+      <3>1. \A s \in Storages : (sto[s].on /\ sto[s].st = "allocating") => sto'[s] = sto[s]
+        BY <2>3 DEF Claim, Unclaim, KeepWeights, Settle
+      <3> QED
+        BY <1>1, <3>1
+    <2>4. CASE \E src \in Storages, l \in Locs :
+                 (\E s \in Storages : ~sto[s].on)
+                 /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+      <3>1. \A s \in Storages : sto[s].on => sto'[s] = sto[s]
+        BY <2>4 DEF MoveBegin
+      <3> QED
+        BY <1>1, <3>1
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4
+  <1>4. CASE \E p \in Procs :
+               \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+               \/ \E K \in SUBSET Ids :
+                     \/ Retain(p, K) \/ GetWait(p, K)
+                     \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
+               \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
+               \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>})
+               \/ \E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
+    <2>1. PICK p \in Procs :
+               \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ "batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+               \/ \E K \in SUBSET Ids :
+                     \/ Retain(p, K) \/ GetWait(p, K)
+                     \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
+               \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
+               \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>})
+               \/ \E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
+      BY <1>4
+    <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
+               \/ Connect(p) \/ Die(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ ("fail" \in Env /\ ShootFail(p)) \/ ("prune" \in Env /\ Prune({p}, {}))
+               \/ (\E K \in SUBSET Ids : GetWait(p, K) \/ (\E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)))
+               \/ (\E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I)))
+               \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
+               \/ (\E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} : Reserve(p, g, lim, {<<i, b>>}))
+               \/ (\E t \in Tasks : Cancel(p, t) \/ (\E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)))
+      <3>1. UNCHANGED sto
+        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune,
+                    GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit
+      <3> QED
+        BY <1>1, <3>1
+    <2>3. CASE Disconnect(p) \/ (\E K \in SUBSET Ids : Retain(p, K))
+      <3>1. \A s \in Storages : (sto[s].on /\ sto[s].st = "allocating") => sto'[s] = sto[s]
+        BY <2>3 DEF Disconnect, Retain, Settle
+      <3> QED
+        BY <1>1, <3>1
+    <2>4. CASE (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+               \/ ("batch" \in Env /\ \E l \in Locs, s1, s2 \in Storages, b1, b2 \in Sizes :
+                     s1 < s2 /\ AllocateBatch(p, l, [s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]))
+               \/ (\E t \in Tasks : "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                     (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio))
+      <3>1. \A s \in Storages : sto[s].on => sto'[s] = sto[s]
+        BY <1>0, <2>4, DesignOff DEF Allocate, AllocateBatch, Derive, TypeInv, StoType
+      <3> QED
+        BY <1>1, <3>1
+    <2>5. CASE (\E s \in Storages, C \in SUBSET Keys :
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s}))
+               \/ (UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {}))
+      <3>1. \A s \in Storages : (sto[s].on /\ sto[s].st = "allocating") => sto'[s] = sto[s]
+        BY <2>5, DesignOff DEF Put
+      <3> QED
+        BY <1>1, <3>1
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5
+  <1>5. CASE \E s \in Storages :
+               \/ "unallocate" \in Env /\ Unallocate(s)
+               \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+    <2>1. PICK s0 \in Storages :
+               \/ "unallocate" \in Env /\ Unallocate(s0)
+               \/ \E b \in Sizes : b >= sto[s0].size /\ Allocated(s0, b)
+      BY <1>5
+    <2>2. CASE Unallocate(s0)
+      <3>1. \A s \in Storages : (sto[s].on /\ sto[s].st = "allocating") => ~(sto'[s].on /\ sto'[s].st = "allocated")
+        BY <1>0, <2>2 DEF Unallocate, NoStorage, TypeInv, StoType
+      <3> QED
+        BY <1>1, <3>1
+    <2>3. CASE \E b \in Sizes : b >= sto[s0].size /\ Allocated(s0, b)
+      <3>1. \A s \in Storages : sto[s].on => sto'[s].on
+        BY <1>0, <2>3 DEF Allocated, TypeInv, StoType, StoRec
+      <3> QED
+        BY <3>1 DEF BatchAtomicityStep
+    <2> QED
+      BY <2>1, <2>2, <2>3
+  <1>6. CASE "batch" \in Env /\ \E s1, s2 \in Storages :
+               s1 < s2 /\
+               ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+                 \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+    <2>1. PICK s1 \in Storages, s2 \in Storages :
+            s1 < s2 /\
+            ( \/ "unallocate" \in Env /\ UnallocateBatch({s1, s2})
+              \/ \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2]) )
+      BY <1>6
+    <2>2. CASE UnallocateBatch({s1, s2})
+      <3>1. \A s \in Storages : (sto[s].on /\ sto[s].st = "allocating") => ~(sto'[s].on /\ sto'[s].st = "allocated")
+        BY <1>0, <2>2 DEF UnallocateBatch, NoStorage, TypeInv, StoType
+      <3> QED
+        BY <1>1, <3>1
+    <2>3. CASE \E b1, b2 \in Sizes : AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+      <3>1. PICK b1 \in Sizes, b2 \in Sizes :
+              AllocatedBatch([s \in {s1, s2} |-> IF s = s1 THEN b1 ELSE b2])
+        BY <2>3
+      <3>2. \A s \in Storages : sto[s].on => sto'[s].on
+        BY <1>0, <3>1, DesignOff DEF AllocatedBatch, TypeInv, StoType, StoRec
+      <3> QED
+        BY <3>2 DEF BatchAtomicityStep
+    <2> QED
+      BY <2>1, <2>2, <2>3
+  <1>7. CASE (\E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b))
+             \/ (\E t \in Tasks, b \in Sizes : DeriveEnd(t, b))
+    <2>1. \A s \in Storages : (sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs)
+                              => ~(sto'[s].on /\ sto'[s].st = "allocated")
+      BY <1>0, <1>7 DEF Relocate, Movable, DeriveEnd, NoStorage, TypeInv, StoType, StoRec
+    <2> QED
+      BY <1>1, <2>1
+  <1>8. CASE (\E k \in Sessions : SessionEnd(k))
+             \/ TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
+             \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
+             \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
+             \/ (\E g \in Gpus, b \in DeviceRooms : Calibrate(g, b))
+             \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
+    <2>1. UNCHANGED sto
+      BY <1>8 DEF SessionEnd, TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
+                  StartChunk, EndChunk, TsReport, Expire, Calibrate, BeginRestart, Agree, GiveUp, Handover, carried
+    <2> QED
+      BY <1>1, <2>1
+  <1> QED
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
+
+THEOREM SafeBatchAtomicity == Spec => BatchAtomicity
+  <1>1. IndInv /\ [Next]_vars => [BatchAtomicityStep]_vars
+    BY StepBatchAtomicity
+  <1> QED
+    BY <1>1, Invariant, PTL DEF Spec, BatchAtomicity
 =============================================================================

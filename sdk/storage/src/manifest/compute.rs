@@ -68,7 +68,84 @@ type Candidates = Vec<(FieldRef, Form)>;
 
 /// A receiver's canonical destination group (or its affine destinations)
 /// gathers each encoded source group once before copying its regions.
-type Gather = (u32, Option<String>, u32, String);
+type Gather<'r> = (u32, Option<&'r str>, u32, &'r str);
+
+/// Link loads of one copy or gather, avoiding heap allocation for the common single-link case.
+#[derive(Clone, Default)]
+enum Traffic {
+    #[default]
+    Empty,
+    One(Pair, Load),
+    Many(BTreeMap<Pair, Load>),
+}
+
+impl Traffic {
+    fn add(&mut self, pair: Pair, load: Load) {
+        match self {
+            Self::Empty => *self = Self::One(pair, load),
+            Self::One(existing, existing_load) if *existing == pair => existing_load.add(load),
+            Self::One(..) => {
+                let Self::One(existing, existing_load) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                let mut map = BTreeMap::new();
+                map.insert(existing, existing_load);
+                map.entry(pair).or_default().add(load);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => map.entry(pair).or_default().add(load),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    fn single_pair(&self) -> Option<&Pair> {
+        match self {
+            Self::One(pair, _) => Some(pair),
+            Self::Many(map) if map.len() == 1 => map.keys().next(),
+            _ => None,
+        }
+    }
+
+    fn all_stated(&self, links: &HashMap<Pair, f64>) -> bool {
+        let stated = |pair: &Pair| links.get(pair).is_some_and(|rate| *rate > 0.0);
+        match self {
+            Self::Empty => true,
+            Self::One(pair, _) => stated(pair),
+            Self::Many(map) => map.keys().all(stated),
+        }
+    }
+
+    fn add_into(&self, target: &mut BTreeMap<Pair, Load>) {
+        match self {
+            Self::Empty => {}
+            Self::One(pair, load) => target.entry(pair.clone()).or_default().add(*load),
+            Self::Many(map) => {
+                for (pair, load) in map {
+                    target.entry(pair.clone()).or_default().add(*load);
+                }
+            }
+        }
+    }
+
+    fn into_add(self, target: &mut BTreeMap<Pair, Load>) {
+        match self {
+            Self::Empty => {}
+            Self::One(pair, load) => target.entry(pair).or_default().add(load),
+            Self::Many(map) => {
+                for (pair, load) in map {
+                    target.entry(pair).or_default().add(load);
+                }
+            }
+        }
+    }
+}
 
 /// How a field is read or written: as stored, or in canonical form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -783,38 +860,46 @@ impl Context<'_> {
 
 pub(super) fn compute(request: &Request) -> Result<Manifest> {
     let started = Instant::now();
-    let context = Context::new(request)?;
-    // Target ranks already running on their GPUs keep them; otherwise the
-    // manifest assigns every rank a GPU.
-    let fixed: Option<Vec<usize>> = request
-        .target
-        .ranks
-        .iter()
-        .map(|rank| {
-            rank.gpu
-                .and_then(|gpu| request.gpus.iter().position(|candidate| *candidate == gpu))
-        })
-        .collect();
-    let assignment = match fixed {
-        Some(assignment) => assignment,
-        None if request.target.ranks.iter().any(|rank| rank.gpu.is_some()) => {
-            return Err(Error::Manifest(
-                "target ranks name GPUs for some ranks only, or GPUs outside the request's".into(),
-            ));
-        }
-        None => place(&context.costs())?,
-    };
-    let assigned = started.elapsed();
-    let gpus: Vec<Gpu> = assignment.iter().map(|&gpu| request.gpus[gpu]).collect();
-    let mut manifest = Draft::new(&context, gpus).build()?;
-    verify(request, &manifest)?;
-    let digesting = Instant::now();
-    manifest.request = request.digest()?;
-    manifest.digest = manifest.compute_digest()?;
-    manifest.planning.digest_seconds = digesting.elapsed().as_secs_f64();
-    manifest.planning.assignment_seconds = assigned.as_secs_f64();
-    manifest.planning.seconds = started.elapsed().as_secs_f64();
-    Ok(manifest)
+    // `request.digest()` depends only on immutable `request`; run it concurrently with planning
+    // and verification so its latency overlaps with manifest construction.
+    std::thread::scope(|scope| {
+        let request_digest = scope.spawn(|| request.digest());
+        let context = Context::new(request)?;
+        // Target ranks already running on their GPUs keep them; otherwise the
+        // manifest assigns every rank a GPU.
+        let fixed: Option<Vec<usize>> = request
+            .target
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.gpu
+                    .and_then(|gpu| request.gpus.iter().position(|candidate| *candidate == gpu))
+            })
+            .collect();
+        let assignment = match fixed {
+            Some(assignment) => assignment,
+            None if request.target.ranks.iter().any(|rank| rank.gpu.is_some()) => {
+                return Err(Error::Manifest(
+                    "target ranks name GPUs for some ranks only, or GPUs outside the request's"
+                        .into(),
+                ));
+            }
+            None => place(&context.costs())?,
+        };
+        let assigned = started.elapsed();
+        let gpus: Vec<Gpu> = assignment.iter().map(|&gpu| request.gpus[gpu]).collect();
+        let mut manifest = Draft::new(&context, gpus).build()?;
+        verify(request, &manifest)?;
+        let digesting = Instant::now();
+        manifest.request = request_digest
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        manifest.digest = manifest.compute_digest()?;
+        manifest.planning.digest_seconds = digesting.elapsed().as_secs_f64();
+        manifest.planning.assignment_seconds = assigned.as_secs_f64();
+        manifest.planning.seconds = started.elapsed().as_secs_f64();
+        Ok(manifest)
+    })
 }
 
 /// Gates `manifest` against `request` through the Verus-verified transfer plan checker
@@ -1062,12 +1147,485 @@ struct Draft<'c, 'r> {
     gpus: Vec<Gpu>,
     mappings: Vec<Mapping>,
     stagings: Vec<Staging>,
-    staging_index: HashMap<(Side, u32, String), u32>,
+    staging_index: HashMap<(Side, u32, &'r str), u32>,
     encodes: BTreeMap<u32, Conversion>,
     decodes: BTreeMap<u32, Conversion>,
     cells: Vec<Cell>,
     fills: Vec<Fill>,
     missing: Vec<Missing>,
+}
+
+/// Per-rank output of region matching, computed independently on its own thread and merged in
+/// deterministic target-rank order.
+struct RankOutput<'r> {
+    mappings: Vec<Mapping>,
+    stagings: Vec<(&'r str, Staging, Conversion)>,
+    cells: Vec<Cell>,
+    fills: Vec<Fill>,
+    missing: Vec<Missing>,
+}
+
+/// Per-rank scratch builder for region matching (borrows `Overlaps` only while building).
+struct RankDraft<'c, 'o, 'r> {
+    context: &'c Context<'r>,
+    stored: &'o Overlaps<'r>,
+    read: &'o Overlaps<'r>,
+    gpu: Gpu,
+    mappings: Vec<Mapping>,
+    stagings: Vec<(&'r str, Staging, Conversion)>,
+    staging_index: HashMap<&'r str, u32, Names>,
+    cells: Vec<Cell>,
+    fills: Vec<Fill>,
+    missing: Vec<Missing>,
+}
+
+impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
+    fn new(
+        context: &'c Context<'r>,
+        stored: &'o Overlaps<'r>,
+        read: &'o Overlaps<'r>,
+        gpu: Gpu,
+    ) -> Self {
+        Self {
+            context,
+            stored,
+            read,
+            gpu,
+            mappings: Vec::new(),
+            stagings: Vec::new(),
+            staging_index: HashMap::default(),
+            cells: Vec::new(),
+            fills: Vec::new(),
+            missing: Vec::new(),
+        }
+    }
+
+    fn into_output(self) -> RankOutput<'r> {
+        RankOutput {
+            mappings: self.mappings,
+            stagings: self.stagings,
+            cells: self.cells,
+            fills: self.fills,
+            missing: self.missing,
+        }
+    }
+
+    fn target_staging(&mut self, rank: u32, group: &'r str) -> Result<u32> {
+        if let Some(&index) = self.staging_index.get(group) {
+            return Ok(index);
+        }
+        let mut bytes = 0;
+        let mut fields = Vec::new();
+        let mut encoding = None;
+        for &at in self.context.group_fields(Side::Target, rank, group) {
+            let field = self.context.field(Side::Target, at);
+            if let Encoding::Encoded {
+                name, canonical, ..
+            } = &field.encoding
+            {
+                let canonical = canonical.as_ref().ok_or_else(|| {
+                    Error::Manifest(format!(
+                        "field {} of group {group} has no canonical form",
+                        field.tensor
+                    ))
+                })?;
+                bytes = bytes.max(canonical.bytes().end);
+                fields.push(ConversionField {
+                    storage: at.storage,
+                    field: at.field,
+                });
+                encoding = Some(name.clone());
+            }
+        }
+        let encoding = encoding.ok_or_else(|| {
+            Error::Manifest(format!("rank {rank} holds no field of group {group}"))
+        })?;
+        let index = self.stagings.len() as u32;
+        self.stagings.push((
+            group,
+            Staging {
+                side: Side::Target,
+                rank,
+                group: group.to_owned(),
+                bytes,
+            },
+            Conversion {
+                staging: index,
+                encoding,
+                fields,
+            },
+        ));
+        self.staging_index.insert(group, index);
+        Ok(index)
+    }
+
+    fn written_groups(&self, rank: u32, mapped: &[Vec<Option<SourceChunk>>]) -> BTreeSet<&'r str> {
+        let target = self.context.rank(Side::Target, rank);
+        let mut written = BTreeSet::new();
+        for (storage, held) in target.storages.iter().enumerate() {
+            for (chunk, value) in held.chunks.iter().enumerate() {
+                if mapped[storage][chunk].is_some() {
+                    continue;
+                }
+                let window = value.offset..value.offset + value.length;
+                for field in &held.layout.fields {
+                    let bytes = field.bytes();
+                    if let Encoding::Encoded { group, .. } = &field.encoding
+                        && bytes.start < window.end
+                        && bytes.end > window.start
+                    {
+                        written.insert(group.as_str());
+                    }
+                }
+            }
+        }
+        written
+    }
+
+    fn rank(&mut self, rank: u32) -> Result<()> {
+        let context = self.context;
+        let target = context.rank(Side::Target, rank);
+        let gpu = self.gpu;
+        // Chunks a source on the same GPU holds under the same key.
+        let mut has_mapped = false;
+        let mut mapped: Vec<Vec<Option<SourceChunk>>> = target
+            .storages
+            .iter()
+            .map(|storage| {
+                storage
+                    .chunks
+                    .iter()
+                    .map(|chunk| {
+                        let found = context.matching_chunk(
+                            chunk.binding.end(Some(gpu)).ok()?,
+                            chunk.key,
+                            chunk.storage_offset,
+                            chunk.length,
+                        );
+                        has_mapped |= found.is_some();
+                        found
+                    })
+                    .collect()
+            })
+            .collect();
+        // An encoded field is written whole by its group's conversion, so
+        // every chunk touching a group that is not mapped whole is written.
+        if has_mapped {
+            loop {
+                let written = self.written_groups(rank, &mapped);
+                let mut changed = false;
+                for (storage, held) in target.storages.iter().enumerate() {
+                    for (chunk, value) in held.chunks.iter().enumerate() {
+                        if mapped[storage][chunk].is_none() {
+                            continue;
+                        }
+                        let window = value.offset..value.offset + value.length;
+                        let touches = held.layout.fields.iter().any(|field| {
+                            let bytes = field.bytes();
+                            bytes.start < window.end
+                                && bytes.end > window.start
+                                && matches!(&field.encoding, Encoding::Encoded { group, .. }
+                                    if written.contains(group.as_str()))
+                        });
+                        if touches {
+                            mapped[storage][chunk] = None;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        let mut encoded_needs = BTreeSet::new();
+        for (storage, held) in target.storages.iter().enumerate() {
+            for (chunk, value) in held.chunks.iter().enumerate() {
+                if let Some((source_rank, source_storage, source_chunk)) = mapped[storage][chunk] {
+                    self.mappings.push(Mapping {
+                        rank,
+                        storage: storage as u32,
+                        chunk: chunk as u32,
+                        key: value.key,
+                        source_rank,
+                        source_storage,
+                        source_chunk,
+                    });
+                    continue;
+                }
+                let window = value.offset..value.offset + value.length;
+                for piece in held.layout.pieces(&window) {
+                    match piece {
+                        Piece::Data {
+                            field,
+                            logical,
+                            local: _,
+                        } => {
+                            let at = FieldRef {
+                                rank,
+                                storage: storage as u32,
+                                field: field as u32,
+                            };
+                            self.need(at, Form::Stored, logical);
+                        }
+                        Piece::Padding {
+                            field,
+                            local,
+                            counts,
+                        } => {
+                            let field = &held.layout.fields[field];
+                            self.fill(rank, storage as u32, field, &local, &counts);
+                        }
+                        Piece::Encoded { field, .. } => {
+                            encoded_needs.insert((storage as u32, field as u32));
+                        }
+                    }
+                }
+            }
+        }
+        // Encoded fields are written by group.
+        let mut groups: BTreeMap<&'r str, Vec<FieldRef>> = BTreeMap::new();
+        for (storage, field) in encoded_needs {
+            let at = FieldRef {
+                rank,
+                storage,
+                field,
+            };
+            match &context.field(Side::Target, at).encoding {
+                Encoding::Encoded { group, .. } => {
+                    groups.entry(group.as_str()).or_default().push(at);
+                }
+                // An affine field whose strides interleave has no byte
+                // window of its own: it is needed whole.
+                Encoding::Affine => {
+                    let field = context.field(Side::Target, at);
+                    for logical in product_spans(&field.logical) {
+                        self.need(at, Form::Stored, logical);
+                    }
+                }
+            }
+        }
+        for (group, needed) in groups {
+            self.encoded_group(rank, group, &needed)?;
+        }
+        Ok(())
+    }
+
+    fn need(&mut self, at: FieldRef, form: Form, logical: Vec<Span>) {
+        let context = self.context;
+        let field = context.field(Side::Target, at);
+        let Some((dtype, element)) = context.values(Side::Target, at, form) else {
+            return;
+        };
+        let overlaps = |held: &Logical| {
+            logical.iter().enumerate().all(|(dim, span)| {
+                held.segments[dim]
+                    .iter()
+                    .any(|segment| segment.span.intersect(span).is_some())
+            })
+        };
+        let first = logical
+            .first()
+            .and_then(|span| Some(span.start).zip(span.last()));
+        let sources: Vec<(FieldRef, Form, &Logical)> = self
+            .read
+            .meeting_indices(&field.tensor, first)
+            .into_iter()
+            .filter_map(|source| {
+                let other = context.field(Side::Source, source);
+                if other.logical.shape != field.logical.shape {
+                    return None;
+                }
+                let (source_form, held) = match &other.encoding {
+                    Encoding::Affine => (Form::Stored, &other.logical),
+                    Encoding::Encoded { canonical, .. } => {
+                        (Form::Canonical, &canonical.as_ref()?.logical)
+                    }
+                };
+                let same_type =
+                    context.values(Side::Source, source, source_form) == Some((dtype, element));
+                (same_type && overlaps(held)).then_some((source, source_form, held))
+            })
+            .collect();
+        let per_dim: Vec<Vec<Span>> = logical
+            .iter()
+            .enumerate()
+            .map(|(dim, span)| {
+                let spans: Vec<Span> = sources
+                    .iter()
+                    .flat_map(|(_, _, held)| held.segments[dim].iter().map(|segment| segment.span))
+                    .collect();
+                atoms(span, &spans)
+            })
+            .collect();
+        if per_dim.iter().any(Vec::is_empty) {
+            return;
+        }
+        let mut choice = vec![0_usize; per_dim.len()];
+        loop {
+            let cell: Vec<Span> = choice
+                .iter()
+                .enumerate()
+                .map(|(dim, index)| per_dim[dim][*index])
+                .collect();
+            let candidates: Candidates = sources
+                .iter()
+                .filter(|(_, _, held)| {
+                    cell.iter().enumerate().all(|(dim, span)| {
+                        held.segments[dim]
+                            .iter()
+                            .any(|segment| span.within(&segment.span))
+                    })
+                })
+                .map(|(source, form, _)| (*source, *form))
+                .collect();
+            if candidates.is_empty() {
+                self.missing.push(Missing {
+                    rank: at.rank,
+                    storage: at.storage,
+                    tensor: field.tensor.clone(),
+                    logical: cell,
+                    reason: Reason::Absent,
+                });
+            } else {
+                self.cells.push(Cell {
+                    target: at,
+                    form,
+                    bytes: volume(&cell) * element,
+                    what: Block::Region(cell),
+                    candidates,
+                    chosen: None,
+                });
+            }
+            let mut dim = per_dim.len();
+            loop {
+                if dim == 0 {
+                    return;
+                }
+                dim -= 1;
+                choice[dim] += 1;
+                if choice[dim] < per_dim[dim].len() {
+                    break;
+                }
+                choice[dim] = 0;
+            }
+        }
+    }
+
+    fn same_sources(&self, at: FieldRef) -> Candidates {
+        let context = self.context;
+        let field = context.field(Side::Target, at);
+        self.stored
+            .meeting(field)
+            .into_iter()
+            .filter(|source| {
+                let other = context.field(Side::Source, *source);
+                // Check cheap scalar/shape comparisons before deep encoding/JSON equality.
+                other.shape == field.shape
+                    && other.dtype == field.dtype
+                    && other.strides == field.strides
+                    && other.logical == field.logical
+                    && other.encoding == field.encoding
+            })
+            .map(|source| (source, Form::Stored))
+            .collect()
+    }
+
+    fn encoded_group(&mut self, rank: u32, group: &'r str, needed: &[FieldRef]) -> Result<()> {
+        let context = self.context;
+        let same: Option<Vec<(FieldRef, Candidates)>> = needed
+            .iter()
+            .map(|&at| {
+                let same = self.same_sources(at);
+                (!same.is_empty()).then_some((at, same))
+            })
+            .collect();
+        if let Some(same) = same {
+            for (at, candidates) in same {
+                let bytes = context.field(Side::Target, at).bytes();
+                self.cells.push(Cell {
+                    target: at,
+                    form: Form::Stored,
+                    bytes: bytes.end - bytes.start,
+                    what: Block::Bytes(0..bytes.end - bytes.start),
+                    candidates,
+                    chosen: None,
+                });
+            }
+            return Ok(());
+        }
+        let members = context.group_fields(Side::Target, rank, group);
+        let convertible = members.iter().all(|&at| {
+            matches!(
+                &context.field(Side::Target, at).encoding,
+                Encoding::Encoded {
+                    canonical: Some(_),
+                    ..
+                }
+            )
+        });
+        if !convertible {
+            for &at in needed {
+                let field = context.field(Side::Target, at);
+                let candidates = self.same_sources(at);
+                if candidates.is_empty() {
+                    for logical in product_spans(&field.logical) {
+                        self.missing.push(Missing {
+                            rank,
+                            storage: at.storage,
+                            tensor: field.tensor.clone(),
+                            logical,
+                            reason: Reason::Absent,
+                        });
+                    }
+                    continue;
+                }
+                let bytes = field.bytes();
+                self.cells.push(Cell {
+                    target: at,
+                    form: Form::Stored,
+                    bytes: bytes.end - bytes.start,
+                    what: Block::Bytes(0..bytes.end - bytes.start),
+                    candidates,
+                    chosen: None,
+                });
+            }
+            return Ok(());
+        }
+        let _staging = self.target_staging(rank, group)?;
+        for &member_at in members {
+            let member = context.field(Side::Target, member_at);
+            let Encoding::Encoded {
+                canonical: Some(canonical),
+                ..
+            } = &member.encoding
+            else {
+                continue;
+            };
+            let boxes: Vec<Vec<Span>> = product_spans(&canonical.logical);
+            for logical in boxes {
+                self.need(member_at, Form::Canonical, logical);
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, rank: u32, storage: u32, field: &Field, local: &[u64], counts: &[u64]) {
+        let strides = field.byte_strides();
+        for (offset, length, rows, pitch) in
+            runs_one_side(field.address(local), counts, &strides, field.element)
+        {
+            self.fills.push(Fill {
+                rank,
+                storage,
+                offset,
+                length,
+                rows,
+                pitch,
+            });
+        }
+    }
 }
 
 impl<'c, 'r> Draft<'c, 'r> {
@@ -1096,8 +1654,57 @@ impl<'c, 'r> Draft<'c, 'r> {
 
     fn build(mut self) -> Result<Manifest> {
         let matching = Instant::now();
-        for rank in 0..self.context.target_rank_count() {
-            self.rank(rank as u32)?;
+        let rank_count = self.context.target_rank_count();
+        let rank_outputs: Vec<RankOutput<'r>> = if rank_count <= 1 {
+            (0..rank_count)
+                .map(|rank| {
+                    let mut draft =
+                        RankDraft::new(self.context, &self.stored, &self.read, self.gpus[rank]);
+                    draft.rank(rank as u32)?;
+                    Ok(draft.into_output())
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let (context, stored, read, gpus) =
+                (self.context, &self.stored, &self.read, &self.gpus);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..rank_count)
+                    .map(|rank| {
+                        let gpu = gpus[rank];
+                        scope.spawn(move || {
+                            let mut draft = RankDraft::new(context, stored, read, gpu);
+                            draft.rank(rank as u32)?;
+                            Ok::<_, Error>(draft.into_output())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        for (rank, draft) in rank_outputs.into_iter().enumerate() {
+            let rank = rank as u32;
+            self.mappings.extend(draft.mappings);
+            let base = self.stagings.len() as u32;
+            for (local_idx, (group, staging, mut conversion)) in
+                draft.stagings.into_iter().enumerate()
+            {
+                let global = base + local_idx as u32;
+                self.stagings.push(staging);
+                self.staging_index
+                    .insert((Side::Target, rank, group), global);
+                conversion.staging = global;
+                self.decodes.insert(global, conversion);
+            }
+            self.cells.extend(draft.cells);
+            self.fills.extend(draft.fills);
+            self.missing.extend(draft.missing);
         }
         let regions_seconds = matching.elapsed().as_secs_f64();
         let dividing = Instant::now();
@@ -1202,161 +1809,10 @@ impl<'c, 'r> Draft<'c, 'r> {
         super::rounds::schedule(paired, gpus.len(), rate)
     }
 
-    /// Map, copy or fill everything target rank `rank` holds.
-    fn rank(&mut self, rank: u32) -> Result<()> {
-        let context = self.context;
-        let target = context.rank(Side::Target, rank);
-        let gpu = self.gpus[rank as usize];
-        // Chunks a source on the same GPU holds under the same key.
-        let mut mapped: Vec<Vec<Option<SourceChunk>>> = target
-            .storages
-            .iter()
-            .map(|storage| {
-                storage
-                    .chunks
-                    .iter()
-                    .map(|chunk| {
-                        context.matching_chunk(
-                            chunk.binding.end(Some(gpu)).ok()?,
-                            chunk.key,
-                            chunk.storage_offset,
-                            chunk.length,
-                        )
-                    })
-                    .collect()
-            })
-            .collect();
-        // An encoded field is written whole by its group's conversion, so
-        // every chunk touching a group that is not mapped whole is written.
-        loop {
-            let written = self.written_groups(rank, &mapped);
-            let mut changed = false;
-            for (storage, held) in target.storages.iter().enumerate() {
-                for (chunk, value) in held.chunks.iter().enumerate() {
-                    if mapped[storage][chunk].is_none() {
-                        continue;
-                    }
-                    let window = value.offset..value.offset + value.length;
-                    let touches = held.layout.fields.iter().any(|field| {
-                        let bytes = field.bytes();
-                        bytes.start < window.end
-                            && bytes.end > window.start
-                            && matches!(&field.encoding, Encoding::Encoded { group, .. }
-                                if written.contains(group.as_str()))
-                    });
-                    if touches {
-                        mapped[storage][chunk] = None;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        let mut encoded_needs = BTreeSet::new();
-        for (storage, held) in target.storages.iter().enumerate() {
-            for (chunk, value) in held.chunks.iter().enumerate() {
-                if let Some((source_rank, source_storage, source_chunk)) = mapped[storage][chunk] {
-                    self.mappings.push(Mapping {
-                        rank,
-                        storage: storage as u32,
-                        chunk: chunk as u32,
-                        key: value.key,
-                        source_rank,
-                        source_storage,
-                        source_chunk,
-                    });
-                    continue;
-                }
-                let window = value.offset..value.offset + value.length;
-                for piece in held.layout.pieces(&window) {
-                    match piece {
-                        Piece::Data {
-                            field,
-                            logical,
-                            local: _,
-                        } => {
-                            let at = FieldRef {
-                                rank,
-                                storage: storage as u32,
-                                field: field as u32,
-                            };
-                            self.need(at, Form::Stored, logical);
-                        }
-                        Piece::Padding {
-                            field,
-                            local,
-                            counts,
-                        } => {
-                            let field = &held.layout.fields[field];
-                            self.fill(rank, storage as u32, field, &local, &counts);
-                        }
-                        Piece::Encoded { field, .. } => {
-                            encoded_needs.insert((storage as u32, field as u32));
-                        }
-                    }
-                }
-            }
-        }
-        // Encoded fields are written by group.
-        let mut groups: BTreeMap<&'r str, Vec<FieldRef>> = BTreeMap::new();
-        for (storage, field) in encoded_needs {
-            let at = FieldRef {
-                rank,
-                storage,
-                field,
-            };
-            match &context.field(Side::Target, at).encoding {
-                Encoding::Encoded { group, .. } => {
-                    groups.entry(group.as_str()).or_default().push(at);
-                }
-                // An affine field whose strides interleave has no byte
-                // window of its own: it is needed whole.
-                Encoding::Affine => {
-                    let field = context.field(Side::Target, at);
-                    for logical in product_spans(&field.logical) {
-                        self.need(at, Form::Stored, logical);
-                    }
-                }
-            }
-        }
-        for (group, needed) in groups {
-            self.encoded_group(rank, group, &needed)?;
-        }
-        Ok(())
-    }
-
-    /// The encoded groups of target rank `rank` some chunk of which is not
-    /// mapped.
-    fn written_groups(&self, rank: u32, mapped: &[Vec<Option<SourceChunk>>]) -> BTreeSet<&'r str> {
-        let target = self.context.rank(Side::Target, rank);
-        let mut written = BTreeSet::new();
-        for (storage, held) in target.storages.iter().enumerate() {
-            for (chunk, value) in held.chunks.iter().enumerate() {
-                if mapped[storage][chunk].is_some() {
-                    continue;
-                }
-                let window = value.offset..value.offset + value.length;
-                for field in &held.layout.fields {
-                    let bytes = field.bytes();
-                    if let Encoding::Encoded { group, .. } = &field.encoding
-                        && bytes.start < window.end
-                        && bytes.end > window.start
-                    {
-                        written.insert(group.as_str());
-                    }
-                }
-            }
-        }
-        written
-    }
-
     /// The staging space of `side`'s rank `rank` for `group`, created with
     /// its conversion on first use.
-    fn staging(&mut self, side: Side, rank: u32, group: &str) -> Result<u32> {
-        if let Some(&index) = self.staging_index.get(&(side, rank, group.to_owned())) {
+    fn staging(&mut self, side: Side, rank: u32, group: &'r str) -> Result<u32> {
+        if let Some(&index) = self.staging_index.get(&(side, rank, group)) {
             return Ok(index);
         }
         let mut bytes = 0;
@@ -1392,8 +1848,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             group: group.to_owned(),
             bytes,
         });
-        self.staging_index
-            .insert((side, rank, group.to_owned()), index);
+        self.staging_index.insert((side, rank, group), index);
         let conversion = Conversion {
             staging: index,
             encoding,
@@ -1432,247 +1887,6 @@ impl<'c, 'r> Draft<'c, 'r> {
         }
     }
 
-    /// Record that target field `at` (read in `form`) needs the logical box
-    /// `logical`, split into blocks each inside or outside every source.
-    fn need(&mut self, at: FieldRef, form: Form, logical: Vec<Span>) {
-        let context = self.context;
-        let field = context.field(Side::Target, at);
-        let Some((dtype, element)) = context.values(Side::Target, at, form) else {
-            return;
-        };
-        // Sources of the same tensor and logical shape whose region
-        // intersects `logical` on every axis (excluding disjoint slices of
-        // stacked tensors so they neither slow planning nor fragment atoms),
-        // read as stored when affine and in canonical form otherwise, and
-        // holding the values there in the element type the target reads
-        // them in.
-        let overlaps = |held: &Logical| {
-            logical.iter().enumerate().all(|(dim, span)| {
-                held.segments[dim]
-                    .iter()
-                    .any(|segment| segment.span.intersect(span).is_some())
-            })
-        };
-        let first = logical
-            .first()
-            .and_then(|span| Some(span.start).zip(span.last()));
-        let sources: Vec<(FieldRef, Form, &Logical)> = self
-            .read
-            .meeting_indices(&field.tensor, first)
-            .into_iter()
-            .filter_map(|source| {
-                let other = context.field(Side::Source, source);
-                if other.logical.shape != field.logical.shape {
-                    return None;
-                }
-                // An encoded source without a canonical form gives its
-                // bytes whole only (`encoded_group`).
-                let (source_form, held) = match &other.encoding {
-                    Encoding::Affine => (Form::Stored, &other.logical),
-                    Encoding::Encoded { canonical, .. } => {
-                        (Form::Canonical, &canonical.as_ref()?.logical)
-                    }
-                };
-                let same_type =
-                    context.values(Side::Source, source, source_form) == Some((dtype, element));
-                (same_type && overlaps(held)).then_some((source, source_form, held))
-            })
-            .collect();
-        // Each dimension's atoms against every source segment.
-        let per_dim: Vec<Vec<Span>> = logical
-            .iter()
-            .enumerate()
-            .map(|(dim, span)| {
-                let spans: Vec<Span> = sources
-                    .iter()
-                    .flat_map(|(_, _, held)| held.segments[dim].iter().map(|segment| segment.span))
-                    .collect();
-                atoms(span, &spans)
-            })
-            .collect();
-        let mut choice = vec![0_usize; per_dim.len()];
-        if per_dim.iter().any(Vec::is_empty) {
-            return;
-        }
-        loop {
-            let cell: Vec<Span> = choice
-                .iter()
-                .enumerate()
-                .map(|(dim, index)| per_dim[dim][*index])
-                .collect();
-            let candidates: Candidates = sources
-                .iter()
-                .filter(|(_, _, held)| {
-                    cell.iter().enumerate().all(|(dim, span)| {
-                        held.segments[dim]
-                            .iter()
-                            .any(|segment| span.within(&segment.span))
-                    })
-                })
-                .map(|(source, form, _)| (*source, *form))
-                .collect();
-            if candidates.is_empty() {
-                self.missing.push(Missing {
-                    rank: at.rank,
-                    storage: at.storage,
-                    tensor: field.tensor.clone(),
-                    logical: cell,
-                    reason: Reason::Absent,
-                });
-            } else {
-                self.cells.push(Cell {
-                    target: at,
-                    form,
-                    bytes: volume(&cell) * element,
-                    what: Block::Region(cell),
-                    candidates,
-                    chosen: None,
-                });
-            }
-            let mut dim = per_dim.len();
-            loop {
-                if dim == 0 {
-                    return;
-                }
-                dim -= 1;
-                choice[dim] += 1;
-                if choice[dim] < per_dim[dim].len() {
-                    break;
-                }
-                choice[dim] = 0;
-            }
-        }
-    }
-
-    /// The sources holding exactly what encoded target field `at` holds,
-    /// in the same encoding: their bytes are its bytes.
-    fn same_sources(&self, at: FieldRef) -> Candidates {
-        let context = self.context;
-        let field = context.field(Side::Target, at);
-        self.stored
-            .meeting(field)
-            .into_iter()
-            .filter(|source| {
-                let other = context.field(Side::Source, *source);
-                other.encoding == field.encoding
-                    && other.dtype == field.dtype
-                    && other.shape == field.shape
-                    && other.strides == field.strides
-                    && other.logical == field.logical
-            })
-            .map(|source| (source, Form::Stored))
-            .collect()
-    }
-
-    /// Record that the encoded group `group` of target rank `rank` is
-    /// written, `needed` being its fields that lie in written chunks: each
-    /// of them copied as it is when a source holds each in the same
-    /// encoding, the whole group converted from its canonical form
-    /// otherwise, as the conversion writes all of it.
-    fn encoded_group(&mut self, rank: u32, group: &str, needed: &[FieldRef]) -> Result<()> {
-        let context = self.context;
-        let same: Option<Vec<(FieldRef, Candidates)>> = needed
-            .iter()
-            .map(|&at| {
-                let same = self.same_sources(at);
-                (!same.is_empty()).then_some((at, same))
-            })
-            .collect();
-        if let Some(same) = same {
-            for (at, candidates) in same {
-                let bytes = context.field(Side::Target, at).bytes();
-                self.cells.push(Cell {
-                    target: at,
-                    form: Form::Stored,
-                    bytes: bytes.end - bytes.start,
-                    what: Block::Bytes(0..bytes.end - bytes.start),
-                    candidates,
-                    chosen: None,
-                });
-            }
-            return Ok(());
-        }
-        let members = context.group_fields(Side::Target, rank, group);
-        let convertible = members.iter().all(|&at| {
-            matches!(
-                &context.field(Side::Target, at).encoding,
-                Encoding::Encoded {
-                    canonical: Some(_),
-                    ..
-                }
-            )
-        });
-        if !convertible {
-            // Without a canonical form the fields no source holds as they
-            // are stored are loaded.
-            for &at in needed {
-                let field = context.field(Side::Target, at);
-                let candidates = self.same_sources(at);
-                if candidates.is_empty() {
-                    for logical in product_spans(&field.logical) {
-                        self.missing.push(Missing {
-                            rank,
-                            storage: at.storage,
-                            tensor: field.tensor.clone(),
-                            logical,
-                            reason: Reason::Absent,
-                        });
-                    }
-                    continue;
-                }
-                let bytes = field.bytes();
-                self.cells.push(Cell {
-                    target: at,
-                    form: Form::Stored,
-                    bytes: bytes.end - bytes.start,
-                    what: Block::Bytes(0..bytes.end - bytes.start),
-                    candidates,
-                    chosen: None,
-                });
-            }
-            return Ok(());
-        }
-        // The group converts from canonical once every field of it is
-        // there: need each member field's canonical region by its exact
-        // `FieldRef`, even when multiple groups share a logical tensor name.
-        let staging = self.staging(Side::Target, rank, group)?;
-        if !self.decodes.contains_key(&staging) {
-            return Err(Error::Manifest(format!("group {group} has no conversion")));
-        }
-        for &member_at in members {
-            let member = context.field(Side::Target, member_at);
-            let Encoding::Encoded {
-                canonical: Some(canonical),
-                ..
-            } = &member.encoding
-            else {
-                continue;
-            };
-            let boxes: Vec<Vec<Span>> = product_spans(&canonical.logical);
-            for logical in boxes {
-                self.need(member_at, Form::Canonical, logical);
-            }
-        }
-        Ok(())
-    }
-
-    /// Zero the padding at local `local..local + counts` of `field`.
-    fn fill(&mut self, rank: u32, storage: u32, field: &Field, local: &[u64], counts: &[u64]) {
-        let strides = field.byte_strides();
-        for (offset, length, rows, pitch) in
-            runs_one_side(field.address(local), counts, &strides, field.element)
-        {
-            self.fills.push(Fill {
-                rank,
-                storage,
-                offset,
-                length,
-                rows,
-                pitch,
-            });
-        }
-    }
-
     /// Choose every block's source so that the copies finish earliest, and return the links'
     /// loads and the makespan ([`super::sources`]).
     ///
@@ -1684,39 +1898,30 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// the share ends ([`Draft::apportion`]). A block one source holds, or one whose reading
     /// would cross several links even cut to one element, takes its first source.
     fn choose_sources(&mut self) -> Result<(Vec<LinkLoad>, f64, f64)> {
-        self.reachable()?;
-        let gathers = self.gather();
-        self.refine()?;
+        let mut gather_cache: HashMap<(u32, u32, &'r str), Traffic> = HashMap::new();
+        let mut cell_traffic = self.reachable(&mut gather_cache)?;
+        let gathers = self.gather(&mut cell_traffic);
+        self.refine(&mut cell_traffic)?;
 
         // The bytes no division moves: gathers and blocks read whole.
         let mut fixed: BTreeMap<Pair, Load> = BTreeMap::new();
         for gather in &gathers {
-            for (pair, load) in self.gather_traffic(gather)? {
-                fixed.entry(pair).or_default().add(load);
-            }
+            let traffic = self.gather_traffic_cached(gather, &mut gather_cache)?;
+            traffic.add_into(&mut fixed);
         }
         // The link each candidate of a divisible block reads over, by block; `None` for a
         // block read whole from its first source.
         let mut routes: Vec<Option<Vec<Pair>>> = Vec::with_capacity(self.cells.len());
+        let mut divisible_traffic: Vec<Option<Vec<Traffic>>> = Vec::with_capacity(self.cells.len());
+        let mut chosen_traffic: Vec<Option<Traffic>> = vec![None; self.cells.len()];
         let mut classes: BTreeMap<Vec<Pair>, Vec<usize>> = BTreeMap::new();
         // What the members of each class would move over each of its links, read whole from the
         // source that link reads: the held bytes per byte of the class's share of the link.
         let mut held: BTreeMap<Vec<Pair>, BTreeMap<Pair, Load>> = BTreeMap::new();
-        for index in 0..self.cells.len() {
-            let cell = &self.cells[index];
-            let traffic = cell
-                .candidates
-                .iter()
-                .map(|&(source, form)| self.traffic(cell, source, form))
-                .collect::<Result<Vec<_>>>()?;
+        for (index, traffic) in cell_traffic.into_iter().enumerate() {
             let single: Option<Vec<Pair>> = traffic
                 .iter()
-                .map(
-                    |traffic| match traffic.keys().collect::<Vec<_>>().as_slice() {
-                        [pair] => Some((*pair).clone()),
-                        _ => None,
-                    },
-                )
+                .map(|traffic| traffic.single_pair().cloned())
                 .collect();
             let mut set = single.clone().unwrap_or_default();
             set.sort();
@@ -1724,18 +1929,18 @@ impl<'c, 'r> Draft<'c, 'r> {
             if set.len() > 1 {
                 let per_link = held.entry(set.clone()).or_default();
                 for one in &traffic {
-                    for (pair, load) in one {
-                        per_link.entry(pair.clone()).or_default().add(*load);
-                    }
+                    one.add_into(per_link);
                 }
                 classes.entry(set).or_default().push(index);
                 routes.push(single);
+                divisible_traffic.push(Some(traffic));
             } else {
-                for (pair, load) in traffic.into_iter().next().unwrap_or_default() {
-                    fixed.entry(pair).or_default().add(load);
+                if let Some(first) = traffic.into_iter().next() {
+                    first.into_add(&mut fixed);
                 }
                 self.cells[index].chosen = self.cells[index].candidates.first().copied();
                 routes.push(None);
+                divisible_traffic.push(None);
             }
         }
 
@@ -1766,7 +1971,13 @@ impl<'c, 'r> Draft<'c, 'r> {
         for ((pairs, members), shares) in classes.iter().zip(&division[fixed.len()..]) {
             let quotas: Vec<(Pair, f64)> =
                 pairs.iter().cloned().zip(shares.iter().copied()).collect();
-            self.apportion(members, quotas, &mut routes)?;
+            self.apportion(
+                members,
+                quotas,
+                &mut routes,
+                &mut divisible_traffic,
+                &mut chosen_traffic,
+            )?;
         }
 
         // The loads of the blocks as cut and chosen.
@@ -1776,8 +1987,10 @@ impl<'c, 'r> Draft<'c, 'r> {
             let (Some(_), Some((source, form))) = (route, cell.chosen) else {
                 continue;
             };
-            for (pair, load) in self.traffic(cell, source, form)? {
-                loads.entry(pair).or_default().add(load);
+            if let Some(cached) = chosen_traffic[index].take() {
+                cached.into_add(&mut loads);
+            } else {
+                self.traffic(cell, source, form)?.into_add(&mut loads);
             }
         }
         let makespan = self.context.rates.makespan(&loads)?;
@@ -1800,36 +2013,121 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// Drop every candidate whose reading of its block, or the gather it needs, crosses a link
     /// the request states no bandwidth for: the Transfer Server cannot copy over it. A block
     /// left with no candidate is [`Missing`] as [`Reason::Unreachable`], its logical box (an
-    /// encoded block copied as its bytes, its field's boxes).
-    fn reachable(&mut self) -> Result<()> {
-        let stated = |traffic: &BTreeMap<Pair, Load>| {
-            traffic.keys().all(|pair| {
-                self.context
-                    .rates
-                    .links
-                    .get(pair)
-                    .is_some_and(|rate| *rate > 0.0)
-            })
-        };
-        let mut kept = Vec::with_capacity(self.cells.len());
+    /// encoded block copied as its bytes, its field's boxes). Returns each kept cell's per-
+    /// candidate traffic so later phases reuse it without recomputing runs.
+    fn reachable(
+        &mut self,
+        gather_cache: &mut HashMap<(u32, u32, &'r str), Traffic>,
+    ) -> Result<Vec<Vec<Traffic>>> {
+        let links = &self.context.rates.links;
+        let cells = std::mem::take(&mut self.cells);
+        let mut kept = Vec::with_capacity(cells.len());
+        let mut kept_traffic = Vec::with_capacity(cells.len());
         let mut unreached = Vec::new();
-        for cell in &self.cells {
-            let mut candidates = Candidates::new();
-            for &(source, form) in &cell.candidates {
-                let gather = match self.gathering(cell, source, form) {
-                    Some(gather) => self.gather_traffic(&gather)?,
-                    None => BTreeMap::new(),
-                };
-                if stated(&self.traffic(cell, source, form)?) && stated(&gather) {
-                    candidates.push((source, form));
+        let workers = if cells.len() >= 1024 {
+            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for mut cell in cells {
+                let mut candidates = Candidates::with_capacity(cell.candidates.len());
+                let mut traffics = Vec::with_capacity(cell.candidates.len());
+                for &(source, form) in &cell.candidates {
+                    let gather_ok = match self.gathering(&cell, source, form) {
+                        Some(gather) => self
+                            .gather_traffic_cached(&gather, gather_cache)?
+                            .all_stated(links),
+                        None => true,
+                    };
+                    let traffic = self.traffic(&cell, source, form)?;
+                    if traffic.all_stated(links) && gather_ok {
+                        candidates.push((source, form));
+                        traffics.push(traffic);
+                    }
+                }
+                if candidates.is_empty() {
+                    unreached.push(cell);
+                } else {
+                    cell.candidates = candidates;
+                    kept.push(cell);
+                    kept_traffic.push(traffics);
                 }
             }
-            if candidates.is_empty() {
-                unreached.push(cell.clone());
-            } else {
-                let mut cell = cell.clone();
-                cell.candidates = candidates;
-                kept.push(cell);
+        } else {
+            // Partition cells into contiguous chunks and evaluate per-candidate reachability and
+            // traffic read-only in parallel, then merge in exact chunk order for determinism.
+            let chunk_size = cells.len().div_ceil(workers);
+            let mut chunks: Vec<Vec<Cell>> = Vec::with_capacity(workers);
+            let mut iter = cells.into_iter();
+            while chunks.len() < workers {
+                let piece: Vec<Cell> = iter.by_ref().take(chunk_size).collect();
+                if piece.is_empty() {
+                    break;
+                }
+                chunks.push(piece);
+            }
+            let this: &Self = self;
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut local_cache: HashMap<(u32, u32, &'r str), Traffic> =
+                                HashMap::new();
+                            let mut local_kept = Vec::with_capacity(chunk.len());
+                            let mut local_traffic = Vec::with_capacity(chunk.len());
+                            let mut local_unreached = Vec::new();
+                            for mut cell in chunk {
+                                let mut candidates =
+                                    Candidates::with_capacity(cell.candidates.len());
+                                let mut traffics = Vec::with_capacity(cell.candidates.len());
+                                for &(source, form) in &cell.candidates {
+                                    let gather_ok = match this.gathering(&cell, source, form) {
+                                        Some(gather) => this
+                                            .gather_traffic_cached(&gather, &mut local_cache)?
+                                            .all_stated(links),
+                                        None => true,
+                                    };
+                                    let traffic = this.traffic(&cell, source, form)?;
+                                    if traffic.all_stated(links) && gather_ok {
+                                        candidates.push((source, form));
+                                        traffics.push(traffic);
+                                    }
+                                }
+                                if candidates.is_empty() {
+                                    local_unreached.push(cell);
+                                } else {
+                                    cell.candidates = candidates;
+                                    local_kept.push(cell);
+                                    local_traffic.push(traffics);
+                                }
+                            }
+                            Ok::<_, Error>((
+                                local_kept,
+                                local_traffic,
+                                local_unreached,
+                                local_cache,
+                            ))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            for (local_kept, local_traffic, local_unreached, local_cache) in results {
+                kept.extend(local_kept);
+                kept_traffic.extend(local_traffic);
+                unreached.extend(local_unreached);
+                for (key, value) in local_cache {
+                    gather_cache.entry(key).or_insert(value);
+                }
             }
         }
         for cell in unreached {
@@ -1849,7 +2147,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             }
         }
         self.cells = kept;
-        Ok(())
+        Ok(kept_traffic)
     }
 
     /// Give the blocks `members` of one class (indices of cells) to its links by `quotas`, each
@@ -1865,6 +2163,8 @@ impl<'c, 'r> Draft<'c, 'r> {
         members: &[usize],
         quotas: Vec<(Pair, f64)>,
         routes: &mut Vec<Option<Vec<Pair>>>,
+        divisible_traffic: &mut Vec<Option<Vec<Traffic>>>,
+        chosen_traffic: &mut Vec<Option<Traffic>>,
     ) -> Result<()> {
         let row = members
             .iter()
@@ -1903,13 +2203,16 @@ impl<'c, 'r> Draft<'c, 'r> {
                 }
                 let route = routes[index].clone();
                 let pair = &quotas[current].0;
-                let candidate = route
+                let position = route
                     .as_ref()
                     .and_then(|pairs| pairs.iter().position(|route| route == pair))
-                    .map(|position| self.cells[index].candidates[position])
                     .ok_or_else(|| Error::Manifest("a block's share has no source".into()))?;
+                let candidate = self.cells[index].candidates[position];
                 if rows == count {
                     self.cells[index].chosen = Some(candidate);
+                    chosen_traffic[index] = divisible_traffic[index]
+                        .take()
+                        .map(|mut traffics| traffics.swap_remove(position));
                     quotas[current].1 -= self.cells[index].bytes as f64;
                     break;
                 }
@@ -1917,8 +2220,12 @@ impl<'c, 'r> Draft<'c, 'r> {
                 head.chosen = Some(candidate);
                 quotas[current].1 -= head.bytes as f64;
                 self.cells[index] = head;
+                divisible_traffic[index] = None;
+                chosen_traffic[index] = None;
                 self.cells.push(tail);
                 routes.push(route);
+                divisible_traffic.push(None);
+                chosen_traffic.push(None);
                 index = self.cells.len() - 1;
                 current += 1;
             }
@@ -1980,28 +2287,42 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// one link: a source or target storage whose chunks lie at several places (some on a GPU,
     /// some in host storage) reads a block over as many links, which no one share of the solve
     /// states. Halving at rows finds the places' bounds; a block of one element stays whole.
-    fn refine(&mut self) -> Result<()> {
+    fn refine(&mut self, cell_traffic: &mut Vec<Vec<Traffic>>) -> Result<()> {
         let cells = std::mem::take(&mut self.cells);
-        for cell in cells {
-            self.refine_cell(cell)?;
+        let traffics = std::mem::take(cell_traffic);
+        self.cells.reserve(cells.len());
+        cell_traffic.reserve(traffics.len());
+        for (cell, traffic) in cells.into_iter().zip(traffics) {
+            self.refine_cell(cell, Some(traffic), cell_traffic)?;
         }
         Ok(())
     }
 
-    fn refine_cell(&mut self, cell: Cell) -> Result<()> {
+    fn refine_cell(
+        &mut self,
+        cell: Cell,
+        cached: Option<Vec<Traffic>>,
+        out_traffic: &mut Vec<Vec<Traffic>>,
+    ) -> Result<()> {
+        let traffic = match cached {
+            Some(traffic) => traffic,
+            None => cell
+                .candidates
+                .iter()
+                .map(|&(source, form)| self.traffic(&cell, source, form))
+                .collect::<Result<Vec<_>>>()?,
+        };
         if cell.candidates.len() > 1 {
-            let mut crossing = false;
-            for &(source, form) in &cell.candidates {
-                crossing |= self.traffic(&cell, source, form)?.len() > 1;
-            }
+            let crossing = traffic.iter().any(|t| t.len() > 1);
             let (count, _) = self.rows(&cell);
             if crossing && count > 1 {
                 let (head, tail) = self.cut(&cell, count / 2);
-                self.refine_cell(head)?;
-                return self.refine_cell(tail);
+                self.refine_cell(head, None, out_traffic)?;
+                return self.refine_cell(tail, None, out_traffic);
             }
         }
         self.cells.push(cell);
+        out_traffic.push(traffic);
         Ok(())
     }
 
@@ -2011,9 +2332,9 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// those chosen chooses the group that serves the most bytes of such blocks. A gather moves
     /// its whole group, a fixed cost, so a block an affine source holds never causes one; a
     /// group gathered is a source of every block it holds.
-    fn gather(&mut self) -> BTreeSet<Gather> {
-        let groups = |cell: &Cell| -> Vec<Gather> {
-            let mut groups: Vec<Gather> = cell
+    fn gather(&mut self, cell_traffic: &mut [Vec<Traffic>]) -> BTreeSet<Gather<'r>> {
+        let groups = |cell: &Cell| -> Vec<Gather<'r>> {
+            let mut groups: Vec<Gather<'r>> = cell
                 .candidates
                 .iter()
                 .filter_map(|&(source, form)| self.gathering(cell, source, form))
@@ -2032,7 +2353,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             })
             .collect();
         forced.sort_by_key(|&index| std::cmp::Reverse(self.cells[index].bytes));
-        let mut serves: BTreeMap<Gather, u64> = BTreeMap::new();
+        let mut serves: BTreeMap<Gather<'r>, u64> = BTreeMap::new();
         for &index in &forced {
             for group in groups(&self.cells[index]) {
                 *serves.entry(group).or_default() += self.cells[index].bytes;
@@ -2053,20 +2374,39 @@ impl<'c, 'r> Draft<'c, 'r> {
                 chosen.insert(best);
             }
         }
-        for index in 0..self.cells.len() {
+        for (index, traffic_slot) in cell_traffic.iter_mut().enumerate().take(self.cells.len()) {
             let cell = &self.cells[index];
-            let kept: Candidates = cell
-                .candidates
-                .iter()
-                .copied()
-                .filter(|&(source, form)| {
-                    self.gathering(cell, source, form)
-                        .is_none_or(|group| chosen.contains(&group))
-                })
-                .collect();
+            let mut kept = Candidates::with_capacity(cell.candidates.len());
+            let mut kept_traffic = Vec::with_capacity(traffic_slot.len());
+            for (&(source, form), traffic) in
+                cell.candidates.iter().zip(std::mem::take(traffic_slot))
+            {
+                if self
+                    .gathering(cell, source, form)
+                    .is_none_or(|group| chosen.contains(&group))
+                {
+                    kept.push((source, form));
+                    kept_traffic.push(traffic);
+                }
+            }
             self.cells[index].candidates = kept;
+            *traffic_slot = kept_traffic;
         }
         chosen
+    }
+
+    /// Cached [`Self::gather_traffic`] keyed by `(receiver_rank, source_rank, source_group)`.
+    fn gather_traffic_cached<'a>(
+        &self,
+        gather: &Gather<'r>,
+        cache: &'a mut HashMap<(u32, u32, &'r str), Traffic>,
+    ) -> Result<&'a Traffic> {
+        let key = (gather.0, gather.2, gather.3);
+        if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(key) {
+            let traffic = self.gather_traffic(gather)?;
+            entry.insert(traffic);
+        }
+        Ok(&cache[&key])
     }
 
     /// The bytes gathering `gather` moves: every field of the source group on the source rank,
@@ -2076,12 +2416,12 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// ([`Context::group_fields`]), so a gather costs its group's size: every block of every
     /// candidate asks for one while sources are chosen, and an epoch of stacked experts holds
     /// hundreds of thousands of fields on each rank.
-    fn gather_traffic(&self, gather: &Gather) -> Result<BTreeMap<Pair, Load>> {
-        let (receiver_rank, _, source_rank, group) = gather;
-        let receiver = Binding::Rank.end(Some(self.gpus[*receiver_rank as usize]))?;
-        let rank = self.context.rank(Side::Source, *source_rank);
-        let mut traffic = BTreeMap::new();
-        for &at in self.context.group_fields(Side::Source, *source_rank, group) {
+    fn gather_traffic(&self, gather: &Gather<'r>) -> Result<Traffic> {
+        let (receiver_rank, _, source_rank, group) = *gather;
+        let receiver = Binding::Rank.end(Some(self.gpus[receiver_rank as usize]))?;
+        let rank = self.context.rank(Side::Source, source_rank);
+        let mut traffic = Traffic::Empty;
+        for &at in self.context.group_fields(Side::Source, source_rank, group) {
             let storage = &rank.storages[at.storage as usize];
             let extent = storage.layout.fields[at.field as usize].bytes();
             for chunk in &storage.chunks {
@@ -2091,7 +2431,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                     // A field's bytes in one chunk move as one contiguous copy.
                     let pair = (chunk.binding.end(rank.gpu)?, receiver.clone());
                     let load = Load::of(&self.context.rates, &pair, end - start, 1);
-                    traffic.entry(pair).or_insert_with(Load::default).add(load);
+                    traffic.add(pair, load);
                 }
             }
         }
@@ -2103,80 +2443,90 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// pages, and remote pages; its rank's execution GPU does not determine where those bytes
     /// reside. A source read in canonical form is read on the receiver, where its group was
     /// gathered ([`Draft::gather_traffic`]).
-    fn traffic(&self, cell: &Cell, source: FieldRef, form: Form) -> Result<BTreeMap<Pair, Load>> {
-        let runs = match &cell.what {
-            Block::Bytes(range) => vec![(
-                (
-                    self.context.field(Side::Source, source).offset + range.start,
-                    self.context.field(Side::Target, cell.target).offset + range.start,
-                ),
-                range.end - range.start,
-                1,
-                (0, 0),
-            )],
-            Block::Region(logical) => region_runs(
-                logical,
-                &self.context.view(Side::Source, source, form)?,
-                &self.context.view(Side::Target, cell.target, cell.form)?,
-            )?,
-        };
-        let mut traffic = BTreeMap::new();
+    fn traffic(&self, cell: &Cell, source: FieldRef, form: Form) -> Result<Traffic> {
+        let mut traffic = Traffic::Empty;
         let receiver = Binding::Rank.end(Some(self.gpus[cell.target.rank as usize]))?;
-        for ((from, into), length, rows, (source_pitch, target_pitch)) in runs {
-            let mut row = 0;
-            let mut done = 0;
-            while row < rows {
-                // Encoded fields are gathered and converted on the receiver.
-                // Their subsequent canonical copies use its local link.
-                let (source_storage, source_left) = if form == Form::Canonical {
-                    (receiver.clone(), u64::MAX)
-                } else {
-                    self.storage_at(Side::Source, source, form, from + row * source_pitch + done)?
-                };
-                let (target_storage, target_left) = self.storage_at(
-                    Side::Target,
-                    cell.target,
-                    cell.form,
-                    into + row * target_pitch + done,
-                )?;
-                let (bytes, count) = if done == 0 && length <= source_left && length <= target_left
-                {
-                    let fitting = |left: u64, pitch: u64| match pitch {
-                        0 => rows - row,
-                        pitch => ((left - length) / pitch + 1).min(rows - row),
+        let mut accumulate =
+            |((from, into), length, rows, (source_pitch, target_pitch)): Run| -> Result<()> {
+                let mut row = 0;
+                let mut done = 0;
+                while row < rows {
+                    // Encoded fields are gathered and converted on the receiver.
+                    // Their subsequent canonical copies use its local link.
+                    let (source_storage, source_left) = if form == Form::Canonical {
+                        (receiver.clone(), u64::MAX)
+                    } else {
+                        self.storage_at(
+                            Side::Source,
+                            source,
+                            form,
+                            from + row * source_pitch + done,
+                        )?
                     };
-                    (
-                        length,
-                        fitting(source_left, source_pitch).min(fitting(target_left, target_pitch)),
-                    )
-                } else {
-                    ((length - done).min(source_left).min(target_left), 1)
-                };
-                // Rows at a pitch run as one pitched copy, rows whose pitches are their width
-                // as one contiguous copy.
-                let pitched = count > 1 && (source_pitch != bytes || target_pitch != bytes);
-                let pair = (source_storage, target_storage);
-                let load = if pitched {
-                    Load::of(&self.context.rates, &pair, bytes, count)
-                } else {
-                    Load::of(&self.context.rates, &pair, bytes * count, 1)
-                };
-                traffic.entry(pair).or_insert_with(Load::default).add(load);
-                if done == 0 && bytes == length {
-                    row += count;
-                } else {
-                    done += bytes;
-                    if done == length {
-                        done = 0;
-                        row += 1;
+                    let (target_storage, target_left) = self.storage_at(
+                        Side::Target,
+                        cell.target,
+                        cell.form,
+                        into + row * target_pitch + done,
+                    )?;
+                    let (bytes, count) =
+                        if done == 0 && length <= source_left && length <= target_left {
+                            let fitting = |left: u64, pitch: u64| match pitch {
+                                0 => rows - row,
+                                pitch => ((left - length) / pitch + 1).min(rows - row),
+                            };
+                            (
+                                length,
+                                fitting(source_left, source_pitch)
+                                    .min(fitting(target_left, target_pitch)),
+                            )
+                        } else {
+                            ((length - done).min(source_left).min(target_left), 1)
+                        };
+                    // Rows at a pitch run as one pitched copy, rows whose pitches are their width
+                    // as one contiguous copy.
+                    let pitched = count > 1 && (source_pitch != bytes || target_pitch != bytes);
+                    let pair = (source_storage, target_storage);
+                    let load = if pitched {
+                        Load::of(&self.context.rates, &pair, bytes, count)
+                    } else {
+                        Load::of(&self.context.rates, &pair, bytes * count, 1)
+                    };
+                    traffic.add(pair, load);
+                    if done == 0 && bytes == length {
+                        row += count;
+                    } else {
+                        done += bytes;
+                        if done == length {
+                            done = 0;
+                            row += 1;
+                        }
                     }
                 }
+                Ok(())
+            };
+        match &cell.what {
+            Block::Bytes(range) => {
+                accumulate((
+                    (
+                        self.context.field(Side::Source, source).offset + range.start,
+                        self.context.field(Side::Target, cell.target).offset + range.start,
+                    ),
+                    range.end - range.start,
+                    1,
+                    (0, 0),
+                ))?;
+            }
+            Block::Region(logical) => {
+                let from_view = self.context.view(Side::Source, source, form)?;
+                let into_view = self.context.view(Side::Target, cell.target, cell.form)?;
+                for_each_region_run(logical, &from_view, &into_view, accumulate)?;
             }
         }
         Ok(traffic)
     }
 
-    fn gathering(&self, cell: &Cell, source: FieldRef, form: Form) -> Option<Gather> {
+    fn gathering(&self, cell: &Cell, source: FieldRef, form: Form) -> Option<Gather<'r>> {
         if form != Form::Canonical {
             return None;
         }
@@ -2188,10 +2538,10 @@ impl<'c, 'r> Draft<'c, 'r> {
             &cell.form,
             &self.context.field(Side::Target, cell.target).encoding,
         ) {
-            (Form::Canonical, Encoding::Encoded { group, .. }) => Some(group.clone()),
+            (Form::Canonical, Encoding::Encoded { group, .. }) => Some(group.as_str()),
             _ => None,
         };
-        Some((cell.target.rank, target, source.rank, group.clone()))
+        Some((cell.target.rank, target, source.rank, group.as_str()))
     }
 
     fn storage_at(
@@ -2209,68 +2559,136 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// The byte copies of every block from its chosen source.
     fn copies(&mut self) -> Result<Vec<Copy>> {
         let cells = std::mem::take(&mut self.cells);
-        let mut copies = Vec::new();
+        // Resolve every block's source/target space sequentially first so staging indices and
+        // encode/decode entries are assigned in deterministic cell order, then expand runs in
+        // parallel across read-only chunks.
+        let mut spaces: Vec<Option<(Space, Space)>> = Vec::with_capacity(cells.len());
         for cell in &cells {
-            let Some((source, source_form)) = cell.chosen else {
-                continue;
-            };
-            match &cell.what {
-                Block::Bytes(range) => {
-                    let target = self.context.field(Side::Target, cell.target);
-                    let from = self.context.field(Side::Source, source);
-                    copies.push(Copy {
-                        source: Endpoint {
-                            rank: source.rank,
-                            space: Space::Storage {
-                                storage: source.storage,
-                            },
-                            offset: from.offset + range.start,
-                        },
-                        target: Endpoint {
-                            rank: cell.target.rank,
-                            space: Space::Storage {
-                                storage: cell.target.storage,
-                            },
-                            offset: target.offset + range.start,
-                        },
-                        length: range.end - range.start,
-                        rows: 1,
-                        source_pitch: 0,
-                        target_pitch: 0,
-                    });
-                }
-                Block::Region(logical) => {
-                    let target_space = self.space(Side::Target, cell.target, cell.form)?;
-                    let source_space = self.space(Side::Source, source, source_form)?;
-                    let into = self.context.view(Side::Target, cell.target, cell.form)?;
-                    let from = self.context.view(Side::Source, source, source_form)?;
-                    copies.extend(region_runs(logical, &from, &into)?.into_iter().map(
-                        |(offsets, length, rows, (source_pitch, target_pitch))| Copy {
-                            source: Endpoint {
-                                rank: source.rank,
-                                space: source_space,
-                                offset: offsets.0,
-                            },
-                            target: Endpoint {
-                                rank: cell.target.rank,
-                                space: target_space,
-                                offset: offsets.1,
-                            },
-                            length,
-                            rows,
-                            source_pitch,
-                            target_pitch,
-                        },
-                    ));
-                }
+            if let Some((source, source_form)) = cell.chosen
+                && matches!(cell.what, Block::Region(_))
+            {
+                let target_space = self.space(Side::Target, cell.target, cell.form)?;
+                let source_space = self.space(Side::Source, source, source_form)?;
+                spaces.push(Some((source_space, target_space)));
+            } else {
+                spaces.push(None);
             }
         }
+
+        let expand =
+            |chunk: &[Cell], chunk_spaces: &[Option<(Space, Space)>]| -> Result<Vec<Copy>> {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (cell, resolved) in chunk.iter().zip(chunk_spaces) {
+                    let Some((source, source_form)) = cell.chosen else {
+                        continue;
+                    };
+                    match &cell.what {
+                        Block::Bytes(range) => {
+                            let target = self.context.field(Side::Target, cell.target);
+                            let from = self.context.field(Side::Source, source);
+                            out.push(Copy {
+                                source: Endpoint {
+                                    rank: source.rank,
+                                    space: Space::Storage {
+                                        storage: source.storage,
+                                    },
+                                    offset: from.offset + range.start,
+                                },
+                                target: Endpoint {
+                                    rank: cell.target.rank,
+                                    space: Space::Storage {
+                                        storage: cell.target.storage,
+                                    },
+                                    offset: target.offset + range.start,
+                                },
+                                length: range.end - range.start,
+                                rows: 1,
+                                source_pitch: 0,
+                                target_pitch: 0,
+                            });
+                        }
+                        Block::Region(logical) => {
+                            let (source_space, target_space) = resolved.ok_or_else(|| {
+                                Error::Manifest("region copy missing resolved spaces".into())
+                            })?;
+                            let into = self.context.view(Side::Target, cell.target, cell.form)?;
+                            let from = self.context.view(Side::Source, source, source_form)?;
+                            for_each_region_run(
+                                logical,
+                                &from,
+                                &into,
+                                |(offsets, length, rows, (source_pitch, target_pitch))| {
+                                    out.push(Copy {
+                                        source: Endpoint {
+                                            rank: source.rank,
+                                            space: source_space,
+                                            offset: offsets.0,
+                                        },
+                                        target: Endpoint {
+                                            rank: cell.target.rank,
+                                            space: target_space,
+                                            offset: offsets.1,
+                                        },
+                                        length,
+                                        rows,
+                                        source_pitch,
+                                        target_pitch,
+                                    });
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                    }
+                }
+                Ok(out)
+            };
+
+        let workers = if cells.len() >= 1024 {
+            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
+        } else {
+            1
+        };
+        let copies = if workers <= 1 {
+            expand(&cells, &spaces)?
+        } else {
+            let chunk_size = cells.len().div_ceil(workers);
+            let parts = std::thread::scope(|scope| {
+                let handles: Vec<_> = cells
+                    .chunks(chunk_size)
+                    .zip(spaces.chunks(chunk_size))
+                    .map(|(chunk, chunk_spaces)| scope.spawn(move || expand(chunk, chunk_spaces)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let total: usize = parts.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total);
+            for part in parts {
+                merged.extend(part);
+            }
+            merged
+        };
         Ok(merge_copies(copies))
     }
 }
 
 /// Every box of a part: the product of its segments.
 fn product_spans(logical: &Logical) -> Vec<Vec<Span>> {
+    if logical.segments.iter().all(|segments| segments.len() == 1) {
+        return vec![
+            logical
+                .segments
+                .iter()
+                .map(|segments| segments[0].span)
+                .collect(),
+        ];
+    }
     let mut boxes = vec![Vec::new()];
     for segments in &logical.segments {
         boxes = boxes
@@ -2287,9 +2705,43 @@ fn product_spans(logical: &Logical) -> Vec<Vec<Span>> {
     boxes
 }
 
-/// The copies that move the logical box `logical` from the source view to
-/// the target view.
-fn region_runs(logical: &[Span], from: &View<'_>, into: &View<'_>) -> Result<Vec<Run>> {
+/// Inline dimension capacity for stack-allocated run enumeration without heap allocations.
+const STACK_DIMS: usize = 8;
+
+/// Visits every strided run moving the logical box `logical` from `from` to `into` without
+/// intermediate heap allocations for tensors of up to [`STACK_DIMS`] dimensions.
+fn for_each_region_run(
+    logical: &[Span],
+    from: &View<'_>,
+    into: &View<'_>,
+    emit: impl FnMut(Run) -> Result<()>,
+) -> Result<()> {
+    if from.element != into.element {
+        return Err(Error::Manifest(
+            "a block's source and target elements differ in size".into(),
+        ));
+    }
+    if logical.len() <= STACK_DIMS {
+        let n = logical.len();
+        let mut dims = [(0_u64, 0_u64, 0_u64); STACK_DIMS];
+        let mut source_local = [0_u64; STACK_DIMS];
+        let mut target_local = [0_u64; STACK_DIMS];
+        for (dim, span) in logical.iter().enumerate() {
+            let missing = || Error::Manifest(format!("a block is not held along dimension {dim}"));
+            let (source_start, source_step) = from.locate(dim, span).ok_or_else(missing)?;
+            let (target_start, target_step) = into.locate(dim, span).ok_or_else(missing)?;
+            source_local[dim] = source_start;
+            target_local[dim] = target_start;
+            dims[dim] = (
+                span.count,
+                source_step * from.strides[dim] * from.element,
+                target_step * into.strides[dim] * into.element,
+            );
+        }
+        let source_base = from.address(&source_local[..n]);
+        let target_base = into.address(&target_local[..n]);
+        return for_each_run_two_sides(source_base, target_base, &dims[..n], from.element, emit);
+    }
     let mut dims = Vec::with_capacity(logical.len());
     let mut source_local = Vec::with_capacity(logical.len());
     let mut target_local = Vec::with_capacity(logical.len());
@@ -2305,36 +2757,86 @@ fn region_runs(logical: &[Span], from: &View<'_>, into: &View<'_>) -> Result<Vec
             target_step * into.strides[dim] * into.element,
         ));
     }
-    if from.element != into.element {
-        return Err(Error::Manifest(
-            "a block's source and target elements differ in size".into(),
-        ));
-    }
     let source_base = from.address(&source_local);
     let target_base = into.address(&target_local);
-    Ok(runs_two_sides(
-        source_base,
-        target_base,
-        &dims,
-        from.element,
-    ))
+    for_each_run_two_sides(source_base, target_base, &dims, from.element, emit)
 }
 
 type Run = ((u64, u64), u64, u64, (u64, u64));
 
-/// The strided runs covering a box whose dimension `d` has `dims[d] =
+/// Visits the strided runs covering a box whose dimension `d` has `dims[d] =
 /// (count, source byte stride, target byte stride)`: the innermost
 /// dimensions contiguous on both sides form a run, the next dimension its
 /// rows, and the rest are enumerated.
-fn runs_two_sides(source: u64, target: u64, dims: &[(u64, u64, u64)], element: u64) -> Vec<Run> {
+fn for_each_run_two_sides(
+    source: u64,
+    target: u64,
+    dims: &[(u64, u64, u64)],
+    element: u64,
+    mut emit: impl FnMut(Run) -> Result<()>,
+) -> Result<()> {
+    if dims.iter().any(|(count, _, _)| *count == 0) {
+        return Ok(());
+    }
+    if dims.len() <= STACK_DIMS {
+        let mut ordered = [(0_u64, 0_u64, 0_u64); STACK_DIMS];
+        let mut len = 0;
+        for &entry in dims {
+            if entry.0 > 1 {
+                ordered[len] = entry;
+                len += 1;
+            }
+        }
+        ordered[..len].sort_by_key(|&(_, source_stride, target_stride)| {
+            (
+                std::cmp::Reverse(target_stride),
+                std::cmp::Reverse(source_stride),
+            )
+        });
+        let mut length = element;
+        while len > 0 {
+            let (count, source_stride, target_stride) = ordered[len - 1];
+            if source_stride == length && target_stride == length {
+                length *= count;
+                len -= 1;
+            } else {
+                break;
+            }
+        }
+        let (rows, source_pitch, target_pitch) = if len > 0 {
+            len -= 1;
+            ordered[len]
+        } else {
+            (1, 0, 0)
+        };
+        let mut index = [0_u64; STACK_DIMS];
+        loop {
+            let (mut s, mut t) = (source, target);
+            for position in 0..len {
+                let (_, source_stride, target_stride) = ordered[position];
+                s += index[position] * source_stride;
+                t += index[position] * target_stride;
+            }
+            emit(((s, t), length, rows, (source_pitch, target_pitch)))?;
+            let mut dim = len;
+            loop {
+                if dim == 0 {
+                    return Ok(());
+                }
+                dim -= 1;
+                index[dim] += 1;
+                if index[dim] < ordered[dim].0 {
+                    break;
+                }
+                index[dim] = 0;
+            }
+        }
+    }
     let mut ordered: Vec<(u64, u64, u64)> = dims
         .iter()
         .copied()
         .filter(|(count, _, _)| *count > 1)
         .collect();
-    if dims.iter().any(|(count, _, _)| *count == 0) {
-        return Vec::new();
-    }
     ordered.sort_by_key(|&(_, source_stride, target_stride)| {
         (
             std::cmp::Reverse(target_stride),
@@ -2351,7 +2853,6 @@ fn runs_two_sides(source: u64, target: u64, dims: &[(u64, u64, u64)], element: u
         }
     }
     let (rows, source_pitch, target_pitch) = ordered.pop().unwrap_or((1, 0, 0));
-    let mut runs = Vec::new();
     let mut index = vec![0_u64; ordered.len()];
     loop {
         let (mut s, mut t) = (source, target);
@@ -2359,11 +2860,11 @@ fn runs_two_sides(source: u64, target: u64, dims: &[(u64, u64, u64)], element: u
             s += index[position] * source_stride;
             t += index[position] * target_stride;
         }
-        runs.push(((s, t), length, rows, (source_pitch, target_pitch)));
+        emit(((s, t), length, rows, (source_pitch, target_pitch)))?;
         let mut dim = ordered.len();
         loop {
             if dim == 0 {
-                return runs;
+                return Ok(());
             }
             dim -= 1;
             index[dim] += 1;
@@ -2375,7 +2876,7 @@ fn runs_two_sides(source: u64, target: u64, dims: &[(u64, u64, u64)], element: u
     }
 }
 
-/// The strided runs covering a box of one side, as [`runs_two_sides`].
+/// The strided runs covering a box of one side, as [`for_each_run_two_sides`].
 fn runs_one_side(
     base: u64,
     counts: &[u64],
@@ -2387,15 +2888,25 @@ fn runs_one_side(
         .zip(strides)
         .map(|(count, stride)| (*count, *stride, *stride))
         .collect();
-    runs_two_sides(base, base, &dims, element)
-        .into_iter()
-        .map(|((offset, _), length, rows, (pitch, _))| (offset, length, rows, pitch))
-        .collect()
+    let mut out = Vec::new();
+    let _ = for_each_run_two_sides(
+        base,
+        base,
+        &dims,
+        element,
+        |((offset, _), length, rows, (pitch, _))| {
+            out.push((offset, length, rows, pitch));
+            Ok(())
+        },
+    );
+    out
 }
 
 /// Merge copies that continue one another into longer runs or more rows.
 fn merge_copies(mut copies: Vec<Copy>) -> Vec<Copy> {
-    copies.sort_by_key(|copy| {
+    // Disjoint target writes make `(target.rank, target.space, target.offset)` unique, so
+    // unstable sort produces the exact same canonical order without merge-buffer allocation.
+    copies.sort_unstable_by_key(|copy| {
         (
             copy.target.rank,
             copy.target.space,

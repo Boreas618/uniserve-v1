@@ -436,6 +436,81 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
     ),
+    # Batch allocation checks combined quota (S1) and calibrated GPU room (S10) at request and
+    # observed settlement, and settles atomically all-or-nothing (S11 BatchAtomicity).
+    Hazard(
+        "NoBatchAdmission",
+        "QuotaBound",
+        (
+            mutation(
+                "tensors/batch.rs",
+                "if !self.admits(d, location, 0, total) {",
+                "if false && !self.admits(d, location, 0, total) {",
+            ),
+        ),
+    ),
+    Hazard(
+        "BatchStatedAdmission",
+        "QuotaBound",
+        (
+            mutation(
+                "tensors/batch.rs",
+                "if !self.admits(owner, location, asked_total, obs_total) {",
+                "if false && !self.admits(owner, location, asked_total, obs_total) {",
+            ),
+        ),
+    ),
+    Hazard(
+        "NoBatchDeviceAdmission",
+        "DeviceBound",
+        (
+            mutation(
+                "tensors/batch.rs",
+                "if !self.device_admits(location, 0, total) {",
+                "if false && !self.device_admits(location, 0, total) {",
+            ),
+        ),
+    ),
+    Hazard(
+        "PartialBatchGrant",
+        "BatchAtomicity",
+        (
+            mutation(
+                "tensors/batch.rs",
+                """            Some(reason) => {
+                self.finish_allocated_batch_refuse(ab, holder, reason);
+            }""",
+                """            Some(Refusal::QuotaExceeded) if ab.bytes.is_some() => {
+                let obs = ab.bytes.unwrap();
+                let mut granted: Vec<(StorageId, u64)> = Vec::new();
+                let mut freed: Vec<StorageId> = Vec::new();
+                let mut i: usize = 0;
+                while i < ab.storages.len() {
+                    let s = ab.storages[i];
+                    let b = obs[i];
+                    let old_sz = self.storages.get(&s).unwrap().size;
+                    if self.admits(owner, location, old_sz, b) && self.device_admits(location, old_sz, b) {
+                        self.update_storage(s, b, StorageState::Allocated(StorageHolder::Proc(holder)));
+                        granted.push((s, b));
+                    } else {
+                        self.remove_storage(s);
+                        freed.push(s);
+                    }
+                    i += 1;
+                }
+                if !granted.is_empty() {
+                    self.outputs.push_back(Output::GrantingBatch(GrantingBatch { storages: granted, location }));
+                }
+                if !freed.is_empty() {
+                    self.outputs.push_back(Output::Release(Release { storages: freed }));
+                }
+            }
+            Some(reason) => {
+                self.finish_allocated_batch_refuse(ab, holder, reason);
+            }""",
+            ),
+        ),
+    ),
 )
 
 

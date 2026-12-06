@@ -154,6 +154,179 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
     lemma_device_kept(pre, post, None);
 }
 
+pub(crate) proof fn lemma_step_allocate_batch_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    location: LocationId,
+    batch: Map<StorageId, nat>,
+)
+    requires
+        pre.spec_inv(),
+        spec_allocate_batch(pre, post, proc_id, location, batch),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+        spec_batch_atomicity_step(pre, post),
+{
+    let d = pre.procs[proc_id].identity.deployment;
+    assert forall|s: StorageId| #[trigger] pre.storages.contains_key(s) implies
+        !batch.contains_key(s) && post.storages.contains_key(s) && post.storages[s] == pre.storages[s]
+    by {};
+    assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) && !pre.storages.contains_key(s)
+    implies {
+        &&& batch.contains_key(s)
+        &&& post.storages[s].location == location
+        &&& post.storages[s].owner == d
+        &&& post.storages[s].state == StorageState::Allocating(StorageHolder::Proc(proc_id))
+    } by {
+        assert(batch.contains_key(s));
+    };
+    assert(post.dep_and_quota_inv());
+    assert(post.proc_inv());
+    assert(post.tensor_inv());
+    assert(post.task_inv());
+    assert(post.reserved_live());
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (location != g ==> post.shrinks_at(pre, dd, g)) by {
+        if dd != d || g != location {
+            assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
+                pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
+            by {
+                assert(!batch.contains_key(s));
+            };
+            lemma_usage_le_frame(pre, post, dd, g);
+            assert(pre.fits(dd, g));
+        }
+    };
+    lemma_device_kept(pre, post, Some(location));
+}
+
+pub(crate) proof fn lemma_step_allocated_batch_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    batch: Map<StorageId, nat>,
+)
+    requires
+        pre.spec_inv(),
+        spec_allocated_batch(pre, post, batch),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+        spec_batch_atomicity_step(pre, post),
+{
+    let (p, d, loc) = choose|p: ProcId, d: DeploymentId, loc: LocationId| {
+        &&& pre.is_connected(p)
+        &&& forall|s: StorageId| #[trigger] batch.contains_key(s) ==> {
+            &&& pre.storages.contains_key(s)
+            &&& pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(p))
+            &&& pre.storages[s].owner == d
+            &&& pre.storages[s].location == loc
+            &&& pre.storages[s].size <= batch[s]
+        }
+        &&& post.storages == pre.storages.union_prefer_right(
+            Map::new(
+                batch.dom(),
+                |s: StorageId| SpecStorage {
+                    size: batch[s],
+                    state: StorageState::Allocated(StorageHolder::Proc(p)),
+                    ..pre.storages[s]
+                },
+            ),
+        )
+        &&& spec_fits_at(post, d, loc)
+        &&& post.device_fits(loc)
+    };
+    assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies
+        pre.storages.contains_key(s)
+        && (!batch.contains_key(s) ==> post.storages[s] == pre.storages[s])
+    by {};
+    assert forall|s: StorageId| #[trigger] pre.storages.contains_key(s) implies
+        post.storages.contains_key(s)
+    by {};
+    assert forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id) implies
+        !batch.contains_key(pre.tensors[id].storage)
+    by {
+        let s = pre.tensors[id].storage;
+        if batch.contains_key(s) {
+            assert(pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(p)));
+        }
+    };
+    assert(post.dep_and_quota_inv());
+    assert(post.proc_inv());
+    assert(post.tensor_inv());
+    assert(post.task_inv());
+    assert(post.reserved_live());
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (loc != g ==> post.shrinks_at(pre, dd, g)) by {
+        if dd != d || g != loc {
+            assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
+                pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
+            by {
+                assert(!batch.contains_key(s));
+            };
+            lemma_usage_le_frame(pre, post, dd, g);
+            assert(pre.fits(dd, g));
+        }
+    };
+    lemma_device_kept(pre, post, Some(loc));
+}
+
+pub(crate) proof fn lemma_step_unallocate_batch_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    storages: Set<StorageId>,
+)
+    requires
+        pre.spec_inv(),
+        spec_unallocate_batch(pre, post, storages),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+        spec_batch_atomicity_step(pre, post),
+{
+    assert forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id) implies
+        !storages.contains(pre.tensors[id].storage)
+    by {
+        let s = pre.tensors[id].storage;
+        if storages.contains(s) {
+            assert(pre.storages[s].pending());
+        }
+    };
+    assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies
+        pre.storages.contains_key(s) && post.storages[s] == pre.storages[s]
+    by {};
+    assert(post.dep_and_quota_inv());
+    assert(post.proc_inv());
+    assert(post.tensor_inv());
+    assert(post.task_inv());
+    assert(post.reserved_live());
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
+        lemma_usage_le_frame(pre, post, dd, g);
+        assert(pre.fits(dd, g));
+    };
+    lemma_device_kept(pre, post, None);
+}
+
 pub(crate) proof fn lemma_step_derive_preserves(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
