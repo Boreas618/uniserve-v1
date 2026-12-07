@@ -14,19 +14,20 @@
 //!
 //! ## What the worker hands a runner
 //!
-//! The worker thread owns the rank's device block tables ([`BlockTables`]): the buffer pool's
+//! The worker thread owns the rank's device block tables ([`PageTable`]): the buffer pool's
 //! completions the scheduler maps and the requests it has the worker stamp change them, as jobs
 //! of the worker's queue, so the tables a batch sees are those of every job before it. The
 //! runners read them and keep none of their own. For every batch, the worker calls in this
 //! order:
 //!
-//! 1. [`Runner::write_tables`] on every runner of the rank, with the positions whose entries
-//!    changed since the tables were last written ([`BlockTables::changes`]), each change until
-//!    every runner wrote it ([`BlockTables::written`]): a write that failed is stated again to
-//!    the next batch. A runner that keeps a device block table writes them into it before its
-//!    next forward reads it, and resets the per-unit state of the units a change marks `reset`.
+//! 1. [`Runner::write_tables`] on every runner of the rank, with the rank's [`PageTable`] holding
+//!    the positions whose entries changed since the tables were last written
+//!    ([`PageTable::pending`]), each pending position until every runner wrote it
+//!    ([`PageTable::mark_written`]): a write that failed is stated again to the next batch. A
+//!    runner that keeps a device block table writes them into it before its next forward reads it,
+//!    and resets the per-unit state of the units an entry marks `reset`.
 //! 2. [`Runner::copy`] on the runners whose memory holds the copies that start with the batch
-//!    ([`BlockTables::start_copy`]), when there are any, each runner once with its copies in the
+//!    ([`PageTable::start_copy`]), when there are any, each runner once with its copies in the
 //!    order they were queued. Copies start only with a batch the engine numbered and that every
 //!    rank of the group runs; never with an expert join, or a batch one rank runs alone.
 //! 3. [`Runner::execute`] with the batch and the tables.
@@ -69,9 +70,9 @@
 //!
 //! - Every address a forward reads or writes in a request's memory comes from the tables: a
 //!   token's cache position, a recurrent-state checkpoint's position or a media product's
-//!   position, each turned into pages by [`BlockTables::pages`] under the
+//!   position, each turned into pages by [`PageTable::pages`] under the
 //!   row's slot. A position without an entry is refused before anything is launched.
-//! - A batch writes only entries [`BlockTables::writable`] states writable; a row that would write
+//! - A batch writes only entries [`PageTable::writable`] states writable; a row that would write
 //!   a read-only entry, or a position without an entry, is refused before anything is launched.
 //! - [`Runner::copy`] issues each copy from its first run to its second on the rank's copy stream,
 //!   and writes nothing but the second run. It returns the pending work of every copy it issued,
@@ -109,7 +110,7 @@ use self::graphs::Graphs;
 use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
 use crate::error::Result;
 use crate::error::Waker;
-use crate::memory::tables::{BlockCopy, BlockTables, Change};
+use crate::memory::pool::{BlockCopy, PageTable};
 
 pub use crate::error::RunnerId;
 
@@ -474,7 +475,7 @@ pub trait Runner: Forward {
     ///
     /// A batch no bucket holds, columns the runner refuses, or a position the tables hold no
     /// entry for, or a writable one for, where the batch writes.
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Bucket>;
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<Bucket>;
 
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. Returns the outputs with the observed end of the step's work on every stream of
@@ -492,7 +493,7 @@ pub trait Runner: Forward {
     fn execute(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
     ) -> Result<Event<Completed, BatchOutput>>;
 
     /// Starts the work of `batch`, a batch with rows, that runs on beyond this call, and returns
@@ -515,7 +516,7 @@ pub trait Runner: Forward {
     fn start(
         &mut self,
         batch: &std::sync::Arc<ScheduleOutput>,
-        tables: &BlockTables,
+        tables: &PageTable,
         copies: &mut Option<Event<Pending>>,
         resume: Waker,
     ) -> Result<bool> {
@@ -533,21 +534,23 @@ pub trait Runner: Forward {
         Ok(())
     }
 
-    /// The rank's device block tables changed at `changes` since the last call, in slot, class
-    /// and position order: each states the run a position holds now, or none, and whether the
-    /// run's units are new to their owner and must be reset before a forward reads them. Called
-    /// on every runner of the rank before the forward of every batch, with every change until every runner wrote it: after a failed write the same changes, and
-    /// those made since, are passed again, so writing a change twice must leave what writing it
-    /// once does. Returns the pending work of the writes and resets it issued, which the end of
-    /// the batch they precede covers.
+    /// Synchronizes all pending entries of `tables` ([`PageTable::pending`], in slot, class and
+    /// position order) into this runner's device page tables: each entry states the pages a
+    /// position holds now (or empty when cleared) and whether newly placed pages must be reset
+    /// before a forward reads them. Called on every runner of the rank before the forward of every
+    /// batch, with the same pending entries until every runner succeeds
+    /// ([`PageTable::mark_written`]): after a failed write the same entries, and those made since,
+    /// are passed again, so writing an entry twice must leave what writing it once does. Returns
+    /// the pending work of the writes and resets it issued, which the end of the batch they
+    /// precede covers.
     ///
     /// # Errors
     ///
     /// What writing the device's table fails with; the batch then fails, and its failure observes
     /// the device before anything is given up. The default keeps no device table, accepts every
-    /// change and issues nothing.
-    fn write_tables(&mut self, changes: &[Change]) -> Result<Event<Pending>> {
-        let _ = changes;
+    /// entry and issues nothing.
+    fn write_tables(&mut self, tables: &PageTable) -> Result<Event<Pending>> {
+        let _ = tables;
         Ok(Event::empty())
     }
 

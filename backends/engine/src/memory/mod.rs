@@ -8,7 +8,7 @@
 //! | Module | Holds |
 //! | --- | --- |
 //! | [`allocation`] | [`Storage`](allocation::Storage): one allocation the rank owns or maps, and the tensor over a window of it that execution lends to a forward |
-//! | [`pool`] | [`KvCacheMemory`](pool::KvCacheMemory): the rank's device arena of request pages, its page tables and host tier, lent to a forward as the blocks of the model's appended contexts ([`Blocks`](pool::Blocks)) |
+//! | [`pool`] | [`KvCacheMemory`](pool::KvCacheMemory): the rank's device arena of request pages, its unified [`PageTable`](pool::PageTable) and host tier, lent to a forward as the blocks of the model's appended contexts ([`Blocks`](pool::Blocks)) |
 //! | [`context`] | The layout of the contexts a model declares, as the base derives it: each one's declaration ([`ContextLayout`](context::ContextLayout)) and the fields of an overwritten context's layers |
 //! | [`client`] | [`StorageClient`](client::StorageClient): the rank's connection to the Storage Server, the exclusive storages it takes there and its share of each GPU's quota |
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |
@@ -19,7 +19,6 @@
 //! | [`derive`] | A starting rank's weights derived on its GPU from the copies another epoch retains, by the copy manifest, instead of read from the checkpoint |
 //! | [`offload`] | [`HostLayers`](offload::HostLayers): the layer stack a rank's blocks keep in host storage (`weights = "host"`), its weights' host copies and the device slots its layers stream through |
 //! | [`reload`] | A second load of a serving model: its order compared with the one that serves, and the load that publishes what changed for an update in place |
-//! | [`tables`] | [`BlockTables`](tables::BlockTables): the device block table of one rank of a worker group as its worker keeps it on the host, fed by the buffer pool's completions |
 //!
 //! ## Two kinds of device storage
 //!
@@ -57,7 +56,6 @@ pub(crate) mod manifest;
 pub mod offload;
 pub mod pool;
 pub mod reload;
-pub mod tables;
 pub mod weights;
 
 /// The key `weight` is filed under at the Storage Server, before the GPU that holds a copy is

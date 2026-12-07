@@ -24,7 +24,7 @@ use super::{Change, Closing, Watermark, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
-use crate::memory::tables::{BlockCopy, BlockTables};
+use crate::memory::pool::{BlockCopy, PageTable};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::step::{PageWork, PageWorkHook};
@@ -243,7 +243,7 @@ impl Runner for LoggingRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<Bucket> {
         let _ = tables;
         let bucket = self
             .graphs
@@ -260,7 +260,7 @@ impl Runner for LoggingRunner {
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,
-        tables: &BlockTables,
+        tables: &PageTable,
         _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Waker,
     ) -> Result<bool> {
@@ -278,7 +278,7 @@ impl Runner for LoggingRunner {
     fn execute(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         // The landing of a batch `start` launched, once its device work ended.
         if let Some(at) = self.launched.iter().position(|id| *id == batch.id.0) {
@@ -341,18 +341,15 @@ impl Runner for LoggingRunner {
     }
 
     /// States each position a write is passed, refusing the writes the test asked it to.
-    fn write_tables(
-        &mut self,
-        changes: &[crate::memory::tables::Change],
-    ) -> Result<platform::Event<platform::Pending>> {
+    fn write_tables(&mut self, tables: &PageTable) -> Result<platform::Event<platform::Pending>> {
         let Some(refusing) = self.writes.as_mut() else {
             return Ok(platform::Event::empty());
         };
-        let positions: Vec<(u32, u32, Option<Run>)> = changes
-            .iter()
-            .map(|change| {
-                let run = change.pages.as_ref().map(|pages| run_of(&pages[0]));
-                (change.slot, change.position, run)
+        let positions: Vec<(u32, u32, Option<Run>)> = tables
+            .pending()
+            .map(|entry| {
+                let run = entry.pages.first().map(run_of);
+                (entry.slot, entry.position, run)
             })
             .collect();
 
@@ -464,7 +461,7 @@ fn spawn(
     regions: &[u8],
 ) -> Worker {
     let mapped: Vec<(u8, u64)> = regions.iter().map(|&region| (region, UNIT)).collect();
-    let tables = BlockTables::new(watermark.group(), &mapped, &[0; 4]);
+    let tables = PageTable::new(watermark.group(), &mapped, &[0; 4]);
     Worker::spawn(
         None,
         runners,

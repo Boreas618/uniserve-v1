@@ -14,9 +14,8 @@ use std::sync::Arc;
 
 use engine::memory::client::StorageClient;
 use engine::memory::offload::Scope as Offloaded;
-use engine::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory, segments};
+use engine::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory, PendingEntry, segments};
 use engine::memory::reload::{MetaWeights, Reload, paired};
-use engine::memory::tables::Change;
 use engine::memory::weights::WeightStore;
 use platform::DeviceId;
 use storage::{Claim, Claimant, Client, Role, Scope};
@@ -751,16 +750,17 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         offset: PAGE * align,
         bytes: layout.appended().next().unwrap().1.block_bytes(),
     };
-    let placed = Change {
+    let placed_pages = [block];
+    let placed = PendingEntry {
         slot: 1,
         class: 0,
         position: 0,
-        pages: Some(vec![block]),
+        pages: &placed_pages,
         reset: true,
         imported: false,
         writable: true,
     };
-    second.apply(&[placed], Some(&stream)).unwrap();
+    second.sync_entries([placed], Some(&stream)).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read_device(&their_flag, &stream), [0]);
 }
@@ -813,21 +813,28 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     // A block holds a page for each of its two layers side by side: slot 1's first block placed
     // at page 1 (pages 1 and 2), its second at page 5 (pages 5 and 6), apart from the first.
     let appended = layout.appended().next().unwrap().1;
-    let placed = |position: u32, first: u64| Change {
-        slot: 1,
-        class: 0,
-        position,
-        pages: Some(vec![storage::runtime::Page {
+    let page_at = |first: u64| {
+        [storage::runtime::Page {
             arena: 0,
             offset: first * appended.align,
             bytes: appended.block_bytes(),
-        }]),
-        reset: true,
-        imported: false,
-        writable: true,
+        }]
     };
+    let pages0 = page_at(1);
+    let pages1 = page_at(5);
+    fn placed(position: u32, pages: &[storage::runtime::Page]) -> PendingEntry<'_> {
+        PendingEntry {
+            slot: 1,
+            class: 0,
+            position,
+            pages,
+            reset: true,
+            imported: false,
+            writable: true,
+        }
+    }
     cache
-        .apply(&[placed(0, 1), placed(1, 5)], Some(&stream))
+        .sync_entries([placed(0, &pages0), placed(1, &pages1)], Some(&stream))
         .unwrap();
     stream.synchronize().unwrap();
 
@@ -905,16 +912,17 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         offset: align,
         bytes: layout.appended().next().unwrap().1.block_bytes(),
     };
-    let placed = Change {
+    let placed_pages = [block];
+    let placed = PendingEntry {
         slot: 1,
         class: 0,
         position: 0,
-        pages: Some(vec![block]),
+        pages: &placed_pages,
         reset: true,
         imported: false,
         writable: true,
     };
-    cache.apply(&[placed], Some(&stream)).unwrap();
+    cache.sync_entries([placed], Some(&stream)).unwrap();
     stream.synchronize().unwrap();
 
     for index in 1..=2 {

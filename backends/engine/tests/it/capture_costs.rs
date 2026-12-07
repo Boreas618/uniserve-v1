@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
-use engine::memory::tables::BlockTables;
+use engine::memory::pool::PageTable;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Costs, FirstUses, Graph, Graphs};
 use engine::runner::{Forward, Runner};
@@ -202,7 +202,7 @@ impl Runner for LayeredRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         let bucket = self
             .graphs
             .select(|bucket| bucket.holds(&batch.shape))
@@ -221,7 +221,7 @@ impl Runner for LayeredRunner {
     fn execute(
         &mut self,
         _batch: &ScheduleOutput,
-        _tables: &BlockTables,
+        _tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the measurement drives the graphs itself"))
     }
@@ -253,7 +253,7 @@ fn step_batch(rows: u32) -> ScheduleOutput {
 /// One served step of `rows` rows: its time, from its preparation to the device's completion,
 /// and its logits.
 fn step(runner: &mut LayeredRunner, rows: u32) -> TestResult<(Duration, Vec<Vec<f32>>)> {
-    let tables = BlockTables::new(GroupId(0), &[], &[]);
+    let tables = PageTable::new(GroupId(0), &[], &[]);
     let began = Instant::now();
     let bucket = runner.prepare_inputs(&step_batch(rows), &tables)?;
     let outputs = runner.graphs.replay(&bucket)?;

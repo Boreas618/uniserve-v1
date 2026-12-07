@@ -18,8 +18,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, OwnerId, Page, Request, RequestId};
 
-use crate::memory::pool::CacheLayout;
-use crate::memory::tables::BlockTables;
+use crate::memory::pool::{CacheLayout, PageTable};
 use crate::process::topology::ranks::ProbeBlock;
 
 /// Canonical IEEE-754 quiet NaN 32-bit word (`0x7FC0_0000`) written to every unallocated and
@@ -72,7 +71,7 @@ impl std::fmt::Display for PoisonTampering {
 /// arena.
 #[derive(Clone, Debug)]
 pub(crate) struct PoisonLayout {
-    /// Active blocks mapped into the replay slots' [`BlockTables`].
+    /// Active blocks mapped into the replay slots' [`PageTable`].
     pub(crate) active_blocks: Vec<ProbeBlock>,
     /// Merged contiguous byte ranges belonging strictly to active slots (the only bytes cleared
     /// to zero before replay after the whole arena is filled with `0x7FC0_0000`).
@@ -314,20 +313,20 @@ fn merge_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
     merged
 }
 
-/// Builds the sanitizer's [`BlockTables`] mapping only the active slots' blocks from `poison`.
+/// Builds the sanitizer's [`PageTable`] mapping only the active slots' blocks from `poison`.
 /// Every bystander guard block remains unmapped from all slot tables.
 pub(crate) fn poison_tables(
     layout: &CacheLayout,
     pages: &[u32],
     poison: &PoisonLayout,
-) -> Result<BlockTables> {
+) -> Result<PageTable> {
     let slots = pages.len() as u32;
     let shapes: Vec<usize> = layout
         .classes
         .iter()
         .map(|class| class.pages().len())
         .collect();
-    let mut tables = BlockTables::new(GroupId(0), &[(0, 1)], &shapes);
+    let mut tables = PageTable::new(GroupId(0), &[(0, 1)], &shapes);
     let mut request = 1_u64;
     let mut next_request = || {
         let id = RequestId(request);

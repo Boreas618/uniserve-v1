@@ -21,7 +21,7 @@ use storage::runtime::GroupId;
 
 use super::{FirstUses, Graphs, Prepared};
 use crate::error::{Error, Result};
-use crate::memory::tables::BlockTables;
+use crate::memory::pool::PageTable;
 use crate::runner::buckets::Bucket;
 use crate::runner::{Forward, Runner};
 use testkit::serving::unlaunched_kernel;
@@ -273,7 +273,7 @@ impl Runner for TinyRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         let bucket = self
             .graphs
             .select(|bucket| bucket.holds(&batch.shape))
@@ -293,7 +293,7 @@ impl Runner for TinyRunner {
     fn execute(
         &mut self,
         _batch: &ScheduleOutput,
-        _tables: &BlockTables,
+        _tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("a runner with no device executes nothing"))
     }
@@ -322,8 +322,8 @@ fn batch(ids: &[i32], bound: u32) -> ScheduleOutput {
 }
 
 /// The device block table of a rank whose requests hold nothing.
-fn tables() -> BlockTables {
-    BlockTables::new(GroupId(0), &[], &[])
+fn tables() -> PageTable {
+    PageTable::new(GroupId(0), &[], &[])
 }
 
 /// The modules the launch entries `keys` name, of `operator` alone when one is named, each
@@ -610,14 +610,14 @@ impl Runner for Writes {
         }))
     }
 
-    fn prepare_inputs(&mut self, _batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, _batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         Err(Error::State("the runner only profiles"))
     }
 
     fn execute(
         &mut self,
         _batch: &ScheduleOutput,
-        _tables: &BlockTables,
+        _tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the runner only profiles"))
     }

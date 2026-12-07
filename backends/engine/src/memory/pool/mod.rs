@@ -3,9 +3,9 @@
 //!
 //! The buffer pool in the Storage Server places every page of a request's contexts in the
 //! arena of its group's memory, a byte range at a multiple of the page's alignment its allocator
-//! chose (`hlse::allocator`); its completions reach the rank's host tables
-//! ([`BlockTables`](crate::memory::tables::BlockTables)), whose changes this module writes into
-//! the device tables. [`KvCacheMemory`] owns:
+//! chose (`hlse::allocator`); its completions reach the rank's host [`PageTable`], whose pending
+//! entries this module synchronizes directly into the device [`PageTable<DeviceTableStorage>`].
+//! [`KvCacheMemory`] owns:
 //!
 //! - the **arena** ([`arena`]): the region's memory at the host's Storage Server, and the rank's
 //!   step pages after it ([`step`]): the spare pages of the request slots' state rings, which no
@@ -40,9 +40,9 @@
 //!
 //! 1. [`KvCacheMemory::move_pages`]: the moves the buffer pool asked for, each page copied to its
 //!    new place on the batch's stream, behind every batch that read it;
-//! 2. [`KvCacheMemory::apply`]: the host tables' changes since the last batch, on the batch's
-//!    stream: the per-page state of the pages placed since is reset, and the table rows that
-//!    changed are written;
+//! 2. [`KvCacheMemory::sync_tables`]: the host [`PageTable`]'s pending entries since the last
+//!    batch, on the batch's stream: the per-page state of the pages placed since is reset, and the
+//!    table rows that changed are written;
 //! 3. [`KvCacheMemory::copy`]: the copies the batch takes, between the arena and the host tier,
 //!    whose event the batch's end waits for;
 //! 4. the batch's state restores ([`KvCacheMemory::copy_states`]): a checkpoint's pages copied
@@ -65,7 +65,7 @@ pub(crate) mod per_page;
 pub mod publisher;
 pub mod segments;
 pub(crate) mod step;
-pub(crate) mod tables;
+pub mod tables;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -95,15 +95,16 @@ pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
 use self::step::StepPages;
 pub use self::tables::{
-    AppendedStepData, AppendedStepView, DEFAULT_QUEUE_DEPTH, PageTables, StepDescData,
-    StepDescShape, StepDescView,
+    AppendedStepData, AppendedStepView, BlockCopy, DEFAULT_QUEUE_DEPTH, DeviceTableStorage,
+    HostTableStorage, LinearTableStorage, MetaTableStorage, PageMove, PageTable, PageTableStorage,
+    PendingEntry, StepDescData, StepDescShape, StepDescView, TableEntry, TableRingStorage,
+    WordWrite,
 };
 use crate::batch::ScheduleOutput;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
-use crate::memory::tables::{BlockTables, Change};
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
@@ -162,8 +163,8 @@ impl KvCacheConfig {
     pub(crate) fn fixed_bytes(&self) -> u64 {
         let step = self.step_pages().bytes();
         let tables_bytes = match self.write_protection {
-            WriteProtection::Off => PageTables::bytes(&self.layout, self.slots, self.width),
-            WriteProtection::Always => PageTables::ring_bytes(
+            WriteProtection::Off => PageTable::bytes(&self.layout, self.slots, self.width),
+            WriteProtection::Always => PageTable::ring_bytes(
                 &self.layout,
                 self.slots,
                 self.width,
@@ -270,13 +271,11 @@ impl ShapePages {
     }
 }
 
-/// Reusable per-step scratch buffers for [`KvCacheMemory::apply`] so steady-state table/reset
-/// application performs zero per-step heap allocations.
+/// Reusable per-step scratch buffers for [`KvCacheMemory::sync_entries`] so steady-state
+/// table/reset synchronization performs zero per-step heap allocations.
 #[derive(Default)]
 struct ApplyScratch {
-    held: Vec<Change>,
-    /// Recycled `Vec<Page>` buffers returned from `held` between steps.
-    page_pool: Vec<Vec<Page>>,
+    entries: Vec<TableEntry>,
     resets: Vec<(u8, usize)>,
     raised: Vec<(u8, usize)>,
     cleared_rw: Vec<(u64, u64)>,
@@ -287,17 +286,9 @@ struct ApplyScratch {
 }
 
 impl ApplyScratch {
-    /// Clears all scratch vectors while retaining their heap capacities and recycling `held`'s
-    /// inner `Vec<Page>` allocations into `page_pool`.
+    /// Clears all scratch vectors while retaining their heap capacities.
     fn clear(&mut self) {
-        for change in self.held.drain(..) {
-            if let Some(mut pages) = change.pages {
-                pages.clear();
-                if self.page_pool.len() < 256 {
-                    self.page_pool.push(pages);
-                }
-            }
-        }
+        self.entries.clear();
         self.resets.clear();
         self.raised.clear();
         self.cleared_rw.clear();
@@ -306,31 +297,6 @@ impl ApplyScratch {
         self.byte_runs.clear();
         self.index_runs.clear();
     }
-
-    /// Populates `self.held` with cloned changes whose class `< classes`, reusing pooled
-    /// `Vec<Page>` capacities instead of allocating per change.
-    fn populate_held(&mut self, changes: &[Change], classes: usize) {
-        self.clear();
-        for change in changes {
-            if usize::from(change.class) >= classes {
-                continue;
-            }
-            let pages = change.pages.as_ref().map(|src| {
-                let mut buf = self.page_pool.pop().unwrap_or_default();
-                buf.extend_from_slice(src);
-                buf
-            });
-            self.held.push(Change {
-                slot: change.slot,
-                class: change.class,
-                position: change.position,
-                pages,
-                reset: change.reset,
-                imported: change.imported,
-                writable: change.writable,
-            });
-        }
-    }
 }
 
 /// The arena of one rank: its storage, tables, per-page state, publisher, workspace and host tier.
@@ -338,7 +304,7 @@ pub struct KvCacheMemory {
     config: KvCacheConfig,
     arena: Arena,
     step: StepPages,
-    tables: PageTables,
+    tables: PageTable<DeviceTableStorage>,
     per_page: Vec<PerPage>,
     /// Stream-ordered `MutableArena -> ImmutableArena` publisher.
     publisher: Publisher,
@@ -402,7 +368,7 @@ impl KvCacheMemory {
             defer_shared_prefix: None,
         };
         let arena = Arena::meta(config.units, config.unit_bytes, step.bytes(), protection)?;
-        let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
+        let tables = PageTable::meta_device(&config.layout, config.slots, config.width)?;
         let per_page = per_page_states(&config.layout, arena.appended_bytes(), None)?;
 
         Ok(Self {
@@ -459,14 +425,14 @@ impl KvCacheMemory {
         // reclaim they trigger comes from the predecessor's still-unshared `ImmutableArena` empty
         // tail instead of waiting on running requests in `MutableArena`.
         let tables = if config.write_protection == WriteProtection::Off {
-            PageTables::open_linear(
+            PageTable::open_linear_device(
                 &config.layout,
                 (config.slots, config.width),
                 (device, stream),
                 tables::STAGING_BYTES,
             )?
         } else {
-            PageTables::open_ring(
+            PageTable::open_ring_device(
                 &config.layout,
                 (config.slots, config.width),
                 StepDescShape::default(),
@@ -759,14 +725,15 @@ impl KvCacheMemory {
         self.per_page(class)?.tensors()
     }
 
-    /// The rank's hardware write-protected [`PageTables`] (`TableRing` + merged `StepDesc`).
-    pub fn tables(&self) -> &PageTables {
+    /// The rank's hardware write-protected [`PageTable<DeviceTableStorage>`] (`TableRing` + merged
+    /// `StepDesc`).
+    pub fn tables(&self) -> &PageTable<DeviceTableStorage> {
         &self.tables
     }
 
-    /// Mutable access to the rank's [`PageTables`] for ring slot rotation, `StepDesc` staging,
-    /// and `Behind` read-lease tracking.
-    pub fn tables_mut(&mut self) -> &mut PageTables {
+    /// Mutable access to the rank's [`PageTable<DeviceTableStorage>`] for ring slot rotation,
+    /// `StepDesc` staging, and `Behind` read-lease tracking.
+    pub fn tables_mut(&mut self) -> &mut PageTable<DeviceTableStorage> {
         &mut self.tables
     }
 
@@ -802,7 +769,10 @@ impl KvCacheMemory {
     /// A class that is no appended class of the arena.
     pub fn blocks(&self, class: u8) -> Result<Blocks> {
         let appended = self.appended(class)?;
-        let tables = (self.tables.pages(class)?, self.tables.writable(class)?);
+        let tables = (
+            self.tables.pages_tensor(class)?,
+            self.tables.writable_tensor(class)?,
+        );
         Ok(Blocks::new(
             (appended, self.config.layout.positions),
             vec![self.arena.region_view()],
@@ -870,7 +840,7 @@ impl KvCacheMemory {
     /// U32 (`hlse::progress::PrepareArgs::state_tables`); `None` for a model of no
     /// overwritten context.
     pub(crate) fn state_table(&self) -> Result<Option<(Tensor, Tensor)>> {
-        self.tables.state()
+        self.tables.state_tensors()
     }
 
     /// Slot `slot`'s live state of the overwritten context `context` (its index among the
@@ -1134,91 +1104,131 @@ impl KvCacheMemory {
         })
     }
 
-    /// Applies `changes`, the host tables' changes since they were last written
-    /// (`BlockTables::changes`), on `stream` for an arena on a device and with `None` for one
-    /// that holds none: validates every page against its sub-arena's held extent and translates
-    /// `(arena, offset)` to unified `VA_ARENA_BASE` offsets (`ImmutableArena` at `[0, region)`,
-    /// `MutableArena` at `[mut_va_start, mut_va_start + region)`), resets per-page state, clears
-    /// placed pages when requested, and writes changed table entries.
-    pub fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
-        let classes = self.config.layout.classes.len();
+    /// Synchronizes all pending entries from the worker's host [`PageTable`] into this rank's
+    /// device page tables and per-page state on `stream` (`None` for a meta arena), with zero
+    /// intermediate `Change` queue allocations.
+    pub fn sync_tables(&mut self, host: &PageTable, stream: Option<&Stream>) -> Result<()> {
+        self.sync_entries(host.pending(), stream)
+    }
+
+    /// Synchronizes borrowed [`PendingEntry`] updates into this rank's device page tables and
+    /// per-page state on `stream` (`None` for a meta arena): validates every page against its
+    /// sub-arena's held extent, enforces that writable entries never address hardware-RO
+    /// `ImmutableArena`, translates `(arena, offset)` to arena VA offsets (`ImmutableArena` at
+    /// `[0, region)`, `MutableArena` at `[mut_va_start, mut_va_start + region)`), resets per-page
+    /// state, clears placed pages when requested, and writes changed table entries with zero
+    /// steady-state per-step heap allocations.
+    pub fn sync_entries<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = PendingEntry<'a>>,
+        stream: Option<&Stream>,
+    ) -> Result<()> {
         let (arena_rw, arena_ro) = self.region_ids();
         let mut scratch = std::mem::take(&mut self.apply_scratch);
-        scratch.populate_held(changes, classes);
-        let result = self.apply_with_scratch(&mut scratch, arena_rw, arena_ro, stream);
+        scratch.clear();
+        let result =
+            self.sync_entries_with_scratch(entries, &mut scratch, arena_rw, arena_ro, stream);
         scratch.clear();
         self.apply_scratch = scratch;
         result
     }
 
-    fn apply_with_scratch(
+    fn sync_entries_with_scratch<'a>(
         &mut self,
+        entries: impl IntoIterator<Item = PendingEntry<'a>>,
         scratch: &mut ApplyScratch,
         arena_rw: Option<u32>,
         arena_ro: Option<u32>,
         stream: Option<&Stream>,
     ) -> Result<()> {
-        // Validate every page against its sub-arena's held extent and translate `page.offset`
-        // into unified `VA_ARENA_BASE` offsets before touching per-page state or `PageTables`.
-        for change in &mut scratch.held {
-            if let Some(pages) = &mut change.pages {
-                for page in pages.iter_mut() {
-                    if self.arena.is_dual() && change.writable && arena_ro == Some(page.arena) {
-                        return Err(Error::Invalid(format!(
-                            "writable block table entry (slot={}, class={}, position={}) cannot \
-                             address read-only ImmutableArena page (arena={}, offset={})",
-                            change.slot, change.class, change.position, page.arena, page.offset
-                        )));
-                    }
-                    let unified = self.arena.translate_page(page, arena_rw, arena_ro)?;
-                    page.offset = unified;
-                }
-            }
-        }
-
+        let classes = self.config.layout.classes.len();
         let clears = self.config.layout.clears_placed_pages();
         let trace_issues = platform::trace::wants("issue");
         let trace_places = platform::trace::wants("place");
-        for change in scratch.held.iter().filter(|change| change.imported) {
-            let Ok(per_page) = self.per_page(change.class) else {
+
+        // Validate every page against its sub-arena's held extent and translate `page.offset`
+        // into arena VA offsets before touching per-page state or device `PageTable` so any
+        // refusal leaves state untouched.
+        for entry in entries {
+            if usize::from(entry.class) >= classes {
                 continue;
+            }
+            let page = match entry.pages {
+                [] => None,
+                [single] => {
+                    if self.arena.is_dual() && entry.writable && arena_ro == Some(single.arena) {
+                        return Err(Error::Invalid(format!(
+                            "writable block table entry (slot={}, class={}, position={}) cannot \
+                             address read-only ImmutableArena page (arena={}, offset={})",
+                            entry.slot, entry.class, entry.position, single.arena, single.offset
+                        )));
+                    }
+                    let translated = self.arena.translate_page(single, arena_rw, arena_ro)?;
+                    Some(Page {
+                        arena: single.arena,
+                        offset: translated,
+                        bytes: single.bytes,
+                    })
+                }
+                many => {
+                    return Err(Error::Invalid(format!(
+                        "the change of position {} of class {} of request slot {} is refused: \
+                         {} pages for a block of one",
+                        entry.position,
+                        entry.class,
+                        entry.slot,
+                        many.len()
+                    )));
+                }
             };
-            let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
-            for page in change.pages.iter().flatten() {
-                for offset in &offsets {
-                    scratch.raised.push((
-                        change.class,
-                        ((page.offset + offset) / per_page.align) as usize,
-                    ));
+
+            if let Some(page) = page
+                && (entry.imported || entry.reset)
+                && let layout::Class::Appended(appended) =
+                    &self.config.layout.classes[usize::from(entry.class)]
+                && let Some(per_page) = self.per_page.iter().find(|p| p.class == entry.class)
+            {
+                let align = per_page.align;
+                if entry.imported {
+                    for layer in 0..appended.layers {
+                        let offset = appended.layer_offset(layer);
+                        scratch
+                            .raised
+                            .push((entry.class, ((page.offset + offset) / align) as usize));
+                    }
+                }
+                if entry.reset {
+                    for layer in 0..appended.layers {
+                        let offset = appended.layer_offset(layer);
+                        scratch
+                            .resets
+                            .push((entry.class, ((page.offset + offset) / align) as usize));
+                    }
+                    // The whole block is cleared: every page of it lies inside it.
+                    if clears {
+                        if self.arena.is_dual() && arena_ro == Some(page.arena) {
+                            scratch
+                                .cleared_ro
+                                .push((page.offset, page.offset + page.bytes));
+                        } else {
+                            scratch
+                                .cleared_rw
+                                .push((page.offset, page.offset + page.bytes));
+                        }
+                        if trace_places || trace_issues {
+                            scratch.cleared_pages.push(page);
+                        }
+                    }
                 }
             }
-        }
-        for change in scratch.held.iter().filter(|change| change.reset) {
-            let Ok(per_page) = self.per_page(change.class) else {
-                continue;
-            };
-            let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
-            for page in change.pages.iter().flatten() {
-                for offset in &offsets {
-                    let index = (page.offset + offset) / per_page.align;
-                    scratch.resets.push((change.class, index as usize));
-                }
-                // The whole block is cleared: every page of it lies inside it.
-                if clears {
-                    if self.arena.is_dual() && arena_ro == Some(page.arena) {
-                        scratch
-                            .cleared_ro
-                            .push((page.offset, page.offset + page.bytes));
-                    } else {
-                        scratch
-                            .cleared_rw
-                            .push((page.offset, page.offset + page.bytes));
-                    }
-                    if trace_places || trace_issues {
-                        scratch.cleared_pages.push(*page);
-                    }
-                }
-            }
+
+            scratch.entries.push(TableEntry {
+                slot: entry.slot,
+                class: entry.class,
+                position: entry.position,
+                page,
+                writable: entry.writable,
+            });
         }
 
         if let Some(stream) = stream {
@@ -1284,22 +1294,19 @@ impl KvCacheMemory {
             }
         }
         if trace_issues {
-            for change in &scratch.held {
-                let key = (change.slot, change.class);
-                if self.per_page(change.class).is_ok() {
-                    match &change.pages {
-                        Some(pages) => {
-                            self.pending_reads
-                                .entry(key)
-                                .or_default()
-                                .extend(pages.iter().copied());
-                            if change.writable {
+            for &entry in &scratch.entries {
+                let key = (entry.slot, entry.class);
+                if self.per_page(entry.class).is_ok() {
+                    match entry.page {
+                        Some(page) => {
+                            self.pending_reads.entry(key).or_default().push(page);
+                            if entry.writable {
                                 self.writable_blocks
                                     .entry(key)
                                     .or_default()
-                                    .insert(change.position, pages.clone());
+                                    .insert(entry.position, vec![page]);
                             } else if let Some(blocks) = self.writable_blocks.get_mut(&key) {
-                                blocks.remove(&change.position);
+                                blocks.remove(&entry.position);
                                 if blocks.is_empty() {
                                     self.writable_blocks.remove(&key);
                                 }
@@ -1308,7 +1315,7 @@ impl KvCacheMemory {
                         None => {
                             self.pending_reads.remove(&key);
                             if let Some(blocks) = self.writable_blocks.get_mut(&key) {
-                                blocks.remove(&change.position);
+                                blocks.remove(&entry.position);
                                 if blocks.is_empty() {
                                     self.writable_blocks.remove(&key);
                                 }
@@ -1321,27 +1328,25 @@ impl KvCacheMemory {
         // The memory trace states each entry written, naming the unit its block's pages lie in.
         if let Some(stream) = stream
             && platform::trace::wants("entry")
-            && !scratch.held.is_empty()
+            && !scratch.entries.is_empty()
         {
             let unit_bytes = self.arena.unit_bytes();
             let entries: Vec<platform::trace::EntryWrite> = scratch
-                .held
+                .entries
                 .iter()
-                .map(|change| {
-                    let unit = change
-                        .pages
-                        .as_ref()
-                        .and_then(|pages| pages.first())
+                .map(|entry| {
+                    let unit = entry
+                        .page
                         .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
                     platform::trace::EntryWrite {
-                        entry: (change.class, change.slot, change.position),
+                        entry: (entry.class, entry.slot, entry.position),
                         unit,
                     }
                 })
                 .collect();
             platform::trace::try_entry_batch(stream.raw(), self.arena.address(0), &entries)?;
         }
-        self.tables.apply(&scratch.held, stream)
+        self.tables.apply_entries(&scratch.entries, stream)
     }
 
     /// Poisons the entire held arena on `stream` with the canonical quiet-NaN word `poison_word`
@@ -1794,7 +1799,7 @@ impl KvCacheMemory {
     /// Detaches temporary switch-time host regions named in `names` (or all temporary regions when
     /// empty) from this rank's lookup tables and clears their region numbers from
     /// [`CacheRegions::host`], returning `(detached_region_numbers, removed_names, dropped_parts)`
-    /// so the caller removes those regions from `BlockTables` and releases pinned host mappings
+    /// so the caller removes those regions from `PageTable` and releases pinned host mappings
     /// (`cuMemHostUnregister`) AFTER dropping the cache mutex.
     pub(crate) fn detach_temporary_host_parts(
         &mut self,
@@ -2052,7 +2057,7 @@ impl KvCacheMemory {
     pub(crate) fn trace_forward_pages(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
         stream: Option<&Stream>,
     ) -> Result<()> {
         let Some(stream) = stream else {
@@ -2275,9 +2280,8 @@ mod tests {
 
     use storage::runtime::Page;
 
-    use super::{KvCacheMemory, StepCounts, meta_arena};
+    use super::{KvCacheMemory, PendingEntry, StepCounts, meta_arena};
     use crate::memory::context::{ContextLayout, StateField};
-    use crate::memory::tables::Change;
 
     /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
     /// out for strided steps of `tokens` tokens.
@@ -2438,28 +2442,37 @@ mod tests {
             .map(|(class, overwritten)| (class, overwritten.bytes))
             .next()
             .unwrap();
-        let change = |slot, offset| Change {
-            imported: false,
-            slot,
-            class,
-            position: 0,
-            pages: Some(vec![Page {
-                arena: 0,
-                offset,
-                bytes: block,
-            }]),
-            reset: false,
-            writable: true,
-        };
+        let page0 = [Page {
+            arena: 0,
+            offset: 0,
+            bytes: block,
+        }];
+        let page_past = [Page {
+            arena: 0,
+            offset: extent,
+            bytes: block,
+        }];
+        fn entry(slot: u32, class: u8, pages: &[Page]) -> PendingEntry<'_> {
+            PendingEntry {
+                imported: false,
+                slot,
+                class,
+                position: 0,
+                pages,
+                reset: false,
+                writable: true,
+            }
+        }
 
         // The arena's first block, then the block at the extent: the step pages' bytes, which no
         // table names.
-        let refused = cache.apply(&[change(1, 0), change(2, extent)], None);
+        let refused =
+            cache.sync_entries([entry(1, class, &page0), entry(2, class, &page_past)], None);
         assert!(refused.is_err());
         assert_eq!(cache.tables.live(1, 0).unwrap(), None);
         assert_eq!(cache.tables.live(2, 0).unwrap(), None);
 
-        cache.apply(&[change(1, 0)], None).unwrap();
+        cache.sync_entries([entry(1, class, &page0)], None).unwrap();
         assert_eq!(cache.tables.live(1, 0).unwrap(), Some(0));
     }
 
@@ -2536,16 +2549,17 @@ mod tests {
             offset: first * appended.align,
             bytes: appended.block_bytes(),
         };
-        let placed = Change {
+        let placed_pages = [block(1)];
+        let placed = PendingEntry {
             slot: 1,
             class: 0,
             position: 0,
-            pages: Some(vec![block(1)]),
+            pages: &placed_pages,
             reset: true,
             imported: false,
             writable: true,
         };
-        cache.apply(&[placed], Some(&stream)).unwrap();
+        cache.sync_entries([placed], Some(&stream)).unwrap();
         stream.synchronize().unwrap();
 
         let mut flags = [0_u8; 8];
@@ -2663,23 +2677,25 @@ mod tests {
             offset: 2 * kv_align,
             bytes: kv_bytes,
         };
+        let ro_pages = [ro_page];
+        let rw_pages = [rw_page];
         cache
-            .apply(
-                &[
-                    Change {
+            .sync_entries(
+                [
+                    PendingEntry {
                         slot: 1,
                         class: 0,
                         position: 0,
-                        pages: Some(vec![ro_page]),
+                        pages: &ro_pages,
                         reset: false,
                         imported: false,
                         writable: false,
                     },
-                    Change {
+                    PendingEntry {
                         slot: 1,
                         class: 0,
                         position: 1,
-                        pages: Some(vec![rw_page]),
+                        pages: &rw_pages,
                         reset: true,
                         imported: false,
                         writable: true,

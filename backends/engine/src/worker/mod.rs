@@ -24,7 +24,7 @@
 //!   pool, which the second turn writes out, and a token step the device computes while the
 //!   worker issues the next batch behind it, which the second turn reads;
 //! - a completion of the buffer pool to **map** into the rank's device block tables, and
-//!   requests to **stamp** ([`BlockTables`]);
+//!   requests to **stamp** ([`PageTable`]);
 //! - the **capture** of the runners' buckets (warm-up), which hands them to the capture thread;
 //! - a generation to **prepare**, which hands its buckets to the capture thread; a bucket the
 //!   capture thread **captured**, which is installed in its runner's graphs; buckets to
@@ -69,7 +69,7 @@
 //!
 //! ## The device block tables and the sequences
 //!
-//! The worker thread owns the rank's [`BlockTables`]. A completion the scheduler maps and a
+//! The worker thread owns the rank's [`PageTable`]. A completion the scheduler maps and a
 //! request it has stamped are jobs, so a batch sees exactly the entries of the jobs before it:
 //! "before the group's next batch launches" is the queue's order. Before each batch the worker
 //! hands every runner the table's changes and starts the queued copies the copy budget admits;
@@ -85,7 +85,7 @@
 //! starts the oldest queued copies, in the order they were queued, while their bytes stay within
 //! the budget, and the first copy that would pass it waits, with every copy behind it, for a
 //! later batch. A copy larger than the budget starts alone, as the only copy of its batch. The
-//! bytes are those [`BlockTables::queued_copies`] counts over the group's ranks, and the budget is
+//! bytes are those [`PageTable::queued_copies`] counts over the group's ranks, and the budget is
 //! the one the batch carries ([`ScheduleOutput::copy_budget`], of the step values it was assembled under),
 //! so every rank of a group starts the same copies with the same batch and returns the same
 //! `Finish`es, and a change of the budget takes effect with the next step's batches.
@@ -197,7 +197,7 @@ use self::completion::{Status, Submission, Waker};
 pub(super) type Fault = self::completion::Completion<Waker, (), platform::Error>;
 pub use self::completion::Watermark;
 pub(crate) use self::queue::Queue;
-use crate::memory::tables::BlockTables;
+use crate::memory::pool::PageTable;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Launches;
 use crate::runner::{GraphOptions, Runner};
@@ -457,23 +457,23 @@ pub(crate) enum Job {
         wait: Option<PassGate>,
     },
     /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
-    /// device block tables under `slot` ([`BlockTables::map`]).
+    /// device block tables under `slot` ([`PageTable::map`]).
     Map {
         slot: u32,
         id: RequestId,
         request: Option<Request>,
         completion: Completion,
     },
-    /// Apply requests to the rank's device block tables ([`BlockTables::apply`]) and return them
+    /// Apply requests to the rank's device block tables ([`PageTable::apply_request`]) and return them
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
     /// Register temporary switch-time host regions and their host-part copy bits on the rank's
-    /// [`BlockTables`] so `Store` and `Load` copies over those regions execute on this worker.
+    /// [`PageTable`] so `Store` and `Load` copies over those regions execute on this worker.
     AttachHostRegions {
         regions: Vec<(u8, u64)>,
         parts: Vec<(u8, Option<u32>)>,
     },
-    /// Remove detached temporary switch-time host regions from the rank's [`BlockTables`] after
+    /// Remove detached temporary switch-time host regions from the rank's [`PageTable`] after
     /// all queued copies over those regions have run.
     DetachHostRegions(Vec<u8>),
     /// Hand the foreground hot startup buckets the runners state and have no graph of to the
@@ -757,7 +757,7 @@ impl Worker {
         device: Option<DeviceId>,
         runners: Vec<Box<dyn Runner>>,
         kernels: Arc<Generation>,
-        tables: BlockTables,
+        tables: PageTable,
         watermark: Arc<Watermark>,
         rank: usize,
     ) -> Result<Self> {
@@ -974,7 +974,7 @@ impl Worker {
     }
 
     /// Submits the map of `completion`, the buffer pool's response to `request` numbered `id`, into
-    /// the rank's device block tables under `slot` ([`BlockTables::map`]): every job submitted
+    /// the rank's device block tables under `slot` ([`PageTable::map`]): every job submitted
     /// after it sees what it gives. The submission fails when the tables refuse the pair.
     ///
     /// # Errors
@@ -996,7 +996,7 @@ impl Worker {
     }
 
     /// Submits the application of `requests` to the rank's device block tables
-    /// ([`BlockTables::apply`]); the submission completes with them, each with the group's
+    /// ([`PageTable::apply_request`]); the submission completes with them, each with the group's
     /// stamp as this rank states it: the number of the last job it launched before it applied
     /// them.
     ///
@@ -1007,7 +1007,7 @@ impl Worker {
         self.queue.submit(Job::Stamp(requests))
     }
 
-    /// Registers temporary switch-time host regions on the rank's [`BlockTables`].
+    /// Registers temporary switch-time host regions on the rank's [`PageTable`].
     pub(crate) fn attach_host_regions(
         &self,
         regions: Vec<(u8, u64)>,
@@ -1016,7 +1016,7 @@ impl Worker {
         self.queue.submit(Job::AttachHostRegions { regions, parts })
     }
 
-    /// Removes detached temporary switch-time host regions from the rank's [`BlockTables`].
+    /// Removes detached temporary switch-time host regions from the rank's [`PageTable`].
     pub(crate) fn detach_host_regions(&self, regions: Vec<u8>) -> Result<Submission> {
         self.queue.submit(Job::DetachHostRegions(regions))
     }

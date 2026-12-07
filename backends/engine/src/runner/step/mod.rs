@@ -192,8 +192,7 @@ use self::stage::{Column, ContentState, Layout, Refusal, Slots};
 use crate::error::Waker;
 use crate::error::{Error, Result};
 use crate::memory::context;
-use crate::memory::pool::{Blocks, View};
-use crate::memory::tables::{BlockCopy, BlockTables, Change};
+use crate::memory::pool::{BlockCopy, Blocks, PageTable, View};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::{Sampling, Scores};
@@ -233,11 +232,11 @@ pub struct StepConfig {
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
 pub enum PageWork<'a> {
-    /// The rank's device block table changed at these positions since it was last written
-    /// ([`BlockTables::changes`]): the units the buffer pool allocated are reset and the
-    /// pooled page tables' rows that changed are written, before the next forward reads them.
-    Tables(&'a [Change]),
-    /// The moves of pages that start with the next batch ([`BlockTables::start_moves`]): each
+    /// The rank's host [`PageTable`] holding pending position updates since it was last written
+    /// ([`PageTable::pending`]): the units the buffer pool allocated are reset and the pooled
+    /// page tables' rows that changed are written, before the next forward reads them.
+    Tables(&'a PageTable),
+    /// The moves of pages that start with the next batch ([`PageTable::start_moves`]): each
     /// page copied to its new place on the runner's stream, ahead of the table write that
     /// repoints it. The hook sets the pending work over the copies' leases and the point recorded
     /// behind them, or leaves `None` when it issued none on a device.
@@ -245,7 +244,7 @@ pub enum PageWork<'a> {
         &'a [(storage::runtime::Page, storage::runtime::Page)],
         &'a mut Option<Event<platform::Pending>>,
     ),
-    /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
+    /// The copies of blocks that start with the next batch ([`PageTable::start_copy`]): each
     /// from its first page to its second. The hook joins the pending work of every copy it
     /// issued (their leases and the points behind them) into the given pending work, also when
     /// it fails after issuing part of them.
@@ -254,7 +253,7 @@ pub enum PageWork<'a> {
     /// each a checkpoint's pages and the live pages of the request that continues from it, and
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is
     /// copied into the live pages.
-    BeforeReplay(&'a ScheduleOutput, &'a BlockTables),
+    BeforeReplay(&'a ScheduleOutput, &'a PageTable),
     /// Whether the cache's memory holds the region of this number (`KvCacheMemory::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
@@ -1344,7 +1343,7 @@ impl ModelRunner {
 
     /// The calls of `batch` refused for a staged token whose entry may not be written
     /// (`stage::refusals`). A call writes the appended context its class names.
-    fn refusals(&self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Vec<Refusal>> {
+    fn refusals(&self, batch: &ScheduleOutput, tables: &PageTable) -> Result<Vec<Refusal>> {
         stage::refusals(
             &batch.columns.rows,
             tables,

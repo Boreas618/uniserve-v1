@@ -13,7 +13,7 @@ impl ModelRunner {
     fn serve(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
     ) -> Result<Event<Completed, BatchOutput>> {
         if !batch.media.is_empty() {
             return Err(Error::Invalid(format!(
@@ -64,7 +64,7 @@ impl ModelRunner {
     fn launch(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
         started: Instant,
     ) -> Result<Flight> {
         if self.union.as_ref().is_some_and(Member::experts_only) {
@@ -1156,7 +1156,7 @@ impl Runner for ModelRunner {
     /// As [`Runner::prepare_inputs`]: a call one of whose tokens names a cache entry that is
     /// missing or read-only refuses the batch here, since a preparation reports no call; a
     /// served step fails that call alone ([`Runner::execute`]).
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<Bucket> {
         // Outside a step, a member of an expert union prepares the smallest capacity class of
         // the bucket: the class a step runs follows from its agreement (`execute`).
         let bucket = self.choose(batch)?;
@@ -1182,7 +1182,7 @@ impl Runner for ModelRunner {
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,
-        tables: &BlockTables,
+        tables: &PageTable,
         copies: &mut Option<Event<platform::Pending>>,
         resume: Waker,
     ) -> Result<bool> {
@@ -1233,7 +1233,7 @@ impl Runner for ModelRunner {
     fn execute(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
     ) -> Result<Event<Completed, BatchOutput>> {
         let launched = self
             .flights
@@ -1249,25 +1249,26 @@ impl Runner for ModelRunner {
         self.serve(batch, tables)
     }
 
-    /// Writes the device block table's `changes` into the pooled page tables and resets the
-    /// units the buffer pool allocated, through the page-work hook ([`PageWork::Tables`]), on
-    /// the runner's stream, and returns the pending work behind them there.
+    /// Synchronizes the host [`PageTable`]'s pending entries into the pooled page tables and
+    /// resets the units the buffer pool allocated, through the page-work hook
+    /// ([`PageWork::Tables`]), on the runner's stream, and returns the pending work behind them
+    /// there.
     ///
     /// # Errors
     ///
-    /// What the hook refuses; [`Error::Invalid`] for changes given to a runner that was given
-    /// nothing that writes its tables.
-    fn write_tables(&mut self, changes: &[Change]) -> Result<Event<platform::Pending>> {
+    /// What the hook refuses; [`Error::Invalid`] for pending entries given to a runner that was
+    /// given nothing that writes its tables.
+    fn write_tables(&mut self, tables: &PageTable) -> Result<Event<platform::Pending>> {
         match self.page_work.as_mut() {
             Some(hook) => {
-                hook(PageWork::Tables(changes))?;
+                hook(PageWork::Tables(tables))?;
                 self.graphs.behind()
             }
-            None if changes.is_empty() => Ok(Event::empty()),
+            None if !tables.has_pending() => Ok(Event::empty()),
             None => Err(Error::Invalid(format!(
-                "{} changes of the device block table reach a runner that was given nothing \
-                 that writes its page tables",
-                changes.len()
+                "{} pending entries of the device block table reach a runner that was given \
+                 nothing that writes its page tables",
+                tables.pending_len()
             ))),
         }
     }
@@ -1614,7 +1615,7 @@ impl ModelRunner {
         &self,
         bucket: &Bucket,
         columns: &Columns,
-        tables: &BlockTables,
+        tables: &PageTable,
         block: &mut [u8],
     ) -> Result<()> {
         let refused = stage::refusals(

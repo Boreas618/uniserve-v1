@@ -979,7 +979,7 @@ pub(crate) mod wiring {
     use crate::error::{Error, Result};
     use crate::memory::allocation::Storage;
     use crate::memory::pool::{KvCacheMemory, ShapePages};
-    use crate::memory::tables::BlockTables;
+    use crate::memory::pool::PageTable;
     use crate::runner::graphs::Graphs;
     use service::lock;
 
@@ -1293,7 +1293,7 @@ pub(crate) mod wiring {
             let mut cache = lock(&cache);
 
             match work {
-                PageWork::Tables(changes) => cache.apply(changes, stream.as_ref())?,
+                PageWork::Tables(tables) => cache.sync_tables(tables, stream.as_ref())?,
                 PageWork::Moves(moves, completion) => {
                     *completion = cache.move_pages(moves, stream.as_ref())?;
                 }
@@ -1341,7 +1341,7 @@ pub(crate) mod wiring {
     pub(crate) fn state_copies(
         cache: &KvCacheMemory,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
     ) -> Result<Vec<(Vec<Page>, Vec<Page>)>> {
         let copies = &batch.columns.state_copies;
         if copies.is_empty() {
@@ -1377,7 +1377,7 @@ pub(crate) mod wiring {
                         batch.id.0, copy.slot
                     )));
                 };
-                resolved.push((from, to));
+                resolved.push((from.to_vec(), to.to_vec()));
             }
         }
         Ok(resolved)

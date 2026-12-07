@@ -904,7 +904,7 @@ impl Scheduler {
             // never submitted to the buffer pool, record their positions in `self.unpinned` so
             // the `Release` below leaves them out rather than failing with `Cause::Position`
             // (which would leave any adjacent pinned prefix stuck in the pool while
-            // `BlockTables::apply` clears it on the device).
+            // `PageTable::apply_request` clears it on the device).
             let mut dropped_spans = Vec::new();
             self.pinning.retain(|run| {
                 if run.request != id {
