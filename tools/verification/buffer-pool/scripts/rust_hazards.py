@@ -411,6 +411,28 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="HardFaultWipesRetainedImmutable",
+            expected_prop="HardFaultPreservesRetainedImmutable",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="                if contains_u8(retained_ro.as_slice(), region) {",
+                    new="                if false && contains_u8(retained_ro.as_slice(), region) {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="HardFaultClosesPairedMutable",
+            expected_prop="HardFaultPreservesRetainedImmutable",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="                } else if contains_u8(retained_rw.as_slice(), region) {",
+                    new="                } else if false && contains_u8(retained_rw.as_slice(), region) {",
+                ),
+            ),
+        ),
     ),
 )
 

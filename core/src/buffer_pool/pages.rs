@@ -2760,20 +2760,175 @@ impl BufferPool {
             a = a + 1;
         }
         if any_dual {
-            let mut saved = self.take_unpublished();
-            let mut kept: Vec<UnpublishedItem> = Vec::new();
-            while saved.len() > 0
-                invariant
-                    0 <= saved@.len(),
-                decreases saved@.len(),
-            {
-                let item = saved.remove(0);
-                if item.ledger.0 != ledger.0 || item.ledger.1 != ledger.1 {
-                    kept.push(item);
+            self.clear_unpublished_for(ledger);
+            self.return_due();
+        }
+    }
+
+    /// Removes any queued publish retry items belonging to `ledger` so dead or replaced
+    /// `MutableArena` pages never emit stale `Output::Allocate` retries on a later resize.
+    fn clear_unpublished_for(&mut self, ledger: QueueId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+    {
+        let mut saved = self.take_unpublished();
+        let mut kept: Vec<UnpublishedItem> = Vec::new();
+        while saved.len() > 0
+            invariant
+                0 <= saved@.len(),
+            decreases saved@.len(),
+        {
+            let item = saved.remove(0);
+            if item.ledger.0 != ledger.0 || item.ledger.1 != ledger.1 {
+                kept.push(item);
+            }
+        }
+        self.restore_unpublished(kept);
+    }
+
+    /// Drains an unnamed epoch-private dual mutable arena (`kv_rw`) whose paired `ImmutableArena`
+    /// (`kv_ro`) is retained across a zero-session gap (e.g. sole-engine hard fault): evicts only
+    /// cached blocks still holding pages in `region`, drops queued publish retries for its ledger,
+    /// frees due pages, and shrinks `region` to zero units while keeping the region slot open so
+    /// published `kv_ro` blocks whose `paged.arena == region` remain intact and pinnable on
+    /// relaunch.
+    pub(crate) fn drain_unnamed_dual_mutable(&mut self, region: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        if (region as usize) >= self.regions.len() {
+            return;
+        }
+        self.evict_past(region, 0);
+        let owner = match self.arena_ledger(region) {
+            Some(lidx) => Some(*self.ledgers.key_at(lidx)),
+            None => None,
+        };
+        if let Some(ledger) = owner {
+            self.clear_unpublished_for(ledger);
+        }
+        self.return_due();
+        match owner {
+            Some(ledger) => {
+                let effects = self.ledger_take(
+                    ledger,
+                    arena::Input::Resize {
+                        arena: region as u32,
+                        bytes: 0,
+                    },
+                );
+                self.apply(effects);
+                let taken = match self.ledger_find(ledger) {
+                    Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(region as u32),
+                    None => None,
+                };
+                if taken == Some(0) && (region as usize) < self.regions.len() {
+                    let reserved = self.regions[region as usize].span().0;
+                    self.shrink_region_to_quota(region, reserved);
                 }
             }
-            self.restore_unpublished(kept);
-            self.return_due();
+            None => {
+                if (region as usize) < self.regions.len() {
+                    let reserved = self.regions[region as usize].span().0;
+                    self.shrink_region_to_quota(region, reserved);
+                }
+            }
+        }
+    }
+
+    /// Shrinks an unnamed retained device region (`kv_ro`) below unit `first` before an orphaned
+    /// segment starting at `first` is withdrawn by reclaim: evicts cached blocks reaching past
+    /// `first`, returns freed pages, shrinks the arena in its ledger and region table, and retires
+    /// any now-empty closed-session ledger.
+    pub(crate) fn shrink_unnamed_for_withdraw(&mut self, region: u8, first: u32)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let r_idx = region as usize;
+        if r_idx >= self.regions.len() {
+            return;
+        }
+        let reserved = self.regions[r_idx].span().0;
+        let cur_units = self.regions[r_idx].units();
+        let cur_end = super::util::sat_add_u32(reserved, cur_units);
+        if cur_units == 0 || first >= cur_end {
+            return;
+        }
+        let kept_units = super::util::sat_sub_u32(first, reserved);
+        let part_bytes = self.regions[r_idx].part_bytes;
+        let kept_bytes: u64 = if kept_units == 0 {
+            0
+        } else if part_bytes > 0 && (kept_units as u64) <= u64::MAX / part_bytes {
+            proof {
+                assert((kept_units as int) * (part_bytes as int) <= u64::MAX as int)
+                    by (nonlinear_arith)
+                    requires
+                        part_bytes > 0,
+                        (kept_units as u64) <= u64::MAX / part_bytes;
+            }
+            (kept_units as u64) * part_bytes
+        } else {
+            u64::MAX
+        };
+        self.evict_past(region, kept_bytes);
+        let saved = self.take_unpublished();
+        self.return_due();
+        self.restore_unpublished(saved);
+        let owner = match self.arena_ledger(region) {
+            Some(lidx) => Some(*self.ledgers.key_at(lidx)),
+            None => None,
+        };
+        match owner {
+            Some(ledger) => {
+                let effects = self.ledger_take(
+                    ledger,
+                    arena::Input::Resize {
+                        arena: region as u32,
+                        bytes: kept_bytes,
+                    },
+                );
+                self.apply(effects);
+                let taken = match self.ledger_find(ledger) {
+                    Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(region as u32),
+                    None => None,
+                };
+                if taken == Some(kept_bytes) {
+                    self.shrink_region_to_quota(region, first);
+                }
+                self.retire_ledgers(None);
+            }
+            None => {
+                self.shrink_region_to_quota(region, first);
+            }
         }
     }
 

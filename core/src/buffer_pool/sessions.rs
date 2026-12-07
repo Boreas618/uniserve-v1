@@ -1333,8 +1333,39 @@ impl BufferPool {
                 }
             }
         }
+        if by_epoch.is_none() {
+            if let Some(first) = seg_first {
+                let still = self.named_by_sessions();
+                if !contains_u8(still.as_slice(), region)
+                    && (region as usize) < self.regions.len()
+                    && medium_eq(self.regions[region as usize].tier, Medium::Device)
+                    && self.regions[region as usize].units() > 0
+                {
+                    self.shrink_unnamed_for_withdraw(region, first);
+                    if (region as usize) < self.regions.len()
+                        && self.regions[region as usize].units() == 0
+                    {
+                        self.close_region(region);
+                        self.close_orphaned_empty_device_regions();
+                    }
+                }
+            }
+        }
         let withdrawn = self.withdraw_segment(region, segment);
         if withdrawn.is_ok() {
+            if by_epoch.is_none()
+                && (region as usize) < self.regions.len()
+                && medium_eq(self.regions[region as usize].tier, Medium::Device)
+                && !self.regions[region as usize].is_closed()
+                && self.regions[region as usize].units() == 0
+                && !self.region_has_segments(region)
+            {
+                let still = self.named_by_sessions();
+                if !contains_u8(still.as_slice(), region) {
+                    self.close_region(region);
+                    self.close_orphaned_empty_device_regions();
+                }
+            }
             if let (Some(epoch), Some(first)) = (by_epoch, seg_first) {
                 if (region as usize) < self.regions.len() {
                     let reserved = self.regions[region as usize].span().0;
@@ -3415,6 +3446,39 @@ impl BufferPool {
                     if prev_client != client {
                         self.purge_dual_mutable_on_takeover(name, arena_ids.as_slice());
                     }
+                    let mut oa: usize = 0;
+                    while oa < owned.len()
+                        invariant
+                            self.inv(),
+                            held_eq(self.ghost_held@, old(self).ghost_held@),
+                            held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                            held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                            super::keeps_outputs(*old(self), *self),
+                            self.now == old(self).now,
+                            self.regions@.len() == old(self).regions@.len(),
+                            0 <= oa <= owned@.len(),
+                        decreases owned@.len() - oa,
+                    {
+                        let aid = owned[oa].0;
+                        let cur_bytes = owned[oa].2;
+                        let ledger_bytes = match self.ledger_find(name) {
+                            Some(li) => self.ledgers.val_at(li).arena_bytes(aid),
+                            None => None,
+                        };
+                        if let Some(lb) = ledger_bytes {
+                            if cur_bytes > lb {
+                                let eff = self.ledger_take(
+                                    name,
+                                    super::arena::Input::Resize {
+                                        arena: aid,
+                                        bytes: cur_bytes,
+                                    },
+                                );
+                                self.apply(eff);
+                            }
+                        }
+                        oa = oa + 1;
+                    }
                 }
             } else if owned.len() > 0 {
                 if let Some(ledger) = super::arena::Arenas::new(queue, &owned) {
@@ -4182,7 +4246,137 @@ impl BufferPool {
         }
     }
 
-    /// Ends a session: closes it and closes every device region it named that no other open session names.
+    /// Whether `region`'s memory space currently holds at least one tabled segment.
+    fn region_has_segments(&self, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        if (region as usize) >= self.regions.len() {
+            return false;
+        }
+        let space = self.regions[region as usize].space as usize;
+        space < self.segments.len() && self.segments[space].len() > 0
+    }
+
+    /// Whether any live block in `self.blocks` still records `region` as its home region
+    /// (`Block::region`), or any cache entry carries a device copy attributed to `region`.
+    fn region_has_live_blocks(&self, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        let mut bi: usize = 0;
+        while bi < self.blocks.len()
+            invariant
+                self.inv(),
+                0 <= bi <= self.blocks@.len(),
+            decreases self.blocks@.len() - bi,
+        {
+            if self.blocks[bi].is_some() && self.block_region(bi) == region {
+                return true;
+            }
+            bi = bi + 1;
+        }
+        false
+    }
+
+    /// Closes any unnamed empty device region that holds neither segments nor live blocks
+    /// (cleaning up an orphaned `kv_rw` region slot once its paired retained `kv_ro` closes).
+    fn close_orphaned_empty_device_regions(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            held_eq(final(self).ghost_commit@, old(self).ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let still = self.named_by_sessions();
+        let mut r: usize = 0;
+        while r < self.regions.len() && r <= 255
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= r <= self.regions@.len(),
+            decreases self.regions@.len() - r,
+        {
+            let region = r as u8;
+            if medium_eq(self.regions[r].tier, Medium::Device)
+                && !self.regions[r].is_closed()
+                && self.regions[r].units() == 0
+                && !contains_u8(still.as_slice(), region)
+                && !self.region_has_segments(region)
+                && !self.region_has_live_blocks(region)
+            {
+                self.close_region(region);
+            }
+            r = r + 1;
+        }
+    }
+
+    /// Dual-arena `(kv_rw, kv_ro)` device regions named by `client` whose `kv_ro` space holds
+    /// retained backing segments in `self.segments` (and therefore survives a zero-session gap
+    /// until either a relaunched engine re-admits them or `StorageServer` reclaim withdraws the
+    /// segments).
+    fn retained_dual_regions_of(&self, client: ClientId) -> (Vec<u8>, Vec<u8>)
+        requires
+            self.inv(),
+    {
+        let mut retained_rw: Vec<u8> = Vec::new();
+        let mut retained_ro: Vec<u8> = Vec::new();
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
+        {
+            if self.groups.key_at(gi).0 == client {
+                let grp = self.groups.val_at(gi);
+                let mut ci: usize = 0;
+                while ci < grp.regions.len()
+                    invariant
+                        self.inv(),
+                        0 <= ci <= grp.regions@.len(),
+                    decreases grp.regions@.len() - ci,
+                {
+                    let regs = &grp.regions[ci];
+                    if regs.len() == 2 && regs[0] != regs[1] {
+                        let rw = regs[0];
+                        let ro = regs[1];
+                        if (rw as usize) < self.regions.len()
+                            && (ro as usize) < self.regions.len()
+                            && medium_eq(self.regions[rw as usize].tier, Medium::Device)
+                            && medium_eq(self.regions[ro as usize].tier, Medium::Device)
+                            && self.region_has_segments(ro)
+                        {
+                            if !contains_u8(retained_rw.as_slice(), rw) {
+                                retained_rw.push(rw);
+                            }
+                            if !contains_u8(retained_ro.as_slice(), ro) {
+                                retained_ro.push(ro);
+                            }
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
+            gi = gi + 1;
+        }
+        (retained_rw, retained_ro)
+    }
+
+    /// Ends a session: closes it and closes every device region it named that no other open
+    /// session names, except dual-arena `ImmutableArena` (`kv_ro`) regions backed by retained
+    /// segments (preserving their published cached blocks across a sole-engine hard-fault
+    /// relaunch while draining and zero-shrinking their paired `kv_rw`).
     pub fn end(&mut self, client: ClientId)
         requires
             old(self).inv(),
@@ -4196,6 +4390,7 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
         let named = self.named(client);
+        let (retained_rw, retained_ro) = self.retained_dual_regions_of(client);
         self.close(client);
         let ghost closed = *self;
         let still = self.named_by_sessions();
@@ -4218,7 +4413,13 @@ impl BufferPool {
                 && (region as usize) < self.regions.len()
                 && medium_eq(self.regions[region as usize].tier, Medium::Device)
             {
-                self.close_region(region);
+                if contains_u8(retained_ro.as_slice(), region) {
+                    // Retain `kv_ro` open while its segments stay backed by `StorageServer`.
+                } else if contains_u8(retained_rw.as_slice(), region) {
+                    self.drain_unnamed_dual_mutable(region);
+                } else {
+                    self.close_region(region);
+                }
             }
             i = i + 1;
         }
