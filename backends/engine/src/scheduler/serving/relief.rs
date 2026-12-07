@@ -508,6 +508,7 @@ impl Scheduler {
                             primary == rw
                                 && (self.free_pool_bytes(rw, ro) > 0
                                     || self.allocator.bytes(ro) > 0)
+                                && !self.dual_mutable_holds_unheld_cache(index, rw, ro)
                         })
                     });
                 let role = if dual_ro.is_some() {
@@ -1073,7 +1074,12 @@ impl Scheduler {
                 .groups
                 .get(index)
                 .and_then(|g| g.regions(class).first().copied())
-                .and_then(|r| self.dual_pair(self.arena(r)))
+                .and_then(|r| {
+                    let primary = self.arena(r);
+                    self.dual_pair(primary).filter(|&(rw, ro)| {
+                        primary == rw && !self.dual_mutable_holds_unheld_cache(index, rw, ro)
+                    })
+                })
                 .is_some()
             {
                 ArenaRole::Immutable

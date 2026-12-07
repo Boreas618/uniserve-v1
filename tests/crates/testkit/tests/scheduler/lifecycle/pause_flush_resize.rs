@@ -1989,3 +1989,213 @@ fn dual_arena_steady_state_rw_to_ro_expands_without_ping_pong() {
         "steady-state RwToRo expansion must not trigger RoToRw ping-pong while kv_rw stays above headroom; trace={trace:?}"
     );
 }
+
+/// In dual-arena mode (`[kv_rw, kv_ro]`) with a host tier, concurrent requests whose host-cached
+/// prefixes exceed total device capacity must relocate reloaded blocks into `kv_ro` (and reclaim
+/// unheld blocks if `kv_ro` shrinks to its donor floor) so every request finishes cleanly without
+/// spinning on `kv_rw` shortage.
+#[test]
+fn dual_arena_host_hits_beyond_device_cache_finish_without_starvation() {
+    let pool_units = 48u32;
+    let mut rw_mapped = 16u32;
+    let mut ro_mapped = 32u32;
+    let mut harness = Deployment::tokens()
+        .batch(8, 16)
+        .chunk(16)
+        .kv_units(rw_mapped)
+        .dual_arena(ro_mapped)
+        .kv_limit(pool_units)
+        .host(256)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units));
+
+    let mut seen_outputs = harness.outputs().len();
+    let answer_expands = |harness: &mut Harness,
+                          rw_mapped: &mut u32,
+                          ro_mapped: &mut u32,
+                          seen: &mut usize| {
+        let all = harness.outputs();
+        let pending: Vec<(u8, u8, u32)> = all[*seen..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                } => Some((*target, *donor, *units)),
+                _ => None,
+            })
+            .collect();
+        *seen = all.len();
+        for (target, donor, units) in pending {
+            // Mirror `epoch::expand_arena`: shrink `donor` via a non-preempting `Bound` first
+            // so any live pages past the target boundary are evacuated/reclaimed before
+            // shifting freed segments to `target` via `Resize`.
+            let (donor_cur, target_cur) = if target == rw && donor == ro {
+                (*ro_mapped, *rw_mapped)
+            } else if target == ro && donor == rw {
+                (*rw_mapped, *ro_mapped)
+            } else {
+                continue;
+            };
+            let want_shift = units.min(donor_cur.saturating_sub(1));
+            let target_bound = donor_cur.saturating_sub(want_shift);
+            let (bound_tx, bound_rx) = bounded(1);
+            harness.apply(Message::Bound(
+                donor,
+                target_bound,
+                Instant::now() + Duration::from_secs(60),
+                false,
+                bound_tx,
+            ));
+            for _ in 0..400 {
+                if !bound_rx.is_empty() {
+                    break;
+                }
+                harness.step();
+            }
+            let reached = match bound_rx.try_recv() {
+                Ok(Bounded::Reached(u)) => u,
+                _ => donor_cur,
+            };
+            // `Message::Bound` already shrunk `donor` in the pool to `reached`.
+            harness.apply(Message::LiftBound(Some(donor)));
+            let freed = donor_cur.saturating_sub(reached);
+            let (new_donor, new_target) = (donor_cur - freed, target_cur + freed);
+            if target == rw {
+                *ro_mapped = new_donor;
+                *rw_mapped = new_target;
+            } else {
+                *rw_mapped = new_donor;
+                *ro_mapped = new_target;
+            }
+            let (tx_t, rx_t) = bounded(1);
+            harness.apply(Message::Resize(target, new_target, tx_t));
+            for _ in 0..400 {
+                if !rx_t.is_empty() {
+                    break;
+                }
+                harness.step();
+            }
+            let got_t = rx_t.try_recv();
+            assert!(
+                got_t.is_ok(),
+                "target resize failed ({got_t:?}): target={target} donor={donor} units={units} cur_d={donor_cur} cur_t={target_cur} reached={reached} freed={freed} new_d={new_donor} new_t={new_target}\nsummary:\n{}",
+                harness.summary()
+            );
+        }
+    };
+
+    // Populate 4 distinct prompts (16 blocks = 64 tokens each => 64 blocks > 48 total device units)
+    // sequentially so all 64 blocks are stored in the host tier.
+    for seq in 1u64..=4 {
+        let id = harness.submit(sharing(seq, seq, 64, 1));
+        for _ in 0..400 {
+            harness.step();
+            answer_expands(
+                &mut harness,
+                &mut rw_mapped,
+                &mut ro_mapped,
+                &mut seen_outputs,
+            );
+            if harness.terminal(id).is_some() && harness.held() == 0 {
+                break;
+            }
+        }
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        harness.run(20);
+    }
+
+    // Flush the device cache so every subsequent hit must load from the host tier.
+    flush(&mut harness);
+    harness.run(10);
+
+    let taken_before = harness.taken().len();
+    let concurrent: Vec<_> = (1u64..=4)
+        .map(|seq| harness.submit(sharing(10 + seq, seq, 64, 4)))
+        .collect();
+    for _ in 0..2000 {
+        harness.step();
+        answer_expands(
+            &mut harness,
+            &mut rw_mapped,
+            &mut ro_mapped,
+            &mut seen_outputs,
+        );
+        if concurrent.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+    for &id in &concurrent {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "dual-arena host-hit request {id:?} must finish without livelock: {:?}",
+            harness.terminal(id)
+        );
+    }
+    let taken_after: Vec<_> = harness.taken().into_iter().skip(taken_before).collect();
+    assert!(
+        taken_after
+            .iter()
+            .any(|req| matches!(req, Request::Load { .. })),
+        "expected concurrent requests after flush to load prefixes from host tier"
+    );
+    assert!(
+        taken_after
+            .iter()
+            .any(|req| matches!(req, Request::Moved { ok: true, .. })),
+        "expected host-loaded prefix blocks in dual-arena mode to relocate into kv_ro via Move"
+    );
+}
+
+/// When `kv_ro` sits at its 1-segment donor floor (`ro_size == ro_part`, `free_pool == 0`) and
+/// cannot accept or donate segments while unheld published blocks remain in `kv_rw`, shortage
+/// relief and page reserve must reclaim those unheld blocks from `kv_rw` instead of spinning
+/// forever while treating the class as purely immutable.
+#[test]
+fn dual_arena_rw_shortage_reclaims_unheld_blocks_stuck_in_rw_when_ro_at_floor() {
+    let mut harness = Deployment::tokens()
+        .batch(4, 16)
+        .chunk(16)
+        .kv_units(15)
+        .dual_arena(1)
+        .kv_limit(16)
+        .build();
+    let rw = harness.region("kv-0");
+    harness.apply(Message::PoolCapacity(rw, 16));
+
+    // Publish 12 blocks (48 tokens): at most 1 block fits in `kv_ro = 1`, leaving the remaining
+    // unheld published blocks stuck in `kv_rw`.
+    let seed = harness.submit(sharing(1, 1, 48, 1));
+    harness.settle(400);
+    assert!(
+        harness.finished_with(seed, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+
+    // Submit a non-caching request needing 13 blocks in `kv_rw` while `kv_ro` stays pinned at its
+    // 1-unit floor (`free_pool == 0`). Without reclaiming unheld published blocks stuck in
+    // `kv_rw`, this request livelocks on `kv_rw` shortage.
+    let taken_before = harness.taken().len();
+    let mut req = sharing(2, 2, 48, 4);
+    req.cache.write = false;
+    let id = harness.submit(req);
+    harness.settle(600);
+    assert_eq!(harness.failure(), None);
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "request must finish by reclaiming unheld published blocks stuck in kv_rw: {:?}",
+        harness.terminal(id)
+    );
+    assert!(
+        harness
+            .taken()
+            .into_iter()
+            .skip(taken_before)
+            .any(|r| matches!(r, Request::Evict { .. })),
+        "expected kv_rw shortage to evict unheld published blocks stuck in kv_rw when kv_ro is at floor"
+    );
+}

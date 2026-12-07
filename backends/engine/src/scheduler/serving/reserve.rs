@@ -360,6 +360,7 @@ impl Scheduler {
                 let dual_rw_handled = self.dual_pair(arena).is_some_and(|(rw, ro)| {
                     arena == rw
                         && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
+                        && !self.dual_mutable_holds_unheld_cache(index, rw, ro)
                 });
                 if !dual_rw_handled {
                     evict_wanted.add(size, pages);
@@ -534,6 +535,57 @@ impl Scheduler {
                 self.request_arena_expansion(ro, lack_bytes, ro_reclaimable, rw_reserve);
             }
         }
+    }
+
+    /// Whether `rw` of dual-arena pair `(rw, ro)` on group `index` may hold unheld published
+    /// blocks (or unpublished held blocks waiting on `ro` room) while `ro` cannot donate any more
+    /// physical segments (`free_pool == 0` and either `ro` sits at `MIN_DONOR_SEGS` or is pinned).
+    ///
+    /// Every byte of an unheld named block resides in either `ro` (counted in `ro_held`) or `rw`:
+    /// `unheld_bytes > ro_held` proves by the pigeonhole principle that unheld cached blocks
+    /// occupy `rw`, and `ro_size - ro_held < min_block_bytes` means `ro` has no room for even a
+    /// single block to relocate out of `rw`. In either case reclaiming unheld cache relieves `rw`
+    /// directly (or unblocks `retry_unpublished` out of `rw`) instead of livelocking while `ro`
+    /// cannot donate.
+    pub(super) fn dual_mutable_holds_unheld_cache(&self, index: usize, rw: u32, ro: u32) -> bool {
+        if self.free_pool_bytes(rw, ro) > 0 {
+            return false;
+        }
+        let (ro_held, ro_size) = self.allocator.usage(ro);
+        let ro_part = self.part(ro).max(1);
+        if ro_size > ro_part && !self.expand.donor_pinned(ro) {
+            return false;
+        }
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let contexts = self.serving.contexts();
+        let mut unheld_bytes: u64 = 0;
+        let mut min_block_bytes: u64 = u64::MAX;
+        for (ctx, &class) in self.contexts.iter().enumerate() {
+            let Some(&reg) = group.regions(class).first() else {
+                continue;
+            };
+            if self.arena(reg) != rw {
+                continue;
+            }
+            let count = contexts.unheld_named_count(index, ctx) as u64;
+            if count == 0 {
+                continue;
+            }
+            let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+                continue;
+            };
+            let bytes: u64 = shape.pages.iter().map(|(b, _)| *b).sum();
+            if bytes > 0 {
+                min_block_bytes = min_block_bytes.min(bytes);
+                unheld_bytes = unheld_bytes.saturating_add(count.saturating_mul(bytes));
+            }
+        }
+        if unheld_bytes == 0 {
+            return false;
+        }
+        unheld_bytes > ro_held || ro_size.saturating_sub(ro_held) < min_block_bytes
     }
 
     /// Whether immutable arena `ro` on group `index` holds at least one whole free segment or an
