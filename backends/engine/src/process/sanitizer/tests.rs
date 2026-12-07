@@ -1707,9 +1707,9 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     assert_eq!(preserved_b4.rows.len(), 4);
     for (orig, trimmed) in long_batch.rows.iter().zip(&preserved_b4.rows) {
         assert_eq!(trimmed.prefix_tokens.len(), 256);
-        assert_eq!(trimmed.step_tokens.len(), orig.step_tokens.len());
-        assert_eq!(trimmed.followup_tokens.len(), orig.followup_tokens.len());
-        // Verify contiguous position-0 real token stream (zero discontinuity / synthetic tokens).
+        assert_eq!(trimmed.step_tokens, orig.step_tokens);
+        assert_eq!(trimmed.followup_tokens, orig.followup_tokens);
+        // Verify contiguous trailing real token stream ending at the captured step + follow-up.
         let orig_stream: Vec<u32> = orig
             .prefix_tokens
             .iter()
@@ -1724,10 +1724,8 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
             .chain(&trimmed.followup_tokens)
             .copied()
             .collect();
-        assert_eq!(
-            trimmed_stream.as_slice(),
-            &orig_stream[..trimmed_stream.len()]
-        );
+        let tail_start = orig_stream.len() - trimmed_stream.len();
+        assert_eq!(trimmed_stream.as_slice(), &orig_stream[tail_start..]);
     }
 
     // Every bucket required by the trimmed 4-row plan must be covered by `candidate_buckets`.
@@ -1776,7 +1774,8 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         batch_digest(&short_verbatim)
     );
 
-    // 5. Prefill rows also trim contiguously from position 0 while keeping follow-up tokens.
+    // 5. Prefill rows keep their contiguous trailing window (preserving the prompt's trailing
+    // question and chat turn boundary) and verbatim follow-up tokens.
     let prefill_row = sample_row(
         99,
         &(1..=100).map(|t| (t % 30) + 1).collect::<Vec<_>>(),
@@ -1787,19 +1786,26 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     let trimmed_prefill = trim_row_to_cap(&prefill_row, 128);
     assert!(trimmed_prefill.prefix_tokens.is_empty());
     assert_eq!(trimmed_prefill.step_tokens.len(), 128);
-    assert_eq!(trimmed_prefill.followup_tokens.len(), 4);
     assert_eq!(
-        &trimmed_prefill.step_tokens[..100],
-        prefill_row.prefix_tokens.as_slice()
+        trimmed_prefill.step_tokens.as_slice(),
+        &prefill_row.step_tokens[prefill_row.step_tokens.len() - 128..]
+    );
+    assert_eq!(trimmed_prefill.followup_tokens, vec![7, 8, 9, 10]);
+
+    // When `cap` spans across `prefix_tokens` into `step_tokens`, the trailing slice joins both
+    // contiguously without discontinuity.
+    let spanning = trim_row_to_cap(&prefill_row, 250);
+    assert!(spanning.prefix_tokens.is_empty());
+    assert_eq!(spanning.step_tokens.len(), 250);
+    assert_eq!(
+        &spanning.step_tokens[..50],
+        &prefill_row.prefix_tokens[50..]
     );
     assert_eq!(
-        &trimmed_prefill.step_tokens[100..],
-        &prefill_row.step_tokens[..28]
+        &spanning.step_tokens[50..],
+        prefill_row.step_tokens.as_slice()
     );
-    assert_eq!(
-        &trimmed_prefill.followup_tokens[..],
-        &prefill_row.step_tokens[28..32]
-    );
+    assert_eq!(spanning.followup_tokens, vec![7, 8, 9, 10]);
 }
 
 #[test]
@@ -2159,17 +2165,20 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
 fn cap_fresh_batches_bounds_long_prefixes_for_cross_layout_portability_and_preserves_short_rows() {
     use super::replay::{PORTABLE_GOLDEN_ROW_TOKENS, cap_fresh_batches};
 
-    // 1. Long prompts (mirroring cross-host `TP4 -> TP8` `c8 x 8192` traffic where 3 x ~2100 tok
-    // fit in TP4's 2 GiB budget but forced TP8 to shrink to 3 x 128 tok, mismatching `batch_digest`)
-    // are bounded upfront to a contiguous real position-0 window of `PORTABLE_GOLDEN_ROW_TOKENS`
-    // while keeping `step_tokens` and `D = 4` real `followup_tokens` intact.
+    // 1. Long prompts with an identical shared leading prefix and distinct suffixes + turn
+    // boundaries (mirroring cross-host `TP4 -> TP8` `c8 x 8192` and `128K` shared-prefix traffic)
+    // keep their contiguous trailing `PORTABLE_GOLDEN_ROW_TOKENS` window so rows remain distinct,
+    // preserve `<|im_end|><|im_start|>assistant` boundaries, and share identical `batch_digest`
+    // across layouts.
+    let shared_head = vec![42_u32; 1_800];
     let long_batch = ReplayBatch {
         seq: 209_167,
-        rows: [1_965_usize, 2_122, 2_280]
+        rows: [165_usize, 322, 480]
             .iter()
             .enumerate()
-            .map(|(i, &len)| {
-                let prefix: Vec<u32> = (0..len).map(|t| ((i * 7 + t) % 15 + 1) as u32).collect();
+            .map(|(i, &tail_len)| {
+                let mut prefix = shared_head.clone();
+                prefix.extend((0..tail_len).map(|t| ((i * 5 + t) % 15 + 1) as u32));
                 sample_row(
                     i as u64 + 1,
                     &prefix,
@@ -2188,15 +2197,52 @@ fn cap_fresh_batches_bounds_long_prefixes_for_cross_layout_portability_and_prese
         assert_eq!(trimmed.prefix_tokens.len(), PORTABLE_GOLDEN_ROW_TOKENS);
         assert_eq!(
             trimmed.prefix_tokens.as_slice(),
-            &orig.prefix_tokens[..PORTABLE_GOLDEN_ROW_TOKENS]
+            &orig.prefix_tokens[orig.prefix_tokens.len() - PORTABLE_GOLDEN_ROW_TOKENS..]
         );
-        assert_eq!(trimmed.step_tokens.len(), 1);
-        assert_eq!(trimmed.followup_tokens.len(), 4);
+        assert_eq!(trimmed.step_tokens, orig.step_tokens);
+        assert_eq!(trimmed.followup_tokens, orig.followup_tokens);
     }
+    // Distinct trailing suffixes must NOT collapse into identical shared-prefix fragments.
+    assert_ne!(
+        capped[0].rows[0].prefix_tokens,
+        capped[0].rows[1].prefix_tokens
+    );
+    assert_ne!(
+        capped[0].rows[1].prefix_tokens,
+        capped[0].rows[2].prefix_tokens
+    );
     // Re-applying the cap is idempotent so a successor reading the published batch gets the exact
     // same `batch_digest`.
     let recapped = cap_fresh_batches(capped.clone(), PORTABLE_GOLDEN_ROW_TOKENS);
     assert_eq!(batch_digest(&recapped[0]), batch_digest(&capped[0]));
+
+    // 1b. Long `Prefill` rows with shared leading records and distinct trailing questions + chat
+    // turn boundaries keep the exact trailing `PORTABLE_GOLDEN_ROW_TOKENS` suffix.
+    let prefill_long = ReplayBatch {
+        seq: 209_018,
+        rows: (0..3_usize)
+            .map(|i| {
+                let mut toks = shared_head.clone();
+                toks.extend((0..200).map(|t| ((i * 3 + t) % 15 + 1) as u32));
+                // Sentinel chat-template turn-end tokens at the tail.
+                toks.extend_from_slice(&[100 + i as u32, 200, 201, 202]);
+                sample_row(i as u64 + 1, &[], &toks, &[], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let prefill_capped = cap_fresh_batches(vec![prefill_long.clone()], PORTABLE_GOLDEN_ROW_TOKENS);
+    for (orig, trimmed) in prefill_long.rows.iter().zip(&prefill_capped[0].rows) {
+        assert!(trimmed.prefix_tokens.is_empty());
+        assert_eq!(trimmed.step_tokens.len(), PORTABLE_GOLDEN_ROW_TOKENS);
+        assert_eq!(
+            trimmed.step_tokens.as_slice(),
+            &orig.step_tokens[orig.step_tokens.len() - PORTABLE_GOLDEN_ROW_TOKENS..]
+        );
+    }
+    assert_ne!(
+        prefill_capped[0].rows[0].step_tokens,
+        prefill_capped[0].rows[1].step_tokens
+    );
 
     // 2. Short prompts (`<= PORTABLE_GOLDEN_ROW_TOKENS`, e.g. Sanitizer 6/6) are completely
     // untouched with byte-identical `batch_digest`.

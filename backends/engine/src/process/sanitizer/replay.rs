@@ -991,38 +991,40 @@ fn row_trimmable_len(row: &ReplayRow) -> usize {
     }
 }
 
-/// Extracts a contiguous position-0 real token window from `row` whose trimmable length is at most
-/// `cap`, preserving `kind`, exact `step_tokens.len()`, and up to `followup_tokens.len()` real
-/// follow-up tokens without synthesizing tokens or introducing a token discontinuity.
+/// Extracts a contiguous trailing real token window from `row` whose trimmable length is at most
+/// `cap`, preserving `kind`, exact `step_tokens` and `followup_tokens` (for `Decode`), and the
+/// prompt's trailing question / chat turn boundary (for `Prefill`) without synthesizing tokens or
+/// introducing a token discontinuity at the captured step.
+///
+/// Keeping the tail rather than the leading prefix prevents long shared-prefix requests (e.g. 128K
+/// document prompts or templated multi-record prompts) from collapsing into identical unfinished
+/// leading fragments or severing `<|im_end|><|im_start|>assistant` boundaries.
 pub(crate) fn trim_row_to_cap(row: &ReplayRow, cap: usize) -> ReplayRow {
     if row_trimmable_len(row) <= cap {
         return row.clone();
     }
-    let stream_len = row.prefix_tokens.len() + row.step_tokens.len() + row.followup_tokens.len();
-    let mut stream = Vec::with_capacity(stream_len);
-    stream.extend_from_slice(&row.prefix_tokens);
-    stream.extend_from_slice(&row.step_tokens);
-    stream.extend_from_slice(&row.followup_tokens);
 
     let (prefix_tokens, step_tokens, followup_tokens) = match row.kind {
         ReplayKind::Decode => {
-            let step_len = row.step_tokens.len().min(stream.len().saturating_sub(cap));
-            let step_end = cap + step_len;
-            let followup_end = (step_end + row.followup_tokens.len()).min(stream.len());
+            let keep_start = row.prefix_tokens.len().saturating_sub(cap);
             (
-                stream[..cap].to_vec(),
-                stream[cap..step_end].to_vec(),
-                stream[step_end..followup_end].to_vec(),
+                row.prefix_tokens[keep_start..].to_vec(),
+                row.step_tokens.clone(),
+                row.followup_tokens.clone(),
             )
         }
         ReplayKind::Prefill => {
-            let step_end = cap.min(stream.len());
-            let followup_end = (step_end + row.followup_tokens.len()).min(stream.len());
-            (
-                Vec::new(),
-                stream[..step_end].to_vec(),
-                stream[step_end..followup_end].to_vec(),
-            )
+            let captured_total = row.prefix_tokens.len() + row.step_tokens.len();
+            let keep_start = captured_total.saturating_sub(cap);
+            let mut tail = Vec::with_capacity(cap.min(captured_total));
+            if keep_start < row.prefix_tokens.len() {
+                tail.extend_from_slice(&row.prefix_tokens[keep_start..]);
+                tail.extend_from_slice(&row.step_tokens);
+            } else {
+                let step_start = keep_start - row.prefix_tokens.len();
+                tail.extend_from_slice(&row.step_tokens[step_start..]);
+            }
+            (Vec::new(), tail, row.followup_tokens.clone())
         }
     };
     ReplayRow {
@@ -1038,12 +1040,12 @@ pub(crate) fn trim_row_to_cap(row: &ReplayRow, cap: usize) -> ReplayRow {
 
 /// Per-row real prefix cap applied when selecting a fresh `GoldenRef` batch from `ReplayBuffer`.
 ///
-/// Bounding newly-selected long prompts (e.g. 2K–128K traffic) to a contiguous position-0 window
-/// of `128` real tokens (plus exact `step_tokens` and `D = 4` real `followup_tokens`, never
+/// Bounding newly-selected long prompts (e.g. 2K–128K traffic) to a contiguous trailing window
+/// of `128` real tokens (preserving exact `step_tokens` and `D = 4` real `followup_tokens`, never
 /// synthesizing tokens) keeps `GoldenRef` portable across cross-layout successors whose per-rank
 /// baseline leaves a tighter `PoisonPool` budget under `sanitizer_config.memory_limit = 2GiB`
-/// (such as cross-host 8-rank `TP4 -> TP8`), while leaving short prompts (`<= 128` tokens/row)
-/// completely untouched.
+/// (such as cross-host 8-rank `TP4 -> TP8`), while preserving per-row suffix diversity and chat
+/// turn boundaries and leaving short prompts (`<= 128` tokens/row) completely untouched.
 pub(crate) const PORTABLE_GOLDEN_ROW_TOKENS: usize = 128;
 
 fn trim_rows_to_cap(rows: &[ReplayRow], cap: usize) -> Vec<ReplayRow> {
