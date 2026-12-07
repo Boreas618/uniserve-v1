@@ -110,6 +110,10 @@ struct Places {
     /// The bytes each bounded arena places pages within, below what its ledger gives it while
     /// pages past them are still held (`Message::Bound`).
     bounds: BTreeMap<u32, u64>,
+    /// Hard upper byte ceiling physically mapped by this engine's ranks for each segmented device
+    /// KV arena: placements and compaction moves never address bytes past this ceiling even while
+    /// a shared region in `BufferPool` still holds another epoch's tail pages.
+    mapped: BTreeMap<u32, u64>,
     /// Every place held, by arena and offset, with its bytes.
     held: BTreeMap<(u32, u64), u64>,
     /// Total bytes held per arena, kept in lockstep with `held` so [`Allocator::usage`] is O(1).
@@ -128,11 +132,17 @@ struct Places {
 struct Host(Arc<Mutex<Places>>);
 
 impl Places {
-    /// The bytes arena `arena` places pages within: its ledger's, or its bound's when lower.
+    /// The bytes arena `arena` places pages within: its ledger's, or its bound / rank-mapped
+    /// ceiling when lower.
     fn quota(&self, arena: &Arena) -> u64 {
-        self.bounds
-            .get(&arena.index)
-            .map_or(arena.bytes, |bound| arena.bytes.min(*bound))
+        let mut cap = arena.bytes;
+        if let Some(&bound) = self.bounds.get(&arena.index) {
+            cap = cap.min(bound);
+        }
+        if let Some(&mapped) = self.mapped.get(&arena.index) {
+            cap = cap.min(mapped);
+        }
+        cap
     }
 
     /// Inserts or replaces a held place and updates its arena's running byte total.
@@ -378,6 +388,13 @@ impl Allocator {
         self.instances[idx].bound(arena, bytes);
     }
 
+    /// Sets this engine's physical rank-mapped ceiling for `arena` so the allocator neither places
+    /// new pages nor proposes compaction moves past what the ranks actually map.
+    pub(super) fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
+        let idx = self.instance_of(arena);
+        self.instances[idx].set_mapped_limit(arena, bytes);
+    }
+
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
         self.instances[self.instance_of(arena)].usage(arena)
     }
@@ -605,6 +622,7 @@ impl LedgerAllocator {
         let host = Host(Arc::new(Mutex::new(Places {
             arenas,
             bounds: BTreeMap::new(),
+            mapped: BTreeMap::new(),
             held: BTreeMap::new(),
             held_bytes: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -672,6 +690,10 @@ impl LedgerAllocator {
         };
     }
 
+    pub(super) fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
+        lock(&self.host.0).mapped.insert(arena, bytes);
+    }
+
     /// The bytes held in `arena` and the bytes it places pages within: its ledger's, or its
     /// bound's when lower ([`Self::bound`]).
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
@@ -736,28 +758,34 @@ impl LedgerAllocator {
         !self.registry.resolves_in_deployment(INTERFACE, KEY)
     }
 
-    /// Whether any bounded arena holds at least one unfixed page extending strictly past its
-    /// bound, which periodic `migrate(&[])` can evacuate below the bound.
+    /// Whether any bounded arena holds at least one unfixed, rank-mapped page extending strictly
+    /// past its bound, which periodic `migrate(&[])` can evacuate below the bound. Pages past this
+    /// engine's rank-mapped ceiling cannot be moved by this engine and are cleared only via
+    /// eviction or predecessor release.
     fn has_tail_past_bound(&self) -> bool {
         let places = lock(&self.host.0);
         if places.bounds.is_empty() {
             return false;
         }
         places.bounds.iter().any(|(&arena, &bound)| {
+            let mapped = places.mapped.get(&arena).copied().unwrap_or(u64::MAX);
             places
                 .held
                 .range((arena, 0)..=(arena, u64::MAX))
                 .rev()
                 .take_while(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
-                .any(|(&place, _)| !self.fixed.contains_key(&place))
+                .any(|(&place, &bytes)| {
+                    place.1.saturating_add(bytes) <= mapped && !self.fixed.contains_key(&place)
+                })
         })
     }
 
-    /// Counts unfixed live pages extending strictly past `bound` in `arena`, grouped by page byte
-    /// length, so the page reserve can evict only the exact LRU shortfall below `bound` needed to
-    /// evacuate them.
+    /// Counts unfixed, rank-mapped live pages extending strictly past `bound` in `arena`, grouped
+    /// by page byte length, so the page reserve can evict only the exact LRU shortfall below
+    /// `bound` needed to evacuate them.
     pub(super) fn tail_pages_past_bound(&self, arena: u32, bound: u64) -> BTreeMap<u64, u64> {
         let places = lock(&self.host.0);
+        let mapped = places.mapped.get(&arena).copied().unwrap_or(u64::MAX);
         let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
         for (&place, &bytes) in places
             .held
@@ -765,7 +793,7 @@ impl LedgerAllocator {
             .rev()
             .take_while(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
         {
-            if !self.fixed.contains_key(&place) {
+            if place.1.saturating_add(bytes) <= mapped && !self.fixed.contains_key(&place) {
                 *counts.entry(bytes).or_default() += 1;
             }
         }
@@ -905,13 +933,30 @@ impl LedgerAllocator {
             }
             Asked::Moves(moves) => {
                 // Each destination in an arena is held by the instance from now on, and by the
-                // pool only once it starts the move.
-                for (page, to) in &moves {
-                    if let runtime::Location::Page(to) = to {
-                        self.unstarted.insert((to.arena, to.offset), page.bytes);
+                // pool only once it starts the move. Filter out any move whose source or
+                // destination exceeds this engine's mapped VMM ceiling while keeping its
+                // destination in `unstarted` so `forget_unstarted` returns it to the WASM
+                // allocator on the next call.
+                let mapped_limits = lock(&self.host.0).mapped.clone();
+                let mut kept = Vec::with_capacity(moves.len());
+                for (page, to) in moves {
+                    if let runtime::Location::Page(dst) = &to {
+                        self.unstarted.insert((dst.arena, dst.offset), page.bytes);
+                    }
+                    let src_ok = mapped_limits
+                        .get(&page.arena)
+                        .is_none_or(|&lim| page.offset.saturating_add(page.bytes) <= lim);
+                    let dst_ok = match &to {
+                        runtime::Location::Page(dst) => mapped_limits
+                            .get(&dst.arena)
+                            .is_none_or(|&lim| dst.offset.saturating_add(page.bytes) <= lim),
+                        _ => true,
+                    };
+                    if src_ok && dst_ok {
+                        kept.push((page, to));
                     }
                 }
-                (Vec::new(), moves)
+                (Vec::new(), kept)
             }
         };
         answers.insert(
@@ -2412,5 +2457,105 @@ mod tests {
             .answer((3, false), Some(RW), &[rw_demand], None, |_| None)
             .expect("second rw allocation answers");
         assert_eq!(offsets(second_rw), vec![Some(PAGE)]);
+    }
+
+    /// Regression test for `#746` Stage 5: when a shared KV arena's `BufferPool` extent exceeds
+    /// this engine's rank-mapped ceiling (`set_mapped_limit`), `usage` and `allocate` stay within
+    /// `mapped_limit`, `has_tail_past_bound` / `tail_pages_past_bound` ignore unmapped tail pages,
+    /// and any `migrate` answer referencing a source past `mapped_limit` is stripped before reaching
+    /// workers while returning its unstarted destination cleanly to the WASM allocator.
+    #[test]
+    fn mapped_limit_clamps_quota_and_filters_unmapped_moves() {
+        const PAGE: u64 = 2 * MIB;
+        const RO: u32 = 1;
+
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let ro_arena = Arena {
+            index: RO,
+            medium: Medium::Device,
+            bytes: 4 * PAGE,
+            pages: vec![(PAGE, PAGE)],
+        };
+        let mut allocator = Allocator::new(
+            (builtins.clone(), None),
+            Records::default(),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+            vec![ro_arena],
+            Vec::new(),
+        )
+        .expect("allocator instantiates");
+
+        // Ranks mapped only 2 pages (`[0..2*PAGE)`), while `BufferPool` still holds 4 pages
+        // (`[0..4*PAGE)`) with a predecessor's page at offset `3 * PAGE`.
+        allocator.set_mapped_limit(RO, 2 * PAGE);
+        allocator.bound(RO, Some(2 * PAGE));
+        assert_eq!(allocator.usage(RO), (0, 2 * PAGE));
+        assert_eq!(allocator.bytes(RO), 4 * PAGE);
+
+        let held = vec![runtime::Page {
+            arena: RO,
+            offset: 3 * PAGE,
+            bytes: PAGE,
+        }];
+
+        // A demand that can fit inside `[0..2*PAGE)` places strictly below `2 * PAGE`.
+        let mut ro_demand = demand(PAGE);
+        ro_demand.arena = RO;
+        let first = allocator
+            .answer((1, false), Some(RO), &[ro_demand], Some(held), |_| None)
+            .expect("allocate within mapped_limit succeeds");
+        assert_eq!(offsets(first), vec![Some(0)]);
+
+        // Unmapped tail page at `3 * PAGE` is excluded from `tail_pages_past_bound` and
+        // `has_tail_past_bound`, so periodic `migrate(&[])` does not spin trying to evacuate it.
+        assert!(allocator.tail_pages_past_bound(RO, 2 * PAGE).is_empty());
+
+        // Even if `bound` is lowered below `mapped_limit` (`PAGE`) with a movable mapped page at
+        // `PAGE` alongside the unmapped tail page at `3 * PAGE`, `migrate` keeps ONLY the mapped
+        // move (`PAGE -> 0` or similar within `[0..2*PAGE)`) and never emits any move touching
+        // `>= 2 * PAGE`.
+        let second = allocator
+            .answer((2, false), Some(RO), &[ro_demand], None, |_| None)
+            .expect("second allocate fills mapped_limit");
+        assert_eq!(offsets(second), vec![Some(PAGE)]);
+
+        // Third allocation cannot spill past `mapped_limit` (`2 * PAGE`), returning `None`.
+        let third = allocator
+            .answer((3, false), Some(RO), &[ro_demand], None, |_| None)
+            .expect("third allocate respects mapped_limit");
+        assert_eq!(offsets(third), vec![None]);
+
+        // Free slot 0 and lower bound to `PAGE`: `tail_pages_past_bound` sees ONLY the mapped
+        // page at `PAGE` (count = 1), NOT the unmapped page at `3 * PAGE`.
+        let _ = allocator
+            .freed(&[runtime::Page {
+                arena: RO,
+                offset: 0,
+                bytes: PAGE,
+            }])
+            .expect("freed succeeds");
+        allocator.bound(RO, Some(PAGE));
+        assert_eq!(
+            allocator.tail_pages_past_bound(RO, PAGE),
+            BTreeMap::from([(PAGE, 1)])
+        );
+
+        let migrated = allocator
+            .answer((4, true), Some(RO), &[], None, |_| None)
+            .expect("migrate succeeds");
+        let proposed = moves(migrated);
+        assert!(
+            proposed.iter().all(|(src, to)| {
+                let src_ok = src.offset.saturating_add(src.bytes) <= 2 * PAGE;
+                let dst_ok = match to {
+                    runtime::Location::Page(dst) => {
+                        dst.offset.saturating_add(src.bytes) <= 2 * PAGE
+                    }
+                    _ => true,
+                };
+                src_ok && dst_ok
+            }),
+            "every emitted move must stay within mapped_limit (2*PAGE), got {proposed:?}"
+        );
     }
 }

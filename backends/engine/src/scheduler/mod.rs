@@ -661,6 +661,17 @@ pub struct Scheduler {
     /// bytes): the most its arena ever holds in this epoch, as a target's grows into the memory
     /// its predecessor gives back. A prompt past it is one this epoch can never hold.
     numbered_bytes: HashMap<u32, u64>,
+    /// Physical rank-mapped byte ceiling per segmented device KV arena, initialized from
+    /// `opened.segments` (already trimmed by `sync_mapped_tables` to what every rank mapped) and
+    /// updated as this engine grows/shrinks its mapped segments via `Resize`. While a shared
+    /// region's active `BufferPool` size (`allocator.bytes`) exceeds this ceiling, in-place
+    /// `Take`/`Pin` and compaction `Move`s past it are suppressed so workers never address
+    /// unmapped GPU pages (`#746` Stage 5).
+    mapped_limit: HashMap<u32, u64>,
+    /// Next wall-clock retry for an active `hold_shrink` bound whose arena still exceeds
+    /// `mapped_limit`: covers the case where another epoch's `Release` drops a tail cached block's
+    /// refs from 2 to 1 without emitting `Completion::Freed` to this scheduler.
+    mapped_shrink_retry_at: Option<Instant>,
     /// The bytes each arena with growth outstanding reaches through it, by number
     /// (`Message::Growing`): a target's arena after an epoch switch while the serving epoch's
     /// memory returns, an arena whose segments the engine creates. A context the arena does not
@@ -871,7 +882,7 @@ impl Scheduler {
         let class_contexts = (0..layout.classes.len())
             .map(|class| contexts.iter().position(|c| usize::from(*c) == class))
             .collect();
-        let allocator = allocator::Allocator::new_partitioned(
+        let mut allocator = allocator::Allocator::new_partitioned(
             (builtins, module),
             records,
             fuel,
@@ -920,6 +931,28 @@ impl Scheduler {
                 )
             })
             .collect();
+        let mut mapped_limit = HashMap::new();
+        for (index, region) in layout.regions.iter().enumerate() {
+            if region.tier != runtime::Medium::Device {
+                continue;
+            }
+            let Some(segs) = opened.segments.get(index) else {
+                continue;
+            };
+            if segs.is_empty() {
+                continue;
+            }
+            let mapped_units = segs
+                .iter()
+                .map(|&(_, first, units)| first.saturating_add(units))
+                .max()
+                .unwrap_or(0)
+                .saturating_sub(region.reserved);
+            let bytes = u64::from(mapped_units).saturating_mul(region.part_bytes);
+            let arena = number(index as u8);
+            mapped_limit.insert(arena, bytes);
+            allocator.set_mapped_limit(arena, bytes);
+        }
         // The context classes whose blocks the session gives a host tier to copy to.
         let hosted: Vec<u8> = (0u8..)
             .zip(&layout.classes)
@@ -1068,6 +1101,8 @@ impl Scheduler {
             region_numbers,
             part_bytes,
             numbered_bytes,
+            mapped_limit,
+            mapped_shrink_retry_at: None,
             growth: HashMap::new(),
             expand,
             resizing: Vec::new(),
@@ -1623,6 +1658,7 @@ impl Scheduler {
         });
         self.perform();
         self.retry_drain_shrink(false);
+        self.retry_mapped_shrink();
         self.respond_to_drain();
 
         // Start the next copy-budget slice of moves for groups without an uncarried slice before
@@ -1750,6 +1786,9 @@ impl Scheduler {
         // loop wakes at least every tick period while one is under way.
         if self.draining.is_some() {
             deadline = deadline.min(now + DRAIN_TICK);
+        }
+        if let Some(due) = self.mapped_shrink_retry_at {
+            deadline = deadline.min(due);
         }
         // A bound still owed is answered at its deadline.
         if let Some(due) = self.bounds_due() {
@@ -1992,6 +2031,39 @@ impl Scheduler {
                 self.submit_resize(arena, 0, Owed::Drain { asked: 0 });
             }
         }
+    }
+
+    /// Periodically retries an active `hold_shrink` bound whose shared arena still exceeds this
+    /// engine's `mapped_limit`: when another epoch's draining request releases a pinned cached
+    /// block past `mapped_limit`, its `refs` drops to 1 without emitting `Completion::Freed` to
+    /// this scheduler, so polling `approach_bounds(None)` on a 50 ms backoff lets
+    /// `BufferPool::evict_past` clear the tail promptly even while this engine is idle.
+    fn retry_mapped_shrink(&mut self) {
+        const MAPPED_SHRINK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+        let needs_shrink = !self.bounds.is_empty()
+            && self
+                .mapped_limit
+                .iter()
+                .any(|(&arena, &lim)| self.allocator.bytes(arena) > lim);
+        if !needs_shrink {
+            self.mapped_shrink_retry_at = None;
+            return;
+        }
+        let now = Instant::now();
+        match self.mapped_shrink_retry_at {
+            None => {
+                // Arm the backoff timer on the first step after `hold_shrink` installs so we wait
+                // one interval instead of immediately re-submitting a shrink that just stopped short.
+                self.mapped_shrink_retry_at = Some(now + MAPPED_SHRINK_RETRY);
+                return;
+            }
+            Some(due) if now < due => return,
+            Some(_) => {
+                self.mapped_shrink_retry_at = Some(now + MAPPED_SHRINK_RETRY);
+            }
+        }
+        self.approach_bounds(None);
     }
 
     /// Gives the context arenas' memory back while a drain to an epoch of another layout
@@ -2520,6 +2592,14 @@ impl Scheduler {
         let arena = u32::from(region);
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
         let bytes = u64::from(units).saturating_mul(part);
+        // When growing a tracked segmented device KV arena, ranks have already mapped up to
+        // `bytes` before `Message::Resize` is sent (`ask_resizes` / `expand_arena`).
+        if let Some(limit) = self.mapped_limit.get_mut(&arena)
+            && bytes > *limit
+        {
+            *limit = bytes;
+            self.allocator.set_mapped_limit(arena, bytes);
+        }
         // The arena's ledger is leased to one queue pair at a time: a promotion takes the lease
         // of the arenas its scheduler's contexts take pages from; a region no ledger holds (the
         // slot rows) has none to take.
@@ -2527,6 +2607,26 @@ impl Scheduler {
             self.pair.submit(runtime::Request::Lease { arena });
         }
         self.submit_resize(arena, bytes, Owed::Reply(reply, bytes));
+    }
+
+    /// Whether any segmented device KV arena of `class` currently holds active `BufferPool` bytes
+    /// exceeding what this engine's ranks actually map (`mapped_limit`).
+    pub(super) fn class_exceeds_mapped(&self, class: u8) -> bool {
+        for worker in &self.groups {
+            for &region in worker.regions(class) {
+                if let Some(&num) = self.region_numbers.get(usize::from(region)) {
+                    let arena = u32::from(num);
+                    if self
+                        .mapped_limit
+                        .get(&arena)
+                        .is_some_and(|&limit| self.allocator.bytes(arena) > limit)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
@@ -2694,10 +2794,19 @@ impl Scheduler {
                 // rollback's promotion asks for no more than this engine's own. The allocator is
                 // held below those units, and the region shrinks off them once their pages are
                 // gone.
-                let kept = asked.max(given);
+                let mapped = self.mapped_limit.get(&arena).copied().unwrap_or(u64::MAX);
+                let kept = asked.max(given).min(mapped);
                 if bytes > kept && self.context_arenas().contains(&arena) {
                     self.hold_shrink(arena, kept);
                     return;
+                }
+                if asked < given
+                    && bytes <= asked
+                    && let Some(limit) = self.mapped_limit.get_mut(&arena)
+                    && bytes < *limit
+                {
+                    *limit = bytes;
+                    self.allocator.set_mapped_limit(arena, bytes);
                 }
             }
             Some(Owed::Drain { asked }) => {
@@ -3922,5 +4031,266 @@ mod drain_tests {
             Ok(2),
             "non-Class refusal must settle Owed::Reply immediately"
         );
+    }
+
+    /// Regression test for `#746` Stage 5 (Bug X-2): when a same-layout successor maps only a
+    /// prefix of shared `kv_ro` (`opened.segments[kv_ro] == 2` while `opened.regions[kv_ro] == 4`),
+    /// the scheduler must:
+    /// 1. detect `class_exceeds_mapped(0) == true` immediately and cap allocator placement quota
+    ///    at `2 * PAGE`,
+    /// 2. install `hold_shrink(kv_ro, 2 * PAGE)` when `Promote`'s `Resize(kv_ro, 2)` stops short
+    ///    at `4 * PAGE` (rather than `kept = asked.max(given) == 4 * PAGE`),
+    /// 3. skip `Request::Take` in `adopt_in_place` so lent requests fall back to TransferServer
+    ///    `Import` instead of adopting unmapped blocks past `2 * PAGE`, and
+    /// 4. clear `class_exceeds_mapped(0)` once `kv_ro` shrinks down to `2 * PAGE`.
+    #[test]
+    fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 4,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-rw".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 2,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-ro".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 2,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(runtime::Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 256)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![runtime::Group {
+                id: group_id,
+                memory: "m".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        // Predecessor holds 4 segments (`4 * PAGE`) in shared `kv_ro`, while `sync_mapped_tables`
+        // trimmed this successor's `opened.segments[1]` to the 2 segments its ranks mapped.
+        let opened = Opened {
+            version: Some(runtime::VERSIONS.newest()),
+            session: 4,
+            regions: vec![(0, 2), (1, 4), (2, 4)],
+            segments: vec![
+                Vec::new(),
+                vec![
+                    (
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        1,
+                    ),
+                    (
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 1,
+                        },
+                        1,
+                        1,
+                    ),
+                ],
+                Vec::new(),
+            ],
+            limits: vec![8, 8, 5],
+            registers: vec![Registers { completed: vec![0] }],
+            transports: Vec::new(),
+        };
+        let mut cap = capacity();
+        cap.functions.insert("prefill".to_owned(), 2);
+        cap.buckets = CapturedShapes::from(vec![Shape {
+            function: Cow::Borrowed("prefill"),
+            mode: StepMode::default(),
+            rows: 2,
+            tokens: 64,
+            extent: BatchExtent::None,
+        }]);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let config = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            proto::config::DeviceKind::Cpu,
+            1,
+            1,
+            2,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits::default(),
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(config, cap)],
+            built_in(),
+            Box::new(RecordingExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .unwrap();
+
+        // Complete the initial startup catalogue `Request::List` so the queue pair has zero
+        // outstanding ring reservation.
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        // 1. Immediately detects `allocator.bytes(1) == 4*PAGE > mapped_limit == 2*PAGE` and
+        //    caps allocator placement quota at `2*PAGE`.
+        assert!(sched.class_exceeds_mapped(0));
+        assert_eq!(sched.allocator.bytes(1), 4 * PAGE);
+        assert_eq!(sched.allocator.usage(1).1, 2 * PAGE);
+
+        // 2. Promote sends `Resize(1, 2)` which stops short at `4*PAGE` because predecessor's
+        //    lent owners still pin blocks in `[2..4)`: `hold_shrink(1, 2*PAGE)` MUST install!
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(1, 2, reply_tx));
+        sched.step();
+        let batch = drain_requests(&mut pool);
+        let lease_id = batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Lease { arena: 1 }).then_some(*id))
+            .expect("Resize submits Lease");
+        let resize_id = batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Resize { arena: 1, .. }).then_some(*id))
+            .expect("Resize submits Resize");
+        push_completion(&mut pool, lease_id, Completion::Done);
+        push_completion(
+            &mut pool,
+            resize_id,
+            Completion::Resized { bytes: 4 * PAGE },
+        );
+        sched.step();
+        assert_eq!(reply_rx.try_recv(), Ok(4));
+        assert!(
+            sched.bounds.iter().any(|b| b.arena == 1),
+            "short Promote shrink past mapped_limit must install hold_shrink(1, 2*PAGE)"
+        );
+        assert!(sched.class_exceeds_mapped(0));
+
+        // 3. While `class_exceeds_mapped(0)` is true, admitting a lent request must submit ZERO
+        //    `Request::Take` (falling back to TransferServer `Import` instead of adopting blocks
+        //    that may lie past `mapped_limit`).
+        let _ = drain_requests(&mut pool);
+        let lent = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(7),
+            trace: 0,
+            prompt_token_ids: vec![1; 32],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 99,
+                tokens: 32,
+                stored: 0,
+                root: None,
+            }),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(lent)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        assert!(
+            !reqs.iter().any(|(_, r)| matches!(r, Request::Take { .. })),
+            "lent request must NOT submit Request::Take while kv_ro exceeds mapped_limit: {reqs:?}"
+        );
+
+        // 4. `retry_mapped_shrink` retries `Request::Resize(1, 2*PAGE)` once its 50 ms backoff
+        //    elapses, and once the pool answers `Resized(2*PAGE)` both `bounds` and
+        //    `class_exceeds_mapped(0)` clear cleanly.
+        std::thread::sleep(Duration::from_millis(60));
+        sched.step();
+        let retry_reqs = drain_requests(&mut pool);
+        let retry_resize_id = retry_reqs
+            .iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    Request::Resize {
+                        arena: 1,
+                        bytes
+                    } if *bytes == 2 * PAGE
+                )
+                .then_some(*id)
+            })
+            .expect("retry_mapped_shrink must re-submit Resize(1, 2*PAGE)");
+        push_completion(
+            &mut pool,
+            retry_resize_id,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+        assert!(sched.bounds.is_empty());
+        assert!(!sched.class_exceeds_mapped(0));
+        assert!(sched.mapped_shrink_retry_at.is_none());
     }
 }

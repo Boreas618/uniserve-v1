@@ -694,13 +694,15 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
     drop(retained_weights);
 }
 
-/// Regression test for `#710`/`#711`/`#726`: when dual-arena `kv_ro` borrows units past its
-/// granted segment table via `BufferPool::grow_dual_from_peer` (`"is free or in a region"`),
-/// `grant_held_with_skipped` skips only the already-held prefix segment(s) and still grants
-/// brand-new tail segments in the same batch, caches skipped entries across subsequent rounds, and
-/// still propagates unrelated refusals (such as granting past `limit`).
+/// Regression test for `#749` (Bug X-4) and `#710`/`#711`/`#726`: when dual-arena `kv_ro`
+/// borrows units past its granted segment table via `BufferPool::grow_dual_from_peer` (`"is free
+/// or in a region"`), `grant_held_with_blocked` stops immediately at the first held segment and
+/// NEVER grants higher tail segments past it, keeping `BufferPool::segments` a gap-free
+/// contiguous prefix from unit 0 so subsequent `Open` calls pass `segments::of_table`. Once
+/// `kv_ro` shrinks back to its granted prefix, a fresh grow grants all contiguous tail segments
+/// cleanly, while unrelated refusals (such as granting past `limit`) still surface as `Err`.
 #[test]
-fn grant_held_skips_already_held_prefix_units_and_grants_new_tail_segments() {
+fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     use std::collections::BTreeSet;
 
     use crate::storage::client::StorageClient;
@@ -713,7 +715,8 @@ fn grant_held_skips_already_held_prefix_units_and_grants_new_tail_segments() {
     let server = StorageServer::start();
     let mut open = dual_open(1, "kv-rw-grow", "kv-ro-grow", false);
     // Start `kv_rw` with 2 segments (`31` usable units) and `kv_ro` with ONLY segment 0 (`[0..16)`,
-    // `15` usable units, `limit = 64`), matching `#726` before `expand_arena` migrates `RwToRo`.
+    // `15` usable units, `limit = 64`), matching `#726` / `#749` before `expand_arena` migrates
+    // `RwToRo`.
     open.regions[0].units = 2 * SEGMENT_UNITS - 1;
     open.regions[1].units = SEGMENT_UNITS - 1;
     open.regions[1].segments = vec![(
@@ -793,9 +796,9 @@ fn grant_held_skips_already_held_prefix_units_and_grants_new_tail_segments() {
         "kv_ro must hold units [16..32) in its region while only segment 0 is in server_segments"
     );
 
-    // `grant_held_with_skipped` with 4 segments (`0..4`): missing run is `[1/1 @ 16, 1/2 @ 32,
-    // 1/3 @ 48]`. Storage Server rejects `1/1 @ 16` with `"is free or in a region"`; binary-split
-    // skips `1/1` cleanly and grants fresh tail segments `1/2` and `1/3` (`granted == 2`).
+    // `grant_held_with_blocked` with 4 segments (`0..4`): missing contiguous prefix from unit 16
+    // is `[1/1 @ 16, 1/2 @ 32, 1/3 @ 48]`. Storage Server rejects `1/1 @ 16` with `"is free or in
+    // a region"`; we MUST stop immediately at `1/1` and NEVER grant `1/2` or `1/3` past it.
     let table = CacheTable {
         segments: (0..4)
             .map(|ordinal| CacheSegment {
@@ -807,23 +810,84 @@ fn grant_held_skips_already_held_prefix_units_and_grants_new_tail_segments() {
         held: 4,
     };
 
-    let mut skipped = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
     let granted =
-        super::grant_held_with_skipped(&mut head, 1, &[Some(table.clone())], &mut skipped).unwrap();
+        super::grant_held_with_blocked(&mut head, 1, &[Some(table.clone())], &mut blocked).unwrap();
     assert_eq!(
-        granted, 2,
-        "already-held segment 1/1 must be skipped while fresh tail segments 1/2 and 1/3 are granted"
+        granted, 0,
+        "already-held segment 1/1 must stop contiguous grant before tail segments 1/2 and 1/3"
     );
-    assert!(skipped.contains(&segment(1)));
+    assert!(blocked.contains(&1));
     assert_eq!(
         head.server_segments("kv-ro-grow").unwrap(),
-        vec![segment(0), segment(2), segment(3)]
+        vec![segment(0)],
+        "BufferPool::segments must remain a gap-free prefix from unit 0"
     );
 
-    // Subsequent grow round with the same `skipped` set grants 0 without re-trying segment `1/1`.
+    // Subsequent grow round in the same blocked state returns 0 without punching a hole.
     let second =
-        super::grant_held_with_skipped(&mut head, 1, &[Some(table)], &mut skipped).unwrap();
+        super::grant_held_with_blocked(&mut head, 1, &[Some(table.clone())], &mut blocked).unwrap();
     assert_eq!(second, 0);
+
+    // A second epoch opening the same shared `kv-ro-grow` region (as in `soft-rollback` or
+    // `hard-fault` respawn) MUST succeed and produce a gap-free table accepted by
+    // `segments::of_table`.
+    let mut head2 =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 1, server.claim(2)).unwrap();
+    let mut open2 = dual_open(2, "kv-rw-grow-2", "kv-ro-grow", false);
+    open2.regions[0].units = SEGMENT_UNITS - 1;
+    open2.regions[1].units = SEGMENT_UNITS - 1;
+    open2.regions[1].segments = Vec::new();
+    let _pairs2 = head2.open(open2).unwrap();
+    let (_, opened2) = super::session(&head2).unwrap();
+    let planes2 = crate::storage::pool::segments::of_table(&opened2.segments[1])
+        .expect("subsequent Open must see a gap-free contiguous segment table from unit 0");
+    assert_eq!(planes2.len(), 1);
+    assert_eq!(planes2[0].segment.ordinal, 0);
+    drop(_pairs2);
+    drop(head2);
+
+    // Once `kv_ro` shrinks back to 1 segment (`15` units), `[16..64)` is free again and a fresh
+    // grant call grants all three contiguous tail segments `[1/1, 1/2, 1/3]`.
+    assert_eq!(
+        ask_pair(
+            &mut pair,
+            Request::Resize {
+                arena: u32::from(ro_num),
+                bytes: u64::from(SEGMENT_UNITS - 1) * UNIT_BYTES,
+            }
+        ),
+        Completion::Resized {
+            bytes: u64::from(SEGMENT_UNITS - 1) * UNIT_BYTES,
+        }
+    );
+    let mut fresh_blocked = BTreeSet::new();
+    let recovered =
+        super::grant_held_with_blocked(&mut head, 1, &[Some(table)], &mut fresh_blocked).unwrap();
+    assert_eq!(
+        recovered, 3,
+        "after kv_ro shrinks back to its granted prefix, all 3 contiguous segments grant cleanly"
+    );
+    assert!(fresh_blocked.is_empty());
+    assert_eq!(
+        head.server_segments("kv-ro-grow").unwrap(),
+        vec![segment(0), segment(1), segment(2), segment(3)]
+    );
+
+    // Verify a third `Open` observes all 4 back-to-back segments cleanly via `of_table`.
+    let mut head3 =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 3, 1, server.claim(3)).unwrap();
+    let mut open3 = dual_open(3, "kv-rw-grow-3", "kv-ro-grow", false);
+    open3.regions[0].units = SEGMENT_UNITS - 1;
+    open3.regions[1].units = SEGMENT_UNITS - 1;
+    open3.regions[1].segments = Vec::new();
+    let _pairs3 = head3.open(open3).unwrap();
+    let (_, opened3) = super::session(&head3).unwrap();
+    let planes3 = crate::storage::pool::segments::of_table(&opened3.segments[1])
+        .expect("recovered 4-segment table must remain gap-free from unit 0");
+    assert_eq!(planes3.len(), 4);
+    drop(_pairs3);
+    drop(head3);
 
     // Non-overlap Storage Server refusals (for example granting past the region's `limit = 64`)
     // must still surface as `Err` and never be swallowed.
@@ -837,8 +901,9 @@ fn grant_held_skips_already_held_prefix_units_and_grants_new_tail_segments() {
             .collect(),
         held: 5,
     };
-    let err = super::grant_held_with_skipped(&mut head, 1, &[Some(past_limit_table)], &mut skipped)
-        .unwrap_err();
+    let err =
+        super::grant_held_with_blocked(&mut head, 1, &[Some(past_limit_table)], &mut fresh_blocked)
+            .unwrap_err();
     assert!(
         !super::is_unit_already_held(&err),
         "past-limit refusal must not be misclassified as already-held: {err:#}"

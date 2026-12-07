@@ -407,7 +407,13 @@ impl Scheduler {
             .map(|(class, at, keys)| (class, at, keys, false))
             .chain(clones)
             .collect();
+        let mut skipped_unmapped = false;
         for (class, at, keys, clone) in runs {
+            if self.class_exceeds_mapped(class) {
+                let _ = self.map_short(owner, class, at, &keys, 0);
+                skipped_unmapped = true;
+                continue;
+            }
             let run = Pinning {
                 request: id,
                 owner,
@@ -428,6 +434,9 @@ impl Scheduler {
             } else {
                 self.pin(run);
             }
+        }
+        if skipped_unmapped {
+            self.deferred_misses.insert(owner);
         }
     }
 

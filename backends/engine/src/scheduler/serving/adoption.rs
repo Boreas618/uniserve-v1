@@ -77,6 +77,17 @@ impl Scheduler {
 
         let mut runs: Vec<(u8, u32, u32)> = Vec::new();
         for (context, &class) in self.contexts.iter().enumerate() {
+            if self.class_exceeds_mapped(class) {
+                tracing::info!(
+                    request,
+                    class,
+                    session = lend.session,
+                    lent = lend.owner,
+                    "skipping in-place Take while shared arena exceeds this engine's mapped \
+                     extent; falling back to Import"
+                );
+                continue;
+            }
             if self.overwritten.contains(&class) {
                 if checkpoint > 0 {
                     runs.push((class, checkpoint, 1));
