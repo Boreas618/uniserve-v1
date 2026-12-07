@@ -1559,6 +1559,166 @@ fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
     assert_fields_equal(&request, &apply(&request, &manifest));
 }
 
+#[test]
+fn multi_field_encoded_group_sharing_stored_bytes_copies_once_across_gpus() {
+    // Models a fused encoded weight (e.g. qkv_proj / gate_up_proj from `engine::memory::manifest`)
+    // where multiple logical fields in the same `Encoding::Encoded` group declare the identical
+    // stored byte span `[0..total_bytes)` and disjoint canonical offsets. Cross-GPU derivation
+    // (e.g. DP 1 -> DP 2) must emit a single non-overlapping stored copy verified by `check_plan`.
+    let total_rows = 64_u64;
+    let cols = 16_u64;
+    let stored_bytes = total_rows * cols * 4;
+    let fused_field = |tensor: &str, canonical_offset: u64, rows: u64, canonical: bool| {
+        let logical = Logical {
+            shape: vec![rows, cols],
+            dims: vec!["d0".into(), "d1".into()],
+            units: vec![1, 0],
+            segments: vec![whole(rows), whole(cols)],
+        };
+        Field {
+            tensor: tensor.into(),
+            source: "model".into(),
+            dtype: "uint32".into(),
+            element: 4,
+            offset: 0,
+            shape: vec![total_rows, cols],
+            strides: vec![cols, 1],
+            logical: logical.clone(),
+            encoding: Encoding::Encoded {
+                name: "reversed".into(),
+                group: "fused-qkv".into(),
+                canonical: canonical.then(|| {
+                    Box::new(Canonical {
+                        offset: canonical_offset,
+                        dtype: "uint32".into(),
+                        element: 4,
+                        shape: vec![rows, cols],
+                        strides: vec![cols, 1],
+                        logical,
+                        parameters: serde_json::Value::Null,
+                    })
+                }),
+            },
+        }
+    };
+    let shared_storage = |fields: Vec<Field>| {
+        let layout = StorageLayout {
+            bytes: stored_bytes,
+            fields,
+        };
+        Storage::chunked(layout, GRANULARITY, &[1, 2, 4], &|_| Some([3; 32])).unwrap()
+    };
+    let qkv = |canonical: bool| {
+        let part_bytes = 16 * cols * 4;
+        shared_storage(vec![
+            fused_field("q_proj", 0, 32, canonical),
+            fused_field("k_proj", 2 * part_bytes, 16, canonical),
+            fused_field("v_proj", 3 * part_bytes, 16, canonical),
+        ])
+    };
+
+    // 1. Convertible multi-field group copied from GPU 0 to GPU 1 (DP 1 -> DP 2).
+    let request = Request {
+        source: epoch(vec![(Some(gpu(0)), vec![qkv(true)])]),
+        target: epoch(vec![(Some(gpu(1)), vec![qkv(true)])]),
+        gpus: vec![gpu(1)],
+        links: links(2),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    manifest.verify(&request).unwrap();
+    assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+    assert!(manifest.encodes.is_empty() && manifest.decodes.is_empty());
+    assert_eq!(manifest.copies.len(), 1);
+    assert_eq!(manifest.copies[0].source.rank, 0);
+    assert_eq!(
+        manifest.copies[0].source.space,
+        Space::Storage { storage: 0 }
+    );
+    assert_eq!(manifest.copies[0].source.offset, 0);
+    assert_eq!(manifest.copies[0].target.rank, 0);
+    assert_eq!(
+        manifest.copies[0].target.space,
+        Space::Storage { storage: 0 }
+    );
+    assert_eq!(manifest.copies[0].target.offset, 0);
+    assert_eq!(manifest.copies[0].length, stored_bytes);
+    assert_eq!(manifest.copies[0].rows, 1);
+    assert_eq!(manifest.copied_bytes(), stored_bytes);
+
+    // 2. Non-convertible (`canonical: None`) multi-field group copied across GPUs.
+    let opaque_request = Request {
+        source: epoch(vec![(Some(gpu(0)), vec![qkv(false)])]),
+        target: epoch(vec![(Some(gpu(1)), vec![qkv(false)])]),
+        gpus: vec![gpu(1)],
+        links: links(2),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let opaque = Manifest::compute(&opaque_request).unwrap();
+    opaque.verify(&opaque_request).unwrap();
+    assert!(opaque.missing.is_empty(), "{:?}", opaque.missing);
+    assert_eq!(opaque.copies.len(), 1);
+    assert_eq!(opaque.copied_bytes(), stored_bytes);
+
+    // 3. Partial source (only matching one field of the shared byte span) is rejected in favor
+    //    of the source holding the complete group.
+    let partial_source = shared_storage(vec![fused_field("q_proj", 0, 32, true)]);
+    let mixed = Request {
+        source: epoch(vec![
+            (Some(gpu(0)), vec![partial_source]),
+            (Some(gpu(1)), vec![qkv(true)]),
+        ]),
+        target: epoch(vec![(Some(gpu(2)), vec![qkv(true)])]),
+        gpus: vec![gpu(2)],
+        links: links(3),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let manifest = Manifest::compute(&mixed).unwrap();
+    manifest.verify(&mixed).unwrap();
+    assert_eq!(manifest.copies.len(), 1);
+    assert_eq!(manifest.copies[0].source.rank, 1);
+    assert_eq!(manifest.copied_bytes(), stored_bytes);
+
+    // 4. When no single source span holds every field of the shared target span, a convertible
+    //    group falls back to canonical conversion instead of copying an incomplete source.
+    let split_fallback = Request {
+        source: epoch(vec![
+            (
+                Some(gpu(0)),
+                vec![shared_storage(vec![fused_field("q_proj", 0, 32, true)])],
+            ),
+            (
+                Some(gpu(1)),
+                vec![shared_storage(vec![
+                    fused_field("k_proj", 2 * 16 * cols * 4, 16, true),
+                    fused_field("v_proj", 3 * 16 * cols * 4, 16, true),
+                ])],
+            ),
+        ]),
+        target: epoch(vec![(Some(gpu(2)), vec![qkv(true)])]),
+        gpus: vec![gpu(2)],
+        links: links(3),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let fallback = Manifest::compute(&split_fallback).unwrap();
+    fallback.verify(&split_fallback).unwrap();
+    assert!(fallback.missing.is_empty(), "{:?}", fallback.missing);
+    assert_eq!(fallback.decodes.len(), 1);
+    assert_eq!(fallback.encodes.len(), 2);
+}
+
 /// A tensor a listing lists: `key` at `location`, retained by `epoch` of
 /// deployment `model`.
 fn listed(key: Key, name: &str, location: Location, epoch: u64) -> TensorListing {
