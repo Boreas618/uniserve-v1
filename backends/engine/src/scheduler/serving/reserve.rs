@@ -400,7 +400,10 @@ impl Scheduler {
         self.refill_immutable(index, &need, completed);
     }
 
-    /// Maintains publish headroom in any dual-arena immutable partner (`ro`) of group `index`.
+    /// Maintains publish headroom in any dual-arena immutable partner (`ro`) of group `index`, and
+    /// when `ro` has an active shrinking `Message::Bound`, evicts the exact LRU shortfall below the
+    /// bound required for periodic `migrate(&[])` (`Slabs::evacuate_tail`) to compact live pages
+    /// out of `ro`'s tail without stalling active decode in `rw`.
     fn refill_immutable(&mut self, index: usize, rw_need: &Places, completed: u64) {
         let ro_classes = self.immutable_class_rooms(index);
         if ro_classes.is_empty() {
@@ -410,6 +413,25 @@ impl Scheduler {
         for class in &ro_classes {
             ro_need.add_all(&class.places, class.demand);
         }
+        let active_bounds = self.active_bounds();
+        for &(bound_arena, bound_bytes) in &active_bounds {
+            let tail_counts = self
+                .allocator
+                .tail_pages_past_bound(bound_arena, bound_bytes);
+            if tail_counts.is_empty() {
+                continue;
+            }
+            for (page_bytes, count) in tail_counts {
+                let target_size = ro_classes
+                    .iter()
+                    .flat_map(|class| class.places.iter().map(|(&size, _)| size))
+                    .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
+                    .max_by_key(|&(_, _, align)| align);
+                if let Some(size) = target_size {
+                    ro_need.add(size, count);
+                }
+            }
+        }
         let Some((ro_room, _)) = self.ask_room(&ro_need) else {
             return;
         };
@@ -418,7 +440,8 @@ impl Scheduler {
         let ro_wanted_bytes = ro_wanted.bytes();
 
         // Step 1 (proactive lookahead while `free_pool > 0`): pre-map coarse batches into `ro`
-        // once `ro_free < low_watermark` even before step publish headroom runs short.
+        // once `ro_free < low_watermark` even before step publish headroom runs short. Never expand
+        // a bounded shrinking `ro`.
         let mut seen_ro = Vec::new();
         for class in &ro_classes {
             for (&(ro, _, _), _) in class.places.iter() {
@@ -432,6 +455,9 @@ impl Scheduler {
                     continue;
                 }
                 seen_ro.push(ro);
+                if active_bounds.iter().any(|&(a, _)| a == ro) {
+                    continue;
+                }
                 if self.free_pool_bytes(rw, ro) > 0 {
                     let (ro_held, ro_size) = self.allocator.usage(ro);
                     let ro_free = ro_size.saturating_sub(ro_held);
@@ -456,16 +482,18 @@ impl Scheduler {
             if ro != ro_arena {
                 continue;
             }
-            if self.free_pool_bytes(rw, ro) > 0 {
+            let ro_bounded = active_bounds.iter().any(|&(a, _)| a == ro);
+            if !ro_bounded && self.free_pool_bytes(rw, ro) > 0 {
                 continue;
             }
-            // Step 2 (steady state, `free_pool == 0`): recycle cold unheld cached blocks in `ro`
-            // via pure in-place LRU eviction (zero VMM calls).
+            // Step 2 (steady state `free_pool == 0`, or active shrinking bound on `ro`): recycle
+            // cold unheld cached blocks in `ro` via pure in-place LRU eviction (zero VMM calls).
             let evicted = self.evict_in(index, &ro_wanted, &ro_classes, completed);
-            // Step 3: only if `ro` has neither unheld cached blocks nor in-flight returning frees
-            // (100% pinned by active requests) AND `rw` sits above its high-watermark hysteresis
-            // band (enforced by verified `DualExpandPolicy`), shift the frontier `rw -> ro`.
-            if evicted == 0 {
+            // Step 3: only if `ro` is not actively shrinking and has neither unheld cached blocks
+            // nor in-flight returning frees (100% pinned by active requests) AND `rw` sits above
+            // its high-watermark hysteresis band (enforced by verified `DualExpandPolicy`), shift
+            // the frontier `rw -> ro`.
+            if evicted == 0 && !ro_bounded {
                 let ro_reclaimable = self.immutable_has_reclaimable(index, ro, &returning);
                 let rw_reserve = rw_reserve_bytes.get(&rw).copied().unwrap_or(0);
                 self.request_arena_expansion(ro, lack_bytes, ro_reclaimable, rw_reserve);
@@ -494,7 +522,8 @@ impl Scheduler {
         if ro != ro_arena {
             return;
         }
-        if self.free_pool_bytes(rw, ro) > 0 {
+        let ro_bounded = self.active_bounds().iter().any(|&(a, _)| a == ro);
+        if !ro_bounded && self.free_pool_bytes(rw, ro) > 0 {
             self.request_arena_expansion(ro, missing_bytes, false, 0);
             return;
         }
@@ -537,7 +566,7 @@ impl Scheduler {
                 ));
             }
         }
-        if total_evicted == 0 {
+        if total_evicted == 0 && !ro_bounded {
             self.request_arena_expansion(ro, missing_bytes, any_ro_reclaimable, 0);
         }
     }

@@ -286,18 +286,28 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/state.rs",
-                    old="""    let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
-    let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
-    if a0 != b0 {
-        !a0
-    } else if a.retained != b.retained {
-        a.retained""",
-                    new="""    let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
-    let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
-    if a0 != b0 {
-        !a0
-    } else if a.retained != b.retained {
-        !a.retained""",
+                    old="""    let a_ro = a.retained && a.releasable_bytes > 0;
+    let b_ro = b.retained && b.releasable_bytes > 0;
+    if a_ro != b_ro {
+        a_ro""",
+                    new="""    let a_ro = a.retained && a.releasable_bytes > 0;
+    let b_ro = b.retained && b.releasable_bytes > 0;
+    if a_ro != b_ro {
+        !a_ro""",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="DeadlockedWriteArenaBound",
+            expected_prop="TailReclaimSafe",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/state.rs",
+                    old="""    retained
+        || (!has_retained_releasable
+            && (running_reach_bytes == 0 || target_bytes > running_reach_bytes))""",
+                    new="""    let _ = (retained, has_retained_releasable, running_reach_bytes, target_bytes);
+    true""",
                 ),
             ),
         ),

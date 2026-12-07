@@ -6142,6 +6142,41 @@ pub fn safe_reclaim_bound(running_reach_bytes: u64, target_bytes: u64) -> (bound
     }
 }
 
+/// Whether switch-time non-preempting reclaim (`yields = false`) may place a bound at
+/// `target_bytes` on a candidate region.
+///
+/// Enforces two formal safety/liveness guards (`SharedCapTail.tla`):
+/// 1. `NoReclaimRwBeforeRoReleasable`: never shrink or bound a non-retained writable workspace
+///    (`!retained`, `kv_rw`) while a sibling retained read-only cache (`kv_ro`) still holds
+///    releasable segments (`has_retained_releasable`).
+/// 2. `NoStarveWriteArena`: never issue a non-preempting bound at or below `running_reach_bytes`
+///    on a non-retained writable workspace (`!retained`) while running requests hold pages
+///    (`running_reach_bytes > 0`), because active decode allocates in `kv_rw` and cannot progress
+///    without free headroom above `running_reach_bytes` while cross-epoch frontier migration is
+///    deferred.
+pub fn allows_switch_reclaim_bound(
+    retained: bool,
+    has_retained_releasable: bool,
+    running_reach_bytes: u64,
+    target_bytes: u64,
+) -> (allowed: bool)
+    ensures
+        allowed <==> (
+            retained
+            || (!has_retained_releasable
+                && (running_reach_bytes == 0 || target_bytes > running_reach_bytes))
+        ),
+{
+    retained
+        || (!has_retained_releasable
+            && (running_reach_bytes == 0 || target_bytes > running_reach_bytes))
+}
+
+/// Whether `e` is a retained read-only shared cache region that still has releasable bytes.
+pub open spec fn tail_entry_retained_releasable(e: TailReclaimEntry) -> bool {
+    e.retained && e.releasable_bytes > 0
+}
+
 /// Whether `e` has pinned running allocations reaching past `target_bytes` with zero unpinned tail
 /// bytes available above `running_reach_bytes`.
 pub open spec fn tail_entry_pinned_blocked(e: TailReclaimEntry) -> bool {
@@ -6149,39 +6184,48 @@ pub open spec fn tail_entry_pinned_blocked(e: TailReclaimEntry) -> bool {
 }
 
 /// Total lexicographic priority key for dual-arena tail reclaim ordering:
-/// 1. Unpinned or partially unpinned regions (`!tail_entry_pinned_blocked`) strictly before
-///    completely pinned regions.
-/// 2. Retained read-only shared cache (`retained == true`) strictly before writable workspace
-///    (`retained == false`) (`NoReclaimRwBeforeRoUnpinned`).
-/// 3. Empty tail (`reach_bytes <= target_bytes`) before non-empty.
-/// 4. Non-zero immediately free tail before zero.
-/// 5. Descending `immediately_free_bytes`, descending `unpinned_tail_bytes`, descending
+/// 1. Retained read-only shared cache with releasable bytes (`retained && releasable_bytes > 0`)
+///    strictly before writable workspace (`retained == false`) (`NoReclaimRwBeforeRoReleasable`),
+///    even when live requests currently hold blocks near `ro`'s tail (which `evacuate_tail`
+///    compacts below the bound while active decode proceeds uninterrupted in `rw`).
+/// 2. Unpinned or partially unpinned regions (`!tail_entry_pinned_blocked`) before completely pinned
+///    regions within the same tier.
+/// 3. Retained before non-retained when neither has releasable bytes.
+/// 4. Empty tail (`reach_bytes <= target_bytes`) before non-empty.
+/// 5. Non-zero immediately free tail before zero.
+/// 6. Descending `immediately_free_bytes`, descending `unpinned_tail_bytes`, descending
 ///    `releasable_bytes`, ascending `region`.
 pub open spec fn tail_entry_le(a: TailReclaimEntry, b: TailReclaimEntry) -> bool {
-    let a0 = tail_entry_pinned_blocked(a);
-    let b0 = tail_entry_pinned_blocked(b);
-    if a0 != b0 {
-        !a0
-    } else if a.retained != b.retained {
-        a.retained
+    let a_ro = tail_entry_retained_releasable(a);
+    let b_ro = tail_entry_retained_releasable(b);
+    if a_ro != b_ro {
+        a_ro
     } else {
-        let a2 = a.reach_bytes > a.target_bytes;
-        let b2 = b.reach_bytes > b.target_bytes;
-        if a2 != b2 {
-            !a2
+        let a0 = tail_entry_pinned_blocked(a);
+        let b0 = tail_entry_pinned_blocked(b);
+        if a0 != b0 {
+            !a0
+        } else if a.retained != b.retained {
+            a.retained
         } else {
-            let a3 = a.immediately_free_bytes == 0;
-            let b3 = b.immediately_free_bytes == 0;
-            if a3 != b3 {
-                !a3
-            } else if a.immediately_free_bytes != b.immediately_free_bytes {
-                a.immediately_free_bytes > b.immediately_free_bytes
-            } else if a.unpinned_tail_bytes != b.unpinned_tail_bytes {
-                a.unpinned_tail_bytes > b.unpinned_tail_bytes
-            } else if a.releasable_bytes != b.releasable_bytes {
-                a.releasable_bytes > b.releasable_bytes
+            let a2 = a.reach_bytes > a.target_bytes;
+            let b2 = b.reach_bytes > b.target_bytes;
+            if a2 != b2 {
+                !a2
             } else {
-                a.region <= b.region
+                let a3 = a.immediately_free_bytes == 0;
+                let b3 = b.immediately_free_bytes == 0;
+                if a3 != b3 {
+                    !a3
+                } else if a.immediately_free_bytes != b.immediately_free_bytes {
+                    a.immediately_free_bytes > b.immediately_free_bytes
+                } else if a.unpinned_tail_bytes != b.unpinned_tail_bytes {
+                    a.unpinned_tail_bytes > b.unpinned_tail_bytes
+                } else if a.releasable_bytes != b.releasable_bytes {
+                    a.releasable_bytes > b.releasable_bytes
+                } else {
+                    a.region <= b.region
+                }
             }
         }
     }
@@ -6191,30 +6235,36 @@ fn tail_entry_le_exec(a: TailReclaimEntry, b: TailReclaimEntry) -> (res: bool)
     ensures
         res == tail_entry_le(a, b),
 {
-    let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
-    let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
-    if a0 != b0 {
-        !a0
-    } else if a.retained != b.retained {
-        a.retained
+    let a_ro = a.retained && a.releasable_bytes > 0;
+    let b_ro = b.retained && b.releasable_bytes > 0;
+    if a_ro != b_ro {
+        a_ro
     } else {
-        let a2 = a.reach_bytes > a.target_bytes;
-        let b2 = b.reach_bytes > b.target_bytes;
-        if a2 != b2 {
-            !a2
+        let a0 = a.running_reach_bytes > a.target_bytes && a.unpinned_tail_bytes == 0;
+        let b0 = b.running_reach_bytes > b.target_bytes && b.unpinned_tail_bytes == 0;
+        if a0 != b0 {
+            !a0
+        } else if a.retained != b.retained {
+            a.retained
         } else {
-            let a3 = a.immediately_free_bytes == 0;
-            let b3 = b.immediately_free_bytes == 0;
-            if a3 != b3 {
-                !a3
-            } else if a.immediately_free_bytes != b.immediately_free_bytes {
-                a.immediately_free_bytes > b.immediately_free_bytes
-            } else if a.unpinned_tail_bytes != b.unpinned_tail_bytes {
-                a.unpinned_tail_bytes > b.unpinned_tail_bytes
-            } else if a.releasable_bytes != b.releasable_bytes {
-                a.releasable_bytes > b.releasable_bytes
+            let a2 = a.reach_bytes > a.target_bytes;
+            let b2 = b.reach_bytes > b.target_bytes;
+            if a2 != b2 {
+                !a2
             } else {
-                a.region <= b.region
+                let a3 = a.immediately_free_bytes == 0;
+                let b3 = b.immediately_free_bytes == 0;
+                if a3 != b3 {
+                    !a3
+                } else if a.immediately_free_bytes != b.immediately_free_bytes {
+                    a.immediately_free_bytes > b.immediately_free_bytes
+                } else if a.unpinned_tail_bytes != b.unpinned_tail_bytes {
+                    a.unpinned_tail_bytes > b.unpinned_tail_bytes
+                } else if a.releasable_bytes != b.releasable_bytes {
+                    a.releasable_bytes > b.releasable_bytes
+                } else {
+                    a.region <= b.region
+                }
             }
         }
     }
@@ -6236,22 +6286,28 @@ proof fn lemma_tail_entry_le_total(a: TailReclaimEntry, b: TailReclaimEntry)
 }
 
 /// Authoritative dual-arena tail reclaim ordering: returns `entries` sorted by [`tail_entry_le`]
-/// so any retained read-only cache region with unpinned tail strictly precedes every writable
-/// workspace region (`NoReclaimRwBeforeRoUnpinned`), and unpinned regions strictly precede pinned
-/// ones.
+/// so any retained read-only cache region with releasable bytes strictly precedes every writable
+/// workspace region (`NoReclaimRwBeforeRoReleasable`), and unpinned regions precede pinned ones
+/// within each tier.
 pub fn reclaimable_tail_order(entries: &Vec<TailReclaimEntry>) -> (sorted: Vec<TailReclaimEntry>)
     ensures
         sorted@.len() == entries@.len(),
         sorted@.to_multiset() == entries@.to_multiset(),
         forall|i: int, j: int|
             0 <= i < j < sorted@.len() ==> tail_entry_le(#[trigger] sorted@[i], #[trigger] sorted@[j]),
-        // Explicit `NoReclaimRwBeforeRoUnpinned`: no writable region precedes a retained read-only
-        // region with unpinned tail.
+        // Explicit `NoReclaimRwBeforeRoReleasable`: no writable workspace precedes a retained
+        // read-only region with releasable bytes.
+        forall|i: int, j: int|
+            0 <= i < j < sorted@.len()
+                && tail_entry_retained_releasable(#[trigger] sorted@[j])
+                ==> tail_entry_retained_releasable(#[trigger] sorted@[i]),
+        // Explicit `NoReclaimRwBeforeRoUnpinned`: within retained regions (and overall), an
+        // unpinned retained region is never preceded by a non-retained writable region.
         forall|i: int, j: int|
             0 <= i < j < sorted@.len()
                 && (#[trigger] sorted@[j]).retained
                 && !tail_entry_pinned_blocked(sorted@[j])
-                ==> (#[trigger] sorted@[i]).retained && !tail_entry_pinned_blocked(sorted@[i]),
+                ==> (#[trigger] sorted@[i]).retained,
 {
     let mut sorted: Vec<TailReclaimEntry> = Vec::new();
     let mut k: usize = 0;
@@ -6327,9 +6383,16 @@ pub fn reclaimable_tail_order(entries: &Vec<TailReclaimEntry>) -> (sorted: Vec<T
         assert(entries@.subrange(0, entries@.len() as int) =~= entries@);
         assert forall|i: int, j: int|
             0 <= i < j < sorted@.len()
+                && tail_entry_retained_releasable(#[trigger] sorted@[j])
+            implies tail_entry_retained_releasable(#[trigger] sorted@[i])
+        by {
+            assert(tail_entry_le(sorted@[i], sorted@[j]));
+        };
+        assert forall|i: int, j: int|
+            0 <= i < j < sorted@.len()
                 && (#[trigger] sorted@[j]).retained
                 && !tail_entry_pinned_blocked(sorted@[j])
-            implies (#[trigger] sorted@[i]).retained && !tail_entry_pinned_blocked(sorted@[i])
+            implies (#[trigger] sorted@[i]).retained
         by {
             assert(tail_entry_le(sorted@[i], sorted@[j]));
         };

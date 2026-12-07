@@ -1729,3 +1729,175 @@ fn dual_arena_shared_session_blocks_cross_frontier_shift() {
         "after RegionSessions(ro, 1), rw pressure must resume emitting cross-frontier ExpandArena"
     );
 }
+
+/// In dual-arena mode (`[kv_rw, kv_ro]`), offloading unheld tail blocks via `DemoteUnheld`
+/// (`Input::Demote`) and issuing a non-preempting `Message::Bound` on `kv_ro` must evict the
+/// offloaded unheld tail blocks, evict below-bound LRU room in `kv_ro` via `refill_immutable`,
+/// compact live held tail pages below the bound via `evacuate_tail`, and reach `Bounded::Reached`
+/// while active decode continues uninterrupted in `kv_rw` with zero preemptions and zero
+/// `ExpandArena { target: ro, .. }` requests, while preserving host-tier reload of demoted blocks.
+#[test]
+fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw_decode() {
+    let mut harness = Deployment::tokens()
+        .kv_units(16)
+        .dual_arena(32)
+        .kv_limit(48)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, 48));
+
+    // Fill offsets `0..16` of `kv_ro` with two unheld completed prompts (2 * 8 = 16 blocks), then
+    // place `live_prefix_req` (8 blocks) at `16..24` and `unheld_tail_req` (8 blocks) at `24..32`
+    // so both tail prompts sit strictly past `kept_units = 16` without wrap-around.
+    for id in 1u64..=2 {
+        let req = harness.submit(token(id, 32, 2));
+        harness.settle(200);
+        assert!(harness.finished_with(req, FinishReason::MaxTokens));
+    }
+    let live_prefix_req = harness.submit(sharing(20, 20, 32, 2));
+    harness.settle(200);
+    assert!(harness.finished_with(live_prefix_req, FinishReason::MaxTokens));
+
+    let unheld_tail_req = harness.submit(sharing(30, 30, 32, 2));
+    harness.settle(200);
+    assert!(harness.finished_with(unheld_tail_req, FinishReason::MaxTokens));
+
+    // Start a long-running decode request pinned to `live_prefix_req`'s published blocks in `kv_ro`
+    // so live held pages sit past `kept_units` while it decodes in `kv_rw`. With `32` prompt
+    // tokens (8 blocks) + `28` completion tokens (7 blocks) = 15 blocks <= `kept_units` (16), it
+    // remains running through compaction and finishes completely inside the shrunk `kv_ro`.
+    let active = harness.submit(sharing(40, 20, 32, 28));
+    // Run a few steps so `active` maps the tail prefix in `kv_ro` and begins decoding in `kv_rw`.
+    harness.run(4);
+    assert!(
+        harness.terminal(active).is_none(),
+        "active decode request must still be running when kv_ro bound begins"
+    );
+
+    // Attach temporary switch host tier (steady-state `host_tier = false`), then offload and
+    // immediately demote unheld tail blocks via `DemoteUnheld`.
+    let _switch_host = harness.attach_switch_host("switch-host-ro", 256);
+    let kept_units = 16u32;
+    let tail_keys = harness.tail_unheld_keys(ro, kept_units);
+    assert!(
+        !tail_keys.is_empty(),
+        "expected unheld cached blocks in kv_ro tail past {kept_units} units"
+    );
+
+    let taken_before_demote = harness.taken().len();
+    let (demote_tx, demote_rx) = bounded(1);
+    harness.apply(Message::DemoteUnheld(ro, tail_keys, demote_tx));
+    harness.run_until(80, |_| !demote_rx.is_empty());
+    let demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
+    assert!(
+        demoted.blocks > 0,
+        "DemoteUnheld must offload unheld kv_ro tail blocks"
+    );
+    // Let the pool drain the `Request::Evict` batch written by `flush_evicts()` in the same step
+    // that answered `DemoteUnheld`.
+    harness.run(2);
+    let demote_reqs: Vec<_> = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before_demote)
+        .collect();
+    assert!(
+        demote_reqs
+            .iter()
+            .any(|r| matches!(r, Request::Store { .. })),
+        "DemoteUnheld must submit Request::Store to host tier"
+    );
+    assert!(
+        demote_reqs
+            .iter()
+            .any(|r| matches!(r, Request::Evict { .. })),
+        "DemoteUnheld (Input::Demote) must evict stored unheld tail blocks from device"
+    );
+
+    // Issue a non-preempting bound on `kv_ro` while `active` continues decoding in `kv_rw`.
+    let taken_before_bound = harness.taken().len();
+    let outputs_before_bound = harness.outputs().len();
+    let active_batches_before_bound = harness.batches_of(active).len();
+    let (bound_tx, bound_rx) = bounded(1);
+    harness.apply(Message::Bound(
+        ro,
+        kept_units,
+        Instant::now() + Duration::from_secs(600),
+        false,
+        bound_tx,
+    ));
+    harness.run_until(120, |_| !bound_rx.is_empty());
+    match bound_rx.try_recv() {
+        Ok(Bounded::Reached(reached)) => {
+            assert!(
+                reached <= kept_units,
+                "kv_ro bound reached {reached} > {kept_units}"
+            );
+        }
+        other => panic!(
+            "kv_ro bound must compact and reach {kept_units} while active decodes: {other:?}"
+        ),
+    }
+    assert!(
+        harness
+            .taken()
+            .into_iter()
+            .skip(taken_before_bound)
+            .any(|req| matches!(req, Request::Moved { .. })),
+        "kv_ro bound must relocate live held tail pages below {kept_units} via BufferPool Move"
+    );
+    assert!(
+        harness.terminal(active).is_none(),
+        "kv_ro bound must reach {kept_units} while active decode request is still running"
+    );
+    // `refill_immutable` must never try to expand `ro` while `ro` is actively shrinking.
+    let bad_ro_expands: Vec<_> = harness.outputs()[outputs_before_bound..]
+        .iter()
+        .filter(|out| matches!(out, Output::ExpandArena { target, .. } if *target == ro))
+        .collect();
+    assert!(
+        bad_ro_expands.is_empty(),
+        "bounded shrinking kv_ro must emit zero ExpandArena requests, got: {bad_ro_expands:?}"
+    );
+    let active_batches_during_bound = &harness.batches_of(active)[active_batches_before_bound..];
+    assert!(
+        !active_batches_during_bound.is_empty(),
+        "active decode in kv_rw must continue stepping during kv_ro bound"
+    );
+    assert!(
+        active_batches_during_bound
+            .iter()
+            .all(|batch| batch.function == "decode"),
+        "active decode in kv_rw must suffer zero preemptions/re-prefills during kv_ro bound"
+    );
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert_eq!(
+        preempted, 0,
+        "scheduler reports must record zero preemptions during kv_ro bound"
+    );
+
+    // Let `active` finish cleanly, then verify a repeat arrival matching `unheld_tail_req` reloads
+    // from host tier cleanly.
+    harness.settle(300);
+    assert!(harness.finished_with(active, FinishReason::MaxTokens));
+
+    harness.apply(Message::LiftBound(Some(ro)));
+    harness.resize("kv-0-ro", 32);
+    let taken_before_reload = harness.taken().len();
+    let reload_req = harness.submit(sharing(50, 30, 32, 2));
+    harness.settle(200);
+    assert!(harness.finished_with(reload_req, FinishReason::MaxTokens));
+    assert!(
+        harness
+            .taken()
+            .into_iter()
+            .skip(taken_before_reload)
+            .any(|req| matches!(req, Request::Load { .. })),
+        "demoted unheld tail block must remain loadable from host tier"
+    );
+}

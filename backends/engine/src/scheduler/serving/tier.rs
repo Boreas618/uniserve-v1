@@ -820,6 +820,7 @@ impl Scheduler {
             }
         }
         self.perform();
+        self.flush_evicts();
         self.reply_to_demote();
         self.yield_kept();
         self.respond_to_drain();

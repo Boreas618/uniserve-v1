@@ -3066,7 +3066,9 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
 /// writable workspace (`NoReclaimRwBeforeRoUnpinned`).
 #[test]
 fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
-    use crate::buffer_pool::{TailReclaimEntry, reclaimable_tail_order};
+    use crate::buffer_pool::{
+        TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order,
+    };
 
     let mut fixture = paged_fixture();
     // Owner 1 commits block 10 at offset `1 * PAGE` and releases/detaches -> unheld cached block.
@@ -3113,8 +3115,8 @@ fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
     assert_eq!(tail_unheld.len(), 1);
     assert_eq!(tail_unheld[0].1, key(20));
 
-    // Ordering: retained RO with unpinned tail strictly precedes RW workspace; completely pinned RO
-    // follows unpinned RW.
+    // Ordering: retained RO with releasable bytes (unpinned first, then pinned) strictly precedes
+    // local RW workspace (`NoReclaimRwBeforeRoReleasable`).
     let rw_unpinned = TailReclaimEntry {
         region: 0,
         retained: false,
@@ -3145,12 +3147,38 @@ fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
         unpinned_tail_bytes: 0,
         releasable_bytes: 5 * PAGE,
     };
-    let ordered = reclaimable_tail_order(&vec![ro_pinned, rw_unpinned, ro_partial]);
+    let ordered = reclaimable_tail_order(&vec![rw_unpinned, ro_pinned, ro_partial]);
     assert_eq!(
         ordered.iter().map(|e| e.region).collect::<Vec<_>>(),
-        vec![1, 0, 2],
-        "unpinned retained RO (1) must precede RW (0), which precedes fully pinned RO (2)"
+        vec![1, 2, 0],
+        "unpinned retained RO (1) must precede pinned retained RO (2), which precedes RW (0)"
     );
+
+    // Non-preempting switch reclaim bound admission (`NoReclaimRwBeforeRoReleasable` +
+    // `NoStarveWriteArena`): retained RO is always allowed; writable RW is forbidden while RO has
+    // releasable bytes OR when running requests hold pages at/above target_bytes.
+    assert!(allows_switch_reclaim_bound(true, true, 6 * PAGE, PAGE));
+    assert!(!allows_switch_reclaim_bound(false, true, 0, 2 * PAGE));
+    assert!(!allows_switch_reclaim_bound(
+        false,
+        true,
+        2 * PAGE,
+        4 * PAGE
+    ));
+    assert!(!allows_switch_reclaim_bound(false, false, 2 * PAGE, PAGE));
+    assert!(!allows_switch_reclaim_bound(
+        false,
+        false,
+        2 * PAGE,
+        2 * PAGE
+    ));
+    assert!(allows_switch_reclaim_bound(
+        false,
+        false,
+        2 * PAGE,
+        3 * PAGE
+    ));
+    assert!(allows_switch_reclaim_bound(false, false, 0, 0));
 }
 /// On a growing dual-arena `Resize` with a parked unpublished publish demand, `Machine::next()`
 /// MUST deliver `Output::Completion { completion: Completion::Resized { .. }, .. }` strictly
