@@ -41,7 +41,7 @@ use hlse::compute::collective::Work;
 use hlse::mesh::Projection;
 use hlse::primitives::Unary;
 use layers::nn::{
-    AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
+    AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, RowLinear, Tiles,
     TimestepEmbedding, VsaAttention,
 };
 use layers::ops::{
@@ -119,7 +119,7 @@ struct Attention {
     /// (one projection), or under the exchange projection one projection per member of the
     /// sequence axis, in member order, each of that member's heads' rows.
     inputs: Vec<Vec<Linear>>,
-    output: Linear,
+    output: RowLinear,
     mixer: Mixer,
     /// The heads this rank attends, of `head_dim` channels each.
     heads: usize,
@@ -215,14 +215,9 @@ impl Attention {
                 dtype,
             )?),
         };
-        let output = match tensor.parts {
-            1 => Parallel::None,
-            _ => Parallel::Row(tensor),
-        };
-
         Ok(Self {
             inputs,
-            output: Linear::new(weights.at("to_out.0"), quantization, inner, hidden, output)?,
+            output: RowLinear::new(weights.at("to_out.0"), quantization, inner, hidden, tensor)?,
             mixer,
             heads,
             head_dim,
@@ -281,7 +276,7 @@ impl Attention {
     fn return_rows(&self, attended: &Tensor) -> Result<Tensor> {
         let members = self.members();
         if members == 1 {
-            return self.output.forward(attended);
+            return self.output.forward(attended)?.reduce();
         }
 
         // Block `j` of the attended rows goes to member `j`, and member `j`'s block of this
@@ -292,7 +287,7 @@ impl Attention {
         let received = exchanged(attended, members)?;
         let merged = self.merged(&received, total / members, width)?;
         drop(received);
-        self.output.forward(&merged)
+        self.output.forward(&merged)?.reduce()
     }
 
     /// The members' blocks of `received`, each `[rows, width]` of one member's heads, set side by
@@ -515,7 +510,9 @@ impl Attention {
     /// it through the attention output projection.
     fn finish_exchanged(&self, received: &Tensor, count: usize) -> Result<Tensor> {
         let width = self.heads * self.head_dim;
-        self.output.forward(&self.merged(received, count, width)?)
+        self.output
+            .forward(&self.merged(received, count, width)?)?
+            .reduce()
     }
 }
 
