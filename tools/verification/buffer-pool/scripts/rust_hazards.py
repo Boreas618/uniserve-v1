@@ -495,6 +495,17 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="StrandedUnheldImportedOnShortage",
+            expected_prop="ShortageReclaimsUnheldImported",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="            self.evict_client_imported_in_region(s_client, s_region);",
+                    new="            let _ = (s_client, s_region);",
+                ),
+            ),
+        ),
     ),
 )
 

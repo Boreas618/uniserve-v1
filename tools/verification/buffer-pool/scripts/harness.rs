@@ -2506,4 +2506,108 @@ fn main() {
         }
         assert!(pool.check().is_ok());
     }
+
+    // =========================================================================
+    // 26. `StrandedUnheldImportedOnShortage` (`ShortageReclaimsUnheldImported`):
+    //     When a paged region hits `Shortage` while unheld (`refs == 1`)
+    //     `imported_sources` entries from detached pre-copy holders occupy it
+    //     (with the lender session still open), `BufferPool::short` must emit
+    //     `Completion::Shortage` strictly before `Completion::Freed`, reclaim
+    //     only the short session's unheld entries in that region, and allow
+    //     the immediate retry to succeed.
+    // =========================================================================
+    {
+        let mut rig = Rig::new((1_000_000, 1_000_000));
+        rig.open_with_encoding(1, 1, false, 4, 4, None, [1u8; 32]);
+        let (kv2, _, _) = rig.open_with_encoding(2, 2, false, 1, 4, None, [2u8; 32]);
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+
+        rig.attach(q1, 1, GroupId(0));
+        rig.placed(q1, 1);
+        assert_eq!(rig.commit(q1, 1, Vec::new()), Some(Completion::Committed));
+        assert_eq!(
+            rig.take(
+                q1,
+                Request::Lend {
+                    owner: OwnerId(1),
+                    lease: 100_000,
+                    after: Vec::new(),
+                }
+            ),
+            Some(Completion::Done)
+        );
+
+        // Session 2 (1-page kv region) imports pos 0 into a pre-copy holder and detaches it.
+        rig.attach(q2, 10, GroupId(0));
+        let imp_id = rig.next_id();
+        let comp = rig.take(
+            q2,
+            Request::Import {
+                owner: OwnerId(10),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        assert!(comp.is_none());
+        assert_eq!(rig.pool.next_started(), Some((q2, imp_id)));
+        rig.pool.ended((q2, imp_id), true);
+        rig.settle();
+        assert!(matches!(
+            rig.completion(q2, imp_id),
+            Some(Completion::Imported { .. })
+        ));
+        let _ = rig.take(
+            q2,
+            Request::Detach {
+                owner: OwnerId(10),
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(rig.pool.imported_sources_for(2), 1);
+
+        // Session 2's 1-page region is now 100% occupied by the unheld `imported_sources` entry.
+        // Growing owner 11 hits `Shortage` and MUST reclaim the unheld entry via `Completion::Freed`.
+        rig.attach(q2, 11, GroupId(0));
+        let short_grow = rig.take(
+            q2,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(11), vec![(0, 1)])],
+            },
+        );
+        assert!(matches!(short_grow, Some(Completion::Shortage { .. })));
+        if rig.pool.imported_sources_for(2) != 0 {
+            fail(
+                "ShortageReclaimsUnheldImported",
+                &format!(
+                    "StrandedUnheldImportedOnShortage: {} unheld imported_sources entries remained after Shortage in region {kv2}",
+                    rig.pool.imported_sources_for(2)
+                ),
+            );
+        }
+        let retry_grow = rig.take(
+            q2,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 2,
+                items: vec![(OwnerId(11), vec![(0, 1)])],
+            },
+        );
+        if !matches!(retry_grow, Some(Completion::Place { .. })) {
+            fail(
+                "ShortageReclaimsUnheldImported",
+                &format!("retry Grow after Shortage failed: {retry_grow:?}"),
+            );
+        }
+        assert!(rig.pool.check().is_ok());
+    }
 }

@@ -1846,6 +1846,7 @@ impl BufferPool {
                 && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
             ),
     {
+        let mut short_regions: Vec<(ClientId, u8)> = Vec::new();
         let mut i: usize = 0;
         while i < demands.len()
             invariant
@@ -1871,11 +1872,30 @@ impl BufferPool {
         {
             // The demands of a set are listed one after another: the first of them gives it up.
             let ghost pre_rm = *self;
+            let demand_arena = demands[i].arena;
             if let Some(placing) = self.placing_remove(demands[i].block as u64) {
                 let ghost after_rm = self.ghost_held@;
                 let ghost pre_gp = self.ghost_priv@;
                 let ghost pre_gc = self.ghost_commit@;
                 let client = placing.queue.0;
+                if demand_arena <= u8::MAX as u32 {
+                    let region = demand_arena as u8;
+                    let mut seen = false;
+                    let mut si: usize = 0;
+                    while si < short_regions.len()
+                        invariant
+                            0 <= si <= short_regions@.len(),
+                        decreases short_regions@.len() - si,
+                    {
+                        if short_regions[si].0 == client && short_regions[si].1 == region {
+                            seen = true;
+                        }
+                        si = si + 1;
+                    }
+                    if !seen {
+                        short_regions.push((client, region));
+                    }
+                }
                 let task = (placing.queue, placing.request);
                 let growing = match placing.then {
                     Continuation::Grow { .. } => true,
@@ -2077,6 +2097,36 @@ impl BufferPool {
                 }
             }
             i = i + 1;
+        }
+        // Emit `Completion::Freed` for any unheld (`refs == 1`) `imported_sources` entries owned
+        // by each short session in the affected region AFTER `Completion::Shortage` is queued so
+        // the scheduler parks the short import (`DeferShortage`) before the freed pages wake it.
+        let mut sr: usize = 0;
+        while sr < short_regions.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
+                self.groups == old(self).groups,
+                self.sessions == old(self).sessions,
+                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
+                self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                    old(self).copies.dom_spec().contains(t)
+                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                ),
+                0 <= sr <= short_regions@.len(),
+            decreases short_regions@.len() - sr,
+        {
+            let (s_client, s_region) = short_regions[sr];
+            self.evict_client_imported_in_region(s_client, s_region);
+            sr = sr + 1;
         }
     }
 
