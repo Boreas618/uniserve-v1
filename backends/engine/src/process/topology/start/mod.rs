@@ -934,8 +934,9 @@ pub(crate) fn start(
     let closing = crate::worker::Closing::new(&workers);
 
     // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
-    // collectives together.
-    warm_up(&workers)?;
+    // collectives together. Only an epoch replacement (`launch.predecessor.is_some()`) pre-warms
+    // sampled decode and small prefill buckets so cold starts keep greedy KV headroom.
+    warm_up(&workers, launch.predecessor.is_some())?;
 
     // What every peer's ranks hold, once they are warm: their segments are granted with these
     // ranks', and where their units lie is stated at this host's buffer pool for them.
@@ -1227,7 +1228,7 @@ fn start_peer(
     // Until the engine holds the workers, a failure of the start closes all their queues before
     // any worker is joined: an expert union's workers end together (`Closing`).
     let closing = crate::worker::Closing::new(&workers);
-    warm_up(&workers)?;
+    warm_up(&workers, launch.predecessor.is_some())?;
 
     let streams: Vec<(&'static str, platform::Stream)> = ranks
         .iter()
@@ -1362,7 +1363,7 @@ fn start_peer(
 /// # Errors
 ///
 /// The first worker whose warm-up failed or was cancelled.
-fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
+fn warm_up(workers: &[Arc<Worker>], warm_sampled: bool) -> Result<()> {
     // What each worker's device has free as the warm-up begins: the room its growth has.
     let free: Vec<Option<(i32, u64)>> = workers
         .iter()
@@ -1373,7 +1374,10 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         })
         .collect();
     let began = std::time::Instant::now();
-    let submissions: Vec<_> = workers.iter().map(|worker| worker.warm_up()).collect();
+    let submissions: Vec<_> = workers
+        .iter()
+        .map(|worker| worker.warm_up(warm_sampled))
+        .collect();
 
     for (index, submission) in submissions.into_iter().enumerate() {
         match submission?.wait() {
