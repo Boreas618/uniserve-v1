@@ -322,7 +322,7 @@ impl crate::runner::Runner for SourceCheckRunner {
     fn prepare_inputs(
         &mut self,
         batch: &crate::batch::ScheduleOutput,
-        _: &crate::memory::tables::BlockTables,
+        _: &crate::memory::pool::PageTable,
     ) -> crate::worker::Result<crate::runner::buckets::Bucket> {
         Ok(crate::runner::buckets::Bucket::decode(
             batch.shape.rows,
@@ -333,7 +333,7 @@ impl crate::runner::Runner for SourceCheckRunner {
     fn execute(
         &mut self,
         _: &crate::batch::ScheduleOutput,
-        _: &crate::memory::tables::BlockTables,
+        _: &crate::memory::pool::PageTable,
     ) -> crate::worker::Result<platform::Event<platform::Completed, crate::batch::BatchOutput>>
     {
         // The runner holds no device and issues nothing: its work ends as it is made.
@@ -345,7 +345,7 @@ impl crate::runner::Runner for SourceCheckRunner {
 
     fn copy(
         &mut self,
-        _: &[crate::memory::tables::BlockCopy],
+        _: &[crate::memory::pool::BlockCopy],
     ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
         platform::Event::pending(Ok(()), Vec::new(), Vec::new())
     }
@@ -397,11 +397,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
             None,
             vec![Box::new(runner)],
             kernels,
-            crate::memory::tables::BlockTables::new(
-                crate::executor::tests::GROUP,
-                &[(0, 64)],
-                &[0],
-            ),
+            crate::memory::pool::PageTable::new(crate::executor::tests::GROUP, &[(0, 64)], &[0]),
             crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
             0,
         )

@@ -133,7 +133,7 @@ pub(crate) mod columns {
 
     use crate::batch::columns;
     use crate::error::{Error, Result};
-    use crate::memory::tables::BlockTables;
+    use crate::memory::pool::PageTable;
     use crate::runner::buckets::Bucket;
     use ops::allocator::ALIGNMENT;
     use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
@@ -424,7 +424,7 @@ pub(crate) mod columns {
     /// `tables` is the rank's host tables and `page_size` the positions of a block. A token at a
     /// negative cache position writes nothing. A token at position `p` of a call on slot `s` writes
     /// the block at position `p / page_size` of the slot's table of the call's class, which must be
-    /// an entry a batch may write ([`BlockTables::writable`]); a call one of whose tokens names an
+    /// an entry a batch may write ([`PageTable::writable`]); a call one of whose tokens names an
     /// entry that is missing or read-only is refused.
     ///
     /// # Errors
@@ -433,7 +433,7 @@ pub(crate) mod columns {
     /// class past `classes`.
     pub(crate) fn refusals(
         rows: &Rows,
-        tables: &BlockTables,
+        tables: &PageTable,
         page_size: u32,
         classes: u32,
     ) -> Result<Vec<Refusal>> {
@@ -1007,7 +1007,7 @@ pub(crate) mod columns {
         fn a_staged_call_is_refused_where_its_block_is_missing_or_read_only() {
             use storage::runtime::{Completion, OwnerId, Page, Request, RequestId};
 
-            let mut tables = BlockTables::new(GroupId(0), &[(0, 1 << 20)], &[1]);
+            let mut tables = PageTable::new(GroupId(0), &[(0, 1 << 20)], &[1]);
             let attach = Request::Attach {
                 owner: OwnerId(1),
                 group: GroupId(0),

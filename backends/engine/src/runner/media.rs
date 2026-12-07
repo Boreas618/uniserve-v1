@@ -96,8 +96,7 @@ use super::{Forward, HostForward, Runner, performed};
 use crate::batch::{BatchOutput, MediaOutput, MediaRow, ScheduleOutput};
 use crate::error::{Error, Result};
 use crate::memory::context::ContextLayout;
-use crate::memory::pool::KvCacheMemory;
-use crate::memory::tables::{BlockTables, Change};
+use crate::memory::pool::{KvCacheMemory, PageTable};
 use crate::package::processor::{Modules, Processors};
 use crate::package::{MediaCall, PackageModel};
 use crate::process::topology::ranks::{Partitioning, Placement};
@@ -2099,7 +2098,7 @@ impl Runner for MediaRunner {
         self.warm_buckets()
     }
 
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         Err(Error::Unsupported(format!(
             "batch {} is a media call, which replays no graph",
             batch.id.0
@@ -2110,7 +2109,7 @@ impl Runner for MediaRunner {
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,
-        _tables: &BlockTables,
+        _tables: &PageTable,
         _copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
@@ -2134,7 +2133,7 @@ impl Runner for MediaRunner {
     fn execute(
         &mut self,
         batch: &ScheduleOutput,
-        _tables: &BlockTables,
+        _tables: &PageTable,
     ) -> Result<Event<Completed, BatchOutput>> {
         // A started call's device work ended: its landing observed it, or states why it could
         // not be observed, which fails the batch: its end is unknown.
@@ -2202,17 +2201,17 @@ impl Runner for MediaRunner {
         }))
     }
 
-    fn write_tables(&mut self, changes: &[Change]) -> Result<Event<Pending>> {
+    fn write_tables(&mut self, tables: &PageTable) -> Result<Event<Pending>> {
         // A slot whose live pages the arena gave back holds no request: its buffers go with it.
-        for change in changes {
-            if change.position == 0 && change.pages.is_none() {
-                self.held.remove(&change.slot);
-                self.conditions.remove(&change.slot);
-                self.progress.remove(&change.slot);
-                self.encoding.remove(&change.slot);
+        for entry in tables.pending() {
+            if entry.position == 0 && entry.pages.is_empty() {
+                self.held.remove(&entry.slot);
+                self.conditions.remove(&entry.slot);
+                self.progress.remove(&entry.slot);
+                self.encoding.remove(&entry.slot);
             }
         }
-        lock(&self.cache).apply(changes, self.stream.as_ref())?;
+        lock(&self.cache).sync_tables(tables, self.stream.as_ref())?;
         self.behind()
     }
 

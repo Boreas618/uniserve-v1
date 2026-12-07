@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::batch::{BatchId, BatchOutput, CallOutput, CallStatus, Columns, ScheduleOutput, Shape};
 use crate::executor::Route;
-use crate::memory::tables::{BlockCopy, BlockTables};
+use crate::memory::pool::{BlockCopy, PageTable};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
@@ -102,7 +102,7 @@ impl Runner for Stub {
     fn prepare_inputs(
         &mut self,
         batch: &ScheduleOutput,
-        _: &BlockTables,
+        _: &PageTable,
     ) -> crate::worker::Result<Bucket> {
         Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
     }
@@ -112,7 +112,7 @@ impl Runner for Stub {
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,
-        _: &BlockTables,
+        _: &PageTable,
         _: &mut Option<platform::Event<platform::Pending>>,
         resume: crate::error::Waker,
     ) -> crate::worker::Result<bool> {
@@ -130,7 +130,7 @@ impl Runner for Stub {
     fn execute(
         &mut self,
         batch: &ScheduleOutput,
-        _: &BlockTables,
+        _: &PageTable,
     ) -> crate::worker::Result<platform::Event<platform::Completed, BatchOutput>> {
         if batch.id.0 == FAILING {
             return Err(crate::worker::Error::Invalid(
@@ -190,7 +190,7 @@ pub(crate) fn node(ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>
                 vec![Box::new(runner)],
                 Arc::clone(&kernels),
                 // One unit of each region is 64 bytes: the tests move no bytes.
-                BlockTables::new(GROUP, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
+                PageTable::new(GROUP, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
                 Arc::clone(&watermark),
                 rank,
             );

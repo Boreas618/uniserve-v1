@@ -18,8 +18,9 @@ use crate::executor::peers::Remote;
 use crate::memory::client::unit_runs;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::host_pages::HostParts;
-use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement, Subregion as ArenaSubregion};
-use crate::memory::tables::BlockTables;
+use crate::memory::pool::{
+    CacheRegions, KvCacheMemory, PageTable, Placement, Subregion as ArenaSubregion,
+};
 use crate::process::topology::binding::{self, Served};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graphs, LaunchBarrier};
@@ -993,7 +994,7 @@ pub(crate) fn spawn(
                     vec![Box::new(runner)]
                 }
             };
-            let tables = BlockTables::new(*id, &mapped, &shapes).with_parts(&parts);
+            let tables = PageTable::new(*id, &mapped, &shapes).with_parts(&parts);
             (tables, runners)
         };
         let group_watermark = watermarks

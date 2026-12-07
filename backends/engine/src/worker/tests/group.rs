@@ -1093,7 +1093,7 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
         Some(arena.stream.clone()),
     ));
     let watermark = Watermark::new(GROUP, 1, Vec::new());
-    let tables = BlockTables::new(GROUP, &[(DEVICE, PAGE_BYTES)], &[0; 4]);
+    let tables = PageTable::new(GROUP, &[(DEVICE, PAGE_BYTES)], &[0; 4]);
     let worker = Worker::spawn(
         Some(platform::DeviceId(0)),
         vec![Box::new(runner)],

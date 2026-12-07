@@ -120,11 +120,11 @@ struct Tables {
     /// The last batch that ended with every earlier one ended.
     completed: u64,
     /// The moves the pool asked for that no batch has carried out yet, as a rank's tables hold
-    /// them until the next batch it runs (`BlockTables::start_moves`).
+    /// them until the next batch it runs (`PageTable::start_moves`).
     moves: Vec<(u64, Page, Location)>,
     /// By page `(arena, offset)`, the new place a carried-out move took it to, until the pool
     /// states the old place free: an entry that a completion the pool wrote before it took the
-    /// `Moved` gives names the new place, as a rank's tables enter it (`BlockTables::moved`).
+    /// `Moved` gives names the new place, as a rank's tables enter it (`PageTable::moved`).
     carried: HashMap<(u32, u64), Page>,
 }
 

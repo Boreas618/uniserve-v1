@@ -20,7 +20,7 @@ use super::{
     Result, Started, Watermark, admitted, alone, empty, forwards,
 };
 use crate::batch::{BatchOutput, ScheduleOutput};
-use crate::memory::tables::{BlockCopy, BlockTables};
+use crate::memory::pool::{BlockCopy, PageTable};
 use crate::profiling;
 use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
@@ -70,7 +70,7 @@ pub(super) struct Thread {
     /// When the rank last stated its operator launches and expert tokens ([`COUNT_PERIOD`]).
     counts_stated: std::time::Instant,
     /// The rank's device block tables.
-    tables: BlockTables,
+    tables: PageTable,
     /// Where the rank advances its ended sequence, as rank `rank`.
     watermark: Arc<Watermark>,
     rank: usize,
@@ -127,7 +127,7 @@ impl Thread {
         readiness: Arc<Readiness>,
         counters: Arc<Counters>,
         fault: Arc<Fault>,
-        tables: BlockTables,
+        tables: PageTable,
         watermark: Arc<Watermark>,
         rank: usize,
     ) -> Self {
@@ -648,7 +648,7 @@ impl Thread {
                 }
                 settled.wait()?;
             }
-            self.tables.apply(request)?;
+            self.tables.apply_request(request)?;
             add_stamp(request, group, self.numbered.launched());
         }
         Ok(requests)
@@ -912,7 +912,7 @@ impl Thread {
                 ok,
                 after: Vec::new(),
             };
-            self.tables.apply(&finish)?;
+            self.tables.apply_request(&finish)?;
             add_stamp(&mut finish, group, sequence);
             finished.push(finish);
         }
@@ -975,9 +975,10 @@ impl Thread {
     /// pending work of the writes and resets they issued on their streams, which the end of the
     /// job that follows covers.
     ///
-    /// The changes leave the tables only once every runner wrote them ([`BlockTables::written`]).
-    /// A write that fails fails the job that called it, and the changes stay stated whole: the
-    /// next batch writes them again before it runs, or fails with the same refusal, which the
+    /// The pending entries leave the tables only once every runner wrote them
+    /// ([`PageTable::mark_written`]).
+    /// A write that fails fails the job that called it, and the pending entries stay stated whole:
+    /// the next batch writes them again before it runs, or fails with the same refusal, which the
     /// scheduler, whose completions the tables hold, stops on. No batch reads a device table
     /// that misses a change, whichever job's write failed first.
     ///
@@ -987,21 +988,20 @@ impl Thread {
     /// gives anything up.
     fn write_tables(&mut self) -> Result<Event<Pending>> {
         let mut written = Event::empty();
-        let changes = self.tables.changes();
-        if changes.is_empty() {
+        if !self.tables.has_pending() {
             return Ok(written);
         }
 
         for runner in &mut self.runners {
-            written.join(runner.write_tables(&changes)?);
+            written.join(runner.write_tables(&self.tables)?);
         }
-        self.tables.written();
+        self.tables.mark_written();
         Ok(written)
     }
 
     /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest
     /// moves of pages the buffer pool asked for that the batch's copy budget `budget` admits
-    /// ([`BlockTables::start_moves`]): the one runner whose memory holds both places
+    /// ([`PageTable::start_moves`]): the one runner whose memory holds both places
     /// ([`Thread::mover`]) copies each page on its stream, behind every batch launched before and
     /// ahead of this one, and the tables repoint every entry that names the page, which the table
     /// write before this batch states. Each move's `Moved` returns with the batch's end, stamped with
@@ -1059,7 +1059,7 @@ impl Thread {
         for page_move in &moves {
             let ok = page_move.possible && (!page_move.copies || issued);
             self.tables.moved(page_move, ok);
-            let mut request = BlockTables::moved_request(page_move, ok, Vec::new());
+            let mut request = PageTable::moved_request(page_move, ok, Vec::new());
             add_stamp(&mut request, group, sequence);
             moved.push(request);
         }

@@ -897,7 +897,7 @@ impl WeightBinding {
     /// Local ranks' side of [`Self::attach_temporary_host_parts`]. Maps and pins every rank's
     /// host parts in parallel WITHOUT holding `KvCacheMemory`'s mutex so live decode steps never
     /// stall on Storage Server `HostPart` creation or `cuMemHostRegister`, then registers the new
-    /// host region numbers and copy part bits on each rank's [`BlockTables`] before returning.
+    /// host region numbers and copy part bits on each rank's [`PageTable`] before returning.
     pub(crate) fn attach_temporary_host_parts_here(
         &self,
         attachments: &[storage::runtime::HostAttachment],
@@ -1075,7 +1075,7 @@ impl WeightBinding {
     }
 
     /// Local ranks' side of [`Self::detach_temporary_host_parts`]. Synchronizes detachment through
-    /// each rank's worker (`BlockTables::detach_host_regions`) before releasing `HostPart`
+    /// each rank's worker (`PageTable::detach_host_regions`) before releasing `HostPart`
     /// mappings (`cuMemHostUnregister`) so no queued host copy can race with unregistration.
     pub(crate) fn detach_temporary_host_parts_here(&self, names: &[String]) -> Result<()> {
         let mut to_release = Vec::new();

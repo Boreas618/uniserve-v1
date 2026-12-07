@@ -42,8 +42,7 @@ use tensor::{DType, Tensor};
 
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
-use crate::memory::pool::KvCacheMemory;
-use crate::memory::tables::BlockTables;
+use crate::memory::pool::{KvCacheMemory, PageTable};
 use crate::memory::weights::WeightStore;
 use crate::package::PackageModel;
 use crate::parallel::Rendezvous;
@@ -301,7 +300,7 @@ struct GoldenRank {
     client: Option<Arc<StorageClient>>,
     store: Arc<WeightStore>,
     cache: Arc<Mutex<KvCacheMemory>>,
-    tables: BlockTables,
+    tables: PageTable,
     poison_layout: PoisonLayout,
     /// Exact-sized activation region for `GoldenRef`'s runner (zero headroom).
     region: Arc<Storage>,
@@ -1364,7 +1363,7 @@ impl Session {
                                     build_poison_layout(&rank_layout, pages, Some(arena_budget));
                                 let tables = poison_tables(&rank_layout, pages, &rank_poison)?;
                                 service::lock(&text.cache)
-                                    .apply(&tables.changes(), Some(&memory.stream))?;
+                                    .sync_tables(&tables, Some(&memory.stream))?;
                                 memory.stream.synchronize()?;
 
                                 Ok(GoldenRank {
@@ -3418,7 +3417,7 @@ fn run_replay_suite(
         &Mutex<KvCacheMemory>,
         &PoisonLayout,
         &Arc<Storage>,
-        &BlockTables,
+        &PageTable,
         &Stream,
         &mut PinnedReadback,
     ),
@@ -3502,7 +3501,7 @@ struct RankSide<'a> {
     cache: &'a Mutex<KvCacheMemory>,
     poison_layout: &'a PoisonLayout,
     region: &'a Arc<Storage>,
-    tables: &'a BlockTables,
+    tables: &'a PageTable,
     stream: &'a Stream,
     readback: &'a mut PinnedReadback,
     kernels: Arc<ops::Generation>,

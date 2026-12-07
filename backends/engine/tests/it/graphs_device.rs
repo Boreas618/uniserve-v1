@@ -21,7 +21,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
-use engine::memory::tables::BlockTables;
+use engine::memory::pool::PageTable;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{FirstUses, Graph, Graphs, Launches};
 use engine::runner::{Forward, Runner};
@@ -318,7 +318,7 @@ impl Runner for TinyRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         let bucket = self
             .graphs
             .select(|bucket| bucket.holds(&batch.shape))
@@ -339,7 +339,7 @@ impl Runner for TinyRunner {
     fn execute(
         &mut self,
         _batch: &ScheduleOutput,
-        _tables: &BlockTables,
+        _tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
     }
@@ -373,8 +373,8 @@ fn batch(ids: &[u32], bound: u32) -> ScheduleOutput {
 }
 
 /// The device block table of a rank whose requests hold nothing.
-fn tables() -> BlockTables {
-    BlockTables::new(GroupId(0), &[], &[])
+fn tables() -> PageTable {
+    PageTable::new(GroupId(0), &[], &[])
 }
 
 /// A runner on the device with both buckets captured, the compile jobs its modules come from and
@@ -580,7 +580,7 @@ impl Runner for Copies {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         let bucket = Bucket::step(
             "decode",
             engine::batch::StepMode::DECODE_GREEDY,
@@ -601,7 +601,7 @@ impl Runner for Copies {
     fn execute(
         &mut self,
         _batch: &ScheduleOutput,
-        _tables: &BlockTables,
+        _tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
     }

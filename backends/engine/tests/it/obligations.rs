@@ -77,7 +77,7 @@ use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape};
 use engine::executor::Route;
 use engine::executor::peers::{Liveness, Remote, accept, register};
 use engine::executor::upstream::Upstream;
-use engine::memory::tables::{BlockCopy, BlockTables, Change};
+use engine::memory::pool::{BlockCopy, PageTable};
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
 use engine::runner::{Forward, HostForward, Runner};
@@ -1055,12 +1055,12 @@ struct Reader {
 
 impl Reader {
     /// What `batch` reads of `tables` and of what the runner was passed since its last batch.
-    fn seen(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Seen {
+    fn seen(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Seen {
         let mut entries = BTreeMap::new();
         for slot in SLOTS {
             for (position, block) in tables.entries(slot, CLASS) {
                 let writable = tables.writable(slot, CLASS, position);
-                entries.insert((slot, CLASS, position), (block, writable));
+                entries.insert((slot, CLASS, position), (block.to_vec(), writable));
             }
         }
         Seen {
@@ -1138,7 +1138,7 @@ impl Runner for Reader {
         )))
     }
 
-    fn prepare_inputs(&mut self, _batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, _batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         Err(Error::Unsupported("the reader runs no forward".to_owned()))
     }
 
@@ -1147,7 +1147,7 @@ impl Runner for Reader {
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,
-        tables: &BlockTables,
+        tables: &PageTable,
         _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Resume,
     ) -> Result<bool> {
@@ -1172,7 +1172,7 @@ impl Runner for Reader {
     fn execute(
         &mut self,
         batch: &ScheduleOutput,
-        tables: &BlockTables,
+        tables: &PageTable,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         let number = batch.id.0;
 
@@ -1193,14 +1193,15 @@ impl Runner for Reader {
         issued_nothing()
     }
 
-    fn write_tables(&mut self, changes: &[Change]) -> Result<platform::Event<platform::Pending>> {
-        for change in changes {
-            let position = (change.slot, change.class, change.position);
-            match &change.pages {
-                Some(pages) => self.device.insert(position, pages.clone()),
-                None => self.device.remove(&position),
-            };
-            if change.reset {
+    fn write_tables(&mut self, tables: &PageTable) -> Result<platform::Event<platform::Pending>> {
+        for entry in tables.pending() {
+            let position = (entry.slot, entry.class, entry.position);
+            if entry.pages.is_empty() {
+                self.device.remove(&position);
+            } else {
+                self.device.insert(position, entry.pages.to_vec());
+            }
+            if entry.reset {
                 self.resets.insert(position);
             }
         }
@@ -1278,7 +1279,7 @@ fn worker(
         None,
         vec![Box::new(runner)],
         kernels,
-        BlockTables::new(GROUP, &PARTS, &[1]),
+        PageTable::new(GROUP, &PARTS, &[1]),
         Arc::clone(watermark),
         place,
     )
