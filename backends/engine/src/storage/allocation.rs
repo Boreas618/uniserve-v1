@@ -70,10 +70,58 @@ enum Kind {
 
 /// Maximum bytes pinned in a single `cuMemHostRegister` call for unit-indexed host KV parts.
 ///
-/// Bounding each registration slice to <= 256 MiB (aligned to an exact common multiple of
-/// `unit_bytes` and the OS page size) prevents a single `cuMemHostRegister` call from holding
-/// Linux `mmap_lock` and the CUDA driver for seconds when registering tens of GiB of host memory.
-const HOST_REGISTER_CHUNK_BYTES: usize = 256 << 20;
+/// Bounding each registration slice to <= 64 MiB (or one exact LCM quantum of `unit_bytes` and
+/// the OS page size when larger, e.g. 122.8 MiB for 16,097,280 B GDN units on 64 KiB pages)
+/// prevents a single `cuMemHostRegister` call from holding Linux `mmap_lock` and `driver_gate`
+/// for tens of milliseconds during live switch-time host attachment.
+const HOST_REGISTER_CHUNK_BYTES: usize = 64 << 20;
+
+/// Process-local gate serializing individual `cuMemHostRegister` slices across local rank threads.
+///
+/// `attach_temporary_host_parts_here` spawns one thread per local GPU simultaneously. Letting all
+/// 4 ranks enter `platform::driver_gate::enter_driver_op()` (`Side B`) concurrently keeps
+/// `active_b == 4` continuously across multi-GiB registrations, starving live collective decode
+/// (`Side A`) for seconds. Serializing individual slices here guarantees at most 1 rank holds
+/// `driver_gate` Side B at a time while page pre-faulting (`prefault_host_slice`) runs completely
+/// outside both gates.
+///
+/// Lock order: `extend_lock < HOST_REGISTER_GATE < driver_gate < CUDA driver locks`.
+static HOST_REGISTER_GATE: Mutex<()> = Mutex::new(());
+
+/// Non-destructively faults physical pages and installs page-table entries for
+/// `[pointer, pointer + len)` on the calling thread's NUMA node BEFORE entering
+/// `HOST_REGISTER_GATE` and `driver_gate` for `cuMemHostRegister_v2`.
+///
+/// On Linux `memfd`, newly extended tail pages are sparse holes until first fault; moving kernel
+/// page allocation and zero-fill out of `cuMemHostRegister_v2` avoids holding `driver_gate`
+/// (which blocks live collective decode launches) across tens of milliseconds of page faults.
+fn prefault_host_slice(pointer: *mut u8, len: usize, writable: bool) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 5.14+ ABI constants (`<asm-generic/mman-common.h>`): non-destructively populates
+        // read or write page-table entries without modifying existing bytes in the shared memfd.
+        const MADV_POPULATE_READ: libc::c_int = 22;
+        const MADV_POPULATE_WRITE: libc::c_int = 23;
+        let advice = if writable {
+            MADV_POPULATE_WRITE
+        } else {
+            MADV_POPULATE_READ
+        };
+        // SAFETY: `[pointer, pointer + len)` is a live `mmap` range owned by the caller; `madvise`
+        // with `MADV_POPULATE_*` is strictly non-destructive and best-effort (ignores `EINVAL` on
+        // older kernels).
+        unsafe {
+            let _ = libc::madvise(pointer.cast(), len, advice);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pointer, len, writable);
+    }
+}
 
 fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -222,14 +270,20 @@ impl HostMapping {
         while cursor < register_len {
             let slice_len = (register_len - cursor).min(chunk_bytes);
             let slice_ptr = pointer.wrapping_add(cursor);
-            // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives every
-            // registration because `registrations` is declared before `_memory` and drops first,
-            // and slices are strictly disjoint.
-            let registration = unsafe {
-                if read_only {
-                    HostRegistration::read_only(device, slice_ptr, slice_len)
-                } else {
-                    HostRegistration::new(device, slice_ptr, slice_len)
+            // Pre-fault backing memfd pages outside `HOST_REGISTER_GATE` and `driver_gate` so
+            // kernel page allocation and zero-fill never block live collective decode.
+            prefault_host_slice(slice_ptr, slice_len, writable);
+            let registration = {
+                let _serial = lock(&HOST_REGISTER_GATE);
+                // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives
+                // every registration because `registrations` is declared before `_memory` and
+                // drops first, and slices are strictly disjoint.
+                unsafe {
+                    if read_only {
+                        HostRegistration::read_only(device, slice_ptr, slice_len)
+                    } else {
+                        HostRegistration::new(device, slice_ptr, slice_len)
+                    }
                 }
             }?;
             slices.push((cursor, registration));
@@ -274,15 +328,22 @@ impl HostMapping {
         while cursor < clamped {
             let slice_len = (clamped - cursor).min(self.chunk_bytes);
             let pointer = (self.address as *mut u8).wrapping_add(cursor);
-            // SAFETY: `cursor + slice_len <= self.total_bytes`, so
-            // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
-            // outlives this registration (`registrations` drops before `_memory`), and does not
-            // overlap any earlier slice in `state.slices` because `extend_lock` serializes growth.
-            let registration = unsafe {
-                if read_only {
-                    HostRegistration::read_only(device, pointer, slice_len)
-                } else {
-                    HostRegistration::new(device, pointer, slice_len)
+            // Pre-fault backing memfd pages outside `HOST_REGISTER_GATE` and `driver_gate` so
+            // kernel page allocation and zero-fill never block live collective decode.
+            prefault_host_slice(pointer, slice_len, !read_only);
+            let registration = {
+                let _serial = lock(&HOST_REGISTER_GATE);
+                // SAFETY: `cursor + slice_len <= self.total_bytes`, so
+                // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
+                // outlives this registration (`registrations` drops before `_memory`), and does
+                // not overlap any earlier slice in `state.slices` because `extend_lock` serializes
+                // growth.
+                unsafe {
+                    if read_only {
+                        HostRegistration::read_only(device, pointer, slice_len)
+                    } else {
+                        HostRegistration::new(device, pointer, slice_len)
+                    }
                 }
             }?;
             let next_cursor = cursor + slice_len;
@@ -893,16 +954,15 @@ mod tests {
 
         // Non-power-of-two GDN unit bytes (16,097,280 B) on 64 KiB ARM64 pages:
         // gcd(16_097_280, 65_536) = 8_192 -> stride = 8 units (128,778,240 B).
-        // Two strides (257,556,480 B) fit under 256 MiB and are exact multiples of both.
+        // One stride (122.8 MiB) exceeds the 64 MiB cap, so returns exactly one aligned stride.
         let gdn_unit = 16_097_280usize;
         let page = 65_536usize;
         let chunk = host_register_chunk_bytes(gdn_unit, page, HOST_REGISTER_CHUNK_BYTES);
         assert_eq!(chunk % gdn_unit, 0);
         assert_eq!(chunk % page, 0);
-        assert!(chunk <= HOST_REGISTER_CHUNK_BYTES);
-        assert_eq!(chunk, 16 * gdn_unit);
+        assert_eq!(chunk, 8 * gdn_unit);
 
-        // Standard 2 MiB attention unit bytes on 64 KiB pages -> exact 256 MiB chunk.
+        // Standard 2 MiB attention unit bytes on 64 KiB pages -> exact 64 MiB chunk.
         let attn_unit = 2usize << 20;
         let attn_chunk = host_register_chunk_bytes(attn_unit, page, HOST_REGISTER_CHUNK_BYTES);
         assert_eq!(attn_chunk, HOST_REGISTER_CHUNK_BYTES);
@@ -914,5 +974,36 @@ mod tests {
         let huge_chunk = host_register_chunk_bytes(huge_unit, page, HOST_REGISTER_CHUNK_BYTES);
         assert_eq!(huge_chunk, huge_unit);
         assert_eq!(huge_chunk % page, 0);
+    }
+
+    #[test]
+    fn prefault_host_slice_is_non_destructive_on_mapped_memory() {
+        let len = 131_072usize;
+        // SAFETY: anonymous private mapping for unit test; unmapped before return.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        // Write sentinel bytes across two 64 KiB pages and verify prefaulting preserves them.
+        // SAFETY: `ptr` points to `len` writable bytes.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
+            slice[0] = 0x5A;
+            slice[65_536] = 0xA5;
+            super::prefault_host_slice(ptr.cast::<u8>(), len, true);
+            assert_eq!(slice[0], 0x5A);
+            assert_eq!(slice[65_536], 0xA5);
+            super::prefault_host_slice(ptr.cast::<u8>(), len, false);
+            assert_eq!(slice[0], 0x5A);
+            assert_eq!(slice[65_536], 0xA5);
+            libc::munmap(ptr, len);
+        }
     }
 }

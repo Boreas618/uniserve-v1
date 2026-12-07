@@ -996,12 +996,17 @@ impl WeightBinding {
                                 return Ok(());
                             }
                             let stream = if needs_stream {
-                                Some(platform::Stream::new(device).map_err(|error| {
-                                    Error::Invariant(format!(
-                                        "creating host copy stream for temporary host parts: \
-                                         {error}"
-                                    ))
-                                })?)
+                                // Use the lowest CUDA stream priority (matching steady-state
+                                // `HostCache` in `ranks/open.rs`) so switch-time host offload
+                                // copies yield GPU copy/HBM bandwidth to live decode steps.
+                                Some(platform::Stream::with_least_priority(device).map_err(
+                                    |error| {
+                                        Error::Invariant(format!(
+                                            "creating host copy stream for temporary host parts: \
+                                             {error}"
+                                        ))
+                                    },
+                                )?)
                             } else {
                                 None
                             };
