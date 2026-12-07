@@ -137,6 +137,9 @@ pub(crate) struct ClaimHolder {
     /// The secret the claim's connection stated to the server last, which it states again
     /// only once it changes.
     stated: Option<storage::protocol::PeerSecret>,
+    /// Set once the owning daemon enters shutdown so the storage server does not respawn exited
+    /// children (such as the Transfer Server) while engines drain and stop.
+    stopping: bool,
 }
 
 /// Serializable snapshot of [`ClaimHolder`] crossing a daemon checkpoint/restore boundary: the
@@ -187,6 +190,16 @@ impl ClaimHolder {
             claim: None,
             peer_secret: None,
             stated: None,
+            stopping: false,
+        }
+    }
+
+    /// Marks the owning daemon as shutting down and suppresses child restarts in the node's
+    /// storage server (if already running, or as soon as its start completes).
+    pub(crate) fn begin_stopping(&mut self) {
+        self.stopping = true;
+        if let Some(storage) = &self.storage {
+            storage.suppress_child_restarts();
         }
     }
 
@@ -338,6 +351,9 @@ impl ClaimHolder {
                     deployment = %self.deployment,
                     "the daemon serves the deployment's storage"
                 );
+                if self.stopping {
+                    storage.suppress_child_restarts();
+                }
                 self.storage = Some(storage);
                 if std::mem::take(&mut self.restated)
                     && let Err(error) = self.apply()

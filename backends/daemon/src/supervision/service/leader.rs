@@ -804,6 +804,9 @@ impl LeaderService {
                 SwitchoverOp::TakeStorageBack(storage) => {
                     self.local.claims.take_storage_back(*storage);
                 }
+                SwitchoverOp::BeginStopping => {
+                    self.local.claims.begin_stopping();
+                }
                 SwitchoverOp::MemberExec {
                     image,
                     digest,

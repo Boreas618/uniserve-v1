@@ -508,6 +508,8 @@ pub(super) struct Process {
     connected_at: Option<Instant>,
     /// How the last process ended.
     ended: Option<String>,
+    /// Whether an exited child may be restarted; cleared once the owning daemon enters shutdown.
+    allow_restart: bool,
 }
 
 /// Snapshot of a child process supervisor crossing a server checkpoint/restore boundary: the
@@ -573,6 +575,7 @@ impl Process {
             failures: 0,
             connected_at: None,
             ended: None,
+            allow_restart: true,
         })
     }
 
@@ -655,6 +658,9 @@ impl Process {
     /// running one ([`Self::pid`], [`Self::pidfd`]). Kills and reaps the spawned child if
     /// setting up the channel or sending the launch fails.
     pub(super) fn start_due(&mut self, program: &Program) -> Option<Connection> {
+        if !self.allow_restart {
+            return None;
+        }
         let launch = self.launch.as_ref()?;
         if self.running.is_some() || !self.restart.fired() {
             return None;
@@ -713,11 +719,20 @@ impl Process {
             self.failures = self.failures.saturating_add(1);
         }
         self.connected_at = None;
-        let wait = self.restart_after.after(self.failures.saturating_sub(1));
-        if let Err(error) = self.restart.arm(wait) {
-            tracing::error!(%error, "the next start of a child cannot be scheduled");
+        if self.allow_restart {
+            let wait = self.restart_after.after(self.failures.saturating_sub(1));
+            if let Err(error) = self.restart.arm(wait) {
+                tracing::error!(%error, "the next start of a child cannot be scheduled");
+            }
         }
         self.ended = Some(how);
+    }
+
+    /// Disarms any pending restart and prevents future restarts after the running child exits,
+    /// without terminating a currently running child until [`Self::stop`] runs.
+    pub(super) fn suppress_restarts(&mut self) {
+        self.allow_restart = false;
+        self.restart.disarm();
     }
 
     /// Captures a serializable [`ProcessSnapshot`], registering any running child's pidfd through
@@ -777,13 +792,15 @@ impl Process {
             failures: snap.failures,
             connected_at: snap.connected.then(Instant::now),
             ended: snap.ended,
+            allow_restart: true,
         })
     }
 
     /// The timer the loop waits on while a start of the child is due later: readable once it
     /// is due.
     pub(super) fn restart_timer(&self) -> Option<BorrowedFd<'_>> {
-        (self.launch.is_some() && self.running.is_none()).then(|| self.restart.as_fd())
+        (self.allow_restart && self.launch.is_some() && self.running.is_none())
+            .then(|| self.restart.as_fd())
     }
 
     /// The child in a listing, while the server runs one.
@@ -978,5 +995,40 @@ pub(crate) mod tests {
             successor.reap();
         }
         assert!(successor.restart_timer().is_some());
+    }
+
+    /// Once restarts are suppressed during daemon shutdown, an exited child is reaped cleanly
+    /// without arming a restart timer or starting another process.
+    #[test]
+    fn suppressed_child_never_restarts_after_exit() {
+        let backoff = Backoff {
+            first: Duration::from_millis(10),
+            longest: Duration::from_secs(1),
+            stability: STABILITY_WINDOW,
+        };
+        let mut process = Process::new(Some(test_launch()), backoff).unwrap();
+        assert!(process.restart_timer().is_some());
+
+        process.suppress_restarts();
+        assert!(
+            process.restart_timer().is_none(),
+            "suppressing restarts must disarm the pending restart timer"
+        );
+
+        let program = Program::open(Path::new("/bin/true"), Vec::new()).unwrap();
+        assert!(
+            process.start_due(&program).is_none(),
+            "start_due must not spawn a child after restarts are suppressed"
+        );
+
+        process.note_end("signal: 15 (SIGTERM)".into());
+        assert!(
+            process.restart_timer().is_none(),
+            "exiting after suppression must not re-arm the restart timer"
+        );
+        assert!(
+            process.start_due(&program).is_none(),
+            "start_due must remain disabled after child exit during shutdown"
+        );
     }
 }

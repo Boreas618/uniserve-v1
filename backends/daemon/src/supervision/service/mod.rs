@@ -1033,6 +1033,8 @@ pub(crate) enum SwitchoverOp {
     /// Go on with the storage server a successor that did not go on returned
     /// (`ClaimHolder::take_storage_back`).
     TakeStorageBack(Box<storage_server::Storage>),
+    /// Suppress storage-server child restarts while the leader daemon drains and stops engines.
+    BeginStopping,
 }
 
 /// Where a storage server switchover reports its outcome once begun, or `None` when no server serves.

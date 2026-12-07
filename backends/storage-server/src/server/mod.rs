@@ -396,6 +396,10 @@ impl Server {
     /// answer a boundary that left ([`succession`]).
     pub fn run(&mut self, control: &Control, lock: &service::host::SocketLock) -> io::Result<bool> {
         while !control.stopping() {
+            if control.child_restarts_suppressed() {
+                self.kv_storage.suppress_restarts();
+                self.transfers.process.suppress_restarts();
+            }
             if let Some(switchover) = control.switchover() {
                 self.begin_switchover(switchover);
             }

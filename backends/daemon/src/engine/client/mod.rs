@@ -943,6 +943,112 @@ impl EngineClient {
             tracing::warn!("the engine's reader panicked");
         }
     }
+
+    /// Commands this engine (and any peer engines in its world) to shut down gracefully and waits
+    /// up to `timeout` for their links to close. Any engine still running past `timeout` is
+    /// force-terminated via [`Self::terminate`] (bounded so a stalled process socket cannot hang
+    /// daemon exit indefinitely).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first forced-termination reason or failure after tearing down every engine in
+    /// the world.
+    pub async fn shutdown_within(&self, timeout: std::time::Duration) -> Result<(), String> {
+        let clients: Vec<&Self> = std::iter::once(self).chain(&self.peers).collect();
+        for client in &clients {
+            if !client.shared.detached.load(Ordering::Acquire) {
+                client
+                    .shared
+                    .send(to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::Shutdown(wire::Shutdown {})),
+                    }));
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Post-timeout supervision stop budget: covers supervisor SIGTERM -> TERMINATE_GRACE ->
+        // SIGKILL -> reap even when `timeout` is tiny in tests, without hanging forever if the
+        // process socket stalls.
+        let terminate_bound =
+            timeout.max(crate::config::TERMINATE_GRACE + std::time::Duration::from_secs(5));
+        let mut first_error: Option<String> = None;
+
+        for client in clients {
+            if client.shared.detached.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut ends = client.ends();
+            let settled = tokio::time::timeout_at(deadline, async {
+                loop {
+                    if ends.borrow_and_update().is_some() {
+                        return;
+                    }
+                    if ends.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await;
+
+            let join_reader = if settled.is_ok() {
+                true
+            } else {
+                tracing::warn!(
+                    engine = client.engine,
+                    ?timeout,
+                    "the engine did not stop within shutdown timeout; forcing termination"
+                );
+                let terminated = tokio::time::timeout(terminate_bound, client.terminate()).await;
+                let (reason, ended) = match terminated {
+                    Ok(Ok(())) => (
+                        format!(
+                            "engine {} did not stop within {:?} and was terminated",
+                            client.engine, timeout
+                        ),
+                        true,
+                    ),
+                    Ok(Err(detail)) => (
+                        format!(
+                            "engine {} did not stop within {:?} and forced termination failed: {detail}",
+                            client.engine, timeout
+                        ),
+                        true,
+                    ),
+                    Err(_) => {
+                        // Detach before abandoning the reader so `Drop` never re-blocks on join.
+                        client.shared.detached.store(true, Ordering::Release);
+                        lock(&client.shared.writer).shutdown();
+                        (
+                            format!(
+                                "engine {} did not stop within {:?} and termination timed out after {:?}",
+                                client.engine, timeout, terminate_bound
+                            ),
+                            false,
+                        )
+                    }
+                };
+                if first_error.is_none() {
+                    first_error = Some(reason);
+                }
+                ended
+            };
+
+            if join_reader {
+                let reader = lock(&client.reader).take();
+                if let Some(reader) = reader {
+                    let joined = tokio::task::spawn_blocking(move || reader.join()).await;
+                    if matches!(joined, Ok(Err(_)) | Err(_)) {
+                        tracing::warn!("the engine's reader panicked");
+                    }
+                }
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Drop for EngineClient {

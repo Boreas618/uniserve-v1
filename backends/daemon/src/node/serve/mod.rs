@@ -991,6 +991,8 @@ impl Node {
         if let Err(error) = Box::pin(leader.take_start(&config)).await {
             let error = anyhow::Error::from(error)
                 .context("taking the package's own options at the deployment's start");
+            leader.begin_stopping();
+            daemon.begin_stopping();
             let stopped = leader.shutdown().await.and(stop_daemon(Some(daemon)).await);
             if let Err(stopped) = stopped {
                 warn!("the deployment did not come down after its start failed: {stopped:#}");
@@ -1171,6 +1173,10 @@ impl Node {
             info!("probes over the run: {line}");
         }
         self.set(Serving::Stopping);
+        leader.begin_stopping();
+        if let Some(daemon) = service::lock(&daemon).as_ref() {
+            daemon.begin_stopping();
+        }
         self.active_streams.set_resume(None);
         // The deployment's engines take no more requests: the node answers by itself as it comes
         // down. The responses in flight go on, each formatted under the generation this starts.
@@ -1819,6 +1825,10 @@ impl Node {
 }
 
 async fn finish(leader: &Arc<Leader>, daemon: Arc<Mutex<Option<Daemon>>>) -> Result<()> {
+    leader.begin_stopping();
+    if let Some(daemon) = service::lock(&daemon).as_ref() {
+        daemon.begin_stopping();
+    }
     let stopped = leader.shutdown().await;
     let daemon = service::lock(&daemon).take();
     stopped.and(stop_daemon(daemon).await)

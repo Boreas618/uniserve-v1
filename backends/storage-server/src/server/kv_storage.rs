@@ -99,6 +99,11 @@ impl KvStorage {
         self.process.configure(settings);
     }
 
+    /// Suppresses future restarts of the connector child once the owning daemon enters shutdown.
+    pub(super) fn suppress_restarts(&mut self) {
+        self.process.suppress_restarts();
+    }
+
     /// Captures a non-destructive [`KvSnapshot`] once quiescent ([`Self::is_quiescent`]).
     pub(super) fn checkpoint_ref(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> KvSnapshot {
         KvSnapshot {
