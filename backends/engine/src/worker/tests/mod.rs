@@ -9,7 +9,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::batch::{
-    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, MediaRow, Shape as BatchShape,
+    BatchId, BatchOutput, CallOutput, CallStatus, Columns, MediaRow, ScheduleOutput,
+    Shape as BatchShape,
 };
 use crossbeam_channel::{Receiver, Sender};
 use ops::Generation;
@@ -132,7 +133,7 @@ struct LoggingRunner {
     /// expert union meet as their workers retire; `None` for a runner that ends alone.
     meets: Option<Arc<Barrier>>,
     /// The page-work hook over a device arena that a step runner issues its moves through
-    /// (`runner::step::wiring::page_work`), when the test gives the runner one; `None` for a
+    /// (`runner::step::plan::page_work`), when the test gives the runner one; `None` for a
     /// runner that maps no arena and refuses every move.
     page_work: Option<PageWorkHook>,
 }
@@ -235,7 +236,7 @@ impl Runner for LoggingRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Bucket> {
         let _ = tables;
         let bucket = self
             .graphs
@@ -251,7 +252,7 @@ impl Runner for LoggingRunner {
     /// its device work.
     fn start(
         &mut self,
-        batch: &Arc<Batch>,
+        batch: &Arc<ScheduleOutput>,
         tables: &BlockTables,
         _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Waker,
@@ -269,7 +270,7 @@ impl Runner for LoggingRunner {
 
     fn execute(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         // The landing of a batch `start` launched, once its device work ended.
@@ -491,8 +492,8 @@ fn worker(names: &[&'static str], log: &Log) -> (Worker, Arc<Generation>) {
 }
 
 /// A decode batch `id` of group `GROUP` and `function`, of `rows` rows and one request.
-fn batch(id: u64, function: &'static str, rows: u32) -> Batch {
-    Batch {
+fn batch(id: u64, function: &'static str, rows: u32) -> ScheduleOutput {
+    ScheduleOutput {
         id: BatchId(id),
         group: GROUP,
         function: Cow::Borrowed(function),
@@ -509,7 +510,7 @@ fn batch(id: u64, function: &'static str, rows: u32) -> Batch {
 }
 
 /// As [`batch`], of function `"decode"`, with a row reading `slot`.
-fn reading(id: u64, slot: i32) -> Batch {
+fn reading(id: u64, slot: i32) -> ScheduleOutput {
     let mut batch = batch(id, "decode", 1);
     batch.columns.slots = vec![slot];
     batch
@@ -1212,7 +1213,7 @@ fn a_resumed_batch_settles_before_the_jobs_submitted_after_it() {
     let _before = queue.submit(execute(2)).unwrap();
     let entry = queue.next().unwrap();
     queue.park(1, entry);
-    // Batch 2 was submitted after batch 1 and is taken while batch 1's work runs.
+    // ScheduleOutput 2 was submitted after batch 1 and is taken while batch 1's work runs.
     assert_eq!(taken(&queue), 2);
 
     let _after = queue.submit(execute(3)).unwrap();

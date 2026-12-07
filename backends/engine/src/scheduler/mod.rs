@@ -60,7 +60,7 @@ use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, Requ
 use storage::runtime::{self, GroupId, OwnerId};
 use storage::{Interest, QueuePair, Signals};
 
-use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Generations, Numerics};
+use crate::batch::{BatchId, BatchOutput, Capacity, Generations, Numerics, ScheduleOutput};
 
 use entry::{Blocks, Entry, Launched};
 pub(crate) use group::WorkerGroup;
@@ -109,7 +109,7 @@ pub enum Message {
     /// The events of a request its consumer took: credit returned.
     Consumed(RequestId, u32),
     /// A submitted batch's output, from the executor, exactly once per batch.
-    Output(Batch, Result<BatchOutput, Error>),
+    Output(ScheduleOutput, Result<BatchOutput, Error>),
     /// From the executor: the requests a group's workers applied to its device block tables,
     /// each with the group's stamp, and the stamped `Finish` of each copy they ran.
     Submit(Vec<runtime::Request>),

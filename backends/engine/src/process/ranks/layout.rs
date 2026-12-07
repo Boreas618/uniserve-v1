@@ -10,7 +10,7 @@ use super::load::{Loaded, LoadedRank};
 use super::model::member_order;
 use crate::memory::pool::CacheLayout;
 use crate::memory::pool::layout::{Class as ArenaClass, Part};
-use crate::runner::step::StepRunner;
+use crate::runner::step;
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
 /// for `data_parallel` schedulers: the groups that serve requests in the order the schedulers
@@ -119,7 +119,8 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
     // A media runner keeps no slot state: its requests' buffers lie in its media region.
     let slot_bytes = match super::model::computes_tokens(text.model.as_ref()) {
         true => {
-            StepRunner::slot_bytes(&text.config, text.model.as_ref())? / u64::from(slots.max(1))
+            step::ModelRunner::slot_bytes(&text.config, text.model.as_ref())?
+                / u64::from(slots.max(1))
         }
         false => 0,
     };

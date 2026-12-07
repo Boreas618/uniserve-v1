@@ -60,7 +60,7 @@ use crossbeam_channel::{Receiver, Sender};
 use storage::runtime::{self, Completion, GroupId};
 
 pub use self::route::Route;
-use crate::batch::{Batch, BatchOutput};
+use crate::batch::{BatchOutput, ScheduleOutput};
 pub use crate::scheduler::Executor;
 use crate::scheduler::{Error, Message};
 use crate::worker::completion::{Status, Submission};
@@ -92,7 +92,7 @@ enum Wait {
     /// A batch: the `Finish` of each copy that ran with it goes to the scheduler as
     /// `Message::Submit`, then its output as `Message::Output`. Shared via `Arc` with local
     /// workers so the batch is never deep-cloned across the dispatch/completion cycle.
-    Batch(Arc<Batch>, crate::worker::Result<Submission>),
+    Batch(Arc<ScheduleOutput>, crate::worker::Result<Submission>),
     /// The map of the completion of the request numbered here: nothing is sent.
     Map(runtime::RequestId, crate::worker::Result<Submission>),
     /// A stamp: its requests go to the scheduler as `Message::Submit`.
@@ -211,7 +211,7 @@ impl WorkerExecutor {
 impl Executor for WorkerExecutor {
     /// Hands `batch` to the ranks of its group. The batch is kept for its `Message::Output`;
     /// the ranks share the same `Arc`.
-    fn submit(&self, batch: Batch) {
+    fn submit(&self, batch: ScheduleOutput) {
         let group = batch.group;
         let batch = Arc::new(batch);
         let submission = self.hand(group, |route| route.submit_shared(Arc::clone(&batch)));

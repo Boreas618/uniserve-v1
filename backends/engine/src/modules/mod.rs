@@ -19,12 +19,12 @@ use registry::{Budget, Module};
 use service::lock;
 
 /// The error of a call into a package's module, as the model library states a refusal.
-fn refused(error: impl std::fmt::Display) -> nn::Error {
-    nn::Error::Unsupported(format!("the package's module: {error}"))
+fn refused(error: impl std::fmt::Display) -> weights::Error {
+    weights::Error::Unsupported(format!("the package's module: {error}"))
 }
 
-fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
-    nn::Error::Io {
+fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> weights::Error {
+    weights::Error::Io {
         path: path.into(),
         source,
     }
@@ -366,7 +366,7 @@ fn install_wasm(
     package: &proto::config::Package,
     bytes: &[u8],
     slice: Option<&str>,
-) -> nn::Result<Module> {
+) -> weights::Result<Module> {
     {
         let modules = lock(MODULES.get_or_init(Mutex::default));
         if let Some(module) = modules.get(&kept(package)) {
@@ -448,7 +448,7 @@ impl From<Built> for proto::request::wire::BuiltModule {
 pub(crate) fn installed(
     package: &proto::config::Package,
     built: Option<&Built>,
-) -> nn::Result<Module> {
+) -> weights::Result<Module> {
     match built {
         Some(built) if !built.wasm.is_empty() => {
             install_wasm(package, &built.wasm, built.slice.as_deref())
@@ -467,7 +467,7 @@ pub(crate) fn installed(
 /// # Errors
 ///
 /// The cache directory is not stated, or the copy's tree cannot be read.
-fn held(package: &proto::config::Package) -> nn::Result<bool> {
+fn held(package: &proto::config::Package) -> weights::Result<bool> {
     if lock(MODULES.get_or_init(Mutex::default)).contains_key(&kept(package)) {
         return Ok(true);
     }
@@ -687,7 +687,7 @@ fn normalized(path: &Path) -> PathBuf {
 }
 
 /// Acquires the cross-process build lock for the package identified by `key` under `cache`.
-fn lock_package_build(cache: &Path, key: &str) -> nn::Result<fs::File> {
+fn lock_package_build(cache: &Path, key: &str) -> weights::Result<fs::File> {
     let locks = cache.join("locks");
     fs::create_dir_all(&locks).map_err(|source| cache_io(&locks, source))?;
     let lock_path = locks.join(format!("{key}.build.lock"));
@@ -716,7 +716,7 @@ fn resolve_source_dir(
     package: &proto::config::Package,
     cache: &Path,
     key: &str,
-) -> nn::Result<PathBuf> {
+) -> weights::Result<PathBuf> {
     let pkg_dir = Path::new(&package.directory);
     let tree = builder::package::copy::tree(&package.digest).map_err(|unread| {
         refused(format!(
@@ -764,7 +764,7 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
 /// # Errors
 ///
 /// A crate that does not build, or a module that does not compile.
-pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
+pub(crate) fn module(package: &proto::config::Package) -> weights::Result<Module> {
     {
         let modules = lock(MODULES.get_or_init(Mutex::default));
         if let Some(module) = modules.get(&kept(package)) {
@@ -855,7 +855,7 @@ pub(crate) fn sources(
     builtins: &proto::config::Package,
     package: Option<&proto::config::Package>,
     kept: Option<&ops::compute::Sources>,
-) -> nn::Result<ops::compute::Sources> {
+) -> weights::Result<ops::compute::Sources> {
     let mut kernels = builtins.kernels.clone();
     for (name, files) in package
         .map(|package| &package.kernels)
@@ -888,7 +888,9 @@ pub(crate) fn sources(
 /// # Errors
 ///
 /// A crate that does not build, or a module whose `main` fails.
-pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BTreeSet<String>> {
+pub(crate) fn kernels(
+    package: Option<&proto::config::Package>,
+) -> weights::Result<BTreeSet<String>> {
     let Some(package) = package else {
         return Ok(BTreeSet::new());
     };
@@ -911,7 +913,7 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 /// # Errors
 ///
 /// A crate that does not build, or a module that does not compile.
-pub fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<String>> {
+pub fn slice(package: Option<&proto::config::Package>) -> weights::Result<Option<String>> {
     let Some(package) = package else {
         return Ok(Some(String::new()));
     };
@@ -961,7 +963,7 @@ pub fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<Stri
 pub(crate) fn slices(
     builtins: &proto::config::Package,
     package: Option<&proto::config::Package>,
-) -> nn::Result<(String, Option<String>)> {
+) -> weights::Result<(String, Option<String>)> {
     let sliced = |package: &proto::config::Package| {
         slice(Some(package))?
             .ok_or_else(|| refused(format!("{} has no device slice", package.directory)))
@@ -1004,10 +1006,10 @@ pub(crate) fn numerics(
 pub(crate) fn computes_alike(
     serving: (&proto::config::Package, Option<&proto::config::Package>),
     target: (&proto::config::Package, Option<&proto::config::Package>),
-) -> nn::Result<bool> {
+) -> weights::Result<bool> {
     let alike = |serving: Option<&proto::config::Package>,
                  target: Option<&proto::config::Package>|
-     -> nn::Result<bool> {
+     -> weights::Result<bool> {
         match (serving, target) {
             (None, None) => return Ok(true),
             // Identical non-empty source digests necessarily compile to identical device slices.

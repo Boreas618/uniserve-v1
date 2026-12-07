@@ -106,12 +106,12 @@ use crate::memory::pool::info::CacheTable;
 use crate::memory::reload::{MetaWeights, Reload, paired};
 use crate::memory::weights::WeightStore;
 use crate::worker::completion::Status;
-use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
 use proto::request::wire::{DeviceMemory, PoolMemory, WeightLoad};
 use service::lock;
 use storage::StorageTag;
 use storage::runtime::GroupId;
+use weights::WeightKey;
 
 use crate::runner::Runner;
 use crate::worker::{Error, Result, Worker};
@@ -199,7 +199,7 @@ pub(crate) trait ModelLoad: Send + Sync {
     fn load(
         &self,
         target: &Target,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<(), String>;
 
     /// The model of `target`, loaded through `weights` as [`ModelLoad::load`] loads it: what a
@@ -212,7 +212,7 @@ pub(crate) trait ModelLoad: Send + Sync {
     fn model(
         &self,
         target: &Target,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String>;
 
     /// The routed expert layers this rank's model holds, by module path, each with the experts its
@@ -347,7 +347,7 @@ struct Adapter {
     keys: Vec<WeightKey>,
     /// Each tensor by its name in the adapter's file. Nothing reads them until a kernel package
     /// of the epoch does; a slot's tensors are what such a package is passed.
-    tensors: BTreeMap<String, nn::Tensor>,
+    tensors: BTreeMap<String, weights::Tensor>,
 }
 
 /// The weight binding of one process: every rank it holds.

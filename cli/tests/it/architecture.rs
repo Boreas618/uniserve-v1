@@ -351,7 +351,7 @@ fn three_layer_architecture_dependency_boundaries_hold() {
         "platform",
         "tensor",
         "ops",
-        "nn",
+        "weights",
         "builder",
         "media",
         "download",

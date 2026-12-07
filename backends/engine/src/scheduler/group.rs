@@ -31,7 +31,7 @@ pub(crate) struct WorkerGroup {
     pub in_flight: u32,
     /// Batches of launched steps the group's queue has no place for yet, in launch order: each
     /// is submitted once a batch of the group returns (`config.queue_depth` on the device).
-    pub queued: std::collections::VecDeque<crate::batch::Batch>,
+    pub queued: std::collections::VecDeque<crate::batch::ScheduleOutput>,
 }
 
 impl WorkerGroup {

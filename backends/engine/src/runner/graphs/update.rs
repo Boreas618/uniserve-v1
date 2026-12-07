@@ -529,7 +529,7 @@ impl Graphs {
     }
 
     /// The axes of the runner's forwards partitioned along several: per axis, in the order the
-    /// model addresses them by (`nn::collective::along`), its group and this rank's place in it
+    /// model addresses them by (`ops::collective::along`), its group and this rank's place in it
     /// as [`Graphs::set_group`] takes one. The meta contexts take the places without the groups
     /// ([`ops::Member::split`]): a profile run issues no collective, and reserves the symmetric
     /// buffers of the groups' communicators as the launching context does.

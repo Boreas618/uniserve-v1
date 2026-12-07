@@ -3,7 +3,7 @@
 //! Exposes pure container decoding, probing, LANCZOS image resizing, H.264/AAC encoding, and MP4
 //! muxing to host-side WebAssembly packages (`Processor`, `Handler`) with zero model knowledge,
 //! and decodes the frame of an image a model's content function encodes
-//! (`runner::step::content`). Images are probed and decoded in this process
+//! (`runner::step::stage`). Images are probed and decoded in this process
 //! (`media::probe::probe_image`, `media::read::read_image`), so image inputs need no media
 //! component; audio and video calls run in the `hlse-media` child.
 //!
@@ -23,7 +23,7 @@ use std::time::Duration;
 use hlse::objects::Media;
 use hlse::{Error, Result};
 use media::codec::{Rgb24Frames, encode_audio_track, encode_video_unit};
-use media::mux::Container;
+use media::mux::Mp4Muxer;
 use media::probe::{decoded_track, probe_container, probe_image, readable};
 use media::read::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
 use media::resample::lanczos_resize;
@@ -390,7 +390,7 @@ impl Media for HostMedia {
         let first = units
             .first()
             .ok_or_else(|| Error::new("mux_mp4 requires at least one encoded video unit"))?;
-        let mut container = Container::open(first, frame_rate, audio_rate)
+        let mut container = Mp4Muxer::open(first, frame_rate, audio_rate)
             .map_err(|err| Error::new(err.to_string()))?;
         let mut offset = 0i64;
         for unit in units {

@@ -9,14 +9,14 @@
 //! the runner the rank's worker serves with, which takes the profile pass's tables
 //! (`Graphs::adopt_profiles`) and profiles nothing again. Both runners
 //! are wired alike: the cache issues each batch's page work through the hook of
-//! `crate::runner::step::wiring::page_work`, the worker group's split is set on the graphs,
+//! `crate::runner::step::plan::page_work`, the worker group's split is set on the graphs,
 //! and a member of an expert union joins it before its buckets are profiled.
 //!
 //! A rank whose model has a vision tower and whose group prefills ([`encodes`]) also encodes the
 //! images of the requests it prefills: its runner holds a content staging
-//! (`StepRunner::set_content`), into which, before a prefill's forward and on the batch's stream,
+//! (`step::ModelRunner::set_content`), into which, before a prefill's forward and on the batch's stream,
 //! it encodes each image block the batch carries at the block's token rows, and from which the
-//! forward reads them (`crate::runner::step::content`). Both runners hold it, so the profile run
+//! forward reads them (`crate::runner::step::stage`). Both runners hold it, so the profile run
 //! states the encode's kernels and the staging's bytes. The tower is whole on every rank of a
 //! tensor group, so each rank encodes the whole output into its own staging.
 
@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
 use crate::runner::graphs::{Graphs, Profiles};
-use crate::runner::step::content::ContentState;
-use crate::runner::step::experts::Member;
-use crate::runner::step::{StepConfig, StepRunner};
+use crate::runner::step::plan::Member;
+use crate::runner::step::stage::ContentState;
+use crate::runner::step::{self, StepConfig};
 use anyhow::{Context as _, Result};
 use ops::Generation;
 use platform::Stream;
@@ -72,7 +72,7 @@ impl ModelRunner {
         group: Option<Arc<ops::Group>>,
         union_member: Option<Member>,
         kernels: &Generation,
-    ) -> Result<StepRunner> {
+    ) -> Result<step::ModelRunner> {
         // A serving runner counts the tokens each routed layer's experts take. The ranks of a
         // tensor group route the same tokens, so its first rank counts them for the group;
         // pipeline stages and sequence members route tokens or layers of their own and each
@@ -84,8 +84,9 @@ impl ModelRunner {
             BTreeMap::new()
         };
 
-        let mut runner = StepRunner::over_cache(model, config, graphs, stream.clone(), cache)
-            .context("building the rank's causal runner")?;
+        let mut runner =
+            step::ModelRunner::over_cache(model, config, graphs, stream.clone(), cache)
+                .context("building the rank's causal runner")?;
 
         // The group's one axis is its whole width: a member's split is its position in the
         // group's member order. The meta contexts take the split alone: a profile run issues no
@@ -176,7 +177,10 @@ pub(crate) fn encodes(role: WorkerGroupRole) -> bool {
 /// # Errors
 ///
 /// What a forward refuses, or a thread that cannot start or that panicked.
-pub(crate) fn profile(runner: &StepRunner, beside: Vec<StepRunner>) -> Result<Profiles> {
+pub(crate) fn profile(
+    runner: &step::ModelRunner,
+    beside: Vec<step::ModelRunner>,
+) -> Result<Profiles> {
     let graphs = crate::runner::Forward::graphs(runner);
     let buckets: Vec<crate::runner::buckets::Bucket> = crate::runner::Forward::buckets(runner)
         .into_iter()
@@ -226,7 +230,7 @@ pub(crate) fn profile(runner: &StepRunner, beside: Vec<StepRunner>) -> Result<Pr
 /// # Errors
 ///
 /// None at present; the result keeps the callers' form.
-pub(crate) fn keys(runner: &StepRunner) -> Result<Keys> {
+pub(crate) fn keys(runner: &step::ModelRunner) -> Result<Keys> {
     Ok(crate::runner::Forward::graphs(runner).keys())
 }
 

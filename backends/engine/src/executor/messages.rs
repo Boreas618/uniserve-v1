@@ -36,7 +36,7 @@ use storage::runtime::{
     Completion, GroupId, HostAttachment, Open, Opened, Request, RequestId, Segments,
 };
 
-use crate::batch::{Batch, BatchOutput, Capacity, ErrorCode};
+use crate::batch::{BatchOutput, Capacity, ErrorCode, ScheduleOutput};
 use crate::memory::pool::info::{CacheTable, SegmentReach};
 use crate::memory::room::{Room, WeightsUpdated};
 use crate::worker::capture::Key;
@@ -66,7 +66,7 @@ pub(crate) enum MainProcessRequest {
         /// the group runs the batch alone.
         pass: bool,
         /// The batch.
-        batch: Box<Batch>,
+        batch: Box<ScheduleOutput>,
     },
     /// Maps a completion of the buffer pool, with the request it responds, into
     /// the device block tables of the process's ranks of `group`, under
@@ -125,7 +125,7 @@ pub(crate) enum MainProcessRequest {
 impl MainProcessRequest {
     /// Constructs a batch-submission request of the batch numbered
     /// `sequence`, which the process's ranks only number when `pass` is set.
-    pub(crate) fn submit(sequence: u64, pass: bool, batch: Batch) -> Self {
+    pub(crate) fn submit(sequence: u64, pass: bool, batch: ScheduleOutput) -> Self {
         Self::Submit {
             sequence,
             pass,
@@ -778,8 +778,8 @@ mod link_tests {
     }
 
     /// A decode batch of two requests on worker group 2, as the scheduler hands it to its worker.
-    fn group_batch() -> batch::Batch {
-        batch::Batch {
+    fn group_batch() -> batch::ScheduleOutput {
+        batch::ScheduleOutput {
             id: batch::BatchId(7),
             group: storage::runtime::GroupId(2),
             function: std::borrow::Cow::Borrowed("decode"),

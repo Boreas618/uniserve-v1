@@ -14,7 +14,7 @@
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |
 //! | [`division`] | How a GPU's quota is divided when a rank starts: the weights, the runners' regions, the storages sized by request slots, and the cache's units from what remains |
 //! | [`graph_pool`] | [`GraphPool`](graph_pool::GraphPool): the runners' regions and the resident pool of one device, mapped at fixed addresses and reserved in the GPU's quota |
-//! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `nn::WeightLoader` publishes to and maps from |
+//! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `weights::WeightLoader` publishes to and maps from |
 //! | [`manifest`] | The weights manifest a rank retains beside its weights: each weight's bytes stated as the copy manifest's fields of logical tensors |
 //! | [`derive`] | A starting rank's weights derived on its GPU from the copies another epoch retains, by the copy manifest, instead of read from the checkpoint |
 //! | [`offload`] | [`HostLayers`](offload::HostLayers): the layer stack a rank's blocks keep in host storage (`weights = "host"`), its weights' host copies and the device slots its layers stream through |
@@ -65,7 +65,7 @@ pub mod weights;
 /// The key `weight` is filed under at the Storage Server, before the GPU that holds a copy is
 /// named: the digest of its text, which is every file's identity, the element type, the layout
 /// name and the region, and nothing about which kernel reads it.
-pub(crate) fn storage_key(weight: &nn::WeightKey) -> storage::Key {
+pub(crate) fn storage_key(weight: &::weights::WeightKey) -> storage::Key {
     storage::key::weight(&weight.to_string())
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn storage_key(weight: &nn::WeightKey) -> storage::Key {
 mod fixtures {
     use std::path::Path;
 
-    use nn::{FileIdentity, Source};
+    use ::weights::{FileIdentity, Source};
 
     /// The identity of the checkpoint file `name` of a Hugging Face snapshot at `directory`: a
     /// snapshot's file is identified by its repository, its commit and its path, so the identity

@@ -10,7 +10,7 @@
 //! A video request's output is assembled from independently encoded media
 //! units: each unit is a self-contained MP4 of one H.264 stream starting at a
 //! keyframe ([`codec::encode_video_unit`]), the soundtrack is one AAC MP4
-//! ([`codec::encode_audio_track`]), and a [`mux::Container`] remuxes their
+//! ([`codec::encode_audio_track`]), and an [`mux::Mp4Muxer`] remuxes their
 //! packets into the request's MP4 without decoding them. [`mux::MuxSession`]
 //! holds one request's assembly: which units arrived, in which order, and the
 //! decode time of the next one.
@@ -73,12 +73,13 @@ pub use codec::{
     read_unit, require_codecs,
 };
 pub use error::{Error, Result};
-pub use mux::{Container, MuxSession};
+pub use mux::{Mp4Muxer, MuxSession};
 pub use read::{
     AudioTransform, ConditionProducts, ConditionRead, DecodedVideo, ImageTransform, VideoClip,
     read_audio, read_conditions, read_image, read_video,
 };
 pub use runner::MediaRunner;
+pub use types::ContainerFormat;
 
 /// A stereo 16-bit PCM WAV of `samples` samples at `rate`: the left channel's first sample is
 /// `-16384` and the right's `16384`, half of full scale.

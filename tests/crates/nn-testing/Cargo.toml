@@ -6,18 +6,19 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# A development dependency of `nn`, `engine` and `testkit`, never of a serving build. It depends on
-# `nn`, so `nn`'s own unit tests cannot use it: their build of `nn` is another crate than the
-# one this crate links.
+# A development dependency of `weights`, `engine` and `testkit`, never of a serving build. It depends
+# on `weights`, so `weights`'s own unit tests cannot use it: their build of `weights` is another
+# crate than the one this crate links.
 [dependencies]
 # The library whose checkpoints, tensors, caches and models the tests build.
-nn.workspace = true
+weights.workspace = true
 # The built-in kernel package, the registry a recorded forward resolves its calls in, and what
 # its modules' keys are computed against.
 builder.workspace = true
 # Meta tensors, the meta context a forward is recorded under, and the operators of the
 # backend's generic primitives.
 ops.workspace = true
+tensor.workspace = true
 # The precision policy a family opens a checkpoint under.
 proto.workspace = true
 # The safetensors format's own writer.

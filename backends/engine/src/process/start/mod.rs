@@ -318,7 +318,7 @@ impl Engine {
         capacities: Vec<(GroupId, Capacity)>,
         ((builtins, module, numerics), model): (
             (registry::Module, Option<registry::Module>, Numerics),
-            Option<Arc<nn::Checkpoint>>,
+            Option<Arc<weights::Checkpoint>>,
         ),
         mut executor_of: impl FnMut(usize, &[GroupId], Sender<Message>) -> Result<Box<dyn Executor>>,
         session: Box<dyn FnOnce() -> Result<()> + Send>,

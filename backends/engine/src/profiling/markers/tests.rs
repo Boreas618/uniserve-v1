@@ -233,7 +233,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
 
     // The layer: two scalings, entered as a probed function of a module reports itself, each an
     // `elementwise_binary` of the tree's built-in packages.
-    let forward = |x: &tensor::Tensor, gain: &tensor::Tensor| -> nn::Result<()> {
+    let forward = |x: &tensor::Tensor, gain: &tensor::Tensor| -> ops::Result<()> {
         let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
         let entered = ops::profiler::enter("toy::Layer::forward").unwrap();
         let normed = crate::runner::graphs::tests::scaled(x, gain)?;

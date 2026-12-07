@@ -93,7 +93,7 @@ pub fn require_codecs() -> crate::Result<()> {
 /// Encodes one media unit into a self-contained MP4 starting at a keyframe.
 ///
 /// Frame timestamps start at zero in every unit; the container assembly shifts
-/// them onto the request's timeline ([`crate::mux::Container::append`]).
+/// them onto the request's timeline ([`crate::mux::Mp4Muxer::append`]).
 ///
 /// # Errors
 ///

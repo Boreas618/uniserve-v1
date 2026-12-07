@@ -25,14 +25,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nn::family::TextSplit;
-use nn::{ContentBatch, DType, ExpertExchange, MetaWeights, Split, Tensor};
 use nn_testing::text;
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
+use ops::family::TextSplit;
+use ops::{ContentBatch, ExpertExchange, Split};
 use testkit::assets::{
     QWEN3_6_35B_A3B, QWEN3_6_35B_A3B_NVFP4, QWEN3_8_FLASH_NEXT_NVFP4, QWEN3_30B_A3B,
     QWEN3_30B_A3B_NVFP4, QWEN3_32B,
 };
+use weights::{DType, MetaWeights, Tensor};
 
 use crate::memory::context::{self, ContextLayout};
 use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
@@ -42,7 +43,7 @@ const PROFILE_MULTIPROCESSORS: u32 = 148;
 
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
-fn batch(decode: bool, rows: usize, tokens: usize, row_pages: usize) -> nn::TokenBatch {
+fn batch(decode: bool, rows: usize, tokens: usize, row_pages: usize) -> ops::ForwardBatch {
     batch_reading(decode, rows, tokens, row_pages, None)
 }
 
@@ -53,8 +54,8 @@ fn batch_reading(
     rows: usize,
     tokens: usize,
     row_pages: usize,
-    history: Option<&nn::family::TokenHistory>,
-) -> nn::TokenBatch {
+    history: Option<&ops::family::TokenHistory>,
+) -> ops::ForwardBatch {
     // Every step is lent the token after each token, which a context whose positions depend on
     // the input after them embeds, and each token's row of the draft distributions.
     record(&[], || {
@@ -75,7 +76,7 @@ fn batch_reading(
             PAGE_TOKENS,
             PAGE_TOKENS * row_pages as u32,
         );
-        Ok(nn::TokenBatch {
+        Ok::<_, weights::Error>(ops::ForwardBatch {
             following: Some(meta(tokens, DType::U32)),
             // Each token's row of the draft distributions; the meta profile's deployment keeps
             // none (`Acceptance::default`), so no table is lent.
@@ -92,9 +93,9 @@ fn batch_reading(
 /// declaration, and `forward` computes the step.
 fn step(
     model: &crate::package::PackageModel,
-    batch: &nn::TokenBatch,
+    batch: &ops::ForwardBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&View>) -> nn::Result<()>,
+    forward: impl FnOnce(&ops::ForwardBatch, &Tensor, &[Blocks], Option<&View>) -> weights::Result<()>,
 ) -> Vec<Launch> {
     recorded_step(model, batch, axes, forward).launches
 }
@@ -103,9 +104,9 @@ fn step(
 /// states.
 fn recorded_step(
     model: &crate::package::PackageModel,
-    batch: &nn::TokenBatch,
+    batch: &ops::ForwardBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&View>) -> nn::Result<()>,
+    forward: impl FnOnce(&ops::ForwardBatch, &Tensor, &[Blocks], Option<&View>) -> weights::Result<()>,
 ) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
@@ -129,13 +130,13 @@ fn recorded_step(
             (rows as u32, row_pages.max(1) as u32),
             step,
         )
-        .map_err(|error| nn::Error::Unsupported(error.to_string()))?;
+        .map_err(|error| weights::Error::Unsupported(error.to_string()))?;
         let rows_of = meta(rows, DType::U32);
         let mut blocks = Vec::new();
         for (class, appended) in arena.layout().appended() {
             let mut lent = arena
                 .blocks(class)
-                .map_err(|error| nn::Error::Unsupported(error.to_string()))?
+                .map_err(|error| weights::Error::Unsupported(error.to_string()))?
                 .gathered(&rows_of)?;
             lent.slots = Some(meta((appended.layers as usize, tokens), DType::U32));
             blocks.push(lent);
@@ -181,16 +182,16 @@ type Model = Arc<crate::package::PackageModel>;
 /// meta store at the mesh the base derives from `split`, as a rank loads it: the model the
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
 /// built-in package.
-fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> nn::Result<Model> {
+fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> weights::Result<Model> {
     loaded_from(release.checkpoint(), root, split)
 }
 
 /// [`loaded`] over `checkpoint`, opened from wherever it lies.
 fn loaded_from(
-    checkpoint: nn::Checkpoint,
+    checkpoint: weights::Checkpoint,
     root: Option<&str>,
     split: &TextSplit,
-) -> nn::Result<Model> {
+) -> weights::Result<Model> {
     loaded_accepting(
         checkpoint,
         root,
@@ -202,11 +203,11 @@ fn loaded_from(
 /// [`loaded_from`] for a deployment whose verifications accept the drafts as `acceptance` states
 /// (`speculative_config.draft_sample_method`, `rejection_sample_method`).
 fn loaded_accepting(
-    checkpoint: nn::Checkpoint,
+    checkpoint: weights::Checkpoint,
     root: Option<&str>,
     split: &TextSplit,
     acceptance: &hlse::progress::Acceptance,
-) -> nn::Result<Model> {
+) -> weights::Result<Model> {
     let checkpoint = Arc::new(checkpoint);
     let store = MetaWeights::new();
 
@@ -235,7 +236,7 @@ fn loaded_accepting(
             // An expert group of one-rank schedulers is an expert union.
             super::mesh(split, split.experts.size() > 1 && !split.tensor_experts),
             (&std::collections::BTreeMap::new(), &[]),
-            &nn::family::ExpertOrder::new(),
+            &ops::family::ExpertOrder::new(),
         ),
         &loader,
         &[],
@@ -308,7 +309,7 @@ fn assert_steps_profile(
         let batch = match drafts {
             0 => batch,
             _ => record(&[], || {
-                Ok(nn::TokenBatch {
+                Ok::<_, weights::Error>(ops::ForwardBatch {
                     draws: Some(meta((2 + drafts, tokens), DType::F32)),
                     ..batch.clone()
                 })
@@ -412,11 +413,11 @@ const SEQUENCE_SPLITS: [&str; 4] = [
 
 /// The rows of an expert group's exchange over `ranks` ranks for a model in `dtype` routing
 /// `routed` (its experts, `top` of them a token, each token's row `hidden` wide), as execution
-/// lends them to a bucket of `tokens` tokens (`runner::step::experts::Regions::exchange`): each
+/// lends them to a bucket of `tokens` tokens (`runner::step::plan::Regions::exchange`): each
 /// rank may send every token.
 fn exchange(
     ranks: u32,
-    (dtype, routed): (DType, nn::family::ExpertShape),
+    (dtype, routed): (DType, ops::family::ExpertShape),
     tokens: usize,
 ) -> ExpertExchange {
     let (top, hidden) = (routed.top as usize, routed.hidden as usize);
@@ -478,9 +479,9 @@ fn expert_rank(ranks: u32, rank: u32) -> TextSplit {
 /// every member's rows: its share of a batch's rows, its share of the heads of every row.
 fn sequence_gather_rank(ranks: u32, rank: u32) -> TextSplit {
     TextSplit {
-        sequence: nn::family::SequenceSplit {
+        sequence: ops::family::SequenceSplit {
             split: Split::new(ranks, rank).expect("a member of the split"),
-            projection: nn::family::Projection::Gather,
+            projection: ops::family::Projection::Gather,
         },
         ..TextSplit::WHOLE
     }
@@ -489,9 +490,9 @@ fn sequence_gather_rank(ranks: u32, rank: u32) -> TextSplit {
 /// [`sequence_gather_rank`] for an attention that exchanges its members' projections.
 fn sequence_exchange_rank(ranks: u32, rank: u32) -> TextSplit {
     TextSplit {
-        sequence: nn::family::SequenceSplit {
+        sequence: ops::family::SequenceSplit {
             split: Split::new(ranks, rank).expect("a member of the split"),
-            projection: nn::family::Projection::Exchange,
+            projection: ops::family::Projection::Exchange,
         },
         ..TextSplit::WHOLE
     }
@@ -831,7 +832,7 @@ fn the_qwen36_package_prefills_image_rows() {
     let (rows, tokens) = (2_usize, 512_usize);
     let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
     let hidden = package.hidden() as usize;
-    let images = |batch: nn::TokenBatch| nn::TokenBatch {
+    let images = |batch: ops::ForwardBatch| ops::ForwardBatch {
         content: Some(ContentBatch {
             fields: vec![
                 (
@@ -889,13 +890,13 @@ fn the_qwen36_mtp_package_drafts() {
 /// `[package.metadata.hlse] model_dir`, as a transformers checkpoint, with the drafter it
 /// states as a checkpoint of its own (`speculative_config.model_dir`) composed as its `drafter`
 /// component, as a rank opens them.
-fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
+fn deployment_checkpoint(root: &str) -> weights::Checkpoint {
     deployment_checkpoint_with(root, None)
 }
 
 /// [`deployment_checkpoint`] with the drafter at `drafter` composed in place of the one the
 /// manifest states, when one is given.
-fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> nn::Checkpoint {
+fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> weights::Checkpoint {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/deployments")
         .join(root)
@@ -1071,7 +1072,7 @@ fn ergo_drafting(
     split: &TextSplit,
     drafts: u32,
     acceptance: &hlse::progress::Acceptance,
-) -> nn::Result<Model> {
+) -> weights::Result<Model> {
     let split = TextSplit {
         drafter: drafts > 0,
         draft_tokens: drafts,
@@ -1099,7 +1100,7 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
     let vocabulary = model.vocabulary() as usize;
     let batch = batch(true, rows, tokens, row_pages);
     let lent = record(&[], || {
-        Ok(nn::TokenBatch {
+        Ok::<_, weights::Error>(ops::ForwardBatch {
             // Every position a verification checks chooses its next token: a logits row a
             // token. Each token's parent among its row's, which the acceptance walks.
             logits_rows: meta(tokens, DType::U32),

@@ -103,8 +103,8 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
     use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+    use weights::{Checkpoint, CheckpointLoader, RetainedWeights, Shape, WeightKey};
 
     #[derive(Default)]
     struct RecordingStore {
@@ -113,11 +113,11 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
     }
 
     impl RetainedWeights for RecordingStore {
-        fn retained(&self, _key: &WeightKey, _shape: &Shape) -> nn::Result<Option<Tensor>> {
+        fn retained(&self, _key: &WeightKey, _shape: &Shape) -> weights::Result<Option<Tensor>> {
             Ok(None)
         }
 
-        fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+        fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> weights::Result<Tensor> {
             self.published.lock().unwrap().push((
                 key.tensors.join(","),
                 key.dtype,
@@ -149,7 +149,7 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
             Ok(tensor)
         }
 
-        fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+        fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
             self.writable.lock().unwrap().push(key.tensors.join(","));
             Ok(Tensor::zeros(shape.clone(), key.dtype, &Device::Cpu)?)
         }
@@ -176,7 +176,7 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
 
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let store = Arc::new(RecordingStore::default());
-    let loader = WeightLoader::new(&checkpoint, store.as_ref(), None);
+    let loader = CheckpointLoader::new(&checkpoint, store.as_ref(), None);
     let mut host = TensorHost::new(Files::at(dir.path().to_path_buf()));
     let mut handles = Handles::new();
 
@@ -238,19 +238,19 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
     use std::sync::Mutex;
 
     use hlse::checkpoint::DRAFTER;
-    use nn::{FileIdentity, RetainedWeights, Shape, WeightKey, WeightLoader};
     use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+    use weights::{CheckpointLoader, FileIdentity, RetainedWeights, Shape, WeightKey};
 
     /// The files each published weight was keyed by, by its tensors.
     #[derive(Default)]
     struct KeyedStore(Mutex<BTreeMap<String, Vec<FileIdentity>>>);
 
     impl RetainedWeights for KeyedStore {
-        fn retained(&self, _key: &WeightKey, _shape: &Shape) -> nn::Result<Option<Tensor>> {
+        fn retained(&self, _key: &WeightKey, _shape: &Shape) -> weights::Result<Option<Tensor>> {
             Ok(None)
         }
 
-        fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+        fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> weights::Result<Tensor> {
             self.0
                 .lock()
                 .unwrap()
@@ -265,7 +265,7 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
             Ok(Tensor::from_vec(values, shape.clone(), &Device::Cpu)?)
         }
 
-        fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+        fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
             Ok(Tensor::zeros(shape.clone(), key.dtype, &Device::Cpu)?)
         }
     }
@@ -302,7 +302,7 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
         crate::package::open_checkpoint(target.path(), None, Some(drafter.path())).unwrap();
 
     let store = KeyedStore::default();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
     let mut host = TensorHost::new(Files::of(&checkpoint));
     let mut handles = Handles::new();
     // SAFETY: `loader` outlives all calls before `end_lending`.
@@ -530,7 +530,7 @@ fn a_copy_into_a_declared_tensor_writes_storage_of_its_own_of_the_declared_shape
 fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
     let rows = 2;
-    let batch = nn::TokenBatch {
+    let batch = ops::ForwardBatch {
         token_ids: None,
         token_history: None,
         positions: meta(&[rows], DType::I32),
@@ -634,9 +634,9 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
 
     use builder::Build;
     use hlse::abi::Argument;
-    use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
     use ops::compute::Sources;
     use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+    use weights::{Checkpoint, CheckpointLoader, RetainedWeights, Shape, WeightKey};
 
     #[derive(Default)]
     struct CacheStore {
@@ -647,11 +647,16 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     }
 
     impl RetainedWeights for CacheStore {
-        fn retained(&self, key: &WeightKey, _shape: &Shape) -> nn::Result<Option<Tensor>> {
+        fn retained(&self, key: &WeightKey, _shape: &Shape) -> weights::Result<Option<Tensor>> {
             Ok(self.retained.lock().unwrap().get(&key.to_string()).cloned())
         }
 
-        fn publish(&self, key: &WeightKey, shape: &Shape, _bytes: &[u8]) -> nn::Result<Tensor> {
+        fn publish(
+            &self,
+            key: &WeightKey,
+            shape: &Shape,
+            _bytes: &[u8],
+        ) -> weights::Result<Tensor> {
             let tensor = ops::meta_tensor(shape.clone(), key.dtype)?;
             self.retained
                 .lock()
@@ -660,7 +665,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
             Ok(tensor)
         }
 
-        fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+        fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
             self.writable_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
         }
@@ -668,8 +673,8 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         fn derive(
             &self,
             outputs: &[(&WeightKey, &Shape)],
-            write: &mut dyn FnMut(&[Tensor]) -> nn::Result<()>,
-        ) -> nn::Result<Vec<Tensor>> {
+            write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
+        ) -> weights::Result<Vec<Tensor>> {
             let cache = self.retained.lock().unwrap();
             let mut hits = Vec::with_capacity(outputs.len());
             let mut all_hit = true;
@@ -730,7 +735,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         ctx.record_launches();
         let _guard = ctx.enter();
 
-        let loader = WeightLoader::new(&checkpoint, store, None);
+        let loader = CheckpointLoader::new(&checkpoint, store, None);
         let (mut objects, host) =
             super::tensor_objects(TensorHost::new(Files::at(dir.path().to_path_buf())));
         let instance = objects.instantiate().unwrap();

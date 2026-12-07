@@ -23,7 +23,7 @@ use registry::{Closed, Record};
 
 use super::Scheduler;
 use super::entry::Entry;
-use crate::batch::{Batch, BatchOutput, CallStatus};
+use crate::batch::{BatchOutput, CallStatus, ScheduleOutput};
 
 /// The function of the step's decision.
 const PICK: &str = "Schedule::pick";
@@ -77,7 +77,7 @@ impl Scheduler {
 
     /// Closes the span of `batch`'s execution, which `output` ended now: from its submission, its
     /// output's roundtrip before now, to now, with the batch's work.
-    pub(super) fn close_run(&self, batch: &Batch, output: &BatchOutput) {
+    pub(super) fn close_run(&self, batch: &ScheduleOutput, output: &BatchOutput) {
         if !crate::probes::attached(RUN) {
             return;
         }

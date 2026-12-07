@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 /// names for block `p` of row `r`: the page's index in the arena at the class's alignment. A
 /// field of every page is one view of the arena ([`Blocks::field`]), so a kernel reads layer
 /// `l`'s entries through that view and the layer's table, and writes the step's positions
-/// through the layer's slot column (`nn::TokenBatch::slot_mapping`). The views are over the
+/// through the layer's slot column (`ops::ForwardBatch::slot_mapping`). The views are over the
 /// arena's memory, at the same addresses for as long as the arena lives; the tables are the only
 /// part a step changes.
 #[derive(Clone)]
@@ -103,7 +103,7 @@ impl Blocks {
     /// # Errors
     ///
     /// Rows the tables do not hold.
-    pub fn gathered(&self, rows: &Tensor) -> nn::Result<Self> {
+    pub fn gathered(&self, rows: &Tensor) -> ops::Result<Self> {
         Ok(Self {
             tables: self.tables.index_select(rows, 1)?,
             writable: self.writable.index_select(rows, 0)?,
@@ -123,7 +123,7 @@ impl Blocks {
         &self,
         rows: std::ops::Range<usize>,
         tokens: std::ops::Range<usize>,
-    ) -> nn::Result<Self> {
+    ) -> ops::Result<Self> {
         Ok(Self {
             tables: self.tables.narrow(1, rows.start, rows.len())?,
             writable: self.writable.narrow(0, rows.start, rows.len())?,
@@ -151,13 +151,16 @@ impl Blocks {
     /// # Errors
     ///
     /// A layer the context does not keep.
-    pub fn table(&self, layer: usize) -> nn::Result<Tensor> {
+    pub fn table(&self, layer: usize) -> ops::Result<Tensor> {
         if layer >= self.layers() {
-            return Err(nn::Error::Unsupported(format!(
-                "the appended context {} keeps {} layers, not layer {layer}",
-                self.layout.name,
-                self.layers()
-            )));
+            return Err(ops::Error::Unsupported {
+                operation: "blocks::table",
+                reason: format!(
+                    "the appended context {} keeps {} layers, not layer {layer}",
+                    self.layout.name,
+                    self.layers()
+                ),
+            });
         }
         Ok(self.tables.get(layer)?)
     }

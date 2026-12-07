@@ -39,7 +39,7 @@
 //!   slot holds writable;
 //! - a token row reads every earlier position of a class whose whole history it attends
 //!   ([`FakeExecutor::with_history`]) only through entries its slot holds, as a rank reads a
-//!   row's keys through its slot's table (`engine::runner::step::wiring`'s `history`): a missing
+//!   row's keys through its slot's table (`engine::runner::step::plan`'s `history`): a missing
 //!   entry there reads pages that hold another block's values.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -47,7 +47,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossbeam_channel::Sender;
 use engine::Error;
-use engine::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, TimingCounters};
+use engine::batch::{
+    BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, ScheduleOutput, TimingCounters,
+};
 use engine::executor::Executor;
 use engine::scheduler::Message;
 use proto::request::RequestId;
@@ -64,7 +66,7 @@ pub fn numerics() -> engine::batch::Numerics {
 
 /// A case's own response to a batch, in place of the fake's rule. It runs under the fake's lock
 /// and must not call the fake.
-pub type OutputFn = Arc<dyn Fn(&Batch) -> Result<BatchOutput, Error> + Send + Sync>;
+pub type OutputFn = Arc<dyn Fn(&ScheduleOutput) -> Result<BatchOutput, Error> + Send + Sync>;
 
 /// The key of an entry of a group's tables: the slot it is kept under, its class and its
 /// position in the owner's table of that class.
@@ -147,7 +149,7 @@ struct State {
     failing: HashMap<RequestId, (ErrorCode, Option<String>)>,
     holding: bool,
     fail_copies: bool,
-    held: VecDeque<(u64, Batch)>,
+    held: VecDeque<(u64, ScheduleOutput)>,
     /// Whether stamped `Detach`es are kept rather than returned at once, as workers that stamp
     /// them on their own threads return them some time later.
     holding_detaches: bool,
@@ -157,7 +159,7 @@ struct State {
     /// when a batch's device retirement lags behind its `Message::Output` or stamp.
     held_completed: Option<BTreeMap<GroupId, u64>>,
 
-    submitted: Vec<Batch>,
+    submitted: Vec<ScheduleOutput>,
     mapped: Vec<(GroupId, u32, runtime::RequestId, Request, Completion)>,
     stamps: Vec<(GroupId, Request)>,
     /// The calls of `stamp`: each a round trip through a group's workers.
@@ -325,7 +327,7 @@ impl FakeExecutor {
     /// launched them. Returns how many.
     pub fn fail_held(&self, message: &str) -> usize {
         let mut state = self.lock();
-        let held: Vec<(u64, Batch)> = state.held.drain(..).collect();
+        let held: Vec<(u64, ScheduleOutput)> = state.held.drain(..).collect();
         let count = held.len();
         for (sequence, batch) in held {
             state.end(sequence, batch, Err(Error::Executor(message.to_owned())));
@@ -334,7 +336,7 @@ impl FakeExecutor {
     }
 
     /// Every batch submitted, in submission order.
-    pub fn submitted(&self) -> Vec<Batch> {
+    pub fn submitted(&self) -> Vec<ScheduleOutput> {
         self.lock().submitted.clone()
     }
 
@@ -473,7 +475,7 @@ impl State {
     }
 
     /// The output of `batch`: the case's own, or the fake's rule with its knobs.
-    fn execute(&mut self, batch: &Batch) -> Result<BatchOutput, Error> {
+    fn execute(&mut self, batch: &ScheduleOutput) -> Result<BatchOutput, Error> {
         if let Some(output) = &self.output {
             return output(batch);
         }
@@ -516,7 +518,7 @@ impl State {
     /// Ends the batch numbered `sequence` with `result`: `completed` passes it once every
     /// earlier batch has ended, the copies it ran return their stamped `Finish` (failed with a
     /// failed batch), then its output.
-    fn end(&mut self, sequence: u64, batch: Batch, result: Result<BatchOutput, Error>) {
+    fn end(&mut self, sequence: u64, batch: ScheduleOutput, result: Result<BatchOutput, Error>) {
         let group = batch.group;
         let ok = !self.fail_copies && result.is_ok();
         let mut finished = Vec::new();
@@ -560,7 +562,7 @@ impl State {
     /// a kept checkpoint in a block its slot does not hold writable, or restoring a checkpoint
     /// its slot holds no entry for, which a rank refuses before it launches the batch
     /// (`engine::runner::causal_lm::wiring::state_copies`, `columns::fill_state`).
-    fn unwritable(&self, batch: &Batch) -> Vec<String> {
+    fn unwritable(&self, batch: &ScheduleOutput) -> Vec<String> {
         let Some(tables) = self.groups.get(&batch.group) else {
             return Vec::new();
         };
@@ -628,7 +630,7 @@ impl State {
     /// full-history class lie in a block its slot holds no entry for. A rank reads those keys
     /// through the slot's table at launch, so the entries must be there when the batch is
     /// submitted.
-    fn unheld(&self, batch: &Batch) -> Vec<String> {
+    fn unheld(&self, batch: &ScheduleOutput) -> Vec<String> {
         let Some(tables) = self.groups.get(&batch.group) else {
             return Vec::new();
         };
@@ -806,7 +808,7 @@ impl State {
 }
 
 impl Executor for FakeExecutor {
-    fn submit(&self, batch: Batch) {
+    fn submit(&self, batch: ScheduleOutput) {
         let mut state = self.lock();
         let breaches = state.unwritable(&batch);
         state.violations.extend(breaches);
@@ -1169,7 +1171,7 @@ fn item_of(given: &Request, asked: &Request) -> bool {
 /// its `calls`) copies the request's artifact into a sealed memory file (`proto::MappedMedia`), as
 /// the rank that ran it holds the container it muxed. A case's own [`OutputFn`] starts from this
 /// to change some calls and keep the rest.
-pub fn output_of(batch: &Batch, end: Option<EndOfText>) -> BatchOutput {
+pub fn output_of(batch: &ScheduleOutput, end: Option<EndOfText>) -> BatchOutput {
     let token = matches!(batch.function.as_ref(), "prefill" | "decode" | "verify");
     let calls = (0..batch.requests.len()).map(|index| {
         if token {
@@ -1186,7 +1188,7 @@ pub fn output_of(batch: &Batch, end: Option<EndOfText>) -> BatchOutput {
 }
 
 /// Call `index` of a token batch.
-fn sampled(batch: &Batch, index: usize, end: Option<EndOfText>) -> CallOutput {
+fn sampled(batch: &ScheduleOutput, index: usize, end: Option<EndOfText>) -> CallOutput {
     let columns = &batch.columns;
     let rows = &columns.rows;
     let row = sampling_row(batch, index);
@@ -1221,7 +1223,7 @@ fn sampled(batch: &Batch, index: usize, end: Option<EndOfText>) -> CallOutput {
 }
 
 /// Call `index` of a media batch, from its row.
-fn media(batch: &Batch, index: usize) -> CallOutput {
+fn media(batch: &ScheduleOutput, index: usize) -> CallOutput {
     let mut output = completed(Vec::new(), 0);
     let Some(row) = batch.media.get(index) else {
         return output;
@@ -1273,7 +1275,7 @@ fn failed(code: ErrorCode, message: Option<String>) -> CallOutput {
 
 /// The row of call `index` that samples: the last of the rows the call owns, or row `index`
 /// when the columns state no rows for it.
-fn sampling_row(batch: &Batch, index: usize) -> usize {
+fn sampling_row(batch: &ScheduleOutput, index: usize) -> usize {
     let call = batch.columns.rows.calls.get(index);
     let last = call.and_then(|call| call.rows.end.checked_sub(1));
     last.map_or(index, |row| row as usize)
@@ -1360,7 +1362,11 @@ mod tests {
 
     /// A token batch of one call per `(request, slot, cache positions, draw position)`: one row
     /// each, sampling on the request's own stream at the draw position.
-    fn batch(id: u64, function: &'static str, calls: &[(u64, u32, Vec<i32>, u64)]) -> Batch {
+    fn batch(
+        id: u64,
+        function: &'static str,
+        calls: &[(u64, u32, Vec<i32>, u64)],
+    ) -> ScheduleOutput {
         let mut rows = Rows {
             query_offsets: vec![0],
             ..Rows::default()
@@ -1385,7 +1391,7 @@ mod tests {
             });
         }
         let tokens = rows.cache_positions.len() as u32;
-        Batch {
+        ScheduleOutput {
             id: BatchId(id),
             group: A,
             function: Cow::Borrowed(function),
@@ -1410,7 +1416,7 @@ mod tests {
         }
     }
 
-    fn output(messages: &Receiver<Message>) -> (Batch, Result<BatchOutput, Error>) {
+    fn output(messages: &Receiver<Message>) -> (ScheduleOutput, Result<BatchOutput, Error>) {
         match messages.try_recv() {
             Ok(Message::Output(batch, output)) => (batch, output),
             other => panic!("expected an output, got {other:?}"),
@@ -1780,7 +1786,7 @@ mod tests {
         let drawn = |position| draw_token(DrawAddress { key: 1, position });
         assert_eq!(tokens, vec![drawn(10), drawn(11), EOS]);
 
-        let empty = Arc::new(|_: &Batch| Ok(BatchOutput::default()));
+        let empty = Arc::new(|_: &ScheduleOutput| Ok(BatchOutput::default()));
         let fake = fake.with_output(empty);
         fake.submit(batch(13, "decode", &[(1, 1, Vec::new(), 13)]));
         assert_eq!(output(&messages).1.unwrap(), BatchOutput::default());

@@ -16,7 +16,7 @@
 //!
 //! A model that declares a context keyed by content takes images: the context is its encoder's
 //! output, which the base computes into the rank's content staging for the prefill that writes
-//! the image's block, and which lives for that prefill (`crate::runner::step::content`). The
+//! the image's block, and which lives for that prefill (`crate::runner::step::stage`). The
 //! model's processor sized the image's block from its probed dimensions; the rank decodes the
 //! client's container into a frame and the model's function `encode` resizes, normalizes and
 //! patches it on the device and computes the rows ([`PackageModel::encode_content`]). A prefill
@@ -39,14 +39,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::model::Outputs;
 use hlse::request::Request;
-use nn::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
-use nn::{ExpertExchange, TokenBatch, WeightLoader};
+use ops::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
+use ops::{ExpertExchange, ForwardBatch};
 use proto::checkpoint::RootFile;
 use registry::{
     Access, Argument, Budget, Handles, Koid, Module, ObjectEntry, Objects, Registry, koid,
 };
 use service::lock;
 use tensor::{DType, Tensor};
+use weights::CheckpointLoader;
 
 use crate::memory::context::{self, ContextLayout, StateField};
 use crate::memory::pool::Blocks;
@@ -188,9 +189,9 @@ impl Next {
     pub(crate) fn open(
         builtins: &Module,
         module: Option<&Module>,
-        checkpoint: Arc<nn::Checkpoint>,
+        checkpoint: Arc<weights::Checkpoint>,
         drafts: u32,
-    ) -> nn::Result<Option<Self>> {
+    ) -> weights::Result<Option<Self>> {
         let architecture = architecture(checkpoint.root())?;
         if !serves_architecture(builtins, module, &architecture)? {
             return Ok(None);
@@ -230,7 +231,10 @@ impl Next {
 
     /// What the request `waiting` states computes next: the function and the tokens that wait
     /// for it; `None` when the model ends the request.
-    pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<hlse::model::Forward>> {
+    pub(crate) fn next(
+        &mut self,
+        waiting: Waiting,
+    ) -> weights::Result<Option<hlse::model::Forward>> {
         lock(&self.host).begin_next(waiting);
         let raw = self
             .registry
@@ -256,10 +260,10 @@ pub(crate) use crate::modules::module;
 ///
 /// A declaration the checkpoint states that no operator serves, or one its shards contradict.
 pub(crate) fn loader<'a>(
-    checkpoint: &'a nn::Checkpoint,
-    weights: &'a dyn nn::RetainedWeights,
-) -> nn::Result<WeightLoader<'a>> {
-    Ok(WeightLoader::new(checkpoint, weights, None))
+    checkpoint: &'a weights::Checkpoint,
+    weights: &'a dyn weights::RetainedWeights,
+) -> weights::Result<CheckpointLoader<'a>> {
+    Ok(CheckpointLoader::new(checkpoint, weights, None))
 }
 
 /// Maximum number of open checkpoints kept in [`checkpoint_cache`] to bound open file descriptors.
@@ -270,8 +274,8 @@ struct CheckpointCacheKey {
     root: PathBuf,
     base: Option<PathBuf>,
     drafter: Option<PathBuf>,
-    root_files: [Option<nn::FileIdentity>; 4],
-    drafter_files: [Option<nn::FileIdentity>; 4],
+    root_files: [Option<weights::FileIdentity>; 4],
+    drafter_files: [Option<weights::FileIdentity>; 4],
 }
 
 impl CheckpointCacheKey {
@@ -280,10 +284,10 @@ impl CheckpointCacheKey {
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let root_identities = |dir: &Path| {
             [
-                nn::FileIdentity::of(&dir.join("config.json")).ok(),
-                nn::FileIdentity::of(&dir.join("modular_model_index.json")).ok(),
-                nn::FileIdentity::of(&dir.join("model.safetensors.index.json")).ok(),
-                nn::FileIdentity::of(&dir.join("model.safetensors")).ok(),
+                weights::FileIdentity::of(&dir.join("config.json")).ok(),
+                weights::FileIdentity::of(&dir.join("modular_model_index.json")).ok(),
+                weights::FileIdentity::of(&dir.join("model.safetensors.index.json")).ok(),
+                weights::FileIdentity::of(&dir.join("model.safetensors")).ok(),
             ]
         };
         let root_path = canonical(root);
@@ -303,8 +307,8 @@ impl CheckpointCacheKey {
     }
 }
 
-fn checkpoint_cache() -> &'static StageCache<CheckpointCacheKey, nn::Checkpoint> {
-    static CACHE: OnceLock<StageCache<CheckpointCacheKey, nn::Checkpoint>> = OnceLock::new();
+fn checkpoint_cache() -> &'static StageCache<CheckpointCacheKey, weights::Checkpoint> {
+    static CACHE: OnceLock<StageCache<CheckpointCacheKey, weights::Checkpoint>> = OnceLock::new();
     CACHE.get_or_init(StageCache::new)
 }
 
@@ -312,17 +316,17 @@ fn open_checkpoint_uncached(
     root: &Path,
     base: Option<&Path>,
     drafter: Option<&Path>,
-) -> nn::Result<nn::Checkpoint> {
+) -> weights::Result<weights::Checkpoint> {
     let checkpoint = match RootFile::of(root).map_err(unstated)? {
-        RootFile::Config => nn::Checkpoint::open(root)?,
+        RootFile::Config => weights::Checkpoint::open(root)?,
         RootFile::ModularIndex => {
-            let source = nn::Source::Local(root.to_path_buf());
-            let base = base.map(|base| nn::Source::Local(base.to_path_buf()));
-            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?
+            let source = weights::Source::Local(root.to_path_buf());
+            let base = base.map(|base| weights::Source::Local(base.to_path_buf()));
+            weights::PipelineIndex::read(&source, RootFile::ModularIndex)?
                 .open(&source, base.as_ref())?
         }
     };
-    let drafter = drafter.map(nn::Checkpoint::open).transpose()?;
+    let drafter = drafter.map(weights::Checkpoint::open).transpose()?;
 
     compose_drafter(checkpoint, drafter)
 }
@@ -334,21 +338,24 @@ fn open_checkpoint_uncached(
 /// # Errors
 ///
 /// A drafter that does not compose.
-pub(crate) fn config_checkpoint(root: &Path, drafter: Option<&Path>) -> nn::Result<nn::Checkpoint> {
+pub(crate) fn config_checkpoint(
+    root: &Path,
+    drafter: Option<&Path>,
+) -> weights::Result<weights::Checkpoint> {
     compose_drafter(
-        nn::Checkpoint::config_only(root),
-        drafter.map(nn::Checkpoint::config_only),
+        weights::Checkpoint::config_only(root),
+        drafter.map(weights::Checkpoint::config_only),
     )
 }
 
 /// `checkpoint` with `drafter`, a drafter released as a checkpoint of its own, composed as its
 /// component [`hlse::checkpoint::DRAFTER`]: the model reads the drafter's tensors under the
 /// component's name and its files below it, each from the drafter's own shards and directory,
-/// so its weights are kept under its own files (`nn::WeightKey`).
+/// so its weights are kept under its own files (`weights::WeightKey`).
 fn compose_drafter(
-    checkpoint: nn::Checkpoint,
-    drafter: Option<nn::Checkpoint>,
-) -> nn::Result<nn::Checkpoint> {
+    checkpoint: weights::Checkpoint,
+    drafter: Option<weights::Checkpoint>,
+) -> weights::Result<weights::Checkpoint> {
     match drafter {
         Some(drafter) => checkpoint.with_component(hlse::checkpoint::DRAFTER, drafter),
         None => Ok(checkpoint),
@@ -359,7 +366,7 @@ fn compose_drafter(
 /// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
 /// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
 /// `modular_model_index.json` declares, each of its components from its own directory with its
-/// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
+/// own shards (`weights::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
 /// release an export continues (`proto::config::ModelConfig::base`), for a component the export
 /// omits. A pipeline holds no shard set at its root. A drafter released as a checkpoint of its
 /// own (`drafter`, `speculative_config.model_dir`) is composed as its `drafter` component
@@ -377,16 +384,16 @@ pub(crate) fn open_checkpoint(
     root: &Path,
     base: Option<&Path>,
     drafter: Option<&Path>,
-) -> nn::Result<nn::Checkpoint> {
+) -> weights::Result<weights::Checkpoint> {
     let cache = checkpoint_cache();
     let key = CheckpointCacheKey::of(root, base, drafter);
     if cache.len() >= MAX_CACHED_CHECKPOINTS {
         cache.clear_ready();
     }
-    let mut own_error: Option<nn::Error> = None;
-    let resolve = |cache: &StageCache<CheckpointCacheKey, nn::Checkpoint>,
+    let mut own_error: Option<weights::Error> = None;
+    let resolve = |cache: &StageCache<CheckpointCacheKey, weights::Checkpoint>,
                    key: CheckpointCacheKey,
-                   own_error: &mut Option<nn::Error>| {
+                   own_error: &mut Option<weights::Error>| {
         cache.resolve_one(key, || {
             match open_checkpoint_uncached(root, base, drafter) {
                 Ok(checkpoint) => Ok(checkpoint),
@@ -402,7 +409,7 @@ pub(crate) fn open_checkpoint(
     let cached = match resolve(cache, key.clone(), &mut own_error) {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
-            return Err(own_error.unwrap_or_else(|| nn::Error::Checkpoint {
+            return Err(own_error.unwrap_or_else(|| weights::Error::Checkpoint {
                 path: root.to_path_buf(),
                 problem: format!("{error:#}"),
             }));
@@ -419,13 +426,13 @@ pub(crate) fn open_checkpoint(
     let reopened = match resolve(cache, key, &mut own_error) {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
-            return Err(own_error.unwrap_or_else(|| nn::Error::Checkpoint {
+            return Err(own_error.unwrap_or_else(|| weights::Error::Checkpoint {
                 path: root.to_path_buf(),
                 problem: format!("{error:#}"),
             }));
         }
     };
-    reopened.fresh().ok_or_else(|| nn::Error::Checkpoint {
+    reopened.fresh().ok_or_else(|| weights::Error::Checkpoint {
         path: root.to_path_buf(),
         problem: "cached checkpoint cannot produce an unadapted view".to_owned(),
     })
@@ -440,22 +447,22 @@ pub(crate) fn open_checkpoint(
 ///
 /// A checkpoint that holds neither file, a file that cannot be read, or one that states no
 /// architecture.
-pub(crate) fn architecture(checkpoint: &Path) -> nn::Result<String> {
+pub(crate) fn architecture(checkpoint: &Path) -> weights::Result<String> {
     proto::checkpoint::architecture(checkpoint).map_err(unstated)
 }
 
 /// A checkpoint the shared rule classifies no format or architecture of, as the model library
 /// states a refusal of it.
-fn unstated(error: proto::checkpoint::Error) -> nn::Error {
+fn unstated(error: proto::checkpoint::Error) -> weights::Error {
     use proto::checkpoint::Error;
 
     match error {
-        Error::Io { path, source } => nn::Error::Io { path, source },
-        Error::Unstated { path } => nn::Error::Checkpoint {
+        Error::Io { path, source } => weights::Error::Io { path, source },
+        Error::Unstated { path } => weights::Error::Checkpoint {
             path,
             problem: "it holds neither config.json nor modular_model_index.json".to_owned(),
         },
-        Error::Malformed { path, problem } => nn::Error::Checkpoint { path, problem },
+        Error::Malformed { path, problem } => weights::Error::Checkpoint { path, problem },
     }
 }
 
@@ -467,7 +474,7 @@ fn serves_architecture(
     builtins: &Module,
     module: Option<&Module>,
     architecture: &str,
-) -> nn::Result<bool> {
+) -> weights::Result<bool> {
     if let Some(module) = module
         && registers(module, architecture)?
     {
@@ -478,7 +485,7 @@ fn serves_architecture(
 
 /// Whether `module`'s `main` registers a model for `architecture`; its registrations are read
 /// once a module and kept.
-fn registers(module: &Module, architecture: &str) -> nn::Result<bool> {
+fn registers(module: &Module, architecture: &str) -> weights::Result<bool> {
     Ok(module
         .registrations(Budget::MODEL)
         .map_err(refused)?
@@ -496,15 +503,15 @@ fn registers(module: &Module, architecture: &str) -> nn::Result<bool> {
 /// No model registered for the architecture, or a model whose declaration fails.
 pub(crate) fn blocks(
     (builtins, module): (&Module, Option<&Module>),
-    checkpoint: &nn::Checkpoint,
-) -> nn::Result<Vec<hlse::model::Block>> {
+    checkpoint: &weights::Checkpoint,
+) -> weights::Result<Vec<hlse::model::Block>> {
     let architecture = architecture(checkpoint.root())?;
     if !serves_architecture(builtins, module, &architecture)? {
         return Err(refused(format!(
             "no model is registered for {architecture}"
         )));
     }
-    let opened = Arc::new(nn::Checkpoint::config_only(checkpoint.root()));
+    let opened = Arc::new(weights::Checkpoint::config_only(checkpoint.root()));
     let (objects, _host) = ShapeHost::new(opened).into_objects();
     let mut registry =
         Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
@@ -524,16 +531,16 @@ pub(crate) fn blocks(
 pub(crate) fn serves(
     builtins: &Module,
     module: Option<&Module>,
-    _checkpoint: &nn::Checkpoint,
+    _checkpoint: &weights::Checkpoint,
     architecture: &str,
-) -> nn::Result<bool> {
+) -> weights::Result<bool> {
     serves_architecture(builtins, module, architecture)
 }
 
 /// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
 /// with the weights no block reads, and the order of its experts.
 pub(crate) type Placement<'a> = (
-    &'a Arc<nn::Checkpoint>,
+    &'a Arc<weights::Checkpoint>,
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
     &'a ExpertOrder,
@@ -579,11 +586,11 @@ pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
     (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
-    loader: &WeightLoader<'_>,
+    loader: &CheckpointLoader<'_>,
     bracketed: &[String],
     load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
-) -> nn::Result<Arc<crate::package::PackageModel>> {
+) -> weights::Result<Arc<crate::package::PackageModel>> {
     let placed_in_blocks = !blocks.is_empty();
     let ProbedShapes {
         width,
@@ -728,11 +735,11 @@ pub(crate) fn open_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
     (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
-    loader: &WeightLoader<'_>,
+    loader: &CheckpointLoader<'_>,
     bracketed: &[String],
     load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
-) -> nn::Result<Opened> {
+) -> weights::Result<Opened> {
     if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
             "no model is registered for {architecture}"
@@ -814,7 +821,7 @@ pub(crate) fn open_with_format(
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok::<_, nn::Error>((model, finalized, open_keys))
+            Ok::<_, weights::Error>((model, finalized, open_keys))
         })?;
     // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
@@ -839,7 +846,7 @@ pub(crate) fn open_with_format(
 /// (`TextSplit::tensor_experts`) and the expert group's otherwise; `union` states that the
 /// rank is a member of an expert union, whose routed layers exchange their routes.
 pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
-    let split = |split: nn::Split| Split {
+    let split = |split: ops::Split| Split {
         parts: split.size(),
         index: split.rank(),
     };
@@ -860,10 +867,10 @@ pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
 }
 
 /// The interface's statement of how a sequence split's members reach their heads.
-pub(crate) fn projection(projection: nn::family::Projection) -> hlse::mesh::Projection {
+pub(crate) fn projection(projection: ops::family::Projection) -> hlse::mesh::Projection {
     match projection {
-        nn::family::Projection::Gather => hlse::mesh::Projection::Gather,
-        nn::family::Projection::Exchange => hlse::mesh::Projection::Exchange,
+        ops::family::Projection::Gather => hlse::mesh::Projection::Gather,
+        ops::family::Projection::Exchange => hlse::mesh::Projection::Exchange,
     }
 }
 
@@ -970,7 +977,7 @@ pub struct PackageModel {
 /// layers read with the expert group's exchange of a model whose experts it exchanges, and the
 /// buffers of the overwritten contexts of a model that declares any.
 type Over<'a> = (
-    &'a TokenBatch,
+    &'a ForwardBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
     (&'a [Blocks], Option<&'a ExpertExchange>),
     Option<&'a View>,
@@ -1022,7 +1029,7 @@ impl PackageModel {
         function: &str,
         over: Over<'_>,
         sampling: Option<&Sampling>,
-    ) -> nn::Result<StepOutput> {
+    ) -> weights::Result<StepOutput> {
         self.guarded(|model, loaded| model.attempt(loaded, function, over, sampling))
     }
 
@@ -1032,8 +1039,8 @@ impl PackageModel {
     /// had launched yet.
     fn guarded<T>(
         &self,
-        mut attempt: impl FnMut(&Self, &mut LoadedState) -> nn::Result<T>,
-    ) -> nn::Result<T> {
+        mut attempt: impl FnMut(&Self, &mut LoadedState) -> weights::Result<T>,
+    ) -> weights::Result<T> {
         // The base's calls on the model's behalf during the call (a host object's copy, a
         // conversion) resolve in the model's modules.
         let _packages = ops::packages::enter(self.packages());
@@ -1058,7 +1065,11 @@ impl PackageModel {
 
     /// Encodes an opaque content input payload directly into the model's declared content context
     /// field views by invoking `Model::forward("encode")`.
-    pub fn encode_content(&self, payload: &Tensor, fields: &[(String, Tensor)]) -> nn::Result<()> {
+    pub fn encode_content(
+        &self,
+        payload: &Tensor,
+        fields: &[(String, Tensor)],
+    ) -> weights::Result<()> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let (contexts, requests) = lock(&loaded.host).prepare_encode_content(
@@ -1106,7 +1117,7 @@ impl PackageModel {
     pub fn workspace(
         &self,
         media: &Arc<hlse::request::Media>,
-    ) -> nn::Result<Vec<hlse::model::Workspace>> {
+    ) -> weights::Result<Vec<hlse::model::Workspace>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let record = host::Record {
@@ -1133,7 +1144,10 @@ impl PackageModel {
     /// # Errors
     ///
     /// The model's refusal, or a plan longer than `u32::MAX` calls.
-    pub fn plan(&self, media: &Arc<hlse::request::Media>) -> nn::Result<Vec<hlse::model::Forward>> {
+    pub fn plan(
+        &self,
+        media: &Arc<hlse::request::Media>,
+    ) -> weights::Result<Vec<hlse::model::Forward>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let mut plan = Vec::new();
@@ -1176,7 +1190,7 @@ impl PackageModel {
     /// # Errors
     ///
     /// The model's refusal or a failure of what it launched.
-    pub fn call_media(&self, call: &MediaCall) -> nn::Result<Vec<(String, u32, u32)>> {
+    pub fn call_media(&self, call: &MediaCall) -> weights::Result<Vec<(String, u32, u32)>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let record = host::Record {
@@ -1264,7 +1278,7 @@ impl PackageModel {
 
     /// Recovers after a deployment model trap by reloading a fresh instance of `self.module` over
     /// the cached device weights from `open` without rereading any checkpoint files.
-    fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
+    fn reload(&self, loaded: &mut LoadedState) -> weights::Result<()> {
         let (builtins, module) = (&self.builtins, self.module.as_ref());
         let (objects, host) = host::tensor_objects(lock(&loaded.host).reopened_from(
             self.files.clone(),
@@ -1307,7 +1321,7 @@ impl PackageModel {
     /// Creates an independent `PackageModel` owning a fresh Wasm instance opened over this
     /// model's already-cached device weights (zero checkpoint I/O), enabling parallel CUDA graph
     /// capture across threads on the same device without contending on a single Wasm store mutex.
-    pub fn clone_instance(&self) -> nn::Result<Arc<Self>> {
+    pub fn clone_instance(&self) -> weights::Result<Arc<Self>> {
         let ((objects, host), taken_down) = {
             let loaded = lock(&self.instance.0);
             let host = lock(&loaded.host);
@@ -1374,7 +1388,7 @@ impl PackageModel {
         function: &str,
         (batch, (ids, logits, parameters), (pages, exchange), state): Over<'_>,
         record: Option<&Sampling>,
-    ) -> nn::Result<StepOutput> {
+    ) -> weights::Result<StepOutput> {
         let model = loaded.model;
         let (inputs, contexts) = {
             let mut host = lock(&loaded.host);
@@ -1581,7 +1595,7 @@ impl PackageModel {
                         .as_ref()
                         .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
                         .transpose()?;
-                    Ok::<_, nn::Error>(Proposed {
+                    Ok::<_, weights::Error>(Proposed {
                         tokens: prop_tokens,
                         parents: prop_parents,
                         distributions,
@@ -1601,7 +1615,7 @@ impl PackageModel {
     }
 
     /// Computes logits from final normalized hidden rows via `Model::compute_logits`.
-    pub fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
+    pub fn compute_logits(&self, hidden: &Tensor) -> weights::Result<Tensor> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let lent = lock(&loaded.host).prepare_logits(
@@ -1631,11 +1645,11 @@ impl PackageModel {
     pub fn step(
         &self,
         function: &str,
-        batch: &TokenBatch,
+        batch: &ForwardBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
         (pages, state, exchange): (&[Blocks], Option<&View>, Option<&ExpertExchange>),
         sampling: Option<&Sampling>,
-    ) -> nn::Result<StepOutput> {
+    ) -> weights::Result<StepOutput> {
         self.call(
             function,
             (batch, inputs, (pages, exchange), state),
@@ -1725,7 +1739,7 @@ impl PackageModel {
     /// # Errors
     ///
     /// No package kernel answers `Q`, or the kernel's refusal.
-    pub fn query<Q: hlse::kernel::Query>(&self, arguments: &Q::Args) -> nn::Result<Q::Answer> {
+    pub fn query<Q: hlse::kernel::Query>(&self, arguments: &Q::Args) -> weights::Result<Q::Answer> {
         self.kernels.query::<Q>(arguments).map_err(refused)
     }
 }

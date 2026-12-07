@@ -1,10 +1,10 @@
-//! The conversion of a weight between layouts on its device: [`nn::arrange`] and
-//! [`nn::canonical`] of every matrix of a stack as one launch of the gather of runs
+//! The conversion of a weight between layouts on its device: [`weights::arrange`] and
+//! [`weights::canonical`] of every matrix of a stack as one launch of the gather of runs
 //! (`sequence/gather_runs` of `builtin-kernels`), which a derivation of a weight whose partition
 //! changes runs between the encoded copies of its sources and its own encoding
 //! ([`crate::memory::derive`]).
 //!
-//! A conversion is a gather of equal runs of bytes ([`nn::Runs`]): run `j` of every converted
+//! A conversion is a gather of equal runs of bytes ([`weights::Runs`]): run `j` of every converted
 //! matrix is a run of the same matrix of the input, or zeros where the layout pads. The host
 //! states the runs of one matrix once (a few hundred kilobytes for the widest expert matrices)
 //! and uploads them to the device; one launch then moves every matrix of the stack, each thread
@@ -81,7 +81,7 @@ impl Converter {
     }
 
     /// The device bytes the index of `runs` takes ([`Self::upload`]): a `u32` per run.
-    pub(crate) fn index_bytes(runs: &nn::Runs) -> u64 {
+    pub(crate) fn index_bytes(runs: &weights::Runs) -> u64 {
         (runs.index.len() as u64 * 4).max(4)
     }
 
@@ -94,7 +94,7 @@ impl Converter {
     /// When `index` is shorter than the runs' index or the copy fails.
     pub(crate) fn upload(
         &self,
-        runs: &nn::Runs,
+        runs: &weights::Runs,
         index: &Lease,
         stream: &Stream,
     ) -> Result<DeviceRuns> {
@@ -119,7 +119,7 @@ impl Converter {
         let max_run_end = runs
             .index
             .iter()
-            .filter(|&&slot| slot != nn::Runs::ZERO)
+            .filter(|&&slot| slot != weights::Runs::ZERO)
             .copied()
             .max()
             .map_or(0, |slot| (u64::from(slot) + 1) * runs.run as u64);
@@ -220,7 +220,7 @@ pub(crate) struct DeviceRuns {
     output: u64,
     /// One byte past the highest input run read by matrix 0 (`0` if every run is `ZERO`).
     max_run_end: u64,
-    /// Each output run's input run, `u32` each, [`nn::Runs::ZERO`] for zeros, in device storage
+    /// Each output run's input run, `u32` each, [`weights::Runs::ZERO`] for zeros, in device storage
     /// retained by this lease.
     index: Lease,
 }
@@ -231,7 +231,7 @@ mod tests {
 
     use super::*;
 
-    /// The gather of runs on a GPU gives the bytes [`nn::arrange`] and [`nn::canonical`] give on
+    /// The gather of runs on a GPU gives the bytes [`weights::arrange`] and [`weights::canonical`] give on
     /// the host, for every layout a weight is held in (padded to the products' tiles among them),
     /// each element width a weight is stored in and padded shapes, over a stack of matrices: a
     /// weight converted on its device is bit-exact with one a load arranges.
@@ -250,25 +250,29 @@ mod tests {
         let stream = Stream::new(device).unwrap();
 
         let rows = [
-            nn::Rows::Stored,
-            nn::Rows::Shuffled { gated: false },
-            nn::Rows::Shuffled { gated: true },
+            weights::Rows::Stored,
+            weights::Rows::Shuffled { gated: false },
+            weights::Rows::Shuffled { gated: true },
         ];
         let tiles = [
-            nn::Tiles::RowMajor,
-            nn::Tiles::BlockMajorK,
-            nn::Tiles::Swizzled,
+            weights::Tiles::RowMajor,
+            weights::Tiles::BlockMajorK,
+            weights::Tiles::Swizzled,
         ];
         let matrices = 3;
         // Each layout unpadded and padded to the products' tiles, as tensor-split expert stacks
         // are held.
         for layout in rows
             .iter()
-            .flat_map(|rows| tiles.iter().map(|tiles| nn::Layout::new(*rows, *tiles)))
+            .flat_map(|rows| {
+                tiles
+                    .iter()
+                    .map(|tiles| weights::Layout::new(*rows, *tiles))
+            })
             .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
         {
             for &(r, c) in &[(32, 64), (160, 6), (128, 192), (96, 384), (256, 2048)] {
-                if nn::check_arrange("", &[r, c], layout).is_err() {
+                if weights::check_arrange("", &[r, c], layout).is_err() {
                     continue;
                 }
                 for element in [1, 2, 4] {
@@ -276,12 +280,12 @@ mod tests {
                     let plain: Vec<u8> = (0..matrices * r * c * element)
                         .map(|byte| (byte * 7 % 251) as u8)
                         .collect();
-                    let held = nn::arrange(&plain, &shape, element, layout).unwrap();
+                    let held = weights::arrange(&plain, &shape, element, layout).unwrap();
 
                     let arranged = convert(
                         &converter,
                         &stream,
-                        &nn::arrange_runs(r, c, element, layout).unwrap(),
+                        &weights::arrange_runs(r, c, element, layout).unwrap(),
                         &plain,
                         matrices,
                     );
@@ -289,7 +293,7 @@ mod tests {
                     let canonical = convert(
                         &converter,
                         &stream,
-                        &nn::canonical_runs(r, c, element, layout).unwrap(),
+                        &weights::canonical_runs(r, c, element, layout).unwrap(),
                         &held,
                         matrices,
                     );
@@ -303,7 +307,7 @@ mod tests {
     fn convert(
         converter: &Converter,
         stream: &Stream,
-        runs: &nn::Runs,
+        runs: &weights::Runs,
         input: &[u8],
         matrices: usize,
     ) -> Vec<u8> {

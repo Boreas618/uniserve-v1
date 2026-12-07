@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crossbeam_channel::bounded;
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::DrawAddress;
-use engine::batch::{Batch, Numerics};
+use engine::batch::{Numerics, ScheduleOutput};
 use engine::scheduler::Message;
 use proto::request::{Event, RequestId};
 use storage::key::Digest;
@@ -36,7 +36,7 @@ fn sample(key: u64, position: u64) -> u32 {
 /// tokens, and commits its proposals while they match those samples, `right` of them at most,
 /// then the sample after the last it accepts.
 fn drafter(harness: &Harness, right: usize) {
-    let response = move |batch: &Batch| {
+    let response = move |batch: &ScheduleOutput| {
         let mut output = output_of(batch, None);
         if !matches!(batch.function.as_ref(), "prefill" | "decode" | "verify") {
             return Ok(output);
@@ -140,7 +140,11 @@ fn the_tokens_a_verification_commits_leave_the_scheduler_together() {
     assert_eq!(units.concat(), model(key, 6, 20));
     // One unit for the prefill's token and one for each verification, each of a verification's
     // carrying its accepted drafts and its bonus token, the last as many as the length leaves.
-    assert_eq!(units.len(), 1 + verifications(&harness, id).len(), "{units:?}");
+    assert_eq!(
+        units.len(),
+        1 + verifications(&harness, id).len(),
+        "{units:?}"
+    );
     assert_eq!(units[0].len(), 1);
     let (last, full) = units[1..].split_last().unwrap();
     assert!(full.iter().all(|unit| unit.len() == 3), "{units:?}");
@@ -238,7 +242,7 @@ fn a_switch_of_draft_count_under_requests_steps_each_with_the_new_functions() {
         harness.apply(Message::Resume);
         harness.settle(400);
 
-        let after: Vec<Batch> = harness.batches().split_off(formed);
+        let after: Vec<ScheduleOutput> = harness.batches().split_off(formed);
         assert!(
             after.iter().all(|batch| batch.function != gone),
             "a {gone} formed after the switch"

@@ -1,6 +1,6 @@
 //! The batch the scheduler hands to its executor, and what the batch produced.
 //!
-//! A [`Batch`] is one phase of one step on one worker group: the requests it advances, one call
+//! A [`ScheduleOutput`] is one phase of one step on one worker group: the requests it advances, one call
 //! each, the host columns a token phase's runner copies into its input tensors ([`Columns`]), the
 //! rows of a media phase ([`MediaRow`]), and the requests the group starts ([`NewSlot`]). It is
 //! plain data: no device address, block table, copy list or free list. A row names a request's
@@ -95,7 +95,7 @@ pub use numerics::Numerics;
 pub struct BatchId(pub u64);
 
 /// The kernel and schedule generations a scheduler stamps on the batches it forms
-/// ([`Batch::kernels`], [`Batch::schedule`]): one value per engine, shared by its schedulers and
+/// ([`ScheduleOutput::kernels`], [`ScheduleOutput::schedule`]): one value per engine, shared by its schedulers and
 /// set by the generation update at a batch boundary of every scheduler.
 #[derive(Debug, Default)]
 pub struct Generations {
@@ -139,7 +139,7 @@ impl Generations {
 /// the worker serves the batch from the smallest captured bucket that holds it; a shape no
 /// bucket holds is an error, never an eager fallback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Batch {
+pub struct ScheduleOutput {
     /// The batch's number, which its output and a stall report name it by.
     pub id: BatchId,
     /// The worker group whose ranks run the batch.
@@ -186,7 +186,7 @@ pub struct Batch {
 /// join, completes with no call and nothing measured.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BatchOutput {
-    /// One per entry of [`Batch::requests`], in its order: an output's position names its request.
+    /// One per entry of [`ScheduleOutput::requests`], in its order: an output's position names its request.
     pub calls: Vec<CallOutput>,
     /// What the batch measured, in the segments the worker can observe.
     ///
@@ -452,7 +452,7 @@ mod image_bytes {
 /// size and the bound on a sequence's keys.
 ///
 /// The scheduler that fills these columns and the runner that stages them both read this, so the
-/// rule is stated once; [`Batch::check`] enforces it before a launch.
+/// rule is stated once; [`ScheduleOutput::check`] enforces it before a launch.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Columns {
     /// The rows and their calls, as the model reads them: positions, cache positions, lengths,
@@ -514,10 +514,10 @@ pub struct Columns {
 }
 
 /// The row columns of one token batch: plain host vectors in the layout of the device views a
-/// model reads (`nn::TokenBatch`).
+/// model reads (`ops::ForwardBatch`).
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rows {
-    /// The calls of the batch, one per request, in the order of [`Batch::requests`].
+    /// The calls of the batch, one per request, in the order of [`ScheduleOutput::requests`].
     pub calls: Vec<Row>,
     /// `[tokens]` rotary positions. An image block's rows share one rotary position, so this is
     /// not a token's place in its request's cache.
@@ -718,14 +718,14 @@ impl StepMode {
 /// sequences it evaluates: a decode evaluates one token per row, so its `tokens == rows`, and a
 /// prefill a chunk of host tokens, which may be more than its rows. A media computation is
 /// captured for one extent as well, so its shape states it; a token forward's is
-/// [`Extent::None`].
+/// [`BatchExtent::None`].
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct Shape {
     pub function: Cow<'static, str>,
     pub mode: StepMode,
     pub rows: u32,
     pub tokens: u32,
-    pub extent: Extent,
+    pub extent: BatchExtent,
 }
 
 impl Shape {
@@ -741,7 +741,7 @@ impl Shape {
             mode,
             rows,
             tokens,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -752,7 +752,7 @@ impl Shape {
             mode: StepMode::EXPERT_JOIN,
             rows: 1,
             tokens: 1,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -767,7 +767,7 @@ impl Shape {
             },
             rows,
             tokens: 0,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -778,7 +778,7 @@ impl Shape {
             mode: StepMode::HOST,
             rows,
             tokens,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -821,7 +821,7 @@ impl Shape {
             },
             rows,
             tokens: rows,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -832,7 +832,7 @@ impl Shape {
             mode,
             rows,
             tokens,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -847,7 +847,7 @@ impl Shape {
             },
             rows,
             tokens,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 
@@ -858,7 +858,7 @@ impl Shape {
             mode: StepMode::EXPERT_JOIN,
             rows: 1,
             tokens: 1,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         }
     }
 }
@@ -875,9 +875,9 @@ impl fmt::Display for Shape {
     }
 }
 
-/// Extents attached to a bucket shape; unified token/media steps leave this [`Extent::None`].
+/// Extents attached to a bucket shape; unified token/media steps leave this [`BatchExtent::None`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-pub enum Extent {
+pub enum BatchExtent {
     /// No special extent: sized by rows and tokens.
     None,
     /// The request shape a captured media call's graph serves (`crate::runner::media`): the
@@ -920,7 +920,7 @@ pub struct NewSlot {
     /// [`Capacity::token_history`](crate::batch::Capacity::token_history) of them, fewer when
     /// the request holds fewer, and none for a model that reads no token ids. The runner stands
     /// the model's fill id in for each position before the request's first token
-    /// (`nn::family::TokenHistory::fill`).
+    /// (`ops::family::TokenHistory::fill`).
     pub context: Vec<u32>,
 }
 
@@ -943,7 +943,7 @@ pub struct StateCopy {
 ///
 /// The batch computes the encoder output itself: before the forward, on the batch's stream, the
 /// runner decodes `image` and encodes it into its content staging at the block's token rows,
-/// which the forward reads there (`runner::step::content`). An encoder output lives for the
+/// which the forward reads there (`runner::step::stage`). An encoder output lives for the
 /// batch alone; a later request reuses an image only through the cached blocks of a prefix that
 /// holds it, whose keys cover the image's encoding digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1049,7 +1049,7 @@ mod record_value {
     }
 }
 
-impl Batch {
+impl ScheduleOutput {
     /// Checks the rules that span the batch's parts, so a batch that crosses a process boundary is
     /// refused before any of it is staged:
     ///
@@ -1129,7 +1129,7 @@ impl Batch {
         );
 
         ensure_valid!(
-            self.shape.extent != Extent::None || self.shape.mode.host,
+            self.shape.extent != BatchExtent::None || self.shape.mode.host,
             "a {label} batch states no extent: its kernels are captured for one resolution, \
              and a batch cannot say which"
         );
@@ -1334,7 +1334,7 @@ impl BatchOutput {
     /// # Errors
     ///
     /// [`ValidationError`] naming the first rule the output breaks.
-    pub fn check(&self, batch: &Batch) -> ValidationResult<()> {
+    pub fn check(&self, batch: &ScheduleOutput) -> ValidationResult<()> {
         ensure_valid!(
             self.calls.len() == batch.requests.len(),
             "batch {} advanced {} requests and its output responds {}",
@@ -1471,11 +1471,11 @@ mod tests {
     /// A progress step of two requests: the first owns two rows, the second one, so the batch has
     /// 2 calls, 3 rows and 5 tokens. The three counts differ, so a column sized by the wrong one
     /// is caught.
-    fn verification() -> Batch {
+    fn verification() -> ScheduleOutput {
         let tokens = 5;
         let rows = 3;
 
-        Batch {
+        ScheduleOutput {
             id: BatchId(4),
             group: GroupId(1),
             function: Cow::Borrowed("verify"),
@@ -1520,7 +1520,7 @@ mod tests {
         }
     }
 
-    fn refusal(batch: &Batch) -> String {
+    fn refusal(batch: &ScheduleOutput) -> String {
         batch.check().unwrap_err().to_string()
     }
 
@@ -1604,7 +1604,7 @@ mod tests {
             call: 0,
             calls: 0,
         };
-        let encode = Batch {
+        let encode = ScheduleOutput {
             id: BatchId(5),
             group: GroupId(0),
             function: Cow::Borrowed("mux"),

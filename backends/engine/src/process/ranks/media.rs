@@ -169,7 +169,7 @@ impl ModelRunner {
     }
 
     /// The config of the rank's runner of `model` (step 7): the phases its buckets serve
-    /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, and
+    /// (`step::ModelRunner::served_phases`), the rank's request slots, pages and longest sequence, and
     /// the candidates a scored row reports; or [`Self::media_config`] for a model of no token
     /// step.
     ///

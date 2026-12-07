@@ -83,7 +83,7 @@ hlse-core.workspace = true
 sha2.workspace = true
 hlse.workspace = true
 hlse-testing.workspace = true
-nn.workspace = true
+weights.workspace = true
 # The scheduler's records in a case's output, filtered by `RUST_LOG`: its step trace.
 tracing-subscriber.workspace = true
 # The deployment module the scheduler's suite builds its schedule from.

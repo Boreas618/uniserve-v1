@@ -1263,7 +1263,7 @@ impl PageTables {
 
         tables.ring = Some(ring);
         // Allocated before the tables serve: a page-locked allocation while collectives run on
-        // the device can deadlock with them (`runner::step::readback`).
+        // the device can deadlock with them (`runner::step::commit`).
         tables.staging = Some(Staging::new(device, staging)?);
         Ok(tables)
     }

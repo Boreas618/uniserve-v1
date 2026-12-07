@@ -20,14 +20,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
+use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Costs, FirstUses, Graph, Graphs};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
-use nn::functional::WeightOrder;
 use ops::Generation;
+use ops::gemm::WeightOrder;
 use platform::{DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
@@ -123,16 +123,30 @@ impl Layered {
     }
 
     /// The decoder over `ids`: its logits.
-    fn forward(&self, ids: &Tensor) -> nn::Result<Tensor> {
+    fn forward(&self, ids: &Tensor) -> ops::Result<Tensor> {
         let mut hidden = self.table.index_select(ids, 0)?;
         for layer in &self.layers {
             let normed = hidden.broadcast_mul(&layer.gain)?;
-            let up = nn::functional::linear(&normed, &layer.up, None, WeightOrder::NxK)?;
-            let down = nn::functional::linear(&up, &layer.down, None, WeightOrder::NxK)?;
+            let up = linear(&normed, &layer.up, WeightOrder::NxK)?;
+            let down = linear(&up, &layer.down, WeightOrder::NxK)?;
             hidden = hidden.broadcast_add(&down)?;
         }
-        nn::functional::linear(&hidden, &self.head, None, WeightOrder::NxK)
+        linear(&hidden, &self.head, WeightOrder::NxK)
     }
+}
+
+/// Dense projection `x · weightᵀ` through `ops::gemm::Gemm` for capture-cost integration tests.
+fn linear(x: &Tensor, weight: &Tensor, order: WeightOrder) -> ops::Result<Tensor> {
+    let out = ops::empty((x.dims()[0], weight.dims()[0]), x.dtype())?;
+    ops::call::<ops::gemm::Gemm>(ops::gemm::Args {
+        input: ops::operand(x)?,
+        weight: ops::operand(weight)?,
+        bias: None,
+        out: ops::operand(&out)?,
+        alpha: 1.0,
+        order,
+    })?;
+    Ok(out)
 }
 
 /// A runner of [`Layered`] with the decode buckets of [`BUCKETS`].
@@ -145,7 +159,14 @@ impl Forward for LayeredRunner {
     fn buckets(&self) -> Vec<Bucket> {
         BUCKETS
             .iter()
-            .map(|rows| Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, *rows, *rows))
+            .map(|rows| {
+                Bucket::step(
+                    "decode",
+                    engine::batch::StepMode::DECODE_GREEDY,
+                    *rows,
+                    *rows,
+                )
+            })
             .collect()
     }
 
@@ -181,7 +202,7 @@ impl Runner for LayeredRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         let bucket = self
             .graphs
             .select(|bucket| bucket.holds(&batch.shape))
@@ -199,7 +220,7 @@ impl Runner for LayeredRunner {
 
     fn execute(
         &mut self,
-        _batch: &Batch,
+        _batch: &ScheduleOutput,
         _tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the measurement drives the graphs itself"))
@@ -207,8 +228,8 @@ impl Runner for LayeredRunner {
 }
 
 /// A decode step of `rows` rows.
-fn step_batch(rows: u32) -> Batch {
-    Batch {
+fn step_batch(rows: u32) -> ScheduleOutput {
+    ScheduleOutput {
         id: BatchId(1),
         group: GroupId(0),
         function: Cow::Borrowed("decode"),

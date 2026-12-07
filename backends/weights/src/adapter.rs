@@ -45,8 +45,8 @@ use std::path::{Path, PathBuf};
 
 use tensor::DType;
 
-use super::shards::{FileIdentity, Shards, Source, TensorLocation, dim, last, numel};
 use crate::error::{Error, Result};
+use crate::shards::{FileIdentity, Shards, Source, TensorLocation, dim, last, numel};
 
 /// How an adapter tensor enters the parameter it edits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

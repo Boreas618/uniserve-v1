@@ -700,8 +700,8 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
 
 /// A batch numbered `id` of group `GROUP` with no rows: what a step sends a group whose worker
 /// holds copies not yet finished when it formed no other batch for the group.
-fn rowless(id: u64) -> Batch {
-    Batch {
+fn rowless(id: u64) -> ScheduleOutput {
+    ScheduleOutput {
         requests: Vec::new(),
         ..batch(id, "decode", 0)
     }
@@ -1080,7 +1080,7 @@ impl HeldArena {
 /// refilled on a stream of its own, as the buffer pool may then return it and a host tier's load
 /// write it. Returns the batch's submission, which has ended, whether `completed` reached the
 /// batch while its move was held, and the moved page's bytes.
-fn carry_a_held_move(batch: Batch) -> (Submission, bool, Vec<u8>) {
+fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
     let arena = HeldArena::open();
     arena.fill(SOURCE, 0x11);
     arena.fill(TARGET, 0);
@@ -1088,7 +1088,7 @@ fn carry_a_held_move(batch: Batch) -> (Submission, bool, Vec<u8>) {
     let log = Log::default();
     let kernels = serving();
     let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
-    runner.page_work = Some(crate::runner::step::wiring::page_work(
+    runner.page_work = Some(crate::runner::step::plan::page_work(
         Arc::clone(&arena.cache),
         Some(arena.stream.clone()),
     ));

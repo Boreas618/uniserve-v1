@@ -13,7 +13,7 @@ use service::Connection;
 
 use crate::codec;
 use crate::limits::{CALL_DEADLINE, elements};
-use crate::mux::Container;
+use crate::mux::Mp4Muxer;
 use crate::probe;
 use crate::read;
 use crate::runner::MediaRunner;
@@ -27,7 +27,7 @@ use crate::{Error, Result};
 #[derive(Default)]
 pub struct Service {
     runner: MediaRunner,
-    containers: Mutex<BTreeMap<u64, Container>>,
+    containers: Mutex<BTreeMap<u64, Mp4Muxer>>,
     /// The CPU time each request may use, armed before it runs; `None` arms nothing.
     cpu_per_call: Option<Duration>,
 }
@@ -117,7 +117,7 @@ impl Service {
                 let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
                 let timeout = Duration::from_millis(timeout_ms).min(CALL_DEADLINE);
                 let container = probe::probe_container(slice, &refs, timeout)?;
-                Ok((Response::Container(container), Vec::new()))
+                Ok((Response::ContainerFormat(container), Vec::new()))
             }
             Request::DecodedTrack { bytes } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
@@ -237,7 +237,7 @@ impl Service {
             } => {
                 let mapped = map_optional_payload(first_unit_bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let container = Container::open(slice, frame_rate, audio_rate)?;
+                let container = Mp4Muxer::open(slice, frame_rate, audio_rate)?;
                 let mut containers = self
                     .containers
                     .lock()

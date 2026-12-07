@@ -4,7 +4,7 @@
 //! memory: each shard is opened for the life of the [`Checkpoint`], which is the model's life, the
 //! `safetensors` crate parses its header through `read_metadata` over a read-only mapping of the
 //! file made for the parse alone ([`Mapping`]), and a weight's bytes are read when it is
-//! converted, by positioned reads of the byte ranges it is gathered from ([`super::reads`]).
+//! converted, by positioned reads of the byte ranges it is gathered from ([`crate::reads`]).
 //!
 //! **The format is read by the format's own crate, and the element type is ours.** `safetensors`
 //! parses the header and checks each tensor's byte range against its extents and element width,
@@ -42,8 +42,8 @@ use service::Mapping;
 use tensor::nditer::MAX_DIMS;
 use tensor::{DType, Shape};
 
-use super::reads::{self, Piece, Shard};
 use crate::error::{Error, Result};
+use crate::reads::{self, Piece, Shard};
 
 /// The bytes of a shard before its header's JSON body: the body's length, as a `u64`.
 const HEADER_PREFIX: u64 = 8;

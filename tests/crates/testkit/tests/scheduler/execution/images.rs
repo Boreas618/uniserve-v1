@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use engine::batch::Batch;
+use engine::batch::ScheduleOutput;
 use proto::request::{GenerationRequest, ImageEncoder, ImageEncoderInput};
 use storage::Key;
 use storage::runtime::Request;
@@ -22,7 +22,7 @@ use crate::harness::{Deployment, Harness, chat_image, row_positions};
 const ROWS: u32 = 6;
 
 /// The image blocks `batch` names, each as its first token, its rows and its rotary start.
-fn blocks(batch: &Batch) -> Vec<(u32, u32, u32)> {
+fn blocks(batch: &ScheduleOutput) -> Vec<(u32, u32, u32)> {
     let vision = batch.columns.vision.iter();
     vision
         .map(|block| (block.token, block.rows, block.start))

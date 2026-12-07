@@ -210,7 +210,7 @@ pub(crate) struct Schedule {
     fuel: u64,
     /// The checkpoint whose model each registry opens to ask `next` of; `None` for a scheduler
     /// that asks no model.
-    checkpoint: Option<Arc<nn::Checkpoint>>,
+    checkpoint: Option<Arc<weights::Checkpoint>>,
     /// The deployment's speculative draft count, passed to `Model::open` when opening `Next`.
     drafts: u32,
     /// Whether the serving registry was made by [`Schedule::recover`] and has not completed a
@@ -523,7 +523,7 @@ impl Schedule {
     /// recovery makes.
     pub(crate) fn ask_model(
         &mut self,
-        checkpoint: Arc<nn::Checkpoint>,
+        checkpoint: Arc<weights::Checkpoint>,
         drafts: u32,
     ) -> Result<(), Fault> {
         let serving = self.binding.serving();
@@ -545,7 +545,11 @@ impl Schedule {
     /// opening than the one asked, as a generation that composes another drafter reads, or the
     /// drafts differ. A model that does not open is logged and the one asked stays, as the
     /// scheduler has no answer to give its generation's switch.
-    pub(crate) fn follow_model(&mut self, checkpoint: Option<&Arc<nn::Checkpoint>>, drafts: u32) {
+    pub(crate) fn follow_model(
+        &mut self,
+        checkpoint: Option<&Arc<weights::Checkpoint>>,
+        drafts: u32,
+    ) {
         let same_checkpoint = match (checkpoint, &self.checkpoint) {
             (None, None) => true,
             (Some(next), Some(asked)) => Arc::ptr_eq(next, asked),
@@ -768,7 +772,7 @@ fn refused(refusal: hlse_core::ledger::Error) -> Fault {
 pub struct Preparation {
     records: Records,
     fuel: u64,
-    checkpoint: Option<Arc<nn::Checkpoint>>,
+    checkpoint: Option<Arc<weights::Checkpoint>>,
     drafts: u32,
 }
 
@@ -800,7 +804,7 @@ impl Preparation {
 /// the checkpoint and the drafts its model was opened for.
 pub struct Prepared {
     served: Served,
-    checkpoint: Option<Arc<nn::Checkpoint>>,
+    checkpoint: Option<Arc<weights::Checkpoint>>,
     drafts: u32,
 }
 
@@ -818,7 +822,7 @@ impl std::fmt::Debug for Prepared {
 fn opened(
     builtins: &Module,
     module: Option<&Module>,
-    checkpoint: &Arc<nn::Checkpoint>,
+    checkpoint: &Arc<weights::Checkpoint>,
     drafts: u32,
 ) -> Result<Option<Next>, Fault> {
     Next::open(builtins, module, Arc::clone(checkpoint), drafts)
@@ -842,7 +846,7 @@ fn served(
     (builtins, module): (Module, Option<Module>),
     records: &Records,
     fuel: u64,
-    checkpoint: Option<&Arc<nn::Checkpoint>>,
+    checkpoint: Option<&Arc<weights::Checkpoint>>,
     drafts: u32,
 ) -> Result<Served, Fault> {
     let budget = registry::Budget {
@@ -986,7 +990,7 @@ impl Scheduler {
     /// the engine's log.
     pub(super) fn measure_step(
         &mut self,
-        batch: &crate::batch::Batch,
+        batch: &crate::batch::ScheduleOutput,
         output: &crate::batch::BatchOutput,
     ) {
         if batch.shape.is_media() || batch.shape.is_expert_join() {
@@ -1025,7 +1029,10 @@ impl Scheduler {
     /// # Errors
     ///
     /// The model does not open on the scheduler's thread.
-    pub fn serve_model(&mut self, checkpoint: Arc<nn::Checkpoint>) -> Result<(), super::Error> {
+    pub fn serve_model(
+        &mut self,
+        checkpoint: Arc<weights::Checkpoint>,
+    ) -> Result<(), super::Error> {
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
         self.schedule
             .ask_model(checkpoint, drafts)

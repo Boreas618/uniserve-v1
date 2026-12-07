@@ -1,7 +1,7 @@
 //! The weights manifest a rank retains beside its weights, and the layout of a weight's bytes it
 //! states.
 //!
-//! A weight's key ([`nn::WeightKey`]) is its logical identity and its regions, so the key alone
+//! A weight's key ([`weights::WeightKey`]) is its logical identity and its regions, so the key alone
 //! states where each logical element of each tensor lies in the weight's bytes: the regions'
 //! local tensors back to back, row-major, in the key's order, arranged in the key's layout. This
 //! module states that as the copy manifest's vocabulary ([`storage::manifest`]): one
@@ -9,18 +9,18 @@
 //!
 //! - A field names its logical tensor as `<tensor>#<fingerprint>/data`: the checkpoint tensor's
 //!   name and the digest of what determines its values in the element type of those values
-//!   ([`nn::WeightKey::fingerprint`]). Two fields of one name hold the same values at the same
+//!   ([`weights::WeightKey::fingerprint`]). Two fields of one name hold the same values at the same
 //!   logical indices, in whatever region and layout each holds them.
 //! - A row-major weight's fields are affine: each region's local tensor at its byte offset.
 //! - A row-major weight that holds a checkpoint's BF16 values widened to F32
-//!   ([`nn::WeightKey::widened`]) names its tensors by their BF16 values, as a BF16 copy of them
+//!   ([`weights::WeightKey::widened`]) names its tensors by their BF16 values, as a BF16 copy of them
 //!   does, and states its fields encoded in [`WIDENED`]: the weight is one group whose canonical
 //!   form holds each value as BF16, the upper half of its F32 element. A BF16 copy of the tensors
 //!   is then its source and a BF16 target reads its values from it, each converting through the
 //!   canonical form; the F32 element's lower half is zero, so either way is exact.
-//! - A weight of another layout ([`nn::Layout`]) is encoded: its bytes are a function of the
+//! - A weight of another layout ([`weights::Layout`]) is encoded: its bytes are a function of the
 //!   whole weight, and each field states its region's affine place in the weight's canonical
-//!   form, the row-major bytes [`nn::canonical`] converts the weight to and [`nn::arrange`]
+//!   form, the row-major bytes [`weights::canonical`] converts the weight to and [`weights::arrange`]
 //!   converts back. A layout converts each matrix of a weight (its last two axes; every leading
 //!   axis a stack of them) on its own, so the encoding group is one matrix: the fields of the
 //!   regions it holds, stored in the matrix's bytes at its place in the weight, and named by what
@@ -38,13 +38,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use nn::{Layout, Region, WeightKey};
 use storage::Key;
 use storage::manifest::weights::{Fingerprints, RetainedStorage, VERSION};
 use storage::manifest::{
     Binding, Canonical, Chunk, Encoding, Field, IndexRange, Logical, Segment, Storage,
     StorageLayout,
 };
+use weights::{Layout, Region, WeightKey};
 
 use crate::error::{Error, Result};
 
@@ -55,13 +55,13 @@ pub(crate) const WIDENED: &str = "widened-bfloat16";
 
 /// The name a field of a region of the logical tensor `tensor` gives it: the tensor's name and
 /// `fingerprint`, the hexadecimal digest of what determines its values in the weight that holds
-/// the region ([`nn::WeightKey::fingerprint`]).
+/// the region ([`weights::WeightKey::fingerprint`]).
 fn tensor_id(tensor: &str, fingerprint: &str) -> String {
     format!("{tensor}#{fingerprint}")
 }
 
 /// The hexadecimal fingerprint of every logical tensor the regions of `key` hold, each computed
-/// once ([`nn::WeightKey::fingerprints`]).
+/// once ([`weights::WeightKey::fingerprints`]).
 fn hex_fingerprints(key: &WeightKey) -> HashMap<&str, String> {
     key.fingerprints()
         .into_iter()
@@ -241,7 +241,7 @@ fn widened(bytes: u64, placed: Vec<Field>) -> Vec<Field> {
                 shape: field.shape.clone(),
                 strides: field.strides.clone(),
                 logical: field.logical.clone(),
-                dtype: ops::abi::name(nn::DType::BF16).to_owned(),
+                dtype: ops::abi::name(weights::DType::BF16).to_owned(),
                 element: BF16,
                 parameters: serde_json::Value::Null,
             };
@@ -433,7 +433,10 @@ pub(crate) fn key(records: impl IntoIterator<Item = Key>) -> Key {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nn::{Checkpoint, DType, Layout, PartBlock, Shape, WeightLoader, WeightSource};
+    use ::weights::{
+        Checkpoint, CheckpointLoader, DType, Layout, PartBlock, Shape, WeightLoader as _,
+        WeightSource,
+    };
     use nn_testing::{CpuWeights, stored, write_checkpoint};
     use storage::manifest::weights::{self, NAME};
     use storage::manifest::{Epoch, Gpu, Manifest, Rank, Request, Space};
@@ -481,7 +484,7 @@ mod tests {
     /// row at a time, and the whole norm.
     fn rank_keys(checkpoint: &Checkpoint, degree: u64, rank: u64) -> Vec<WeightKey> {
         let store = CpuWeights::new();
-        let loader = WeightLoader::new(checkpoint, &store, None);
+        let loader = CheckpointLoader::new(checkpoint, &store, None);
         let share = 8 / degree;
         let first = rank * share;
 
@@ -832,13 +835,16 @@ mod tests {
     /// whole, in a layout whose shuffle interleaves each matrix's halves.
     fn expert_stack(checkpoint: &Checkpoint, names: &[&str]) -> WeightKey {
         let store = CpuWeights::new();
-        let loader = WeightLoader::new(checkpoint, &store, None);
+        let loader = CheckpointLoader::new(checkpoint, &store, None);
         let shape = Shape::from((names.len(), 32, 2));
         let source = WeightSource::Blocks {
             parts: names.iter().map(|name| rows(name, 0, 8)).collect(),
             shape: shape.clone(),
         };
-        let shuffled = Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::RowMajor);
+        let shuffled = Layout::new(
+            ::weights::Rows::Shuffled { gated: true },
+            ::weights::Tiles::RowMajor,
+        );
         loader
             .load("experts", &source, shuffled, &shape, None, false)
             .unwrap();
@@ -889,7 +895,7 @@ mod tests {
         assert!(manifest.stagings.is_empty() && manifest.fills.is_empty());
         let arranged = |key: &WeightKey| {
             let dims = key.shape.dims();
-            nn::arrange(&image(&checkpoint, key), dims, 2, key.layout).unwrap()
+            ::weights::arrange(&image(&checkpoint, key), dims, 2, key.layout).unwrap()
         };
         let images: Vec<Vec<Vec<u8>>> = held
             .iter()
@@ -1009,7 +1015,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let checkpoint = checkpoint(directory.path());
         let store = CpuWeights::new();
-        let loader = WeightLoader::new(&checkpoint, &store, None);
+        let loader = CheckpointLoader::new(&checkpoint, &store, None);
         // The query and key rows read as one matrix of 32 rows, whose two halves a gated
         // product's shuffle interleaves.
         let shape = Shape::from((32, 4));
@@ -1017,7 +1023,10 @@ mod tests {
             parts: vec![rows("q", 0, 8), rows("k", 0, 8)],
             shape: shape.clone(),
         };
-        let layout_of = Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::RowMajor);
+        let layout_of = Layout::new(
+            ::weights::Rows::Shuffled { gated: true },
+            ::weights::Tiles::RowMajor,
+        );
         loader
             .load("weight", &source, layout_of, &shape, None, false)
             .unwrap();

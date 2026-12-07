@@ -20,7 +20,7 @@
 //! | --- | --- | --- |
 //! | `process` | The control thread: the daemon's request and process interfaces, the lifecycle, routing to schedulers, event streams, reports and metrics; the start (ranks, the session with the Storage Server, the [`Engine`]); jobs of generation updates, epochs and operations, and the weight binding (the changes of what the ranks hold on their devices) they act through | control, operations, start |
 //! | [`scheduler`] | One scheduler per data-parallel rank: requests, admission, the memory decisions over the buffer pool, batches, updates, drains; the deployment's schedule (`Schedule`) called through the registry | one per DP rank |
-//! | [`batch`] | What a scheduler hands its executor and gets back: [`Batch`](batch::Batch), [`BatchOutput`](batch::BatchOutput), [`Capacity`](batch::Capacity), the products' order | — |
+//! | [`batch`] | What a scheduler hands its executor and gets back: [`ScheduleOutput`](batch::ScheduleOutput), [`BatchOutput`](batch::BatchOutput), [`Capacity`](batch::Capacity), the products' order | — |
 //! | [`executor`] | A scheduler's executor: the [`Executor`](executor::Executor) trait the scheduler calls and [`WorkerExecutor`](executor::WorkerExecutor), which numbers a group's jobs and hands them to the workers of the group on this node and to peers on other nodes; the peer link | one waiter per worker group |
 //! | [`worker`] | One [`Worker`](worker::Worker) per device, the only thread that issues on its streams: its job queue, sequences, watchdog, the completion of its jobs | one per device |
 //! | [`runner`] | The runners (causal language model, encoder, vision, denoiser, decoder, media host), graphs, buckets, the sampler | worker |
@@ -71,7 +71,7 @@ pub(crate) struct Partitioning {
 pub fn packages(
     builtins: &registry::Module,
     module: Option<&registry::Module>,
-) -> nn::Result<std::sync::Arc<dyn ops::Packages>> {
+) -> weights::Result<std::sync::Arc<dyn ops::Packages>> {
     Ok(std::sync::Arc::new(package::dispatch::Kernels::new(
         builtins, module,
     )?))

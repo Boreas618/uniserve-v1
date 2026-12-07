@@ -1,4 +1,4 @@
-//! Batch output application and client event emission (`Scheduler::update`, `end`, `cancel`,
+//! ScheduleOutput output application and client event emission (`Scheduler::update`, `end`, `cancel`,
 //! `consumed`).
 
 use std::collections::BTreeMap;
@@ -8,20 +8,20 @@ use hlse_core::serving::{End, Input, RowOutcome};
 use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
 use storage::runtime;
 
-use crate::batch::{Batch, BatchOutput, CallStatus, ErrorCode};
+use crate::batch::{BatchOutput, CallStatus, ErrorCode, ScheduleOutput};
 
 use super::super::Scheduler;
 use super::super::entry::Entry;
 use super::super::types::Error;
 
-/// Batch outputs.
+/// ScheduleOutput outputs.
 impl Scheduler {
     /// Applies a batch's output: each row's outcome joins its launched step's, a failed call's
     /// error is kept for its request's terminal, and once every part of the step returned the
     /// machine takes the step's end. A batch's error fails each of its rows.
     pub(in crate::scheduler) fn update(
         &mut self,
-        batch: Batch,
+        batch: ScheduleOutput,
         output: Result<BatchOutput, Error>,
     ) {
         if let Some(index) = self.group_index(batch.group) {

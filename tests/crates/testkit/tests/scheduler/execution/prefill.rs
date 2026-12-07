@@ -4,7 +4,7 @@
 //! position but the first; `min_tokens` holds the end of a request back; and a banned word bans its
 //! last token wherever the history ends with its prefix.
 
-use engine::batch::{Batch, StepMode};
+use engine::batch::{ScheduleOutput, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
 
 use crate::harness::{
@@ -18,7 +18,7 @@ const THIRD: u32 = 952;
 const BANNED: u32 = 960;
 
 /// The logits row request `id`'s row in `batch` names: `-1` when it samples nothing.
-fn logits_row(batch: &Batch, id: RequestId) -> i32 {
+fn logits_row(batch: &ScheduleOutput, id: RequestId) -> i32 {
     let row = batch.requests.iter().position(|of| *of == id).unwrap();
     batch.columns.rows.logits_rows[row]
 }
@@ -38,7 +38,7 @@ fn banned(harness: &Harness, id: RequestId) -> Vec<Vec<u32>> {
 
 /// Steps on a device that keeps each batch through the step after it ([`Harness::step_slow`])
 /// until every request of `ids` has ended, and returns the batches each step formed.
-fn slowly(harness: &mut Harness, ids: &[RequestId], steps: u64) -> Vec<Vec<Batch>> {
+fn slowly(harness: &mut Harness, ids: &[RequestId], steps: u64) -> Vec<Vec<ScheduleOutput>> {
     let mut formed = Vec::new();
     for _ in 0..steps {
         if ids.iter().all(|id| harness.terminal(*id).is_some()) {
@@ -54,8 +54,9 @@ fn slowly(harness: &mut Harness, ids: &[RequestId], steps: u64) -> Vec<Vec<Batch
 
 /// Whether request `id` had calls formed in two consecutive steps of `steps`: on a device that
 /// keeps each batch through the step after it, two of its calls were then in flight at once.
-fn pipelined(steps: &[Vec<Batch>], id: RequestId) -> bool {
-    let carries = |formed: &Vec<Batch>| formed.iter().any(|batch| batch.requests.contains(&id));
+fn pipelined(steps: &[Vec<ScheduleOutput>], id: RequestId) -> bool {
+    let carries =
+        |formed: &Vec<ScheduleOutput>| formed.iter().any(|batch| batch.requests.contains(&id));
     steps
         .windows(2)
         .any(|pair| carries(&pair[0]) && carries(&pair[1]))
@@ -88,7 +89,7 @@ fn a_long_prompt_is_computed_in_chunks_between_the_decodes_of_a_running_request(
         .collect();
     assert_eq!(chunks, expected);
 
-    let prefills = |formed: &Vec<Batch>| {
+    let prefills = |formed: &Vec<ScheduleOutput>| {
         formed
             .iter()
             .any(|batch| batch.function == "prefill" && batch.requests.contains(&long))

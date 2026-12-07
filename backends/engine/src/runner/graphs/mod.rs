@@ -1092,7 +1092,7 @@ impl Graphs {
     /// these graphs serve keys, with `packages` entered ([`computing`]): its launches are `bucket`'s launch table, its input copies its
     /// copies, and the layouts it writes join [`Graphs::written_layouts`]. The resident shadow
     /// sandbox profiles its probe steps this way, each a whole step and its logits
-    /// (`StepRunner::shadow_forward`), so every kernel the step launches is resolved.
+    /// (`ModelRunner::shadow_forward`), so every kernel the step launches is resolved.
     ///
     /// # Errors
     ///
@@ -1430,12 +1430,15 @@ impl Graphs {
     /// index range) reach the device, and the stream is synchronized before this returns, so the
     /// next run reuses the buffer whole. A closure that stages more than [`EAGER_STAGING`] states
     /// its peak in `staging_bytes`.
-    pub fn run_eager<T>(
+    pub fn run_eager<T, E>(
         &self,
         packages: Arc<dyn ops::Packages>,
         staging_bytes: usize,
-        f: impl FnOnce() -> nn::Result<T>,
-    ) -> Result<T> {
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> Result<T>
+    where
+        Error: From<E>,
+    {
         let Ok(cuda) = self.cuda() else {
             return computing(None, packages, f).map_err(Error::from);
         };

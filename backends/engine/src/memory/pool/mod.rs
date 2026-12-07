@@ -98,7 +98,7 @@ pub use self::tables::{
     AppendedStepData, AppendedStepView, DEFAULT_QUEUE_DEPTH, PageTables, StepDescData,
     StepDescShape, StepDescView,
 };
-use crate::batch::Batch;
+use crate::batch::ScheduleOutput;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
@@ -1969,7 +1969,7 @@ impl KvCacheMemory {
     /// No-op when neither memory tracing nor the live device ledger wants `issue` records.
     pub(crate) fn trace_forward_pages(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         tables: &BlockTables,
         stream: Option<&Stream>,
     ) -> Result<()> {

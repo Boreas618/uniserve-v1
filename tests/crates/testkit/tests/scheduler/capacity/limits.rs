@@ -12,7 +12,7 @@
 
 use std::num::NonZeroUsize;
 
-use engine::batch::Batch;
+use engine::batch::ScheduleOutput;
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, RejectionKind, RequestId};
 use storage::runtime::{Completion, Request};
@@ -24,7 +24,7 @@ use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, token};
 const UNCONSUMED: usize = 61;
 
 /// The batches one step formed.
-fn stepped(harness: &mut Harness) -> Vec<Batch> {
+fn stepped(harness: &mut Harness) -> Vec<ScheduleOutput> {
     let before = harness.batches().len();
     harness.step();
     harness.batches().split_off(before)

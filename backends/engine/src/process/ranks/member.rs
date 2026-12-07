@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use hlse::model::Block;
-use nn::Split;
-use nn::family::{Projection, SequenceSplit};
+use ops::Split;
+use ops::family::{Projection, SequenceSplit};
 use platform::DeviceId;
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
 
@@ -278,7 +278,7 @@ impl ModelRunner {
             .as_ref()
             .map(crate::package::module)
             .transpose()?;
-        let checkpoint = nn::Checkpoint::config_only(self.checkpoint());
+        let checkpoint = weights::Checkpoint::config_only(self.checkpoint());
 
         crate::package::blocks((&built, module.as_ref()), &checkpoint)
             .context("reading the blocks the model declares")

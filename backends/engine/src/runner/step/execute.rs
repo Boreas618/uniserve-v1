@@ -1,13 +1,18 @@
-//! Execution, forward graph construction, and `Runner` trait implementation for `StepRunner`.
+//! Execution stage: forward dispatch, CUDA graph replay, `Forward`/`Runner` implementations,
+//! and shadow/sanitizer probe forwards for [`super::ModelRunner`].
 
+use super::commit::{Stated, successors};
 use super::*;
+use crate::batch::{Columns, NewSlot};
+use crate::runner::graphs::Profiles;
+use std::collections::BTreeSet;
 
-impl StepRunner {
+impl ModelRunner {
     /// Serves one step of `batch` over `tables` and observes its end on the runner's stream:
     /// everything of [`Runner::execute`].
     fn serve(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         tables: &BlockTables,
     ) -> Result<Event<Completed, BatchOutput>> {
         if !batch.media.is_empty() {
@@ -43,7 +48,7 @@ impl StepRunner {
     /// staged vision content rows. A progress step overlaps whatever its stride, including on
     /// multimodal models whose content buffer is unused by progress steps. Every other batch is
     /// served by [`Runner::execute`] alone.
-    fn overlaps(&self, batch: &Batch) -> bool {
+    fn overlaps(&self, batch: &ScheduleOutput) -> bool {
         batch.media.is_empty()
             && self.readback.is_some()
             && self.union.is_none()
@@ -56,7 +61,12 @@ impl StepRunner {
     /// `started`: steps 1 to 7 of the module documentation, the last the copy of the step's
     /// outputs to the host behind the others. Nothing of the step is waited for; the returned
     /// flight is what `land` reads once the device completed it.
-    fn launch(&mut self, batch: &Batch, tables: &BlockTables, started: Instant) -> Result<Flight> {
+    fn launch(
+        &mut self,
+        batch: &ScheduleOutput,
+        tables: &BlockTables,
+        started: Instant,
+    ) -> Result<Flight> {
         if self.union.as_ref().is_some_and(Member::experts_only) {
             return Err(Error::Invalid(format!(
                 "batch {} reached a member of an expert union that holds experts alone and \
@@ -81,16 +91,16 @@ impl StepRunner {
         let base = self.choose(batch)?;
 
         // A refused call writes nothing and fails alone; the others are served. Its rows are laid
-        // out on no request slot (`columns::without_writes`): the cache slots the device computes
+        // out on no request slot (`stage::without_writes`): the cache slots the device computes
         // come from the row's slot's tables, and the padding row's name no page.
         let refused = self.refusals(batch, tables)?;
         let inert;
         let laid = match refused.is_empty() {
             true => batch,
             false => {
-                let columns = columns::without_writes(&batch.columns, &refused)
+                let columns = stage::without_writes(&batch.columns, &refused)
                     .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))?;
-                inert = Batch {
+                inert = ScheduleOutput {
                     columns,
                     ..batch.clone()
                 };
@@ -134,7 +144,7 @@ impl StepRunner {
         let bucket = match self.union.as_mut() {
             Some(member) => {
                 let tokens = batch.columns.tokens() as u32;
-                let asked = experts::asked_parts(&self.buckets, &base);
+                let asked = plan::asked_parts(&self.buckets, &base);
                 let agreed = member.enter(tokens, asked, batch)?;
 
                 let bucket = at_capacity(&self.graphs, &base, agreed)?;
@@ -222,226 +232,7 @@ impl StepRunner {
     }
 }
 
-/// What a step's function stated, as its commit reads it ([`StepRunner::commit`]).
-struct Stated<'a> {
-    /// The bucket's stride (`Bucket::stride`), zero for a packed step.
-    stride: usize,
-    /// `[logits]` U32: the token the function chose after each logits row's position.
-    chosen: &'a Tensor,
-    /// `[logits]` U32: which logits rows stand, `None` where the function states every one.
-    commit: Option<&'a Tensor>,
-    /// `[rows, width − 1]` U32 and I32: the tokens the function proposed for each row's next
-    /// step and their parents, with the `[rows, width − 1, vocabulary]` F32 distributions they
-    /// were drawn from where it states them; `None` where it proposed none.
-    proposal: Option<&'a crate::package::Proposed>,
-    /// `[tokens]`: each token's rotary position, draw position and parent, as `prepare_inputs`
-    /// computed them.
-    prepared: (&'a Tensor, &'a Tensor, &'a Tensor),
-    /// `[tokens]` U32: each token's id, as `prepare_inputs` computed it: what a slot's token
-    /// history takes of the positions its row commits.
-    ids: &'a Tensor,
-}
-
-/// `tensor`, lent to an operator that takes it when it is bound, or as no tensor.
-fn lent(tensor: Option<&Tensor>) -> Result<ops::progress::Lent> {
-    Ok(ops::progress::Lent(tensor.map(ops::operand).transpose()?))
-}
-
-/// The successor of each token of a strided step in its row's tree, `[rows · stride]` U32: the
-/// token at the next index of its row where that token's parent is this one, [`nn::NO_SLOT`]
-/// elsewhere. `inputs` and `parents` are the step's ids and parents, `[rows, stride]` U32 and
-/// I32. A chain's successor is the token after it; a tree's is its first child.
-fn successors(inputs: &Tensor, parents: &Tensor) -> Result<Tensor> {
-    let (rows, stride) = (inputs.dim(0)?, inputs.dim(1)?);
-    let device = inputs.device();
-    let shifted = |tensor: &Tensor, past: Tensor| -> Result<Tensor> {
-        Ok(Tensor::cat(&[&tensor.narrow(1, 1, stride - 1)?, &past], 1)?)
-    };
-
-    let after = shifted(inputs, Tensor::full(nn::NO_SLOT, (rows, 1), device)?)?;
-    let after_parents = shifted(parents, Tensor::full(-1_i32, (rows, 1), device)?)?;
-    let own = Tensor::arange(0_i32, stride as i32, device)?
-        .unsqueeze(0)?
-        .broadcast_as((rows, stride))?
-        .contiguous()?;
-    let none = Tensor::full(nn::NO_SLOT, (rows, stride), device)?;
-
-    Ok(after_parents
-        .eq(&own)?
-        .where_cond(&after, &none)?
-        .flatten_all()?)
-}
-
-impl StepRunner {
-    /// Commits a step into its slots' progress, on the step's stream behind its forward: the
-    /// `commit` operator (`hlse::progress::Commit`) over the step's rows, which also advances
-    /// each slot's token history by the ids its row commits for a model whose layers read them
-    /// (`slots`, the context table) and, where the slots keep draft distributions, installs the
-    /// distributions each row's proposal was drawn from with it and advances each slot's
-    /// recurrent-state ring to the page after its row's last standing token, then, for a step of
-    /// a stride above one, the moves it states: the standing tokens' entries of every appended
-    /// context (one `compact_entries` over every context's views, each with the cache slots
-    /// `prepare_inputs` stated of its layer, and `commit_entries` for each context's fields whose
-    /// writer kept the step's drafts in its entries, which writes the standing drafts from them).
-    /// Returns `[rows]` U32, the positions each row committed (`u32::MAX` for a row error), which
-    /// the step reads back.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invariant`] for a proposal that is not `[rows, width − 1]` for the slots' future
-    /// width, or that states no distributions where the slots keep them; what the operators
-    /// refuse.
-    fn commit(
-        &self,
-        step: &Stated<'_>,
-        (rows, tokens): (usize, usize),
-        pages: &[Blocks],
-    ) -> Result<Tensor> {
-        let width = self.slots.future().dim(1)?;
-        if let Some(proposed) = step.proposal {
-            let expected = [rows, width.saturating_sub(1)];
-            let (tokens, parents) = (&proposed.tokens, &proposed.parents);
-            if width < 2 || tokens.dims() != expected || parents.dims() != expected {
-                return Err(Error::Invariant(format!(
-                    "a proposal of {:?} tokens and {:?} parents for {rows} rows whose slots hold \
-                     {width} future tokens",
-                    tokens.dims(),
-                    parents.dims()
-                )));
-            }
-        }
-        // The distributions a proposal's tokens were drawn from go into the slots that keep
-        // them, and into none where the slots keep none (a deployment whose verification reads
-        // none). Slots that keep them take every proposal's: the next verification reads them.
-        let distributions = self.slots.distributions();
-        if distributions.is_some()
-            && step
-                .proposal
-                .is_some_and(|proposed| proposed.distributions.is_none())
-        {
-            return Err(Error::Invariant(
-                "a proposal states no distributions its tokens were drawn from, under a \
-                 verification that reads them"
-                    .into(),
-            ));
-        }
-        let drawn_from = step
-            .proposal
-            .and_then(|proposed| proposed.distributions.as_ref())
-            .filter(|_| distributions.is_some());
-        let (positions, drawn, parents) = step.prepared;
-
-        let committed = ops::empty(rows, DType::U32)?;
-        let cache_from = ops::empty(tokens, DType::I32)?;
-        let cache_into = ops::empty(tokens, DType::I32)?;
-        let progress = self.column(Column::Progress, (rows, columns::PROGRESS_FIELDS))?;
-        let sampled = self.column(Column::Sampled, (rows, columns::SAMPLED_FIELDS))?;
-        ops::call::<ops::progress::Commit>(ops::progress::CommitArgs {
-            rows: ops::operand(&progress)?,
-            sampled: ops::operand(&sampled)?,
-            tokens: ops::operand(step.chosen)?,
-            commit: lent(step.commit)?,
-            proposal: lent(step.proposal.map(|proposed| &proposed.tokens))?,
-            proposal_parents: lent(step.proposal.map(|proposed| &proposed.parents))?,
-            proposal_distributions: lent(drawn_from)?,
-            positions: ops::operand(positions)?,
-            drawn: ops::operand(drawn)?,
-            parents: ops::operand(parents)?,
-            ids: ops::operand(step.ids)?,
-            lengths: ops::operand(self.slots.lengths())?,
-            future: ops::operand(self.slots.future())?,
-            future_parents: ops::operand(self.slots.parents())?,
-            distributions: lent(distributions)?,
-            logical: ops::operand(self.slots.logical())?,
-            sampling: ops::operand(self.slots.sampling())?,
-            penalties: ops::operand(self.slots.counts())?,
-            history: lent(self.slots.context())?,
-            committed: ops::operand(&committed)?,
-            rotation: ops::operand(self.slots.rotation())?,
-            cache_from: ops::operand(&cache_from)?,
-            cache_into: ops::operand(&cache_into)?,
-            vocabulary: u64::from(self.model.vocabulary()),
-            ring: self.state.as_ref().map_or(1, State::ring) as u64,
-        })?;
-
-        // A row of one token stands as its prefix or not at all, and a staged row stands whole:
-        // only a step of a stride above one moves anything.
-        if step.stride > 1 {
-            // One move over every moved field of every layer of every appended context: each
-            // view with its layer's row of its context's slots, so a step launches the moves
-            // once however many contexts the model appends.
-            let fields: usize = pages
-                .iter()
-                .map(|context| context.layers() * context.layout.parts.len())
-                .sum();
-            let mut views = Vec::with_capacity(fields);
-            let mut slots = Vec::with_capacity(fields);
-            for context in pages {
-                let context_slots = context.slots.as_ref().ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "the appended context {} of a step states no cache slots",
-                        context.layout.name
-                    ))
-                })?;
-                // Each layer's fields, layer by layer, each `[pages, entries, entry]`: the fields
-                // whose writer kept the step's drafts (stored in E4M3 with per-page scales) are
-                // written from the step's entries by this context's `CommitEntries`, the others
-                // moved as stored by the step's one `CompactEntries`. A context whose writer keeps
-                // no drafts (`StepRunner::drafts`) holds no step entries: its E4M3 fields are at
-                // unit scale, whose raw moves are exact.
-                let parts = &context.layout.parts;
-                let (mut kept_views, mut scales, mut entries) =
-                    (Vec::new(), Vec::new(), Vec::new());
-                let mut written = None;
-                for layer in 0..context.layers() {
-                    // `[tokens]`: the slots this layer's tokens write, a row of `[layers, tokens]`.
-                    let layer_slots = context_slots.get(layer)?;
-                    for part in parts {
-                        let (view, flags, scale) = context.entries(layer, &part.name)?;
-                        let (Some(scale), Some(kept)) =
-                            (scale, context.step_entries(layer, &part.name)?)
-                        else {
-                            views.push(ops::operand(&view)?);
-                            slots.push(ops::operand(&layer_slots)?);
-                            continue;
-                        };
-                        let width = part.dims.iter().product::<usize>();
-                        kept_views.push(ops::operand(&view)?);
-                        scales.push(ops::operand(&scale)?);
-                        entries.push(ops::operand(&kept.reshape((tokens, width))?)?);
-                        written.get_or_insert(flags);
-                    }
-                }
-                // The kept fields' writes read the context's `[layers, tokens]` slots whole; they
-                // touch no view the moves touch, so their order against the moves is free.
-                if let Some(written) = written {
-                    ops::call::<ops::progress::CommitEntries>(ops::progress::CommitEntriesArgs {
-                        views: kept_views,
-                        scales,
-                        entries,
-                        written: ops::operand(&written)?,
-                        rows: ops::operand(&progress)?,
-                        slots: ops::operand(context_slots)?,
-                        committed: ops::operand(&committed)?,
-                        from: ops::operand(&cache_from)?,
-                    })?;
-                }
-            }
-            if !views.is_empty() {
-                ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
-                    views,
-                    slots,
-                    rows: ops::operand(&progress)?,
-                    into: ops::operand(&cache_into)?,
-                    from: ops::operand(&cache_from)?,
-                })?;
-            }
-        }
-        Ok(committed)
-    }
-}
-
-impl StepRunner {
+impl ModelRunner {
     /// Settles the state rings of the request slots `slot` names, every one for `None`, into
     /// their live blocks (`hlse::progress`, the slots' rings): a slot whose rotation names a
     /// spare page has that page of every layer field copied into its live block
@@ -458,7 +249,7 @@ impl StepRunner {
     /// The settle runs eagerly through the runner's graphs ([`Graphs::run_eager`]), as every
     /// computation of the runner outside a captured step does: the model's packages entered, the
     /// graphs' staging buffer lent, under the serving generation, whose modules hold its kernels
-    /// because the runner states its two forms as eager buckets ([`StepRunner::settle_buckets`])
+    /// because the runner states its two forms as eager buckets ([`ModelRunner::settle_buckets`])
     /// that every profile of the runner computes.
     ///
     /// # Errors
@@ -469,21 +260,20 @@ impl StepRunner {
             return Ok(());
         }
         let (first, count) = match slot {
-            Some(slot) => (columns::slot_row(slot, self.config.slots)? as usize, 1),
+            Some(slot) => (stage::slot_row(slot, self.config.slots)? as usize, 1),
             None => (0, self.config.slots as usize),
         };
 
         // The closure states the settle's own error, which the graphs' eager run passes through.
-        self.graphs.run_eager(self.model.packages(), 0, || {
-            Ok(self.settle_rows(first, count))
-        })?
+        self.graphs
+            .run_eager(self.model.packages(), 0, || self.settle_rows(first, count))
     }
 
-    /// The buckets of the settle ([`StepRunner::settle`]) a runner whose slots own state rings
+    /// The buckets of the settle ([`ModelRunner::settle`]) a runner whose slots own state rings
     /// states among its eager buckets, none for any other runner: the settle of every slot (rows
     /// the runner's slots) and of one slot (one row), whose launches differ in their operands'
     /// ranks and so in their kernels. A bucket's forward settles the slots it covers from the
-    /// first ([`StepRunner::forward_step`]); a profile runs it under the meta context, so every
+    /// first ([`ModelRunner::forward_step`]); a profile runs it under the meta context, so every
     /// generation the runner serves resolves the settle's kernels with its steps'.
     pub(crate) fn settle_buckets(&self) -> Vec<Bucket> {
         let rings = self
@@ -504,7 +294,7 @@ impl StepRunner {
     }
 
     /// The settle of `count` request slots' state rings from slot row `first` on
-    /// ([`StepRunner::settle`]), under the context and packages the caller entered.
+    /// ([`ModelRunner::settle`]), under the context and packages the caller entered.
     fn settle_rows(&self, first: usize, count: usize) -> Result<()> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());
@@ -561,10 +351,10 @@ impl StepRunner {
     }
 }
 
-impl StepRunner {
+impl ModelRunner {
     /// The step of `bucket` over the runner's input tensors ([`Forward::forward`]), with the
     /// hidden states its model's step computed, `[tokens, hidden]`: what the resident shadow
-    /// sandbox computes its probe steps' logits from (`StepRunner::shadow_forward`). `None` for
+    /// sandbox computes its probe steps' logits from (`ModelRunner::shadow_forward`). `None` for
     /// a join, which computes no row of its own. It runs through graphs that entered the model's
     /// packages ([`Forward::packages`]), where the base's operators resolve as the model's do.
     pub(super) fn forward_step(&self, bucket: &Bucket) -> Result<(Vec<Tensor>, Option<Tensor>)> {
@@ -651,7 +441,7 @@ impl StepRunner {
         let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
         let logits_rows = self.column(Column::LogitsRows, logits)?;
         let stateful = lent_state.is_some();
-        let batch = TokenBatch {
+        let batch = ForwardBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
             token_history: contexts.clone(),
             content: match content {
@@ -825,7 +615,7 @@ impl StepRunner {
     }
 }
 
-impl Forward for StepRunner {
+impl Forward for ModelRunner {
     fn buckets(&self) -> Vec<Bucket> {
         let policy = lock(&self.policy);
         self.buckets
@@ -861,8 +651,8 @@ impl Forward for StepRunner {
             return self.join_inputs(columns);
         }
 
-        let idle = columns::idle(bucket, self.config.page_size, self.config.max_kv_len);
-        columns::fill(
+        let idle = stage::idle(bucket, self.config.page_size, self.config.max_kv_len);
+        stage::fill(
             (
                 &self.layout,
                 self.config.slots,
@@ -885,7 +675,7 @@ impl Forward for StepRunner {
     }
 }
 
-impl Runner for StepRunner {
+impl Runner for ModelRunner {
     fn serves(&self, shape: &BatchShape) -> bool {
         lock(&self.policy).serves(shape)
     }
@@ -894,7 +684,7 @@ impl Runner for StepRunner {
         &self.config.functions
     }
 
-    fn missing_buckets(&self, batch: &Batch) -> Vec<(Bucket, u64)> {
+    fn missing_buckets(&self, batch: &ScheduleOutput) -> Vec<(Bucket, u64)> {
         // Steady-state fast path: zero overhead once all buckets are installed and no unexamined
         // on-demand buckets remain from a concurrent generation preparation.
         if self.graphs.captured_count() >= self.buckets.iter().len()
@@ -1053,7 +843,7 @@ impl Runner for StepRunner {
     ///
     /// # Errors
     ///
-    /// As [`StepRunner::shape`].
+    /// As [`ModelRunner::shape`].
     fn measure(
         &self,
         options: &GraphOptions,
@@ -1084,7 +874,7 @@ impl Runner for StepRunner {
     ///
     /// # Errors
     ///
-    /// As [`StepRunner::shape`]; [`Error::State`] while another shape is prepared or kept.
+    /// As [`ModelRunner::shape`]; [`Error::State`] while another shape is prepared or kept.
     fn reshape(
         &mut self,
         number: u64,
@@ -1164,7 +954,7 @@ impl Runner for StepRunner {
     }
 
     /// Holds the instance of the serving shape computing with `model` over graphs beside the
-    /// runner's ([`StepRunner::next_model`]): the runner's own graphs prepare the generation's
+    /// runner's ([`ModelRunner::next_model`]): the runner's own graphs prepare the generation's
     /// buckets, and the instance writes the host values of the steps that compute at it.
     fn prepare_model(&mut self, number: u64, model: &crate::runner::model::Model) -> Result<bool> {
         let Some(model) = model.text() else {
@@ -1182,7 +972,7 @@ impl Runner for StepRunner {
     }
 
     /// The runner serves the prepared model and its policy, and the instance that held them
-    /// holds what served ([`StepRunner::kept_model`]).
+    /// holds what served ([`ModelRunner::kept_model`]).
     fn switch_model(&mut self, number: u64) -> Result<bool> {
         let Some((prepared, mut next)) = self.next_model.take() else {
             return Ok(false);
@@ -1342,7 +1132,7 @@ impl Runner for StepRunner {
     /// As [`Runner::prepare_inputs`]: a call one of whose tokens names a cache entry that is
     /// missing or read-only refuses the batch here, since a preparation reports no call; a
     /// served step fails that call alone ([`Runner::execute`]).
-    fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Bucket> {
         // Outside a step, a member of an expert union prepares the smallest capacity class of
         // the bucket: the class a step runs follows from its agreement (`execute`).
         let bucket = self.choose(batch)?;
@@ -1359,7 +1149,7 @@ impl Runner for StepRunner {
     }
 
     /// Launches the step of `batch` without waiting for it, when the batch overlaps
-    /// ([`StepRunner::overlaps`]): steps 1 to 7 of the module documentation, through the copy of
+    /// ([`ModelRunner::overlaps`]): steps 1 to 7 of the module documentation, through the copy of
     /// its outputs to the host, are issued, and the runner's lander thread lands the step once the
     /// device has completed it, then calls `resume`. The worker meanwhile takes its next job,
     /// which may be the next step, issued on the stream behind this one; [`Runner::execute`] of
@@ -1367,7 +1157,7 @@ impl Runner for StepRunner {
     /// overlap starts nothing.
     fn start(
         &mut self,
-        batch: &Arc<Batch>,
+        batch: &Arc<ScheduleOutput>,
         tables: &BlockTables,
         copies: &mut Option<Event<platform::Pending>>,
         resume: Waker,
@@ -1418,7 +1208,7 @@ impl Runner for StepRunner {
     /// end of the step and of the copies that started with it.
     fn execute(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         tables: &BlockTables,
     ) -> Result<Event<Completed, BatchOutput>> {
         let launched = self
@@ -1651,4 +1441,288 @@ pub(super) fn check_state(
             Ok(())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shadow & sanitizer probe execution
+// ---------------------------------------------------------------------------
+
+// What the resident shadow sandbox runs of a step runner (`process::shadow`): deterministic probe
+// steps over request slots of its own, each issued eagerly, whose chosen tokens and logits the
+// sandbox compares between the serving generation and a candidate.
+//
+// A probe suite is a sequence of steps over the runner's request slots: the sandbox starts the
+// slots once ([`ModelRunner::start_probe_slots`]), and each step's columns are laid out in the
+// runner's input block ([`ModelRunner::probe_inputs`]) and computed by one eager forward that
+// also projects the logits of every logits row ([`ModelRunner::shadow_forward`]). A step commits
+// as a served step does, so a decode continues from the slots' progress on the device the steps
+// before it left. When the candidate's next inputs of a slot differ from the serving
+// generation's (another token chosen at a near tie, or other drafts proposed), the sandbox
+// writes the serving generation's next inputs into the slot ([`ModelRunner::set_probe_futures`]),
+// so the following steps of both sides read the same tokens.
+//
+// A generation of another model is profiled and opened over the same slot state, cache and
+// communicators ([`ModelRunner::profile_shadow_model`], [`ModelRunner::remodel_shadow`]).
+
+/// What profiling a candidate model's probe steps found ([`ModelRunner::profile_shadow_model`]).
+#[derive(Clone)]
+pub(crate) struct ShadowProfile {
+    /// Each probe bucket's launch table, which the candidate's graphs adopt.
+    pub(crate) profiles: Profiles,
+    /// Every kernel the probe steps launch, as `(operator, entry)`: the modules the candidate
+    /// generation compiles and loads.
+    pub(crate) keys: BTreeSet<(std::borrow::Cow<'static, str>, String)>,
+    /// The bytes of the region the steps' forwards allocate in (`Graphs::peak`).
+    pub(crate) peak: u64,
+    /// The bytes of host values one step copies (`Graphs::input_peak`).
+    pub(crate) inputs: u64,
+}
+
+impl ModelRunner {
+    /// Starts request slots `slots` for a probe suite whose first step is `columns`: every slot
+    /// table is zeroed on the runner's stream, as a fresh runner's are, and each slot starts with
+    /// no history, bias or context.
+    ///
+    /// # Errors
+    ///
+    /// A runner of no device stream, or what [`super::slots::Slots::start`] refuses.
+    pub(crate) fn start_probe_slots(&mut self, columns: &Columns, slots: &[u32]) -> Result<()> {
+        self.slots.reset()?;
+        self.slots.begin()?;
+        let new: Vec<NewSlot> = slots
+            .iter()
+            .map(|&slot| NewSlot {
+                slot,
+                history: Vec::new(),
+                bias: Vec::new(),
+                allowed: None,
+                context: Vec::new(),
+            })
+            .collect();
+        self.slots.start(columns, &new, false)
+    }
+
+    /// Writes multiple `(slot, futures)` updates asynchronously on the runner's stream and waits
+    /// once at the end, avoiding one `cuEventSynchronize` round-trip per forced slot.
+    ///
+    /// # Errors
+    ///
+    /// A slot the runner holds no state for, more tokens than the row holds, or the driver's
+    /// refusal of any copy.
+    pub(crate) fn set_probe_futures_batch(&self, updates: &[(u32, &[u32])]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let Some(stream) = self.stream.as_ref() else {
+            return Ok(());
+        };
+        let future = self.slots.future();
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        let mut last = None;
+        for &(slot, futures) in updates {
+            let row = stage::slot_row(slot, self.config.slots)?;
+            if futures.len() > width {
+                return Err(Error::Invalid(format!(
+                    "{} next inputs for a slot whose future row holds {width}",
+                    futures.len()
+                )));
+            }
+            let to =
+                future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
+            let bytes: &[u8] = bytemuck::cast_slice(futures);
+            last = Some(platform::copy_from_host(&to, bytes, stream)?);
+        }
+        if let Some(issued) = last {
+            issued.wait()?;
+        }
+        Ok(())
+    }
+
+    /// Leases covering the runner's whole `future` (`[slots + 1, width]` U32, with row stride in
+    /// elements) and `lengths` (`[slots + 1]` I32) tables so a probe step can enqueue one async
+    /// DtoH copy per table behind the forward instead of one synchronous copy per slot.
+    ///
+    /// # Errors
+    ///
+    /// A table whose device span cannot be leased.
+    pub(crate) fn probe_state_leases(
+        &self,
+    ) -> Result<(platform::Lease, usize, usize, platform::Lease)> {
+        let rows = (self.config.slots as usize) + 1;
+        let future = self.slots.future();
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        let stride = future.stride().first().copied().unwrap_or(width);
+        let future_bytes = (rows * stride * std::mem::size_of::<u32>()) as u64;
+        let future_lease = crate::runner::span(future, future_bytes)?;
+        let lengths_bytes = (rows * std::mem::size_of::<i32>()) as u64;
+        let lengths_lease = crate::runner::span(self.slots.lengths(), lengths_bytes)?;
+        Ok((future_lease, stride, width, lengths_lease))
+    }
+
+    /// Maps a 1-based probe slot id to its row index in `future` / `lengths`.
+    pub(crate) fn probe_slot_row(&self, slot: u32) -> Result<usize> {
+        Ok(stage::slot_row(slot, self.config.slots)? as usize)
+    }
+
+    /// Writes `futures` as the first next inputs of request slot `slot` (the head of the slot's
+    /// row of the future table, `Slots::future`: the token a decode of the slot reads next, then
+    /// the drafts a verification of it reads after that token), on the runner's stream, and
+    /// waits for the write. The columns past `futures` keep what they hold.
+    ///
+    /// # Errors
+    ///
+    /// A slot the runner holds no state for, more tokens than the row holds, or the driver's
+    /// refusal of the copy.
+    pub(crate) fn set_probe_futures(&self, slot: u32, futures: &[u32]) -> Result<()> {
+        self.set_probe_futures_batch(&[(slot, futures)])
+    }
+
+    /// Lays out the probe step `columns` of `bucket` in `block`, the runner's input block, after
+    /// checking every token against `tables`, the sandbox's block tables: a step's token whose
+    /// block the slot does not hold writable is refused, as a served batch's is. The cache slot of
+    /// every token and each row's state pages are stated on the device from the device tables
+    /// the sandbox wrote (`ModelRunner::prepare`), as for a served step.
+    ///
+    /// # Errors
+    ///
+    /// A token the tables refuse, or what the columns' layout refuses.
+    pub(crate) fn probe_inputs(
+        &self,
+        bucket: &Bucket,
+        columns: &Columns,
+        tables: &BlockTables,
+        block: &mut [u8],
+    ) -> Result<()> {
+        let refused = stage::refusals(
+            &columns.rows,
+            tables,
+            self.config.page_size,
+            self.cache.len() as u32,
+        )?;
+        if let Some(first) = refused.first() {
+            return Err(Error::Invariant(format!(
+                "a probe step's token was refused its block: {first:?}"
+            )));
+        }
+        stage::fill(
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.bounds(),
+            ),
+            columns,
+            bucket,
+            block,
+        )?;
+        Ok(())
+    }
+
+    /// The step of `bucket` (`Forward::forward`), with the logits of its logits rows, `[logits,
+    /// vocabulary]`, projected from the step's hidden states: `(chosen, logits)`. `None` for a
+    /// rank whose step computes no row of its own (a dedicated expert rank's join), which takes
+    /// part in the step's collectives alone. It runs through graphs that entered the model's
+    /// packages ([`Forward::packages`]): `Graphs::run_shadow_eager` or `Graphs::profile_with`.
+    ///
+    /// # Errors
+    ///
+    /// What the forward or the projection fails with.
+    pub(crate) fn shadow_forward(&self, bucket: &Bucket) -> Result<Option<(Tensor, Tensor)>> {
+        let (outputs, hidden) = self.forward_step(bucket)?;
+        let (Some(chosen), Some(hidden)) = (outputs.into_iter().next(), hidden) else {
+            return Ok(None);
+        };
+
+        let logits_rows = self.column(Column::LogitsRows, bucket.logits() as usize)?;
+        let selected = hidden.index_select(&logits_rows, 0)?;
+        let logits = self.model.compute_logits(&selected)?;
+        Ok(Some((chosen, logits)))
+    }
+
+    /// Profiles `model`, a candidate generation's, over this runner's slot state, cache,
+    /// communicators and expert union, under `kernels`: every bucket of `buckets` as a probe step
+    /// computes it ([`ModelRunner::shadow_forward`]), over graphs that hold no device.
+    ///
+    /// # Errors
+    ///
+    /// What the candidate's runner policy or a forward refuses.
+    pub(crate) fn profile_shadow_model(
+        &self,
+        model: &Arc<crate::package::PackageModel>,
+        kernels: &Arc<ops::Generation>,
+        buckets: &[Bucket],
+        width: u32,
+    ) -> Result<ShadowProfile> {
+        let graphs = self
+            .graphs
+            .measuring(Arc::clone(kernels), self.graphs.inputs_bytes())?;
+        let mut profiled = self.remodeled(model, graphs)?;
+        let distributed = model.keeps_distributions();
+        profiled.slots = match profiled.slots.holds_less(width, distributed) {
+            true => profiled.slots.with_future(width, distributed)?,
+            false => profiled.slots.keeping(distributed),
+        };
+        let graphs = Forward::graphs(profiled.as_ref());
+        for bucket in buckets {
+            graphs.profile_with(bucket, Forward::packages(profiled.as_ref()), || {
+                profiled.shadow_forward(bucket).map(drop)
+            })?;
+        }
+        Ok(ShadowProfile {
+            profiles: graphs.profiles(),
+            keys: graphs.keys(),
+            peak: graphs.peak(),
+            inputs: graphs.input_peak(),
+        })
+    }
+
+    /// The runner of `model`, a candidate generation's, over this runner's stream, slot state,
+    /// cache, communicators and expert union, computing under `kernels` in `region` (this
+    /// runner's region for `None`) with input slots of `values` bytes, its graphs adopting
+    /// `profiles` ([`ModelRunner::profile_shadow_model`]); its probe steps run eagerly, so its
+    /// graphs plan nothing and take no planning region. It owns the slot state's device writes,
+    /// as this runner does, so it starts its own probe slots and may replace this runner once
+    /// the candidate commits.
+    ///
+    /// # Errors
+    ///
+    /// What making the graphs, the runner policy or the ban masks fails with.
+    pub(crate) fn remodel_shadow(
+        &self,
+        model: &Arc<crate::package::PackageModel>,
+        kernels: Arc<ops::Generation>,
+        (region, values): (Option<platform::Lease>, u64),
+        profiles: &Profiles,
+        width: u32,
+    ) -> Result<Box<Self>> {
+        let graphs = self
+            .graphs
+            .over(kernels, region, self.graphs.inputs_bytes(), (values, 0))?;
+        graphs.adopt_profiles(profiles);
+        let mut runner = self.remodeled(model, graphs)?;
+        // A remodeled instance reads the slot state and writes none of it from the host; the
+        // candidate starts its own probe slots, so it holds the means to. When the candidate
+        // speculates over more drafts than the serving slots hold, widen its future/parents tables.
+        let slots = self.slots.with_rows(self.slots.rows())?;
+        let distributed = model.keeps_distributions();
+        runner.slots = match slots.holds_less(width, distributed) {
+            true => slots.with_future(width, distributed)?,
+            false => slots.keeping(distributed),
+        };
+        runner.stream = self.stream.clone();
+        Ok(runner)
+    }
+}
+
+/// The lease of row `row` of `future`, the future table `[slots + 1, width]` U32: its `width`
+/// elements.
+///
+/// # Errors
+///
+/// A table over memory no owner lent, or a row past it.
+fn future_row(future: &Tensor, row: u32, width: usize) -> Result<platform::Lease> {
+    let stride = future.stride().first().copied().unwrap_or(width) as u64;
+    let start = u64::from(row) * stride * 4;
+    let table = crate::runner::span(future, start + width as u64 * 4)?;
+    Ok(table.slice(start, width as u64 * 4)?)
 }

@@ -7,14 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use nn::Split;
-use nn::family::{ExpertOrder, SequenceSplit, TextSplit};
+use ops::Split;
+use ops::family::{ExpertOrder, SequenceSplit, TextSplit};
 use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
-use crate::runner::step::experts::{self, JoinHook};
+use crate::runner::step::plan::{self, JoinHook};
 
 /// One rank's model runner: it loads the rank's model on its device, divides what the device's
 /// quota leaves among the rank's storages and builds the rank's runner. The ranks of a process
@@ -395,13 +395,13 @@ impl ModelRunner {
         model: &crate::package::PackageModel,
         group: Arc<HostGroup>,
         join: JoinHook,
-    ) -> Result<Option<experts::Member>> {
+    ) -> Result<Option<plan::Member>> {
         if self.union.is_none() {
             return Ok(None);
         }
         let shape = self.transport_shape((device, multiprocessors), model)?;
         let beside = self.engine_config().moe.beside_rows.get();
-        Ok(Some(experts::Member::new(group, shape, join, beside)?))
+        Ok(Some(plan::Member::new(group, shape, join, beside)?))
     }
 
     /// The shape of the transport a member of an expert union creates on `device`, whose
@@ -545,7 +545,7 @@ impl ModelRunner {
 
     /// Whether the rank is a member of a sequence split (Ulysses), of its whole model or of a
     /// block of it: such a member computes its share of a batch's rows, which its place decides
-    /// (`layers::nn::ulysses::share`: a member past the batch's last row pads its share with
+    /// (`layers::weights::ulysses::share`: a member past the batch's last row pads its share with
     /// zero rows), so its forward launches other kernels than another member's.
     /// The blocks of its model's declaration this rank holds, by name, each at its place: empty
     /// for a model that is one whole block.
@@ -583,7 +583,7 @@ impl ModelRunner {
     /// meta load responds to the same weights' element types and extents without reading them.
     pub(crate) fn load_text(
         &self,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<Arc<crate::package::PackageModel>> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
@@ -596,7 +596,7 @@ impl ModelRunner {
     /// the serving model.
     pub(crate) fn load_drafting(
         &self,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
@@ -609,7 +609,7 @@ impl ModelRunner {
     /// a plan of the rank's weights reads.
     pub(crate) fn open_text(
         &self,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<crate::package::Opened> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
@@ -620,18 +620,18 @@ impl ModelRunner {
     /// place, weight loader and speculation, as the rank's configuration states them.
     fn opening<T>(
         &self,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
         drafts: u32,
         open: impl FnOnce(
             (&registry::Module, Option<&registry::Module>),
             &str,
             crate::package::Placement<'_>,
-            &nn::WeightLoader<'_>,
+            &weights::CheckpointLoader<'_>,
             &[String],
             &str,
             (u32, &hlse::progress::Acceptance),
-        ) -> nn::Result<T>,
+        ) -> weights::Result<T>,
     ) -> Result<T> {
         let load_format = self.engine_config().load.format.as_str();
         let opened = Arc::new(self.checkpoint_read()?);
@@ -667,7 +667,7 @@ impl ModelRunner {
             bail!("no model package registers a model for {architecture}");
         }
         let loader = if load_format == "dummy" {
-            nn::WeightLoader::new(&opened, weights, None)
+            weights::CheckpointLoader::new(&opened, weights, None)
         } else {
             crate::package::loader(&opened, weights)?
         };
@@ -793,7 +793,7 @@ pub(crate) fn member_order(group: &WorkerGroupConfig) -> Vec<usize> {
 
 /// The member a runner's graphs state for member `rank` of a worker group of `ranks` members, as
 /// `(rank, ranks)` (`crate::runner::graphs::Graphs::set_group`). A group of one member is no
-/// partition (`nn::collective::Split::WHOLE`) and forms no communicator
+/// partition (`ops::collective::Split::WHOLE`) and forms no communicator
 /// (`process::ranks::group_over`), so its forwards state none, `(0, 0)`; a context that launches
 /// refuses a split without a communicator.
 pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
@@ -809,7 +809,7 @@ pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
 /// or a model that drafts with its own checkpoint's drafter).
 ///
 /// The digest covers the drafter directory's root configuration sidecars and every shard file's
-/// [`nn::FileIdentity`] (`nn::Checkpoint::fingerprint`), reading only shard headers under normal
+/// [`weights::FileIdentity`] (`weights::Checkpoint::fingerprint`), reading only shard headers under normal
 /// load formats and `config.json` alone under `load_format = "dummy"`. Binding it into
 /// [`crate::batch::Numerics`] keeps cached draft blocks isolated when a generation update replaces
 /// only `speculative.model` / `speculative.model_dir`, in both forward and rollback directions.
@@ -826,9 +826,9 @@ pub(crate) fn drafter_identity(
         return Ok(None);
     };
     let checkpoint = if load_format == "dummy" {
-        nn::Checkpoint::config_only(directory)
+        weights::Checkpoint::config_only(directory)
     } else {
-        nn::Checkpoint::open(directory)
+        weights::Checkpoint::open(directory)
             .with_context(|| format!("opening the drafter checkpoint {}", directory.display()))?
     };
     Ok(Some(storage::Key(checkpoint.fingerprint())))
@@ -845,7 +845,7 @@ pub(crate) fn drafter_identity(
 /// # Errors
 ///
 /// A checkpoint or drafter that does not open or compose, or an adapter [`adapted`] refuses.
-pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<nn::Checkpoint> {
+pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<weights::Checkpoint> {
     let root = Path::new(&config.model.model);
     let base = config.model.base.as_deref().map(Path::new);
     let drafter = config.speculative.drafter();
@@ -868,8 +868,8 @@ pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<nn
 }
 
 /// `checkpoint` with the weight adapter in `directory` (`model.lora_path`, a `fastvideo-lora-v2`
-/// container, `nn::adapter::FastVideoLora`) fused into the weights it edits, so every read of an
-/// edited tensor returns the adapted value (`nn::Checkpoint::attach`): a flat checkpoint's own
+/// container, `weights::adapter::FastVideoLora`) fused into the weights it edits, so every read of an
+/// edited tensor returns the adapted value (`weights::Checkpoint::attach`): a flat checkpoint's own
 /// shards, or the one stage of a pipeline that holds every parameter the adapter edits. Where
 /// several stages hold them (a release's networks of one architecture), the stage is the one
 /// the deployment's worker groups read: a deployment places one of them.
@@ -886,12 +886,13 @@ pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<nn
 /// no stage or several the deployment reads that hold what the adapter edits, or a fusion the
 /// stage refuses (a delta of other extents, an assignment of a tensor it holds).
 fn adapted(
-    checkpoint: nn::Checkpoint,
+    checkpoint: weights::Checkpoint,
     directory: &Path,
     config: &proto::config::EngineConfig,
-) -> Result<nn::Checkpoint> {
-    let format = nn::adapter::FastVideoLora;
-    let adapter = nn::Adapter::open(&nn::Source::Local(directory.to_path_buf()), &format)?;
+) -> Result<weights::Checkpoint> {
+    let format = weights::adapter::FastVideoLora;
+    let adapter =
+        weights::Adapter::open(&weights::Source::Local(directory.to_path_buf()), &format)?;
 
     // The files the adapter's directory presents over the checkpoint's root: its container is
     // read as the adapter, every other visible file in place of the checkpoint's own. An
@@ -903,7 +904,7 @@ fn adapted(
     for entry in listed {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name == nn::adapter::FastVideoLora::FILE {
+        if name.starts_with('.') || name == weights::adapter::FastVideoLora::FILE {
             continue;
         }
         if !entry.path().is_file() {
@@ -920,7 +921,7 @@ fn adapted(
     if presented == 0 {
         bail!(
             "the adapter's directory holds only {}, and no contract of the student it is",
-            nn::adapter::FastVideoLora::FILE
+            weights::adapter::FastVideoLora::FILE
         );
     }
 
@@ -968,7 +969,7 @@ fn deployment_unread(config: &proto::config::EngineConfig, root: &Path) -> Resul
         .transpose()?;
     let declared = crate::package::blocks(
         (&built, module.as_ref()),
-        &nn::Checkpoint::config_only(root),
+        &weights::Checkpoint::config_only(root),
     )?;
 
     super::blocks::unread(&declared, &config.parallel.worker_groups)
@@ -978,7 +979,7 @@ impl ModelRunner {
     /// The checkpoint the deployment's model reads, with the drafter it states as a checkpoint
     /// of its own composed as its `drafter` component; its configuration alone under
     /// `load_format = "dummy"`.
-    pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
+    pub(crate) fn checkpoint_read(&self) -> Result<weights::Checkpoint> {
         read_checkpoint(self.engine_config())
     }
 
@@ -1153,8 +1154,8 @@ pub(crate) fn beside(launch: &EngineArgs) -> Option<u64> {
 mod tests {
     use std::path::Path;
 
-    use nn::DType;
     use nn_testing::{encode, write_file};
+    use weights::DType;
 
     use super::read_checkpoint;
 
@@ -1224,7 +1225,7 @@ mod tests {
     }
 
     /// The BF16 values a read of `name` returns from `checkpoint`.
-    fn read(checkpoint: &nn::Checkpoint, name: &str) -> Vec<f32> {
+    fn read(checkpoint: &weights::Checkpoint, name: &str) -> Vec<f32> {
         ops::values::decode(DType::BF16, &checkpoint.read(name).unwrap()).unwrap()
     }
 

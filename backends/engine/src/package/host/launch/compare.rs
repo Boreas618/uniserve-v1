@@ -83,7 +83,7 @@ impl TensorHost {
     }
 
     /// The pages a lent I64 page column names, read on the host as their `u64` byte offsets: each
-    /// page once, [`nn::NO_PAGE`] (no page) and any page whose state of `bytes` does not end
+    /// page once, [`ops::NO_PAGE`] (no page) and any page whose state of `bytes` does not end
     /// inside the arena's `arena_bytes` left out.
     fn named_pages(column: &Tensor, bytes: u64, arena_bytes: u64) -> Result<Vec<u64>, String> {
         let mut pages: Vec<u64> = column
@@ -164,7 +164,7 @@ impl TensorHost {
         let step = ratio.max(1);
         let mut unique: Vec<usize> = raw
             .into_iter()
-            .filter(|&slot| slot != nn::NO_SLOT && (slot as i32) >= 0)
+            .filter(|&slot| slot != ops::NO_SLOT && (slot as i32) >= 0)
             .map(|slot| (slot as usize) / step)
             .filter(|&row| row < total_rows)
             .collect();

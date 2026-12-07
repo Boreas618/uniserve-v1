@@ -127,7 +127,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     assert!(first_avg.abs_diff(50) <= 4, "first frame avg {first_avg}");
     assert!(last_avg.abs_diff(190) <= 4, "last frame avg {last_avg}");
 
-    // 3b. Read audio over SCM_RIGHTS memfd and exercise low-level Container RPCs.
+    // 3b. Read audio over SCM_RIGHTS memfd and exercise low-level Mp4Muxer RPCs.
     let audio_pcm = client
         .read_audio(
             mp4.bytes(),

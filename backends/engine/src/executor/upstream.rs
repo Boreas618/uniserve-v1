@@ -542,7 +542,7 @@ mod tests {
     use super::super::messages::*;
     use super::super::peers::*;
     use super::*;
-    use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Columns, Shape};
+    use crate::batch::{BatchId, BatchOutput, Capacity, Columns, ScheduleOutput, Shape};
     use crate::executor::tests::host_batch;
     use crate::worker::Watermark;
     use crate::worker::completion::Waker;
@@ -572,9 +572,9 @@ mod tests {
         (listener, address)
     }
 
-    /// Batch `id` of [`GROUP`]: a greedy decode of no row.
-    fn batch(id: u64) -> Batch {
-        Batch {
+    /// ScheduleOutput `id` of [`GROUP`]: a greedy decode of no row.
+    fn batch(id: u64) -> ScheduleOutput {
+        ScheduleOutput {
             id: BatchId(id),
             group: GROUP,
             function: std::borrow::Cow::Borrowed("decode"),

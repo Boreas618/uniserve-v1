@@ -1,6 +1,7 @@
 //! Expert redistribution and LoRA adapter binding for [`WeightBinding`].
 
 use super::*;
+use weights::WeightLoader as _;
 
 impl WeightBinding {
     /// Pairs the weights of a load of `target`, another expert order of the served checkpoint,
@@ -438,7 +439,7 @@ impl WeightBinding {
         if path.as_os_str().is_empty() {
             return Err(Error::Invalid("an adapter's load names no path".into()));
         }
-        let checkpoint = nn::Checkpoint::open_file(&path.join(PEFT_ADAPTER_FILE))
+        let checkpoint = weights::Checkpoint::open_file(&path.join(PEFT_ADAPTER_FILE))
             .map_err(|error| rejected("reading the adapter", error))?;
         if checkpoint.is_empty() {
             return Err(Error::Invalid(format!(
@@ -488,27 +489,33 @@ impl WeightBinding {
     /// Loads the tensors `names` of the adapter `checkpoint` through `store`, one rank's. A load
     /// that fails releases what it published.
     fn load_adapter_on(
-        checkpoint: &nn::Checkpoint,
+        checkpoint: &weights::Checkpoint,
         names: &[String],
         store: WeightStore,
     ) -> Result<Adapter> {
         let mut tensors = BTreeMap::new();
         let loaded = (|| -> Result<()> {
-            let loader = nn::WeightLoader::new(checkpoint, &store, None);
+            let loader = weights::CheckpointLoader::new(checkpoint, &store, None);
             for name in names {
                 let shape = checkpoint
                     .tensor(name)
                     .ok_or_else(|| Error::Invariant(format!("no tensor {name}")))?
                     .shape
                     .clone();
-                let source = nn::WeightSource::Region {
+                let source = weights::WeightSource::Region {
                     tensor: name.clone(),
                     start: 0,
                     shape: shape.clone(),
                 };
 
-                let tensor =
-                    loader.load(name, &source, nn::Layout::ROW_MAJOR, &shape, None, false)?;
+                let tensor = loader.load(
+                    name,
+                    &source,
+                    weights::Layout::ROW_MAJOR,
+                    &shape,
+                    None,
+                    false,
+                )?;
                 tensors.insert(name.clone(), tensor);
             }
             Ok(())

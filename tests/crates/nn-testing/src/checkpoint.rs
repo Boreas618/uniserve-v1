@@ -1,7 +1,7 @@
 //! Checkpoints a test writes on disk.
 //!
 //! A written checkpoint follows the transformers declaration of a shard set
-//! (`nn::Library::Transformers`), which is what `nn::Checkpoint::open` reads a directory by: one
+//! (`weights::Library::Transformers`), which is what `weights::Checkpoint::open` reads a directory by: one
 //! shard is `model.safetensors`, and several are `model-0000i-of-0000n.safetensors`, each
 //! tensor's shard named by `model.safetensors.index.json`. A test of another file name writes it
 //! with [`write_file`]. The files are composed by the safetensors format's own writer
@@ -10,15 +10,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nn::DType;
-use nn::checkpoint::Library;
 use safetensors::Dtype as FormatDtype;
 use safetensors::tensor::TensorView;
+use weights::DType;
+use weights::checkpoint::Library;
 
 /// One tensor a test writes: its name, element type, extents and little-endian bytes.
 pub type Stored<N> = (N, DType, Vec<usize>, Vec<u8>);
 
-/// The format's name for `dtype`: every element type `nn::Checkpoint` reads, each the format
+/// The format's name for `dtype`: every element type `weights::Checkpoint` reads, each the format
 /// type it reads as that element type.
 fn format_dtype(dtype: DType) -> FormatDtype {
     match dtype {
@@ -119,23 +119,23 @@ pub fn stored<N: AsRef<str>>(
 }
 
 /// The adapter container the tests declare, as a model family declares its own
-/// (`nn::adapter::Format`): the adapter is a directory's `adapter.safetensors`, each tensor is
+/// (`weights::adapter::Format`): the adapter is a directory's `adapter.safetensors`, each tensor is
 /// named `<parameter>.<role>` (`down`, `up`, `diff` or `assign`), and the header metadata states
 /// what the file carries as `carries = "<low-rank tensors>,<diff tensors>,<assigned tensors>"`.
 pub struct TestFormat;
 
-impl nn::adapter::Format for TestFormat {
+impl weights::adapter::Format for TestFormat {
     fn file(&self) -> &'static str {
         "adapter.safetensors"
     }
 
-    fn role(&self, name: &str) -> Option<(String, nn::adapter::Role)> {
+    fn role(&self, name: &str) -> Option<(String, weights::adapter::Role)> {
         let (parameter, role) = name.rsplit_once('.')?;
         let role = match role {
-            "down" => nn::adapter::Role::Down,
-            "up" => nn::adapter::Role::Up,
-            "diff" => nn::adapter::Role::Diff,
-            "assign" => nn::adapter::Role::Assign,
+            "down" => weights::adapter::Role::Down,
+            "up" => weights::adapter::Role::Up,
+            "diff" => weights::adapter::Role::Diff,
+            "assign" => weights::adapter::Role::Assign,
             _ => return None,
         };
         Some((parameter.to_owned(), role))
@@ -144,7 +144,7 @@ impl nn::adapter::Format for TestFormat {
     fn check(
         &self,
         metadata: &BTreeMap<String, String>,
-        contents: &nn::adapter::Contents,
+        contents: &weights::adapter::Contents,
     ) -> Result<(), String> {
         let carried = format!(
             "{},{},{}",

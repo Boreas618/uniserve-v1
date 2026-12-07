@@ -8,7 +8,7 @@
 //! request is the engine's, under an id the scheduler gives it: it is served and counted like any
 //! other request, and its events are dropped.
 
-use engine::batch::Batch;
+use engine::batch::ScheduleOutput;
 use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::report::SchedulerStats;
@@ -327,7 +327,7 @@ fn warm_up_request() -> GenerationRequest {
 }
 
 /// The id the scheduler gave the warm-up request whose prefill is the first batch it formed.
-fn warm_up_id(batches: &[Batch]) -> RequestId {
+fn warm_up_id(batches: &[ScheduleOutput]) -> RequestId {
     batches[0].requests[0]
 }
 

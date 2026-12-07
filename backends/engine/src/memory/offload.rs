@@ -37,10 +37,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use nn::{Shape, Tensor, WeightKey};
 use platform::DeviceId;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, TensorRecord};
+use weights::{Shape, Tensor, WeightKey};
 
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
@@ -675,7 +675,7 @@ impl HostLayers {
 
 #[cfg(test)]
 mod tests {
-    use nn::DType;
+    use weights::DType;
 
     use super::*;
     use crate::memory::fixtures::identity;
@@ -689,10 +689,10 @@ mod tests {
             files: vec![identity(&directory, "model.safetensors")],
             dtype: DType::BF16,
             stored: DType::BF16,
-            layout: nn::Layout::default(),
+            layout: weights::Layout::default(),
             tensors: vec![tensor.to_owned()],
             shape: Shape::from(dims.to_vec()),
-            regions: vec![nn::Region::whole(
+            regions: vec![weights::Region::whole(
                 tensor,
                 &dims.iter().map(|extent| *extent as u64).collect::<Vec<_>>(),
             )],

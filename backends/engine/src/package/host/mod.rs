@@ -21,10 +21,11 @@ use std::sync::{Arc, Weak};
 use hlse::abi;
 use hlse::mesh::{Axis, DeviceMesh, Split};
 use hlse::progress::Acceptance;
-use nn::family::ExpertOrder;
-use nn::{ExpertExchange, TokenBatch, WeightLoader};
+use ops::family::ExpertOrder;
+use ops::{ExpertExchange, ForwardBatch};
 use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
 use tensor::{DType, Shape, Tensor};
+use weights::{CheckpointLoader, WeightLoader as _};
 
 use crate::memory::context::StateField;
 use crate::memory::pool::Blocks;
@@ -219,7 +220,7 @@ pub(crate) trait Replaced: Send + Sync {
 /// forward that lent them, inside which every reference call runs.
 #[derive(Clone, Default)]
 pub(crate) struct LentStep {
-    batch: Option<*const TokenBatch>,
+    batch: Option<*const ForwardBatch>,
     pages: Vec<(Koid, *const Blocks, Vec<String>)>,
     exchange: Option<*const ExpertExchange>,
     state: Option<*const View>,
@@ -471,7 +472,7 @@ pub(crate) const FIELD: Lending<8> = Lending {
 pub(crate) type Paged = BTreeSet<String>;
 
 /// Where one overwritten context lies in the page columns lent to a forward
-/// (`nn::TokenBatch::state_pages`).
+/// (`ops::ForwardBatch::state_pages`).
 #[derive(Clone, Debug)]
 pub(crate) struct Overwritten {
     /// The identity of the context's present half, which every instance's handle of it shares.
@@ -549,7 +550,7 @@ type LentPages<'a> = (Koid, &'a Blocks, Vec<String>);
 /// The CUDA device backend of a model's instance on a rank (`device = "cuda"`).
 pub(crate) struct TensorHost {
     files: Files,
-    loader: Option<*const WeightLoader<'static>>,
+    loader: Option<*const CheckpointLoader<'static>>,
     opened: HashMap<String, Tensor>,
     opened_origins: HashMap<String, [u8; 32]>,
     derived: derived::DerivedGraph,
@@ -562,7 +563,7 @@ pub(crate) struct TensorHost {
     open_tensors: u32,
     open_tensor_handles: HashMap<u32, String>,
     launched: u64,
-    batch: Option<*const TokenBatch>,
+    batch: Option<*const ForwardBatch>,
     /// Each appended context lent to the step in progress: the identity of its present half
     /// (the same in every instance whose handle names it), its lent cache blocks, and the field
     /// names declared by the model in declaration order.
@@ -677,11 +678,11 @@ impl TensorHost {
     /// # Safety
     ///
     /// `loader` must outlive the call before [`Self::end_lending`].
-    unsafe fn lend_loader(&mut self, loader: &WeightLoader<'_>) {
+    unsafe fn lend_loader(&mut self, loader: &CheckpointLoader<'_>) {
         self.opening = true;
         // SAFETY: lifetime erased for the duration of `Model::open` guaranteed by caller.
         self.loader = Some(unsafe {
-            std::mem::transmute::<*const WeightLoader<'_>, *const WeightLoader<'static>>(
+            std::mem::transmute::<*const CheckpointLoader<'_>, *const CheckpointLoader<'static>>(
                 std::ptr::from_ref(loader),
             )
         });
@@ -723,13 +724,13 @@ impl TensorHost {
     pub(super) fn along(
         &self,
         axis: Axis,
-        collective: impl FnOnce() -> nn::Result<()>,
+        collective: impl FnOnce() -> ops::Result<()>,
     ) -> Result<(), String> {
         match self.position(axis)? {
             None => collective().map_err(|error| error.to_string()),
-            Some(position) => {
-                nn::collective::along(position, collective).map_err(|error| error.to_string())
-            }
+            Some(position) => ops::collective::along(position, collective)
+                .and_then(|inner| inner)
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -761,7 +762,7 @@ impl TensorHost {
     /// All borrowed references must outlive the call until [`Self::end_lending`].
     pub(crate) unsafe fn lend_step(
         &mut self,
-        batch: &TokenBatch,
+        batch: &ForwardBatch,
         (pages, exchange): (Vec<LentPages<'_>>, Option<&ExpertExchange>),
         (state, overwritten): (Option<&View>, Vec<Overwritten>),
         sampling: Option<&Sampling>,
@@ -819,7 +820,7 @@ impl TensorHost {
     pub(crate) fn with_loader<R>(
         host: &Arc<std::sync::Mutex<Self>>,
         registry: &mut registry::Registry,
-        loader: &WeightLoader<'_>,
+        loader: &CheckpointLoader<'_>,
         body: impl FnOnce(&mut registry::Registry) -> R,
     ) -> R {
         // SAFETY: `loader` outlives `Self::with_lending`, whose stack `Drop` guard clears
@@ -933,14 +934,14 @@ impl TensorHost {
         handles.end_call();
     }
 
-    pub(super) fn loader(&self) -> Result<&WeightLoader<'static>, String> {
+    pub(super) fn loader(&self) -> Result<&CheckpointLoader<'static>, String> {
         // SAFETY: set by `lend_loader` for the duration of `Model::open`.
         self.loader
             .map(|loader| unsafe { &*loader })
             .ok_or_else(|| "a checkpoint's tensors are read while the model opens".to_owned())
     }
 
-    pub(super) fn step(&self) -> Result<&TokenBatch, String> {
+    pub(super) fn step(&self) -> Result<&ForwardBatch, String> {
         match self.batch {
             // SAFETY: set by `lend_step` for the duration of the forward in progress.
             Some(batch) => Ok(unsafe { &*batch }),
@@ -952,7 +953,7 @@ impl TensorHost {
         &self,
         handles: &Handles<ObjectEntry>,
         present: u32,
-    ) -> Result<(&TokenBatch, &Blocks, &[String]), String> {
+    ) -> Result<(&ForwardBatch, &Blocks, &[String]), String> {
         let batch = self.step()?;
         let identity = koid(handles, present);
         match self.pages.iter().find(|(lent, ..)| Some(*lent) == identity) {
@@ -1008,7 +1009,7 @@ impl TensorHost {
         self.rows.and_then(|(_, kept)| kept)
     }
 
-    /// The step in progress, the row of its page columns (`TokenBatch::state_pages`) that
+    /// The step in progress, the row of its page columns (`ForwardBatch::state_pages`) that
     /// addresses field `field` of layer `layer` of the overwritten context whose present half is
     /// `present`, and the field's element type.
     pub(super) fn recurrent(
@@ -1017,7 +1018,7 @@ impl TensorHost {
         present: u32,
         layer: u64,
         field: &str,
-    ) -> Result<(&TokenBatch, usize, DType), String> {
+    ) -> Result<(&ForwardBatch, usize, DType), String> {
         let batch = self.step()?;
         if self.state.is_none() {
             return Err("a forward lent no overwritten context".to_owned());

@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use engine::batch::cache::ContextPolicy;
-use engine::batch::{Batch, ErrorCode};
+use engine::batch::{ErrorCode, ScheduleOutput};
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, GenerationRequest, Lend, MigrationCause, RequestId};
 use storage::Key;
@@ -206,7 +206,7 @@ fn resubmitted(
     harness: &mut Harness,
     mut request: GenerationRequest,
     generated: Vec<u32>,
-) -> Vec<Batch> {
+) -> Vec<ScheduleOutput> {
     let id = request.request_id;
     let before = harness.batches().len();
     request.generated_token_ids = generated;
@@ -219,7 +219,13 @@ fn resubmitted(
 
 /// The resumed request `id` was not charged its generated tokens again, and its usage counts its
 /// original prompt and every token of both lives; its first call, a decode, wrote `positions`.
-fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], positions: &[i32]) {
+fn continued(
+    harness: &Harness,
+    id: RequestId,
+    prompt: u32,
+    batches: &[ScheduleOutput],
+    positions: &[i32],
+) {
     let Some(Event::Finished {
         reason,
         prompt_tokens,

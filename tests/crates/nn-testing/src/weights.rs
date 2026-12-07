@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use nn::{Device, Result, RetainedWeights, Shape, Tensor, WeightKey};
+use weights::{Device, Result, RetainedWeights, Shape, Tensor, WeightKey};
 
 /// Retained storage on the CPU device: every published weight is a CPU tensor holding its bytes.
 #[derive(Default)]

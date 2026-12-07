@@ -7,9 +7,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
-use nn::functional::{WeightOrder, linear};
-use nn::{ExpertExchange, TokenBatch};
+use crate::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
+use ops::gemm::WeightOrder;
+use ops::{ExpertExchange, ForwardBatch};
 
 use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
@@ -55,12 +55,26 @@ pub(crate) fn packages() -> Arc<dyn ops::Packages> {
 
 /// The tests' normalization: `x` scaled by `gain`, one `elementwise_binary` launch, whose
 /// weight a model regains.
-pub(crate) fn scaled(x: &Tensor, gain: &Tensor) -> nn::Result<Tensor> {
+/// Dense projection `x · weightᵀ` through `ops::gemm::Gemm` for graph unit tests.
+fn linear(x: &Tensor, weight: &Tensor, order: WeightOrder) -> ops::Result<Tensor> {
+    let out = ops::empty((x.dims()[0], weight.dims()[0]), x.dtype())?;
+    ops::call::<ops::gemm::Gemm>(ops::gemm::Args {
+        input: ops::operand(x)?,
+        weight: ops::operand(weight)?,
+        bias: None,
+        out: ops::operand(&out)?,
+        alpha: 1.0,
+        order,
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn scaled(x: &Tensor, gain: &Tensor) -> ops::Result<Tensor> {
     Ok(x.broadcast_mul(gain)?)
 }
 
 /// The tests' embedding: the rows of `table` the ids name, one `index` launch.
-pub(crate) fn embedded(ids: &Tensor, table: &Tensor) -> nn::Result<Tensor> {
+pub(crate) fn embedded(ids: &Tensor, table: &Tensor) -> ops::Result<Tensor> {
     Ok(table.index_select(ids, 0)?)
 }
 
@@ -118,18 +132,18 @@ fn unread() -> Blocks {
 }
 
 impl Tiny {
-    fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
+    fn embed_input_ids(&self, ids: &Tensor) -> ops::Result<Tensor> {
         embedded(ids, &self.table)
     }
 
     fn forward(
         &self,
-        batch: &TokenBatch,
+        batch: &ForwardBatch,
         _pages: &Blocks,
         _state: Option<&View>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
-    ) -> nn::Result<Tensor> {
+    ) -> ops::Result<Tensor> {
         ops::profiler::range("Decoder", "model.decoder", || {
             // A host value whose shape follows from the bucket and whose value is the step's:
             // one FP32 per token, moved to the device of the rows it meets.
@@ -155,8 +169,8 @@ impl Tiny {
         })
     }
 
-    fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
-        linear(hidden, &self.head, None, WeightOrder::NxK)
+    fn compute_logits(&self, hidden: &Tensor) -> ops::Result<Tensor> {
+        linear(hidden, &self.head, WeightOrder::NxK)
     }
 }
 
@@ -196,13 +210,13 @@ impl Forward for TinyRunner {
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
         let rows = bucket.rows as usize;
-        let batch = TokenBatch {
+        let batch = ForwardBatch {
             token_ids: None,
             token_history: None,
             positions: self.column(POSITIONS, rows, DType::I32)?,
             seq_lens: self.column(LENGTHS, rows, DType::U32)?,
             query_offsets: self.column(OFFSETS, rows + 1, DType::U32)?,
-            queries: nn::spans(&self.column(OFFSETS, rows + 1, DType::U32)?)?,
+            queries: ops::spans(&self.column(OFFSETS, rows + 1, DType::U32)?)?,
             logits_rows: self.column(IDS, rows, DType::U32)?,
             decode: true,
             page_size: 16,
@@ -259,7 +273,7 @@ impl Runner for TinyRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         let bucket = self
             .graphs
             .select(|bucket| bucket.holds(&batch.shape))
@@ -278,7 +292,7 @@ impl Runner for TinyRunner {
 
     fn execute(
         &mut self,
-        _batch: &Batch,
+        _batch: &ScheduleOutput,
         _tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("a runner with no device executes nothing"))
@@ -286,8 +300,8 @@ impl Runner for TinyRunner {
 }
 
 /// A decode batch of `ids`, whose model reads keys up to `bound`.
-fn batch(ids: &[i32], bound: u32) -> Batch {
-    Batch {
+fn batch(ids: &[i32], bound: u32) -> ScheduleOutput {
+    ScheduleOutput {
         id: BatchId(1),
         group: GroupId(0),
         function: Cow::Borrowed("decode"),
@@ -596,13 +610,13 @@ impl Runner for Writes {
         }))
     }
 
-    fn prepare_inputs(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, _batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         Err(Error::State("the runner only profiles"))
     }
 
     fn execute(
         &mut self,
-        _batch: &Batch,
+        _batch: &ScheduleOutput,
         _tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the runner only profiles"))

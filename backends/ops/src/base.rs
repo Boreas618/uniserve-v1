@@ -259,6 +259,10 @@ pub enum Error {
     /// A graph break's host work failed, or the break was stated where nothing takes it.
     #[error("a graph break: {0}")]
     Break(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// A tensor operation failed: operands of incompatible shapes, element types, or devices.
+    #[error(transparent)]
+    Tensor(tensor::Error),
 }
 
 impl Error {
@@ -269,12 +273,41 @@ impl Error {
             problem: problem.into(),
         }
     }
+
+    /// A shape or layout disagreement reported by `owner`.
+    pub fn shape(owner: &'static str, problem: impl Into<String>) -> Self {
+        Self::Shape(format!("{owner}: {}", problem.into()))
+    }
+}
+
+impl From<tensor::Error> for Error {
+    /// The tensor library's failure, recovering the typed `ops::Error` when the tensor library
+    /// carried one boxed across its backend trait boundary.
+    fn from(error: tensor::Error) -> Self {
+        match error {
+            tensor::Error::WithBacktrace { inner, backtrace } => match Self::from(*inner) {
+                Self::Tensor(inner) => Self::Tensor(tensor::Error::WithBacktrace {
+                    inner: Box::new(inner),
+                    backtrace,
+                }),
+                typed => typed,
+            },
+            tensor::Error::Backend(source) => match source.downcast::<Self>() {
+                Ok(own) => *own,
+                Err(source) => Self::Tensor(tensor::Error::Backend(source)),
+            },
+            other => Self::Tensor(other),
+        }
+    }
 }
 
 impl From<Error> for tensor::Error {
     /// The failure as the tensor library carries it across its backend traits.
     fn from(error: Error) -> Self {
-        Self::Backend(Box::new(error))
+        match error {
+            Error::Tensor(error) => error,
+            other => Self::Backend(Box::new(other)),
+        }
     }
 }
 

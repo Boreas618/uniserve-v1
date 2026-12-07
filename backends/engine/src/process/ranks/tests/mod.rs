@@ -16,7 +16,7 @@ use crate::memory::client::StorageClient;
 use crate::memory::pool::KvCacheMemory;
 use crate::runner::graphs::Graphs;
 use crate::runner::model::Model;
-use crate::runner::step::StepRunner;
+use crate::runner::step;
 use std::sync::Arc;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, SLOTS, StorageServer, launch};
@@ -472,9 +472,9 @@ fn a_shape_that_starts_speculating_steps_through_spare_pages_of_its_own() {
 
     // The serving rank's runner over its own arena, and the shape of three drafts measured
     // beside it with the model those drafts load.
-    let inputs = StepRunner::input_bytes(&text.config, text.model.as_ref()).unwrap();
+    let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref()).unwrap();
     let graphs = Graphs::meta(Arc::clone(&rank.kernels), inputs);
-    let runner = StepRunner::over_cache(
+    let runner = step::ModelRunner::over_cache(
         Arc::clone(&text.model),
         text.config.clone(),
         graphs,

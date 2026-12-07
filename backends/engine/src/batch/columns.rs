@@ -8,7 +8,7 @@
 
 use hlse::sampling::ban_words;
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
-use nn::NO_SLOT;
+use ops::NO_SLOT;
 
 use super::{ValidationError, ValidationResult};
 

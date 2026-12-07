@@ -74,7 +74,7 @@ impl Rgb24Frames<'_> {
 
 /// An audio or video file's demuxer and streams.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Container {
+pub struct ContainerFormat {
     /// The demuxer's names, as FFmpeg states them (`mov,mp4,m4a,3gp,3g2,mj2`).
     pub format_name: String,
     /// The first video stream that is not cover art.
@@ -83,7 +83,7 @@ pub struct Container {
     pub audio: Option<AudioStream>,
 }
 
-impl Container {
+impl ContainerFormat {
     /// Whether one of the demuxer's names is `name`.
     pub fn is_format(&self, name: &str) -> bool {
         self.format_name
