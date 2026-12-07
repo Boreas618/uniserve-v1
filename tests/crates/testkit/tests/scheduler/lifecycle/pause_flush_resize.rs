@@ -1899,3 +1899,93 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
         "demoted unheld tail block must remain loadable from host tier"
     );
 }
+
+/// In steady-state dual-arena mode (`free_pool == 0`), when `kv_ro` fills with pinned blocks of
+/// active requests and `kv_rw` holds spare segments, `RwToRo` shifts expand `kv_ro` past the
+/// historical `2 * low_watermark + batch` wall down to the compact `rw_keep` floor without
+/// triggering `RoToRw` ping-pong, and all concurrent requests complete cleanly.
+#[test]
+fn dual_arena_steady_state_rw_to_ro_expands_without_ping_pong() {
+    let pool_units = 128u32;
+    let mut rw_mapped = 104u32;
+    let mut ro_mapped = 24u32;
+    let mut harness = Deployment::tokens()
+        .batch(8, 16)
+        .chunk(16)
+        .kv_units(rw_mapped)
+        .dual_arena(ro_mapped)
+        .kv_limit(pool_units)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units));
+
+    // Submit 8 concurrent decode-heavy requests (each prefills 3 blocks and decodes 8 more blocks,
+    // pinning ~88 blocks in `kv_ro` while holding only active decode tails in `kv_rw` — expanding
+    // `kv_ro` well past initial `ro_mapped = 24` and past the historical `rw_high` wall).
+    let ids: Vec<_> = (1u64..=8)
+        .map(|seq| harness.submit(token(seq, 12, 32)))
+        .collect();
+
+    let mut seen_outputs = harness.outputs().len();
+    let mut rw_to_ro_shifts = 0usize;
+    let mut ro_to_rw_shifts = 0usize;
+    let mut trace = Vec::new();
+    for _ in 0..800 {
+        harness.step();
+        let all_outputs = harness.outputs();
+        let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                } => Some((*target, *donor, *units)),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = all_outputs.len();
+        for (target, donor, units) in pending {
+            trace.push((target, donor, units, rw_mapped, ro_mapped));
+            if target == ro && donor == rw {
+                let shift = units.min(rw_mapped.saturating_sub(1));
+                rw_to_ro_shifts += 1;
+                rw_mapped -= shift;
+                ro_mapped += shift;
+                let (tx_rw, rx_rw) = bounded(1);
+                harness.apply(Message::Resize(rw, rw_mapped, tx_rw));
+                let (tx_ro, rx_ro) = bounded(1);
+                harness.apply(Message::Resize(ro, ro_mapped, tx_ro));
+                harness.run_until(20, |_| !rx_rw.is_empty() && !rx_ro.is_empty());
+                let _ = rx_rw.try_recv();
+                let _ = rx_ro.try_recv();
+            } else if target == rw && donor == ro {
+                ro_to_rw_shifts += 1;
+                let (tx_rw, rx_rw) = bounded(1);
+                harness.apply(Message::Resize(rw, rw_mapped, tx_rw));
+                harness.run_until(20, |_| !rx_rw.is_empty());
+                let _ = rx_rw.try_recv();
+            }
+        }
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "steady-state dual-arena request {id:?} must finish cleanly: {:?}",
+            harness.terminal(id)
+        );
+    }
+    assert!(
+        rw_to_ro_shifts > 0 && ro_mapped > 24,
+        "expected kv_ro to expand from spare kv_rw segments (shifts={rw_to_ro_shifts}, ro_mapped={ro_mapped}, trace={trace:?})"
+    );
+    assert_eq!(
+        ro_to_rw_shifts, 0,
+        "steady-state RwToRo expansion must not trigger RoToRw ping-pong while kv_rw stays above headroom; trace={trace:?}"
+    );
+}

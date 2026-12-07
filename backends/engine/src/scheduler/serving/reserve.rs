@@ -339,12 +339,15 @@ impl Scheduler {
             for (arena, lack_bytes) in wanted.bytes() {
                 if let Some((rw, ro)) = self.dual_pair(arena)
                     && arena == rw
-                    && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
+                    && (self.free_pool_bytes(rw, ro) > 0
+                        || (self.allocator.bytes(ro) > 0
+                            && self.immutable_has_shiftable_room(index, ro)))
                 {
                     // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
                     // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
                     // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
-                    // or shift the frontier `ro -> rw` instead.
+                    // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
+                    // whole free segment or an unheld cached block to give up).
                     self.request_arena_expansion(rw, lack_bytes, false, 0);
                 }
             }
@@ -378,18 +381,21 @@ impl Scheduler {
             seen_rw.push(rw);
             let (rw_held, rw_size) = self.allocator.usage(rw);
             let rw_free = rw_size.saturating_sub(rw_held);
-            let low = self.dual_low_watermark_bytes(rw);
-            if rw_free < low {
-                let lack = low.saturating_sub(rw_free);
-                if self.free_pool_bytes(rw, ro) > 0 {
+            if self.free_pool_bytes(rw, ro) > 0 {
+                let low = self.dual_low_watermark_bytes(rw);
+                if rw_free < low {
+                    let lack = low.saturating_sub(rw_free);
                     self.request_arena_expansion(rw, lack, false, 0);
-                } else if self.allocator.bytes(ro) > 0 {
-                    let (ro_held, ro_size) = self.allocator.usage(ro);
-                    let has_unheld = (0..self.contexts.len())
-                        .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
-                    if ro_size > ro_held || has_unheld {
-                        self.request_arena_expansion(rw, lack, false, 0);
-                    }
+                }
+            } else if self.allocator.bytes(ro) > 0 {
+                // Once `free_pool == 0`, trigger proactive `RoToRw` only below the compact
+                // steady-state headroom band (`steady_rw_headroom_units`) and only when `ro`
+                // holds at least one whole free segment or an unheld cached block (never
+                // sub-segment tail fragmentation).
+                let steady = self.dual_steady_rw_headroom_bytes(rw);
+                if rw_free < steady && self.immutable_has_shiftable_room(index, ro) {
+                    let lack = steady.saturating_sub(rw_free);
+                    self.request_arena_expansion(rw, lack, false, 0);
                 }
             }
         }
@@ -501,6 +507,18 @@ impl Scheduler {
         }
     }
 
+    /// Whether immutable arena `ro` on group `index` holds at least one whole free segment or an
+    /// unheld cached block that proactive `RoToRw` compaction could actually reclaim (preventing
+    /// doomed 0-segment `Bound` attempts on sub-segment tail fragmentation).
+    fn immutable_has_shiftable_room(&self, index: usize, ro: u32) -> bool {
+        let (ro_held, ro_size) = self.allocator.usage(ro);
+        let ro_part = self.part(ro).max(1);
+        let has_free_seg = ro_size.saturating_sub(ro_held) >= ro_part;
+        let has_unheld = (0..self.contexts.len())
+            .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
+        has_free_seg || has_unheld
+    }
+
     /// Whether immutable arena `ro` on group `index` still has cold unheld cached blocks or
     /// already-dispatched evictions returning to `ro` (so `ro` must recycle in place instead of
     /// stealing physical segments from `rw`).
@@ -567,8 +585,27 @@ impl Scheduler {
             }
         }
         if total_evicted == 0 && !ro_bounded {
-            self.request_arena_expansion(ro, missing_bytes, any_ro_reclaimable, 0);
+            let rw_reserve = if any_ro_reclaimable {
+                0
+            } else {
+                self.dual_rw_reserve_bytes(rw)
+            };
+            self.request_arena_expansion(ro, missing_bytes, any_ro_reclaimable, rw_reserve);
         }
+    }
+
+    /// Step reserve bytes required in mutable arena `rw` across all groups that map it, so
+    /// reactive publish relief (`relieve_immutable_publish`) respects the same `rw_keep` floor as
+    /// proactive [`Self::refill_immutable`].
+    fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
+        let mut need = Places::default();
+        for (index, group) in self.groups.iter().enumerate() {
+            let horizon = group.config.queue_depth.max(1) + 1;
+            for class in self.class_rooms(index, horizon) {
+                need.add_all(&class.places, class.demand);
+            }
+        }
+        need.bytes().get(&rw).copied().unwrap_or(0)
     }
 
     /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`) for
@@ -657,6 +694,18 @@ impl Scheduler {
         (now, after_moves)
     }
 
+    /// O(1) count of named unheld shared blocks belonging to layout class `class` on group
+    /// `index`, matching the verified `unheld_named` index in `core::contexts`.
+    pub(super) fn unheld_named_for_class(&self, index: usize, class: u8) -> usize {
+        let contexts = self.serving.contexts();
+        self.contexts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c == class)
+            .map(|(ctx, _)| contexts.unheld_named_count(index, ctx))
+            .sum()
+    }
+
     /// Evicts, for group `index`, the cached blocks no request of the group holds that the
     /// cache's least-recently-used order gives way first, superseded decode checkpoints ahead
     /// of all, among the blocks of the classes holding pages of a size `wanted` counts, until
@@ -669,11 +718,20 @@ impl Scheduler {
         classes: &[ClassRoom],
         completed: u64,
     ) -> u64 {
+        let single_group = self.groups.len() <= 1;
         let contexts = self.serving.contexts();
         let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
 
         let mut candidates: Vec<Candidate> = Vec::new();
         for class in classes {
+            // Skip scanning `Blocks::unheld` altogether when the verified `unheld_named` index
+            // confirms zero unheld named blocks exist for this class on `index`, and clamp
+            // `limit` on single-group schedulers so scanning stops at the last unheld block
+            // instead of walking tens of thousands of held blocks.
+            let unheld_for_class = self.unheld_named_for_class(index, class.class);
+            if unheld_for_class == 0 {
+                continue;
+            }
             // The blocks of the class that cover its share of the most lacking size it holds.
             let limit = class
                 .places
@@ -685,7 +743,10 @@ impl Scheduler {
             if limit == 0 {
                 continue;
             }
-            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let mut limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            if single_group {
+                limit = limit.min(unheld_for_class);
+            }
             for (block, released) in self.blocks.oldest_unheld(class.class, limit, holders) {
                 candidates.push(Candidate {
                     block,
