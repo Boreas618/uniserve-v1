@@ -1022,8 +1022,9 @@ impl Arena {
     }
 
     /// Cold-start working-buffer pre-mapping: maps any parked free-pool segments into `Mutable`
-    /// (up to `warm_rw_segments(N)`) and the remainder into `Immutable` in one batched VMM call
-    /// per subregion.
+    /// (up to `warm_rw_segments(N)`) and maps only leading `Immutable`-owned (`column = 0`)
+    /// parked handles into `Immutable` in one batched VMM call per subregion. Never pushes
+    /// epoch-private `Mutable` (`column = 3`) handles into shared `ImmutableArena` slots.
     pub(crate) fn premap_initial_buffers(&mut self) -> Result<()> {
         let (want_rw, want_ro) = {
             let Some(segments) = self.device.as_ref().and_then(|d| d.segments.as_ref()) else {
@@ -1041,7 +1042,14 @@ impl Arena {
             let want_rw = rw_target
                 .saturating_sub(dual.pool.rw_held() as u32)
                 .min(free);
-            let want_ro = free.saturating_sub(want_rw);
+            let remaining = free.saturating_sub(want_rw);
+            let ro_owned_front = dual
+                .pool
+                .free_slots()
+                .iter()
+                .take_while(|h| h.owner == Subregion::Immutable)
+                .count() as u32;
+            let want_ro = remaining.min(ro_owned_front);
             (want_rw, want_ro)
         };
         if want_rw > 0 {
@@ -3334,5 +3342,38 @@ mod tests {
             shell.plan_restore_parts(Subregion::Mutable, 2),
             (vec![rw_start + 2, rw_start + 3], None)
         );
+
+        // Case 4 (`#746` Stage 5): after `RoToRw` migrates an `Immutable`-owned segment into
+        // `rw_slots`, parked `Mutable`-owned handles in `free_slots` must never be counted as
+        // `Immutable`-owned for `premap_initial_buffers`, while `Immutable`-owned handles pushed
+        // to the front ARE counted.
+        let mut shell = make_shell(8, 1, 2);
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        let _ = shell.pool.next();
+        let _ = park_planned(&mut shell, Subregion::Mutable, 2);
+        let ro_front_mutable_only = shell
+            .pool
+            .free_slots()
+            .iter()
+            .take_while(|h| h.owner == Subregion::Immutable)
+            .count();
+        assert_eq!(ro_front_mutable_only, 0);
+        let _ = park_planned(&mut shell, Subregion::Immutable, 2);
+        let ro_front_with_ro = shell
+            .pool
+            .free_slots()
+            .iter()
+            .take_while(|h| h.owner == Subregion::Immutable)
+            .count();
+        assert_eq!(ro_front_with_ro, 2);
     }
 }
