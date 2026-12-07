@@ -1558,3 +1558,296 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         "expected bounded mapped ReleaseSegments(kv_ro, from=1, bounded_mapped=Some(1)), got {ops:?}"
     );
 }
+
+/// Regression test (Defect U, engine side): an engine whose KV region ranks live exclusively on
+/// `gpu_owned` must ignore an `Event::Reclaim` for foreign `gpu_foreign` without touching
+/// `SwitchHostState::active_gpus` or reporting `exhausted = true` to the Storage Server, while
+/// still reporting `exhausted = true` for `gpu_owned` when no releasable segments past segment 0
+/// remain.
+#[test]
+fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned_gpu_exhausted() {
+    use std::time::Duration;
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+
+    let server = StorageServer::start();
+    let gpu_owned = [0x31_u8; 16];
+    let gpu_foreign = [0x32_u8; 16];
+    let limit = 1000;
+    let claim1 = server.claim(1);
+    let claim2 = server.claim(2);
+
+    // Connect this engine's head (`epoch=1, generation=1`) and worker (`generation=1`) on
+    // `gpu_owned` with ONLY segment 0 (no releasable tail past segment 0), plus a sibling replica
+    // (`epoch=1, generation=2`) on `gpu_foreign`.
+    let mut owned_layout = layout(1);
+    owned_layout.regions[0].segments.truncate(1);
+    let mut client = head(&server, 1);
+    let _pairs = client.open(owned_layout).unwrap();
+    let head = Mutex::new(client);
+
+    let mut owned_worker = storage::Client::connect(
+        &server.socket,
+        storage::Role::Worker {
+            scope: storage::Scope {
+                deployment: DEPLOYMENT.to_owned(),
+                group: "model-0".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim: storage::Claim(claim1),
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    owned_worker
+        .reserve(
+            gpu_owned,
+            2000,
+            Some(limit),
+            vec![(storage::StorageTag::Private, 800)],
+        )
+        .unwrap();
+
+    let mut foreign_head = storage::Client::connect(
+        &server.socket,
+        storage::Role::Head {
+            deployment: DEPLOYMENT.to_owned(),
+            epoch: 1,
+            generation: 2,
+            claim: Some(storage::Claim(claim1)),
+        },
+    )
+    .unwrap();
+    let mut foreign_worker = storage::Client::connect(
+        &server.socket,
+        storage::Role::Worker {
+            scope: storage::Scope {
+                deployment: DEPLOYMENT.to_owned(),
+                group: "model-1".to_owned(),
+                rank: 0,
+            },
+            generation: 2,
+            claim: storage::Claim(claim1),
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    foreign_worker
+        .reserve(
+            gpu_foreign,
+            2000,
+            Some(limit),
+            vec![(storage::StorageTag::Private, 800)],
+        )
+        .unwrap();
+
+    // Mock peer rank serving ONLY `gpu_owned`, with only segment 0 (no releasable tail).
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        let mut queried_info = Vec::new();
+        let mut reported_reclaimed = Vec::new();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match &operation {
+                        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                            gpu_owned,
+                            crate::process::binding::Room {
+                                quota: limit,
+                                free: 200,
+                                elsewhere: 0,
+                                quota_deficit: 0,
+                            },
+                            256,
+                        )]),
+                        DataOperation::SegmentTables { .. } => OperatedReply::Tables(vec![Some(
+                            crate::memory::pool::info::CacheTable {
+                                segments: vec![crate::memory::pool::info::CacheSegment {
+                                    epoch: 1,
+                                    ordinal: 0,
+                                    units: 4,
+                                }],
+                                held: 1,
+                            },
+                        )]),
+                        DataOperation::ReclaimGpuInfo { gpu } => {
+                            queried_info.push(*gpu);
+                            OperatedReply::ReclaimGpuInfo(
+                                crate::memory::client::ReclaimGpuInfo::default(),
+                            )
+                        }
+                        DataOperation::ReportReclaimed { gpu, exhausted } => {
+                            reported_reclaimed.push((*gpu, *exhausted));
+                            OperatedReply::Unit
+                        }
+                        other => panic!("unexpected peer op: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+                MainProcessRequest::Close => break,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+        (queried_info, reported_reclaimed)
+    });
+
+    let (_, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(1, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    );
+    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+
+    // Queue an epoch-2 admission on `gpu_foreign` so any erroneous `reclaimed(gpu_foreign, true)`
+    // would be observable both via `active_gpus` and via `target_foreign` failing.
+    let socket_foreign = server.socket.clone();
+    let target_foreign = std::thread::spawn(move || {
+        let mut w = storage::Client::connect(
+            &socket_foreign,
+            storage::Role::Worker {
+                scope: storage::Scope {
+                    deployment: DEPLOYMENT.to_owned(),
+                    group: "model-1".to_owned(),
+                    rank: 0,
+                },
+                generation: 3,
+                claim: storage::Claim(claim2),
+                epoch: 2,
+            },
+        )
+        .unwrap();
+        w.reserve(
+            gpu_foreign,
+            2000,
+            Some(limit),
+            vec![(storage::StorageTag::Private, 400)],
+        )
+    });
+    let deadline = std::time::Instant::now() + LONG;
+    let ev = match foreign_head.wait_next_event(None, Some(deadline)).unwrap() {
+        storage::client::Wait::Done((ev, _)) => ev,
+        other => panic!("expected Event::Reclaim for gpu_foreign, got {other:?}"),
+    };
+    assert_eq!(
+        ev,
+        storage::protocol::Event::Reclaim {
+            gpu: gpu_foreign,
+            bytes: 200,
+        }
+    );
+
+    // 1. Invoking reclaim on this `gpu_owned`-only engine for `gpu_foreign` must be a clean no-op:
+    //    `target_foreign` stays queued and no `ReclaimGpuInfo`/`ReportReclaimed` is issued.
+    super::reclaim::reclaim_gpu_with_budgets(
+        &[],
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu_foreign,
+        200,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(
+        !target_foreign.is_finished(),
+        "foreign GPU reclaim must not report exhausted or abort sibling epoch-2 admission"
+    );
+
+    // 2. Invoking reclaim for `gpu_owned` (which has only segment 0) MUST still report exhausted.
+    let socket_owned = server.socket.clone();
+    let target_owned = std::thread::spawn(move || {
+        let mut w = storage::Client::connect(
+            &socket_owned,
+            storage::Role::Worker {
+                scope: storage::Scope {
+                    deployment: DEPLOYMENT.to_owned(),
+                    group: "model-0".to_owned(),
+                    rank: 0,
+                },
+                generation: 4,
+                claim: storage::Claim(claim2),
+                epoch: 2,
+            },
+        )
+        .unwrap();
+        w.reserve(
+            gpu_owned,
+            2000,
+            Some(limit),
+            vec![(storage::StorageTag::Private, 400)],
+        )
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    super::reclaim::reclaim_gpu_with_budgets(
+        &[],
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu_owned,
+        200,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    // Release foreign_worker so `target_foreign` finishes cleanly and confirm `peer_thread` saw
+    // `ReclaimGpuInfo(gpu_owned)` and `ReportReclaimed(gpu_owned, true)` and never `gpu_foreign`.
+    foreign_worker
+        .reserve(
+            gpu_foreign,
+            2000,
+            Some(limit),
+            vec![(storage::StorageTag::Private, 600)],
+        )
+        .unwrap();
+    target_foreign.join().unwrap().unwrap();
+
+    // `binding` has no local ranks and 1 remote, so `report_reclaimed(gpu_owned, true)` routed to
+    // the peer; expire `target_owned` cleanly before joining.
+    let mut daemon = storage::Client::connect(
+        &server.socket,
+        storage::Role::Head {
+            deployment: DEPLOYMENT.to_owned(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let _ = daemon.expire_pending(DEPLOYMENT.to_owned(), 2);
+    let _ = target_owned.join();
+
+    drop(binding);
+    remote.close();
+    let (queried_info, reported) = peer_thread.join().unwrap();
+    assert_eq!(
+        queried_info,
+        vec![gpu_owned],
+        "expected ReclaimGpuInfo ONLY for gpu_owned and never for gpu_foreign"
+    );
+    assert_eq!(
+        reported,
+        vec![(gpu_owned, true)],
+        "expected exhausted report ONLY for gpu_owned and never for gpu_foreign"
+    );
+}

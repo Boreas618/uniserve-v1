@@ -863,6 +863,10 @@ impl Server {
     /// Handles [`Request::Reclaimed`]: records an engine head's progress or exhaustion on `gpu`,
     /// absorbs any unabsorbed overruns, and immediately retries pending entries (or fails any
     /// positive-shortfall pending entry whose targets are all exhausted).
+    ///
+    /// Ignores `exhausted = true` reports from an engine head whose workers are placed exclusively
+    /// on other GPUs (for example, a sibling prefill replica on GPU 0 while a decode replica of
+    /// the same `(deployment, epoch)` holds reclaimable KV cache segments on GPU 1).
     pub(super) fn reclaimed(
         &mut self,
         proc_id: ClientId,
@@ -871,6 +875,14 @@ impl Server {
     ) -> Result<Handling, (ErrorKind, String)> {
         let location = self.names.location_id(Location::Device { gpu })?;
         self.absorb_overruns(location);
+        if exhausted && !self.head_handles_gpu(proc_id, location) {
+            tracing::debug!(
+                proc_id,
+                gpu = %platform::DeviceUuid(gpu),
+                "ignoring reclaim exhausted report from engine head not resident on GPU"
+            );
+            return Ok(Handling::ok(Response::ReclaimNoted));
+        }
         self.step_reclaim(ReclaimInput::Reclaimed {
             proc_id,
             gpu: location,
@@ -1026,8 +1038,15 @@ impl Server {
                     && self.reclaim.queue.pending_on(loc).is_empty()
             })
             .collect();
-        for gpu in gpus {
-            for &cid in &heads {
+        for &cid in &heads {
+            let head_gpus = self.head_gpu_locations(cid);
+            for &gpu in &gpus {
+                if let Some(loc) = self.names.find_gpu(&gpu)
+                    && !head_gpus.is_empty()
+                    && !head_gpus.contains(&loc)
+                {
+                    continue;
+                }
                 self.events
                     .push((cid, Event::LiftReclaim { gpu }, Vec::new()));
             }
@@ -1511,13 +1530,108 @@ impl Server {
             .collect()
     }
 
-    /// Whether `proc_id` is a connected engine head (`Role::Head` with `epoch > 0` and version
-    /// `>= 51`) that consumes [`Event::Reclaim`] / [`Event::LiftReclaim`].
-    fn is_reclaim_listener(&self, proc_id: ClientId) -> bool {
-        self.clients.get(&proc_id).is_some_and(|client| {
-            client.version >= 51
-                && matches!(client.role, Some(Role::Head { epoch, .. }) if epoch > 0)
-        })
+    /// Returns the GPU locations where the engine identified by `head_id`
+    /// (`Role::Head { deployment, epoch, generation }`, `epoch > 0`) currently holds process
+    /// reservations or ledger storages via its matching-generation workers.
+    ///
+    /// An empty set means this engine head has no placed workers on any GPU yet (for example, a
+    /// freshly relaunched head connecting after a crash before its workers reserve).
+    fn head_gpu_locations(&self, head_id: ClientId) -> BTreeSet<LocationId> {
+        let Some(client) = self.clients.get(&head_id) else {
+            return BTreeSet::new();
+        };
+        let Some(Role::Head {
+            deployment,
+            epoch,
+            generation,
+            ..
+        }) = &client.role
+        else {
+            return BTreeSet::new();
+        };
+        if *epoch == 0 {
+            return BTreeSet::new();
+        }
+        let Some(dep) = self.names.find_deployment(deployment) else {
+            return BTreeSet::new();
+        };
+        let mut gpus = BTreeSet::new();
+        for (_, proc_state) in self.ledger.list_procs() {
+            if proc_state.identity.deployment == dep
+                && proc_state.epoch == *epoch
+                && proc_state.identity.generation == *generation
+            {
+                for &((loc, _), bytes) in &proc_state.reservations {
+                    if bytes > 0 && self.names.gpu(loc).is_some() {
+                        gpus.insert(loc);
+                    }
+                }
+                let mut scope_locs = BTreeSet::new();
+                self.tally.extend_scope_locations(
+                    dep,
+                    proc_state.identity.scope,
+                    *epoch,
+                    &mut scope_locs,
+                );
+                for loc in scope_locs {
+                    if self.names.gpu(loc).is_some() {
+                        gpus.insert(loc);
+                    }
+                }
+            }
+        }
+        gpus
+    }
+
+    /// Connected engine heads of `(dep, epoch)` responsible for reclaiming `location`:
+    /// - if one or more connected heads of `(dep, epoch)` have matching-generation workers holding
+    ///   reservations or storages on `location`, returns exactly those resident heads;
+    /// - otherwise (for example, a freshly relaunched head whose superseded workers or retained
+    ///   segments still occupy `location`), falls back to heads of `(dep, epoch)` with no placed
+    ///   workers on any other GPU, excluding heads placed exclusively on other GPUs.
+    fn reclaim_heads_for_gpu(
+        &self,
+        dep: DeploymentId,
+        epoch: u64,
+        location: LocationId,
+    ) -> Vec<ClientId> {
+        let mut resident = Vec::new();
+        let mut unplaced = Vec::new();
+        for cid in self.connected_engine_heads(dep, epoch) {
+            let gpus = self.head_gpu_locations(cid);
+            if gpus.contains(&location) {
+                resident.push(cid);
+            } else if gpus.is_empty() {
+                unplaced.push(cid);
+            }
+        }
+        if !resident.is_empty() {
+            resident
+        } else {
+            unplaced
+        }
+    }
+
+    /// Whether connected engine head `head_id` is an eligible reclaim listener and reporter for
+    /// `location` under its `(deployment, epoch)`.
+    fn head_handles_gpu(&self, head_id: ClientId, location: LocationId) -> bool {
+        let Some(client) = self.clients.get(&head_id) else {
+            return false;
+        };
+        let Some(Role::Head {
+            deployment, epoch, ..
+        }) = &client.role
+        else {
+            return false;
+        };
+        if *epoch == 0 || client.version < 51 {
+            return false;
+        }
+        let Some(dep) = self.names.find_deployment(deployment) else {
+            return false;
+        };
+        self.reclaim_heads_for_gpu(dep, *epoch, location)
+            .contains(&head_id)
     }
 
     /// Returns `(DeploymentId, epoch)` for a connected worker `proc_id`.
@@ -1549,7 +1663,7 @@ impl Server {
                     ..
                 } => {
                     if let Some(gpu_uuid) = self.names.gpu(gpu)
-                        && self.is_reclaim_listener(proc_id)
+                        && self.head_handles_gpu(proc_id, gpu)
                     {
                         self.events.push((
                             proc_id,
@@ -1567,7 +1681,7 @@ impl Server {
                     epoch,
                 } => {
                     if let Some(gpu_uuid) = self.names.gpu(gpu) {
-                        for cid in self.connected_engine_heads(deployment, epoch) {
+                        for cid in self.reclaim_heads_for_gpu(deployment, epoch, gpu) {
                             self.events.push((
                                 cid,
                                 Event::LiftReclaim { gpu: gpu_uuid },
@@ -1677,7 +1791,7 @@ impl Server {
             .map(|d| (d.deployment, d.epoch))
             .collect();
         for (dep, epoch) in targets {
-            for cid in self.connected_engine_heads(dep, epoch) {
+            for cid in self.reclaim_heads_for_gpu(dep, epoch, location) {
                 self.events.push((
                     cid,
                     Event::Reclaim {

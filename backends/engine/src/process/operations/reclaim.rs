@@ -962,6 +962,54 @@ pub(super) fn reclaim_gpu_with_budgets(
     fast_wait: Duration,
     wait_budget: Duration,
 ) -> Result<()> {
+    // First determine whether this engine actually touches `gpu` (via its KV regions' rank rooms
+    // across local and peer ranks, falling back to `serves_gpu_or_rankless` if the session has no
+    // KV regions). A sibling replica of the same `(deployment, epoch)` placed exclusively on other
+    // GPUs must ignore foreign `Event::Reclaim` signals rather than polluting `active_gpus` or
+    // reporting `exhausted = true` on behalf of the entire epoch.
+    let mut touches_gpu = false;
+    let mut saw_kv_region = false;
+    let mut matching_regions = Vec::new();
+    {
+        let head = lock(head);
+        let (open, opened) = epoch::session(&head)?;
+        for index in epoch::kv_regions(open) {
+            let (Some(stated), Some(&(number, _))) =
+                (open.regions.get(index), opened.regions.get(index))
+            else {
+                continue;
+            };
+            saw_kv_region = true;
+            let groups = epoch::groups_of(open, index);
+            let rooms = binding.device_rooms(&groups, number)?;
+            // If the binding has ranks (real serving), only touch regions that include `gpu`;
+            // in rankless CPU tests (`rooms.is_empty()`), use `stated.part_bytes`.
+            let unit_bytes = if rooms.is_empty() {
+                touches_gpu = true;
+                stated.part_bytes
+            } else {
+                let Some(&(_, _, ub)) = rooms.iter().find(|(uuid, _, _)| *uuid == gpu) else {
+                    continue;
+                };
+                touches_gpu = true;
+                ub
+            };
+            let touched_gpus: Vec<[u8; 16]> = rooms.iter().map(|(uuid, _, _)| *uuid).collect();
+            matching_regions.push((index, number, groups, unit_bytes, touched_gpus));
+        }
+    }
+    if !saw_kv_region {
+        touches_gpu = binding.serves_gpu_or_rankless(gpu);
+    }
+    if !touches_gpu {
+        tracing::debug!(
+            gpu = %platform::DeviceUuid(gpu),
+            requested_bytes = bytes,
+            "ignoring Event::Reclaim for GPU not served by this engine"
+        );
+        return Ok(());
+    }
+
     lock(switch_host).active_gpus.insert(gpu);
 
     let info = gpu_reclaim_info(head, binding, gpu)?;
@@ -1001,14 +1049,11 @@ pub(super) fn reclaim_gpu_with_budgets(
             })
             .collect();
         let dual_mutable = epoch::dual_mutable_regions(open);
-        for index in epoch::kv_regions(open) {
-            let (Some(stated), Some(&(number, _))) =
-                (open.regions.get(index), opened.regions.get(index))
-            else {
+        for (index, number, groups, unit_bytes, touched_gpus) in matching_regions {
+            let Some(stated) = open.regions.get(index) else {
                 continue;
             };
             let unsegmented = dual_mutable.contains(&index);
-            let groups = epoch::groups_of(open, index);
             let table = epoch::region_segment_table(open, opened, binding, index, number, &groups)?;
             if table.len() <= 1 {
                 continue;
@@ -1028,19 +1073,7 @@ pub(super) fn reclaim_gpu_with_budgets(
             if releasable_units == 0 {
                 continue;
             }
-            let rooms = binding.device_rooms(&groups, number)?;
-            // If the binding has ranks (real serving), only touch regions that include `gpu`;
-            // in rankless CPU tests (`rooms.is_empty()`), use `stated.part_bytes`.
-            let unit_bytes = if rooms.is_empty() {
-                stated.part_bytes
-            } else {
-                let Some(&(_, _, ub)) = rooms.iter().find(|(uuid, _, _)| *uuid == gpu) else {
-                    continue;
-                };
-                ub
-            };
             let scheduler = epoch::scheduler_of(open, opened, number)?;
-            let touched_gpus: Vec<[u8; 16]> = rooms.iter().map(|(uuid, _, _)| *uuid).collect();
             candidates.push(ReclaimCandidate {
                 index,
                 name: stated.name.clone(),
