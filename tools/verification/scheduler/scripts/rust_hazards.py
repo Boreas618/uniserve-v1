@@ -118,6 +118,11 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
         "backends/engine/src/scheduler/serving/mod.rs",
         "if !self.hosted.contains(&class) || self.offered.contains(&key) {",
     ),
+    (
+        "ImportShortageExpand",
+        "backends/engine/src/scheduler/serving/blocks.rs",
+        "let expanded = self.expand_for_import_shortage(&needs, &in_flight);",
+    ),
 )
 
 HARNESS_RS = core_rs.COMMON_RS + core_rs.RUNS_RS + (HERE / "harness.rs").read_text()

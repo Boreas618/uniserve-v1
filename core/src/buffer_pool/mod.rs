@@ -14662,6 +14662,105 @@ impl BufferPool {
         }
     }
 
+    /// Reclaims unpinned (`refs == 1`) `imported_sources` entries owned by `client` whose blocks
+    /// reside in `region` when an allocation in `region` hits `Shortage`.
+    ///
+    /// Live owners (`refs >= 2`) keep their blocks undisturbed, other sessions' entries are
+    /// untouched, and every freed page emits `Completion::Freed` to `client`'s allocator so
+    /// shortage-parked imports and grows wake immediately instead of stranding unheld pre-copy
+    /// blocks while the lender session is still open.
+    pub(crate) fn evict_client_imported_in_region(&mut self, client: ClientId, region: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            regions_units_le(old(self).regions@, final(self).regions@),
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+    {
+        let mut stale: Vec<ImportSourceKey> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.imported_sources.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.imported_sources.keys_spec().len(),
+            decreases self.imported_sources.keys_spec().len() - i,
+        {
+            let key = *self.imported_sources.key_at(i);
+            let bid = *self.imported_sources.val_at(i);
+            if key.client == client
+                && self.block_refs(bid) == 1
+                && self.block_region(bid) == region
+            {
+                stale.push(key);
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < stale.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                regions_units_le(old(self).regions@, self.regions@),
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                0 <= k <= stale@.len(),
+            decreases stale@.len() - k,
+        {
+            let key = stale[k];
+            if let Some(idx) = self.imported_sources_find(&key) {
+                let bid = *self.imported_sources.val_at(idx);
+                if self.block_refs(bid) == 1 {
+                    proof {
+                        lemma_seq_sum_at(self.imported_sources.vals_spec(), idx as int, f_bid_count(bid));
+                        assert(block_refs_ok_fields(
+                            self.blocks@,
+                            self.ghost_held@,
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.holds.vals_spec(),
+                            self.borrows.vals_spec(),
+                            self.placing.vals_spec(),
+                            self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
+                            bid,
+                        ));
+                        lemma_subcounts_from_principal_refs(
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.copies.vals_spec(),
+                            bid,
+                        );
+                        assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
+                    }
+                    if let Some(rm) = self.imported_sources_remove(&key) {
+                        self.reclaim(rm);
+                    }
+                }
+            }
+            k = k + 1;
+        }
+    }
+
     pub(crate) fn traces_get(&self, task: (QueueId, RequestId)) -> Option<u64>
         requires
             self.traces.wf(),

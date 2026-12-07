@@ -1,8 +1,7 @@
 //! Shared prefix-cache blocks, publishing, pinning, releases, P/D handoff (lend/import), and
 //! cross-group migration.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap};
 
 use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
 use proto::request::RequestId;
@@ -1187,7 +1186,7 @@ impl Scheduler {
             super::super::PendingImport {
                 token: import,
                 request,
-                began: Instant::now(),
+                began: self.clock.now(),
                 submitted_at: None,
                 needs,
             },
@@ -1225,13 +1224,57 @@ impl Scheduler {
 
     /// Submits pending imports in `Serving::pending_import_order()` (most-progressed first) whose
     /// target arenas hold their pages now, subtracting already-submitted in-flight imports so
-    /// dual-arena `rw` pipelines imports cleanly. An import whose pages its group's arenas cannot
-    /// hold even at the size their regions are numbered to, or one waiting while the scheduler
-    /// drains, is given up so its request computes its prompt here.
+    /// dual-arena `rw` pipelines imports cleanly.
+    ///
+    /// - Any unsubmitted import (including one parked in `shortage_wait`) that has waited past
+    ///   `self.config.lease` is failed cleanly so it computes its prompt here and never pins
+    ///   `has_pending_imports()` (or blocks waiting non-continuations) forever.
+    /// - When a pending import's nominal needs exceed current `rw` room, asks the verified
+    ///   [`DualExpandPolicy`] to expand `kv_rw` (from `free_pool` or from `kv_ro` whenever `ro`
+    ///   holds more than its 1-segment floor).
+    /// - When no `rw` expansion was just launched and no import is in flight on its arenas, a
+    ///   local cross-representation import still probes `BufferPool::import` so session-scoped
+    ///   `imported_sources` deduplication can land the import without waiting on nominal full
+    ///   size (and, if it genuinely falls short, `BufferPool` reclaims unheld `imported_sources`
+    ///   and `import_short` parks it via `Input::DeferShortage` with zero spin).
     pub(in crate::scheduler) fn submit_roomed_imports(&mut self) {
         if !self.serving.has_pending_imports() {
             return;
         }
+        let now = self.clock.now();
+        let lease = self.config.lease;
+        let mut expired: Vec<(u64, OwnerId)> = self
+            .importing
+            .iter()
+            .filter_map(|(&owner, pending)| {
+                let req_id = pending.token.request();
+                (!self.serving.is_import_submitted(req_id)
+                    && now.saturating_duration_since(pending.began) >= lease)
+                    .then_some((req_id, owner))
+            })
+            .collect();
+        expired.sort_unstable_by_key(|&(req_id, _)| req_id);
+        let expired_any = !expired.is_empty();
+        for (req_id, owner) in expired {
+            if let Some(pending) = self.importing.remove(&owner) {
+                let waited_ms = now.saturating_duration_since(pending.began).as_millis() as u64;
+                tracing::warn!(
+                    request = req_id,
+                    waited_ms,
+                    "an import waited past the lend lease for room: the request computes its \
+                     prompt here"
+                );
+                self.count_import(None);
+                self.release_adopted(owner);
+                self.take(pending.token.failed());
+                self.perform();
+            }
+        }
+        if expired_any && !self.serving.has_pending_imports() {
+            self.admit();
+            return;
+        }
+
         let mut in_flight: HashMap<u32, u64> = HashMap::new();
         for pending in self.importing.values() {
             if self.serving.is_import_submitted(pending.token.request()) {
@@ -1279,10 +1322,37 @@ impl Scheduler {
                 })
             });
             if !fits_now {
-                if !short_groups.contains(&index) {
-                    short_groups.push(index);
+                let (needs, local_import, zero_in_flight) = match self.importing.get(&owner) {
+                    Some(pending) => {
+                        let local = matches!(
+                            &pending.request,
+                            runtime::Request::Import { lender, .. } if lender.endpoint.is_none()
+                        );
+                        let idle = pending
+                            .needs
+                            .keys()
+                            .all(|arena| in_flight.get(arena).copied().unwrap_or(0) == 0);
+                        (pending.needs.clone(), local, idle)
+                    }
+                    None => continue,
+                };
+                let expanded = self.expand_for_import_shortage(&needs, &in_flight);
+                let any_expanding = needs.keys().any(|&arena| self.expand.is_expanding(arena));
+                let cross_repr = self.cache.get(&RequestId(req_id)).is_some_and(|entry| {
+                    entry
+                        .input
+                        .lend
+                        .as_ref()
+                        .is_some_and(|lend| lend.root != Some(self.lend_root(index)))
+                });
+                let probe_dedup =
+                    !expanded && !any_expanding && local_import && cross_repr && zero_in_flight;
+                if !probe_dedup {
+                    if !short_groups.contains(&index) {
+                        short_groups.push(index);
+                    }
+                    continue;
                 }
-                continue;
             }
             let Some(pending) = self.importing.get_mut(&owner) else {
                 continue;
@@ -1290,7 +1360,7 @@ impl Scheduler {
             for (&arena, &bytes) in &pending.needs {
                 *in_flight.entry(arena).or_insert(0) += bytes;
             }
-            pending.submitted_at = Some(Instant::now());
+            pending.submitted_at = Some(now);
             let rpc = pending.request.clone();
             self.pair.submit(rpc);
             self.take(Input::ImportSubmitted { request: req_id });
@@ -1300,16 +1370,65 @@ impl Scheduler {
         }
     }
 
+    /// Asks the verified [`DualExpandPolicy`] to expand any dual-arena mutable partner (`rw`)
+    /// whose remaining free bytes fall short of an import's `needs`, whether from `free_pool` or
+    /// by shifting segments across the frontier from `ro` when `ro` holds more than its 1-segment
+    /// floor. Returns `true` if any `Output::ExpandArena` was emitted.
+    fn expand_for_import_shortage(
+        &mut self,
+        needs: &HashMap<u32, u64>,
+        in_flight: &HashMap<u32, u64>,
+    ) -> bool {
+        let mut deficits: BTreeMap<u32, u64> = BTreeMap::new();
+        for (&arena, &need) in needs {
+            let (held, capacity) = self.allocator.usage(arena);
+            let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+            let avail = capacity.saturating_sub(held).saturating_sub(reserved);
+            let deficit = need.saturating_sub(avail);
+            if deficit == 0 {
+                continue;
+            }
+            if let Some((rw, ro)) = self.dual_pair(arena)
+                && arena == rw
+                && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > self.part(ro))
+            {
+                let entry = deficits.entry(rw).or_default();
+                *entry = (*entry).max(deficit);
+            }
+        }
+        let mut emitted = false;
+        for (rw, deficit) in deficits {
+            if self.request_arena_expansion(rw, deficit, false, 0) {
+                emitted = true;
+            }
+        }
+        emitted
+    }
+
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
     /// whole: park the import in `Serving` until a room-increasing completion (`Resized`, `Freed`,
-    /// `Imported`, or `Evicted`) wakes it.
+    /// `Imported`, or `Evicted`) wakes it, while requesting dual-arena `rw` expansion and yielding
+    /// non-continuations if needed.
     pub(super) fn import_short(&mut self, owner: OwnerId) {
         let info = self.importing.get_mut(&owner).map(|pending| {
             pending.submitted_at = None;
-            (pending.token.request(), pending.token.group() as usize)
+            (
+                pending.token.request(),
+                pending.token.group() as usize,
+                pending.needs.clone(),
+            )
         });
-        if let Some((req_id, index)) = info {
+        if let Some((req_id, index, needs)) = info {
             self.take(Input::DeferShortage { request: req_id });
+            let mut in_flight: HashMap<u32, u64> = HashMap::new();
+            for pending in self.importing.values() {
+                if self.serving.is_import_submitted(pending.token.request()) {
+                    for (&arena, &bytes) in &pending.needs {
+                        *in_flight.entry(arena).or_insert(0) += bytes;
+                    }
+                }
+            }
+            self.expand_for_import_shortage(&needs, &in_flight);
             self.yield_non_continuations_for_imports(index);
         }
     }

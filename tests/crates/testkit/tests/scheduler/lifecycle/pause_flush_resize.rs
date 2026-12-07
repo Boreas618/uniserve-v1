@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
 use engine::scheduler::{Bounded, Message, Output};
-use proto::request::FinishReason;
+use proto::request::{Event, FinishReason, MigrationCause};
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
 
@@ -2198,4 +2198,325 @@ fn dual_arena_rw_shortage_reclaims_unheld_blocks_stuck_in_rw_when_ro_at_floor() 
             .any(|r| matches!(r, Request::Evict { .. })),
         "expected kv_rw shortage to evict unheld published blocks stuck in kv_rw when kv_ro is at floor"
     );
+}
+
+/// Regression test for W-2 (cross-representation import dedup probe + shortage reclamation of
+/// unheld `imported_sources`):
+/// 1. When a tight `kv_rw` holds unheld (`refs == 1`) `imported_sources` blocks from an earlier
+///    cross-layout import while the lender session is still open, a subsequent local
+///    cross-representation continuation whose nominal size exceeds `kv_rw` free bytes probes
+///    `BufferPool::import` (`in_flight == 0`) so shared-prefix blocks hit `imported_sources` and
+///    only the unique suffix allocates, landing without waiting or recomputing.
+/// 2. When a later cross-representation continuation has zero prefix overlap and genuinely exceeds
+///    `kv_rw` free bytes, the probe's `Completion::Shortage` triggers pool-side reclamation of
+///    unheld `imported_sources` (`Completion::Freed` after `Shortage`), freeing `kv_rw` and
+///    letting the retry land cleanly without recomputing.
+#[test]
+fn cross_repr_import_probes_imported_sources_and_reclaims_unheld_on_shortage() {
+    const PROMPT: u32 = 3 * BLOCK + 1;
+    const BUDGET: usize = 3;
+
+    let mut src = Deployment::tokens()
+        .replica("src")
+        .encoding([1; 32])
+        .kv_units(64)
+        .lease(Duration::from_secs(600))
+        .build();
+
+    let mut lend_from = |req: proto::request::GenerationRequest| {
+        let mut r = req;
+        r.transfer = true;
+        let id = src.submit(r.clone());
+        src.run_until(80, |h| h.terminal(id).is_some());
+        let Some(Event::Migratable {
+            cause: MigrationCause::Handoff,
+            lend: Some(lend),
+            ..
+        }) = src.terminal(id)
+        else {
+            panic!("src did not lend {}: {:?}", id.0, src.events(id));
+        };
+        let generated = src.tokens(id);
+        r.transfer = false;
+        r.generated_token_ids = generated;
+        r.lend = Some(lend);
+        r
+    };
+
+    // Request 1 & Request 2 share the exact 3-block prefix (`sharing(_, 1, ...)`) with distinct
+    // final suffix tokens; Request 3 has a completely disjoint prompt (`sharing(_, 99, ...)`).
+    let mut r1 = sharing(1, 1, PROMPT, BUDGET);
+    let mut r2 = sharing(2, 1, PROMPT, BUDGET);
+    *r2.prompt_token_ids.last_mut().unwrap() += 777;
+    let r3 = sharing(3, 99, PROMPT, BUDGET);
+    r1.prompt_token_ids.truncate(PROMPT as usize);
+
+    let cont1 = lend_from(r1);
+    let cont2 = lend_from(r2);
+    let cont3 = lend_from(r3);
+
+    // Destination has a different encoding (`[2; 32]`) and only 5 device blocks in `kv_rw`:
+    // enough for one 4-block request, NOT enough for nominal 4 blocks once 3 shared prefix blocks
+    // stay occupied in `imported_sources`.
+    let mut dst = src.beside(
+        Deployment::tokens()
+            .replica("dst")
+            .encoding([2; 32])
+            .kv_units(5)
+            .kv_limit(16)
+            .lease(Duration::from_secs(600)),
+    );
+
+    let run_continuation = |dst: &mut Harness, cont: proto::request::GenerationRequest| {
+        let before_batches = dst.batches().len();
+        let before_taken = dst.taken().len();
+        let id = dst.submit(cont);
+        dst.run_until(200, |h| h.terminal(id).is_some());
+        assert!(
+            dst.finished_with(id, FinishReason::MaxTokens),
+            "continuation {} did not finish: {:?}\n{}",
+            id.0,
+            dst.events(id),
+            dst.summary()
+        );
+        let batches = dst.batches();
+        let first = batches[before_batches..]
+            .iter()
+            .find(|b| {
+                (b.function == "prefill" || b.function == "decode") && b.requests.contains(&id)
+            })
+            .expect("continuation must run at least one batch");
+        assert_eq!(
+            first.function, "decode",
+            "continuation {} recomputed instead of importing",
+            id.0
+        );
+        assert!(
+            dst.taken()[before_taken..]
+                .iter()
+                .any(|req| matches!(req, Request::Import { .. })),
+            "continuation {} did not submit Request::Import",
+            id.0
+        );
+        dst.run(10);
+    };
+
+    // 1. Seed `imported_sources` with the 3 shared prefix blocks; when `cont1` finishes, its 3
+    //    committed prefix blocks remain in `imported_sources` (`refs == 1`) because `src` is open,
+    //    leaving only 2/5 blocks free in `dst`.
+    run_continuation(&mut dst, cont1);
+
+    // 2. `cont2` shares the 3-block prefix (nominal 4 blocks > 2 free): dedup probe hits
+    //    `imported_sources` and allocates only 1 unique suffix block, landing on the first try.
+    run_continuation(&mut dst, cont2);
+
+    // 3. `cont3` has 0% prefix overlap (needs 4 fresh blocks > 2 free): probe hits `Shortage`,
+    //    which reclaims all 3 unheld `imported_sources` blocks (`Completion::Freed`), and the
+    //    retry lands immediately without recomputing.
+    run_continuation(&mut dst, cont3);
+    assert_eq!(dst.failure(), None);
+}
+
+/// Regression test for W-2: when a pending continuation's `Import` exceeds current `kv_rw` room
+/// while dual-arena partner `kv_ro` holds free segments beyond its 1-segment floor,
+/// `submit_roomed_imports` emits `Output::ExpandArena { target: rw, donor: ro, .. }`, expands
+/// `kv_rw`, submits `Request::Import`, and finishes the continuation without recomputing.
+#[test]
+fn dual_arena_import_shortage_expands_rw_from_free_ro_and_lands() {
+    const PROMPT: u32 = 3 * BLOCK + 1;
+    const BUDGET: usize = 3;
+
+    let mut src = Deployment::tokens()
+        .replica("src")
+        .encoding([5; 32])
+        .kv_units(64)
+        .lease(Duration::from_secs(600))
+        .build();
+    let mut req = token(1, PROMPT, BUDGET);
+    req.transfer = true;
+    let id = src.submit(req.clone());
+    src.run_until(80, |h| h.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = src.terminal(id)
+    else {
+        panic!("src did not lend: {:?}", src.events(id));
+    };
+    let generated = src.tokens(id);
+
+    // Destination `kv_rw` starts with 2 blocks (< 4 needed) while `kv_ro` holds 8 free blocks.
+    let mut dst = src.beside(
+        Deployment::tokens()
+            .replica("dst")
+            .encoding([5; 32])
+            .kv_units(2)
+            .dual_arena(8)
+            .kv_limit(10)
+            .lease(Duration::from_secs(600)),
+    );
+    let rw = dst.region("kv-dst-0");
+    let ro = dst.region("kv-dst-0-ro");
+    dst.apply(Message::PoolCapacity(rw, 10));
+
+    let mut rw_mapped = 2u32;
+    let mut ro_mapped = 8u32;
+    let mut seen_outputs = dst.outputs().len();
+    let mut saw_ro_to_rw = false;
+
+    let mut cont = req;
+    cont.transfer = false;
+    cont.generated_token_ids = generated;
+    cont.lend = Some(lend);
+    let before_batches = dst.batches().len();
+    let cid = dst.submit(cont);
+
+    for _ in 0..400 {
+        dst.step();
+        let all = dst.outputs();
+        let pending: Vec<(u8, u8, u32)> = all[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                } => Some((*target, *donor, *units)),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = all.len();
+        for (target, donor, units) in pending {
+            if target == rw && donor == ro {
+                saw_ro_to_rw = true;
+                let shift = units.min(ro_mapped.saturating_sub(1));
+                let new_ro = ro_mapped - shift;
+                let (btx, brx) = bounded(1);
+                dst.apply(Message::Bound(
+                    ro,
+                    new_ro,
+                    Instant::now() + Duration::from_secs(60),
+                    false,
+                    btx,
+                ));
+                for _ in 0..100 {
+                    if !brx.is_empty() {
+                        break;
+                    }
+                    dst.step();
+                }
+                let reached = match brx.try_recv() {
+                    Ok(Bounded::Reached(u)) => u,
+                    _ => ro_mapped,
+                };
+                dst.apply(Message::LiftBound(Some(ro)));
+                let freed = ro_mapped.saturating_sub(reached);
+                ro_mapped -= freed;
+                rw_mapped += freed;
+                let (rtx, rrx) = bounded(1);
+                dst.apply(Message::Resize(rw, rw_mapped, rtx));
+                for _ in 0..100 {
+                    if !rrx.is_empty() {
+                        break;
+                    }
+                    dst.step();
+                }
+                let _ = rrx.try_recv();
+            }
+        }
+        if dst.terminal(cid).is_some() {
+            break;
+        }
+    }
+
+    assert!(
+        saw_ro_to_rw,
+        "import shortage in kv_rw must emit Output::ExpandArena(target=rw, donor=ro)"
+    );
+    assert!(
+        dst.finished_with(cid, FinishReason::MaxTokens),
+        "continuation did not finish after kv_rw expansion: {:?}\n{}",
+        dst.events(cid),
+        dst.summary()
+    );
+    let batches = dst.batches();
+    let first = batches[before_batches..]
+        .iter()
+        .find(|b| (b.function == "prefill" || b.function == "decode") && b.requests.contains(&cid))
+        .expect("continuation ran at least one batch");
+    assert_eq!(first.function, "decode");
+    assert_eq!(dst.failure(), None);
+}
+
+/// Regression test for W-2: an unsubmitted pending import whose target arena never grows past its
+/// shortage must time out once `self.config.lease` elapses, fail cleanly to prompt recomputation,
+/// clear `has_pending_imports()`, and unblock waiting non-continuation requests.
+#[test]
+fn unsubmitted_import_times_out_at_lease_and_unblocks_waiting_requests() {
+    const PROMPT: u32 = 3 * BLOCK + 1;
+    const LEASE: Duration = Duration::from_millis(50);
+
+    let mut src = Deployment::tokens()
+        .replica("src")
+        .encoding([5; 32])
+        .kv_units(64)
+        .lease(Duration::from_secs(600))
+        .build();
+    let mut req = token(1, PROMPT, 3);
+    req.transfer = true;
+    let id = src.submit(req.clone());
+    src.run_until(80, |h| h.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = src.terminal(id)
+    else {
+        panic!("src did not lend: {:?}", src.events(id));
+    };
+    let generated = src.tokens(id);
+
+    // Destination starts with 2 blocks (`< 4` needed) and never expands, while `kv_limit = 16`
+    // keeps `numbered_holds == true` so the import stays pending until the lease expires.
+    let mut dst = src.beside(
+        Deployment::tokens()
+            .replica("dst")
+            .encoding([5; 32])
+            .kv_units(2)
+            .kv_limit(16)
+            .lease(LEASE),
+    );
+
+    let mut cont = req;
+    cont.transfer = false;
+    cont.generated_token_ids = generated;
+    cont.lend = Some(lend);
+    let cid = dst.submit(cont);
+    let waiter = dst.submit(token(2, 2, 2));
+
+    // Before the lease passes, `cid`'s pending import gates non-continuation `waiter`.
+    dst.run(5);
+    assert!(
+        dst.terminal(waiter).is_none(),
+        "waiting non-continuation should stay gated while pending import is within lease"
+    );
+
+    // Once the lease elapses, `submit_roomed_imports` fails the stalled unsubmitted import,
+    // clearing `has_pending_imports()` and unblocking `waiter` to finish cleanly.
+    dst.advance(LEASE + Duration::from_millis(10));
+    dst.run_until(120, |h| h.terminal(waiter).is_some());
+    assert!(
+        dst.finished_with(waiter, FinishReason::MaxTokens),
+        "waiting request must finish once stalled import times out: {:?}\n{}",
+        dst.events(waiter),
+        dst.summary()
+    );
+    assert!(
+        dst.terminal(cid).is_some(),
+        "expired continuation must leave pending_imports and terminate (rather than stalling): {:?}",
+        dst.events(cid)
+    );
+    assert_eq!(dst.failure(), None);
+    assert_eq!(dst.failure(), None);
 }

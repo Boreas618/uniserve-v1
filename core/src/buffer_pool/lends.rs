@@ -2022,6 +2022,7 @@ impl BufferPool {
                         };
                     }
                     self.reclaim_all(gone);
+                    self.evict_client_imported_in_region(client, region);
                     return Ok(Some(Completion::Shortage { owner: Some(owner) }));
                 }
             }
