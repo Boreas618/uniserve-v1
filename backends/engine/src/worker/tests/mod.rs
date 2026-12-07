@@ -846,7 +846,9 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
 
     // The warm-up hands the buckets to the capture thread; a batch submitted meanwhile is the
     // worker's alone.
-    let warm_up = worker.warm_up(false).unwrap();
+    let warm_up = worker
+        .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+        .unwrap();
     output_of(&warm_up);
     assert_eq!(
         captures(&log),
@@ -871,7 +873,11 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
         .unwrap();
     assert_eq!(captured, [3, 3]);
 
-    output_of(&worker.warm_up(false).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
     assert_eq!(captures(&log).len(), 6);
 
     output_of(&worker.submit(1, batch(1, "decode", 2)).unwrap());
@@ -882,7 +888,11 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
 fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_batches() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up(false).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
     lock(&log).clear();
 
     // The preparation captures every bucket beside the serving graphs, which serve meanwhile.
@@ -927,7 +937,11 @@ fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_ba
 fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a"], &log);
-    output_of(&worker.warm_up(false).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
 
     // The switch of a bucket submitted with the preparation, before any capture could be
     // installed, is refused.
@@ -979,7 +993,11 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
 fn a_generation_is_rolled_back_prepared_or_on_trial() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up(false).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
 
     // Prepared and never switched to: its graphs go, a wait for it fails, and the next update
     // starts from the serving generation.
@@ -1024,7 +1042,11 @@ fn a_generation_is_rolled_back_prepared_or_on_trial() {
 fn a_switch_before_every_capture_was_installed_holds_the_buckets_still_captured() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up(false).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
 
     // The preparation begins, and the switch is taken before the capture thread gave back any
     // bucket.
@@ -1077,7 +1099,11 @@ fn a_switch_before_every_capture_was_installed_holds_the_buckets_still_captured(
 fn a_preparation_that_keeps_every_graph_captures_nothing() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up(false).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
     lock(&log).clear();
 
     output_of(
@@ -1427,6 +1453,96 @@ fn closing_a_worker_drains_stashed_graphs_before_teardown_and_cancels_waiters() 
         "stashed graph must remain gone while main thread still holds Arc<Readiness>"
     );
     drop(shared_readiness);
+}
+
+#[test]
+fn unplanned_cold_capture_waits_for_idle_and_yields_to_prepare() {
+    use crate::runner::buckets::WarmupProfile;
+
+    let log = Log::default();
+    let kernels = serving();
+    let mut runner = LoggingRunner::new("cold", "decode", Arc::clone(&kernels), &log);
+    // 10 buckets (> HOT_STARTUP_PASSTHROUGH = 8): 5 greedy decode (warmed synchronously under
+    // Cold) + 5 sampled decode (left uncaptured and unplanned for background cold capture).
+    runner.buckets = vec![
+        Bucket::decode(16, true),
+        Bucket::decode(8, true),
+        Bucket::decode(4, true),
+        Bucket::decode(2, true),
+        Bucket::decode(1, true),
+        Bucket::decode(16, false),
+        Bucket::decode(8, false),
+        Bucket::decode(4, false),
+        Bucket::decode(2, false),
+        Bucket::decode(1, false),
+    ];
+    runner.graphs.profile_run(&runner).unwrap();
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(vec![Box::new(runner)], &kernels, &watermark, 0, &[DEVICE]);
+
+    // Foreground warm-up captures only the 5 greedy decode buckets.
+    output_of(&worker.warm_up(WarmupProfile::Cold).unwrap());
+    assert_eq!(captures(&log).len(), 5);
+    lock(&log).clear();
+
+    // Mark serving busy BEFORE queuing cold capture: unplanned cold buckets must pause without
+    // running `ops::plan` / capture while serving is active.
+    worker.set_serving_idle(false);
+    worker.warm_up_cold().unwrap();
+    // Flush the worker queue (`Job::CaptureCold` has been submitted to the capture thread).
+    output_of(&worker.control("fence", Box::new(|_| Ok(()))).unwrap());
+    assert!(
+        captures(&log).is_empty(),
+        "unplanned cold buckets must not capture while serving is busy: {:?}",
+        captures(&log)
+    );
+
+    // Flipping back to idle wakes the parked cold capture and captures all 5 remaining buckets.
+    worker.set_serving_idle(true);
+    let deadline = std::time::Instant::now() + LONG;
+    while captures(&log).len() < 5 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        captures(&log).len(),
+        5,
+        "unplanned cold buckets should complete once serving becomes idle"
+    );
+
+    // Also verify a parked cold capture yields immediately to a new generation's `prepare()`
+    // without blocking when serving remains busy.
+    let log2 = Log::default();
+    let mut runner2 = LoggingRunner::new("cold2", "decode", Arc::clone(&kernels), &log2);
+    runner2.buckets = vec![
+        Bucket::decode(16, true),
+        Bucket::decode(8, true),
+        Bucket::decode(4, true),
+        Bucket::decode(2, true),
+        Bucket::decode(1, true),
+        Bucket::decode(16, false),
+        Bucket::decode(8, false),
+        Bucket::decode(4, false),
+        Bucket::decode(2, false),
+        Bucket::decode(1, false),
+    ];
+    runner2.graphs.profile_run(&runner2).unwrap();
+    let watermark2 = Watermark::new(GROUP, 1, Vec::new());
+    let worker2 = spawn(vec![Box::new(runner2)], &kernels, &watermark2, 0, &[DEVICE]);
+    output_of(&worker2.warm_up(WarmupProfile::Cold).unwrap());
+    worker2.set_serving_idle(false);
+    worker2.warm_up_cold().unwrap();
+    output_of(&worker2.control("fence", Box::new(|_| Ok(()))).unwrap());
+
+    // Generation 2 cancels the parked generation-1 cold capture and finishes promptly while busy.
+    output_of(
+        &worker2
+            .prepare(
+                replacing(&kernels, 2, "elementwise_binary"),
+                Change::Kernels,
+            )
+            .unwrap(),
+    );
+    output_of(&worker2.ready(2, None));
 }
 
 mod group;

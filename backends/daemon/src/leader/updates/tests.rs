@@ -1298,9 +1298,11 @@ fn a_targets_predecessor_names_the_modules_its_engines_serve() {
     let deployment = engine.package.as_ref().expect("the deployment's package");
 
     let own_build = builder::sysroot::engine_build();
-    let predecessor = predecessor_serving(4, &config, Some(&own_build), None);
+    let predecessor = predecessor_serving(4, &config, Some(&own_build), None, false, 16);
     assert_eq!(predecessor.epoch, 4);
     assert_eq!(predecessor.abi_identity, hlse::abi::IDENTITY);
+    assert!(!predecessor.warm_sampled);
+    assert_eq!(predecessor.active_rows, 16);
     assert_eq!(
         (
             predecessor.builtins.as_str(),
@@ -1324,18 +1326,27 @@ fn a_targets_predecessor_names_the_modules_its_engines_serve() {
     // the target does not attempt a cross-ABI precompile.
     let foreign_build = "2.0.0+0000000000000000";
     let explicit_abi = format!("{}-other", hlse::abi::IDENTITY);
-    let with_explicit = predecessor_serving(4, &config, Some(foreign_build), Some(&explicit_abi));
+    let with_explicit = predecessor_serving(
+        4,
+        &config,
+        Some(foreign_build),
+        Some(&explicit_abi),
+        true,
+        8,
+    );
     assert_eq!(with_explicit.abi_identity, explicit_abi);
-    let legacy_foreign = predecessor_serving(4, &config, Some(foreign_build), None);
+    assert!(with_explicit.warm_sampled);
+    assert_eq!(with_explicit.active_rows, 8);
+    let legacy_foreign = predecessor_serving(4, &config, Some(foreign_build), None, false, 0);
     assert!(legacy_foreign.abi_identity.is_empty());
 
     config.package = None;
-    let alone = predecessor_serving(4, &config, Some(&own_build), None);
+    let alone = predecessor_serving(4, &config, Some(&own_build), None, false, 0);
     assert_eq!((alone.package, alone.package_digest.as_str()), (None, ""));
 
     config.builtins = None;
     assert!(
-        predecessor_serving(4, &config, Some(&own_build), None)
+        predecessor_serving(4, &config, Some(&own_build), None, false, 0)
             .builtins
             .is_empty()
     );

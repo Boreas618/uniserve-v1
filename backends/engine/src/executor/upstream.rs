@@ -69,6 +69,8 @@ impl ReplyKind {
             | DataOperation::SuspendGraphs
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing
+            | DataOperation::WarmUpCold
+            | DataOperation::ServingIdle { .. }
             | DataOperation::InstantiateGraphs
             | DataOperation::LoadModules { .. }
             | DataOperation::Reclaim

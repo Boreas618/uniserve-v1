@@ -1993,4 +1993,13 @@ message Predecessor {
   // when empty or different, pre-opening is skipped and migrated continuation sessions switch
   // directly to the target engine's own already-loaded processor.
   string abi_identity = 8;
+  // Whether the predecessor served or currently holds any non-greedy or logprobs request.
+  // Targets pre-warm sampled decode/verify and output prefill buckets only when true, avoiding
+  // the one-time NCCL all-gather graph instantiation overhead on purely greedy deployments.
+  bool warm_sampled = 9;
+  // Active in-flight concurrency observed on the predecessor when the target launched (`0` if
+  // idle). Targets bound co-resident foreground decode/verify warmup rows to the smallest bucket
+  // holding this concurrency instead of instantiating higher-concurrency buckets while the
+  // predecessor is still serving live traffic on the same GPUs.
+  uint32 active_rows = 10;
 }

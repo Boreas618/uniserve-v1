@@ -392,6 +392,12 @@ pub(crate) struct WeightBinding {
     unaccounted: Mutex<BTreeMap<DeviceId, i64>>,
     /// Process-shared mappings of temporary switch-time host parts attached during reclaim.
     host_parts: Arc<HostParts>,
+    /// Whether this epoch launched beside a live predecessor: defers background cold bucket
+    /// captures out of `reserve_serving()` until the predecessor's device storage retires so cold
+    /// capture never contends with co-resident serving, promotion, or drain.
+    defer_cold: bool,
+    /// Ensures deferred background cold capture is queued at most once per engine lifetime.
+    cold_started: AtomicBool,
 }
 
 /// What one rank's device maps, published by the owners of that memory at each change, so the
@@ -673,7 +679,16 @@ impl WeightBinding {
             opens: AtomicU64::new(0),
             unaccounted: Mutex::new(BTreeMap::new()),
             host_parts: Arc::new(HostParts::default()),
+            defer_cold: false,
+            cold_started: AtomicBool::new(false),
         }
+    }
+
+    /// Defers background cold bucket capture out of [`Self::reserve_serving`] until
+    /// [`Self::warm_up_cold`] is triggered after the predecessor's device storage retires.
+    pub(crate) fn defer_cold_warmup(mut self, defer: bool) -> Self {
+        self.defer_cold = defer;
+        self
     }
 
     /// How many times a rank's model was opened for a kernel generation since the binding was
@@ -992,8 +1007,20 @@ impl WeightBinding {
         *reserved = reservations;
         drop(reserved);
 
-        // Kick off non-blocking background capture of remaining cold startup buckets now that hot
-        // graphs are instantiated and baseline warm device storage has been settled.
+        // Cold starts with exclusive GPU ownership queue remaining cold startup buckets now that
+        // hot graphs are instantiated and warm storage is settled. Co-resident replacements defer
+        // cold capture until the predecessor's device storage retires (`Self::warm_up_cold`).
+        if !self.defer_cold {
+            self.start_local_warm_up_cold();
+        }
+        Ok(())
+    }
+
+    /// Queues background cold bucket captures on this process's local workers at most once.
+    fn start_local_warm_up_cold(&self) {
+        if self.cold_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let workers: Vec<Arc<Worker>> = self
             .ranks
             .iter()
@@ -1004,7 +1031,57 @@ impl WeightBinding {
                 tracing::warn!(%error, "could not queue background cold warm-up captures");
             }
         }
-        Ok(())
+    }
+
+    /// Queues deferred background cold bucket captures across this process and every peer once the
+    /// predecessor's device storage has retired. Idempotent across repeated calls.
+    pub(crate) fn warm_up_cold(&self) {
+        if self.cold_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let workers: Vec<Arc<Worker>> = self
+            .ranks
+            .iter()
+            .filter_map(|rank| lock(rank).worker.upgrade())
+            .collect();
+        for worker in workers {
+            if let Err(error) = worker.warm_up_cold() {
+                tracing::warn!(%error, "could not queue background cold warm-up captures");
+            }
+        }
+        if !self.remotes.is_empty()
+            && let Err(error) = self
+                .ask_peers(None, || DataOperation::WarmUpCold)
+                .and_then(expect_unit)
+        {
+            tracing::warn!(%error, "a peer did not queue background cold warm-up captures");
+        }
+    }
+
+    /// Propagates the head's serving-idle state to this process's local workers without blocking.
+    pub(crate) fn set_serving_idle_local(&self, idle: bool) {
+        for rank in &self.ranks {
+            if let Some(worker) = lock(rank).worker.upgrade() {
+                worker.set_serving_idle(idle);
+            }
+        }
+    }
+
+    /// Relays the head's serving-idle transition to every peer's workers.
+    pub(crate) fn set_serving_idle_peers(&self, idle: bool) {
+        if self.remotes.is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .ask_peers(None, || DataOperation::ServingIdle { idle })
+            .and_then(expect_unit)
+        {
+            tracing::warn!(
+                idle,
+                %error,
+                "a peer did not apply serving-idle state for background cold planning"
+            );
+        }
     }
 
     /// What each of this process's ranks reserved as its warm process in its GPU's quota
@@ -1648,6 +1725,14 @@ impl WeightBinding {
             Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),
             Op::RestoreGraphs => service::msgpack::encode(&self.restore_graphs()?),
             Op::ReserveServing => service::msgpack::encode(&self.reserve_serving()?),
+            Op::WarmUpCold => {
+                self.start_local_warm_up_cold();
+                service::msgpack::encode(&())
+            }
+            Op::ServingIdle { idle } => {
+                self.set_serving_idle_local(idle);
+                service::msgpack::encode(&())
+            }
             Op::InstantiateGraphs => service::msgpack::encode(&self.instantiate_graphs()?),
             Op::CommitExperts { order } => service::msgpack::encode(&self.commit_experts(&order)?),
             Op::ServingOrder => {

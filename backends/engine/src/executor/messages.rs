@@ -300,6 +300,12 @@ pub enum DataOperation {
     RestoreGraphs,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
+    /// Queues deferred background cold bucket captures on the peer's workers once the predecessor's
+    /// device storage has retired.
+    WarmUpCold,
+    /// Updates whether the head's serving schedulers are currently idle, gating unplanned cold
+    /// bucket planning (`ops::plan`) on the peer's capture threads.
+    ServingIdle { idle: bool },
     /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
     InstantiateGraphs,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
@@ -986,6 +992,8 @@ mod link_tests {
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
             DataOperation::ReserveServing,
+            DataOperation::WarmUpCold,
+            DataOperation::ServingIdle { idle: false },
             DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,

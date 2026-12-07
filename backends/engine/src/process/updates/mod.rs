@@ -613,6 +613,26 @@ impl MainProcess {
         self.state_ledger(format!("the start of engine {}", self.launch.engine));
         self.release();
         self.grow_kept();
+        // When the predecessor lived on another host or already exited before promotion (so no
+        // local Storage Server `Grow` notification will fire for its retirement), start deferred
+        // background cold bucket captures right away.
+        if lock(&self.relist_predecessor).is_some()
+            && let Ok((schedulers, _, binding)) = self.segment_parts()
+        {
+            let relist = Arc::clone(&self.relist_predecessor);
+            self.dispatch(SilentJob::serial(move || {
+                let Some(predecessor) = *lock(&relist) else {
+                    return;
+                };
+                if matches!(binding.holds_storage_of(predecessor), Ok(false)) {
+                    *lock(&relist) = None;
+                    for scheduler in &schedulers {
+                        let _ = scheduler.send(crate::scheduler::Message::Relist);
+                    }
+                    binding.warm_up_cold();
+                }
+            }));
+        }
 
         // A standby that parked without its device memory starts its sandbox now, beside the
         // requests it serves: its baseline suite waits until no request runs or waits, or
@@ -1708,6 +1728,9 @@ impl MainProcess {
                         for scheduler in &schedulers {
                             let _ = scheduler.send(crate::scheduler::Message::Relist);
                         }
+                        // Predecessor storage has retired and this epoch now owns the GPUs
+                        // exclusively; release any deferred background cold bucket captures.
+                        binding.warm_up_cold();
                     }
                     Ok(true) => {}
                     Err(error) => tracing::warn!(
