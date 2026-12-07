@@ -844,10 +844,10 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
             } => session
                 .succeed(predecessor, tolerance, &peers)
                 .map(|succession| SanitizerFrame::Succeeded(Box::new(succession))),
-            SanitizerRequest::PublishReference => {
-                session.publish();
-                peers.agree((), drop).map(|()| SanitizerFrame::Ack)
-            }
+            SanitizerRequest::PublishReference => session
+                .publish(&peers)
+                .and_then(|()| peers.agree((), drop))
+                .map(|()| SanitizerFrame::Ack),
             SanitizerRequest::Discard { generation } => session
                 .discard(generation, &peers)
                 .map(|()| SanitizerFrame::Ack),
@@ -1264,7 +1264,8 @@ impl Session {
         let inter_step_pause = Duration::from_millis(spec.inter_step_pause_ms);
 
         let mut max_rows_cap: Option<usize> = None;
-        let mut prev_attempt: Option<(usize, u64)> = None;
+        let mut max_tokens_cap: Option<usize> = None;
+        let mut prev_attempt: Option<(usize, usize, u64)> = None;
         let (ranks, plan, golden_full_elapsed) = loop {
             let min_avail_bytes = baselines
                 .iter()
@@ -1288,11 +1289,13 @@ impl Session {
                     .max()
                     .unwrap_or(0)
             };
+            let effective_replay_tokens =
+                max_tokens_cap.map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
             let selected_batch = select_fitting_batch(
                 &spec.batches,
                 &layout,
                 &shape,
-                spec.replay_tokens,
+                effective_replay_tokens,
                 max_rows_cap,
                 agreed_avail,
                 non_arena_for_plan,
@@ -1300,8 +1303,8 @@ impl Session {
             .ok_or_else(|| {
                 anyhow!(
                     "no real ReplayBuffer batch fits within sanitizer_config.memory_limit \
-                     ({} bytes; available budget {agreed_avail} bytes, max_rows_cap={max_rows_cap:?}) \
-                     and replay_tokens ({})",
+                     ({} bytes; available budget {agreed_avail} bytes, max_rows_cap={max_rows_cap:?}, \
+                     max_tokens_cap={max_tokens_cap:?}) and replay_tokens ({})",
                     spec.memory_limit,
                     spec.replay_tokens
                 )
@@ -1437,11 +1440,14 @@ impl Session {
 
             if let Some(peak_nvml) = any_over {
                 let prev_rows = plan.batch.rows.len();
+                let prev_tokens = plan.batch.total_tokens();
                 let prev_arena = poison_layout.total_bytes;
-                let already_retried_rows = prev_attempt.is_some_and(|(rows, _)| rows == prev_rows);
-                if prev_rows > 1 || !already_retried_rows {
+                let already_retried_shape = prev_attempt
+                    .is_some_and(|(rows, tokens, _)| rows == prev_rows && tokens == prev_tokens);
+                if prev_rows > 1 || prev_tokens > 1 || !already_retried_shape {
                     tracing::info!(
                         prev_rows,
+                        prev_tokens,
                         prev_arena,
                         peak_nvml,
                         limit = memory_limit,
@@ -1503,9 +1509,12 @@ impl Session {
                             "sanitizer reclaimed oversized PoisonPool/runner and measured exact post-driver-init baseline"
                         );
                     }
-                    // Before narrowing row count (which changes `batch_digest` during cross-epoch
-                    // comparison), check if the same `prev_rows` now fits with a strictly smaller
-                    // compact `PoisonPool` layout under the exact post-driver-init budget.
+                    // Strictly descend `(rows, total_tokens, arena_bytes)`:
+                    // 1. First keep `(prev_rows, prev_tokens)` if a strictly smaller compact
+                    //    `PoisonPool` now fits (preserving `batch_digest`);
+                    // 2. Else keep `prev_rows` with a strictly shorter real prefix window if one
+                    //    fits under `next_agreed_avail` (preserving `B/2` batch width, e.g. `4`);
+                    // 3. Else drop row count to `prev_rows - 1` with untrimmed prefix budget.
                     let next_min_avail = baselines
                         .iter()
                         .map(|&baseline| memory_limit.saturating_sub(baseline))
@@ -1514,7 +1523,7 @@ impl Session {
                     let next_agreed_avail = peers
                         .agree(next_min_avail, |parts| parts.into_iter().min().unwrap_or(0))
                         .map_err(|failure| anyhow!(failure.reason))?;
-                    let local_compact_fits = !already_retried_rows
+                    let local_compact_fits = !already_retried_shape
                         && next_agreed_avail
                             .checked_sub(selected_non_arena)
                             .is_some_and(|budget| {
@@ -1525,17 +1534,63 @@ impl Session {
                                     compact.total_bytes.div_ceil(unit).saturating_mul(unit);
                                 compact.total_bytes < prev_arena && aligned <= budget
                             });
-                    let compact_fits = peers
-                        .agree(local_compact_fits, |parts| parts.into_iter().all(|ok| ok))
+                    let local_shorter_prefix_fits = prev_tokens > 1
+                        && select_fitting_batch(
+                            &spec.batches,
+                            &layout,
+                            &shape,
+                            spec.replay_tokens.min(prev_tokens - 1),
+                            Some(prev_rows),
+                            next_agreed_avail,
+                            |selected_slots, selected_buckets| {
+                                loaded
+                                    .iter()
+                                    .map(|rank| {
+                                        let fixed = sanitizer_fixed_bytes(rank, selected_slots)
+                                            .unwrap_or(u64::MAX);
+                                        let region = sanitizer_region_bytes(
+                                            rank,
+                                            selected_slots,
+                                            selected_buckets,
+                                        )
+                                        .unwrap_or(u64::MAX);
+                                        fixed.saturating_add(region)
+                                    })
+                                    .max()
+                                    .unwrap_or(0)
+                            },
+                        )
+                        .is_some_and(|cand| {
+                            cand.rows.len() == prev_rows && cand.total_tokens() < prev_tokens
+                        });
+                    let (compact_fits, shorter_prefix_fits) = peers
+                        .agree((local_compact_fits, local_shorter_prefix_fits), |parts| {
+                            let mut compact_all = true;
+                            let mut shorter_all = true;
+                            for (c, s) in parts {
+                                compact_all &= c;
+                                shorter_all &= s;
+                            }
+                            (compact_all, shorter_all)
+                        })
                         .map_err(|failure| anyhow!(failure.reason))?;
-                    let next_cap = if compact_fits {
-                        prev_rows
-                    } else {
-                        prev_rows.saturating_sub(1)
-                    };
+                    if compact_fits {
+                        prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
+                        max_rows_cap = Some(prev_rows);
+                        max_tokens_cap = Some(prev_tokens);
+                        continue;
+                    }
+                    if shorter_prefix_fits {
+                        prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
+                        max_rows_cap = Some(prev_rows);
+                        max_tokens_cap = Some(prev_tokens - 1);
+                        continue;
+                    }
+                    let next_cap = prev_rows.saturating_sub(1);
                     if next_cap >= 1 {
-                        prev_attempt = Some((prev_rows, prev_arena));
+                        prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
                         max_rows_cap = Some(next_cap);
+                        max_tokens_cap = None;
                         continue;
                     }
                     // No smaller layout or row count remains: report exact measured failure cleanly.
@@ -1605,15 +1660,56 @@ impl Session {
         settle_sanitizer_devices(&devices);
     }
 
-    /// Publishes pinned Gen 0 `GoldenRef` outputs and `B/2 + B/2` self-calibration baseline on
-    /// this host's Storage Server for cross-epoch comparison.
-    fn publish(&mut self) {
+    /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`)
+    /// before publishing an `HSB1` reference, so no successor epoch ever inherits an uncalibrated
+    /// `(0.0, 0.0)` predecessor baseline (e.g. after `Succession::Uncompared`, `PublishReference`,
+    /// or an `exact_zero` `Verify` path).
+    ///
+    /// Reuses an already-computed in-session baseline or an already-published calibrated baseline
+    /// for this exact epoch identity without re-running `B/2`; otherwise runs
+    /// [`Self::ensure_calibrated`] collectively across all peers.
+    fn ensure_calibrated_for_publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
+        let local_existing = if self.calibration.rows > 0 {
+            self.calibration
+        } else if self.ranks.iter().any(|rank| rank.golden_outputs.is_some()) {
+            let epoch = self.publisher.epoch();
+            match self.publisher.read(epoch) {
+                Ok(Some(existing))
+                    if self
+                        .identity
+                        .uncompared(&existing.identity, epoch)
+                        .is_none()
+                        && existing.calibration.rows > 0 =>
+                {
+                    existing.calibration
+                }
+                _ => CalibrationBaseline::default(),
+            }
+        } else {
+            CalibrationBaseline::default()
+        };
+
+        let agreed = peers.agree(local_existing, merge_calibration_baselines)?;
+        if agreed.rows > 0 {
+            self.calibration = agreed;
+            self.calibrated = true;
+            return Ok(());
+        }
+
+        let _ = self.ensure_calibrated(peers)?;
+        Ok(())
+    }
+
+    /// Publishes pinned Gen 0 `GoldenRef` outputs and a non-empty `B/2 + B/2` self-calibration
+    /// baseline on this host's Storage Server for cross-epoch comparison.
+    fn publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
+        self.ensure_calibrated_for_publish(peers)?;
         let Some(outputs) = self
             .ranks
             .iter()
             .find_map(|rank| rank.golden_outputs.as_ref())
         else {
-            return;
+            return Ok(());
         };
         if let Err(error) =
             self.publisher
@@ -1624,6 +1720,7 @@ impl Session {
                 "sanitizer did not publish its Gen 0 GoldenRef reference on the host"
             );
         }
+        Ok(())
     }
 
     /// Lazily runs matched-sample `B/2 + B/2` self-calibration (`eps_nat_max`, `eps_nat_mean`) on
@@ -1806,8 +1903,8 @@ impl Session {
         };
         let operator_ms = operator_began.elapsed().as_millis() as u64;
         let forward_ms = began.elapsed().as_millis() as u64;
+        self.publish(peers)?;
         self.settle_sanitizer_memory();
-        self.publish();
 
         let agreement_began = Instant::now();
         let staged = self
@@ -2437,7 +2534,7 @@ impl Session {
         let forced_skeleton = match agreed_forced {
             Ok(skeleton) => skeleton,
             Err(reason) => {
-                self.publish();
+                self.publish(peers)?;
                 return Ok(Succession::Uncompared(reason));
             }
         };
@@ -2526,17 +2623,15 @@ impl Session {
             peers.agree((tally, reordered, local_pred_cal), |parts| {
                 let mut tallies = Vec::with_capacity(parts.len());
                 let mut reordered_note = None;
-                let mut cal = CalibrationBaseline::default();
+                let mut cals = Vec::with_capacity(parts.len());
                 for (t, r, c) in parts {
                     tallies.push(t);
                     if reordered_note.is_none() {
                         reordered_note = r;
                     }
-                    cal.eps_nat_max = cal.eps_nat_max.max(c.eps_nat_max);
-                    cal.eps_nat_mean = cal.eps_nat_mean.max(c.eps_nat_mean);
-                    cal.rows = cal.rows.max(c.rows);
-                    cal.non_finite_rows += c.non_finite_rows;
+                    cals.push(c);
                 }
+                let cal = merge_calibration_baselines(cals);
                 let mut iter = tallies.into_iter();
                 let mut merged = iter.next().unwrap_or_default();
                 for later in iter {
@@ -2571,7 +2666,7 @@ impl Session {
             (cal_elapsed.as_millis() as u64, merged_cal)
         };
         let metrics = merged_tally.into_metrics(effective_cal, tolerance);
-        self.publish();
+        self.publish(peers)?;
         tracing::info!(
             predecessor,
             read_ms,
@@ -3560,6 +3655,48 @@ pub(crate) fn run_calibrated_verification<G: ReplaySide, C: ReplaySide>(
     let (metrics, verdict, _) =
         run_lazy_calibrated_verification(golden, candidate, plan, tolerance)?;
     Ok((metrics, verdict))
+}
+
+/// Merges peer [`CalibrationBaseline`] observations across hosts by taking the conservative
+/// element-wise maximum of `eps_nat_max`, `eps_nat_mean`, and `rows`, and summing non-finite rows.
+pub(crate) fn merge_calibration_baselines(
+    parts: impl IntoIterator<Item = CalibrationBaseline>,
+) -> CalibrationBaseline {
+    let mut cal = CalibrationBaseline::default();
+    for part in parts {
+        cal.eps_nat_max = cal.eps_nat_max.max(part.eps_nat_max);
+        cal.eps_nat_mean = cal.eps_nat_mean.max(part.eps_nat_mean);
+        cal.rows = cal.rows.max(part.rows);
+        cal.non_finite_rows += part.non_finite_rows;
+    }
+    cal
+}
+
+/// Pure-CPU calibration helper mirroring [`Session::ensure_calibrated_for_publish`]: reuses any
+/// already-populated (`rows > 0`) in-session or published baseline without re-running `B/2`, and
+/// otherwise executes matched-sample `B/2` self-calibration on `golden` so no published `HSB1`
+/// reference ever carries `rows == 0` (`eps_nat = 0.0`).
+#[cfg(test)]
+pub(crate) fn resolve_publish_calibration<G: ReplaySide>(
+    golden: &mut G,
+    golden_full: Option<&SuiteOutputs>,
+    plan: &CalibratedPlan,
+    in_session: CalibrationBaseline,
+    published_existing: Option<CalibrationBaseline>,
+) -> Result<(CalibrationBaseline, bool)> {
+    let existing =
+        merge_calibration_baselines(std::iter::once(in_session).chain(published_existing));
+    if existing.rows > 0 {
+        return Ok((existing, false));
+    }
+    let mut half_outputs = Vec::with_capacity(plan.halves.len());
+    for half_plan in &plan.halves {
+        let forced = golden_full.map(|full| project_forced_for_half(&plan.full, half_plan, full));
+        half_outputs.push(run_replay_steps(golden, half_plan, forced.as_ref())?);
+    }
+    let assembled = plan.reassemble_halves(&half_outputs);
+    let cal_tally = GateTally::of(&plan.full, &[golden_full], &[assembled]);
+    Ok((cal_tally.into_calibration(), true))
 }
 
 /// Companion to [`run_calibrated_verification`] returning `(metrics, verdict, calibration_ran)` so
