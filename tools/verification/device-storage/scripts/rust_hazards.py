@@ -436,6 +436,19 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
     ),
+    # 5. Same-deployment epoch monotonicity: an older epoch must never target a strictly newer epoch
+    #    of its own deployment on overrun or pending admission.
+    Hazard(
+        "AllowNewerEpochTarget",
+        "EpochMonotoneTargets",
+        (
+            mutation(
+                "reclaim.rs",
+                "                    e > 0 && pair.0 == d && if allow_self { pair.1 > e } else { pair.1 >= e }",
+                "                    e > 0 && pair.0 == d && if allow_self { false } else { pair.1 == e }",
+            ),
+        ),
+    ),
     # Batch allocation checks combined quota (S1) and calibrated GPU room (S10) at request and
     # observed settlement, and settles atomically all-or-nothing (S11 BatchAtomicity).
     Hazard(
