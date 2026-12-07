@@ -105,7 +105,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="OneGeneration",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/engine/src/process/generation/switch.rs",
+                rel_path="backends/engine/src/process/updates/generation/switch.rs",
                 snippet="""    for group in groups.drain(..before) {
         ended(vec![route.ready(generation, Some(group.clone()))], &what)?;
         ended(vec![route.switch_buckets(generation, group)], &what)?;
@@ -130,7 +130,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback|OneGeneration",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/engine/src/process/generation/switch.rs",
+                rel_path="backends/engine/src/process/updates/generation/switch.rs",
                 snippet="""    at_boundary(schedulers, || {
         let devices = ended(
             on_ranks(route, |route| route.rollback(generation)),
@@ -365,7 +365,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/engine/src/process/epoch/mod.rs",
+                rel_path="backends/engine/src/process/updates/epoch/mod.rs",
                 snippet="""            if let Err(refusal) = head.withdraw(&name, segment) {
                 return (from, Err(refusal));
             }""",
@@ -434,7 +434,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful|RoleOnly",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/engine/src/process/reports.rs",
+                rel_path="backends/engine/src/process/control/reports.rs",
                 snippet="""                binding
                     .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
                     .map(|_| {
@@ -691,7 +691,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 } else if !matches!(self.startup_phase, StartupPhase::WeightsPublished) {""",
             ),
             VerbatimGuard(
-                rel_path="backends/engine/src/process/start/mod.rs",
+                rel_path="backends/engine/src/process/topology/start/mod.rs",
                 snippet="""        sanitizer.weights_published();
         sanitizer.begin_early()?;""",
             ),

@@ -1,6 +1,8 @@
 //! The control thread's handlers, endpoints and base objects, through the process's own types.
 
-use super::*;
+use proto::request::wire;
+
+use super::ingress::{HandlerPool, PooledHandler, handlers, job_operation, job_outputs};
 
 /// Every host's base objects, read through each host's object table.
 mod objects;

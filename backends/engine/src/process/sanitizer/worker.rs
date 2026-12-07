@@ -47,13 +47,13 @@ use crate::memory::tables::BlockTables;
 use crate::memory::weights::WeightStore;
 use crate::package::PackageModel;
 use crate::parallel::Rendezvous;
-use crate::process::binding::Target;
-use crate::process::generation::same_modules;
-use crate::process::ranks::{
+use crate::process::topology::binding::Target;
+use crate::process::topology::ranks::{
     Backing, Keys, Loaded, LoadedRank, Meeting, ModelRunner, load_model_weights, load_ranks,
     open_sanitizer_ranks, sanitizer_diagnostic_bytes, sanitizer_fixed_bytes,
     sanitizer_region_bytes,
 };
+use crate::process::updates::generation::same_modules;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step;
 use crate::runner::{Forward, Runner as _};
@@ -2197,7 +2197,7 @@ impl Session {
                                 memory_limit,
                             )
                             .map_err(|error| Failure::clean(format!("{error:#}")))?;
-                            let launched = crate::process::generation::sourced_modules(
+                            let launched = crate::process::updates::generation::sourced_modules(
                                 &golden_keys,
                                 &replaced,
                             );
@@ -3006,13 +3006,14 @@ fn compare_rank_offline(
         None => Forward::graphs(&rank.runner),
     };
     let target_bucket = &plan.buckets[plan.steps[step].bucket];
-    let Some((comparison_storage, _, prior_outside)) = crate::process::ranks::sanitizer_comparison(
-        rank.device,
-        rank.client.as_deref(),
-        target_graphs,
-        std::slice::from_ref(target_bucket),
-        memory_limit,
-    )?
+    let Some((comparison_storage, _, prior_outside)) =
+        crate::process::topology::ranks::sanitizer_comparison(
+            rank.device,
+            rank.client.as_deref(),
+            target_graphs,
+            std::slice::from_ref(target_bucket),
+            memory_limit,
+        )?
     else {
         return Ok(ops::Compared {
             calls: 0,
