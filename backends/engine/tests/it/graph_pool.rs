@@ -117,6 +117,15 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let total = device.memory_info().unwrap().total;
     assert_eq!(pool.usage().budget, quota_limit(total, 0.5));
     assert_eq!(pool.usage().device, 0);
+
+    // Drop every lease and the pool and flush the process reclaimer while `server` is still alive
+    // so deferred reservation releases cannot fail against a closed socket and poison the next
+    // test's `platform::reclaim::flush()`.
+    drop(live);
+    drop(first);
+    drop(second);
+    drop(pool);
+    platform::reclaim::flush().unwrap();
 }
 
 /// A pool whose regions the quota cannot hold is refused when it opens, and reserves nothing.
@@ -176,4 +185,11 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     let mut read = vec![0_u8; written.len()];
     platform::copy_to_host(&mut read, &head, &stream).unwrap();
     assert_eq!(read, written);
+
+    // Flush deferred pool reclaims before `server` shuts down so the global reclaimer stays clean
+    // for sibling tests in the same process.
+    drop(head);
+    drop(region);
+    drop(pool);
+    platform::reclaim::flush().unwrap();
 }

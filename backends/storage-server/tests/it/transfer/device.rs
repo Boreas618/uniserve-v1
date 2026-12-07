@@ -5,8 +5,8 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{
-    ErrorKind, Event, Link, LinkEnd, Location, Priority, Region, Rounds, StorageRecord,
-    TaskFailure, TaskStatus, Throttle,
+    ErrorKind, Event, Link, LinkEnd, Location, Priority, Region, Rounds, StorageRecord, TaskStatus,
+    Throttle,
 };
 use ::storage::{Claimant, Sharing};
 use platform::{
@@ -979,18 +979,18 @@ fn holds_context(nvml: &Nvml, device: DeviceId, pid: i32) -> bool {
 }
 
 /// Wait, at most ten seconds, until the Transfer Server `pid` holds its
-/// context on `device`, and the quota `client` reads reserves it at
-/// `context` bytes.
-fn await_context(
-    nvml: &Nvml,
-    client: &mut ::storage::Client,
-    device: DeviceId,
-    pid: i32,
-    context: u64,
-) {
+/// context on `device` and the quota `client` reads settles a non-zero
+/// `StorageTag::TransferContext` reservation, returning the settled bytes.
+fn await_context(nvml: &Nvml, client: &mut ::storage::Client, device: DeviceId, pid: i32) -> u64 {
     let gpu = device.uuid().unwrap().0;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !holds_context(nvml, device, pid) || reserved_context(client, gpu) != Some(context) {
+    loop {
+        if holds_context(nvml, device, pid)
+            && let Some(bytes) = reserved_context(client, gpu)
+            && bytes > 0
+        {
+            return bytes;
+        }
         assert!(
             Instant::now() < deadline,
             "the Transfer Server does not hold and reserve its context on {device}: \
@@ -1021,9 +1021,10 @@ fn await_release(nvml: &Nvml, client: &mut ::storage::Client, device: DeviceId, 
 
 /// The Transfer Server holds a GPU's CUDA context only while a task
 /// needs the GPU: none once it started; while a task copies into the
-/// GPU, the context, reserved in the deployment's quota of the GPU at the
-/// bytes its calibration states; once the task ended, neither the context (NVML
-/// lists the process on the GPU no more) nor its reservation. A following
+/// GPU, the context is retained and settled via its measurement window
+/// (`WindowBegin` / `WindowEnd`) at its observed NVML driver-context
+/// bytes; once the task ended, neither the context (NVML lists the
+/// process on the GPU no more) nor its reservation remains. A following
 /// task on the GPU retains it again. An explicit session starts it as it
 /// opens and keeps it between tasks until its last owner closes or
 /// disconnects.
@@ -1035,8 +1036,7 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
     let nvml = Nvml::init().unwrap();
     let [first] = gpus::<1>();
     let gpu = first.uuid().unwrap().0;
-    let context = measured_context(&server.socket, gpu);
-    assert!(context > 0);
+    assert!(measured_context(&server.socket, gpu) > 0);
     assert!(!holds_context(&nvml, first, pid));
 
     let mut head = head(&server.socket);
@@ -1096,7 +1096,9 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
             _ => {}
         }
     }
-    assert_eq!(reserved_context(&mut head, gpu), Some(context));
+    let copy_context = reserved_context(&mut head, gpu)
+        .expect("TransferContext reservation must be settled while copy runs");
+    assert!(copy_context > 0);
     assert!(holds_context(&nvml, first, pid));
     assert_eq!(
         end_of(&mut worker, task),
@@ -1106,11 +1108,11 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
     assert_eq!(device_bytes(destination), source_bytes);
 
     // An operation's session starts the context as it opens, before any
-    // task uses the GPU, reserved at the same bytes; two independent
-    // operations share it.
+    // task uses the GPU; two independent operations share the settled
+    // context and reservation until the last session closes.
     let session = worker.open_session(vec![gpu]).unwrap();
     let other_session = head.open_session(vec![gpu]).unwrap();
-    await_context(&nvml, &mut head, first, pid, context);
+    let session_context = await_context(&nvml, &mut head, first, pid);
     let tail: u64 = 2 << 20;
     let task = worker
         .copy(
@@ -1120,10 +1122,10 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
         )
         .unwrap();
     assert_eq!(end_of(&mut worker, task), (tail, TaskStatus::Complete));
-    assert_eq!(reserved_context(&mut head, gpu), Some(context));
+    assert_eq!(reserved_context(&mut head, gpu), Some(session_context));
     assert!(holds_context(&nvml, first, pid));
     worker.close_session(session).unwrap();
-    assert_eq!(reserved_context(&mut head, gpu), Some(context));
+    assert_eq!(reserved_context(&mut head, gpu), Some(session_context));
     head.close_session(other_session).unwrap();
     await_release(&nvml, &mut head, first, pid);
 
@@ -1137,31 +1139,47 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
         )
         .unwrap();
     assert_eq!(end_of(&mut worker, task), (tail, TaskStatus::Complete));
-    assert_eq!(reserved_context(&mut head, gpu), Some(context));
+    assert!(reserved_context(&mut head, gpu).is_some_and(|reserved| reserved > 0));
     drop(worker);
     await_release(&nvml, &mut head, first, pid);
 }
 
-/// A GPU whose quota has no room for the Transfer Server's
-/// context refuses the context: a task that needs the GPU fails, naming
-/// the quota, and the context is neither reserved nor retained, so the
-/// quota stays within its quota.
+/// When the Transfer Server retains a GPU's CUDA context inside a measurement window
+/// (`WindowBegin` / `WindowEnd`) and a deployment's quota has less headroom than the
+/// driver-measured context size, `WindowEnd` settles the observed context unconditionally:
+/// `DeviceStorage` books the available quota headroom, `ReclaimQueue` records the exact
+/// residual `overrun` and sends `Event::Reclaim` to the deployment's engine head while
+/// reported quota usage includes the physical overrun (`quota + overrun`) so the ledger
+/// matches NVML, the copy proceeds, and closing the session releases the context, clears the
+/// overrun, drops usage back within `quota`, and delivers `Event::LiftReclaim`.
 #[test]
 #[ignore = "requires a CUDA device"]
-fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
+fn a_quota_without_room_for_the_context_records_an_overrun_and_reclaims_until_released() {
     let server = serving(Gpus::Visible);
     let pid = super::transfer_pid(&server.socket, None);
     let nvml = Nvml::init().unwrap();
     let [first] = gpus::<1>();
     let gpu = first.uuid().unwrap().0;
     let context = measured_context(&server.socket, gpu);
+    assert!(context > 0);
 
     let mut head = head(&server.socket);
     let claim = head
-        .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
+    let mut engine_head = ::storage::Client::connect(
+        &server.socket,
+        ::storage::Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     let granularity = DeviceAllocation::granularity(first).unwrap();
+    let source_bytes = pattern(granularity, 5);
     let zeros = vec![0; granularity];
     let created = publish_device_whole(
         &mut worker,
@@ -1170,7 +1188,7 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
             tensor(key(2), "cache", 1, 0, Sharing::Private),
         ],
         &[
-            (host(granularity as u64), &pattern(granularity, 5)),
+            (host(granularity as u64), &source_bytes),
             (record(first, granularity), &zeros),
         ],
     );
@@ -1178,8 +1196,9 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
     // The Transfer Server held the GPU's context to create the device storage: it lets the
     // context go, and its reservation, once the creation ended.
     await_release(&nvml, &mut head, first, pid);
-    // The deployment's quota leaves room for half the context.
-    let quota = granularity as u64 + 4096 + context / 2;
+    // The deployment's quota leaves room for only half the calibrated context size.
+    let headroom = context / 2;
+    let quota = granularity as u64 + 4096 + headroom;
     let total = 1 << 40;
     worker
         .reserve(
@@ -1190,6 +1209,28 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
         )
         .unwrap();
 
+    // Open a session so the Transfer Server retains and holds the context past `WindowEnd`,
+    // allowing inspection of the capped quota booking and standing overrun demand.
+    let session = worker.open_session(vec![gpu]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let overrun = match engine_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu: ev_gpu, bytes }, _)) => {
+            assert_eq!(ev_gpu, gpu);
+            assert!(bytes > 0, "expected positive overrun reclaim demand");
+            bytes
+        }
+        other => {
+            panic!("expected Event::Reclaim on engine head for context overrun, got {other:?}")
+        }
+    };
+    assert!(holds_context(&nvml, first, pid));
+    let quotas = head.usage(vec![gpu]).unwrap().quotas;
+    let stated = &quotas[0];
+    // Reported usage includes the physical driver-measured overrun so the ledger matches NVML.
+    assert_eq!(stated.usage(), quota + overrun);
+    assert_eq!(reserved_context(&mut head, gpu), Some(headroom + overrun));
+
+    // The copy completes cleanly while the session holds the context.
     let task = worker
         .copy(
             vec![span(tensor_region(1), 0, tensor_region(2), 0, 4096)],
@@ -1197,18 +1238,21 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
             1,
         )
         .unwrap();
-    match end_of(&mut worker, task) {
-        (
-            0,
-            TaskStatus::Failed {
-                failure: TaskFailure::Copy,
-                message,
-            },
-        ) => assert!(
-            message.contains("quota") && message.contains("limit"),
-            "{message}"
-        ),
-        other => panic!("a task without room for the context ended {other:?}"),
+    assert_eq!(end_of(&mut worker, task), (4096, TaskStatus::Complete));
+    assert_eq!(&device_bytes(destination)[..4096], &source_bytes[..4096]);
+
+    // Closing the session drops the context, clears the overrun, and lifts the reclaim demand.
+    worker.close_session(session).unwrap();
+    await_release(&nvml, &mut head, first, pid);
+    let lift_deadline = Instant::now() + Duration::from_secs(10);
+    match engine_head
+        .wait_next_event(None, Some(lift_deadline))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((Event::LiftReclaim { gpu: lift_gpu }, _)) => {
+            assert_eq!(lift_gpu, gpu);
+        }
+        other => panic!("expected Event::LiftReclaim after context release, got {other:?}"),
     }
     let quotas = head.usage(vec![gpu]).unwrap().quotas;
     let stated = &quotas[0];
@@ -1218,9 +1262,8 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
             .iter()
             .all(|reservation| reservation.tag != ::storage::StorageTag::TransferContext)
     );
-    assert!(stated.usage() <= quota);
+    assert_eq!(stated.usage(), granularity as u64 + 4096);
     assert!(!holds_context(&nvml, first, pid));
-    assert_eq!(device_bytes(destination), zeros);
 }
 
 /// A worker that gives its device storage back finds the storage's memory free on its GPU
