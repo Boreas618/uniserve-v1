@@ -2073,20 +2073,49 @@ fn plan_load(
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
     // Serialize co-resident `plan_load` walks per bucket across local ranks (no cross-rank
-    // collectives run during `Graphs::plan`) so at most one rank contends for the NVIDIA driver
-    // lock at a time while the predecessor is actively serving on the same GPUs.
+    // collectives run during `Graphs::plan`) and enforce a process-wide closed-loop `<= 14%`
+    // duty cycle (`6 * dt`, capped at `200 ms`) outside all locks so multiple local ranks cannot
+    // pipeline back-to-back onto the NVIDIA RM driver lock beside live predecessor decode.
     static CO_RESIDENT_PLAN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static CO_RESIDENT_PLAN_NEXT: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
-        let cost = {
-            let _gate = co_resident.then(|| service::lock(&CO_RESIDENT_PLAN_GATE));
+        let cost = if co_resident {
+            loop {
+                if let Some(remaining) = service::lock(&CO_RESIDENT_PLAN_NEXT)
+                    .and_then(|next| next.checked_duration_since(std::time::Instant::now()))
+                {
+                    std::thread::sleep(remaining);
+                    continue;
+                }
+                let gate = service::lock(&CO_RESIDENT_PLAN_GATE);
+                if let Some(remaining) = service::lock(&CO_RESIDENT_PLAN_NEXT)
+                    .and_then(|next| next.checked_duration_since(std::time::Instant::now()))
+                {
+                    drop(gate);
+                    std::thread::sleep(remaining);
+                    continue;
+                }
+                let walk_began = std::time::Instant::now();
+                let res = graphs
+                    .plan(&runner, bucket, kernels)
+                    .with_context(|| format!("planning bucket {bucket} at the rank's load"));
+                let pace = walk_began
+                    .elapsed()
+                    .saturating_mul(6)
+                    .min(std::time::Duration::from_millis(200));
+                if !pace.is_zero() {
+                    *service::lock(&CO_RESIDENT_PLAN_NEXT) = Some(std::time::Instant::now() + pace);
+                }
+                drop(gate);
+                break res?;
+            }
+        } else {
             graphs
                 .plan(&runner, bucket, kernels)
                 .with_context(|| format!("planning bucket {bucket} at the rank's load"))?
         };
-        if co_resident {
-            std::thread::yield_now();
-        }
         // The walk's time holds the plan entries' host work and their runs; the runs' own
         // share is `run_ms`.
         tracing::info!(

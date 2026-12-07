@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use hlse_core::graph_lease::{
@@ -123,6 +123,11 @@ pub(crate) struct Work {
     /// actively idle (`Lifecycle::Serving && serving_idle()`) before running so neither `ops::plan`
     /// nor CUDA graph recording contends with live serving batches.
     pub(crate) idle_only: bool,
+    /// When `true` (co-resident replacement warm-up or live generation update beside active
+    /// serving), applies closed-loop `<= 14%` duty-cycle pacing (`6 * dt`, capped at `200 ms`)
+    /// outside all locks between buckets and across process-wide collective-free `ops::plan` and
+    /// `cuGraphInstantiate` calls. Cold starts set `false` for full speed.
+    pub(crate) pace_beside: bool,
 }
 
 /// Lock-free serving-idle notification shared between [`crate::worker::Worker`] and its capture
@@ -692,7 +697,12 @@ fn capture(
             .into_iter()
             .map(|item| Mutex::new(Some(item)))
             .collect();
-        let workers = total.clamp(1, 4);
+        let workers = if work.pace_beside {
+            1
+        } else {
+            total.clamp(1, 4)
+        };
+        let pace_beside = work.pace_beside;
 
         while !work.cancelled.load(Ordering::Acquire)
             && !readiness.is_bg_cancelled(generation)
@@ -730,7 +740,9 @@ fn capture(
                     let Some((key, plan)) = lock(slot).take() else {
                         continue;
                     };
+                    let built_began = Instant::now();
                     let built = plan.build();
+                    let built_dt = built_began.elapsed();
                     let result = match built {
                         Ok((graph, nodes)) => {
                             total_nodes.fetch_add(nodes, Ordering::Relaxed);
@@ -741,6 +753,12 @@ fn capture(
                     if deliver_captured(readiness, queue, generation, key, result) {
                         failed.store(true, Ordering::Release);
                         break;
+                    }
+                    if pace_beside && idx + 1 < total {
+                        let pace = built_dt.saturating_mul(6).min(Duration::from_millis(200));
+                        if !pace.is_zero() {
+                            std::thread::sleep(pace);
+                        }
                     }
                 }
             };
@@ -805,7 +823,31 @@ fn capture(
             (0..work.buckets.len()).collect()
         };
 
+        let mut pending_pace: Option<Instant> = None;
         for index in order {
+            if let Some(deadline) = pending_pace.take() {
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    if work.cancelled.load(Ordering::Acquire)
+                        || readiness.is_bg_cancelled(generation)
+                    {
+                        break;
+                    }
+                    match priority_rx.recv_timeout(remaining) {
+                        Ok(pjob) => handle_priority(
+                            pjob,
+                            device,
+                            (instances, trial_instances),
+                            Some(&work),
+                            (work_rx, deferred_work),
+                            readiness,
+                            (used, planned),
+                            pending_drains,
+                        ),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
             while let Ok(pjob) = priority_rx.try_recv() {
                 handle_priority(
                     pjob,
@@ -880,6 +922,7 @@ fn capture(
                 }
             }
 
+            let capture_began = Instant::now();
             let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
                 Some((capture, planning)) => capture_bucket(
                     device,
@@ -893,8 +936,16 @@ fn capture(
                     instances.len()
                 ))),
             };
+            let captured_graph = matches!(&result, Ok(Some(_)));
+            let capture_dt = capture_began.elapsed();
             if deliver_captured(readiness, queue, generation, key, result) {
                 break;
+            }
+            if work.pace_beside && captured_graph {
+                let pace = capture_dt.saturating_mul(6).min(Duration::from_millis(200));
+                if !pace.is_zero() {
+                    pending_pace = Some(Instant::now() + pace);
+                }
             }
         }
     } else {
@@ -1106,6 +1157,44 @@ fn capture_bucket_recorded(
     Ok(Some(graph))
 }
 
+/// Runs a collective-free RM-heavy operation (`ops::plan` or `cuGraphInstantiate`) under a
+/// process-wide gate with aggregate `<= 14%` closed-loop duty-cycle pacing (`6 * dt`, capped at
+/// `200 ms`, sleeping strictly outside all locks) when `pace` is `true`, or directly when `false`.
+fn run_paced_rm<T>(pace: bool, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !pace {
+        return op();
+    }
+    static CO_RESIDENT_CAPTURE_RM_GATE: Mutex<()> = Mutex::new(());
+    static CO_RESIDENT_CAPTURE_RM_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    loop {
+        if let Some(remaining) = lock(&CO_RESIDENT_CAPTURE_RM_NEXT)
+            .and_then(|next| next.checked_duration_since(Instant::now()))
+        {
+            std::thread::sleep(remaining);
+            continue;
+        }
+        let gate = lock(&CO_RESIDENT_CAPTURE_RM_GATE);
+        if let Some(remaining) = lock(&CO_RESIDENT_CAPTURE_RM_NEXT)
+            .and_then(|next| next.checked_duration_since(Instant::now()))
+        {
+            drop(gate);
+            std::thread::sleep(remaining);
+            continue;
+        }
+        let began = Instant::now();
+        let res = op();
+        let sleep = began
+            .elapsed()
+            .saturating_mul(6)
+            .min(Duration::from_millis(200));
+        if !sleep.is_zero() {
+            *lock(&CO_RESIDENT_CAPTURE_RM_NEXT) = Some(Instant::now() + sleep);
+        }
+        drop(gate);
+        return res;
+    }
+}
+
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
 /// graph it serves from. A bucket the generation `examined` already (every bucket of a warm-up,
 /// whose launches the start's profile pass states, and one a generation of another model
@@ -1141,7 +1230,9 @@ fn capture_bucket(
         // `platform::driver_gate::enter_plan` inside `ops::plan` keeps native planning mutually
         // exclusive with active stream captures on peer threads across the process, so unplanned
         // cold buckets can be planned safely in the background.
-        planning.graphs().plan(planning, bucket, &work.kernels)?;
+        run_paced_rm(work.pace_beside, || {
+            planning.graphs().plan(planning, bucket, &work.kernels)
+        })?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
@@ -1164,7 +1255,7 @@ fn capture_bucket(
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(_)) => {
-            graph.instantiate(device, None)?;
+            run_paced_rm(work.pace_beside, || graph.instantiate(device, None))?;
             true
         }
         _ => false,

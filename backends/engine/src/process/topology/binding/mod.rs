@@ -1570,6 +1570,7 @@ impl WeightBinding {
     /// (`self.defer_cold`) so 4 ranks never hit the NVIDIA RM driver lock simultaneously while the
     /// predecessor is actively serving.
     fn instantiate_here(&self) -> Result<()> {
+        let pace = self.defer_cold;
         let build = |_: usize, rank: &Rank| -> Work<()> {
             let (number, device) = (rank.rank, rank.device);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
@@ -1580,7 +1581,7 @@ impl WeightBinding {
                 crate::heap::on_capture_side(|| {
                     runners
                         .iter()
-                        .try_for_each(|runner| runner.graphs().instantiate())
+                        .try_for_each(|runner| runner.graphs().instantiate_paced(pace))
                 })?;
                 let took = platform::private::process_bytes(device).saturating_sub(before);
                 tracing::info!(

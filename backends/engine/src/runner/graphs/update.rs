@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hlse_core::graph_lease::{BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase};
 use ops::allocator::ALIGNMENT;
@@ -1135,6 +1136,18 @@ impl Graphs {
     ///
     /// When the driver refuses an instantiation or the device's memory cannot be read.
     pub fn instantiate(&self) -> Result<()> {
+        self.instantiate_paced(false)
+    }
+
+    /// Like [`Self::instantiate`], with optional closed-loop `<= 14%` duty-cycle pacing (`6 * dt`,
+    /// capped at `200 ms`) between individual `cuGraphInstantiate` calls when `pace` is `true`
+    /// (co-resident replacement beside a live predecessor). Cold starts pass `pace = false` for
+    /// zero pacing overhead.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses an instantiation or the device's memory cannot be read.
+    pub fn instantiate_paced(&self, pace: bool) -> Result<()> {
         let Some(cuda) = &self.device else {
             return Ok(());
         };
@@ -1149,13 +1162,63 @@ impl Graphs {
             .filter(|graph| !graph.at_first_replay)
         {
             if let Some(executable) = graph.executable.as_mut() {
+                let began = Instant::now();
                 executable.refresh_costs(device, &mut graph.costs)?;
-                // Yield between individual `cuGraphInstantiate` calls so a co-resident live
-                // predecessor can acquire the CUDA driver lock without multi-graph queuing.
-                std::thread::yield_now();
+                if pace {
+                    let sleep = began
+                        .elapsed()
+                        .saturating_mul(6)
+                        .min(Duration::from_millis(200));
+                    if !sleep.is_zero() {
+                        std::thread::sleep(sleep);
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Evicts serving graphs that have never been replayed (`uses == 0`) while the runner is
+    /// `Steady` and actively serving at least one other bucket.
+    ///
+    /// Called before preparing a live generation update so inactive startup buckets do not cause
+    /// redundant background planning/capture/instantiation beside active decode traffic; if a
+    /// future batch needs an evicted bucket, `Graphs::needs_capture` captures it on demand under
+    /// the active generation. Idle runners (`all uses == 0`) evict nothing.
+    pub fn evict_unused(&self) -> Vec<Bucket> {
+        let mut state = self.state.borrow_mut();
+        if !matches!(state.lifecycle.phase, Phase::Steady)
+            || !state.uses.values().any(|&count| count > 0)
+        {
+            return Vec::new();
+        }
+        let serving = state.serving.number();
+        let candidates: Vec<(Bucket, hlse_core::graph_lease::GraphId)> = state
+            .graphs
+            .keys()
+            .filter_map(|(bucket, generation)| {
+                if *generation != serving {
+                    return None;
+                }
+                if state.uses.get(bucket).copied().unwrap_or(0) > 0 {
+                    return None;
+                }
+                let bid = state.lookup_bucket(bucket)?;
+                let gid = *state.lifecycle.active.get(&(bid, *generation))?;
+                let rec = state.lifecycle.graphs.get(&gid)?;
+                (!rec.launched).then(|| (bucket.clone(), gid))
+            })
+            .collect();
+
+        let mut evicted = Vec::with_capacity(candidates.len());
+        for (bucket, gid) in candidates {
+            if state.lifecycle.drop_graph(gid).is_ok() {
+                let _ = state.lifecycle.return_leases(gid);
+                state.graphs.remove(&(bucket.clone(), serving));
+                evicted.push(bucket);
+            }
+        }
+        evicted
     }
 
     /// The launches of the graph the serving generation serves `bucket` from ([`Launches`]):
