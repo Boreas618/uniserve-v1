@@ -21,7 +21,7 @@ What a host installs or fetches at run time is not part of any distribution: HLS
 | Mooncake (`libmooncake_store.so`, `libtransfer_engine.so`) | The Storage Server, which opens them with `dlopen` when a deployment uses Mooncake; the `mooncake_store` crate is built with its `dlopen` feature and links no Mooncake code | Apache-2.0 |
 | The CUDA driver, CUPTI, NCCL and NIXL (`libnixl_capi.so`) | `backends/platform` and the Storage Server, which open the host's libraries at run time | Their publishers' |
 
-A compile cache root holds modules compiled from the pinned sources, FlashInfer's and CUTLASS's sources and the trtllm-gen cubins, and linked against NCCL. Copying a populated root to another party (`builder_config.read_only_roots`) distributes those works in object form, under each one's license.
+A kernel builder cache root holds modules compiled from the pinned sources, FlashInfer's and CUTLASS's sources and the trtllm-gen cubins, and linked against NCCL. Copying a populated root to another party (`builder_config.read_only_roots`) distributes those works in object form, under each one's license.
 
 ## Third-party source
 
