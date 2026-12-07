@@ -1249,6 +1249,21 @@ pub(crate) fn sanitizer_region_bytes(
         .next_multiple_of(SANITIZER_VMM_GRANULARITY) as u64)
 }
 
+/// Exact VMM-rounded offline per-operator diagnostic comparison region bytes required by
+/// [`sanitizer_comparison`] on `rank` for `selected_buckets` (zero floor, zero headroom).
+pub(crate) fn sanitizer_diagnostic_bytes(
+    rank: &LoadedRank,
+    selected_buckets: &[crate::runner::buckets::Bucket],
+) -> u64 {
+    let Loaded::Text(text) = &rank.loaded;
+    let peak = text.profiles.diagnostic_bytes_for(selected_buckets);
+    if peak == 0 {
+        0
+    } else {
+        peak.next_multiple_of(SANITIZER_VMM_GRANULARITY as u64)
+    }
+}
+
 /// Opens every rank loaded onto [`super::Backing::Sanitizer`], each on a thread of its own: a
 /// `PoisonPool` arena of exact `arena_placed_bytes` (active + bystander poison blocks, zero
 /// headroom), an activation region of exact profiled peak for `selected_buckets` rounded only to

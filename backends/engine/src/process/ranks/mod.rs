@@ -24,7 +24,7 @@ pub(crate) use self::model::{
 };
 pub(crate) use self::open::{
     Place, Placing, bind, capacities, open_ranks, open_sanitizer_ranks, sanitizer_comparison,
-    sanitizer_fixed_bytes, sanitizer_region_bytes, served, spawn,
+    sanitizer_diagnostic_bytes, sanitizer_fixed_bytes, sanitizer_region_bytes, served, spawn,
 };
 pub(crate) use self::text::Keys;
 

@@ -50,8 +50,9 @@ use crate::parallel::Rendezvous;
 use crate::process::binding::Target;
 use crate::process::generation::same_modules;
 use crate::process::ranks::{
-    Backing, Keys, Loaded, Meeting, ModelRunner, load_model_weights, load_ranks,
-    open_sanitizer_ranks, sanitizer_fixed_bytes, sanitizer_region_bytes,
+    Backing, Keys, Loaded, LoadedRank, Meeting, ModelRunner, load_model_weights, load_ranks,
+    open_sanitizer_ranks, sanitizer_diagnostic_bytes, sanitizer_fixed_bytes,
+    sanitizer_region_bytes,
 };
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step;
@@ -1263,13 +1264,17 @@ impl Session {
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
         let inter_step_pause = Duration::from_millis(spec.inter_step_pause_ms);
 
+        let mut measured_open_overheads: Vec<u64> = vec![0; loaded.len()];
         let mut max_rows_cap: Option<usize> = None;
         let mut max_tokens_cap: Option<usize> = None;
         let mut prev_attempt: Option<(usize, usize, u64)> = None;
         let (ranks, plan, golden_full_elapsed) = loop {
             let min_avail_bytes = baselines
                 .iter()
-                .map(|&baseline| memory_limit.saturating_sub(baseline))
+                .zip(&measured_open_overheads)
+                .map(|(&baseline, &overhead)| {
+                    memory_limit.saturating_sub(baseline.saturating_add(overhead))
+                })
                 .min()
                 .unwrap_or(0);
             let agreed_avail = peers
@@ -1278,16 +1283,7 @@ impl Session {
                 })
                 .map_err(|failure| anyhow!(failure.reason))?;
             let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
-                loaded
-                    .iter()
-                    .map(|rank| {
-                        let fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(u64::MAX);
-                        let region = sanitizer_region_bytes(rank, selected_slots, selected_buckets)
-                            .unwrap_or(u64::MAX);
-                        fixed.saturating_add(region)
-                    })
-                    .max()
-                    .unwrap_or(0)
+                sanitizer_non_arena_bytes(&loaded, selected_slots, selected_buckets)
             };
             let effective_replay_tokens =
                 max_tokens_cap.map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
@@ -1425,12 +1421,19 @@ impl Session {
 
             let mut local_measured: Vec<(DeviceId, Option<u64>)> = Vec::with_capacity(ranks.len());
             let mut local_over: Option<u64> = None;
-            for rank in &ranks {
+            for (rank, loaded_rank) in ranks.iter().zip(&loaded) {
                 let measured = measure_nvml(rank.device, "after_golden_full")?;
-                if let Some(bytes) = measured
-                    && bytes > memory_limit
-                {
-                    local_over = Some(local_over.map_or(bytes, |prev| prev.max(bytes)));
+                // Reserve room for the exact profiled offline per-operator diagnostic scratch
+                // (`shadow_peak`) so post-rejection `compare_rank_offline` stays strictly within
+                // `memory_limit` without estimation or limit relaxation.
+                let rank_diag = sanitizer_diagnostic_bytes(loaded_rank, &plan.full.buckets);
+                if let Some(bytes) = measured {
+                    let peak_with_diag = bytes.saturating_add(rank_diag);
+                    if peak_with_diag > memory_limit {
+                        local_over = Some(
+                            local_over.map_or(peak_with_diag, |prev| prev.max(peak_with_diag)),
+                        );
+                    }
                 }
                 local_measured.push((rank.device, measured));
             }
@@ -1451,7 +1454,7 @@ impl Session {
                         prev_arena,
                         peak_nvml,
                         limit = memory_limit,
-                        "first-forward driver/cuBLASLt initialization exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
+                        "first-forward NVML plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
                     );
                     // Reclaim every byte of the oversized `PoisonPool`, `StepPages`, `Slots`, and
                     // activation region while keeping CUDA context, NCCL communicators, modules, RO
@@ -1488,7 +1491,12 @@ impl Session {
                     });
                     platform::reclaim::flush()
                         .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
-                    for (rank, baseline_slot) in loaded.iter().zip(baselines.iter_mut()) {
+                    for (idx, ((rank, baseline_slot), overhead_slot)) in loaded
+                        .iter()
+                        .zip(baselines.iter_mut())
+                        .zip(measured_open_overheads.iter_mut())
+                        .enumerate()
+                    {
                         let device = rank
                             .model_runner
                             .device()
@@ -1501,10 +1509,25 @@ impl Session {
                             memory_limit,
                         )?;
                         *baseline_slot = post_reclaim.unwrap_or(0);
+                        let prev_fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(0);
+                        let prev_region =
+                            sanitizer_region_bytes(rank, selected_slots, &plan.all_buckets)
+                                .unwrap_or(0);
+                        if let Some(prev_measured) = local_measured[idx].1 {
+                            let delta = observed_open_overhead(
+                                prev_measured,
+                                prev_arena,
+                                *baseline_slot,
+                                prev_fixed.saturating_add(prev_region),
+                            );
+                            *overhead_slot = (*overhead_slot).max(delta);
+                        }
                         tracing::info!(
                             device = device.0,
                             post_reclaim_nvml = ?post_reclaim,
-                            available = memory_limit.saturating_sub(*baseline_slot),
+                            observed_open_overhead = *overhead_slot,
+                            available = memory_limit
+                                .saturating_sub(baseline_slot.saturating_add(*overhead_slot)),
                             limit = memory_limit,
                             "sanitizer reclaimed oversized PoisonPool/runner and measured exact post-driver-init baseline"
                         );
@@ -1517,7 +1540,10 @@ impl Session {
                     // 3. Else drop row count to `prev_rows - 1` with untrimmed prefix budget.
                     let next_min_avail = baselines
                         .iter()
-                        .map(|&baseline| memory_limit.saturating_sub(baseline))
+                        .zip(&measured_open_overheads)
+                        .map(|(&baseline, &overhead)| {
+                            memory_limit.saturating_sub(baseline.saturating_add(overhead))
+                        })
                         .min()
                         .unwrap_or(0);
                     let next_agreed_avail = peers
@@ -1543,21 +1569,7 @@ impl Session {
                             Some(prev_rows),
                             next_agreed_avail,
                             |selected_slots, selected_buckets| {
-                                loaded
-                                    .iter()
-                                    .map(|rank| {
-                                        let fixed = sanitizer_fixed_bytes(rank, selected_slots)
-                                            .unwrap_or(u64::MAX);
-                                        let region = sanitizer_region_bytes(
-                                            rank,
-                                            selected_slots,
-                                            selected_buckets,
-                                        )
-                                        .unwrap_or(u64::MAX);
-                                        fixed.saturating_add(region)
-                                    })
-                                    .max()
-                                    .unwrap_or(0)
+                                sanitizer_non_arena_bytes(&loaded, selected_slots, selected_buckets)
                             },
                         )
                         .is_some_and(|cand| {
@@ -2891,6 +2903,42 @@ fn compile_and_load(
         .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))
 }
 
+/// Exact non-arena device bytes required by `loaded` for `selected_slots` and `selected_buckets`:
+/// fixed KV structures (`StepPages`, tables, workspace, `Slots`), exact VMM-rounded activation
+/// region, and exact VMM-rounded offline per-operator diagnostic scratch (`shadow_peak`).
+/// Zero estimation or headroom.
+fn sanitizer_non_arena_bytes(
+    loaded: &[LoadedRank],
+    selected_slots: u32,
+    selected_buckets: &[Bucket],
+) -> u64 {
+    loaded
+        .iter()
+        .map(|rank| {
+            let fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(u64::MAX);
+            let region =
+                sanitizer_region_bytes(rank, selected_slots, selected_buckets).unwrap_or(u64::MAX);
+            let diagnostic = sanitizer_diagnostic_bytes(rank, selected_buckets);
+            fixed.saturating_add(region).saturating_add(diagnostic)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Exact extra non-arena GPU bytes observed via NVML during `open_sanitizer_ranks` + `golden_full`
+/// (such as per-page structures, VMM alignment rounding, or runner/stream allocations freed on
+/// reclaim) beyond `post_reclaim_nvml + fixed_plus_region_bytes`. Zero estimation.
+pub(super) fn observed_open_overhead(
+    measured_nvml: u64,
+    prev_arena_bytes: u64,
+    post_reclaim_nvml: u64,
+    fixed_plus_region_bytes: u64,
+) -> u64 {
+    let observed_non_arena = measured_nvml.saturating_sub(prev_arena_bytes);
+    let predicted_non_arena = post_reclaim_nvml.saturating_add(fixed_plus_region_bytes);
+    observed_non_arena.saturating_sub(predicted_non_arena)
+}
+
 /// Offline post-rejection per-operator diagnostic on one rank. Allocates an exact-sized comparison
 /// region through Storage Server `DeviceStorage` only for the duration of this diagnostic and
 /// restores the outside-quota reservation immediately afterward.
@@ -2905,11 +2953,12 @@ fn compare_rank_offline(
         Some((_, runner, _, _)) => Forward::graphs(runner),
         None => Forward::graphs(&rank.runner),
     };
+    let target_bucket = &plan.buckets[plan.steps[step].bucket];
     let Some((comparison_storage, _, prior_outside)) = crate::process::ranks::sanitizer_comparison(
         rank.device,
         rank.client.as_deref(),
         target_graphs,
-        &plan.buckets,
+        std::slice::from_ref(target_bucket),
         memory_limit,
     )?
     else {

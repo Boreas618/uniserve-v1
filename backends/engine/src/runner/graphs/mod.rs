@@ -215,6 +215,17 @@ impl Profiles {
     pub fn region_bytes_for(&self, inputs: u64, buckets: &[Bucket]) -> u64 {
         ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + self.peak_for(buckets)
     }
+
+    /// Exact peak offline per-operator diagnostic scratch bytes recorded for any profiled bucket
+    /// in `buckets` (matching [`Graphs::shadow_peak`], zero headroom).
+    pub fn diagnostic_bytes_for(&self, buckets: &[Bucket]) -> u64 {
+        buckets
+            .iter()
+            .filter_map(|bucket| self.shadows.get(bucket))
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// The device's native kernels whose first use a planning walk planned ([`Graphs::plan`]), keyed
