@@ -164,3 +164,84 @@ fn a_media_request_that_fits_runs_while_its_arena_s_growth_is_outstanding() {
     assert_eq!(calls(&harness, id), planned());
     assert!(completed(&harness, id), "{:?}", harness.events(id));
 }
+
+/// A lending drain (both same-layout live update `shrink=false, lend=true` and cross-layout
+/// `shrink=true, lend=true`) refuses `Lend` for a running media request because media
+/// continuations never import a lend: the scheduler submits zero `Request::Lend`, immediately
+/// evicts the request with `Event::Migratable { lend: None, .. }`, detaches its owner, and
+/// replies to the drain without stalling for the lend lease.
+#[test]
+fn a_lending_drain_refuses_lend_for_running_media_request_and_evicts_immediately() {
+    use std::time::Duration;
+
+    for shrink in [false, true] {
+        let mut harness = Deployment::media().lease(Duration::from_secs(30)).build();
+        let started = harness.taken().len();
+        let request = media_request(1, STEPS);
+        let id = harness.submit_media(request.clone());
+        harness.run_until(50, |harness| {
+            calls(harness, id)
+                .iter()
+                .any(|function| function == "denoise")
+        });
+
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        harness.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            shrink,
+            true,
+            reply,
+        ));
+        let mut drained = false;
+        harness.run_until(50, |_| {
+            drained = replied.try_recv().is_ok();
+            drained
+        });
+        assert!(
+            drained,
+            "lending drain (shrink={shrink}) stalled instead of evicting media request immediately: {}",
+            harness.summary()
+        );
+        assert!(
+            matches!(
+                harness.events(id).last(),
+                Some(Event::Migratable {
+                    cause: MigrationCause::Drain,
+                    denoised_steps: 0,
+                    lend: None,
+                    ..
+                })
+            ),
+            "expected immediate eviction with lend=None (shrink={shrink}), got {:?}",
+            harness.events(id)
+        );
+
+        let lends: Vec<Request> = harness
+            .taken()
+            .into_iter()
+            .skip(started)
+            .filter(|taken| matches!(taken, Request::Lend { .. }))
+            .collect();
+        assert!(
+            lends.is_empty(),
+            "lending drain (shrink={shrink}) must submit zero Request::Lend for media, got {lends:?}"
+        );
+
+        let ran = calls(&harness, id).len();
+        harness.run_until(10, |harness| {
+            harness
+                .taken()
+                .iter()
+                .skip(started)
+                .any(|taken| matches!(taken, Request::Detach { .. }))
+        });
+        if !shrink {
+            harness.apply(Message::Resume);
+            harness.submit_media(request);
+            harness.run_until(200, |harness| completed(harness, id));
+            assert!(completed(&harness, id), "{}", harness.summary());
+            assert_eq!(calls(&harness, id).split_off(ran), planned());
+        }
+    }
+}

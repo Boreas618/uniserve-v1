@@ -299,6 +299,9 @@ pub(crate) struct MediaRunner {
     finishing: RefCell<Vec<(String, u32, u32)>>,
     /// The thread that waits for each started call's end on the device, made by the first start.
     lander: Option<super::Lander<Landing>>,
+    /// Per-function local collective launch barriers aligning multi-rank captured model-parallel
+    /// calls right before `cuGraphLaunch` under `platform::driver_gate`.
+    launch_barriers: BTreeMap<String, Arc<super::graphs::LaunchBarrier>>,
     /// Each started batch's call, until the worker ends it: its row, what its landing found and
     /// the rows of the request's buffers it finishes (`Outputs::finishing`).
     started: HashMap<crate::batch::BatchId, Started>,
@@ -429,8 +432,39 @@ impl MediaRunner {
             used: FirstUses::new(),
             finishing: RefCell::new(Vec::new()),
             lander: None,
+            launch_barriers: BTreeMap::new(),
             started: HashMap::new(),
         })
+    }
+
+    /// Every function this rank replays as a captured model-parallel call (`Placement::Every`
+    /// including this rank's position, with a device stream and captured buckets).
+    pub(crate) fn captured_every_functions(&self) -> Vec<String> {
+        if self.stream.is_none() {
+            return Vec::new();
+        }
+        self.placements
+            .iter()
+            .filter_map(|(function, placement)| match placement {
+                Placement::Every(ranks)
+                    if ranks.contains(&self.position) && self.captures.captures(function) =>
+                {
+                    Some(function.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Attaches a local collective launch barrier for `function`'s captured multi-rank replays
+    /// and registers it on the runner's [`Graphs`] so aborts and worker shutdown always reach it.
+    pub(crate) fn set_function_launch_barrier(
+        &mut self,
+        function: String,
+        barrier: Arc<super::graphs::LaunchBarrier>,
+    ) {
+        self.graphs.register_launch_barrier(Arc::clone(&barrier));
+        self.launch_barriers.insert(function, barrier);
     }
 
     /// The kernels and the region one slot's request takes at most, measured by computing every
@@ -1100,6 +1134,7 @@ impl MediaRunner {
         let bucket = media_bucket(function, media);
         let replayed = captured && self.replays(&bucket, (media, row.call))?;
         let finished = if replayed {
+            self.graphs.clear_launch_barrier();
             self.replay(&bucket, (&pages, held), media)?;
             self.finishing.take()
         } else {
@@ -1260,9 +1295,27 @@ impl MediaRunner {
         let Some(media) = row.record.clone() else {
             return Ok(false);
         };
-        let bucket = media_bucket(function, &media);
+        let barrier = self.launch_barriers.get(function).cloned();
+        let outcome = self.start_captured((batch, function), row, &media, barrier, resume);
+        if outcome.is_err() {
+            self.graphs.abort_pending_launch(Some(batch.0));
+        }
+        outcome
+    }
+
+    /// Inner fallible body of [`MediaRunner::start_call`] once the call is eligible for captured
+    /// replay, so any failure before `cuGraphLaunch` aborts peer ranks waiting on `batch`.
+    fn start_captured(
+        &mut self,
+        (batch, function): (crate::batch::BatchId, &str),
+        row: &MediaRow,
+        media: &Arc<Media>,
+        barrier: Option<Arc<super::graphs::LaunchBarrier>>,
+        resume: crate::error::Waker,
+    ) -> Result<bool> {
+        let bucket = media_bucket(function, media);
         self.partition(function)?;
-        if !self.replays(&bucket, (&media, row.call))? {
+        if !self.replays(&bucket, (media, row.call))? {
             return Ok(false);
         }
         if self.lander.is_none() {
@@ -1284,6 +1337,12 @@ impl MediaRunner {
         let held = self.held.get(&row.slot).ok_or(Error::Invariant(
             "the slot's buffers were just allocated".into(),
         ))?;
+        if let Some(barrier) = barrier {
+            self.graphs.set_launch_barrier(barrier);
+            self.graphs.set_align_step(batch.0);
+        } else {
+            self.graphs.clear_launch_barrier();
+        }
         self.replay(&bucket, (&pages, held), &media)?;
         let finished = self.finishing.take();
 

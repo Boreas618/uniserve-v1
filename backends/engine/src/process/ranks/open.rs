@@ -945,6 +945,18 @@ pub(crate) fn spawn(
         .count();
     let union_barrier = (union_local > 1).then(|| Arc::new(LaunchBarrier::new(union_local as u32)));
 
+    // One launch barrier per `(GroupId, function)` whose captured model-parallel calls run on
+    // multiple local media ranks, so every local rank finishes lazy `cuGraphInstantiateWithFlags`
+    // and enters `cuGraphLaunch` together under `platform::driver_gate` instead of stranding a
+    // peer inside a spinning collective kernel.
+    let media_barriers =
+        media_launch_barriers(ranks.iter().zip(&placed).filter_map(|(rank, &(group, _))| {
+            let Loaded::Text(text) = &rank.loaded;
+            text.media
+                .as_ref()
+                .map(|media| (group, media.captured_every_functions()))
+        }));
+
     let mut workers = Vec::with_capacity(ranks.len());
     for (rank, (id, place)) in ranks.iter_mut().zip(&placed) {
         let device = rank.pool.as_ref().and_then(|_| rank.model_runner.device());
@@ -957,8 +969,14 @@ pub(crate) fn spawn(
             let Loaded::Text(text) = &mut rank.loaded;
             let mapped = text_regions(layout, opened, group);
             let runners: Vec<Box<dyn Runner>> = match text.media.take() {
-                // A media rank's calls run eagerly: no barrier aligns its graph launches.
-                Some(media) => vec![Box::new(media)],
+                Some(mut media) => {
+                    for function in media.captured_every_functions() {
+                        if let Some(barrier) = media_barriers.get(&(*id, function.clone())) {
+                            media.set_function_launch_barrier(function, Arc::clone(barrier));
+                        }
+                    }
+                    vec![Box::new(media)]
+                }
                 None => {
                     let runner = text.runner.take().context(
                         "the rank's runner was spawned already, or the rank was never opened",
@@ -1538,4 +1556,82 @@ fn join(group: &mut Capacity, rank: &Capacity) {
         }
     }
     group.call_window = group.call_window.max(rank.call_window);
+}
+
+/// Builds one [`LaunchBarrier`] per `(GroupId, function)` served as a captured model-parallel
+/// media call on more than one local rank in this process.
+fn media_launch_barriers<I>(
+    ranks: I,
+) -> std::collections::HashMap<(GroupId, String), Arc<LaunchBarrier>>
+where
+    I: IntoIterator<Item = (GroupId, Vec<String>)>,
+{
+    let mut counts: std::collections::HashMap<(GroupId, String), u32> =
+        std::collections::HashMap::new();
+    for (group, functions) in ranks {
+        for function in functions {
+            *counts.entry((group, function)).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(key, count)| (count > 1).then(|| (key, Arc::new(LaunchBarrier::new(count)))))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_launch_barriers_scope_to_local_captured_every_ranks_per_group_and_function() {
+        let barriers = media_launch_barriers([
+            // Whole-group 2-rank media group on GroupId(0): both ranks capture `denoise`.
+            (GroupId(0), vec!["denoise".to_owned()]),
+            (GroupId(0), vec!["denoise".to_owned()]),
+            // Split-block 2-rank group on GroupId(1): only rank 1 runs `denoise` (`count == 1`).
+            (GroupId(1), Vec::new()),
+            (GroupId(1), vec!["denoise".to_owned()]),
+            // Two-host partial local subset (4 local ranks of an 8-rank group) on GroupId(2).
+            (GroupId(2), vec!["denoise".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned()]),
+            // Separate 2-rank replica on GroupId(3): must get its own distinct barrier.
+            (GroupId(3), vec!["denoise".to_owned()]),
+            (GroupId(3), vec!["denoise".to_owned()]),
+        ]);
+
+        // Split-block single-rank function gets no barrier.
+        assert!(!barriers.contains_key(&(GroupId(1), "denoise".to_owned())));
+
+        // GroupId(0) and GroupId(3) each get an independent 2-party barrier.
+        let g0 = barriers
+            .get(&(GroupId(0), "denoise".to_owned()))
+            .expect("2-rank whole-group denoise gets a barrier");
+        let g3 = barriers
+            .get(&(GroupId(3), "denoise".to_owned()))
+            .expect("second 2-rank replica gets its own barrier");
+        assert!(!Arc::ptr_eq(g0, g3));
+
+        let g0_peer = Arc::clone(g0);
+        let t = std::thread::spawn(move || g0_peer.enter(4).is_ok());
+        assert!(g0.enter(4).is_ok());
+        assert!(t.join().unwrap());
+
+        // GroupId(2) gets a 4-party barrier matching its 4 local ranks.
+        let g2 = barriers
+            .get(&(GroupId(2), "denoise".to_owned()))
+            .expect("4 local ranks of multi-host group get a 4-party barrier");
+        let peers: Vec<_> = (0..3)
+            .map(|_| {
+                let b = Arc::clone(g2);
+                std::thread::spawn(move || b.enter(10).is_ok())
+            })
+            .collect();
+        assert!(g2.enter(10).is_ok());
+        for peer in peers {
+            assert!(peer.join().unwrap());
+        }
+    }
 }

@@ -416,9 +416,15 @@ impl ModelRunner {
         let states = u64::from(slots)
             .saturating_mul(state_bytes)
             .div_ceil(unit.max(1));
-        let capacity = self
-            .arena_capacity(unit)
-            .or_else(|| slot_states(layout, least, u32::try_from(states).unwrap_or(u32::MAX)));
+        let capacity = self.arena_capacity(unit).or_else(|| {
+            slot_states(
+                layout,
+                unit,
+                least,
+                u32::try_from(states).unwrap_or(u32::MAX),
+                slots,
+            )
+        });
         let units = division::cache_units(
             whole,
             cost,
@@ -480,21 +486,90 @@ impl ModelRunner {
     }
 }
 
+/// Slab cell byte size matching the built-in slab allocator (`packages/allocators/src/slab`):
+/// the fewest `GRANULARITY` slabs, from those of the largest aligned page size, that every page
+/// size divides to within 1/64.
+fn slab_cell_bytes(sizes: &[u64]) -> u64 {
+    const SLAB: u64 = hlse::allocator::GRANULARITY;
+
+    let Some(&largest) = sizes.iter().max() else {
+        return SLAB;
+    };
+    let least = {
+        let base = largest.div_ceil(SLAB);
+        (base..base.saturating_add(64))
+            .find(|&span| {
+                let bytes = span.saturating_mul(SLAB);
+                (bytes % largest).saturating_mul(64) <= bytes
+            })
+            .unwrap_or(base)
+    };
+    let fits = |span: u64| {
+        let bytes = span.saturating_mul(SLAB);
+        sizes
+            .iter()
+            .all(|&size| (bytes % size).saturating_mul(64) <= bytes)
+    };
+    let span = (least..=least.saturating_mul(64))
+        .find(|&span| fits(span))
+        .unwrap_or(least);
+    span.saturating_mul(SLAB)
+}
+
 /// The units an arena of `layout` holds when no capacity is stated: for an arena of no appended
-/// class, its fewest units `least` and its request slots' live states `states`, and no more; an
-/// arena of keys and values takes what remains of the rank's share (`None`).
+/// class, at least its fewest units `least` plus its request slots' live states `states`, and
+/// enough whole slab cells across every distinct overwritten page size to hold `slots + 1`
+/// concurrent requests (covering active slots plus a draining/incoming handoff overlap while the
+/// predecessor's asynchronous `Detach` completes); an arena of keys and values takes what remains
+/// of the rank's share (`None`).
 ///
 /// Every page of an appended context a request may still hit as a cached prefix is worth the
 /// memory it takes, so such an arena grows into the rest. An arena of overwritten classes alone
 /// holds a live state a slot and nothing a later request reuses: a media request maps no snapshot
 /// (`crate::scheduler::media`), and the rest of its memory is its buffers in the rank's media
 /// region (`super::media`).
-fn slot_states(layout: &CacheLayout, least: u32, states: u32) -> Option<u32> {
-    layout
-        .appended()
-        .next()
-        .is_none()
-        .then(|| least.saturating_add(states))
+fn slot_states(
+    layout: &CacheLayout,
+    unit: u64,
+    least: u32,
+    states: u32,
+    slots: u32,
+) -> Option<u32> {
+    if layout.appended().next().is_some() {
+        return None;
+    }
+
+    let baseline = least.saturating_add(states);
+    // Group overwritten contexts by aligned slot size because the slab allocator dedicates
+    // whole cells to one slot size at a time: summing raw `state_bytes` across heterogeneous
+    // sizes (e.g. a 41.4 MB video latent and a 154 KB audio latent) under-allocates cells.
+    let mut counts_by_size = std::collections::BTreeMap::<u64, u64>::new();
+    for (_, overwritten) in layout.overwritten() {
+        if overwritten.bytes == 0 {
+            continue;
+        }
+        let align = overwritten.align.max(1);
+        let size = overwritten.bytes.div_ceil(align).saturating_mul(align);
+        *counts_by_size.entry(size).or_default() += 1;
+    }
+    if counts_by_size.is_empty() {
+        return Some(baseline);
+    }
+
+    let sizes: Vec<u64> = counts_by_size.keys().copied().collect();
+    let cell = slab_cell_bytes(&sizes);
+    let concurrent = u64::from(slots).saturating_add(1);
+    let total_cells: u64 = counts_by_size
+        .iter()
+        .map(|(&size, &per_request)| {
+            let needed_slots = concurrent.saturating_mul(per_request);
+            let slots_per_cell = (cell / size).max(1);
+            needed_slots.div_ceil(slots_per_cell)
+        })
+        .sum();
+    let slab_units =
+        u32::try_from(total_cells.saturating_mul(cell).div_ceil(unit.max(1))).unwrap_or(u32::MAX);
+    Some(baseline.max(slab_units))
 }
 
 /// The effective write-protection mode for an arena of `layout`: an arena of overwritten classes
@@ -1171,5 +1246,71 @@ mod tests {
             arena_write_protection(&hybrid, WriteProtection::Off),
             WriteProtection::Off
         );
+    }
+
+    /// Overwritten-only media arenas with heterogeneous page sizes (such as MiniMax-H3's 41.4 MB
+    /// video latent beside its 154 KB audio latent) reserve enough whole slab cells across each
+    /// distinct size class to hold `slots + 1` concurrent requests, leaving room for handoff
+    /// overlap while a draining predecessor's asynchronous `Detach` completes.
+    #[test]
+    fn slot_states_reserves_per_class_slab_cells_for_handoff_overlap() {
+        const UNIT: u64 = 4 << 20;
+
+        let media = CacheLayout::new(
+            &[
+                ContextLayout::overwritten(
+                    "video",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[10_354_176])]],
+                ),
+                ContextLayout::overwritten(
+                    "audio",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[38_592])]],
+                ),
+            ],
+            1,
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(media.state_bytes(), 41_416_704 + 154_368);
+
+        let least = fewest_units(&media, UNIT);
+        assert_eq!(least, 10);
+
+        // `slots = 1`: 2 concurrent requests require 2 video cells (40 MiB each) + 1 audio cell
+        // (40 MiB) = 3 cells = 120 MiB = 30 units of 4 MiB (up from the under-sized 20 units /
+        // 2 cells that left zero free video cells during same-layout handoff).
+        let states_1 = u32::try_from(media.state_bytes().div_ceil(UNIT)).unwrap();
+        assert_eq!(slot_states(&media, UNIT, least, states_1, 1), Some(30));
+
+        // `slots = 2`: 3 concurrent requests require 3 video cells + 1 audio cell = 4 cells =
+        // 160 MiB = 40 units.
+        let states_2 = u32::try_from((2 * media.state_bytes()).div_ceil(UNIT)).unwrap();
+        assert_eq!(slot_states(&media, UNIT, least, states_2, 2), Some(40));
+
+        // Hybrid appended + overwritten layouts continue to return `None` (unbounded prefix pool).
+        let hybrid = CacheLayout::new(
+            &[
+                ContextLayout::appended_planes(
+                    "kv",
+                    (0, 0),
+                    2,
+                    vec![
+                        field("key", DType::BF16, &[2, 64]),
+                        field("value", DType::BF16, &[2, 64]),
+                    ],
+                ),
+                ContextLayout::overwritten(
+                    "state",
+                    0,
+                    vec![vec![field("conv", DType::BF16, &[128])]; 2],
+                ),
+            ],
+            64,
+            DType::BF16,
+        )
+        .unwrap();
+        assert_eq!(slot_states(&hybrid, UNIT, 1, 1, 1), None);
     }
 }
