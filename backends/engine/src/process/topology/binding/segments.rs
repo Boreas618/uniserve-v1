@@ -1527,6 +1527,89 @@ impl WeightBinding {
         })
     }
 
+    /// Atomically transfers ownership of all peer-owned handles mapped inside `region` to
+    /// `region`'s subregion across every rank of `groups` (here and on peers) via
+    /// [`hlse_core::DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to `0` without moving
+    /// any slot or VMM mapping.
+    pub(crate) fn rehome_dual_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::RehomeDualSegments {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.rehome_dual_segments_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn rehome_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, _client, _gauge| {
+            let mut guard = lock(cache);
+            if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
+                return Ok(None);
+            }
+            let _ = guard.rehome_dual(region)?;
+            Ok(guard.dual_pool_units())
+        })
+    }
+
+    /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor across
+    /// every rank of `groups` (here and on peers) so demand-driven `epoch::grow` allocates
+    /// directly into `kv_rw` before filling `kv_ro`.
+    pub(crate) fn set_dual_rw_demand(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        demand_segments: u32,
+    ) -> Result<()> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::SetDualRwDemand {
+            groups: groups.to_vec(),
+            region,
+            demand_segments,
+        })?;
+        let here = self.set_dual_rw_demand_here(groups, region, demand_segments);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Unit => Ok(()),
+            other => Err(other),
+        });
+        let ((), _) = both(here, peers)?;
+        Ok(())
+    }
+
+    fn set_dual_rw_demand_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        demand_segments: u32,
+    ) -> Result<()> {
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let mut guard = lock(cache);
+            if guard.arena_subregion(region).is_some() {
+                guard.set_dual_rw_demand(demand_segments);
+            }
+        }
+        Ok(())
+    }
+
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {

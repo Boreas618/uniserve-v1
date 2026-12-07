@@ -1715,6 +1715,17 @@ impl WeightBinding {
                 region,
                 count,
             } => service::msgpack::encode(&self.park_dual_segments(&groups, region, count)?),
+            Op::RehomeDualSegments { groups, region } => {
+                service::msgpack::encode(&self.rehome_dual_segments(&groups, region)?)
+            }
+            Op::SetDualRwDemand {
+                groups,
+                region,
+                demand_segments,
+            } => {
+                self.set_dual_rw_demand(&groups, region, demand_segments)?;
+                service::msgpack::encode(&())
+            }
             Op::LoweredLimits { fractions } => {
                 service::msgpack::encode(&self.lowered_here(&fractions)?)
             }

@@ -425,6 +425,12 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
+                if bytes > 0 {
+                    self.rw_shortage_bytes
+                        .entry(rw)
+                        .and_modify(|current| *current = (*current).max(bytes))
+                        .or_insert(bytes);
+                }
                 let free_pool = self.free_pool_bytes(rw, ro);
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);

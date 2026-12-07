@@ -713,6 +713,25 @@ fn check_dual_pool() {
             format_args!("Detach(Immutable) while peer borrows got {out:?}"),
         );
     }
+    // 3b. Rehome transfers borrowed Immutable handles in Mutable to Mutable (peer_borrowed == 0)
+    //     while conserving total handles and unblocking Immutable detach.
+    bpool.take(DualPoolInput::Rehome {
+        target: Subregion::Mutable,
+    });
+    let out = drain_dual_pool(&mut bpool);
+    if out
+        != vec![DualPoolOutput::Rehomed {
+            target: Subregion::Mutable,
+            count: 1,
+        }]
+        || bpool.borrowed_by_peer(Subregion::Immutable) != 0
+        || bpool.owned_count(Subregion::Immutable) + bpool.owned_count(Subregion::Mutable) != 2
+    {
+        violate(
+            "DualPoolConservation",
+            format_args!("Rehome(Mutable) got {out:?}"),
+        );
+    }
 
     // 4. NoUnboundedDetach: detaching below bounded_mapped must be refused with
     //    UnboundedMappedSlot rather than unmapping live pages.

@@ -468,6 +468,15 @@ fn main() {
                             st.sync_policy_geometry();
                         }
                     }
+                    "Rehome" => {
+                        let target = parse_subregion(arg1);
+                        st.pool.take(DualPoolInput::Rehome { target });
+                        let out = drain_pool(&mut st.pool);
+                        assert!(
+                            matches!(out.as_slice(), [DualPoolOutput::Rehomed { .. }]),
+                            "Rehome got {out:?}"
+                        );
+                    }
                     "SetSessions" => {
                         let n: u32 = arg1.parse().expect("sessions");
                         st.sessions = n;

@@ -183,6 +183,14 @@ impl Scheduler {
                 }
             }
         }
+        let import_bytes: u64 = self
+            .importing
+            .values()
+            .filter_map(|imp| imp.needs.get(&arena).copied())
+            .fold(0u64, u64::saturating_add);
+        let shortage_bytes = self.rw_shortage_bytes.get(&arena).copied().unwrap_or(0);
+        let pending_demand =
+            u32::try_from(import_bytes.max(shortage_bytes).div_ceil(part)).unwrap_or(u32::MAX);
         let _ = reply.send(TailState {
             reach,
             running_reach,
@@ -191,6 +199,7 @@ impl Scheduler {
             tail_by_class,
             hosted_by_class,
             resident_by_class,
+            pending_demand,
         });
     }
 

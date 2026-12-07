@@ -242,8 +242,8 @@ DEVICE_MODEL = rh.ModelSpec(
             expected_prop=r"NoBorrowedPeerDetach",
             mutations=(
                 _dual(
-                    "if peer_borrowed > 0 {",
-                    "if false && peer_borrowed > 0 {",
+                    "if subregion_eq(subregion, Subregion::Immutable) && peer_borrowed > 0 {\n            return self.refuse(DualPoolRule::BorrowedByPeer);",
+                    "if false && subregion_eq(subregion, Subregion::Immutable) && peer_borrowed > 0 {\n            return self.refuse(DualPoolRule::BorrowedByPeer);",
                 ),
             ),
         ),

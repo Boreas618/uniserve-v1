@@ -151,6 +151,10 @@ struct DualShell {
     /// Derived segment table slices for `Arena::subregion_segments` (conserving `ro + rw == N`).
     ro_table_segments: Vec<CacheSegment>,
     rw_table_segments: Vec<CacheSegment>,
+    /// Live demand floor (in segments) observed by the scheduler for `MutableArena` (`kv_rw`),
+    /// allowing demand-driven `epoch::grow` to fund active `kv_rw` demand directly before filling
+    /// `ImmutableArena` (`kv_ro`) without hard-coding a larger cold-start `kv_rw` budget.
+    rw_demand_segments: u32,
 }
 
 impl DualShell {
@@ -222,7 +226,11 @@ impl DualShell {
                 .collect();
             return (indices, None);
         }
+        // Scan `[mapped..capacity)` first, then wrap around to `[0..mapped)` so arbitrary
+        // `Rehome` ownership transfers that retain higher `part_index`es never starve lower free
+        // `part_index`es when `total_held + add <= capacity`.
         let indices: Vec<usize> = (mapped..capacity)
+            .chain(0..mapped)
             .map(|slot| base_idx + slot as usize)
             .filter(|part_index| !used_parts.contains(part_index))
             .take(add as usize)
@@ -271,13 +279,35 @@ impl DualShell {
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
         let rw_target = warm_rw_segments(total)
+            .max(self.rw_demand_segments)
             .max(rw_owned)
             .min(total.saturating_sub(ro_owned));
         let ro_target = total.saturating_sub(rw_target);
 
+        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.part_index).collect();
         self.ro_table_segments.clear();
-        self.ro_table_segments
-            .extend_from_slice(&all_ro[..(ro_target as usize).min(all_ro.len())]);
+        for h in self.pool.ro_slots() {
+            if h.owner == Subregion::Immutable
+                && let Some(meta) = self.meta.get(&h.handle_id)
+            {
+                self.ro_table_segments.push(meta.segment);
+            }
+        }
+        for h in self.pool.free_slots() {
+            if h.owner == Subregion::Immutable
+                && let Some(meta) = self.meta.get(&h.handle_id)
+            {
+                self.ro_table_segments.push(meta.segment);
+            }
+        }
+        for (idx, &seg) in all_ro.iter().enumerate() {
+            if self.ro_table_segments.len() >= ro_target as usize {
+                break;
+            }
+            if !used_parts.contains(&idx) {
+                self.ro_table_segments.push(seg);
+            }
+        }
 
         self.rw_table_segments.clear();
         for (i, seg) in all_ro.iter().take(rw_target as usize).enumerate() {
@@ -1051,7 +1081,7 @@ impl Arena {
                 return Ok(());
             }
             let total = dual.pool.capacity() as u32;
-            let rw_target = warm_rw_segments(total);
+            let rw_target = warm_rw_segments(total).max(dual.rw_demand_segments);
             let want_rw = rw_target
                 .saturating_sub(dual.pool.rw_held() as u32)
                 .min(free);
@@ -1072,6 +1102,59 @@ impl Arena {
             let _ = self.map_free(ArenaSubregion::Immutable, want_ro)?;
         }
         Ok(())
+    }
+
+    /// Atomically transfers ownership of every peer-owned handle currently mapped inside
+    /// `subregion` to `subregion` via [`DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to
+    /// `0` without moving any slot or VMM mapping. Returns the number of handles rehomed.
+    pub(crate) fn rehome_dual(&mut self, subregion: ArenaSubregion) -> Result<u32> {
+        let Some(target) = DualShell::subregion_of(subregion) else {
+            return Ok(0);
+        };
+        let device = self.device.as_mut().ok_or(Error::State(
+            "the arena holds no device for dual-arena ownership transfer",
+        ))?;
+        let segments = device
+            .segments
+            .as_mut()
+            .ok_or(Error::State("dual arena must be segmented to rehome"))?;
+        let own_epoch = segments.own_epoch;
+        let all_ro = &segments.segments;
+        let dual = segments
+            .dual
+            .as_mut()
+            .ok_or(Error::State("dual pool missing"))?;
+        dual.pool.take(DualPoolInput::Rehome { target });
+        let rehomed = match dual.pool.next() {
+            Some(DualPoolOutput::Rehomed { count, .. }) => count as u32,
+            Some(DualPoolOutput::Refused { rule }) => {
+                return Err(Error::Invalid(format!(
+                    "DualPool refused Rehome({target:?}): {rule:?}"
+                )));
+            }
+            other => {
+                return Err(Error::Invariant(format!(
+                    "unexpected DualPool output for Rehome: {other:?}"
+                )));
+            }
+        };
+        dual.sync_views(all_ro, own_epoch);
+        Ok(rehomed)
+    }
+
+    /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor so
+    /// demand-driven `epoch::grow` funds active `kv_rw` demand directly before growing `kv_ro`.
+    pub(crate) fn set_dual_rw_demand(&mut self, demand_segments: u32) {
+        if let Some(device) = self.device.as_mut()
+            && let Some(segments) = device.segments.as_mut()
+        {
+            let own_epoch = segments.own_epoch;
+            let all_ro = &segments.segments;
+            if let Some(dual) = segments.dual.as_mut() {
+                dual.rw_demand_segments = demand_segments;
+                dual.sync_views(all_ro, own_epoch);
+            }
+        }
     }
 
     /// Phase 1 (non-blocking) of a two-phase dual-arena park: asks [`DualPool`] to shrink
@@ -1855,6 +1938,11 @@ impl Arena {
                         )));
                     }
                 };
+                let actual_released_segs =
+                    (release_parked_indices.len() + release_mapped_count) as u32;
+                if actual_released_segs == 0 && park_tail_count == 0 {
+                    return Ok(None);
+                }
                 let mapped_after = match sub {
                     Subregion::Immutable => dual.pool.ro_held(),
                     Subregion::Mutable => dual.pool.rw_held(),
@@ -1894,7 +1982,7 @@ impl Arena {
                 let park_tail_front = sub == Subregion::Immutable;
                 let mapped_after_u32 = mapped_after as u32;
                 let seg_units = seg_list.first().map_or(0, |s| s.units);
-                let released = (owned_before - first).saturating_mul(seg_units);
+                let released = actual_released_segs.saturating_mul(seg_units);
                 let (held, wait_ro) = match sub {
                     Subregion::Immutable => {
                         let held =
@@ -2008,6 +2096,7 @@ impl Arena {
                 rw_runs: Vec::new(),
                 ro_table_segments: Vec::new(),
                 rw_table_segments: Vec::new(),
+                rw_demand_segments: dual.rw_demand_segments,
             };
             for i in 0..ro_held {
                 let h = rebuilt.alloc_handle(
@@ -3024,6 +3113,7 @@ fn split(
             rw_runs: Vec::new(),
             ro_table_segments: Vec::new(),
             rw_table_segments: Vec::new(),
+            rw_demand_segments: 0,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
@@ -3225,6 +3315,7 @@ mod tests {
                 rw_runs: Vec::new(),
                 ro_table_segments: Vec::new(),
                 rw_table_segments: Vec::new(),
+                rw_demand_segments: 0,
             };
             let rw_start = shell.pool.rw_start_index();
             for i in 0..ro_seed {
@@ -3388,5 +3479,76 @@ mod tests {
             .take_while(|h| h.owner == Subregion::Immutable)
             .count();
         assert_eq!(ro_front_with_ro, 2);
+
+        // Case 5 (`#794` wrap-around + `Rehome` + live `rw_demand_segments`):
+        // After `RoToRw` migrates high `part_index`es `[4, 5]` into `rw_slots` and `Rehome`
+        // transfers their ownership to `Mutable`, `plan_restore_parts(Immutable, add)` wraps
+        // around `[0..mapped)` when needed, `ro_table_segments` matches actual `ro_slots`
+        // `meta.segment` entries, and `rw_demand_segments` expands `rw_table_segments` while
+        // conserving `ro_table_segments.len() + rw_table_segments.len() == capacity`.
+        let all_ro: Vec<CacheSegment> = (0..8u32)
+            .map(|ordinal| CacheSegment {
+                epoch: 2,
+                ordinal,
+                units: 1,
+            })
+            .collect();
+        let mut shell = make_shell(8, 6, 1);
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 2,
+        });
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::Rehome {
+            target: Subregion::Mutable,
+        });
+        let _ = shell.pool.next();
+        assert_eq!(shell.pool.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(shell.pool.owned_count(Subregion::Immutable), 4);
+        assert_eq!(shell.pool.owned_count(Subregion::Mutable), 3);
+
+        // Detach `ro_slots[2..4]` (`part_index`es `2, 3`) and restore 2 new `Immutable` parts:
+        // `[4, 5]` are retained by rehomed `Mutable` handles, so `plan_restore_parts` skips them
+        // and picks `[2, 3]` (never colliding with `[4, 5]`).
+        shell.pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Immutable,
+            keep_owned: 2,
+            bounded_mapped: 2,
+            lease_drained: true,
+            publish_drained: true,
+        });
+        let _ = shell.pool.next();
+        let live_ids: HashSet<u64> = shell
+            .pool
+            .ro_slots()
+            .iter()
+            .chain(shell.pool.rw_slots())
+            .chain(shell.pool.free_slots())
+            .map(|h| h.handle_id)
+            .collect();
+        shell.meta.retain(|id, _| live_ids.contains(id));
+        let (planned, park) = shell.plan_restore_parts(Subregion::Immutable, 3);
+        assert_eq!(planned.len(), 3, "must find all 3 unused RO part_indices");
+        assert!(park.is_some());
+        assert!(!planned.contains(&4) && !planned.contains(&5));
+
+        // Raising `rw_demand_segments` past `warm_rw_segments(8) == 2` funds `rw_table_segments`
+        // directly up to `capacity - ro_owned == 6` while conserving `ro + rw == 8`.
+        shell.rw_demand_segments = 5;
+        shell.sync_views(&all_ro, 2);
+        assert_eq!(shell.rw_table_segments.len(), 5);
+        assert_eq!(shell.ro_table_segments.len(), 3);
+        assert_eq!(
+            shell.ro_table_segments.len() + shell.rw_table_segments.len(),
+            8
+        );
+        assert_eq!(shell.ro_table_segments[0].ordinal, 0);
+        assert_eq!(shell.ro_table_segments[1].ordinal, 1);
     }
 }

@@ -292,6 +292,17 @@ pub enum DataOperation {
         region: u8,
         count: u32,
     },
+    /// Atomically transfers ownership of every peer-owned handle currently mapped inside `region`
+    /// to `region`'s subregion across every rank of `groups` (`DualPoolInput::Rehome`), driving
+    /// `peer_borrowed(peer)` to `0` without moving any slot or VMM mapping.
+    RehomeDualSegments { groups: Vec<GroupId>, region: u8 },
+    /// Updates the live `MutableArena` (`kv_rw`) segment demand floor across every rank of
+    /// `groups` so demand-driven `epoch::grow` allocates directly into `kv_rw` before `kv_ro`.
+    SetDualRwDemand {
+        groups: Vec<GroupId>,
+        region: u8,
+        demand_segments: u32,
+    },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -984,9 +995,18 @@ mod link_tests {
                 region: 5,
             },
             DataOperation::ParkDualSegments {
-                groups,
+                groups: groups.clone(),
                 region: 6,
                 count: 2,
+            },
+            DataOperation::RehomeDualSegments {
+                groups: groups.clone(),
+                region: 6,
+            },
+            DataOperation::SetDualRwDemand {
+                groups,
+                region: 6,
+                demand_segments: 4096,
             },
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,

@@ -47,7 +47,7 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
     let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
     assert_eq!(reached, [31]);
 
-    let (released, bytes) = release(&node.head, &node.binding, kv, 31).unwrap();
+    let (released, bytes) = release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
     assert!(
         released.iter().all(|(_, devices)| devices.is_empty()),
         "a rank of the meta device has no GPU"
@@ -58,7 +58,7 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
     // A region of no unit covers none of segment 0's units past the reserved one either.
     let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 0, reply)).unwrap();
     assert_eq!(reached, [0]);
-    let (_, bytes) = release(&node.head, &node.binding, kv, 0).unwrap();
+    let (_, bytes) = release(&node.schedulers, &node.head, &node.binding, kv, 0).unwrap();
     assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
     assert!(node.segments_seen(3).is_empty());
 }
@@ -90,7 +90,7 @@ fn a_region_holding_fewer_units_than_it_serves_states_its_growth_while_a_grow_ru
     // Segments 2 and 3 released: segments 0 and 1 hold units 1 to 31 of the 63 it serves.
     let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
     assert_eq!(reached, [31]);
-    release(&node.head, &node.binding, kv, 31).unwrap();
+    release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
     state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
     assert_eq!(growth(&told), Some(serves));
 
@@ -166,7 +166,7 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
     // units 1 to 31.
     let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
     assert_eq!(reached, [31]);
-    release(&node.head, &node.binding, kv, 31).unwrap();
+    release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
 
     // The target maps segments 0 and 1, and its ranks create segment 2 under the target's name,
     // which its head grants; while `node` is still open, `promote` caps at `node`'s live active
@@ -309,7 +309,7 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
     // the Storage Server while `target`'s cached `opened.segments[0]` still has stale length 4).
     let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
     assert_eq!(reached, [31]);
-    release(&node.head, &node.binding, kv, 31).unwrap();
+    release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
     assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
 
     // Case A (`kv_ro` after `pre_reclaim`): target holds 3 segments (`0..3`, i.e. 1 newly created
