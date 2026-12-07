@@ -1692,14 +1692,61 @@ impl BufferPool {
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
     {
-        let bid_u64 = match self.places.remove(&(from.arena, from.offset)) {
-            Some(b) => b,
-            None => return,
-        };
-        if bid_u64 >= self.blocks.len() as u64 {
-            return;
+        // Peek `self.places` before removing so a stale or unmatched repoint cannot erase the
+        // `places` entry of another block that reused `(from.arena, from.offset)`.
+        let mut matched_bid: Option<BlockId> = None;
+        if let Some(pidx) = self.places.find(&(from.arena, from.offset)) {
+            let bid_u64 = *self.places.val_at(pidx);
+            if bid_u64 < self.blocks.len() as u64 {
+                let candidate = bid_u64 as usize;
+                let matches_set = match &self.blocks[candidate] {
+                    Some(b) => match &b.paged {
+                        Some(paged) => {
+                            if paged.set == set {
+                                let mut has_from = false;
+                                let mut k: usize = 0;
+                                while k < paged.pages.len()
+                                    invariant
+                                        0 <= k <= paged.pages@.len(),
+                                    decreases paged.pages@.len() - k,
+                                {
+                                    if at_place(paged.pages[k], from) {
+                                        has_from = true;
+                                    }
+                                    k = k + 1;
+                                }
+                                has_from
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                if matches_set {
+                    matched_bid = Some(candidate);
+                }
+            }
         }
-        let bid = bid_u64 as usize;
+        let bid = match matched_bid {
+            Some(b) => b,
+            None => {
+                // `ro_ledger` just transitioned `to` from `Hold::Moving` to `Hold::Live(set)`,
+                // but no live block owns `from` under `set` anymore. Release `to` immediately so
+                // it cannot remain orphaned in `ro_ledger` forever.
+                if let Location::Page(q) = to {
+                    let mut rel: Vec<Page> = Vec::new();
+                    rel.push(q);
+                    let _ = self.ledger_take(
+                        ro_ledger,
+                        arena::Input::Release { block: set, pages: rel, after: Vec::new() },
+                    );
+                }
+                return;
+            }
+        };
+        let _ = self.places.remove(&(from.arena, from.offset));
         let ghost pre_blocks = self.blocks@;
         let mut republish: Option<u8> = None;
         let mut cross_release: Option<(LedgerId, Vec<Page>)> = None;
@@ -1810,6 +1857,12 @@ impl BufferPool {
             );
         }
         if let Some((rw_ledger, remaining_rw)) = cross_release {
+            // Cancel any duplicate queued publish referencing `from` before releasing `from` back
+            // to `rw_ledger`, so a stale publish cannot later copy from a freed or reused offset.
+            self.cancel_external_publish_in(ro_ledger, from);
+            if remaining_rw.len() == 0 {
+                self.remove_unpublished_for_block(bid);
+            }
             let mut rel: Vec<Page> = Vec::new();
             rel.push(from);
             let _ = self.ledger_take(
@@ -1817,8 +1870,28 @@ impl BufferPool {
                 arena::Input::Release { block: set, pages: rel, after },
             );
             self.maybe_unpin_publish(rw_ledger, ro_ledger, set, remaining_rw);
-        } else if let Some(class) = republish {
-            self.publish_block_if_dual(OwnerId(0), class, 0, bid);
+        } else {
+            // Compaction moved `from` within `rw_ledger`: cancel any unstarted external publish in
+            // the paired immutable ledger that still names the old source offset `from`.
+            if from.arena <= 255 {
+                if let Some(ro_region) = self.immutable_region_for(from.arena as u8) {
+                    if let Some(ro_lidx) = self.arena_ledger(ro_region) {
+                        let ro_partner = *self.ledgers.key_at(ro_lidx);
+                        if ro_partner.0.0 != ro_ledger.0.0
+                            || ro_partner.0.1 != ro_ledger.0.1
+                            || ro_partner.1 != ro_ledger.1
+                        {
+                            self.cancel_external_publish_in(ro_partner, from);
+                        }
+                    }
+                }
+            }
+            if let Some(class) = republish {
+                // Drop queued unpublished retries for `bid` before submitting fresh publishes from
+                // its post-compaction offsets so a later `Freed` cannot enqueue a duplicate publish.
+                self.remove_unpublished_for_block(bid);
+                self.publish_block_if_dual(OwnerId(0), class, 0, bid);
+            }
         }
     }
 
@@ -3170,6 +3243,43 @@ impl BufferPool {
         self.restore_unpublished(kept);
     }
 
+    /// Removes any queued unpublished publish retry items belonging to block `bid`.
+    fn remove_unpublished_for_block(&mut self, bid: BlockId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut saved = self.take_unpublished();
+        let mut kept: Vec<UnpublishedItem> = Vec::new();
+        while saved.len() > 0
+            invariant
+                0 <= saved@.len(),
+            decreases saved@.len(),
+        {
+            let item = saved.remove(0);
+            if item.block != bid {
+                kept.push(item);
+            }
+        }
+        self.restore_unpublished(kept);
+    }
+
     /// Shrinks an unnamed retained device region (`kv_ro`) below unit `first` before an orphaned
     /// segment starting at `first` is withdrawn by reclaim: evicts cached blocks reaching past
     /// `first`, returns freed pages, shrinks the arena in its ledger and region table, and retires
@@ -3607,19 +3717,27 @@ impl BufferPool {
             // session does not map this writer's private `kv_rw` and must not copy from it.
             return;
         }
+        let rw_lidx = self.ledger_find(rw_ledger);
         let aligns = self.class_page_aligns(rw_region, class);
         let mut demands: Vec<arena::Demand> = Vec::with_capacity(src_pages.len());
         let mut pin_pages: Vec<Page> = Vec::with_capacity(src_pages.len());
+        let mut deferred: Vec<UnpublishedItem> = Vec::new();
         let mut i: usize = 0;
         while i < src_pages.len()
             invariant
+                self.inv(),
+                self.ledgers == old(self).ledgers,
+                ro_lidx < self.ledgers.keys_spec().len(),
+                match rw_lidx {
+                    Some(ri) => ri < self.ledgers.keys_spec().len(),
+                    None => true,
+                },
                 0 <= i <= src_pages@.len(),
             decreases src_pages@.len() - i,
         {
             let (k, p) = src_pages[i];
             let align = if k < aligns.len() && aligns[k] > 0 { aligns[k] } else { 1 };
-            pin_pages.push(p);
-            demands.push(arena::Demand {
+            let demand = arena::Demand {
                 block: set,
                 owner,
                 context: class as u32,
@@ -3629,8 +3747,86 @@ impl BufferPool {
                 align,
                 optional: false,
                 copy_of: Some(Location::Page(p)),
-            });
+            };
+            proof {
+                self.ledgers.lemma_map_view_at(ro_lidx as int);
+            }
+            let already_publishing = if cross {
+                self.ledgers.val_at(ro_lidx).has_external_publish_for_page(p)
+            } else {
+                self.ledgers.val_at(ro_lidx).has_publish_from_page(p)
+            };
+            if already_publishing {
+                i = i + 1;
+                continue;
+            }
+            let rw_moving = if cross {
+                match rw_lidx {
+                    Some(ri) => self.ledgers.val_at(ri).has_flight_from(p),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if rw_moving {
+                // Source page is currently compacting in `rw_ledger`; defer instead of starting a
+                // competing cross-ledger publish from an offset that is about to move.
+                deferred.push(UnpublishedItem {
+                    ledger: ro_ledger,
+                    block: bid,
+                    page_index: k,
+                    demand,
+                });
+                i = i + 1;
+                continue;
+            }
+            pin_pages.push(p);
+            demands.push(demand);
             i = i + 1;
+        }
+        while deferred.len() > 0
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+            decreases deferred@.len(),
+        {
+            let item = deferred.remove(0);
+            let mut dup = false;
+            let mut u: usize = 0;
+            while u < self.unpublished.len()
+                invariant
+                    0 <= u <= self.unpublished@.len(),
+                decreases self.unpublished@.len() - u,
+            {
+                let cur = &self.unpublished[u];
+                if cur.block == item.block
+                    && cur.page_index == item.page_index
+                    && cur.demand.arena == item.demand.arena
+                {
+                    dup = true;
+                }
+                u = u + 1;
+            }
+            if !dup {
+                self.unpublished.push(item);
+            }
+        }
+        if demands.len() == 0 {
+            return;
         }
         if cross {
             let _ = self.ledger_take(
@@ -3808,7 +4004,8 @@ impl BufferPool {
             return;
         }
         let target = dst_region as u32;
-        let dst_ledger = match self.arena_ledger(dst_region) {
+        let dst_lidx = self.arena_ledger(dst_region);
+        let dst_ledger = match dst_lidx {
             Some(lidx) => Some(*self.ledgers.key_at(lidx)),
             None => None,
         };
@@ -3818,6 +4015,11 @@ impl BufferPool {
         while self.unpublished.len() > 0
             invariant
                 self.inv(),
+                self.ledgers == old(self).ledgers,
+                match dst_lidx {
+                    Some(lidx) => lidx < self.ledgers.keys_spec().len(),
+                    None => true,
+                },
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
@@ -3843,17 +4045,16 @@ impl BufferPool {
             if item.block >= self.blocks.len() {
                 continue;
             }
-            let ledger_ok = match dst_ledger {
-                Some(dl) => {
-                    dl.0.0 == item.ledger.0.0
+            let ro_lidx = match (dst_lidx, dst_ledger) {
+                (Some(lidx), Some(dl))
+                    if dl.0.0 == item.ledger.0.0
                         && dl.0.1 == item.ledger.0.1
-                        && dl.1 == item.ledger.1
+                        && dl.1 == item.ledger.1 =>
+                {
+                    lidx
                 }
-                None => false,
+                _ => continue,
             };
-            if !ledger_ok {
-                continue;
-            }
             let cur_src: Option<(LedgerId, Page)> = match &self.blocks[item.block] {
                 Some(block) if block.cached.is_some() => match &block.paged {
                     Some(paged)
@@ -3872,10 +4073,69 @@ impl BufferPool {
                 _ => None,
             };
             if let Some((rw_ledger, src)) = cur_src {
-                if rw_ledger.0.0 != item.ledger.0.0
+                let cross = rw_ledger.0.0 != item.ledger.0.0
                     || rw_ledger.0.1 != item.ledger.0.1
-                    || rw_ledger.1 != item.ledger.1
+                    || rw_ledger.1 != item.ledger.1;
+                proof {
+                    self.ledgers.lemma_map_view_at(ro_lidx as int);
+                }
+                if cross {
+                    if self.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {
+                        continue;
+                    }
+                    let rw_moving = match self.ledger_find(rw_ledger) {
+                        Some(rw_lidx) => self.ledgers.val_at(rw_lidx).has_flight_from(src),
+                        None => false,
+                    };
+                    if rw_moving {
+                        // Compaction in `rw_ledger` is moving `src`; keep the retry queued until
+                        // compaction completes (which will republish from the new offset) or fails.
+                        kept.push(item);
+                        continue;
+                    }
+                } else {
+                    if self.ledgers.val_at(ro_lidx).has_flight_from(src) {
+                        kept.push(item);
+                        continue;
+                    }
+                    if self.ledgers.val_at(ro_lidx).has_publish_from_page(src) {
+                        continue;
+                    }
+                }
+                // Deduplicate against any demand already batched for the same source page in this
+                // retry pass.
+                let mut dup_in_batch = false;
+                let mut bi_chk: usize = 0;
+                while bi_chk < batches.len()
+                    invariant
+                        0 <= bi_chk <= batches@.len(),
+                    decreases batches@.len() - bi_chk,
                 {
+                    if batches[bi_chk].0 == item.ledger {
+                        let mut di_chk: usize = 0;
+                        while di_chk < batches[bi_chk].1.len()
+                            invariant
+                                bi_chk < batches@.len(),
+                                0 <= di_chk <= batches@[bi_chk as int].1@.len(),
+                            decreases batches@[bi_chk as int].1@.len() - di_chk,
+                        {
+                            if let Some(Location::Page(prev)) = batches[bi_chk].1[di_chk].copy_of {
+                                if prev.arena == src.arena
+                                    && prev.offset == src.offset
+                                    && prev.bytes == src.bytes
+                                {
+                                    dup_in_batch = true;
+                                }
+                            }
+                            di_chk = di_chk + 1;
+                        }
+                    }
+                    bi_chk = bi_chk + 1;
+                }
+                if dup_in_batch {
+                    continue;
+                }
+                if cross {
                     pins.push((rw_ledger, item.demand.block, src));
                 }
                 let mut demand = item.demand;
@@ -4982,6 +5242,7 @@ impl BufferPool {
                         None
                     };
                     if let Some(ro_ledger) = ro_partner {
+                        self.cancel_external_publish_in(ro_ledger, p);
                         let in_flight = match self.ledger_find(ro_ledger) {
                             Some(ro_lidx) => self.ledgers.val_at(ro_lidx).has_flight_from(p),
                             None => false,
@@ -4994,7 +5255,6 @@ impl BufferPool {
                                 arena::Input::Release { block: set, pages: one, after: Vec::new() },
                             );
                         } else {
-                            self.cancel_external_publish_in(ro_ledger, p);
                             let mut one: Vec<Page> = Vec::new();
                             one.push(p);
                             let _ = self.ledger_take(

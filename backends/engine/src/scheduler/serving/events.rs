@@ -36,6 +36,8 @@ impl Scheduler {
         self.evict_kept();
         if self.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0) {
             self.give_back();
+            self.retry_drain_shrink(true);
+            self.respond_to_drain();
         }
         let Some((key, positions)) = self.batches.remove(&batch.id) else {
             // A carrier of copies alone: what its workers observed is all its output holds.

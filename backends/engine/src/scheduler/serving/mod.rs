@@ -1699,8 +1699,10 @@ impl Scheduler {
                         self.kept.extend(kept);
                     }
                 }
-                // A drain waits for the kept blocks before its shrink to nothing.
-                self.retry_drain_shrink();
+                // A drain waits for kept blocks before its shrink to nothing; only treat actual
+                // evictions (`!keys.is_empty()`) as immediate retry progress so empty `Evicted`
+                // replies cannot re-enter a tight retry loop.
+                self.retry_drain_shrink(!keys.is_empty());
                 self.respond_to_drain();
             }
             (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
@@ -1836,7 +1838,7 @@ impl Scheduler {
                     self.asked_idle.clear();
                     self.evict_kept();
                 }
-                self.retry_drain_shrink();
+                self.retry_drain_shrink(!pages.is_empty());
                 self.respond_to_drain();
                 answers
             }

@@ -12460,6 +12460,120 @@ impl Arenas {
         false
     }
 
+    /// Whether this ledger still tracks any in-flight external move or open/pending publish demand
+    /// whose source is `page`.
+    pub fn has_external_publish_for_page(&self, page: Page) -> bool
+        requires
+            self.wf(),
+    {
+        let mut f: usize = 0;
+        while f < self.flights.len()
+            invariant
+                0 <= f <= self.flights@.len(),
+            decreases self.flights@.len() - f,
+        {
+            if self.flights[f].external && page_eq(self.flights[f].from, page) {
+                return true;
+            }
+            f = f + 1;
+        }
+        if let Question::Publish { demands, .. } = &self.question {
+            let mut i: usize = 0;
+            while i < demands.len()
+                invariant
+                    0 <= i <= demands@.len(),
+                decreases demands@.len() - i,
+            {
+                if let Some(Location::Page(src)) = demands[i].copy_of {
+                    if page_eq(src, page) {
+                        return true;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        let n = self.pending_publishes.len();
+        let mut p: usize = 0;
+        while p < n
+            invariant
+                self.pending_publishes.wf(),
+                0 <= p <= n,
+                n == self.pending_publishes.view().len(),
+            decreases n - p,
+        {
+            if let Some(batch) = self.pending_publishes.get(p) {
+                let mut i: usize = 0;
+                while i < batch.len()
+                    invariant
+                        0 <= i <= batch@.len(),
+                    decreases batch@.len() - i,
+                {
+                    if let Some(Location::Page(src)) = batch[i].copy_of {
+                        if page_eq(src, page) {
+                            return true;
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            p = p + 1;
+        }
+        false
+    }
+
+    /// Whether this ledger still tracks any in-flight move or open/pending publish demand whose
+    /// source is `page`.
+    pub fn has_publish_from_page(&self, page: Page) -> bool
+        requires
+            self.wf(),
+    {
+        if self.has_flight_from(page) {
+            return true;
+        }
+        if let Question::Publish { demands, .. } = &self.question {
+            let mut i: usize = 0;
+            while i < demands.len()
+                invariant
+                    0 <= i <= demands@.len(),
+                decreases demands@.len() - i,
+            {
+                if let Some(Location::Page(src)) = demands[i].copy_of {
+                    if page_eq(src, page) {
+                        return true;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        let n = self.pending_publishes.len();
+        let mut p: usize = 0;
+        while p < n
+            invariant
+                self.pending_publishes.wf(),
+                0 <= p <= n,
+                n == self.pending_publishes.view().len(),
+            decreases n - p,
+        {
+            if let Some(batch) = self.pending_publishes.get(p) {
+                let mut i: usize = 0;
+                while i < batch.len()
+                    invariant
+                        0 <= i <= batch@.len(),
+                    decreases batch@.len() - i,
+                {
+                    if let Some(Location::Page(src)) = batch[i].copy_of {
+                        if page_eq(src, page) {
+                            return true;
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            p = p + 1;
+        }
+        false
+    }
+
     /// Clears `copy_of` on any open or pending `Publish` demand whose source is `page`, so an
     /// unstarted cross-ledger publish cannot launch from a source page that its owning ledger is
     /// releasing.
