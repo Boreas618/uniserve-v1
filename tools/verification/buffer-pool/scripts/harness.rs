@@ -2267,4 +2267,243 @@ fn main() {
         }
         assert!(pool.check().is_ok());
     }
+
+    // =========================================================================
+    // 17. `HostLoadRelocatesToImmutable` (LoadSkipsDualPublish):
+    //     Non-trial host-tier `Request::Load` in dual-arena mode (`[kv_rw, kv_ro]`)
+    //     must emit a copy-on-publish `Output::Allocate` targeting `kv_ro` once the
+    //     load finishes so reloaded prefix blocks receive read-only protection and
+    //     do not remain stranded in `kv_rw`.
+    // =========================================================================
+    {
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                OpenRegion {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-rw".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 6,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-ro".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 6,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                rows("slots".to_owned(), "slot-space".to_owned(), 2),
+                OpenRegion {
+                    name: "host".to_owned(),
+                    tier: Medium::Host,
+                    space: "host-space".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![kv_class(Some((3u8, 1u32)))],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let nums = pool.admit(1, &open).expect("admit dual host session");
+        let rw = nums[0].0;
+        let ro = nums[1].0;
+        pool.grant_segments_for(
+            ro,
+            0,
+            &[(
+                Segment {
+                    epoch: 1,
+                    ordinal: 0,
+                },
+                2,
+            )],
+            Some(1),
+        )
+        .expect("grant ro segments");
+        let q1 = (1u32, 0u16);
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::Resize {
+                arena: u32::from(rw),
+                bytes: 2 * PAGE,
+            },
+        );
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::Resize {
+                arena: u32::from(ro),
+                bytes: 2 * PAGE,
+            },
+        );
+        while pool.next_completion().is_some() {}
+
+        let k_host = Key([42u8; 32]);
+        pool.take(
+            q1,
+            RequestId(3),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        pool.take(
+            q1,
+            RequestId(4),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            },
+        );
+        if let Some(Output::Allocate(a)) = pool.next_asked() {
+            Machine::take(&mut pool, a.answer(vec![Some(0)]));
+        }
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q1,
+            RequestId(5),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k_host,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        while let Some(out) = pool.next_asked() {
+            match out {
+                Output::Fixed { .. } => continue,
+                Output::Allocate(pub_a) => {
+                    Machine::take(&mut pool, pub_a.answer(vec![Some(0)]));
+                    while let Some(mv_out) = pool.next_asked() {
+                        match mv_out {
+                            Output::Fixed { .. } => continue,
+                            Output::Move(mv) => {
+                                Machine::take(&mut pool, mv.finished(true, Vec::new()));
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        while pool.next_asked().is_some() {}
+
+        pool.take(
+            q1,
+            RequestId(6),
+            Request::Store {
+                group: GroupId(0),
+                keys: vec![k_host],
+                tier: Medium::Host,
+            },
+        );
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q1,
+            RequestId(7),
+            Request::Finish {
+                copy: RequestId(6),
+                ok: true,
+                after: Vec::new(),
+            },
+        );
+        pool.take(
+            q1,
+            RequestId(8),
+            Request::Detach {
+                owner: OwnerId(1),
+                after: Vec::new(),
+            },
+        );
+        pool.take(q1, RequestId(9), Request::Evict { keys: vec![k_host] });
+        while pool.next_completion().is_some() {}
+        while pool.next_asked().is_some() {}
+
+        pool.take(
+            q1,
+            RequestId(10),
+            Request::Attach {
+                owner: OwnerId(2),
+                group: GroupId(0),
+            },
+        );
+        pool.take(
+            q1,
+            RequestId(11),
+            Request::Load {
+                owner: OwnerId(2),
+                class: 0,
+                at: 0,
+                keys: vec![k_host],
+            },
+        );
+        if let Some(Output::Allocate(a)) = pool.next_asked() {
+            Machine::take(&mut pool, a.answer(vec![Some(PAGE)]));
+        }
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q1,
+            RequestId(12),
+            Request::Finish {
+                copy: RequestId(11),
+                ok: true,
+                after: Vec::new(),
+            },
+        );
+        while pool.next_completion().is_some() {}
+
+        let mut published_to_ro = false;
+        while let Some(out) = pool.next_asked() {
+            if let Output::Allocate(a) = out
+                && a.demands().iter().any(|d| d.arena == u32::from(ro))
+            {
+                published_to_ro = true;
+            }
+        }
+        if !published_to_ro {
+            fail(
+                "HostLoadRelocatesToImmutable",
+                "LoadSkipsDualPublish: host-loaded block remained in kv_rw without publish Allocate to kv_ro",
+            );
+        }
+        assert!(pool.check().is_ok());
+    }
 }

@@ -3867,6 +3867,17 @@ impl BufferPool {
                 let ghost mid_cache = self.cache.vals_spec();
                 let ghost mid_map = self.cache.map_view();
                 self.attach_finished_held(client, owner, class, at, held);
+                // Non-trial host loads in dual-arena mode (`[rw, ro]`) publish asynchronously
+                // into the immutable partner arena via `Move`, matching `commit` so reloaded
+                // prefix blocks receive read-only protection and free their mutable pages while
+                // trial loads remain isolated in `arena_rw`.
+                if key.is_some()
+                    && !cp.fill
+                    && matches!(held, Held::Shared(_))
+                    && self.made_by(client).is_none()
+                {
+                    self.publish_block_if_dual(owner, class, at, cp.write);
+                }
                 proof {
                     assert forall|b: BlockId| (b != cp.write || !copy_is_priv_write(*cp)) implies #[trigger] super::device_copies_kept(
                         old(self).cache.map_view(),

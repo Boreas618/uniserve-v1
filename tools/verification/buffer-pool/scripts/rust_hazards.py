@@ -475,6 +475,26 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="LoadSkipsDualPublish",
+            expected_prop="HostLoadRelocatesToImmutable",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/copies.rs",
+                    old="                if key.is_some()\n"
+                    "                    && !cp.fill\n"
+                    "                    && matches!(held, Held::Shared(_))\n"
+                    "                    && self.made_by(client).is_none()\n"
+                    "                {",
+                    new="                if false\n"
+                    "                    && key.is_some()\n"
+                    "                    && !cp.fill\n"
+                    "                    && matches!(held, Held::Shared(_))\n"
+                    "                    && self.made_by(client).is_none()\n"
+                    "                {",
+                ),
+            ),
+        ),
     ),
 )
 

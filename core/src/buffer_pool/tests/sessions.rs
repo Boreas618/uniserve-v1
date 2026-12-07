@@ -4553,3 +4553,422 @@ fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segmen
     }
     assert!(pool.check().is_ok());
 }
+
+/// In dual-arena mode (`[kv_rw, kv_ro]`), completing a non-trial host-tier `Request::Load` must
+/// asynchronously publish the reloaded block into `kv_ro` via `Move` and release its `kv_rw` page
+/// (matching `Request::Commit` so host-reloaded blocks receive read-only protection and do not
+/// saturate `kv_rw`), whereas a trial session's `Request::Load` must stay isolated in `kv_rw`.
+#[test]
+fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() {
+    let make_dual_host_layout = |epoch: u64, trial: bool| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.trial = trial;
+        layout.regions[0].name = format!("kv-rw-e{epoch}");
+        layout.regions[0].space = format!("kv-rw-e{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 8;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 8;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let (layout1, ro_idx) = make_dual_host_layout(1, false);
+    let opened1 = pool.admit(1, &layout1).expect("epoch 1 admits");
+    let rw_num = opened1[0].0;
+    let ro_num = opened1[usize::from(ro_idx)].0;
+    pool.grant_segments_for(
+        ro_num,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            2,
+        )],
+        Some(1),
+    )
+    .expect("grant ro segments");
+
+    let q1 = (1u32, 0u16);
+    pool.take(
+        q1,
+        RequestId(1),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: 4 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(1), Completion::Resized { bytes: 4 * PAGE }))
+    );
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 2 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(2), Completion::Resized { bytes: 2 * PAGE }))
+    );
+
+    // Commit `key(42)` into `kv_ro`, store it to host tier, detach owner 1, and evict from device.
+    pool.take(
+        q1,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(3), Completion::Attached { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let Some(Output::Allocate(alloc1)) = pool.next_asked() else {
+        panic!("expected grow Allocate");
+    };
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(4), Completion::Place { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(5),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(42),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(5), Completion::Committed))
+    );
+    let pub1 = loop {
+        match pool.next_asked() {
+            Some(Output::Fixed { .. }) => continue,
+            Some(Output::Allocate(alloc)) => break alloc,
+            other => panic!("expected commit publish Allocate in kv_ro, got {other:?}"),
+        }
+    };
+    assert_eq!(pub1.demands()[0].arena, u32::from(ro_num));
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(0)]));
+    let mv1 = loop {
+        match pool.next_asked() {
+            Some(Output::Fixed { .. }) => continue,
+            Some(Output::Move(mv)) => break mv,
+            other => panic!("expected commit publish Move, got {other:?}"),
+        }
+    };
+    crate::machine::Machine::take(&mut pool, mv1.finished(true, Vec::new()));
+    while pool.next_asked().is_some() {}
+
+    pool.take(
+        q1,
+        RequestId(6),
+        Request::Store {
+            group: GroupId(0),
+            keys: vec![key(42)],
+            tier: Medium::Host,
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(6), Completion::Copy { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(7),
+        Request::Finish {
+            copy: RequestId(6),
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(7), Completion::Stored { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(8),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(8), Completion::Done))
+    );
+    pool.take(
+        q1,
+        RequestId(9),
+        Request::Evict {
+            keys: vec![key(42)],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q1,
+            RequestId(9),
+            Completion::Evicted {
+                keys: vec![key(42)],
+            }
+        ))
+    );
+    while pool.next_asked().is_some() {}
+
+    // Non-trial Owner 2 loads `key(42)` from host tier -> allocates in `kv_rw`, finishes copy,
+    // and immediately emits `Output::Allocate` targeting `kv_ro` to relocate out of `kv_rw`.
+    pool.take(
+        q1,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(10), Completion::Attached { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(11),
+        Request::Load {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![key(42)],
+        },
+    );
+    let Some(Output::Allocate(load_alloc)) = pool.next_asked() else {
+        panic!("expected host load Allocate in kv_rw");
+    };
+    assert_eq!(load_alloc.demands()[0].arena, u32::from(rw_num));
+    crate::machine::Machine::take(&mut pool, load_alloc.answer(vec![Some(PAGE)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(11), Completion::Copy { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(12),
+        Request::Finish {
+            copy: RequestId(11),
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(12), Completion::Loaded))
+    );
+    let load_pub = loop {
+        match pool.next_asked() {
+            Some(Output::Fixed { .. }) => continue,
+            Some(Output::Allocate(alloc)) => break alloc,
+            other => {
+                panic!("host load finish in dual-arena mode must publish into kv_ro, got {other:?}")
+            }
+        }
+    };
+    assert_eq!(load_pub.demands()[0].arena, u32::from(ro_num));
+    crate::machine::Machine::take(&mut pool, load_pub.answer(vec![Some(PAGE)]));
+    let load_mv = loop {
+        match pool.next_asked() {
+            Some(Output::Fixed { .. }) => continue,
+            Some(Output::Move(mv)) => break mv,
+            other => panic!("expected Move relocating host-loaded block to kv_ro, got {other:?}"),
+        }
+    };
+    crate::machine::Machine::take(&mut pool, load_mv.finished(true, Vec::new()));
+    let mut freed_rw_page = false;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Freed { pages, .. } = out
+            && pages
+                .iter()
+                .any(|p| p.arena == u32::from(rw_num) && p.offset == PAGE)
+        {
+            freed_rw_page = true;
+        }
+    }
+    assert!(
+        freed_rw_page,
+        "relocating host-loaded block to kv_ro must free its temporary kv_rw page"
+    );
+
+    // Owner 3 pinning `key(42)` sees it directly in `kv_ro`.
+    pool.take(
+        q1,
+        RequestId(13),
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(13), Completion::Attached { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(14),
+        Request::Pin {
+            owner: OwnerId(3),
+            class: 0,
+            at: 0,
+            keys: vec![key(42)],
+        },
+    );
+    match pool.next_completion() {
+        Some((_, RequestId(14), Completion::Pinned { blocks, .. })) => {
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0][0].arena, u32::from(ro_num));
+            assert_eq!(blocks[0][0].offset, PAGE);
+        }
+        other => panic!("unexpected Pin completion after host load publish: {other:?}"),
+    }
+
+    // Detach and evict `key(42)`, then verify a trial session's `Request::Load` keeps the block
+    // isolated in `kv_rw` (zero publish `Output::Allocate` targeting `kv_ro`).
+    for (rid, owner) in [(15, OwnerId(2)), (16, OwnerId(3))] {
+        pool.take(
+            q1,
+            RequestId(rid),
+            Request::Detach {
+                owner,
+                after: vec![],
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, RequestId(rid), Completion::Done))
+        );
+    }
+    pool.take(
+        q1,
+        RequestId(17),
+        Request::Evict {
+            keys: vec![key(42)],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q1,
+            RequestId(17),
+            Completion::Evicted {
+                keys: vec![key(42)],
+            }
+        ))
+    );
+    while pool.next_asked().is_some() {}
+
+    let (trial_layout, _) = make_dual_host_layout(2, true);
+    let opened2 = pool.admit(2, &trial_layout).expect("trial epoch admits");
+    let q2 = (2u32, 0u16);
+    pool.take(
+        q2,
+        RequestId(19),
+        Request::Lease {
+            arena: u32::from(opened2[0].0),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(19), Completion::Done))
+    );
+    pool.take(
+        q2,
+        RequestId(20),
+        Request::Resize {
+            arena: u32::from(opened2[0].0),
+            bytes: 2 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(20), Completion::Resized { bytes: 2 * PAGE }))
+    );
+    pool.take(
+        q2,
+        RequestId(21),
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(21), Completion::Attached { .. }))
+    ));
+    pool.take(
+        q2,
+        RequestId(22),
+        Request::Load {
+            owner: OwnerId(10),
+            class: 0,
+            at: 0,
+            keys: vec![key(42)],
+        },
+    );
+    let Some(Output::Allocate(trial_load_alloc)) = pool.next_asked() else {
+        panic!("expected trial host load Allocate");
+    };
+    crate::machine::Machine::take(&mut pool, trial_load_alloc.answer(vec![Some(0)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(22), Completion::Copy { .. }))
+    ));
+    pool.take(
+        q2,
+        RequestId(23),
+        Request::Finish {
+            copy: RequestId(22),
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(23), Completion::Loaded))
+    );
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Allocate(_)),
+            "trial host load must remain isolated in kv_rw without publishing to kv_ro: {out:?}"
+        );
+    }
+    assert!(pool.check().is_ok());
+}
