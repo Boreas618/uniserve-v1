@@ -1770,3 +1770,349 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
     assert_eq!(pool.imported_sources_for(2), 0);
     assert!(pool.check().is_ok());
 }
+
+/// Regression test for Defect L: a cross-session `Request::Import` whose destination class has
+/// the same `(tensors, encoding)` representation as the lender (same-host P/D disaggregation
+/// across separate device regions, including dual-arena `WriteProtection::Always`) must mount its
+/// copied full blocks as `Held::Private` rather than entering `imported_sources` (`Held::Shared`),
+/// so the destination can `Commit` them into its own `cache` (and publish them from `rw` to `ro`
+/// in dual-arena mode) without hitting `Cause::Position` or leaking un-evictable entries in
+/// `imported_sources`.
+#[test]
+fn same_representation_cross_session_import_mounts_private_for_commit_and_dual_publish() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let mut free: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>> =
+        std::collections::BTreeMap::new();
+    let mut seq = 0u64;
+
+    let open_replica =
+        |pool: &mut BufferPool,
+         free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+         client: ClientId,
+         dual: bool|
+         -> (u8, Option<u8>) {
+            let mut regions = vec![
+                OpenRegion {
+                    name: format!("kv-rw-{client}"),
+                    tier: Medium::Device,
+                    space: format!("dev-{client}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 16,
+                    limit: 16,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: format!("slots-{client}"),
+                    tier: Medium::Device,
+                    space: format!("slot-{client}"),
+                    unit_bytes: 8,
+                    part_bytes: 8,
+                    reserved: 1,
+                    units: 8,
+                    limit: 9,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ];
+            let kv_regions = if dual {
+                regions.push(OpenRegion {
+                    name: format!("kv-ro-{client}"),
+                    tier: Medium::Device,
+                    space: format!("dev-ro-{client}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 16,
+                    limit: 16,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                });
+                vec![0, 2]
+            } else {
+                vec![0]
+            };
+            let open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions,
+                // Identical `(tensors, encoding)` across Prefill and Decode replicas.
+                classes: vec![Class {
+                    units: 1,
+                    host: None,
+                    tensors: [7u8; 32],
+                    encoding: [11u8; 32],
+                    context: Some(Context::Appended { positions: 64 }),
+                    pages: vec![(PAGE, PAGE)],
+                }],
+                trajectory: 0,
+                groups: vec![crate::storage::Group {
+                    id: GroupId(0),
+                    memory: format!("gpu-{client}"),
+                    slots: 1,
+                    regions: vec![kv_regions],
+                    receives: Vec::new(),
+                    parts: vec![vec![("host".to_owned(), 0)]],
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let nums = pool.admit(client, &open).expect("admit replica");
+            let rw = nums[0].0;
+            free.insert(u32::from(rw), (1..=15u64).map(|p| p * PAGE).collect());
+            let ro = if dual {
+                let r = nums[2].0;
+                free.insert(u32::from(r), (1..=15u64).map(|p| p * PAGE).collect());
+                Some(r)
+            } else {
+                None
+            };
+            (rw, ro)
+        };
+
+    let mut ro_publish_allocs = 0usize;
+    let answer = |pool: &mut BufferPool,
+                  free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+                  ro_arena: Option<u32>,
+                  ro_allocs: &mut usize| {
+        while let Some(out) = pool.next_asked() {
+            match out {
+                PoolOutput::Allocate(q) => {
+                    let arena = q.demands()[0].arena;
+                    if Some(arena) == ro_arena {
+                        *ro_allocs += q.demands().len();
+                    }
+                    let set = free.entry(arena).or_default();
+                    let ans: Vec<Option<u64>> =
+                        q.demands().iter().map(|_| set.pop_first()).collect();
+                    crate::machine::Machine::take(pool, q.answer(ans));
+                }
+                PoolOutput::Migrate(q) => {
+                    crate::machine::Machine::take(pool, q.answer(Vec::new()));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let ask = |pool: &mut BufferPool,
+               free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+               seq: &mut u64,
+               queue: (ClientId, u16),
+               req: Request,
+               ro_arena: Option<u32>,
+               ro_allocs: &mut usize|
+     -> (RequestId, Option<Completion>) {
+        *seq += 1;
+        let id = RequestId(*seq);
+        pool.take(queue, id, req);
+        answer(pool, free, ro_arena, ro_allocs);
+        let mut got = None;
+        while let Some((q, rid, c)) = pool.next_completion() {
+            if q == queue && rid == id {
+                got = Some(c);
+            }
+        }
+        (id, got)
+    };
+
+    // Prefill replica (session 1) and dual-arena Decode replica (session 2, `WriteProtection::Always`).
+    let (_p_rw, _) = open_replica(&mut pool, &mut free, 1, false);
+    let (_d_rw, d_ro) = open_replica(&mut pool, &mut free, 2, true);
+    let ro_arena = d_ro.map(u32::from);
+    let q1 = (1u32, 0u16);
+    let q2 = (2u32, 0u16);
+
+    // Prefill computes 3 full blocks (positions 0, 1, 2) + 1 private tail (position 3) and lends.
+    for ow in [1u64, 2u64] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+            ro_arena,
+            &mut ro_publish_allocs,
+        );
+        assert!(matches!(c, Some(Completion::Attached { .. })));
+    }
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 4 * 64)])],
+        },
+        ro_arena,
+        &mut ro_publish_allocs,
+    );
+    assert!(matches!(c, Some(Completion::Place { .. })));
+    for at in 0..3u32 {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: key(100 + at as u8),
+                tokens: 64,
+                after: Vec::new(),
+            },
+            ro_arena,
+            &mut ro_publish_allocs,
+        );
+        assert_eq!(c, Some(Completion::Committed));
+    }
+    // Second prefill owner pins the same 3 shared blocks + private tail, so we can test a second
+    // P/D import hitting `Duplicate` on Commit without leaking into `imported_sources`.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Pin {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![key(100), key(101), key(102)],
+        },
+        ro_arena,
+        &mut ro_publish_allocs,
+    );
+    assert!(matches!(c, Some(Completion::Pinned { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0, 4 * 64)])],
+        },
+        ro_arena,
+        &mut ro_publish_allocs,
+    );
+    assert!(matches!(c, Some(Completion::Place { .. })));
+
+    for ow in [1u64, 2u64] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Lend {
+                owner: OwnerId(ow),
+                lease: 100_000,
+                after: Vec::new(),
+            },
+            ro_arena,
+            &mut ro_publish_allocs,
+        );
+        assert_eq!(c, Some(Completion::Done));
+    }
+
+    // Decode attaches owners 10 and 11 and imports all 4 positions (3 committed + 1 tail) each.
+    for (decode_ow, prefill_ow, expect_commit) in [
+        (10u64, 1u64, Completion::Committed),
+        (11u64, 2u64, Completion::Duplicate),
+    ] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Attach {
+                owner: OwnerId(decode_ow),
+                group: GroupId(0),
+            },
+            ro_arena,
+            &mut ro_publish_allocs,
+        );
+        assert!(matches!(c, Some(Completion::Attached { .. })));
+
+        let (imp_id, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Import {
+                owner: OwnerId(decode_ow),
+                tables: vec![(0, 0, 4)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(prefill_ow),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+            ro_arena,
+            &mut ro_publish_allocs,
+        );
+        assert!(c.is_none());
+        assert_eq!(pool.next_started(), Some((q2, imp_id)));
+        pool.ended((q2, imp_id), true);
+        answer(&mut pool, &mut free, ro_arena, &mut ro_publish_allocs);
+        let mut landed = false;
+        while let Some((q, rid, comp)) = pool.next_completion() {
+            if q == q2 && rid == imp_id {
+                assert!(matches!(comp, Completion::Imported { pages } if pages.len() == 4));
+                landed = true;
+            }
+        }
+        assert!(landed, "decode owner {decode_ow} import must land");
+
+        // Same-representation P/D import must NOT enter `imported_sources`.
+        assert_eq!(pool.imported_source_count(), 0);
+
+        // Decode commits all 3 full imported blocks into its own cache (and dual-arena `ro`):
+        // must succeed with `Committed` (first) / `Duplicate` (second), never `Cause::Position`.
+        for at in 0..3u32 {
+            let (_, c) = ask(
+                &mut pool,
+                &mut free,
+                &mut seq,
+                q2,
+                Request::Commit {
+                    owner: OwnerId(decode_ow),
+                    class: 0,
+                    at,
+                    key: key(100 + at as u8),
+                    tokens: 64,
+                    after: Vec::new(),
+                },
+                ro_arena,
+                &mut ro_publish_allocs,
+            );
+            assert_eq!(
+                c,
+                Some(expect_commit.clone()),
+                "decode owner {decode_ow} commit at {at} must succeed"
+            );
+        }
+        assert_eq!(pool.imported_source_count(), 0);
+    }
+
+    assert!(
+        ro_publish_allocs >= 3,
+        "dual-arena decode commit must publish all 3 imported full blocks into ro; got {ro_publish_allocs}"
+    );
+    assert!(pool.check().is_ok());
+}

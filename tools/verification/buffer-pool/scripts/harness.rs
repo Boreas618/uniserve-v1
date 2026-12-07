@@ -22,11 +22,16 @@ fn k1() -> Key {
 /// The KV class: an appended context of one position and one page a block, with a host copy of
 /// one unit when the session has a host region.
 fn kv_class(host: Option<(u8, u32)>) -> Class {
+    kv_class_with_encoding(host, [0u8; 32])
+}
+
+/// The KV class with an explicit representation digest `encoding` for cross-layout tests.
+fn kv_class_with_encoding(host: Option<(u8, u32)>, encoding: [u8; 32]) -> Class {
     Class {
         units: 1,
         host,
         tensors: [0u8; 32],
-        encoding: [0u8; 32],
+        encoding,
         context: Some(Context::Appended { positions: 1 }),
         pages: vec![(PAGE, PAGE)],
     }
@@ -98,6 +103,21 @@ impl Rig {
         slot_units: u32,
         host_units: Option<u32>,
     ) -> (u8, u8, Option<u8>) {
+        self.open_with_encoding(
+            client, epoch, trial, pages, slot_units, host_units, [0u8; 32],
+        )
+    }
+
+    fn open_with_encoding(
+        &mut self,
+        client: u32,
+        epoch: u64,
+        trial: bool,
+        pages: u32,
+        slot_units: u32,
+        host_units: Option<u32>,
+        encoding: [u8; 32],
+    ) -> (u8, u8, Option<u8>) {
         let mut regions = vec![
             arena(format!("kv-{client}"), format!("dev-{client}"), pages),
             rows(
@@ -127,7 +147,7 @@ impl Rig {
             epoch,
             trial,
             regions,
-            classes: vec![kv_class(host)],
+            classes: vec![kv_class_with_encoding(host, encoding)],
             trajectory: 0,
             groups: vec![hlse_core::storage::Group {
                 id: GroupId(0),
@@ -1350,8 +1370,8 @@ fn main() {
     {
         // (a) Failed import MUST NOT populate `imported_sources` (`CompletedOnly`).
         let mut rig = Rig::new((1_000_000, 1_000_000));
-        rig.open(1, 1, false, 4, 4, None);
-        rig.open(2, 2, false, 4, 4, None);
+        rig.open_with_encoding(1, 1, false, 4, 4, None, [1u8; 32]);
+        rig.open_with_encoding(2, 2, false, 4, 4, None, [2u8; 32]);
         let q1 = (1u32, 0u16);
         let q2 = (2u32, 0u16);
         rig.attach(q1, 1, GroupId(0));
@@ -1405,7 +1425,7 @@ fn main() {
         // (b) Successful import into session 2 deduplicates within session 2,
         //     NEVER pollutes session 2's cache, and NEVER leaks into session 3
         //     (`SessionScopedImportDedup`).
-        rig.open(3, 3, false, 4, 4, None);
+        rig.open_with_encoding(3, 3, false, 4, 4, None, [3u8; 32]);
         let q3 = (3u32, 0u16);
         let ok_id = rig.next_id();
         let comp = rig.take(

@@ -1840,3 +1840,145 @@ fn a_rolling_wave_lending_drain_keeps_peers_decoding_and_advances_on_return() {
         "drain did not shrink arenas to zero after final wave return"
     );
 }
+
+/// Regression test for Defect L: cross-replica P/D disaggregation on one host (distinct sessions
+/// and distinct device arenas, identical `(tensors, encoding)` representation, including dual-arena
+/// `WriteProtection::Always`) transfers a prompt with multiple committed full blocks (`>= 1` full
+/// blocks + partial tail). `Take` takes nothing (separate device memories), `Request::Import`
+/// copies every block as `Held::Private`, and the decode scheduler's `Request::Commit` for every
+/// imported full block succeeds without `Cause::Position`, completing the request cleanly.
+///
+/// Conversely, when the target replica states a different class representation (`encoding`),
+/// `Scheduler::lend_root` differs even when page seeds match (as in `E4M3 <-> BF16` or
+/// single-head KV `TP4 <-> TP8`), so the target submits zero `Request::Commit`s while `BufferPool`
+/// deduplicates committed source blocks in `imported_sources`.
+#[test]
+fn cross_replica_pd_import_commits_multiple_full_blocks_and_cross_representation_skips_commit() {
+    const PROMPT: u32 = 3 * BLOCK + 3;
+
+    // Part A: Same-representation P/D across separate device arenas (with dual-arena decode).
+    let mut prefill = Deployment::tokens()
+        .replica("prefill")
+        .encoding([5; 32])
+        .lease(Duration::from_secs(600))
+        .build();
+    let mut req = token(1, PROMPT, BUDGET);
+    req.transfer = true;
+    let id = prefill.submit(req.clone());
+    prefill.run_until(80, |h| h.terminal(id).is_some());
+
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = prefill.terminal(id)
+    else {
+        panic!("prefill did not lend: {:?}", prefill.events(id));
+    };
+    assert_eq!(lend.tokens, PROMPT);
+    let generated = prefill.tokens(id);
+    assert_eq!(generated.len(), 1);
+
+    let mut decode = prefill.beside(
+        Deployment::tokens()
+            .replica("decode")
+            .encoding([5; 32])
+            .dual_arena(64)
+            .lease(Duration::from_secs(600)),
+    );
+    let assert_continued_on_replica =
+        |harness: &Harness, req_id: RequestId, prefilled: usize, batches: &[ScheduleOutput]| {
+            let Some(Event::Finished {
+                reason,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            }) = harness.terminal(req_id)
+            else {
+                panic!(
+                    "replica did not finish {req_id:?}: {:?}",
+                    harness.events(req_id)
+                );
+            };
+            assert_eq!(reason, FinishReason::MaxTokens);
+            assert_eq!(prompt_tokens, PROMPT as usize);
+            assert_eq!(completion_tokens, BUDGET);
+            assert_eq!(harness.tokens(req_id).len(), BUDGET - prefilled);
+            let first = batches
+                .iter()
+                .find(|batch| {
+                    (batch.function == "prefill" || batch.function == "decode")
+                        && batch.requests.contains(&req_id)
+                })
+                .expect("decode replica ran at least one batch for continuation");
+            assert_eq!(first.function, "decode");
+            assert_eq!(first.columns.rows.cache_positions, &[PROMPT as i32]);
+        };
+
+    let mut continuation = req.clone();
+    continuation.transfer = false;
+    continuation.lend = Some(lend);
+    let prefilled_a = generated.len();
+    let before_decode = decode.taken().len();
+    let batches = resubmitted(&mut decode, continuation, generated);
+    let decode_reqs = &decode.taken()[before_decode..];
+    assert!(
+        decode_reqs
+            .iter()
+            .any(|r| matches!(r, Request::Import { .. })),
+        "decode replica must import from prefill replica across separate arenas"
+    );
+    assert!(
+        decode_reqs
+            .iter()
+            .any(|r| matches!(r, Request::Commit { at: 0, .. })),
+        "same-representation decode replica must commit imported full blocks into its cache"
+    );
+    assert_continued_on_replica(&decode, id, prefilled_a, &batches);
+
+    // Part B: Cross-representation continuation with identical page seeds (`encoding` differs):
+    // `lend_root` differs so target publishes nothing (`0` `Request::Commit`s) and finishes
+    // cleanly without `Cause::Position` while `BufferPool` uses `imported_sources` dedup.
+    let mut src = Deployment::tokens()
+        .replica("src")
+        .encoding([1; 32])
+        .lease(Duration::from_secs(600))
+        .build();
+    let mut req2 = token(2, PROMPT, BUDGET);
+    req2.transfer = true;
+    let id2 = src.submit(req2.clone());
+    src.run_until(80, |h| h.terminal(id2).is_some());
+
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend2),
+        ..
+    }) = src.terminal(id2)
+    else {
+        panic!("source did not lend: {:?}", src.events(id2));
+    };
+    let gen2 = src.tokens(id2);
+
+    let mut dst = src.beside(
+        Deployment::tokens()
+            .replica("dst")
+            .encoding([2; 32])
+            .lease(Duration::from_secs(600)),
+    );
+    let mut cont2 = req2;
+    cont2.transfer = false;
+    cont2.lend = Some(lend2);
+    let prefilled_b = gen2.len();
+    let before_dst = dst.taken().len();
+    let batches2 = resubmitted(&mut dst, cont2, gen2);
+    let dst_reqs = &dst.taken()[before_dst..];
+    assert!(
+        dst_reqs.iter().any(|r| matches!(r, Request::Import { .. })),
+        "cross-representation target must import from source"
+    );
+    assert!(
+        !dst_reqs.iter().any(|r| matches!(r, Request::Commit { .. })),
+        "cross-representation target must not commit imported blocks into its prefix cache"
+    );
+    assert_continued_on_replica(&dst, id2, prefilled_b, &batches2);
+}

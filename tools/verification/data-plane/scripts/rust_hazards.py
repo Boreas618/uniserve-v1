@@ -131,6 +131,21 @@ DATA_PLANE_MODEL = rh.ModelSpec(
                 ),
             ),
         ),
+        rh.HazardSpec(
+            name="SameReprImportDedup",
+            expected_prop=r"SameReprImportCommit",
+            mutations=(
+                rh.Mutation(
+                    "core/src/buffer_pool/lends.rs",
+                    "                !bytes32_eq("
+                    "&wanted_repr.0, &lender_repr.0)\n"
+                    "                    || !bytes32_eq("
+                    "&wanted_repr.1, &lender_repr.1)",
+                    "                let _ = (&wanted_repr, &lender_repr);\n"
+                    "                true",
+                ),
+            ),
+        ),
     ),
 )
 
@@ -153,6 +168,11 @@ SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
         "KeyedTail",
         "core/src/contexts/ops_admit.rs",
         "form: KeyForm::Tail,",
+    ),
+    (
+        "LendRootBinding",
+        "backends/engine/src/scheduler/serving/admit.rs",
+        "pub(super) fn lend_root(&self, index: usize) -> [u8; 32]",
     ),
 )
 
