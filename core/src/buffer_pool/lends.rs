@@ -733,8 +733,16 @@ impl BufferPool {
             decreases count - c,
         {
             let class = c as u8;
-            let regions = match (self.region(client, own, class), self.region(session, group, class)) {
-                (Ok(r1), Ok(r2)) => r1 == r2,
+            let r1 = match self.immutable_region(client, own, class) {
+                Some(r) => Ok(r),
+                None => self.region(client, own, class),
+            };
+            let r2 = match self.immutable_region(session, group, class) {
+                Some(r) => Ok(r),
+                None => self.region(session, group, class),
+            };
+            let regions = match (r1, r2) {
+                (Ok(a), Ok(b)) => a == b,
                 (Err(_), Err(_)) => true,
                 _ => false,
             };

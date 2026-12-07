@@ -112,6 +112,21 @@ impl<T> FifoQueue<T> {
         }
     }
 
+    /// Returns a reference to the `i`-th element from the front of the queue in O(1), if any.
+    pub fn get(&self, i: usize) -> (res: Option<&T>)
+        requires
+            self.wf(),
+        ensures
+            (i as int) >= self.view().len() ==> res.is_none(),
+            (i as int) < self.view().len() ==> res == Some(&self.view()[i as int]),
+    {
+        if i >= self.slots.len() - self.head {
+            None
+        } else {
+            self.slots[self.head + i].as_ref()
+        }
+    }
+
     /// Pops the oldest element from the front of the queue in amortized O(1).
     pub fn pop_front(&mut self) -> (res: Option<T>)
         requires

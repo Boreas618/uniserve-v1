@@ -230,32 +230,66 @@ impl Completion {
         }
     }
 
+    /// Appends the record of a pre-v20 `Upcall` (tag 22, `arena: None`).
+    pub(super) fn encode_upcall_plain(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(*self, Self::Upcall { arena: None, .. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        if let Self::Upcall { question, migrate, demands, held, arena: None } = self {
+            push_u64_le(record, id.0);
+            let ghost base = record@;
+            record.push(22);
+            push_u64_le(record, *question);
+            record.push(if *migrate { 1 } else { 0 });
+            push_demands(record, demands.as_slice());
+            push_held(record, held);
+            proof {
+                assert(record@ =~= base + seq![22u8] + spec_u64_to_le_bytes(*question)
+                    + seq![if *migrate { 1u8 } else { 0u8 }] + spec_encode_demands(demands@)
+                    + spec_encode_held(*held));
+            }
+        }
+    }
+
+    /// Appends the record of a v20+ `Upcall` carrying an arena tag (tag 32, `arena: Some(a)`).
+    pub(super) fn encode_upcall_arena(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(*self, Self::Upcall { arena: Some(_), .. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        if let Self::Upcall { question, migrate, demands, held, arena: Some(a) } = self {
+            push_u64_le(record, id.0);
+            let ghost base = record@;
+            record.push(32);
+            push_u32_le(record, *a);
+            push_u64_le(record, *question);
+            record.push(if *migrate { 1 } else { 0 });
+            push_demands(record, demands.as_slice());
+            push_held(record, held);
+            proof {
+                assert(record@ =~= base + seq![32u8] + spec_u32_to_le_bytes(*a)
+                    + spec_u64_to_le_bytes(*question) + seq![if *migrate { 1u8 } else { 0u8 }]
+                    + spec_encode_demands(demands@) + spec_encode_held(*held));
+            }
+        }
+    }
+
     pub(super) fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
         requires
             matches!(
                 *self,
-                Self::Upcall {.. } | Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
+                Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
                     | Self::Returned {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
     {
-        let ghost start = record@;
         push_u64_le(record, id.0);
         let ghost base = record@;
         match self {
-            Self::Upcall { question, migrate, demands, held } => {
-                record.push(22);
-                push_u64_le(record, *question);
-                record.push(if *migrate { 1 } else { 0 });
-                push_demands(record, demands.as_slice());
-                push_held(record, held);
-                proof {
-                    assert(record@ =~= base + seq![22u8] + spec_u64_to_le_bytes(*question)
-                        + seq![if *migrate { 1u8 } else { 0u8 }] + spec_encode_demands(demands@)
-                        + spec_encode_held(*held));
-                }
-            }
             Self::Place { owner, through, blocks } => {
                 record.push(23);
                 push_u64_le(record, owner.0);
@@ -318,8 +352,9 @@ impl Completion {
             | Self::Listing {.. }
             | Self::Resized {.. }
             | Self::Replicated {.. } => self.encode_part_c(id, record),
-            Self::Upcall {.. }
-            | Self::Place {.. }
+            Self::Upcall { arena: None, .. } => self.encode_upcall_plain(id, record),
+            Self::Upcall { arena: Some(_), .. } => self.encode_upcall_arena(id, record),
+            Self::Place {.. }
             | Self::Move {.. }
             | Self::Freed {.. }
             | Self::Shortage {.. }
@@ -620,13 +655,69 @@ impl Completion {
         let held = reader.held()?;
         let ghost r4 = reader.rem();
         let ghost b4 = b3 + spec_encode_held(held);
-        let comp = Self::Upcall { question, migrate, demands, held };
+        let comp = Self::Upcall { question, migrate, demands, held, arena: None };
         proof {
             lemma_seq_step(b3, spec_encode_held(held), r4, r3);
             assert(b0 + r0 == b4 + r4);
             assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b4);
             lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
             lemma_seq_step(spec_u64_to_le_bytes(id.0), b4, r4, b4 + r4);
+        }
+        Ok(comp)
+    }
+
+    /// Decodes an arena-tagged `Upcall` (variant 32, introduced in [`ARENA_UPCALL_SINCE`]).
+    pub(super) fn decode_ask_arena(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![32u8] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![32u8];
+        let ghost r0 = reader.rem();
+        let arena = reader.word()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u32_to_le_bytes(arena);
+        proof {
+            lemma_seq_step(b0, spec_u32_to_le_bytes(arena), r1, r0);
+        }
+        let question = reader.long()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_u64_to_le_bytes(question);
+        proof {
+            lemma_seq_step(b1, spec_u64_to_le_bytes(question), r2, r1);
+        }
+        let migrate = reader.flag()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + seq![if migrate { 1u8 } else { 0u8 }];
+        proof {
+            lemma_seq_step(b2, seq![if migrate { 1u8 } else { 0u8 }], r3, r2);
+        }
+        let demands = reader.demands()?;
+        let ghost r4 = reader.rem();
+        let ghost b4 = b3 + spec_encode_demands(demands@);
+        proof {
+            lemma_seq_step(b3, spec_encode_demands(demands@), r4, r3);
+        }
+        let held = reader.held()?;
+        let ghost r5 = reader.rem();
+        let ghost b5 = b4 + spec_encode_held(held);
+        let comp = Self::Upcall { question, migrate, demands, held, arena: Some(arena) };
+        proof {
+            lemma_seq_step(b4, spec_encode_held(held), r5, r4);
+            assert(b0 + r0 == b5 + r5);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b5);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b5, r5, b5 + r5);
         }
         Ok(comp)
     }
@@ -847,11 +938,13 @@ impl Completion {
                     =~= spec_encode_completion(id, Self::Taken { blocks }) + reader.rem());
             }
             Self::Taken { blocks }
+        } else if tag == 32 {
+            Self::decode_ask_arena(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (16 to 18)",
+                " is of no version this build speaks (16 to 20)",
             ));
         };
         reader.end()?;

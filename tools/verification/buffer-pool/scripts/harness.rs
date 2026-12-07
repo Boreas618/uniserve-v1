@@ -1317,8 +1317,11 @@ fn main() {
             },
         );
         while pool.next_completion().is_some() {}
-        if let Some(Output::Allocate(pub0)) = pool.next_asked() {
-            Machine::take(&mut pool, pub0.answer(vec![None]));
+        while let Some(out) = pool.next_asked() {
+            if let Output::Allocate(pub0) = out {
+                Machine::take(&mut pool, pub0.answer(vec![None]));
+                break;
+            }
         }
         while pool.next_completion().is_some() {}
         while pool.next_asked().is_some() {}
@@ -1505,17 +1508,30 @@ fn main() {
 
     // =========================================================================
     // 14. `DualMutableQuotaIgnored` (`DualMutableUnsegmented`),
-    //     `ForeignDualMutablePin` (`DualMutablePrivate`), and
-    //     `StaleDualMutableTakeover` (`DualMutableTakeoverPurge`):
-    //     In dual-arena mode (`[kv_rw, kv_ro]`), `kv_rw` is epoch-private and
-    //     unsegmented (full `[reserved, limit)` space quota seeded at `admit`
-    //     with 0 entries in `BufferPool::segments`); cross-session `Pin` must
-    //     never hit foreign unpublished `kv_rw` blocks; and cross-session
-    //     `Lease` takeover must purge unheld `kv_rw` blocks and queued publish
-    //     retries while preserving published `kv_ro` blocks across 2-hop
-    //     same-layout succession.
+    //     `ForeignDualMutablePin` (`DualMutablePrivate`),
+    //     `StaleDualMutableTakeover` (`DualMutableTakeoverPurge`),
+    //     `DualMutableSameRegionAdmit` (`DualMutableRegionPrivate`),
+    //     `DualMutableSharedLedger` (`DualMutableLedgerIsolation`), and
+    //     `DualMutablePublishedEvictedOnRwClose` (`DualMutablePublishedSurvivesRwClose`):
+    //     In dual-arena mode (`[kv_rw_e, kv_ro]`), each epoch's `kv_rw_e` is
+    //     epoch-private, unsegmented, and owns its own `LEDGER_MUTABLE` ledger
+    //     while sharing `kv_ro` (`LEDGER_SHARED`); duplicate admission of a live
+    //     `kv_rw` is rejected; Epoch 2 resizes `kv_rw_2` below Epoch 1's live
+    //     `kv_rw_1` reach and allocates at offset 0 with `held == Some([])`;
+    //     cross-session `Pin`/`Take` never hits foreign unpublished `kv_rw`
+    //     blocks; cross-session `Lease` takeover purges stale unpublished
+    //     retries; and closing Epoch 1's `kv_rw_1` preserves published `kv_ro`
+    //     blocks across 2-hop same-layout succession.
     // =========================================================================
     {
+        let next_alloc = |pool: &mut BufferPool| -> Option<hlse_core::buffer_pool::Allocate> {
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    return Some(a);
+                }
+            }
+            None
+        };
         let make_dual_open = |epoch: u64| Open {
             oldest: VERSIONS.oldest(),
             newest: Some(VERSIONS.newest()),
@@ -1523,9 +1539,9 @@ fn main() {
             trial: false,
             regions: vec![
                 OpenRegion {
-                    name: "kv-rw".to_owned(),
+                    name: format!("kv-rw-{epoch}"),
                     tier: Medium::Device,
-                    space: "dev-rw".to_owned(),
+                    space: format!("dev-rw-{epoch}"),
                     unit_bytes: PAGE,
                     part_bytes: PAGE,
                     reserved: 0,
@@ -1563,12 +1579,19 @@ fn main() {
 
         let mut pool = BufferPool::new((1_000_000, 1_000_000));
         let nums1 = pool.admit(1, &make_dual_open(1)).expect("admit epoch 1");
-        let rw = nums1[0].0;
+        let rw1 = nums1[0].0;
         let ro = nums1[1].0;
-        if !pool.segments_of(rw).is_empty() {
+        if !pool.segments_of(rw1).is_empty() {
             fail(
                 "DualMutableUnsegmented",
                 "dual-arena kv_rw entered BufferPool::segments at admit",
+            );
+        }
+        // Reject a second live session attempting to open Epoch 1's private `kv-rw-1`.
+        if pool.admit(99, &make_dual_open(1)).is_ok() {
+            fail(
+                "DualMutableRegionPrivate",
+                "DualMutableSameRegionAdmit: two live sessions opened the same dual-mutable kv_rw region",
             );
         }
         pool.grant_segments_for(
@@ -1588,12 +1611,12 @@ fn main() {
         let q1 = (1u32, 0u16);
         let q2 = (2u32, 0u16);
         let q3 = (3u32, 0u16);
-        // Unsegmented dual `kv_rw` must grow without any `grant_segments(rw, ...)`.
+        // Unsegmented dual `kv_rw_1` must grow without any `grant_segments(rw1, ...)`.
         pool.take(
             q1,
             RequestId(1),
             Request::Resize {
-                arena: u32::from(rw),
+                arena: u32::from(rw1),
                 bytes: 3 * PAGE,
             },
         );
@@ -1622,10 +1645,10 @@ fn main() {
         let k_unheld = Key([11u8; 32]);
         let k_lent = Key([12u8; 32]);
 
-        // Epoch 1 attaches owner 1, writes 3 blocks in kv_rw:
+        // Epoch 1 attaches owner 1, writes 3 blocks in kv_rw_1:
         // - k_pub publishes into kv_ro[0],
         // - k_unheld fails publish (ro full) and is released on detach (unheld + queued unpublished),
-        // - k_lent fails publish (ro full) and stays held by a lent owner on Epoch 1.
+        // - k_lent fails publish (ro full) and stays held at offset 2*PAGE (reach=3*PAGE) on Epoch 1.
         pool.take(
             q1,
             RequestId(3),
@@ -1644,7 +1667,7 @@ fn main() {
                 items: vec![(OwnerId(1), vec![(0, 2)])],
             },
         );
-        if let Some(Output::Allocate(a)) = pool.next_asked() {
+        if let Some(a) = next_alloc(&mut pool) {
             Machine::take(&mut pool, a.answer(vec![Some(0), Some(PAGE)]));
         }
         while pool.next_completion().is_some() {}
@@ -1662,7 +1685,7 @@ fn main() {
             },
         );
         while pool.next_completion().is_some() {}
-        if let Some(Output::Allocate(pub_a)) = pool.next_asked() {
+        if let Some(pub_a) = next_alloc(&mut pool) {
             Machine::take(&mut pool, pub_a.answer(vec![Some(0)]));
             if let Some(Output::Move(mv)) = pool.next_asked() {
                 Machine::take(&mut pool, mv.finished(true, Vec::new()));
@@ -1684,7 +1707,7 @@ fn main() {
             },
         );
         while pool.next_completion().is_some() {}
-        if let Some(Output::Allocate(pub_b)) = pool.next_asked() {
+        if let Some(pub_b) = next_alloc(&mut pool) {
             Machine::take(&mut pool, pub_b.answer(vec![None]));
         }
         while pool.next_completion().is_some() {}
@@ -1700,7 +1723,7 @@ fn main() {
         while pool.next_completion().is_some() {}
         while pool.next_asked().is_some() {}
 
-        // Lent owner 2 holds unpublished k_lent in Epoch 1's private kv_rw.
+        // Lent owner 2 holds unpublished k_lent at offset 2*PAGE (reach = 3*PAGE) in Epoch 1's kv_rw_1.
         pool.take(
             q1,
             RequestId(8),
@@ -1719,7 +1742,7 @@ fn main() {
                 items: vec![(OwnerId(2), vec![(0, 1)])],
             },
         );
-        if let Some(Output::Allocate(a)) = pool.next_asked() {
+        if let Some(a) = next_alloc(&mut pool) {
             Machine::take(&mut pool, a.answer(vec![Some(2 * PAGE)]));
         }
         while pool.next_completion().is_some() {}
@@ -1736,7 +1759,7 @@ fn main() {
             },
         );
         while pool.next_completion().is_some() {}
-        if let Some(Output::Allocate(pub_c)) = pool.next_asked() {
+        if let Some(pub_c) = next_alloc(&mut pool) {
             Machine::take(&mut pool, pub_c.answer(vec![None]));
         }
         while pool.next_completion().is_some() {}
@@ -1752,15 +1775,22 @@ fn main() {
         );
         while pool.next_completion().is_some() {}
 
-        // --- Hop 1: Epoch 2 opens same layout & takes Lease ---
-        let nums2 = pool.admit(2, &make_dual_open(2)).expect("admit epoch 2");
-        assert_eq!(nums2[0].0, rw);
+        // --- Hop 1: Epoch 2 opens same layout (private kv_rw_2 + shared kv_ro) & takes Lease(ro) ---
+        let nums2 = match pool.admit(2, &make_dual_open(2)) {
+            Ok(nums) => nums,
+            Err(err) => fail(
+                "DualMutableLedgerIsolation",
+                &format!("DualMutableSharedLedger: admit epoch 2 failed: {err}"),
+            ),
+        };
+        let rw2 = nums2[0].0;
+        assert_ne!(rw2, rw1);
         assert_eq!(nums2[1].0, ro);
         pool.take(
             q2,
             RequestId(20),
             Request::Lease {
-                arena: u32::from(rw),
+                arena: u32::from(ro),
             },
         );
         assert_eq!(
@@ -1769,10 +1799,30 @@ fn main() {
         );
         while pool.next_asked().is_some() {}
 
-        // Epoch 2 attaches owner 10: k_pub hits in kv_ro, k_lent & k_unheld MUST miss!
+        // Epoch 2's private `kv_rw_2` must own its own isolated ledger and resize to `PAGE`
+        // (strictly below Epoch 1's live `3*PAGE` reach in `kv_rw_1`), then place at offset 0.
         pool.take(
             q2,
             RequestId(21),
+            Request::Resize {
+                arena: u32::from(rw2),
+                bytes: PAGE,
+            },
+        );
+        let got = pool.next_completion();
+        if got != Some((q2, RequestId(21), Completion::Resized { bytes: PAGE })) {
+            fail(
+                "DualMutableLedgerIsolation",
+                &format!(
+                    "DualMutableSharedLedger: Epoch 2 private kv_rw_2 failed isolated Resize while Epoch 1 kv_rw_1 was live (got {got:?})"
+                ),
+            );
+        }
+
+        // Epoch 2 attaches owner 10: k_pub hits in kv_ro, k_lent & k_unheld MUST miss!
+        pool.take(
+            q2,
+            RequestId(22),
             Request::Attach {
                 owner: OwnerId(10),
                 group: GroupId(0),
@@ -1781,16 +1831,35 @@ fn main() {
         while pool.next_completion().is_some() {}
         pool.take(
             q2,
-            RequestId(22),
+            RequestId(23),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(10), vec![(0, 1)])],
+            },
+        );
+        match next_alloc(&mut pool) {
+            Some(a) if a.arena() == Some(u32::from(rw2)) && a.held() == Some(&[][..]) => {
+                Machine::take(&mut pool, a.answer(vec![Some(0)]));
+            }
+            other => fail(
+                "DualMutableLedgerIsolation",
+                &format!("DualMutableSharedLedger: unexpected Epoch 2 kv_rw_2 Allocate: {other:?}"),
+            ),
+        }
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q2,
+            RequestId(24),
             Request::Pin {
                 owner: OwnerId(10),
                 class: 0,
-                at: 0,
+                at: 1,
                 keys: vec![k_pub],
             },
         );
         match pool.next_completion() {
-            Some((_, RequestId(22), Completion::Pinned { blocks, .. }))
+            Some((_, RequestId(24), Completion::Pinned { blocks, .. }))
                 if blocks.len() == 1 && blocks[0][0].arena == u32::from(ro) => {}
             other => fail(
                 "DualMutableUnsegmented",
@@ -1799,16 +1868,16 @@ fn main() {
         }
         pool.take(
             q2,
-            RequestId(23),
+            RequestId(25),
             Request::Pin {
                 owner: OwnerId(10),
                 class: 0,
-                at: 1,
+                at: 2,
                 keys: vec![k_lent],
             },
         );
         match pool.next_completion() {
-            Some((_, RequestId(23), Completion::Pinned { blocks, .. })) if blocks.is_empty() => {}
+            Some((_, RequestId(25), Completion::Pinned { blocks, .. })) if blocks.is_empty() => {}
             other => fail(
                 "DualMutablePrivate",
                 &format!(
@@ -1817,16 +1886,19 @@ fn main() {
             ),
         }
 
-        // Epoch 1 ends; Epoch 2 grants ro segment 2/1 and grows ro -> ZERO stale publish retries!
-        pool.end(1);
-        while let Some(out) = pool.next_asked() {
-            if matches!(out, Output::Allocate(_)) {
-                fail(
-                    "DualMutableTakeoverPurge",
-                    "StaleDualMutableTakeover: ending Epoch 1 emitted publish Allocate on Epoch 2",
-                );
-            }
-        }
+        // Detach OwnerId(10) so `k_pub` has refs == 1 (cache-only in `kv_ro`).
+        pool.take(
+            q2,
+            RequestId(26),
+            Request::Detach {
+                owner: OwnerId(10),
+                after: Vec::new(),
+            },
+        );
+        while pool.next_completion().is_some() {}
+
+        // While Epoch 1 is still alive (holding unpublished `k_lent` in `kv_rw_1`), Epoch 2 grants
+        // ro segment 2/1 and grows ro -> ZERO stale publish retries from Epoch 1!
         pool.grant_segments_for(
             ro,
             1,
@@ -1842,7 +1914,7 @@ fn main() {
         .expect("grant ro 2/1");
         pool.take(
             q2,
-            RequestId(24),
+            RequestId(27),
             Request::Resize {
                 arena: u32::from(ro),
                 bytes: 2 * PAGE,
@@ -1850,7 +1922,7 @@ fn main() {
         );
         assert_eq!(
             pool.next_completion(),
-            Some((q2, RequestId(24), Completion::Resized { bytes: 2 * PAGE }))
+            Some((q2, RequestId(27), Completion::Resized { bytes: 2 * PAGE }))
         );
         while let Some(out) = pool.next_asked() {
             if matches!(out, Output::Allocate(_)) {
@@ -1861,15 +1933,27 @@ fn main() {
             }
         }
 
+        // Now Epoch 1 ends (`close_region(rw1)` runs while `k_pub` is cache-only in `kv_ro`).
+        pool.end(1);
+        while let Some(out) = pool.next_asked() {
+            if matches!(out, Output::Allocate(_)) {
+                fail(
+                    "DualMutableTakeoverPurge",
+                    "StaleDualMutableTakeover: ending Epoch 1 emitted publish Allocate on Epoch 2",
+                );
+            }
+        }
+
         // --- Hop 2: Epoch 3 opens same layout with zero kv_rw collisions & pins k_pub ---
         let nums3 = pool.admit(3, &make_dual_open(3)).expect("admit epoch 3");
-        assert_eq!(nums3[0].0, rw);
+        let rw3 = nums3[0].0;
+        assert_ne!(rw3, rw2);
         assert_eq!(nums3[1].0, ro);
         pool.take(
             q3,
             RequestId(30),
             Request::Lease {
-                arena: u32::from(rw),
+                arena: u32::from(ro),
             },
         );
         assert_eq!(
@@ -1894,7 +1978,7 @@ fn main() {
             q3,
             RequestId(31),
             Request::Resize {
-                arena: u32::from(rw),
+                arena: u32::from(rw3),
                 bytes: 2 * PAGE,
             },
         );
@@ -1906,7 +1990,37 @@ fn main() {
                 "Epoch 3 failed to resize unsegmented dual kv_rw",
             );
         }
-        assert!(pool.segments_of(rw).is_empty());
+        // Published `k_pub` in `kv_ro` must survive closing Epoch 1's `kv_rw_1` and Epoch 2's `kv_rw_2`.
+        pool.take(
+            q3,
+            RequestId(32),
+            Request::Attach {
+                owner: OwnerId(20),
+                group: GroupId(0),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q3,
+            RequestId(33),
+            Request::Pin {
+                owner: OwnerId(20),
+                class: 0,
+                at: 0,
+                keys: vec![k_pub],
+            },
+        );
+        match pool.next_completion() {
+            Some((_, RequestId(33), Completion::Pinned { blocks, .. }))
+                if blocks.len() == 1 && blocks[0][0].arena == u32::from(ro) => {}
+            other => fail(
+                "DualMutablePublishedSurvivesRwClose",
+                &format!(
+                    "DualMutablePublishedEvictedOnRwClose: published kv_ro block lost after writer kv_rw closed: {other:?}"
+                ),
+            ),
+        }
+        assert!(pool.segments_of(rw3).is_empty());
         assert!(pool.check().is_ok());
     }
 
@@ -2037,11 +2151,17 @@ fn main() {
             },
         );
         let _ = pool.next_completion();
-        if let Some(Output::Allocate(pub_a)) = pool.next_asked() {
-            Machine::take(&mut pool, pub_a.answer(vec![Some(0)]));
+        while let Some(out) = pool.next_asked() {
+            if let Output::Allocate(pub_a) = out {
+                Machine::take(&mut pool, pub_a.answer(vec![Some(0)]));
+                break;
+            }
         }
-        if let Some(Output::Move(mv)) = pool.next_asked() {
-            Machine::take(&mut pool, mv.finished(true, Vec::new()));
+        while let Some(out) = pool.next_asked() {
+            if let Output::Move(mv) = out {
+                Machine::take(&mut pool, mv.finished(true, Vec::new()));
+                break;
+            }
         }
         while pool.next_asked().is_some() {}
 
@@ -2058,14 +2178,29 @@ fn main() {
             },
         );
         let _ = pool.next_completion();
-        if let Some(Output::Allocate(pub_b)) = pool.next_asked() {
-            Machine::take(&mut pool, pub_b.answer(vec![None]));
+        while let Some(out) = pool.next_asked() {
+            if let Output::Allocate(pub_b) = out {
+                Machine::take(&mut pool, pub_b.answer(vec![None]));
+                break;
+            }
         }
         while pool.next_asked().is_some() {}
 
-        // Sole session ends (`SIGKILL` hard fault -> zero open sessions).
+        // Sole session ends (`SIGKILL` hard fault -> zero open sessions): retained `kv_ro` stays
+        // open while epoch-private `kv_rw` retires immediately without evicting published `kv_ro`
+        // blocks.
         pool.end(1);
         while pool.next_asked().is_some() {}
+        if pool.retired(ro) || !pool.retired(rw) {
+            fail(
+                "HardFaultPreservesRetainedImmutable",
+                &format!(
+                    "expected kv_ro open and dead kv_rw retired after sole-session end: ro_retired={} rw_retired={}",
+                    pool.retired(ro),
+                    pool.retired(rw),
+                ),
+            );
+        }
 
         // Relaunched session re-admits same layout and must list + pin `k_pub` zero-copy.
         let nums2 = pool.admit(2, &make_dual_open(1)).expect("admit relaunch");

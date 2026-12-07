@@ -43,7 +43,7 @@ mod types;
 #[cfg(test)]
 pub(crate) use types::tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -808,14 +808,6 @@ impl Scheduler {
         })?;
 
         let records = schedule.records();
-        let arenas = allocator::arenas(layout, opened);
-        let class_contexts = (0..layout.classes.len())
-            .map(|class| contexts.iter().position(|c| usize::from(*c) == class))
-            .collect();
-        let allocator =
-            allocator::Allocator::new((builtins, module), records, fuel, arenas, class_contexts)
-                .map_err(Error::Schedule)?;
-
         // The pool's number of each region of the layout, by its position there.
         let region_numbers: Vec<u8> = opened.regions.iter().map(|&(number, _)| number).collect();
         let number = |region: u8| {
@@ -826,6 +818,38 @@ impl Scheduler {
                     .unwrap_or(region),
             )
         };
+        let mut dual_rw = BTreeSet::new();
+        for worker in &workers {
+            for &class in &contexts {
+                let regs = worker.regions(class);
+                if regs.len() == 2 && regs[0] != regs[1] {
+                    dual_rw.insert(number(regs[0]));
+                }
+            }
+        }
+        let arenas = allocator::arenas(layout, opened);
+        let partitions = if dual_rw.is_empty() {
+            vec![arenas]
+        } else {
+            let (mutable, shared): (Vec<_>, Vec<_>) = arenas
+                .into_iter()
+                .partition(|arena| dual_rw.contains(&arena.index));
+            [shared, mutable]
+                .into_iter()
+                .filter(|group| !group.is_empty())
+                .collect()
+        };
+        let class_contexts = (0..layout.classes.len())
+            .map(|class| contexts.iter().position(|c| usize::from(*c) == class))
+            .collect();
+        let allocator = allocator::Allocator::new_partitioned(
+            (builtins, module),
+            records,
+            fuel,
+            partitions,
+            class_contexts,
+        )
+        .map_err(Error::Schedule)?;
 
         // Each arena's group: the group whose context classes take their pages there.
         let mut arena_groups = HashMap::new();

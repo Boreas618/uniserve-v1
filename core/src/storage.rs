@@ -353,19 +353,20 @@ impl Versions {
 
 /// The versions of the buffer-pool runtime interface this build speaks: 16 through 19
 /// (17 adds [`Completion::Fixed`] via [`FIXED_SINCE`]; 18 adds `Request::Take` /
-/// `Completion::Taken`; 19 adds temporary switch host attach/detach).
-/// An engine of this build opens its session in 19 alone; the pool also takes sessions of 16
-/// through 18 opened before the Storage Server passed itself on, writing no `Fixed` to 16 and
-/// writing `Taken` only in reply to `Take`.
+/// `Completion::Taken`; 19 adds temporary switch host attach/detach; 20 adds arena-tagged
+/// [`Completion::Upcall`] via [`ARENA_UPCALL_SINCE`]).
+/// An engine of this build opens its session in 20 alone; the pool also takes sessions of 16
+/// through 19 opened before the Storage Server passed itself on, writing no `Fixed` to 16,
+/// writing `Taken` only in reply to `Take`, and stripping `arena` on `Upcall` below 20.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 16,
-        VERSIONS.spec_newest() == 19,
+        VERSIONS.spec_newest() == 20,
 {
     Versions {
         oldest: 16,
-        newest: 19,
+        newest: 20,
     }
 }
 
@@ -373,6 +374,11 @@ pub exec const VERSIONS: Versions
 /// [`Completion::Fixed`]. A session agreed on an older version is never written one: its
 /// engine's decoder refuses the variant, and its allocator has no way to be told fixity.
 pub const FIXED_SINCE: u32 = 17;
+
+/// The first version of the buffer-pool runtime interface whose [`Completion::Upcall`] wire
+/// encoding supports an explicit target `arena` tag (variant 32) for routing upcalls between
+/// separate per-ledger allocators on a single queue pair.
+pub const ARENA_UPCALL_SINCE: u32 = 20;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1028,12 +1034,16 @@ pub enum Completion {
     },
     /// A question to the queue pair's allocator, which `Request::Reply` answers:
     /// `allocate(demands)`, or `migrate(demands)` when `migrate`. `held` states every place the
-    /// queue pair's arenas hold, to an allocator instance that answers its first question.
+    /// ledger's arenas hold, to an allocator instance that answers its first question. When a
+    /// queue pair leases multiple ledgers (e.g. an epoch-private mutable ledger and a shared
+    /// immutable ledger), `arena` names one arena owned by the asking ledger so the engine routes
+    /// the upcall to that ledger's allocator instance even when `demands` is empty.
     Upcall {
         question: u64,
         migrate: bool,
         demands: Vec<Demand>,
         held: Option<Vec<Page>>,
+        arena: Option<u32>,
     },
     /// The pages of a `Grow` item: every block of each context class up to the position the item
     /// reaches in it is placed, `through` is the furthest of the positions its appended classes

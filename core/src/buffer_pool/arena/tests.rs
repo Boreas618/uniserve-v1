@@ -550,7 +550,9 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                         waiting.push_front(request);
                     }
                     Output::Refused(_) | Output::Unpublished(_) | Output::Fixed(_) => {}
-                    Output::Move(_) | Output::Repointed(_) => panic!("the allocator moves nothing"),
+                    Output::Move(_) | Output::Repointed(_) | Output::ExternalEnded(_) => {
+                        panic!("the allocator moves nothing")
+                    }
                 }
             }
         }
@@ -1119,4 +1121,136 @@ fn late_retire_costs_no_refusal() {
     assert_eq!(arenas.refusals(), 0);
     assert_eq!(hold_at(&arenas, AWAY), None);
     assert_apart(&arenas);
+}
+
+#[test]
+fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
+    const MIB: u64 = 1 << 20;
+    // Source ledger owns arena 2 (first_id = 1 << 48); destination ledger owns arena 0.
+    let mut rw = Arenas::new_with_first_id(OWNER, &vec![(2, Medium::Device, 4 * MIB)], 1u64 << 48)
+        .expect("mutable ledger");
+    let mut ro = Arenas::new(OWNER, &vec![(0, Medium::Device, 4 * MIB)]).expect("shared ledger");
+    assert_eq!(rw.first_arena(), Some(2));
+    assert_eq!(ro.first_arena(), Some(0));
+
+    // Place block 1 at arena 2 offset 0 in `rw`, then pin it with `PUBLISH_PIN`.
+    rw.take(Input::Step {
+        stamp: stamp(1),
+        queue: OWNER,
+        demands: vec![Demand {
+            owner: OwnerId(1),
+            block: 1,
+            context: 0,
+            position: 0,
+            arena: 2,
+            bytes: MIB,
+            align: MIB,
+            optional: false,
+            copy_of: None,
+        }],
+    });
+    let Some(Output::Allocate(alloc_rw)) = drain(&mut rw).into_iter().next() else {
+        panic!("expected rw Allocate");
+    };
+    assert!(alloc_rw.id() >= (1u64 << 48));
+    rw.take(alloc_rw.answer(vec![Some(0)]));
+    let _ = drain(&mut rw);
+
+    let src = Page {
+        arena: 2,
+        offset: 0,
+        bytes: MIB,
+    };
+    rw.take(Input::PinPages {
+        queue: PUBLISH_PIN,
+        block: 1,
+        pages: vec![src],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![src], true)]);
+
+    // Submit cross-ledger external Publish into `ro` (source arena 2 is outside `ro`).
+    ro.take(Input::Publish {
+        demands: vec![Demand {
+            owner: OwnerId(1),
+            block: 1,
+            context: 0,
+            position: 0,
+            arena: 0,
+            bytes: MIB,
+            align: MIB,
+            optional: false,
+            copy_of: Some(Location::Page(src)),
+        }],
+    });
+    assert!(ro.has_external_publish_for(1));
+    let Some(Output::Allocate(pub_q)) = drain(&mut ro).into_iter().next() else {
+        panic!("expected ro Publish Allocate");
+    };
+    ro.take(pub_q.answer(vec![Some(0)]));
+    let Some(Output::Move(mv)) = drain(&mut ro).into_iter().next() else {
+        panic!("expected external Move");
+    };
+    assert!(ro.has_flight_from(src));
+    assert!(ro.has_external_publish_for(1));
+
+    // Snapshot & restore while external flight is in flight (tag = 0 / tag = 1).
+    let mut ro_snap = ro.stated().expect("ro snapshot");
+    ro_snap.tag = 0;
+    assert!(ro_snap.flights[0].external);
+    let mut ro = Arenas::restore(&ro_snap).expect("restore ro with external flight");
+    assert!(ro.has_flight_from(src));
+
+    // Release in flight -> finishing emits `Output::ExternalEnded` (released == true) and retires dst.
+    ro.take(Input::Release {
+        block: 1,
+        pages: vec![src],
+        after: vec![stamp(3)],
+    });
+    let _ = drain(&mut ro);
+    ro.take(mv.finished(true, vec![stamp(4)]));
+    let ended: Vec<_> = drain(&mut ro)
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::ExternalEnded(e) => Some((e.block(), e.from(), e.released())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, vec![(1, src, true)]);
+    assert!(!ro.has_flight_from(src));
+    assert!(!ro.has_external_publish_for(1));
+
+    // Unpin `PUBLISH_PIN` from `rw` emits `Fixed(false)` and makes `src` movable again.
+    rw.take(Input::Unpin {
+        queue: PUBLISH_PIN,
+        block: 1,
+        pages: vec![src],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![src], false)]);
+
+    // Cancelled queued external publish drops cleanly without starting a flight.
+    ro.take(Input::Publish {
+        demands: vec![Demand {
+            owner: OwnerId(1),
+            block: 2,
+            context: 0,
+            position: 0,
+            arena: 0,
+            bytes: MIB,
+            align: MIB,
+            optional: false,
+            copy_of: Some(Location::Page(src)),
+        }],
+    });
+    let Some(Output::Allocate(cancel_q)) = drain(&mut ro).into_iter().next() else {
+        panic!("expected second ro Publish Allocate");
+    };
+    ro.cancel_external_publish(src);
+    ro.take(cancel_q.answer(vec![Some(MIB)]));
+    let outs = drain(&mut ro);
+    assert!(
+        !outs.iter().any(|o| matches!(o, Output::Move(_))),
+        "cancelled external publish must not start a Move: {outs:?}"
+    );
+    assert_apart(&rw);
+    assert_apart(&ro);
 }

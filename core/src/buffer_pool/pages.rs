@@ -78,7 +78,8 @@ use super::arena;
 use super::machine::Output;
 use super::util::contains_u8;
 use super::{
-    BlockId, BufferPool, ClientId, Held, QueueId, Taken, Validity, table_get, table_remove,
+    BlockId, BufferPool, ClientId, Held, LEDGER_MUTABLE, LedgerId, QueueId, Taken, Validity,
+    table_get, table_remove,
 };
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -107,6 +108,9 @@ verus! {
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PageTable {
     pub(crate) ledger: QueueId,
+    /// Tag of the ledger (`LEDGER_SHARED = 0`, `LEDGER_MUTABLE = 1`), combined with `ledger` to
+    /// form the [`LedgerId`] key in [`BufferPool::ledgers`].
+    pub(crate) tag: u8,
     pub(crate) arena: u8,
     pub(crate) set: usize,
     pub(crate) writer: ClientId,
@@ -143,7 +147,7 @@ pub(crate) enum Continuation {
 
 /// A publish relocation demand waiting for its destination arena to grow or free pages.
 pub(crate) struct UnpublishedItem {
-    pub(crate) ledger: QueueId,
+    pub(crate) ledger: LedgerId,
     pub(crate) block: BlockId,
     pub(crate) page_index: usize,
     pub(crate) demand: arena::Demand,
@@ -153,14 +157,23 @@ pub(crate) struct UnpublishedItem {
 /// forwarded to its backend as they leave the ledger.
 pub(crate) enum Effect {
     /// The page set `set` is placed at `pages`, in demand order, by the ledger of `ledger`.
-    Placed { ledger: QueueId, set: usize, pages: Vec<Page> },
-    /// A page of page set `set` moved from `from` to `to`.
-    Repointed { set: usize, from: Page, to: Location },
+    Placed { ledger: LedgerId, set: usize, pages: Vec<Page> },
+    /// A page of page set `set` moved from `from` to `to` in `ledger`, with reader stamps `after`.
+    Repointed { ledger: LedgerId, set: usize, from: Page, to: Location, after: Vec<arena::Stamp> },
+    /// An external cross-ledger publish move in `ledger` ended without repointing (failed or
+    /// released in flight); releases `from` in its owning ledger if `released` and unpins it.
+    ExternalEnded {
+        ledger: LedgerId,
+        set: usize,
+        from: Page,
+        released: bool,
+        after: Vec<arena::Stamp>,
+    },
     /// The page sets of `demands` found no room.
     Short { demands: Vec<arena::Demand> },
     /// Publish relocation demands that found no room in their destination arena and will be
     /// retried once the destination arena grows or frees pages.
-    Unpublished { ledger: QueueId, demands: Vec<arena::Demand> },
+    Unpublished { ledger: LedgerId, demands: Vec<arena::Demand> },
     /// Arena regions that had pages freed so waiting publish relocations targeting them retry.
     Freed { arenas: Vec<u8> },
 }
@@ -170,7 +183,9 @@ pub(crate) enum Effect {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Allocate {
     /// The ledger that asked: its name in the pool.
-    ledger: QueueId,
+    ledger: LedgerId,
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    arena: Option<u32>,
     question: arena::Allocate,
 }
 
@@ -179,7 +194,9 @@ pub struct Allocate {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Migrate {
     /// The ledger that asked: its name in the pool.
-    ledger: QueueId,
+    ledger: LedgerId,
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    arena: Option<u32>,
     question: arena::Migrate,
 }
 
@@ -189,7 +206,7 @@ pub struct Migrate {
 pub struct Move {
     /// The ledger whose move it is: its name in the pool, by which the move's end reaches it
     /// whoever holds its lease by then.
-    ledger: QueueId,
+    ledger: LedgerId,
     /// The ledger's move, which names the queue pair whose workers carry it out.
     inner: arena::Move,
 }
@@ -200,7 +217,7 @@ pub struct Move {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply {
     /// The ledger the answer is an input of.
-    ledger: QueueId,
+    ledger: LedgerId,
     /// The queue pair whose allocator answered, or whose workers ended the move.
     owner: QueueId,
     input: arena::Input,
@@ -211,7 +228,7 @@ pub struct Reply {
 /// `(bytes, alignment)`, and the arena region of the step's group.
 pub(crate) struct Shape {
     /// The ledger that holds the arena region and leases it to the step's queue pair.
-    pub(crate) ledger: QueueId,
+    pub(crate) ledger: LedgerId,
     pub(crate) class: u8,
     pub(crate) context: Context,
     pub(crate) pages: Vec<(u64, u64)>,
@@ -384,8 +401,8 @@ fn last_position(table: &Vec<(u32, Held)>) -> Option<u32> {
 }
 
 impl BufferPool {
-    /// The ledger of queue pair `queue`, if it owns arenas.
-    pub(crate) fn ledger_find(&self, queue: QueueId) -> (res: Option<usize>)
+    /// The ledger named `ledger`, if it exists.
+    pub(crate) fn ledger_find(&self, ledger: LedgerId) -> (res: Option<usize>)
         requires
             self.ledgers.wf(),
         ensures
@@ -394,7 +411,64 @@ impl BufferPool {
                 None => true,
             },
     {
-        self.ledgers.find(&queue)
+        self.ledgers.find(&ledger)
+    }
+
+    /// Whether `region` is the immutable (`ro`, index 1) partner of any open dual-arena group.
+    fn is_immutable_arena(&self, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        let mut g: usize = 0;
+        while g < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= g,
+            decreases self.groups.keys_spec().len() - g,
+        {
+            let group = self.groups.val_at(g);
+            let mut c: usize = 0;
+            while c < group.regions.len()
+                invariant
+                    0 <= c <= group.regions@.len(),
+                decreases group.regions@.len() - c,
+            {
+                let regs = &group.regions[c];
+                if regs.len() == 2 && regs[1] == region && regs[0] != region {
+                    return true;
+                }
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+        false
+    }
+
+    /// Computes the optional target arena tag attached to `Allocate`/`Migrate` upcalls emitted by
+    /// `ledger` for `lessee`: `Some(first_arena)` whenever the ledger participates in a dual-arena
+    /// split so the engine routes upcalls unambiguously between its per-ledger allocators, and
+    /// `None` in single-ledger mode so wire tag 22 stays unchanged.
+    fn upcall_arena(
+        &self,
+        ledger: LedgerId,
+        lessee: QueueId,
+        first_arena: Option<u32>,
+    ) -> Option<u32>
+        requires
+            self.inv(),
+    {
+        if ledger.1 == LEDGER_MUTABLE {
+            return first_arena;
+        }
+        if self.lease_find_tag(lessee, LEDGER_MUTABLE).is_some() {
+            return first_arena;
+        }
+        if let Some(a) = first_arena {
+            if a <= 255 && self.is_immutable_arena(a as u8) {
+                return first_arena;
+            }
+        }
+        None
     }
 
     /// The bytes of arena region `region`: its units, of its part bytes each (offsets are in one
@@ -779,10 +853,10 @@ impl BufferPool {
         }
     }
 
-    /// Gives `input` to the ledger of `queue` and drains it: what leaves for the backend is
-    /// queued, and what concerns the pool's records is returned. Nothing when `queue` owns no
-    /// arenas.
-    pub(crate) fn ledger_take(&mut self, queue: QueueId, input: arena::Input) -> (effects: Vec<Effect>)
+    /// Gives `input` to the ledger named `queue` and drains it: what leaves for the backend is
+    /// queued, and what concerns the pool's records is returned. Nothing when `queue` names no
+    /// ledger.
+    pub(crate) fn ledger_take(&mut self, queue: LedgerId, input: arena::Input) -> (effects: Vec<Effect>)
         requires
             old(self).inv(),
         ensures
@@ -823,14 +897,16 @@ impl BufferPool {
         // lessee whose allocator named it (`arena::Move::owner`), whose workers carry it out and
         // repoint their tables. Answers and ends come back to this ledger by its name.
         let lessee = ledger.lessee();
+        let first_arena = ledger.first_arena();
         let _ = self.ledgers.insert(queue, ledger);
         proof {
-            assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
                 if q != queue {
                     assert(old(self).ledgers.dom_spec().contains(q));
                 }
             };
         }
+        let tag_arena = self.upcall_arena(queue, lessee, first_arena);
         let mut forward: Vec<Output> = Vec::new();
         while outputs.len() > 0
             invariant
@@ -838,8 +914,16 @@ impl BufferPool {
             decreases outputs@.len(),
         {
             match outputs.remove(0) {
-                arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate { ledger: queue, question: q })),
-                arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate { ledger: queue, question: q })),
+                arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate {
+                    ledger: queue,
+                    arena: tag_arena,
+                    question: q,
+                })),
+                arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate {
+                    ledger: queue,
+                    arena: tag_arena,
+                    question: q,
+                })),
                 arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, inner: m })),
                 arena::Output::Deallocate(d) => {
                     let (pages, mover) = d.into_parts();
@@ -884,8 +968,12 @@ impl BufferPool {
                     effects.push(Effect::Placed { ledger: queue, set, pages });
                 }
                 arena::Output::Repointed(r) => {
-                    let (set, from, to) = r.into_parts();
-                    effects.push(Effect::Repointed { set, from, to });
+                    let (set, from, to, after) = r.into_parts();
+                    effects.push(Effect::Repointed { ledger: queue, set, from, to, after });
+                }
+                arena::Output::ExternalEnded(e) => {
+                    let (set, from, released, after) = e.into_parts();
+                    effects.push(Effect::ExternalEnded { ledger: queue, set, from, released, after });
                 }
                 arena::Output::Shortage(sh) => effects.push(Effect::Short { demands: sh.into_unplaced() }),
                 arena::Output::Unpublished(u) => {
@@ -991,7 +1079,12 @@ impl BufferPool {
         {
             match rest.remove(0) {
                 Effect::Placed { ledger, set, pages } => self.placed(ledger, set, pages),
-                Effect::Repointed { set, from, to } => self.repointed(set, from, to),
+                Effect::Repointed { ledger, set, from, to, after } => {
+                    self.repointed(ledger, set, from, to, after);
+                }
+                Effect::ExternalEnded { ledger, set, from, released, after } => {
+                    self.external_ended(ledger, set, from, released, after);
+                }
                 Effect::Short { demands } => self.short(demands),
                 Effect::Unpublished { ledger, demands } => self.record_unpublished(ledger, demands),
                 Effect::Freed { arenas } => {
@@ -1036,7 +1129,7 @@ impl BufferPool {
     /// closed session's batches all ended at its close, and only a `Place` completion, which the
     /// set no longer has a request for, would tell a batch where they are. The caller's input
     /// returns them to the allocator ([`Self::return_due`]).
-    fn placed(&mut self, ledger: QueueId, set: usize, pages: Vec<Page>)
+    fn placed(&mut self, ledger: LedgerId, set: usize, pages: Vec<Page>)
         requires
             old(self).inv(),
         ensures
@@ -1419,9 +1512,119 @@ impl BufferPool {
         }
     }
 
-    /// A page of page set `set` moved from `from` to `to`: the block that held it there holds it
-    /// at `to` from now on.
-    fn repointed(&mut self, set: usize, from: Page, to: Location)
+    /// Unpins [`arena::PUBLISH_PIN`] on `set` in `rw_ledger` once `ro_ledger` holds no remaining
+    /// external flights or open/pending publish demands for `set`.
+    fn maybe_unpin_publish(
+        &mut self,
+        rw_ledger: LedgerId,
+        ro_ledger: LedgerId,
+        set: usize,
+        rw_pages: Vec<Page>,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if rw_ledger.0.0 == ro_ledger.0.0
+            && rw_ledger.0.1 == ro_ledger.0.1
+            && rw_ledger.1 == ro_ledger.1
+        {
+            return;
+        }
+        let still_pending = match self.ledger_find(ro_ledger) {
+            Some(lidx) => {
+                proof {
+                    self.ledgers.lemma_map_view_at(lidx as int);
+                }
+                self.ledgers.val_at(lidx).has_external_publish_for(set)
+            }
+            None => false,
+        };
+        if !still_pending {
+            let _ = self.ledger_take(
+                rw_ledger,
+                arena::Input::Unpin {
+                    queue: arena::PUBLISH_PIN,
+                    block: set,
+                    pages: rw_pages,
+                },
+            );
+        }
+    }
+
+    /// Cancels any unstarted cross-ledger `Publish` demand referencing `page` in `ro_ledger`.
+    fn cancel_external_publish_in(&mut self, ro_ledger: LedgerId, page: Page)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if self.ledger_find(ro_ledger).is_none() {
+            return;
+        }
+        let mut ledger = match self.ledgers.remove(&ro_ledger) {
+            Some(l) => l,
+            None => return,
+        };
+        proof {
+            assert(old(self).ledgers.dom_spec().contains(ro_ledger));
+            assert(ledger == old(self).ledgers.map_view()[ro_ledger]);
+        }
+        ledger.cancel_external_publish(page);
+        let _ = self.ledgers.insert(ro_ledger, ledger);
+        proof {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                if q != ro_ledger {
+                    assert(old(self).ledgers.dom_spec().contains(q));
+                }
+            };
+        }
+    }
+
+    /// An external cross-ledger publish move in `ro_ledger` ended without repointing (copy failed
+    /// or block released in flight): if `released`, releases `from` in its owning ledger under
+    /// `after`, then unpins [`arena::PUBLISH_PIN`] once no publish remains for `set`.
+    fn external_ended(
+        &mut self,
+        ro_ledger: LedgerId,
+        set: usize,
+        from: Page,
+        released: bool,
+        after: Vec<arena::Stamp>,
+    )
         requires
             old(self).inv(),
         ensures
@@ -1438,19 +1641,73 @@ impl BufferPool {
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
     {
-        let bid = match self.places.remove(&(from.arena, from.offset)) {
-            Some(b) => b as usize,
-            None => return,
-        };
-        if bid >= self.blocks.len() {
+        if from.arena > 255 {
             return;
         }
+        let rw_ledger = match self.arena_ledger(from.arena as u8) {
+            Some(lidx) => *self.ledgers.key_at(lidx),
+            None => return,
+        };
+        if released {
+            let mut rel: Vec<Page> = Vec::new();
+            rel.push(from);
+            let _ = self.ledger_take(
+                rw_ledger,
+                arena::Input::Release { block: set, pages: rel, after },
+            );
+            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, Vec::new());
+        } else {
+            let mut unpin_pages: Vec<Page> = Vec::new();
+            unpin_pages.push(from);
+            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, unpin_pages);
+        }
+    }
+
+    /// A page of page set `set` moved from `from` to `to` in `ro_ledger`: the block that held it
+    /// there holds it at `to` from now on. For a cross-ledger publish (`rw -> ro`), releases
+    /// `from` in its epoch-private mutable ledger under `after`, unpins [`arena::PUBLISH_PIN`]
+    /// once no publish remains, and flips the block's owning ledger to `ro_ledger` once all its
+    /// pages have left the mutable arena.
+    fn repointed(
+        &mut self,
+        ro_ledger: LedgerId,
+        set: usize,
+        from: Page,
+        to: Location,
+        after: Vec<arena::Stamp>,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+    {
+        let bid_u64 = match self.places.remove(&(from.arena, from.offset)) {
+            Some(b) => b,
+            None => return,
+        };
+        if bid_u64 >= self.blocks.len() as u64 {
+            return;
+        }
+        let bid = bid_u64 as usize;
         let ghost pre_blocks = self.blocks@;
         let mut republish: Option<u8> = None;
+        let mut cross_release: Option<(LedgerId, Vec<Page>)> = None;
         let mut slot = self.blocks[bid].take();
         if let Some(mut b) = slot {
             if let Some(mut paged) = b.paged {
                 if paged.set == set {
+                    let old_ledger = (paged.ledger, paged.tag);
                     let mut i: usize = 0;
                     while i < paged.pages.len()
                         invariant
@@ -1464,11 +1721,36 @@ impl BufferPool {
                     }
                     if let Location::Page(q) = to {
                         let _ = self.places.insert((q.arena, q.offset), bid as u64);
+                    }
+                    let cross = old_ledger.0.0 != ro_ledger.0.0
+                        || old_ledger.0.1 != ro_ledger.0.1
+                        || old_ledger.1 != ro_ledger.1;
+                    if cross {
+                        let mut remaining_rw: Vec<Page> = Vec::new();
+                        let mut k: usize = 0;
+                        while k < paged.pages.len()
+                            invariant
+                                0 <= k <= paged.pages@.len(),
+                            decreases paged.pages@.len() - k,
+                        {
+                            if let Location::Page(p) = paged.pages[k] {
+                                if p.arena == paged.arena as u32 {
+                                    remaining_rw.push(p);
+                                }
+                            }
+                            k = k + 1;
+                        }
+                        if remaining_rw.len() == 0 {
+                            paged.ledger = ro_ledger.0;
+                            paged.tag = ro_ledger.1;
+                        }
+                        cross_release = Some((old_ledger, remaining_rw));
+                    } else if let Location::Page(q) = to {
                         // If compaction moved a cached non-trial block within `rw` while its
                         // initial `Publish` used the old source offset, re-queue publish from the
                         // new offset so the block never stays stranded in `rw`.
                         if b.cached.is_some()
-                            && self.made_by(paged.ledger.0).is_none()
+                            && self.made_by(paged.writer).is_none()
                             && q.arena == paged.arena as u32
                         {
                             republish = b.class;
@@ -1527,7 +1809,15 @@ impl BufferPool {
                 self.sessions.map_view(),
             );
         }
-        if let Some(class) = republish {
+        if let Some((rw_ledger, remaining_rw)) = cross_release {
+            let mut rel: Vec<Page> = Vec::new();
+            rel.push(from);
+            let _ = self.ledger_take(
+                rw_ledger,
+                arena::Input::Release { block: set, pages: rel, after },
+            );
+            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, remaining_rw);
+        } else if let Some(class) = republish {
             self.publish_block_if_dual(OwnerId(0), class, 0, bid);
         }
     }
@@ -2441,7 +2731,8 @@ impl BufferPool {
         let class = shape.class;
         let pages = &shape.pages;
         let paged = PageTable {
-            ledger: shape.ledger,
+            ledger: shape.ledger.0,
+            tag: shape.ledger.1,
             arena: shape.region,
             set,
             writer: client,
@@ -2589,8 +2880,34 @@ impl BufferPool {
         }
     }
 
-    /// The ledger queue pair `queue` holds the lease of, if any.
-    pub(crate) fn lease_find(&self, queue: QueueId) -> (res: Option<usize>)
+    /// Whether `queue` may evict cached device block `bid`: for a paged block, checks ownership or
+    /// lease of the block's current ledger `(paged.ledger, paged.tag)` so a successor holding `ro`
+    /// can evict blocks published there by a draining predecessor whose private `rw` ledger is
+    /// still open; for non-paged blocks, checks [`Self::evicts_in`].
+    pub(crate) fn evicts_block(&self, queue: QueueId, bid: BlockId) -> bool
+        requires
+            self.inv(),
+    {
+        if bid >= self.blocks.len() {
+            return false;
+        }
+        match &self.blocks[bid] {
+            Some(block) => match &block.paged {
+                Some(paged) => match self.ledger_find((paged.ledger, paged.tag)) {
+                    Some(lidx) => {
+                        let ledger = self.ledgers.val_at(lidx);
+                        ledger.owner() == queue || ledger.lessee() == queue
+                    },
+                    None => true,
+                },
+                None => self.evicts_in(queue, block.region()),
+            },
+            None => false,
+        }
+    }
+
+    /// The ledger with tag `tag` that queue pair `queue` holds the lease of, if any.
+    pub(crate) fn lease_find_tag(&self, queue: QueueId, tag: u8) -> (res: Option<usize>)
         requires
             self.inv(),
         ensures
@@ -2609,8 +2926,9 @@ impl BufferPool {
                 0 <= i,
             decreases self.ledgers.keys_spec().len() - i,
         {
+            let key = *self.ledgers.key_at(i);
             let lessee = self.ledgers.val_at(i).lessee();
-            if lessee.0 == queue.0 && lessee.1 == queue.1 {
+            if key.1 == tag && lessee.0 == queue.0 && lessee.1 == queue.1 {
                 return Some(i);
             }
             i = i + 1;
@@ -2684,7 +3002,7 @@ impl BufferPool {
             None => return Err(Cause::Class),
         };
         let ledger = *self.ledgers.key_at(lidx);
-        if let Some(other) = self.lease_find(queue) {
+        if let Some(other) = self.lease_find_tag(queue, ledger.1) {
             if other != lidx {
                 return Err(Cause::Class);
             }
@@ -2718,13 +3036,13 @@ impl BufferPool {
     }
 
     /// On a cross-session `Lease` takeover of `ledger`, evicts any unheld cached blocks still
-    /// residing in an epoch-private dual mutable arena (`kv_rw`), drops queued publish retries for
-    /// `ledger` so the new session never copies uninitialized bytes from its fresh `MutableArena`
-    /// into `ImmutableArena`, and returns due pages immediately. Published blocks in
-    /// `ImmutableArena` (`kv_ro`) remain untouched.
+    /// residing in an epoch-private dual mutable arena (`kv_rw`) owned by `ledger`, drops queued
+    /// publish retries targeting `ledger` so the new session never copies stale pages from the
+    /// previous epoch's `MutableArena` into `ImmutableArena`, and returns due pages immediately.
+    /// Published blocks in `ImmutableArena` (`kv_ro`) remain untouched.
     pub(crate) fn purge_dual_mutable_on_takeover(
         &mut self,
-        ledger: QueueId,
+        ledger: LedgerId,
         arenas: &[u32],
     )
         requires
@@ -2738,7 +3056,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
-        let mut any_dual = false;
+        let mut any_evicted = false;
         let mut a: usize = 0;
         while a < arenas.len()
             invariant
@@ -2754,20 +3072,20 @@ impl BufferPool {
         {
             let index = arenas[a];
             if index <= 255 && self.immutable_region_for(index as u8).is_some() {
-                any_dual = true;
+                any_evicted = true;
                 self.evict_past(index as u8, 0);
             }
             a = a + 1;
         }
-        if any_dual {
-            self.clear_unpublished_for(ledger);
+        self.clear_unpublished_for(ledger);
+        if any_evicted {
             self.return_due();
         }
     }
 
     /// Removes any queued publish retry items belonging to `ledger` so dead or replaced
     /// `MutableArena` pages never emit stale `Output::Allocate` retries on a later resize.
-    fn clear_unpublished_for(&mut self, ledger: QueueId)
+    fn clear_unpublished_for(&mut self, ledger: LedgerId)
         requires
             old(self).inv(),
         ensures
@@ -2792,69 +3110,14 @@ impl BufferPool {
             decreases saved@.len(),
         {
             let item = saved.remove(0);
-            if item.ledger.0 != ledger.0 || item.ledger.1 != ledger.1 {
+            if item.ledger.0.0 != ledger.0.0
+                || item.ledger.0.1 != ledger.0.1
+                || item.ledger.1 != ledger.1
+            {
                 kept.push(item);
             }
         }
         self.restore_unpublished(kept);
-    }
-
-    /// Drains an unnamed epoch-private dual mutable arena (`kv_rw`) whose paired `ImmutableArena`
-    /// (`kv_ro`) is retained across a zero-session gap (e.g. sole-engine hard fault): evicts only
-    /// cached blocks still holding pages in `region`, drops queued publish retries for its ledger,
-    /// frees due pages, and shrinks `region` to zero units while keeping the region slot open so
-    /// published `kv_ro` blocks whose `paged.arena == region` remain intact and pinnable on
-    /// relaunch.
-    pub(crate) fn drain_unnamed_dual_mutable(&mut self, region: u8)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-    {
-        if (region as usize) >= self.regions.len() {
-            return;
-        }
-        self.evict_past(region, 0);
-        let owner = match self.arena_ledger(region) {
-            Some(lidx) => Some(*self.ledgers.key_at(lidx)),
-            None => None,
-        };
-        if let Some(ledger) = owner {
-            self.clear_unpublished_for(ledger);
-        }
-        self.return_due();
-        match owner {
-            Some(ledger) => {
-                let effects = self.ledger_take(
-                    ledger,
-                    arena::Input::Resize {
-                        arena: region as u32,
-                        bytes: 0,
-                    },
-                );
-                self.apply(effects);
-                let taken = match self.ledger_find(ledger) {
-                    Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(region as u32),
-                    None => None,
-                };
-                if taken == Some(0) && (region as usize) < self.regions.len() {
-                    let reserved = self.regions[region as usize].span().0;
-                    self.shrink_region_to_quota(region, reserved);
-                }
-            }
-            None => {
-                if (region as usize) < self.regions.len() {
-                    let reserved = self.regions[region as usize].span().0;
-                    self.shrink_region_to_quota(region, reserved);
-                }
-            }
-        }
     }
 
     /// Shrinks an unnamed retained device region (`kv_ro`) below unit `first` before an orphaned
@@ -3026,9 +3289,80 @@ impl BufferPool {
         false
     }
 
-    /// The dual-arena peer region of `region` when any open group pairs them as `[rw, ro]` for a
-    /// context class, or `None` for single-region classes.
-    pub(crate) fn dual_peer(&self, region: u8) -> Option<u8>
+    /// Whether block `id` holds storage in any closed region: for a paged block, checks the actual
+    /// physical arena of each live page so a block allocated in an epoch-private `kv_rw` and
+    /// published into still-open `kv_ro` is not treated as closed when its writer's `kv_rw` closes;
+    /// for non-paged (or page-less) blocks, checks `block.region()`.
+    pub(crate) fn block_in_closed_region(&self, id: BlockId) -> bool {
+        if id >= self.blocks.len() {
+            return false;
+        }
+        let block = match &self.blocks[id] {
+            Some(block) => block,
+            None => return false,
+        };
+        if let Some(paged) = &block.paged {
+            let mut any_page = false;
+            let mut i: usize = 0;
+            while i < paged.pages.len()
+                decreases paged.pages@.len() - i,
+            {
+                if let Location::Page(page) = paged.pages[i] {
+                    any_page = true;
+                    if page.arena < self.regions.len() as u32
+                        && self.regions[page.arena as usize].is_closed()
+                    {
+                        return true;
+                    }
+                }
+                i = i + 1;
+            }
+            if any_page {
+                return false;
+            }
+        }
+        let region = block.region() as usize;
+        region < self.regions.len() && self.regions[region].is_closed()
+    }
+
+    /// Whether paged block `id` holds at least one page in another arena than `arena` and zero
+    /// pages in `arena` (for example, a block allocated in an epoch-private `kv_rw` and published
+    /// into shared `kv_ro`, which must remain cached when its writer's `kv_rw` region closes).
+    pub(crate) fn block_published_elsewhere(&self, id: BlockId, arena: u32) -> bool {
+        if id >= self.blocks.len() {
+            return false;
+        }
+        let paged = match &self.blocks[id] {
+            Some(block) => match &block.paged {
+                Some(paged) => paged,
+                None => return false,
+            },
+            None => return false,
+        };
+        let mut elsewhere = false;
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            decreases paged.pages@.len() - i,
+        {
+            match paged.pages[i] {
+                Location::Page(page) => {
+                    if page.arena == arena {
+                        return false;
+                    }
+                    elsewhere = true;
+                },
+                Location::Tier(_) => {},
+            }
+            i = i + 1;
+        }
+        elsewhere
+    }
+
+    /// The partner region paired with `region` on a dual-arena (`[rw, ro]`) context class of
+    /// session `client`, or `None` for single-region classes. Scoping to `client` ensures that
+    /// when two same-layout epochs coexist with distinct private `kv_rw` regions sharing one
+    /// `kv_ro`, resizing `kv_ro` inspects the caller's own `kv_rw` rather than another epoch's.
+    pub(crate) fn dual_peer_for(&self, client: ClientId, region: u8) -> Option<u8>
         requires
             self.inv(),
     {
@@ -3039,23 +3373,25 @@ impl BufferPool {
                 0 <= g,
             decreases self.groups.keys_spec().len() - g,
         {
-            let group = self.groups.val_at(g);
-            let mut c: usize = 0;
-            while c < group.regions.len()
-                invariant
-                    0 <= c <= group.regions@.len(),
-                decreases group.regions@.len() - c,
-            {
-                let regs = &group.regions[c];
-                if regs.len() == 2 && regs[0] != regs[1] {
-                    if regs[0] == region {
-                        return Some(regs[1]);
+            if self.groups.key_at(g).0 == client {
+                let group = self.groups.val_at(g);
+                let mut c: usize = 0;
+                while c < group.regions.len()
+                    invariant
+                        0 <= c <= group.regions@.len(),
+                    decreases group.regions@.len() - c,
+                {
+                    let regs = &group.regions[c];
+                    if regs.len() == 2 && regs[0] != regs[1] {
+                        if regs[0] == region {
+                            return Some(regs[1]);
+                        }
+                        if regs[1] == region {
+                            return Some(regs[0]);
+                        }
                     }
-                    if regs[1] == region {
-                        return Some(regs[0]);
-                    }
+                    c = c + 1;
                 }
-                c = c + 1;
             }
             g = g + 1;
         }
@@ -3134,7 +3470,9 @@ impl BufferPool {
     }
 
     /// In dual-arena mode (`[rw, ro]`), submits a non-destructive copy-on-publish relocation of
-    /// committed paged block `bid` from its mutable arena into its paired immutable arena.
+    /// committed paged block `bid` from its epoch-private mutable arena into its paired shared
+    /// immutable arena, pinning the source block in the mutable ledger with [`arena::PUBLISH_PIN`]
+    /// for cross-ledger publishes so compaction cannot relocate it mid-copy.
     pub(crate) fn publish_block_if_dual(
         &mut self,
         owner: OwnerId,
@@ -3165,35 +3503,40 @@ impl BufferPool {
         if bid >= self.blocks.len() {
             return;
         }
-        let (ledger, rw_region, set, src_pages): (QueueId, u8, usize, Vec<(usize, Page)>) =
-            match &self.blocks[bid] {
-                Some(block) => match &block.paged {
-                    Some(paged) => {
-                        let dst_opt = self.immutable_region_for(paged.arena);
-                        let dst = match dst_opt {
-                            Some(d) => d,
-                            None => return,
-                        };
-                        let mut list: Vec<(usize, Page)> = Vec::new();
-                        let mut k: usize = 0;
-                        while k < paged.pages.len()
-                            invariant
-                                0 <= k <= paged.pages@.len(),
-                            decreases paged.pages@.len() - k,
-                        {
-                            if let Location::Page(p) = paged.pages[k] {
-                                if p.arena != dst as u32 {
-                                    list.push((k, p));
-                                }
+        let (rw_ledger, rw_region, set, writer, src_pages): (
+            LedgerId,
+            u8,
+            usize,
+            ClientId,
+            Vec<(usize, Page)>,
+        ) = match &self.blocks[bid] {
+            Some(block) => match &block.paged {
+                Some(paged) => {
+                    let dst_opt = self.immutable_region_for(paged.arena);
+                    let dst = match dst_opt {
+                        Some(d) => d,
+                        None => return,
+                    };
+                    let mut list: Vec<(usize, Page)> = Vec::new();
+                    let mut k: usize = 0;
+                    while k < paged.pages.len()
+                        invariant
+                            0 <= k <= paged.pages@.len(),
+                        decreases paged.pages@.len() - k,
+                    {
+                        if let Location::Page(p) = paged.pages[k] {
+                            if p.arena != dst as u32 {
+                                list.push((k, p));
                             }
-                            k = k + 1;
                         }
-                        (paged.ledger, paged.arena, paged.set, list)
-                    },
-                    None => return,
+                        k = k + 1;
+                    }
+                    ((paged.ledger, paged.tag), paged.arena, paged.set, paged.writer, list)
                 },
                 None => return,
-            };
+            },
+            None => return,
+        };
         if src_pages.len() == 0 {
             return;
         }
@@ -3201,8 +3544,22 @@ impl BufferPool {
             Some(d) => d,
             None => return,
         };
+        let ro_lidx = match self.arena_ledger(dst) {
+            Some(i) => i,
+            None => return,
+        };
+        let ro_ledger = *self.ledgers.key_at(ro_lidx);
+        let cross = rw_ledger.0.0 != ro_ledger.0.0
+            || rw_ledger.0.1 != ro_ledger.0.1
+            || rw_ledger.1 != ro_ledger.1;
+        if cross && self.ledgers.val_at(ro_lidx).lessee().0 != writer {
+            // The shared immutable ledger's lease has already moved to another session; that
+            // session does not map this writer's private `kv_rw` and must not copy from it.
+            return;
+        }
         let aligns = self.class_page_aligns(rw_region, class);
         let mut demands: Vec<arena::Demand> = Vec::with_capacity(src_pages.len());
+        let mut pin_pages: Vec<Page> = Vec::with_capacity(src_pages.len());
         let mut i: usize = 0;
         while i < src_pages.len()
             invariant
@@ -3211,6 +3568,7 @@ impl BufferPool {
         {
             let (k, p) = src_pages[i];
             let align = if k < aligns.len() && aligns[k] > 0 { aligns[k] } else { 1 };
+            pin_pages.push(p);
             demands.push(arena::Demand {
                 block: set,
                 owner,
@@ -3224,13 +3582,25 @@ impl BufferPool {
             });
             i = i + 1;
         }
+        if cross {
+            let _ = self.ledger_take(
+                rw_ledger,
+                arena::Input::PinPages {
+                    queue: arena::PUBLISH_PIN,
+                    block: set,
+                    pages: pin_pages,
+                },
+            );
+        }
         // `arena::Input::Publish` only queues or emits `Output::Allocate` (no pool effects).
-        let _ = self.ledger_take(ledger, arena::Input::Publish { demands });
+        let _ = self.ledger_take(ro_ledger, arena::Input::Publish { demands });
     }
 
     /// Records publish relocation demands that found no room in their destination arena so they
-    /// automatically retry once that arena grows or frees pages.
-    fn record_unpublished(&mut self, ledger: QueueId, demands: Vec<arena::Demand>)
+    /// automatically retry once that arena grows or frees pages. Unpins [`arena::PUBLISH_PIN`]
+    /// on the source mutable ledger so parked blocks never pin `kv_rw` against compaction or
+    /// segment donation while waiting for `kv_ro` to grow.
+    fn record_unpublished(&mut self, ro_ledger: LedgerId, demands: Vec<arena::Demand>)
         requires
             old(self).inv(),
         ensures
@@ -3275,10 +3645,25 @@ impl BufferPool {
         {
             let d = demands[i];
             if let Some(Location::Page(src)) = d.copy_of {
+                let mut is_cross = false;
+                if src.arena <= 255 {
+                    if let Some(rw_lidx) = self.arena_ledger(src.arena as u8) {
+                        let rw_ledger = *self.ledgers.key_at(rw_lidx);
+                        if rw_ledger.0.0 != ro_ledger.0.0
+                            || rw_ledger.0.1 != ro_ledger.0.1
+                            || rw_ledger.1 != ro_ledger.1
+                        {
+                            is_cross = true;
+                            let mut up: Vec<Page> = Vec::new();
+                            up.push(src);
+                            self.maybe_unpin_publish(rw_ledger, ro_ledger, d.block, up);
+                        }
+                    }
+                }
                 if let Some(pidx) = self.places.find(&(src.arena, src.offset)) {
                     let bid = *self.places.val_at(pidx) as BlockId;
                     if bid < self.blocks.len() {
-                        let page_idx = match &self.blocks[bid] {
+                        let found_info: Option<(usize, ClientId)> = match &self.blocks[bid] {
                             Some(block) if block.cached.is_some() => match &block.paged {
                                 Some(paged) if paged.set == d.block => {
                                     let mut found: Option<usize> = None;
@@ -3293,36 +3678,49 @@ impl BufferPool {
                                         }
                                         k = k + 1;
                                     }
-                                    found
+                                    match found {
+                                        Some(idx) => Some((idx, paged.writer)),
+                                        None => None,
+                                    }
                                 },
                                 _ => None,
                             },
                             _ => None,
                         };
-                        if let Some(page_index) = page_idx {
-                            let mut dup = false;
-                            let mut u: usize = 0;
-                            while u < self.unpublished.len()
-                                invariant
-                                    0 <= u <= self.unpublished@.len(),
-                                decreases self.unpublished@.len() - u,
-                            {
-                                let item = &self.unpublished[u];
-                                if item.block == bid
-                                    && item.page_index == page_index
-                                    && item.demand.arena == d.arena
-                                {
-                                    dup = true;
+                        if let Some((page_index, writer)) = found_info {
+                            let lessee_ok = if is_cross {
+                                match self.ledger_find(ro_ledger) {
+                                    Some(lidx) => self.ledgers.val_at(lidx).lessee().0 == writer,
+                                    None => false,
                                 }
-                                u = u + 1;
-                            }
-                            if !dup {
-                                self.unpublished.push(UnpublishedItem {
-                                    ledger,
-                                    block: bid,
-                                    page_index,
-                                    demand: d,
-                                });
+                            } else {
+                                true
+                            };
+                            if lessee_ok {
+                                let mut dup = false;
+                                let mut u: usize = 0;
+                                while u < self.unpublished.len()
+                                    invariant
+                                        0 <= u <= self.unpublished@.len(),
+                                    decreases self.unpublished@.len() - u,
+                                {
+                                    let item = &self.unpublished[u];
+                                    if item.block == bid
+                                        && item.page_index == page_index
+                                        && item.demand.arena == d.arena
+                                    {
+                                        dup = true;
+                                    }
+                                    u = u + 1;
+                                }
+                                if !dup {
+                                    self.unpublished.push(UnpublishedItem {
+                                        ledger: ro_ledger,
+                                        block: bid,
+                                        page_index,
+                                        demand: d,
+                                    });
+                                }
                             }
                         }
                     }
@@ -3333,7 +3731,8 @@ impl BufferPool {
     }
 
     /// Retries queued publish relocations targeting `dst_region` after that arena grows or frees
-    /// pages, refreshing each page's current source offset in case it compacted while waiting.
+    /// pages, refreshing each page's current source offset in case it compacted while waiting and
+    /// re-pinning cross-ledger sources with [`arena::PUBLISH_PIN`].
     pub(crate) fn retry_unpublished(&mut self, dst_region: u8)
         requires
             old(self).inv(),
@@ -3359,8 +3758,13 @@ impl BufferPool {
             return;
         }
         let target = dst_region as u32;
+        let dst_ledger = match self.arena_ledger(dst_region) {
+            Some(lidx) => Some(*self.ledgers.key_at(lidx)),
+            None => None,
+        };
         let mut kept: Vec<UnpublishedItem> = Vec::new();
-        let mut batches: Vec<(QueueId, Vec<arena::Demand>)> = Vec::new();
+        let mut batches: Vec<(LedgerId, Vec<arena::Demand>)> = Vec::new();
+        let mut pins: Vec<(LedgerId, usize, Page)> = Vec::new();
         while self.unpublished.len() > 0
             invariant
                 self.inv(),
@@ -3389,15 +3793,27 @@ impl BufferPool {
             if item.block >= self.blocks.len() {
                 continue;
             }
-            let cur_src: Option<Page> = match &self.blocks[item.block] {
+            let ledger_ok = match dst_ledger {
+                Some(dl) => {
+                    dl.0.0 == item.ledger.0.0
+                        && dl.0.1 == item.ledger.0.1
+                        && dl.1 == item.ledger.1
+                }
+                None => false,
+            };
+            if !ledger_ok {
+                continue;
+            }
+            let cur_src: Option<(LedgerId, Page)> = match &self.blocks[item.block] {
                 Some(block) if block.cached.is_some() => match &block.paged {
                     Some(paged)
                         if paged.set == item.demand.block
-                            && paged.ledger == item.ledger
                             && item.page_index < paged.pages.len() =>
                     {
                         match paged.pages[item.page_index] {
-                            Location::Page(p) if p.arena != target => Some(p),
+                            Location::Page(p) if p.arena != target => {
+                                Some(((paged.ledger, paged.tag), p))
+                            }
                             _ => None,
                         }
                     },
@@ -3405,7 +3821,13 @@ impl BufferPool {
                 },
                 _ => None,
             };
-            if let Some(src) = cur_src {
+            if let Some((rw_ledger, src)) = cur_src {
+                if rw_ledger.0.0 != item.ledger.0.0
+                    || rw_ledger.0.1 != item.ledger.0.1
+                    || rw_ledger.1 != item.ledger.1
+                {
+                    pins.push((rw_ledger, item.demand.block, src));
+                }
                 let mut demand = item.demand;
                 demand.bytes = src.bytes;
                 demand.copy_of = Some(Location::Page(src));
@@ -3434,6 +3856,41 @@ impl BufferPool {
             }
         }
         self.unpublished = kept;
+        let mut pi: usize = 0;
+        while pi < pins.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.cache == old(self).cache,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.classes == old(self).classes,
+                self.trial == old(self).trial,
+                self.blocks@ == old(self).blocks@,
+                0 <= pi <= pins@.len(),
+            decreases pins@.len() - pi,
+        {
+            let (rw_ledger, set, src) = pins[pi];
+            let mut one: Vec<Page> = Vec::new();
+            one.push(src);
+            let _ = self.ledger_take(
+                rw_ledger,
+                arena::Input::PinPages {
+                    queue: arena::PUBLISH_PIN,
+                    block: set,
+                    pages: one,
+                },
+            );
+            pi = pi + 1;
+        }
         let mut bi: usize = 0;
         while bi < batches.len()
             invariant
@@ -3637,6 +4094,68 @@ impl BufferPool {
         self.evict_imported_past(region, bytes);
     }
 
+    /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
+    /// leased by closing session `client`, releasing their pages so the private ledger drains and
+    /// retires cleanly at `Close` instead of stranding unusable entries in `self.cache`.
+    pub(crate) fn evict_dual_mutable_for_client(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            super::regions_units_le(old(self).regions@, final(self).regions@),
+    {
+        let mut regions: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.ledgers.keys_spec().len() - i,
+        {
+            if self.ledgers.key_at(i).1 == LEDGER_MUTABLE
+                && self.ledgers.val_at(i).lessee().0 == client
+            {
+                let arenas = self.ledgers.val_at(i).arenas();
+                let mut a: usize = 0;
+                while a < arenas.len()
+                    invariant
+                        0 <= a <= arenas@.len(),
+                    decreases arenas@.len() - a,
+                {
+                    let idx = arenas[a].index();
+                    if idx <= 255 && !contains_u8(regions.as_slice(), idx as u8) {
+                        regions.push(idx as u8);
+                    }
+                    a = a + 1;
+                }
+            }
+            i = i + 1;
+        }
+        let mut r: usize = 0;
+        while r < regions.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                super::regions_units_le(old(self).regions@, self.regions@),
+                0 <= r <= regions@.len(),
+            decreases regions@.len() - r,
+        {
+            self.evict_past(regions[r], 0);
+            r = r + 1;
+        }
+    }
+
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
     /// It grows as far as its memory space's quota (plus its dual-arena peer's free quota)
     /// holds, capped by [`Self::active_peer_cap`] (`NoAllocPastPeerMapped`); an arena of a ledger
@@ -3687,7 +4206,7 @@ impl BufferPool {
         }
         let wanted = (bytes / part) as u32;
         let owner = self.arena_ledger(region);
-        let mut ledger = queue;
+        let mut ledger: LedgerId = (queue, 0);
         if let Some(lidx) = owner {
             let lessee = self.ledgers.val_at(lidx).lessee();
             if lessee.0 != queue.0 || lessee.1 != queue.1 {
@@ -3702,9 +4221,10 @@ impl BufferPool {
                 Some(cap) if cap < wanted => cap,
                 _ => wanted,
             };
-            // Dual-arena partners `[kv_rw, kv_ro]` share one physical segment pool of capacity
-            // `span.1 - span.0`: enforce `units(region) + units(peer) <= span.1 - span.0`.
-            if let Some(peer) = self.dual_peer(region) {
+            // Dual-arena partners `[kv_rw, kv_ro]` of the caller's session share one physical
+            // segment pool of capacity `span.1 - span.0`: enforce `units(region) + units(peer)
+            // <= span.1 - span.0`.
+            if let Some(peer) = self.dual_peer_for(queue.0, region) {
                 let r_idx = region as usize;
                 let p_idx = peer as usize;
                 if p_idx < self.regions.len() {
@@ -3728,7 +4248,7 @@ impl BufferPool {
                 let delta = eff_wanted - now;
                 grown = self.grow_region_from_quota(region, delta);
                 if grown < delta {
-                    if let Some(peer) = self.dual_peer(region) {
+                    if let Some(peer) = self.dual_peer_for(queue.0, region) {
                         let extra = self.grow_dual_from_peer(region, peer, delta - grown);
                         grown = grown + extra;
                     }
@@ -3955,7 +4475,8 @@ impl BufferPool {
             let ghost pre_blocks = blocks@;
             let ghost pre_listed = listed@;
             let paged = PageTable {
-            ledger: shape.ledger,
+            ledger: shape.ledger.0,
+            tag: shape.ledger.1,
             arena: shape.region,
             set,
             writer: client,
@@ -4276,7 +4797,8 @@ impl BufferPool {
         self.settle();
     }
 
-    /// `Instance`: a new allocator instance answers the queue pair from now on.
+    /// `Instance`: a new allocator instance answers the queue pair from now on, forwarded to
+    /// every ledger currently leased by `queue` (both shared and epoch-private dual-mutable).
     pub(crate) fn instance(&mut self, queue: QueueId) -> (res: Taken)
         requires
             old(self).inv(),
@@ -4289,18 +4811,51 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
-        let ledger = match self.lease_find(queue) {
-            Some(lidx) => *self.ledgers.key_at(lidx),
-            None => return Err(Cause::Group),
-        };
-        let effects = self.ledger_take(ledger, arena::Input::Instance);
-        self.apply(effects);
+        let mut leased: Vec<LedgerId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.ledgers.keys_spec().len() - i,
+        {
+            let lessee = self.ledgers.val_at(i).lessee();
+            if lessee.0 == queue.0 && lessee.1 == queue.1 {
+                leased.push(*self.ledgers.key_at(i));
+            }
+            i = i + 1;
+        }
+        if leased.len() == 0 {
+            return Err(Cause::Group);
+        }
+        let mut k: usize = 0;
+        while k < leased.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= k <= leased@.len(),
+            decreases leased@.len() - k,
+        {
+            let effects = self.ledger_take(leased[k], arena::Input::Instance);
+            self.apply(effects);
+            k = k + 1;
+        }
         Ok(Some(Completion::Done))
     }
 
-    /// Gives up the pages of paged block `block` to its ledger: its last reference is gone, and
-    /// every step that may read it ended (the pool waited for their stamps), so its bytes are
-    /// due at once; the input that gave them up returns them ([`Self::return_due`]).
+    /// Gives up the pages of paged block `block` to their owning ledgers: its last reference is
+    /// gone, and every step that may read it ended (the pool waited for their stamps), so its
+    /// bytes are due at once; the input that gave them up returns them ([`Self::return_due`]).
+    ///
+    /// For a page in an epoch-private mutable ledger (`kv_rw`) whose cross-ledger publish into
+    /// `kv_ro` is already in flight, releasing marks the flight in `L_ro` and defers releasing
+    /// `kv_rw` until `ExternalEnded` so the copy cannot read freed bytes; otherwise any unstarted
+    /// publish demand for that page in `L_ro` is cancelled and `kv_rw` releases immediately.
     pub(crate) fn release_pages(&mut self, paged: Option<PageTable>)
         requires
             old(self).inv(),
@@ -4322,7 +4877,8 @@ impl BufferPool {
             final(self).blocks@ == old(self).blocks@,
     {
         if let Some(paged) = paged {
-            let mut pages: Vec<Page> = Vec::new();
+            let fallback: LedgerId = (paged.ledger, paged.tag);
+            let set = paged.set;
             let mut i: usize = 0;
             while i < paged.pages.len()
                 invariant
@@ -4335,6 +4891,8 @@ impl BufferPool {
                     self.regions@ == old(self).regions@,
                     self.groups == old(self).groups,
                     self.copies == old(self).copies,
+                    self.sessions == old(self).sessions,
+                    self.imports == old(self).imports,
                     self.owners == old(self).owners,
                     self.cache == old(self).cache,
                     self.imported_sources == old(self).imported_sources,
@@ -4343,17 +4901,68 @@ impl BufferPool {
                 decreases paged.pages@.len() - i,
             {
                 if let Location::Page(p) = paged.pages[i] {
-                    pages.push(p);
                     let _ = self.places.remove(&(p.arena, p.offset));
+                    let owner_ledger: LedgerId = if p.arena <= 255 {
+                        match self.arena_ledger(p.arena as u8) {
+                            Some(lidx) => *self.ledgers.key_at(lidx),
+                            None => fallback,
+                        }
+                    } else {
+                        fallback
+                    };
+                    let ro_partner: Option<LedgerId> = if p.arena <= 255 {
+                        match self.immutable_region_for(p.arena as u8) {
+                            Some(ro) => match self.arena_ledger(ro) {
+                                Some(ro_lidx) => {
+                                    let rl = *self.ledgers.key_at(ro_lidx);
+                                    if rl.0.0 != owner_ledger.0.0
+                                        || rl.0.1 != owner_ledger.0.1
+                                        || rl.1 != owner_ledger.1
+                                    {
+                                        Some(rl)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => None,
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ro_ledger) = ro_partner {
+                        let in_flight = match self.ledger_find(ro_ledger) {
+                            Some(ro_lidx) => self.ledgers.val_at(ro_lidx).has_flight_from(p),
+                            None => false,
+                        };
+                        if in_flight {
+                            let mut one: Vec<Page> = Vec::new();
+                            one.push(p);
+                            let _ = self.ledger_take(
+                                ro_ledger,
+                                arena::Input::Release { block: set, pages: one, after: Vec::new() },
+                            );
+                        } else {
+                            self.cancel_external_publish_in(ro_ledger, p);
+                            let mut one: Vec<Page> = Vec::new();
+                            one.push(p);
+                            let _ = self.ledger_take(
+                                owner_ledger,
+                                arena::Input::Release { block: set, pages: one, after: Vec::new() },
+                            );
+                            self.maybe_unpin_publish(owner_ledger, ro_ledger, set, Vec::new());
+                        }
+                    } else {
+                        let mut one: Vec<Page> = Vec::new();
+                        one.push(p);
+                        let _ = self.ledger_take(
+                            owner_ledger,
+                            arena::Input::Release { block: set, pages: one, after: Vec::new() },
+                        );
+                    }
                 }
                 i = i + 1;
-            }
-            if pages.len() > 0 {
-                // A release makes no placement, move end or shortage.
-                let _ = self.ledger_take(
-                    paged.ledger,
-                    arena::Input::Release { block: paged.set, pages, after: Vec::new() },
-                );
             }
         }
     }
@@ -4380,7 +4989,7 @@ impl BufferPool {
                 && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
             ),
     {
-        let mut queues: Vec<QueueId> = Vec::new();
+        let mut queues: Vec<LedgerId> = Vec::new();
         let mut i: usize = 0;
         while i < self.ledgers.len()
             invariant
@@ -4453,7 +5062,7 @@ impl BufferPool {
         }
         // No session is open (a lost engine's import gave up its pages after every session
         // closed): each ledger reads one of its own words again, which raises none.
-        let mut words: Vec<(QueueId, arena::Stamp)> = Vec::new();
+        let mut words: Vec<(LedgerId, arena::Stamp)> = Vec::new();
         let mut i: usize = 0;
         while i < self.ledgers.len()
             invariant
@@ -4554,7 +5163,7 @@ impl BufferPool {
         // The closing session's queue pairs name no page set any more: every ledger hears it
         // first, and states the sets only they fixed movable again to its lessee's allocator.
         if let Some(c) = client {
-            let mut every: Vec<QueueId> = Vec::new();
+            let mut every: Vec<LedgerId> = Vec::new();
             let mut q: usize = 0;
             while q < self.ledgers.len()
                 invariant
@@ -4586,7 +5195,7 @@ impl BufferPool {
                 e = e + 1;
             }
         }
-        let mut queues: Vec<QueueId> = Vec::new();
+        let mut queues: Vec<LedgerId> = Vec::new();
         let mut q: usize = 0;
         while q < self.ledgers.len()
             invariant
@@ -4663,6 +5272,11 @@ impl Allocate {
         self.question.held()
     }
 
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    pub fn arena(&self) -> Option<u32> {
+        self.arena
+    }
+
     /// The question as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
         Completion::Upcall {
@@ -4670,6 +5284,7 @@ impl Allocate {
             migrate: false,
             demands: self.demands().iter().map(arena::Demand::stated).collect(),
             held: self.held().map(<[Page]>::to_vec),
+            arena: self.arena,
         }
     }
 
@@ -4701,6 +5316,11 @@ impl Migrate {
         self.question.unplaced()
     }
 
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    pub fn arena(&self) -> Option<u32> {
+        self.arena
+    }
+
     /// The question as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
         Completion::Upcall {
@@ -4708,6 +5328,7 @@ impl Migrate {
             migrate: true,
             demands: self.unplaced().iter().map(arena::Demand::stated).collect(),
             held: None,
+            arena: self.arena,
         }
     }
 
@@ -4835,17 +5456,20 @@ impl BufferPool {
     pub(crate) fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
         for (name, ledger) in self.ledgers.iter() {
+            let tag_arena = self.upcall_arena(*name, ledger.lessee(), ledger.first_arena());
             for output in ledger.outstanding() {
                 match output {
                     arena::Output::Allocate(question) => {
                         outstanding.push(Output::Allocate(Allocate {
                             ledger: *name,
+                            arena: tag_arena,
                             question,
                         }));
                     }
                     arena::Output::Migrate(question) => {
                         outstanding.push(Output::Migrate(Migrate {
                             ledger: *name,
+                            arena: tag_arena,
                             question,
                         }));
                     }

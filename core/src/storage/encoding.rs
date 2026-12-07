@@ -523,12 +523,20 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         }
         Completion::Resized { bytes } => seq![19u8] + spec_u64_to_le_bytes(bytes),
         Completion::Replicated { pages } => seq![20u8] + spec_encode_pages(pages@),
-        Completion::Upcall { question, migrate, demands, held } => {
-            seq![22u8]
-                + spec_u64_to_le_bytes(question)
-                + seq![if migrate { 1u8 } else { 0u8 }]
-                + spec_encode_demands(demands@)
-                + spec_encode_held(held)
+        Completion::Upcall { question, migrate, demands, held, arena } => {
+            match arena {
+                None => seq![22u8]
+                    + spec_u64_to_le_bytes(question)
+                    + seq![if migrate { 1u8 } else { 0u8 }]
+                    + spec_encode_demands(demands@)
+                    + spec_encode_held(held),
+                Some(a) => seq![32u8]
+                    + spec_u32_to_le_bytes(a)
+                    + spec_u64_to_le_bytes(question)
+                    + seq![if migrate { 1u8 } else { 0u8 }]
+                    + spec_encode_demands(demands@)
+                    + spec_encode_held(held),
+            }
         }
         Completion::Place { owner, through, blocks } => {
             seq![23u8]

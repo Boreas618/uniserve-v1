@@ -279,7 +279,9 @@ impl Fixture {
     fn arena(&mut self, queue: QueueId, region: u8, pages: u32) {
         let bytes = u64::from(pages + 1) * PAGE;
         let ledger = Arenas::new(queue, &vec![(u32::from(region), Medium::Device, bytes)]).unwrap();
-        self.pool.ledgers.insert(queue, ledger);
+        self.pool
+            .ledgers
+            .insert((queue, super::LEDGER_SHARED), ledger);
         let free = (1..=u64::from(pages)).map(|page| page * PAGE).collect();
         self.free_pages.insert(u32::from(region), free);
     }

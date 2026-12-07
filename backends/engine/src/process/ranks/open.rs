@@ -159,8 +159,10 @@ fn open_rank(
     } = rank;
     let Loaded::Text(rank) = loaded;
     let layout = Arc::clone(service::lock(&rank.cache).layout());
+    // In dual-arena mode, shared `kv_ro` carries the authoritative layout numbering across epochs.
     let units = match region {
-        Some(((units, _), _)) => units,
+        Some((_, Some((ro_units, _)))) => ro_units,
+        Some(((units, _), None)) => units,
         None => fewest_units(&layout, rank.unit),
     };
     if region.is_some() && units != rank.units {

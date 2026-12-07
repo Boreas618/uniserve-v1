@@ -88,6 +88,17 @@ pub type ClientId = u32;
 /// A queue pair: its session and its scheduler's index in the session.
 pub type QueueId = (ClientId, u16);
 
+/// Key of an arena ledger in [`BufferPool::ledgers`]: the queue pair that created it plus a tag
+/// distinguishing shared/default ledgers (`0`) from epoch-private dual-mutable ledgers (`1`).
+pub(crate) type LedgerId = (QueueId, u8);
+/// Shared or single-arena ledger tag (question/move IDs start at `0`).
+pub(crate) const LEDGER_SHARED: u8 = 0;
+/// Epoch-private dual-arena mutable (`kv_rw`) ledger tag (question/move IDs start at `1 << 48`).
+pub(crate) const LEDGER_MUTABLE: u8 = 1;
+/// First question/move ID issued by a [`LEDGER_MUTABLE`] ledger, keeping its IDs disjoint from
+/// the [`LEDGER_SHARED`] ledger leased by the same queue pair.
+pub(crate) const MUTABLE_LEDGER_FIRST_ID: u64 = 1u64 << 48;
+
 /// Arena index of a live [`Block`] inside [`BufferPool::blocks`].
 pub(crate) type BlockId = usize;
 
@@ -6200,8 +6211,8 @@ pub struct BufferPool {
 
     /// Handoff span lifecycle events produced by the machine for the backend to emit.
     pub(crate) spans: FifoQueue<SpanEvent>,
-    /// Per queue pair that owns arenas, the ledger of its arenas and its allocator's questions.
-    pub(crate) ledgers: DenseMap<QueueId, Arenas>,
+    /// Per ledger identity `(owner_queue, tag)`, the ledger of its arenas and allocator questions.
+    pub(crate) ledgers: DenseMap<LedgerId, Arenas>,
     /// The page sets asked of a ledger and not yet placed or short, by number.
     pub(crate) placing: DenseMap<u64, Placing>,
     /// The paged block that holds each place `(arena, offset)` placed for it.
@@ -6324,7 +6335,7 @@ impl BufferPool {
         &&& self.spans.wf()
         &&& self.responses_out.wf()
         &&& self.ledgers.wf()
-        &&& forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
+        &&& forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
         &&& self.placing.wf()
         &&& self.places.wf()
         &&& self.mapped.wf()
@@ -6770,11 +6781,11 @@ impl BufferPool {
 
     /// The ledger whose arenas hold a paged block's pages, by its name in the pool, and the
     /// page set the ledger knows the block by.
-    pub(crate) fn block_page_set(&self, id: BlockId) -> Option<(QueueId, usize)> {
+    pub(crate) fn block_page_set(&self, id: BlockId) -> Option<(LedgerId, usize)> {
         if id < self.blocks.len() {
             match &self.blocks[id] {
                 Some(b) => match &b.paged {
-                    Some(paged) => Some((paged.ledger, paged.set)),
+                    Some(paged) => Some(((paged.ledger, paged.tag), paged.set)),
                     None => None,
                 },
                 None => None,
@@ -9326,8 +9337,7 @@ impl BufferPool {
             Some(key) => key,
             None => return false,
         };
-        let region = self.block_region(id) as usize;
-        if region >= self.regions.len() || !self.regions[region].is_closed() {
+        if !self.block_in_closed_region(id) {
             return false;
         }
         let cidx = match self.cache_find(&key) {
@@ -14386,8 +14396,7 @@ impl BufferPool {
             Some(k) => k,
             None => return false,
         };
-        let region = self.block_region(id) as usize;
-        let region_closed = region < self.regions.len() && self.regions[region].is_closed();
+        let region_closed = self.block_in_closed_region(id);
         let src_closed = self.sessions_find(key.source_client).is_none();
         let dst_closed = self.sessions_find(key.client).is_none();
         if !src_closed && !dst_closed && !region_closed {
@@ -17244,11 +17253,12 @@ impl BufferPool {
     }
 
     /// Whether paged block `bid` holds any page still sitting in an epoch-private dual mutable
-    /// arena (`kv_rw`, where `immutable_region_for(r).is_some()`) written by a different session
-    /// (`paged.writer != client`). Each engine epoch maps its own private `MutableArena`, so
-    /// another session must never pin an unpublished `kv_rw` block; published blocks whose pages
-    /// lie in `ImmutableArena` (`kv_ro`) remain freely shareable across sessions.
-    fn block_in_foreign_dual_mutable(&self, client: ClientId, bid: BlockId) -> bool
+    /// arena (`kv_rw`, tagged [`LEDGER_MUTABLE`] or where `immutable_region_for(r).is_some()`)
+    /// written by a different session (`paged.writer != client`). Each engine epoch maps its own
+    /// private `MutableArena`, so another session must never pin or take an unpublished `kv_rw`
+    /// block even after the writer session has closed; published blocks whose pages lie in
+    /// `ImmutableArena` (`kv_ro`) remain freely shareable across sessions.
+    pub(crate) fn block_in_foreign_dual_mutable(&self, client: ClientId, bid: BlockId) -> bool
         requires
             self.inv(),
     {
@@ -17264,6 +17274,9 @@ impl BufferPool {
         };
         if paged.writer == client {
             return false;
+        }
+        if paged.tag == LEDGER_MUTABLE {
+            return true;
         }
         let mut i: usize = 0;
         while i < paged.pages.len()
@@ -20579,9 +20592,9 @@ impl BufferPool {
                         0 <= di <= entry.device@.len(),
                     decreases entry.device@.len() - di,
                 {
-                    let region = self.block_region(entry.device[di].0);
-                    if self.evicts_in(queue, region) {
-                        regions.push(region);
+                    let bid = entry.device[di].0;
+                    if self.evicts_block(queue, bid) {
+                        regions.push(self.block_region(bid));
                     }
                     di = di + 1;
                 }

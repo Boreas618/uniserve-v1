@@ -194,6 +194,7 @@ fn asked(pair: &mut ::storage::QueuePair) -> (u64, Option<Vec<::storage::runtime
         migrate: false,
         demands,
         held,
+        ..
     } = question
     else {
         panic!("the pool asked {question:?}");
@@ -516,6 +517,7 @@ fn a_session_survives_a_handover_with_a_request_deferred_across_it() {
         migrate: true,
         demands,
         held: None,
+        ..
     } = migrate
     else {
         panic!("the pool asked {migrate:?}");

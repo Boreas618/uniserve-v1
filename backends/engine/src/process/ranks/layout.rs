@@ -242,10 +242,22 @@ pub fn text_layout(
     let mut stated: Vec<Group> = Vec::new();
     for (scheduler, listed) in schedulers.iter().enumerate() {
         let name = units_region(scheduler, (cache, unit), config);
+        // Under `WriteProtection::Always` (when the arena holds an appended KV class), `kv_rw`
+        // (`MutableArena`) is physically epoch-private and unsegmented, so each engine names its
+        // own `kv_rw` region and space while sharing the layout-named `kv_ro` (`ImmutableArena`)
+        // across same-layout epochs.
+        let (rw_name, kv_ro_name) =
+            match super::memory::arena_write_protection(cache, kv.write_protection) {
+                proto::config::WriteProtection::Always => (
+                    format!("{name} rw {} {}", launch.epoch, session_engine(launch)),
+                    Some(format!("{name} ro")),
+                ),
+                proto::config::WriteProtection::Off => (name, None),
+            };
         let kv_region = region_index(&regions)?;
         regions.push(Region {
-            space: name.clone(),
-            name: name.clone(),
+            space: rw_name.clone(),
+            name: rw_name,
             tier: Medium::Device,
             unit_bytes: unit * tensor,
             part_bytes: unit,
@@ -258,9 +270,8 @@ pub fn text_layout(
             segments: Vec::new(),
             memory: String::new(),
         });
-        let kv_ro_region = match super::memory::arena_write_protection(cache, kv.write_protection) {
-            proto::config::WriteProtection::Always => {
-                let ro_name = format!("{name} ro");
+        let kv_ro_region = match kv_ro_name {
+            Some(ro_name) => {
                 let idx = region_index(&regions)?;
                 regions.push(Region {
                     space: ro_name.clone(),
@@ -276,7 +287,7 @@ pub fn text_layout(
                 });
                 Some(idx)
             }
-            proto::config::WriteProtection::Off => None,
+            None => None,
         };
 
         for id in listed {

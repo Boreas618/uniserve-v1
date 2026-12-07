@@ -230,8 +230,8 @@ impl Scheduler for AllocatorScheduler {
     }
 }
 
-/// The queue pair's allocator and the base objects it reads.
-pub(super) struct Allocator {
+/// One ledger's allocator instance and the base objects it reads.
+struct LedgerAllocator {
     registry: Registry,
     builtins: Module,
     module: Option<Module>,
@@ -253,9 +253,9 @@ pub(super) struct Allocator {
     indexed: BTreeMap<u32, u64>,
     /// The destinations of the moves the serving instance named that the pool has not started,
     /// by arena and offset, with their bytes. The instance holds each from the answer that names
-    /// it; the pool starts the moves it accepts (`Completion::Move`, [`Self::moving`]) as it takes
-    /// the answer, before it asks its next question, and refuses the rest without a word to the
-    /// queue pair. A destination still here when the next question comes is one the pool never
+    /// it; the pool starts the moves it accepts (`Completion::Move`, [`Allocator::moving`]) as it
+    /// takes the answer, before it asks its next question, and refuses the rest without a word to
+    /// the queue pair. A destination still here when the next question comes is one the pool never
     /// held, which the instance is told is free ([`Self::forget_unstarted`]).
     unstarted: BTreeMap<(u32, u64), u64>,
     /// The bytes of each page the last `allocate` placed nowhere: what a shortage that follows
@@ -266,13 +266,327 @@ pub(super) struct Allocator {
     /// Whether the last `room` answered a size short of room now that the allocator's own moves
     /// make ([`hlse::allocator::Fit`]): the next empty periodic `migrate` asks for them.
     compacting: bool,
-    /// The places of the queue pair's arenas the pool refuses to move (`Completion::Fixed`), by
+    /// The places of this ledger's arenas the pool refuses to move (`Completion::Fixed`), by
     /// arena and offset, with their bytes: from the `Fixed` that fixes one until the `Fixed` that
     /// releases it or the `Freed` that frees it. The serving instance has been told each.
     fixed: BTreeMap<(u32, u64), u64>,
 }
 
+/// The queue pair's allocator host, holding one [`LedgerAllocator`] per pool ledger (one shared
+/// instance in single-arena mode; separate shared `kv_ro` and epoch-private `kv_rw` instances in
+/// dual-arena mode so `held` snapshots, fixity, and unstarted moves never bleed across ledgers).
+pub(super) struct Allocator {
+    instances: Vec<LedgerAllocator>,
+    arena_to_instance: BTreeMap<u32, usize>,
+    last_unplaced: usize,
+}
+
 impl Allocator {
+    /// Single-ledger allocator over `arenas`.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Package`] when neither module registers an allocator, or one does not load.
+    #[cfg(test)]
+    pub(super) fn new(
+        modules: (Module, Option<Module>),
+        records: Records,
+        fuel: u64,
+        arenas: Vec<Arena>,
+        contexts: Vec<Option<usize>>,
+    ) -> Result<Self, Fault> {
+        Self::new_partitioned(modules, records, fuel, vec![arenas], contexts)
+    }
+
+    /// Multi-ledger allocator over `partitions`: each non-empty partition gets its own isolated
+    /// [`LedgerAllocator`] matching the buffer pool's ledger split.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Package`] when neither module registers an allocator, or one does not load.
+    pub(super) fn new_partitioned(
+        (builtins, module): (Module, Option<Module>),
+        records: Records,
+        fuel: u64,
+        partitions: Vec<Vec<Arena>>,
+        contexts: Vec<Option<usize>>,
+    ) -> Result<Self, Fault> {
+        let partitions = if partitions.is_empty() {
+            vec![Vec::new()]
+        } else {
+            partitions
+        };
+        let mut instances = Vec::with_capacity(partitions.len());
+        let mut arena_to_instance = BTreeMap::new();
+        for (idx, arenas) in partitions.into_iter().enumerate() {
+            for arena in &arenas {
+                arena_to_instance.insert(arena.index, idx);
+            }
+            instances.push(LedgerAllocator::new(
+                (builtins.clone(), module.clone()),
+                records.clone(),
+                fuel,
+                arenas,
+                contexts.clone(),
+            )?);
+        }
+        Ok(Self {
+            instances,
+            arena_to_instance,
+            last_unplaced: 0,
+        })
+    }
+
+    fn instance_of(&self, arena: u32) -> usize {
+        self.arena_to_instance.get(&arena).copied().unwrap_or(0)
+    }
+
+    fn target_for_upcall(
+        &self,
+        arena: Option<u32>,
+        demands: &[runtime::Demand],
+        held: &Option<Vec<runtime::Page>>,
+    ) -> usize {
+        if self.instances.len() == 1 {
+            return 0;
+        }
+        arena
+            .or_else(|| demands.first().map(|d| d.arena))
+            .or_else(|| {
+                held.as_ref()
+                    .and_then(|pages| pages.first().map(|p| p.arena))
+            })
+            .and_then(|a| self.arena_to_instance.get(&a).copied())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn resized(&mut self, arena: u32, bytes: u64) {
+        let idx = self.instance_of(arena);
+        self.instances[idx].resized(arena, bytes);
+    }
+
+    pub(super) fn reach(&self, arena: u32) -> (u64, u64) {
+        self.instances[self.instance_of(arena)].reach(arena)
+    }
+
+    pub(super) fn running_owner_reach(&self, arena: u32, owned: impl Fn(&OwnerId) -> bool) -> u64 {
+        self.instances[self.instance_of(arena)].running_owner_reach(arena, owned)
+    }
+
+    pub(super) fn bound(&mut self, arena: u32, bytes: Option<u64>) {
+        let idx = self.instance_of(arena);
+        self.instances[idx].bound(arena, bytes);
+    }
+
+    pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
+        self.instances[self.instance_of(arena)].usage(arena)
+    }
+
+    pub(super) fn bytes(&self, arena: u32) -> u64 {
+        self.instances[self.instance_of(arena)].bytes(arena)
+    }
+
+    pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
+        self.instances[self.instance_of(arena)].past(arena, end)
+    }
+
+    pub(super) fn past_unowned(
+        &self,
+        arena: u32,
+        end: u64,
+        owned: impl Fn(&OwnerId) -> bool,
+    ) -> usize {
+        self.instances[self.instance_of(arena)].past_unowned(arena, end, owned)
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_builtin(&self) -> bool {
+        self.instances.iter().all(LedgerAllocator::uses_builtin)
+    }
+
+    pub(super) fn tail_pages_past_bound(&self, arena: u32, bound: u64) -> BTreeMap<u64, u64> {
+        self.instances[self.instance_of(arena)].tail_pages_past_bound(arena, bound)
+    }
+
+    pub(super) fn migrates_nothing(&self, arena: Option<u32>) -> bool {
+        match arena {
+            Some(a) => self.instances[self.instance_of(a)].migrates_nothing(),
+            None => self.instances.iter().all(LedgerAllocator::migrates_nothing),
+        }
+    }
+
+    pub(super) fn answer(
+        &mut self,
+        (question, migrate): (u64, bool),
+        arena: Option<u32>,
+        demands: &[runtime::Demand],
+        held: Option<Vec<runtime::Page>>,
+        requests: impl Fn(OwnerId) -> Option<RequestId>,
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        let idx = self.target_for_upcall(arena, demands, &held);
+        let answers = self.instances[idx].answer((question, migrate), demands, held, requests)?;
+        if !migrate {
+            self.last_unplaced = idx;
+        }
+        Ok(answers)
+    }
+
+    pub(super) fn unplaced(&self) -> &[u64] {
+        self.instances[self.last_unplaced].unplaced()
+    }
+
+    pub(super) fn unplaced_places(&self) -> &BTreeMap<(u32, u64, u64), u64> {
+        self.instances[self.last_unplaced].unplaced_places()
+    }
+
+    pub(super) fn freed(
+        &mut self,
+        pages: &[runtime::Page],
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        if self.instances.len() == 1 {
+            return self.instances[0].freed(pages);
+        }
+        let mut grouped: Vec<Vec<runtime::Page>> = vec![Vec::new(); self.instances.len()];
+        for &page in pages {
+            grouped[self.instance_of(page.arena)].push(page);
+        }
+        let mut answers = Vec::new();
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            for req in self.instances[idx].freed(&group)? {
+                if !answers.contains(&req) {
+                    answers.push(req);
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    pub(super) fn fixed(
+        &mut self,
+        pages: &[runtime::Page],
+        fixed: bool,
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        if self.instances.len() == 1 {
+            return self.instances[0].fixed(pages, fixed);
+        }
+        let mut grouped: Vec<Vec<runtime::Page>> = vec![Vec::new(); self.instances.len()];
+        for &page in pages {
+            grouped[self.instance_of(page.arena)].push(page);
+        }
+        let mut answers = Vec::new();
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            for req in self.instances[idx].fixed(&group, fixed)? {
+                if !answers.contains(&req) {
+                    answers.push(req);
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    pub(super) fn room(
+        &mut self,
+        sizes: &[Room],
+    ) -> Result<(Option<Vec<Fit>>, Vec<runtime::Request>), Fault> {
+        if self.instances.len() == 1 {
+            return self.instances[0].room(sizes);
+        }
+        let mut grouped: Vec<Vec<(usize, Room)>> = vec![Vec::new(); self.instances.len()];
+        for (pos, &size) in sizes.iter().enumerate() {
+            grouped[self.instance_of(size.arena)].push((pos, size));
+        }
+        let mut out: Vec<Option<Fit>> = vec![None; sizes.len()];
+        let mut all_some = true;
+        let mut answers = Vec::new();
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let group_sizes: Vec<Room> = group.iter().map(|&(_, s)| s).collect();
+            let (fits, reqs) = self.instances[idx].room(&group_sizes)?;
+            for req in reqs {
+                if !answers.contains(&req) {
+                    answers.push(req);
+                }
+            }
+            match fits {
+                Some(fits) => {
+                    for ((pos, _), fit) in group.into_iter().zip(fits) {
+                        out[pos] = Some(fit);
+                    }
+                }
+                None => all_some = false,
+            }
+        }
+        let fits = all_some
+            .then(|| out.into_iter().collect::<Option<Vec<Fit>>>())
+            .flatten();
+        Ok((fits, answers))
+    }
+
+    pub(super) fn vacancy(&mut self, sizes: &[(u32, u64, u64)]) -> Option<Vec<Vacancy>> {
+        if sizes.is_empty() {
+            return None;
+        }
+        if self.instances.len() == 1 {
+            return self.instances[0].vacancy(sizes);
+        }
+        let mut grouped = vec![Vec::new(); self.instances.len()];
+        for (pos, &size) in sizes.iter().enumerate() {
+            grouped[self.instance_of(size.0)].push((pos, size));
+        }
+        let mut out: Vec<Option<Vacancy>> = vec![None; sizes.len()];
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let group_sizes: Vec<(u32, u64, u64)> = group.iter().map(|&(_, s)| s).collect();
+            let vacancies = self.instances[idx].vacancy(&group_sizes)?;
+            for ((pos, _), vac) in group.into_iter().zip(vacancies) {
+                out[pos] = Some(vac);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// A move's destination is held from the pool's `Move` on; its source until it is freed.
+    /// Cross-ledger publish moves (`kv_rw -> kv_ro`) carry the source owner from the source
+    /// ledger's host into the destination ledger's host.
+    pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
+        let runtime::Location::Page(dest) = to else {
+            return;
+        };
+        let src_idx = self.instance_of(page.arena);
+        let dst_idx = self.instance_of(dest.arena);
+        let src_place = (page.arena, page.offset);
+        let dst_place = (dest.arena, dest.offset);
+        let owner = lock(&self.instances[src_idx].host.0)
+            .owners
+            .get(&src_place)
+            .copied();
+        let dst = &mut self.instances[dst_idx];
+        dst.unstarted.remove(&dst_place);
+        let mut places = lock(&dst.host.0);
+        places.insert_held(dest.arena, dest.offset, page.bytes);
+        if let Some(owner) = owner {
+            places.owners.insert(dst_place, owner);
+        }
+    }
+
+    pub(super) fn set_fuel(&mut self, fuel: u64) {
+        for instance in &mut self.instances {
+            instance.set_fuel(fuel);
+        }
+    }
+}
+
+impl LedgerAllocator {
     /// The allocator of `module` over `builtins` (the built-in packages' `slab` when the module
     /// registers none), whose calls run within `fuel`, over `arenas`, the queue pair's arenas.
     /// Demands name contexts by class: `contexts` gives each class's context. Its demands'
@@ -864,25 +1178,8 @@ impl Allocator {
         }
     }
 
-    /// A move's destination is held from the pool's `Move` on; its source until it is freed.
-    /// Fixity for in-flight moves and retired pages is stated authoritatively by the pool through
-    /// `Completion::Fixed`.
-    pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
-        let runtime::Location::Page(dest) = to else {
-            return;
-        };
-        let src_place = (page.arena, page.offset);
-        let dst_place = (dest.arena, dest.offset);
-        self.unstarted.remove(&dst_place);
-        let mut places = lock(&self.host.0);
-        places.insert_held(dest.arena, dest.offset, page.bytes);
-        if let Some(owner) = places.owners.get(&src_place).copied() {
-            places.owners.insert(dst_place, owner);
-        }
-    }
-
     /// The fuel of each call from here on.
-    pub(super) fn set_fuel(&mut self, fuel: u64) {
+    fn set_fuel(&mut self, fuel: u64) {
         if self.fuel != fuel {
             self.fuel = fuel;
             self.registry.set_fuel(fuel);
@@ -1281,7 +1578,7 @@ mod tests {
             .collect();
 
         let answers = allocator
-            .answer((1, false), &[demand(PAGE)], Some(held), |_| None)
+            .answer((1, false), None, &[demand(PAGE)], Some(held), |_| None)
             .expect("the built-in allocator answers");
 
         let placed = offsets(answers);
@@ -1300,7 +1597,9 @@ mod tests {
 
         let mut allocator = built_in(4 * PAGE);
         let first = allocator
-            .answer((1, false), &[demand(PAGE)], Some(Vec::new()), |_| None)
+            .answer((1, false), None, &[demand(PAGE)], Some(Vec::new()), |_| {
+                None
+            })
             .expect("the built-in allocator answers");
         assert_eq!(offsets(first), [Some(0)]);
 
@@ -1308,7 +1607,7 @@ mod tests {
         // placed pages in the first three slabs; the last is free.
         let held = vec![page(0, PAGE), page(PAGE, PAGE), page(2 * PAGE, PAGE)];
         let taken_back = allocator
-            .answer((2, false), &[demand(PAGE)], Some(held), |_| None)
+            .answer((2, false), None, &[demand(PAGE)], Some(held), |_| None)
             .expect("the built-in allocator answers");
 
         assert_eq!(offsets(taken_back), [Some(3 * PAGE)]);
@@ -1364,7 +1663,7 @@ mod tests {
                 .concat();
             let held = (step == 0).then(Vec::new);
             let answers = allocator
-                .answer((step as u64 + 1, false), &demands, held, |_| None)
+                .answer((step as u64 + 1, false), None, &demands, held, |_| None)
                 .expect("the built-in allocator answers");
 
             let offsets = offsets(answers);
@@ -1408,9 +1707,13 @@ mod tests {
         // Two running requests of two blocks: a page of each size the requests hold.
         let mut allocator = built_in(START * SLAB);
         let first = allocator
-            .answer((1, false), &qwen36_request(1, 2), Some(Vec::new()), |_| {
-                None
-            })
+            .answer(
+                (1, false),
+                None,
+                &qwen36_request(1, 2),
+                Some(Vec::new()),
+                |_| None,
+            )
             .expect("the built-in allocator answers");
         assert!(offsets(first).iter().all(Option::is_some));
 
@@ -1424,7 +1727,7 @@ mod tests {
             // wants on its own, and the built-in allocator wants none.
             question += 1;
             let answers = allocator
-                .answer((question, true), &[], None, |_| None)
+                .answer((question, true), None, &[], None, |_| None)
                 .expect("the built-in allocator answers");
             assert!(
                 matches!(answers.as_slice(), [runtime::Request::Reply { moves, .. }] if moves.is_empty()),
@@ -1434,7 +1737,7 @@ mod tests {
             question += 1;
             let states = &qwen36_request(question, 0);
             let answers = allocator
-                .answer((question, false), states, None, |_| None)
+                .answer((question, false), None, states, None, |_| None)
                 .expect("the built-in allocator answers");
             let fell_back = answers
                 .iter()
@@ -1449,9 +1752,13 @@ mod tests {
         // A relaunched engine's allocator names the grown arena for the first time.
         let mut relaunched = built_in(FULL * SLAB);
         let answers = relaunched
-            .answer((1, false), &qwen36_request(1, 2), Some(Vec::new()), |_| {
-                None
-            })
+            .answer(
+                (1, false),
+                None,
+                &qwen36_request(1, 2),
+                Some(Vec::new()),
+                |_| None,
+            )
             .expect("the relaunched engine's allocator answers");
         assert!(offsets(answers).iter().all(Option::is_some));
     }
@@ -1534,9 +1841,13 @@ mod tests {
         // which indexes the arena: the later calls are given fuel for their demands alone.
         let mut allocator = built_in(SLABS * SLAB);
         let answers = allocator
-            .answer((1, false), &flash_next_request(1, 0, 1), Some(held), |_| {
-                None
-            })
+            .answer(
+                (1, false),
+                None,
+                &flash_next_request(1, 0, 1),
+                Some(held),
+                |_| None,
+            )
             .expect("the built-in allocator answers");
         assert!(offsets(answers).iter().all(Option::is_some));
 
@@ -1545,7 +1856,7 @@ mod tests {
             (3, flash_next_request(3, 45, 7)),
         ] {
             let answers = allocator
-                .answer((question, false), &demands, None, |_| None)
+                .answer((question, false), None, &demands, None, |_| None)
                 .expect("the built-in allocator answers");
 
             let offsets = offsets(answers);
@@ -1572,7 +1883,7 @@ mod tests {
         let mut allocator = built_in(4 * SLAB);
         let held: Vec<runtime::Page> = (0..4).map(|slab| page(slab * SLAB, MIB)).collect();
         let first = allocator
-            .answer((1, false), &[demand(SLAB)], Some(held), |_| None)
+            .answer((1, false), None, &[demand(SLAB)], Some(held), |_| None)
             .expect("the built-in allocator answers");
         assert_eq!(
             offsets(first),
@@ -1581,7 +1892,7 @@ mod tests {
         );
 
         let answers = allocator
-            .answer((2, true), &[demand(SLAB)], None, |_| None)
+            .answer((2, true), None, &[demand(SLAB)], None, |_| None)
             .expect("the built-in allocator answers");
         let moves = match answers.as_slice() {
             [runtime::Request::Reply { offsets, moves, .. }] if offsets.is_empty() => moves.clone(),
@@ -1602,7 +1913,7 @@ mod tests {
 
         let pages: Vec<runtime::Demand> = (0..4).map(|_| demand(MIB)).collect();
         let answers = allocator
-            .answer((3, false), &pages, None, |_| None)
+            .answer((3, false), None, &pages, None, |_| None)
             .expect("the built-in allocator answers");
 
         let placed = offsets(answers);
@@ -1623,7 +1934,7 @@ mod tests {
 
         let pages: Vec<runtime::Demand> = (0..4).map(|_| demand(MIB)).collect();
         let answers = allocator
-            .answer((3, false), &pages, None, |_| None)
+            .answer((3, false), None, &pages, None, |_| None)
             .expect("the built-in allocator answers");
 
         let placed = offsets(answers);
@@ -1659,7 +1970,13 @@ mod tests {
         let mut allocator = built_in(4 * SLAB);
         let held: Vec<runtime::Page> = (0..4).map(|slab| page(slab * SLAB, MIB)).collect();
         let first = allocator
-            .answer((1, false), &[demand(SLAB)], Some(held.clone()), |_| None)
+            .answer(
+                (1, false),
+                None,
+                &[demand(SLAB)],
+                Some(held.clone()),
+                |_| None,
+            )
             .expect("the built-in allocator answers");
         assert_eq!(offsets(first), [None]);
 
@@ -1680,14 +1997,14 @@ mod tests {
         assert!(told.is_empty(), "no new instance: {told:?}");
 
         let asked = allocator
-            .answer((2, true), &[demand(SLAB)], None, |_| None)
+            .answer((2, true), None, &[demand(SLAB)], None, |_| None)
             .expect("the built-in allocator answers");
         assert_eq!(moves(asked), [], "no fixed page moves");
 
         let mut stated = held.clone();
         stated.push(page(MIB, MIB));
         let asked = allocator
-            .answer((3, true), &[demand(SLAB)], Some(stated), |_| None)
+            .answer((3, true), None, &[demand(SLAB)], Some(stated), |_| None)
             .expect("the new instance answers");
         assert_eq!(moves(asked), [], "the new instance moves no fixed page");
 
@@ -1695,7 +2012,7 @@ mod tests {
             .fixed(&held[1..2], false)
             .expect("the allocator is told");
         let asked = allocator
-            .answer((4, true), &[demand(SLAB)], None, |_| None)
+            .answer((4, true), None, &[demand(SLAB)], None, |_| None)
             .expect("the built-in allocator answers");
         let moved: Vec<runtime::Page> = moves(asked).into_iter().map(|(page, _)| page).collect();
         assert_eq!(moved, held[1..2], "the released page moves");
@@ -1715,7 +2032,9 @@ mod tests {
 
         // The statement differs from what the host knew, so a new instance answers.
         let asked = allocator
-            .answer((2, true), &[demand(SLAB)], Some(held.clone()), |_| None)
+            .answer((2, true), None, &[demand(SLAB)], Some(held.clone()), |_| {
+                None
+            })
             .expect("the new instance answers");
         let moved: Vec<runtime::Page> = moves(asked).into_iter().map(|(page, _)| page).collect();
         assert_eq!(moved, held[1..2], "only the page placed again moves");
@@ -1733,7 +2052,7 @@ mod tests {
 
         // Empty migrate before any call skips Wasmtime (`called` remains false) and returns [].
         let answers = allocator
-            .answer((1, true), &[], None, |_| None)
+            .answer((1, true), None, &[], None, |_| None)
             .expect("empty migrate answers");
         assert_eq!(
             answers,
@@ -1743,20 +2062,20 @@ mod tests {
                 moves: Vec::new(),
             }]
         );
-        assert!(!allocator.called);
+        assert!(!allocator.instances[0].called);
 
         // Place a page via Wasmtime (`called` becomes true), then receive a new `held` snapshot
         // on an empty migrate (e.g. shared arena lease handover): the instance resets and the
         // next allocation avoids the newly stated page.
         let first = allocator
-            .answer((2, false), &[demand(64 * 1024)], None, |_| None)
+            .answer((2, false), None, &[demand(64 * 1024)], None, |_| None)
             .expect("first allocation");
         assert_eq!(offsets(first), vec![Some(0)]);
-        assert!(allocator.called);
+        assert!(allocator.instances[0].called);
 
         let stated = vec![page(0, 64 * 1024), page(64 * 1024, 64 * 1024)];
         let answers = allocator
-            .answer((3, true), &[], Some(stated), |_| None)
+            .answer((3, true), None, &[], Some(stated), |_| None)
             .expect("empty migrate with held snapshot");
         assert_eq!(
             answers,
@@ -1766,10 +2085,10 @@ mod tests {
                 moves: Vec::new(),
             }]
         );
-        assert!(!allocator.called);
+        assert!(!allocator.instances[0].called);
 
         let next = allocator
-            .answer((4, false), &[demand(64 * 1024)], None, |_| None)
+            .answer((4, false), None, &[demand(64 * 1024)], None, |_| None)
             .expect("allocation after lease handover");
         assert_eq!(offsets(next), vec![Some(128 * 1024)]);
     }
@@ -1863,7 +2182,7 @@ mod tests {
 
         let mut built_in = built_in(4 * PAGE);
         let placed = built_in
-            .answer((1, false), &[demand(PAGE)], None, |_| None)
+            .answer((1, false), None, &[demand(PAGE)], None, |_| None)
             .expect("the built-in allocator answers");
         assert_eq!(offsets(placed), [Some(0)]);
         let vacancy = built_in
@@ -1975,7 +2294,7 @@ mod tests {
         };
 
         let answers = allocator
-            .answer((1, false), &[wide_demand], Some(held), |_| None)
+            .answer((1, false), None, &[wide_demand], Some(held), |_| None)
             .expect("the built-in allocator answers");
         assert_eq!(offsets(answers), vec![Some(2 * SLOT)]);
 
@@ -2009,8 +2328,89 @@ mod tests {
         );
 
         let fourth = allocator
-            .answer((2, false), &[wide_demand], None, |_| None)
+            .answer((2, false), None, &[wide_demand], None, |_| None)
             .expect("the built-in allocator places the fourth slot");
         assert_eq!(offsets(fourth), vec![Some(3 * SLOT)]);
+    }
+
+    /// Dual-arena `Allocator::new_partitioned` isolates shared (`ro`) and mutable (`rw`) ledger
+    /// instances: a `held` snapshot arriving on `ro` resets only the `ro` instance without wiping
+    /// `rw`'s live allocations, and cross-ledger `moving` carries owner attribution from `rw` into
+    /// `ro`.
+    #[test]
+    fn partitioned_allocator_isolates_ledgers_and_tracks_cross_ledger_publish_owners() {
+        const PAGE: u64 = 2 * MIB;
+        const RO: u32 = 1;
+        const RW: u32 = 2;
+
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let ro_arena = Arena {
+            index: RO,
+            medium: Medium::Device,
+            bytes: 4 * PAGE,
+            pages: vec![(PAGE, PAGE)],
+        };
+        let rw_arena = Arena {
+            index: RW,
+            medium: Medium::Device,
+            bytes: 4 * PAGE,
+            pages: vec![(PAGE, PAGE)],
+        };
+        let mut allocator = Allocator::new_partitioned(
+            (builtins.clone(), None),
+            Records::default(),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+            vec![vec![ro_arena], vec![rw_arena]],
+            Vec::new(),
+        )
+        .expect("partitioned allocator instantiates");
+
+        let mut rw_demand = demand(PAGE);
+        rw_demand.arena = RW;
+        rw_demand.owner = OwnerId(42);
+        let placed = allocator
+            .answer((1, false), Some(RW), &[rw_demand], Some(Vec::new()), |_| {
+                None
+            })
+            .expect("rw allocation answers");
+        assert_eq!(offsets(placed), vec![Some(0)]);
+        assert_eq!(allocator.usage(RW), (PAGE, 4 * PAGE));
+        assert_eq!(allocator.usage(RO), (0, 4 * PAGE));
+
+        // Receiving a `held` snapshot on `RO` (shared lease handover) must NOT wipe `RW` held state.
+        let ro_held = vec![runtime::Page {
+            arena: RO,
+            offset: 0,
+            bytes: PAGE,
+        }];
+        let _ = allocator
+            .answer((2, true), Some(RO), &[], Some(ro_held), |_| None)
+            .expect("ro migrate answers");
+        assert_eq!(allocator.usage(RW), (PAGE, 4 * PAGE));
+        assert_eq!(allocator.usage(RO), (PAGE, 4 * PAGE));
+
+        // Cross-ledger publish move from `RW@0` to `RO@PAGE` preserves `OwnerId(42)` in `RO`.
+        let src = runtime::Page {
+            arena: RW,
+            offset: 0,
+            bytes: PAGE,
+        };
+        let dst = runtime::Page {
+            arena: RO,
+            offset: PAGE,
+            bytes: PAGE,
+        };
+        allocator.moving(&src, &runtime::Location::Page(dst));
+        assert_eq!(allocator.usage(RO), (2 * PAGE, 4 * PAGE));
+        assert_eq!(
+            allocator.running_owner_reach(RO, |owner| *owner == OwnerId(42)),
+            2 * PAGE
+        );
+
+        // Next `RW` allocation must not collide with `RW@0`.
+        let second_rw = allocator
+            .answer((3, false), Some(RW), &[rw_demand], None, |_| None)
+            .expect("second rw allocation answers");
+        assert_eq!(offsets(second_rw), vec![Some(PAGE)]);
     }
 }

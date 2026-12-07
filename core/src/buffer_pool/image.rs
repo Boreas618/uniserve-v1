@@ -35,7 +35,7 @@ use super::util::{Queue, push_u64};
 use super::util::{range_end_spec, ranges_wf};
 use super::{
     Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, ImportSourceKey,
-    ImportSourceTuple, Memories, Owner, QueueId, Validity,
+    ImportSourceTuple, LedgerId, Memories, Owner, QueueId, Validity,
 };
 
 /// The snapshot formats this build reads, of which it writes the newest.
@@ -119,7 +119,7 @@ pub ghost struct RegionState {
 pub ghost struct BlockState {
     pub(crate) class: Option<u8>,
     pub(crate) runs: Seq<Run>,
-    pub(crate) paged: Option<(QueueId, u8, usize, Seq<Location>)>,
+    pub(crate) paged: Option<(LedgerId, u8, usize, Seq<Location>)>,
     pub(crate) encoding: ([u8; 32], [u8; 32]),
     pub(crate) valid: Validity,
     pub(crate) committed: bool,
@@ -161,7 +161,7 @@ pub ghost struct PoolState {
     pub(crate) traces: Map<(QueueId, RequestId), u64>,
     pub(crate) spans: Seq<SpanEvent>,
     pub(crate) responses_out: Seq<Output>,
-    pub(crate) ledgers: Map<QueueId, LedgerState>,
+    pub(crate) ledgers: Map<LedgerId, LedgerState>,
     pub(crate) placing: Map<u64, Placing>,
     pub(crate) places: Map<(u32, u64), u64>,
     pub(crate) next_set: usize,
@@ -215,9 +215,9 @@ impl Region {
 
 pub(crate) open spec fn paged_state(
     p: Option<PageTable>,
-) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+) -> Option<(LedgerId, u8, usize, Seq<Location>)> {
     match p {
-        Some(q) => Some((q.ledger, q.arena, q.set, q.pages@)),
+        Some(q) => Some(((q.ledger, q.tag), q.arena, q.set, q.pages@)),
         None => None,
     }
 }
@@ -256,14 +256,14 @@ pub(crate) open spec fn regions_state(regions: Seq<Region>) -> Seq<RegionState> 
     regions.map_values(|r: Region| r.state())
 }
 
-pub(crate) open spec fn ledgers_state(m: Map<QueueId, Arenas>) -> Map<QueueId, LedgerState> {
+pub(crate) open spec fn ledgers_state(m: Map<LedgerId, Arenas>) -> Map<LedgerId, LedgerState> {
     m.map_values(|a: Arenas| ledger_state(a.view()))
 }
 
 pub(crate) open spec fn snapshot_ledgers_pairs(
     ledgers: Seq<LedgerSnapshot>,
-) -> Seq<(QueueId, LedgerState)> {
-    ledgers.map_values(|l: LedgerSnapshot| (l.owner, l.state()))
+) -> Seq<(LedgerId, LedgerState)> {
+    ledgers.map_values(|l: LedgerSnapshot| ((l.owner, l.tag), l.state()))
 }
 
 impl Snapshot {
@@ -909,25 +909,25 @@ fn check_places(places: &Vec<((u32, u64), u64)>, num_blocks: usize) -> Result<()
 /// Restores all arena ledgers from `ledgers`.
 fn ledgers_from_snapshot(
     ledgers: &Vec<LedgerSnapshot>,
-) -> (res: Result<DenseMap<QueueId, Arenas>, String>)
+) -> (res: Result<DenseMap<LedgerId, Arenas>, String>)
     ensures
         match res {
             Ok(map) => {
                 &&& map.wf()
-                &&& forall|q: QueueId|
+                &&& forall|q: LedgerId|
                     #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf()
                 &&& ledgers_state(map.map_view()) == pairs_map(snapshot_ledgers_pairs(ledgers@))
             }
             Err(_) => true,
         },
 {
-    let mut map: DenseMap<QueueId, Arenas> = DenseMap::new();
+    let mut map: DenseMap<LedgerId, Arenas> = DenseMap::new();
     let mut i: usize = 0;
     while i < ledgers.len()
         invariant
             0 <= i <= ledgers@.len(),
             map.wf(),
-            forall|q: QueueId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf(),
+            forall|q: LedgerId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf(),
             ledgers_state(map.map_view())
                 =~= pairs_map(snapshot_ledgers_pairs(ledgers@).subrange(0, i as int)),
         decreases ledgers@.len() - i,
@@ -936,7 +936,7 @@ fn ledgers_from_snapshot(
             Some(ledger) => ledger,
             None => return Err("an arena ledger of the snapshot is not well formed".to_owned()),
         };
-        let key = ledgers[i].owner;
+        let key = (ledgers[i].owner, ledgers[i].tag);
         let ghost before = map.map_view();
         let ghost value = ledger;
         let _ = map.insert(key, ledger);
@@ -1792,6 +1792,7 @@ impl BufferPool {
                 runs: block.runs.clone(),
                 paged: block.paged.as_ref().map(|pt| PageTable {
                     ledger: pt.ledger,
+                    tag: pt.tag,
                     arena: pt.arena,
                     set: pt.set,
                     writer: pt.writer,
@@ -2003,12 +2004,12 @@ impl BufferPool {
             return Err("outputs for the backend wait to be taken".to_owned());
         }
         let mut ledgers = Vec::with_capacity(self.ledgers.len());
-        for (_, ledger) in self.ledgers.iter() {
-            ledgers.push(
-                ledger
-                    .stated()
-                    .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?,
-            );
+        for (name, ledger) in self.ledgers.iter() {
+            let mut snap = ledger
+                .stated()
+                .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?;
+            snap.tag = name.1;
+            ledgers.push(snap);
         }
 
         let mut placing = Vec::with_capacity(self.placing.len());

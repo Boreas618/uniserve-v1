@@ -1741,24 +1741,27 @@ impl Scheduler {
                 migrate,
                 demands,
                 held,
+                arena,
             } => {
                 let read = service::span::now();
                 // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
-                let answers = if migrate && demands.is_empty() && self.allocator.migrates_nothing()
+                let answers = if migrate
+                    && demands.is_empty()
+                    && self.allocator.migrates_nothing(arena)
                 {
                     self.allocator
-                        .answer((question, true), &demands, held, |_| None)
+                        .answer((question, true), arena, &demands, held, |_| None)
                 } else {
                     let inputs = self.inputs();
                     self.schedule.serve(inputs);
                     if demands.is_empty() {
                         self.allocator
-                            .answer((question, migrate), &demands, held, |_| None)
+                            .answer((question, migrate), arena, &demands, held, |_| None)
                     } else {
                         let owners = &self.owners_index();
                         self.allocator
-                            .answer((question, migrate), &demands, held, |owner| {
+                            .answer((question, migrate), arena, &demands, held, |owner| {
                                 owners.get(&owner).copied()
                             })
                     }
