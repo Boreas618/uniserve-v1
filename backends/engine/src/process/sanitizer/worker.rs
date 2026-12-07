@@ -68,8 +68,8 @@ use super::poison::{
 use super::progress::{Progress, Watch};
 use super::published::{Identity, Publisher};
 use super::replay::{
-    CalibratedPlan, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs, batch_digest,
-    candidate_buckets, select_fitting_batch,
+    CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
+    batch_digest, candidate_buckets, is_verbatim_row_prefix, select_fitting_batch,
 };
 use super::{
     Role, SanitizerFrame, SanitizerRequest, SanitizerSpec, Succession, VerifyOutcome, read_frame,
@@ -1029,6 +1029,8 @@ pub(super) struct Session {
     memory_limit: u64,
     ranks: Vec<GoldenRank>,
     plan: CalibratedPlan,
+    shape: ReplayShape,
+    page: u32,
     calibration: CalibrationBaseline,
     calibrated: bool,
     staged: Option<Staged>,
@@ -1652,6 +1654,8 @@ impl Session {
             memory_limit,
             ranks,
             plan,
+            shape,
+            page,
             calibration: CalibrationBaseline::default(),
             calibrated: false,
             staged: None,
@@ -2529,14 +2533,48 @@ impl Session {
         let read_began = Instant::now();
         let computes_logits = self.ranks.iter().any(|rank| rank.golden_outputs.is_some());
         let mut published = None;
+        let mut narrowed_note: Option<String> = None;
         let local_ref = if !computes_logits {
             LocalReference::NoLogits
         } else {
             match self.publisher.read(predecessor) {
-                Ok(Some(read_pub)) => {
-                    match self.identity.uncompared(&read_pub.identity, predecessor) {
-                        Some(reason) => LocalReference::Incompatible(reason),
-                        None => {
+                Ok(Some(mut read_pub)) => {
+                    let compat = match self.identity.uncompared(&read_pub.identity, predecessor) {
+                        None => Ok(()),
+                        Some(reason) => {
+                            // When checkpoint and weight format match, and a tighter successor
+                            // layout (e.g. `TP4 -> TP2` or `TP4 -> TP8` under `memory_limit = 2GiB`)
+                            // narrowed only the row count to a verbatim prefix `0..k` of the
+                            // predecessor's batch, project the predecessor's scored logits and
+                            // teacher-forcing outputs onto those exact `k` rows instead of
+                            // skipping cross-epoch `NumericGate` verification.
+                            if self.identity.checkpoint == read_pub.identity.checkpoint
+                                && self.identity.format == read_pub.identity.format
+                                && is_verbatim_row_prefix(&self.plan.batch, &read_pub.batch)
+                                && let Some(projected) = project_published_row_prefix(
+                                    &read_pub.batch,
+                                    &read_pub.outputs,
+                                    &self.plan.full,
+                                    &self.shape,
+                                    self.page,
+                                )
+                            {
+                                narrowed_note = Some(format!(
+                                    "narrowed replay batch from {} to {} verbatim rows within \
+                                     sanitizer_config.memory_limit",
+                                    read_pub.batch.rows.len(),
+                                    self.plan.batch.rows.len()
+                                ));
+                                read_pub.outputs = projected;
+                                Ok(())
+                            } else {
+                                Err(reason)
+                            }
+                        }
+                    };
+                    match compat {
+                        Err(reason) => LocalReference::Incompatible(reason),
+                        Ok(()) => {
                             let skeleton = SuiteOutputs {
                                 steps: read_pub
                                     .outputs
@@ -2677,9 +2715,15 @@ impl Session {
                 tally
             }
         };
-        let reordered = published
+        let layout_note = published
             .as_ref()
             .and_then(|published| self.identity.reordered(&published.identity, predecessor));
+        let reordered = match (layout_note, narrowed_note) {
+            (Some(layout), Some(narrowed)) => Some(format!("{layout}; {narrowed}")),
+            (Some(layout), None) => Some(layout),
+            (None, Some(narrowed)) => Some(narrowed),
+            (None, None) => None,
+        };
         let local_pred_cal = pred_calibration.unwrap_or_default();
 
         let (merged_tally, reordered, pred_cal) =
@@ -3234,6 +3278,162 @@ pub(super) fn project_forced_for_half(
         }
     }
     SuiteOutputs { steps }
+}
+
+/// Per-row predecessor output slice extracted from one scored step for [`project_published_row_prefix`]:
+/// `(per_position_(chosen, logits), futures, optional_accepted_length)`.
+type RowStepProjection<'a> = (Vec<(u32, &'a [f32])>, Vec<u32>, Option<u32>);
+
+/// Projects a predecessor epoch's published `GoldenRef` [`SuiteOutputs`] onto `target_plan` when
+/// `target_plan` was built from a strict verbatim row-prefix subset `0..k` of `pred_batch`
+/// (preserving every token, seed, and `D = 4` follow-up of those `k` rows verbatim).
+///
+/// Returns `None` if `pred_batch`'s rebuilt plan does not structurally match `pred_outputs` step
+/// for step or if any scored row/step required by `target_plan` is missing from `pred_outputs`, so
+/// callers cleanly fall back to `Uncompared` rather than comparing misaligned rows.
+pub(super) fn project_published_row_prefix(
+    pred_batch: &ReplayBatch,
+    pred_outputs: &SuiteOutputs,
+    target_plan: &ReplayPlan,
+    shape: &ReplayShape,
+    page: u32,
+) -> Option<SuiteOutputs> {
+    let indices: Vec<usize> = (0..pred_batch.rows.len()).collect();
+    let pred_plan =
+        ReplayPlan::build_subset(&pred_batch.rows, &indices, shape, page, false).ok()?;
+    if pred_plan.steps.len() != pred_outputs.steps.len() {
+        return None;
+    }
+
+    let mut vocab: Option<usize> = None;
+    let mut prefill_rows: BTreeMap<usize, RowStepProjection<'_>> = BTreeMap::new();
+    let mut decode_steps: Vec<BTreeMap<usize, RowStepProjection<'_>>> = Vec::new();
+
+    for (step, out) in pred_plan.steps.iter().zip(&pred_outputs.steps) {
+        if step.scored != out.scored {
+            return None;
+        }
+        if !step.scored {
+            continue;
+        }
+        if out.rows == 0
+            || out.rows != step.logical_rows.len()
+            || out.chosen.len() != out.rows
+            || !out.logits.len().is_multiple_of(out.rows)
+        {
+            return None;
+        }
+        let step_vocab = out.logits.len() / out.rows;
+        if let Some(expected) = vocab {
+            if step_vocab != expected {
+                return None;
+            }
+        } else {
+            vocab = Some(step_vocab);
+        }
+
+        let is_decode = pred_plan.buckets[step.bucket].is_decode();
+        let mut per_row: BTreeMap<usize, RowStepProjection<'_>> = BTreeMap::new();
+        for (idx, &full_row) in step.logical_rows.iter().enumerate() {
+            let tok = out.chosen[idx];
+            let slice = &out.logits[idx * step_vocab..(idx + 1) * step_vocab];
+            per_row.entry(full_row).or_default().0.push((tok, slice));
+        }
+        for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
+            let full_row = *pred_plan
+                .slot_to_full_row
+                .get((slot as usize).checked_sub(1)?)?;
+            let entry = per_row.entry(full_row).or_default();
+            if let Some(fut) = out.futures.get(slot_pos) {
+                entry.1 = fut.clone();
+            }
+            if let Some(&len) = out.lengths.get(slot_pos) {
+                entry.2 = Some(len);
+            }
+        }
+
+        if is_decode {
+            decode_steps.push(per_row);
+        } else {
+            for (full_row, proj) in per_row {
+                prefill_rows.insert(full_row, proj);
+            }
+        }
+    }
+
+    let vocab = vocab?;
+    let mut steps = Vec::with_capacity(target_plan.steps.len());
+    let mut decode_ordinal = 0_usize;
+    let mut scored_count = 0_usize;
+
+    for step in &target_plan.steps {
+        if !step.scored {
+            steps.push(StepOutputs::default());
+            continue;
+        }
+        scored_count += 1;
+        let is_decode = target_plan.buckets[step.bucket].is_decode();
+        let source = if is_decode {
+            let map = decode_steps.get(decode_ordinal)?;
+            decode_ordinal += 1;
+            map
+        } else {
+            &prefill_rows
+        };
+
+        let mut chosen = Vec::with_capacity(step.logical_rows.len());
+        let mut logits = Vec::with_capacity(step.logical_rows.len().checked_mul(vocab)?);
+        let mut cursors: BTreeMap<usize, usize> = BTreeMap::new();
+        for &full_row in &step.logical_rows {
+            let (positions, _, _) = source.get(&full_row)?;
+            let cursor = cursors.entry(full_row).or_default();
+            let &(tok, slice) = positions.get(*cursor)?;
+            *cursor += 1;
+            chosen.push(tok);
+            logits.extend_from_slice(slice);
+        }
+
+        let mut futures = Vec::with_capacity(step.columns.slots.len());
+        let mut lengths = Vec::with_capacity(step.columns.slots.len());
+        let mut any_futures = false;
+        let mut any_lengths = false;
+        for &slot in &step.columns.slots {
+            let full_row = *target_plan
+                .slot_to_full_row
+                .get((slot as usize).checked_sub(1)?)?;
+            let (_, fut, len) = source.get(&full_row)?;
+            if !fut.is_empty() {
+                any_futures = true;
+            }
+            futures.push(fut.clone());
+            if let Some(len) = len {
+                any_lengths = true;
+                lengths.push(*len);
+            }
+        }
+        if !any_futures {
+            futures.clear();
+        }
+        if !any_lengths {
+            lengths.clear();
+        } else if lengths.len() != step.columns.slots.len() {
+            return None;
+        }
+
+        steps.push(StepOutputs {
+            rows: chosen.len(),
+            chosen,
+            logits,
+            futures,
+            lengths,
+            scored: true,
+        });
+    }
+
+    if scored_count == 0 || decode_ordinal != decode_steps.len() {
+        return None;
+    }
+    Some(SuiteOutputs { steps })
 }
 
 /// Settles driver-attributed NVML bytes for `device` into `StorageTag::Sanitizer` when an

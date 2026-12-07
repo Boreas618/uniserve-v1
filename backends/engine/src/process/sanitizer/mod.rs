@@ -882,6 +882,7 @@ impl Sanitizer {
         }
         self.acquire_run(RunKind::Publish, 0)?;
         let pacing = service::lock(&self.pacer).pacing(settings.replay_tokens);
+        let batches = replay::cap_fresh_batches(batches, self.fresh_row_cap());
         let spec = self.build_spec(&settings, batches, pacing);
         let forward_timeout = settings.timeout.max(MIN_FORWARD_TIMEOUT);
         let setup_timeout = compile_timeout.max(forward_timeout);
@@ -977,22 +978,25 @@ impl Sanitizer {
                 *service::lock(&self.last_batches) = batches;
             }
             vec![pinned]
-        } else if !batches.is_empty() {
-            *service::lock(&self.last_batches) = batches.clone();
-            batches
         } else {
-            let cached = service::lock(&self.last_batches).clone();
-            if !cached.is_empty() {
-                cached
+            let fresh = if !batches.is_empty() {
+                *service::lock(&self.last_batches) = batches.clone();
+                batches
             } else {
-                match self.replay.snapshot_or_wait(&filter, settings.timeout) {
-                    Ok(batches) => batches,
-                    Err(error) => {
-                        self.complete_run(false, false, false);
-                        return Err(error);
+                let cached = service::lock(&self.last_batches).clone();
+                if !cached.is_empty() {
+                    cached
+                } else {
+                    match self.replay.snapshot_or_wait(&filter, settings.timeout) {
+                        Ok(batches) => batches,
+                        Err(error) => {
+                            self.complete_run(false, false, false);
+                            return Err(error);
+                        }
                     }
                 }
-            }
+            };
+            replay::cap_fresh_batches(fresh, self.fresh_row_cap())
         };
         if batches.is_empty() {
             self.complete_run(false, false, false);
@@ -1132,7 +1136,9 @@ impl Sanitizer {
         // already-captured real batches in `ReplaySource` (never synthesizing tokens).
         let batches = match published::Publisher::new(self.storage.clone(), 0).read(predecessor) {
             Ok(Some(published)) => vec![published.batch],
-            Ok(None) | Err(_) => self.replay.snapshot(&filter),
+            Ok(None) | Err(_) => {
+                replay::cap_fresh_batches(self.replay.snapshot(&filter), self.fresh_row_cap())
+            }
         };
         if batches.is_empty() {
             self.complete_run(true, false, early);
@@ -1193,6 +1199,14 @@ impl Sanitizer {
         );
         self.complete_run(passed, result.is_ok(), early);
         result
+    }
+
+    /// Per-row real prefix cap for freshly selected `ReplayBuffer` batches, bounded by the model's
+    /// configured context limit so tiny unit-test shapes remain valid.
+    fn fresh_row_cap(&self) -> usize {
+        replay::PORTABLE_GOLDEN_ROW_TOKENS
+            .min(self.launch.engine_config.model.max_model_len as usize)
+            .max(1)
     }
 
     /// Spawns the on-demand sanitizer child process (and multi-host members), waits for `Loaded`
