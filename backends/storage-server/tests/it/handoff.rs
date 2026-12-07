@@ -477,18 +477,40 @@ pub(crate) mod device {
         across_servers(true, Transport::Mooncake);
     }
 
-    /// The environment variable that names the second host of the cases across two hosts: an
-    /// ssh destination (a name or an address) that mounts this repository at the same path and
-    /// has the GPUs, RDMA ports, NIXL and Mooncake packages of this host. Each host's server
-    /// states the address the other reaches it at, whatever the two hosts' names
-    /// ([`toward_peer`], the lending half's ssh connection).
+    /// The environment variable that names the second host of the cases across two hosts: any
+    /// ssh destination (an alias from `~/.ssh/config`, a host name, or an address) that mounts
+    /// this repository at the same path and has the GPUs, RDMA ports, and transport package the
+    /// case names. Each host's server states the address the other reaches it at, whatever the
+    /// two hosts' names ([`toward_peer`], the lending half's ssh connection).
     const PEER_HOST: &str = "HLSE_PEER_HOST";
+
+    /// The environment variable [`lending_host`] sets on the second host so
+    /// [`the_lending_half_of_a_handoff_across_hosts`] calibrates only the transport the running
+    /// case exercises (allowing NIXL-only hosts to pass NIXL cases without Mooncake installed).
+    const PEER_TRANSPORT: &str = "HLSE_HANDOFF_TRANSPORT";
+
+    fn transport_name(transport: Transport) -> &'static str {
+        match transport {
+            Transport::Nixl => "nixl",
+            Transport::Mooncake => "mooncake",
+        }
+    }
+
+    fn peer_transports() -> Vec<Transport> {
+        match std::env::var(PEER_TRANSPORT) {
+            Ok(name) if name == "nixl" => vec![Transport::Nixl],
+            Ok(name) if name == "mooncake" => vec![Transport::Mooncake],
+            Ok(other) => panic!("unknown {PEER_TRANSPORT} value {other:?}"),
+            Err(std::env::VarError::NotPresent) => vec![Transport::Nixl, Transport::Mooncake],
+            Err(error) => panic!("reading {PEER_TRANSPORT}: {error}"),
+        }
+    }
 
     /// The second host's half of the handoff cases across two hosts ([`across_hosts`]), which
     /// they run there as this case of this test executable: a server other hosts reach, whose
-    /// prefill rank on the first GPU lends two pages, calibrated for both transports. It states
-    /// the lend on its standard output, `lent ENDPOINT SESSION OWNER`, and holds it until its
-    /// standard input ends.
+    /// prefill rank on the first GPU lends two pages, calibrated for the transport stated in
+    /// [`PEER_TRANSPORT`] (or both transports when unset). It states the lend on its standard
+    /// output, `lent ENDPOINT SESSION OWNER`, and holds it until its standard input ends.
     #[test]
     #[ignore = "the second host's half of the handoff cases across two hosts, which they start there"]
     fn the_lending_half_of_a_handoff_across_hosts() {
@@ -503,7 +525,8 @@ pub(crate) mod device {
             .nth(2)
             .expect("an ssh connection states its server's address")
             .to_owned();
-        let lending = gpu_server(&[Transport::Nixl, Transport::Mooncake], Some(&this_host));
+        let transports = peer_transports();
+        let lending = gpu_server(&transports, Some(&this_host));
         let claim = peer_head(&lending.socket)
             .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
             .unwrap();
@@ -548,34 +571,44 @@ pub(crate) mod device {
         }
     }
 
-    /// The address of this host the second host ([`PEER_HOST`], an ssh destination: a name or
-    /// an address) reaches it at: the source address of this host's route to it.
+    /// The address of this host the second host ([`PEER_HOST`], any ssh destination including
+    /// `~/.ssh/config` aliases) reaches it at: the client address recorded in `SSH_CONNECTION`
+    /// when ssh connects to `PEER_HOST`.
     fn toward_peer() -> String {
-        use std::net::{ToSocketAddrs as _, UdpSocket};
+        use std::process::Command;
 
         let peer =
             std::env::var(PEER_HOST).unwrap_or_else(|_| panic!("{PEER_HOST} names no second host"));
-        // An ssh destination may name a user; the host follows its `@`.
-        let host = peer.rsplit('@').next().unwrap_or(&peer);
-        let address = (host, 22)
-            .to_socket_addrs()
-            .unwrap_or_else(|error| panic!("{host} does not resolve: {error}"))
+        let output = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "LogLevel=ERROR",
+                &peer,
+                "printenv",
+                "SSH_CONNECTION",
+            ])
+            .output()
+            .unwrap_or_else(|error| panic!("running ssh to {peer} failed: {error}"));
+        assert!(
+            output.status.success(),
+            "ssh to {peer} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let connection = String::from_utf8(output.stdout)
+            .unwrap_or_else(|error| panic!("SSH_CONNECTION from {peer} is not UTF-8: {error}"));
+        connection
+            .split_whitespace()
             .next()
-            .unwrap_or_else(|| panic!("{host} resolves to no address"));
-        let unbound = if address.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        // Connecting a datagram socket sends nothing: it only picks the route's source.
-        let socket = UdpSocket::bind(unbound).unwrap();
-        socket.connect(address).unwrap();
-        socket.local_addr().unwrap().ip().to_string()
+            .unwrap_or_else(|| panic!("{peer} returned an empty SSH_CONNECTION: {connection:?}"))
+            .to_owned()
     }
 
     /// Starts [`the_lending_half_of_a_handoff_across_hosts`] on the second host ([`PEER_HOST`])
-    /// and returns it with the lend it states.
-    fn lending_host() -> (LendingHost, Lender) {
+    /// configured for `transport` and returns it with the lend it states.
+    fn lending_host(transport: Transport) -> (LendingHost, Lender) {
         use std::io::BufRead as _;
         use std::process::{Command, Stdio};
 
@@ -584,9 +617,10 @@ pub(crate) mod device {
         let executable = std::env::current_exe().unwrap();
         let directory = std::env::current_dir().unwrap();
         let remote = format!(
-            "cd {} && {} handoff::device::the_lending_half_of_a_handoff_across_hosts \
+            "cd {} && {PEER_TRANSPORT}={} {} handoff::device::the_lending_half_of_a_handoff_across_hosts \
              --exact --ignored --nocapture --test-threads 1",
             directory.display(),
+            transport_name(transport),
             executable.display()
         );
         let mut child = Command::new("ssh")
@@ -653,7 +687,7 @@ pub(crate) mod device {
         let mut decode_scheduler = Scheduler::all(&opened, descriptors).remove(1);
         attach_decode(&mut decode_scheduler);
 
-        let (lending, lender) = lending_host();
+        let (lending, lender) = lending_host(transport);
         let started = std::time::Instant::now();
         let units = imported_units(decode_scheduler.ask(import(lender, push, transport)));
         eprintln!(
