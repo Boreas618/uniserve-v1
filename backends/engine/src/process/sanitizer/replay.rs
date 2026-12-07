@@ -431,15 +431,17 @@ impl ReplayPlan {
     }
 
     /// Builds a replay plan for `rows` (with their original indices in the full batch
-    /// `full_row_indices`). When `split_single_prefill` is true (used only for the `B == 1`
-    /// self-calibration perturbation when a single real warmup request exists), the single row's
-    /// prefill is split at `T / 2` into two real half-chunks.
+    /// `full_row_indices`). When `split_prefill_halves` is true (used only for the matched-sample
+    /// self-calibration halves on pinned Gen 0 `GoldenRef`), each multi-token prefix / prefill
+    /// sequence is split at `T / 2` into two real chunked-prefill passes so self-calibration
+    /// faithfully exercises real chunked-prefill GEMM / attention / recurrent-state FP variance
+    /// even when decode batch size stays inside `m`-invariant small-batch kernels (`m <= 8`).
     pub(crate) fn build_subset(
         rows: &[ReplayRow],
         full_row_indices: &[usize],
         shape: &ReplayShape,
         page: u32,
-        split_single_prefill: bool,
+        split_prefill_halves: bool,
     ) -> Result<Self> {
         if rows.is_empty() {
             bail!("cannot build a replay plan from zero real rows");
@@ -503,10 +505,10 @@ impl ReplayPlan {
         //
         // For multi-row batches (`rows.len() >= 2`), pack rows into batched prefill steps so
         // `golden_full` (`B` rows) and `golden_half_0` / `golden_half_1` (`B/2` rows) execute
-        // genuinely distinct TensorCore GEMM / MoE tile batch sizes during prefix construction as
-        // well as decode (matching live batched prefill and faithfully measuring natural BF16 /
-        // MoE-routing variance `eps_nat`). Single-row batches (`B == 1`) keep `split_single_prefill`
-        // `T/2 + T/2` chunk splitting for calibration.
+        // distinct batched prefills. In calibration halves (`split_prefill_halves == true`), also
+        // split each row's real prefix/prefill tokens at `T / 2` across two batched passes so
+        // real chunked-prefill GEMM / GDN / attention variance is measured even when both `B` and
+        // `B/2` fall inside `m`-invariant small-batch decode kernels (`1 <= m <= 8`).
         if rows.len() == 1 {
             let row = &rows[0];
             let full_row = full_row_indices[0];
@@ -520,7 +522,7 @@ impl ReplayPlan {
                             full_row,
                             prefix,
                             chunk_size,
-                            split_single_prefill && prefix.len() >= 2,
+                            split_prefill_halves && prefix.len() >= 2,
                             false,
                         );
                     }
@@ -532,7 +534,7 @@ impl ReplayPlan {
                             full_row,
                             &row.prefix_tokens,
                             chunk_size,
-                            false,
+                            split_prefill_halves && row.prefix_tokens.len() >= 2,
                             false,
                         );
                     }
@@ -547,7 +549,7 @@ impl ReplayPlan {
                             full_row,
                             captured,
                             chunk_size,
-                            split_single_prefill && captured.len() >= 2,
+                            split_prefill_halves && captured.len() >= 2,
                             true,
                         );
                     }
@@ -572,7 +574,13 @@ impl ReplayPlan {
                     }
                 })
                 .collect();
-            builder.push_batched_prefill_tokens(&prefix_items, chunk_size, false);
+            if split_prefill_halves {
+                let (first_half, second_half) = split_items_at_half(&prefix_items);
+                builder.push_batched_prefill_tokens(&first_half, chunk_size, false);
+                builder.push_batched_prefill_tokens(&second_half, chunk_size, false);
+            } else {
+                builder.push_batched_prefill_tokens(&prefix_items, chunk_size, false);
+            }
 
             // For `ReplayKind::Prefill` rows, feed any captured `step_tokens` with the final chunk
             // of each row scored.
@@ -589,7 +597,13 @@ impl ReplayPlan {
                 })
                 .collect();
             if !captured_items.is_empty() {
-                builder.push_batched_prefill_tokens(&captured_items, chunk_size, true);
+                if split_prefill_halves {
+                    let (first_half, second_half) = split_items_at_half(&captured_items);
+                    builder.push_batched_prefill_tokens(&first_half, chunk_size, false);
+                    builder.push_batched_prefill_tokens(&second_half, chunk_size, true);
+                } else {
+                    builder.push_batched_prefill_tokens(&captured_items, chunk_size, true);
+                }
             }
         }
 
@@ -722,22 +736,28 @@ impl CalibratedPlan {
         let full_indices: Vec<usize> = (0..b).collect();
         let full = ReplayPlan::build_subset(&batch.rows, &full_indices, shape, page, false)?;
 
+        // Interleave even/odd rows across the two matched-sample halves (`[0, 2, 4, ...]` and
+        // `[1, 3, 5, ...]`) and enable `T/2 + T/2` chunked-prefill splitting on both halves so
+        // `half_0` can never duplicate `full`'s first `chunk_size` prefill step and self-calibration
+        // exercises real chunked-prefill GEMM / attention / recurrent-state variance even when
+        // decode rows stay inside `m`-invariant small-batch kernels (`m <= 8`).
         let halves = if b >= 2 {
-            let mid = b / 2;
-            let first = ReplayPlan::build_subset(
-                &batch.rows[..mid],
-                &full_indices[..mid],
-                shape,
-                page,
-                false,
-            )?;
-            let second = ReplayPlan::build_subset(
-                &batch.rows[mid..],
-                &full_indices[mid..],
-                shape,
-                page,
-                false,
-            )?;
+            let (even_rows, even_indices): (Vec<ReplayRow>, Vec<usize>) = batch
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| idx % 2 == 0)
+                .map(|(idx, row)| (row.clone(), idx))
+                .unzip();
+            let (odd_rows, odd_indices): (Vec<ReplayRow>, Vec<usize>) = batch
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| idx % 2 == 1)
+                .map(|(idx, row)| (row.clone(), idx))
+                .unzip();
+            let first = ReplayPlan::build_subset(&even_rows, &even_indices, shape, page, true)?;
+            let second = ReplayPlan::build_subset(&odd_rows, &odd_indices, shape, page, true)?;
             vec![first, second]
         } else {
             let split = ReplayPlan::build_subset(&batch.rows, &full_indices, shape, page, true)?;
@@ -1223,6 +1243,28 @@ where
     }
 
     best_multi.or(fallback_single).map(|(batch, _, _)| batch)
+}
+
+type PrefillItem<'a> = (u32, usize, &'a [u32]);
+
+/// Splits each `(slot, full_row, tokens)` slice at `tokens.len() / 2` into two ordered halves for
+/// matched-sample `T/2 + T/2` chunked-prefill self-calibration (omitting empty leading halves for
+/// 1-token sequences so every row still reaches its exact final length and scored tail).
+fn split_items_at_half<'a>(
+    items: &[PrefillItem<'a>],
+) -> (Vec<PrefillItem<'a>>, Vec<PrefillItem<'a>>) {
+    let mut first = Vec::with_capacity(items.len());
+    let mut second = Vec::with_capacity(items.len());
+    for &(slot, full_row, tokens) in items {
+        let mid = tokens.len() / 2;
+        if mid > 0 {
+            first.push((slot, full_row, &tokens[..mid]));
+        }
+        if mid < tokens.len() {
+            second.push((slot, full_row, &tokens[mid..]));
+        }
+    }
+    (first, second)
 }
 
 struct ReplayPlanBuilder<'a> {

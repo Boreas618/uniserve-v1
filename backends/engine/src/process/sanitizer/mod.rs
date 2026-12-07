@@ -897,9 +897,25 @@ impl Sanitizer {
             exclude_multimodal: true,
         };
         // Consume ONLY real captured batches from `ReplayBuffer`; wait for real traffic when empty
-        // (zero synthetic fallback). Retain the latest leader snapshot so a same-epoch
+        // (zero synthetic fallback). Once this epoch has published its pinned Gen 0 `GoldenRef`,
+        // reuse that exact real batch across subsequent generations in the same epoch so every hop
+        // is judged against the identical pinned Gen 0 baseline and `B/2` calibration without
+        // batch-to-batch sampling drift. Retain the latest leader snapshot so a same-epoch
         // `ApplyProgram -> Prepare` escalation still has real batches available.
-        let batches = if !batches.is_empty() {
+        let pinned_batch = if self.has_published() {
+            match published::Publisher::new(self.storage.clone(), 0).read(self.storage.epoch) {
+                Ok(Some(published)) => Some(published.batch),
+                Ok(None) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let batches = if let Some(pinned) = pinned_batch {
+            if !batches.is_empty() {
+                *service::lock(&self.last_batches) = batches;
+            }
+            vec![pinned]
+        } else if !batches.is_empty() {
             *service::lock(&self.last_batches) = batches.clone();
             batches
         } else {
