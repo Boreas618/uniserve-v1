@@ -1,6 +1,6 @@
 # The slab allocator's cells
 
-An executable Verus model of the cell layer of the slab allocator (`packages/allocators/slab/src/lib.rs`): the cell and run of a page size, the runs and classes of one arena's `Mirror`, the slot a page takes, the room `placeable` and `room` answer, and the compaction that empties one-cell runs with its moves in flight until `release` ends them. The model is written separately from `lib.rs` in the same names and fields, and Verus proves its invariants S1 to S7. Nothing here verifies the shipped Rust: `lib.rs` is not compiled by Verus, and the model is the allocator's algorithm restated where Verus can check it. Nothing here needs a device.
+An executable Verus model of the cell layer of the slab allocator (`packages/allocators/src/slab/mod.rs`): the cell and run of a page size, the runs and classes of one arena's `Mirror`, the slot a page takes, the room `placeable` and `room` answer, and the compaction that empties one-cell runs with its moves in flight until `release` ends them. The model is written separately from `slab/mod.rs` in the same names and fields, and Verus proves its invariants S1 to S7. Nothing here verifies the shipped Rust: `slab/mod.rs` is not compiled by Verus, and the model is the allocator's algorithm restated where Verus can check it. Nothing here needs a device.
 
 ## Layout
 

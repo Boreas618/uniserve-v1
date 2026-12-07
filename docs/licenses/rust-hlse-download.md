@@ -4,7 +4,7 @@
 
 The `hlse-download` executable of the `hlse` distribution (Apache-2.0).
 
-189 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 163 linked, 26 used only by the build.
+190 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 164 linked, 26 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -127,6 +127,7 @@ The `hlse-download` executable of the `hlse` distribution (Apache-2.0).
 | rustls-webpki | 0.103.17 | ISC | crates.io | linked |  |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | crates.io | linked |  |
 | serde | 1.0.228 | MIT OR Apache-2.0 | crates.io | linked |  |
+| serde_bytes | 0.11.19 | MIT OR Apache-2.0 | crates.io | linked |  |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | crates.io | linked |  |
 | serde_derive | 1.0.228 | MIT OR Apache-2.0 | crates.io | build |  |
 | serde_json | 1.0.150 | MIT OR Apache-2.0 | crates.io | linked |  |

@@ -4,7 +4,7 @@
 
 The `hlse-media` executable of the `hlse-media` distribution, built with the `vendored` feature that links the FFmpeg and libx264 it builds; the component as a whole is GPL-3.0-or-later (`backends/media/package/NOTICE`). FFmpeg and libx264 are C libraries, not crates: `docs/licenses.md` lists them.
 
-165 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 109 linked, 56 used only by the build.
+166 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 110 linked, 56 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -41,10 +41,6 @@ The `hlse-media` executable of the `hlse-media` distribution, built with the `ve
 | either | 1.16.0 | MIT OR Apache-2.0 | crates.io | build |  |
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | crates.io | linked |  |
 | errno | 0.3.14 | MIT OR Apache-2.0 | crates.io | linked |  |
-| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
-| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
-| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
-| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | fastrand | 2.4.1 | Apache-2.0 OR MIT | crates.io | linked |  |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | crates.io | linked |  |
 | find-msvc-tools | 0.1.9 | MIT OR Apache-2.0 | crates.io | build |  |
@@ -53,6 +49,7 @@ The `hlse-media` executable of the `hlse-media` distribution, built with the `ve
 | float8 | 0.7.0 | MIT | crates.io | linked |  |
 | fnv | 1.0.7 | Apache-2.0 / MIT | crates.io | build |  |
 | foldhash | 0.1.5 | Zlib | crates.io | build |  |
+| foldhash | 0.2.0 | Zlib | crates.io | linked |  |
 | generic-array | 0.14.7 | MIT | crates.io | linked |  |
 | getrandom | 0.4.2 | MIT OR Apache-2.0 | crates.io | linked |  |
 | gif | 0.14.2 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -60,6 +57,10 @@ The `hlse-media` executable of the `hlse-media` distribution, built with the `ve
 | hashbrown | 0.15.5 | MIT OR Apache-2.0 | crates.io | build |  |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | heck | 0.5.0 | MIT OR Apache-2.0 | crates.io | build |  |
+| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
+| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
+| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | humantime | 2.4.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | image | 0.25.10 | MIT OR Apache-2.0 | crates.io | linked |  |
 | image-webp | 0.2.4 | MIT OR Apache-2.0 | crates.io | linked |  |
