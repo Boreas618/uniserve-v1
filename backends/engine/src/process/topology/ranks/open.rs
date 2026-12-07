@@ -1371,9 +1371,9 @@ fn open_sanitizer_rank(
     let client = client.as_deref();
     let Loaded::Text(text) = loaded;
     let layout = Arc::clone(service::lock(&text.cache).layout());
-    let stream = Stream::new(device).with_context(|| {
+    let stream = Stream::with_least_priority(device).with_context(|| {
         format!(
-            "creating the sanitizer rank's stream on device {}",
+            "creating the sanitizer rank's least-priority stream on device {}",
             device.0
         )
     })?;

@@ -518,6 +518,23 @@ impl Stream {
         Self::with_priority(device, greatest)
     }
 
+    /// Creates a non-blocking stream of the least priority `device`'s primary
+    /// context offers (the numerically highest of
+    /// `cuCtxGetStreamPriorityRange`): work queued on it yields GPU scheduling
+    /// slots to higher-priority serving work, as a colocated sanitizer needs.
+    pub fn with_least_priority(device: DeviceId) -> Result<Self> {
+        let context = PrimaryContext::retain(device)?;
+        let (mut least, mut greatest) = (0, 0);
+        in_context(context.raw(), |driver| {
+            // SAFETY: the driver writes the context's two bounds into the locals.
+            driver.check(
+                unsafe { (driver.ctx_get_stream_priority_range)(&mut least, &mut greatest) },
+                "cuCtxGetStreamPriorityRange",
+            )
+        })?;
+        Self::with_priority(device, least)
+    }
+
     /// Creates an independent owned stream in this stream's context with the
     /// same priority. It retains whatever this stream retains; forking a
     /// borrowed stream inherits the borrow's lifetime rule.

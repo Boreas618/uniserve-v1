@@ -65,7 +65,7 @@ use super::poison::{
     POISON_WORD, PoisonLayout, PoisonTampering, build_poison_layout, poison_tables,
     verify_poison_slice,
 };
-use super::progress::{Progress, Watch};
+use super::progress::{IntraStepPace, Progress, Watch};
 use super::published::{Identity, Publisher};
 use super::replay::{
     CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
@@ -78,6 +78,54 @@ use super::{
 
 /// Hardware VMM granularity for sanitizer device allocations (2 MiB).
 const SANITIZER_VMM_GRANULARITY: usize = 2 * 1024 * 1024;
+
+/// Lowered OS scheduling priority (`nice`) for the colocated sanitizer process so host-side Wasm
+/// loading, kernel cache lookups, and replay loops never preempt live serving engine threads.
+const SANITIZER_PROCESS_NICE: libc::c_int = 10;
+
+/// Per-device stagger between parallel `cublasLtCreate` calls during sanitizer warmup so all
+/// colocated devices do not contend for driver initialization locks on the exact same millisecond.
+const CUBLASLT_STAGGER_STEP: Duration = Duration::from_millis(50);
+
+/// Baseline host yield inserted between colocated sanitizer replay steps even before
+/// `SanitizerPacer` escalates, giving the live serving engine unobstructed GPU decode windows.
+pub(super) const COLOCATED_INTER_STEP_PAUSE: Duration = Duration::from_millis(15);
+
+/// Minimum operator launches between intra-step stream drains when a multi-GPU collective boundary
+/// is reached (~2 transformer layers on TP4/TP8), preventing monolithic 80-collective bursts from
+/// triggering 200 ms non-MPS hardware preemption stalls.
+pub(super) const COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES: u32 = 16;
+
+/// Hard ceiling on operator launches between intra-step stream drains (covers TP1 and
+/// non-collective forwards).
+pub(super) const COLOCATED_INTRA_STEP_LAUNCH_STRIDE: u32 = 64;
+
+/// Baseline intra-step host yield after draining a bounded sanitizer burst on its least-priority
+/// CUDA stream.
+pub(super) const COLOCATED_INTRA_STEP_BASE_YIELD: Duration = Duration::from_millis(3);
+
+/// Upper bound on intra-step host yield under `SanitizerPacer` escalation so bounded replay suites
+/// stay well within `sanitizer_config.timeout`.
+pub(super) const COLOCATED_INTRA_STEP_MAX_YIELD: Duration = Duration::from_millis(10);
+
+/// Resolves the effective inter-step yield pause for a colocated sanitizer run, preserving a
+/// non-zero baseline while stacking any `SanitizerPacer` escalation on top.
+pub(super) fn effective_inter_step_pause(extra: Duration) -> Duration {
+    COLOCATED_INTER_STEP_PAUSE.max(extra)
+}
+
+/// Resolves the intra-step GPU queue pacing applied by [`Watch`] during colocated eager replay.
+pub(super) fn effective_intra_step_pace(extra: Duration) -> IntraStepPace {
+    let extra_intra = extra / 8;
+    let yield_pause = COLOCATED_INTRA_STEP_BASE_YIELD
+        .saturating_add(extra_intra)
+        .min(COLOCATED_INTRA_STEP_MAX_YIELD);
+    IntraStepPace {
+        collective_min_launches: COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES,
+        launch_stride: COLOCATED_INTRA_STEP_LAUNCH_STRIDE,
+        yield_pause,
+    }
+}
 
 type CublasLtCreateFn = unsafe extern "C" fn(*mut *mut std::ffi::c_void) -> i32;
 type CublasLtDestroyFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
@@ -190,15 +238,22 @@ impl CublasLtWarmup {
         let handles: Vec<(DeviceId, usize)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = devices
                 .iter()
-                .map(|&device| {
+                .enumerate()
+                .map(|(ordinal_idx, &device)| {
                     std::thread::Builder::new()
                         .name(format!("sanitizer-cublaslt-{}", device.0))
                         .spawn_scoped(scope, move || -> Option<(DeviceId, usize)> {
+                            if ordinal_idx > 0 {
+                                std::thread::sleep(
+                                    CUBLASLT_STAGGER_STEP.saturating_mul(ordinal_idx as u32),
+                                );
+                            }
                             let _guard = platform::DeviceGuard::new(device).ok()?;
                             let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
                             // SAFETY: `_guard` binds `device`'s primary CUDA context on this
                             // thread; `cublasLtCreate` writes the created handle to `handle`.
                             let status = unsafe { create(&mut handle) };
+                            std::thread::yield_now();
                             if status == 0 && !handle.is_null() {
                                 Some((device, handle as usize))
                             } else {
@@ -655,6 +710,13 @@ fn first_failure(parts: impl IntoIterator<Item = Option<Stated>>) -> Option<Stat
 /// `Discard` / `Succeed` requests, and performs orderly userspace teardown on `Shutdown` (zero
 /// `libc::_exit(0)` stalls).
 pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
+    // Lower this sanitizer process's OS CPU scheduling priority so host-side Wasm compilation,
+    // module loading, and replay pacing never preempt the live serving engine's threads.
+    // SAFETY: `setpriority` on the calling process (`who = 0`) is safe and best-effort.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, SANITIZER_PROCESS_NICE);
+    }
+
     // SAFETY: the parent engine created the sealed memfd exclusively for this process.
     let mut spec_file = unsafe { std::fs::File::from_raw_fd(spec) };
     let mut encoded = Vec::new();
@@ -3626,6 +3688,8 @@ fn run_replay_suite(
     forced: Option<&SuiteOutputs>,
     (rank_index, phase, pause, verify_poison): (usize, &'static str, Duration, bool),
 ) -> Result<RankSuiteResult> {
+    let intra_pace = effective_intra_step_pace(pause);
+    let _pace_guard = watch.pace_guard(Some(intra_pace));
     let mut side = RankSide {
         runner,
         cache,
@@ -3638,7 +3702,8 @@ fn run_replay_suite(
         watch,
         rank_index,
         phase,
-        pause,
+        pause: effective_inter_step_pause(pause),
+        pre_step_yield: intra_pace.yield_pause,
     };
     let outputs = run_replay_steps(&mut side, plan, forced)?;
     let tampering = if verify_poison {
@@ -3709,6 +3774,7 @@ struct RankSide<'a> {
     rank_index: usize,
     phase: &'static str,
     pause: Duration,
+    pre_step_yield: Duration,
 }
 
 /// Metadata for a single replay step's async DMA copies queued into a rank's reusable
@@ -3735,6 +3801,9 @@ impl ReplaySide for RankSide<'_> {
         reset_region(self.region, self.stream)?;
         self.runner
             .start_probe_slots(&plan.steps[0].columns, &plan.active_slots)?;
+        if !self.pre_step_yield.is_zero() {
+            std::thread::sleep(self.pre_step_yield);
+        }
         Ok(())
     }
 
