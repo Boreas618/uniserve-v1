@@ -2476,9 +2476,20 @@ impl SplitRestore {
             dual: self.dual_storage,
         };
 
+        // Unsegmented dual `kv_rw` restores (`column = 3`, `!self.dual_ro && self.dual_storage`)
+        // pass the full batch to `owner.restore_segments` in ONE call so `StorageClient` submits
+        // ONE `AllocateBatch` (triggering one coarse `Event::Reclaim` for the full batch, e.g.
+        // 512 MiB during cross-layout pre-copy, while still slicing `import_segments`, `park_range`,
+        // and `fill_u8` into `GROW_CHUNK_SEGMENTS`-sized `driver_gate` windows).
+        let batch_allocate_whole = self.dual_storage && !self.dual_ro;
+
         if let Some(park_front) = self.park_into_free {
             let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
             let mut parked = 0usize;
+            if batch_allocate_whole {
+                owner.restore_segments(&config, &self.storage, &self.indices)?;
+                created.extend_from_slice(&self.indices);
+            }
             // When parking at the front (`Immutable`), process chunks in reverse and pass
             // `reverse = true` to `park_range` so `DualMapping::parked` preserves exact ascending
             // `handle_id` order matching `DualPool::free_slots`.
@@ -2489,16 +2500,18 @@ impl SplitRestore {
             };
             let chunk_count = chunks.len();
             for (ci, chunk) in chunks.into_iter().enumerate() {
-                if let Err(error) = owner.restore_segments(&config, &self.storage, chunk) {
-                    if parked > 0 {
-                        let _ = self.storage.release_parked(parked, park_front);
+                if !batch_allocate_whole {
+                    if let Err(error) = owner.restore_segments(&config, &self.storage, chunk) {
+                        if parked > 0 {
+                            let _ = self.storage.release_parked(parked, park_front);
+                        }
+                        if !created.is_empty() {
+                            let _ = owner.release_segments(&config, &self.storage, &created);
+                        }
+                        return Err(error);
                     }
-                    if !created.is_empty() {
-                        let _ = owner.release_segments(&config, &self.storage, &created);
-                    }
-                    return Err(error);
+                    created.extend_from_slice(chunk);
                 }
-                created.extend_from_slice(chunk);
 
                 let mut runs: Vec<(usize, usize)> = Vec::new();
                 for &index in chunk {
@@ -2536,16 +2549,22 @@ impl SplitRestore {
 
         let (first, _bytes) = self.range;
         let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
+        if batch_allocate_whole {
+            owner.restore_segments(&config, &self.storage, &self.indices)?;
+            created.extend_from_slice(&self.indices);
+        }
         let mut offset = first;
         let chunk_count = self.indices.len().div_ceil(GROW_CHUNK_SEGMENTS);
         for (ci, chunk) in self.indices.chunks(GROW_CHUNK_SEGMENTS).enumerate() {
-            if let Err(error) = owner.restore_segments(&config, &self.storage, chunk) {
-                if !created.is_empty() {
-                    let _ = owner.release_segments(&config, &self.storage, &created);
+            if !batch_allocate_whole {
+                if let Err(error) = owner.restore_segments(&config, &self.storage, chunk) {
+                    if !created.is_empty() {
+                        let _ = owner.release_segments(&config, &self.storage, &created);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+                created.extend_from_slice(chunk);
             }
-            created.extend_from_slice(chunk);
 
             // Zero each restored segment in this slice at its mapped base address before yielding.
             let chunk_start = offset;

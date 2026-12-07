@@ -949,6 +949,9 @@ impl StorageClient {
             return Ok(());
         }
 
+        const ALLOCATE_BATCH_MAX: usize = 64;
+        const IMPORT_SLICE_SEGMENTS: usize = 8;
+
         let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
         let mut tensors = Vec::with_capacity(requests.len());
         let mut storages: Vec<u64> = Vec::with_capacity(requests.len());
@@ -958,46 +961,119 @@ impl StorageClient {
             // created.
             let mut granted_by_plane: Vec<Vec<(usize, OwnedFd)>> =
                 (0..planes.len()).map(|_| Vec::new()).collect();
-            for &(plane_idx, part_idx, key) in requests {
-                let (config, _) = planes[plane_idx];
-                let gpu = state.gpu(config.device)?;
-                let part = &config.parts[part_idx];
-                let bytes = part.length as u64;
-                // The quota reserves the storages of one segment together, as the cache's.
-                let segment = Segment {
-                    epoch: part.segment.epoch,
-                    ordinal: part.segment.ordinal,
-                };
-                let (storage_id, _, descriptor) = state
-                    .client
-                    .allocate(Location::Device { gpu }, bytes, Some(segment))
-                    .map_err(|error| storage_error("creating a cache plane's segment", error))?;
 
-                let storage_idx = u32::try_from(storages.len())
-                    .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
-                let mut tensor = byte_tensor(
-                    key,
-                    segment_name(config.name, part),
-                    0,
-                    bytes,
-                    Sharing::Private,
-                );
-                tensor.storage = storage_idx;
-                tensors.push(tensor);
-                storages.push(storage_id);
-                granted_by_plane[plane_idx].push((part_idx, descriptor));
+            // Unsegmented epoch-private `kv_rw` segments (`column == 3`) never enter
+            // `BufferPool::segments` or `SegmentIndex`: allocating them in one protocol v53
+            // `AllocateBatch` per chunk (<= 64 fds, well below SCM_MAX_FD) lets Storage Server
+            // trigger ONE coarse `Event::Reclaim` for the full batch (e.g. 512 MiB) instead of
+            // 32 individual 16 MiB reclaim round-trips during cross-layout pre-copy growth.
+            let batch_gpu = if requests.len() > 1
+                && state.client.version() >= 53
+                && requests.iter().all(|&(plane_idx, part_idx, _)| {
+                    planes[plane_idx].0.parts[part_idx].column == 3
+                }) {
+                let first_gpu = state.gpu(planes[requests[0].0].0.device)?;
+                let mut same_gpu = true;
+                for &(plane_idx, _, _) in &requests[1..] {
+                    if state.gpu(planes[plane_idx].0.device)? != first_gpu {
+                        same_gpu = false;
+                        break;
+                    }
+                }
+                same_gpu.then_some(first_gpu)
+            } else {
+                None
+            };
+
+            if let Some(gpu) = batch_gpu {
+                for chunk in requests.chunks(ALLOCATE_BATCH_MAX) {
+                    let sizes: Vec<u64> = chunk
+                        .iter()
+                        .map(|&(plane_idx, part_idx, _)| {
+                            planes[plane_idx].0.parts[part_idx].length as u64
+                        })
+                        .collect();
+                    let allocated = state
+                        .client
+                        .allocate_batch(Location::Device { gpu }, sizes)
+                        .map_err(|error| {
+                            storage_error("creating a cache plane's segment batch", error)
+                        })?;
+                    for (&(plane_idx, part_idx, key), (storage_id, _, descriptor)) in
+                        chunk.iter().zip(allocated)
+                    {
+                        let (config, _) = planes[plane_idx];
+                        let part = &config.parts[part_idx];
+                        let bytes = part.length as u64;
+                        let storage_idx = u32::try_from(storages.len()).map_err(|_| {
+                            Error::Invalid("a cache plane has too many parts".into())
+                        })?;
+                        let mut tensor = byte_tensor(
+                            key,
+                            segment_name(config.name, part),
+                            0,
+                            bytes,
+                            Sharing::Private,
+                        );
+                        tensor.storage = storage_idx;
+                        tensors.push(tensor);
+                        storages.push(storage_id);
+                        granted_by_plane[plane_idx].push((part_idx, descriptor));
+                    }
+                }
+            } else {
+                for &(plane_idx, part_idx, key) in requests {
+                    let (config, _) = planes[plane_idx];
+                    let gpu = state.gpu(config.device)?;
+                    let part = &config.parts[part_idx];
+                    let bytes = part.length as u64;
+                    // The quota reserves the storages of one segment together, as the cache's.
+                    let segment = Segment {
+                        epoch: part.segment.epoch,
+                        ordinal: part.segment.ordinal,
+                    };
+                    let (storage_id, _, descriptor) = state
+                        .client
+                        .allocate(Location::Device { gpu }, bytes, Some(segment))
+                        .map_err(|error| {
+                            storage_error("creating a cache plane's segment", error)
+                        })?;
+
+                    let storage_idx = u32::try_from(storages.len())
+                        .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
+                    let mut tensor = byte_tensor(
+                        key,
+                        segment_name(config.name, part),
+                        0,
+                        bytes,
+                        Sharing::Private,
+                    );
+                    tensor.storage = storage_idx;
+                    tensors.push(tensor);
+                    storages.push(storage_id);
+                    granted_by_plane[plane_idx].push((part_idx, descriptor));
+                }
             }
 
+            // Map imported descriptors in small `driver_gate` slices with `yield_now()` between
+            // slices so a large `AllocateBatch` never holds the CUDA VMM gate long enough to stall
+            // live decode batches.
             for (plane_idx, granted) in granted_by_plane.iter().enumerate() {
                 if granted.is_empty() {
                     continue;
                 }
-                let imports: Vec<(usize, &OwnedFd)> = granted
-                    .iter()
-                    .map(|(part_idx, descriptor)| (*part_idx, descriptor))
-                    .collect();
-                planes[plane_idx].1.import_segments(&imports)?;
-                mapped_by_plane[plane_idx].extend(granted.iter().map(|(part_idx, _)| *part_idx));
+                let slice_count = granted.len().div_ceil(IMPORT_SLICE_SEGMENTS);
+                for (si, slice) in granted.chunks(IMPORT_SLICE_SEGMENTS).enumerate() {
+                    let imports: Vec<(usize, &OwnedFd)> = slice
+                        .iter()
+                        .map(|(part_idx, descriptor)| (*part_idx, descriptor))
+                        .collect();
+                    planes[plane_idx].1.import_segments(&imports)?;
+                    mapped_by_plane[plane_idx].extend(slice.iter().map(|(part_idx, _)| *part_idx));
+                    if si + 1 < slice_count {
+                        std::thread::yield_now();
+                    }
+                }
             }
 
             state
