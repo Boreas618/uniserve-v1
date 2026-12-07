@@ -117,6 +117,18 @@ LEMMA ResizeStep ==
   <1> QED BY <1>4, <1>5, <1>7, IndInv, Resize(s, target)
     DEF IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Resize
 
+LEMMA CompactRoTailStep ==
+  ASSUME IndInv, CompactRoTail
+  PROVE  IndInv'
+  <1>1. roRunReach \in 0..MaxUnits /\ roReach \in 0..MaxUnits /\ roRunReach <= roReach
+    BY IndInv, CapTailAssumptions DEF IndInv, TypeOK, Safety, TailReclaimSafe, Sizes
+  <1>2. roRunReach > 0 /\ roRunReach' = roRunReach - 1
+    BY CompactRoTail DEF CompactRoTail
+  <1>3. roRunReach' \in 0..MaxUnits /\ roRunReach' <= roReach
+    BY <1>1, <1>2, CapTailAssumptions DEF Sizes
+  <1> QED BY <1>3, IndInv, CompactRoTail
+    DEF IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, CompactRoTail
+
 LEMMA TailReclaimRoStep ==
   ASSUME IndInv, NEW t \in 0..MaxUnits, TailReclaimRo(t)
   PROVE  IndInv'
@@ -140,21 +152,22 @@ LEMMA TailReclaimRoStep ==
 LEMMA TailReclaimRwStep ==
   ASSUME IndInv, NEW t \in 0..MaxUnits, TailReclaimRw(t)
   PROVE  IndInv'
-  <1>1. ~On("ReclaimBelowReach") /\ ~On("ReclaimRwBeforeRoUnpinned")
+  <1>1. ~On("ReclaimBelowReach") /\ ~On("ReclaimRwBeforeRoUnpinned") /\ ~On("DeadlockedWriteArenaBound")
     BY CapTailAssumptions DEF Design, On
   <1>2. rwRunReach \in 0..MaxUnits /\ rwReach \in 0..MaxUnits /\ rwRunReach <= rwReach /\ t \in 0..MaxUnits
     BY IndInv, CapTailAssumptions DEF IndInv, TypeOK, Safety, TailReclaimSafe, Sizes
-  <1>3. ~RoHasUnpinnedTail BY <1>1, TailReclaimRw(t) DEF TailReclaimRw
+  <1>3. ~RoHasReleasable /\ (rwRunReach = 0 \/ t > rwRunReach)
+    BY <1>1, TailReclaimRw(t) DEF TailReclaimRw
   <1>4. SafeReclaimBound(rwRunReach, rwReach) = rwRunReach
     BY <1>1, <1>2 DEF SafeReclaimBound, Min2
   <1>5. rwReach' = Max2(t, rwRunReach) /\ rwReach' < rwReach
-    BY <1>4, TailReclaimRw(t) DEF TailReclaimRw
+    BY <1>1, <1>4, TailReclaimRw(t) DEF TailReclaimRw
   <1>6. rwReach' \in 0..MaxUnits /\ rwRunReach <= rwReach'
     <2>1. Max2(t, rwRunReach) \in Nat /\ rwRunReach <= Max2(t, rwRunReach)
       BY <1>2, Max2Props
     <2> QED BY <1>2, <1>5, <2>1, CapTailAssumptions DEF Sizes
-  <1>7. ~badTailBelow' /\ ~badTailOrder'
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, IndInv, TailReclaimRw(t), CapTailAssumptions
+  <1>7. ~badTailBelow' /\ ~badTailOrder' /\ ~badRwStarve'
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, IndInv, TailReclaimRw(t), CapTailAssumptions
       DEF IndInv, Safety, TailReclaimSafe, TailReclaimRw, Sizes
   <1> QED BY <1>6, <1>7, IndInv, TailReclaimRw(t)
     DEF IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, TailReclaimRw
@@ -180,11 +193,13 @@ LEMMA NextInv == IndInv /\ [Next]_vars => IndInv'
   <1>7. CASE \E s \in Sessions : CloseSession(s)
     BY <1>7, IndInv, CapTailAssumptions
       DEF CloseSession, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
-  <1>8. CASE \E t \in 0..MaxUnits : TailReclaimRo(t)
-    BY <1>8, IndInv, TailReclaimRoStep
-  <1>9. CASE \E t \in 0..MaxUnits : TailReclaimRw(t)
-    BY <1>9, IndInv, TailReclaimRwStep
-  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
+  <1>8. CASE CompactRoTail
+    BY <1>8, IndInv, CompactRoTailStep
+  <1>9. CASE \E t \in 0..MaxUnits : TailReclaimRo(t)
+    BY <1>9, IndInv, TailReclaimRoStep
+  <1>10. CASE \E t \in 0..MaxUnits : TailReclaimRw(t)
+    BY <1>10, IndInv, TailReclaimRwStep
+  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Next
 
 THEOREM SpecSafety == Spec => []Safety
   <1>1. Spec => []IndInv BY InitInv, NextInv, PTL DEF Spec

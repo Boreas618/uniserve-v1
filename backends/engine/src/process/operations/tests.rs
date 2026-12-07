@@ -506,12 +506,23 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
 
     let server = StorageServer::start();
     let mut client = head(&server, 1);
-    let open = two_region_dual_open(1);
+    let mut open = two_region_dual_open(1);
+    // Add a second retained `kv ro 2` sibling region (class 1) so Pass 1 and Pass 2 exercise both
+    // sibling retained regions while verifying `kv rw` is never touched ahead of retained caches
+    // (`NoReclaimRwBeforeRoReleasable`) or starved below `running_reach` (`NoStarveWriteArena`).
+    let mut ro2 = open.regions[1].clone();
+    ro2.name = "kv ro 2".to_owned();
+    ro2.space = "kv ro 2".to_owned();
+    open.regions.push(ro2);
+    open.classes.push(open.classes[0].clone());
+    open.groups[0].regions.push(vec![2]);
+
     let mut pairs = client.open(open).unwrap();
     let mut pair = pairs.remove(0);
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
-    let ro_num = opened.regions[1].0;
+    let ro0_num = opened.regions[1].0;
+    let ro1_num = opened.regions[2].0;
     let head = Mutex::new(client);
     let config = testkit::serving::launch().engine_config;
     let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
@@ -526,19 +537,22 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         resident_by_class: Vec::new(),
     };
 
-    // Part 1: `kv ro` is pinned (`past_running = 2`, `reach = 63`), `kv rw` has an empty tail
-    // (`past_running = 0`, `reach = 15`). Pass 1 must harvest 2 segments from `kv rw` immediately
-    // without blocking on `kv ro` or entering the 30 s Pass 2 budget.
+    // Part 1: `kv ro 0` is pinned (`past_running = 2`, `reach = 63`), sibling retained `kv ro 2`
+    // has an empty tail (`past_running = 0`, `reach = 15`), and `kv rw` also has an empty tail.
+    // Pass 1 must harvest 2 segments from sibling retained `kv ro 2` immediately without blocking
+    // on pinned `kv ro 0` and without touching `kv rw` (`NoReclaimRwBeforeRoReleasable`).
     let (tx, rx) = crossbeam_channel::unbounded::<Message>();
     let pinned_bound_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pinned_calls_bg = Arc::clone(&pinned_bound_calls);
+    let rw_bound_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rw_calls_bg = Arc::clone(&rw_bound_calls);
     let handler = std::thread::spawn(move || {
         let mut next_id = 1_u64;
         let mut record = Vec::new();
         while let Ok(msg) = rx.recv() {
             match msg {
                 Message::InspectTail(region, _, _, reply) => {
-                    let state = if region == ro_num {
+                    let state = if region == ro0_num {
                         tail_state(KV_UNITS - 1, 2)
                     } else {
                         tail_state(SEGMENT_UNITS - 1, 0)
@@ -546,7 +560,10 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                     let _ = reply.send(state);
                 }
                 Message::Bound(region, kept, deadline, _, reply) => {
-                    if region == ro_num {
+                    if region == rw_num {
+                        rw_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if region == ro0_num {
                         pinned_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let now = Instant::now();
                         if deadline > now {
@@ -558,7 +575,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                             requests: 2,
                         });
                     } else {
-                        assert_eq!(region, rw_num);
+                        assert_eq!(region, ro1_num);
                         record.clear();
                         runtime::Request::Resize {
                             arena: u32::from(region),
@@ -615,7 +632,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
 
     assert!(
         elapsed < Duration::from_secs(2),
-        "Pass 1 must harvest sibling empty tail without waiting on pinned region (took {elapsed:?})"
+        "Pass 1 must harvest sibling empty retained tail without waiting on pinned region (took {elapsed:?})"
     );
     assert_eq!(
         pinned_bound_calls.load(std::sync::atomic::Ordering::Relaxed),
@@ -623,29 +640,47 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         "pinned region must not receive a blocking Bound when Pass 1 already met requested bytes"
     );
     assert_eq!(
+        rw_bound_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "writable kv rw must never receive a Bound while retained kv ro still holds releasable segments"
+    );
+    assert_eq!(
         lock(&head).session().unwrap().1.segments[0].len(),
-        2,
-        "kv rw must release 2 empty tail segments"
+        4,
+        "writable kv rw stays untouched while retained kv ro satisfies reclaim"
     );
     assert_eq!(
         lock(&head).session().unwrap().1.segments[1].len(),
         4,
-        "pinned kv ro stays untouched"
+        "pinned kv ro 0 stays untouched"
+    );
+    assert_eq!(
+        lock(&head).session().unwrap().1.segments[2].len(),
+        2,
+        "unpinned sibling kv ro 2 must release 2 empty tail segments"
     );
 
-    // Part 2: Both regions pinned (`past_running = 2`, `reach = 63`). Pass 2 must split ONE
-    // shared 300 ms wait budget across both regions (never `2 * 300 ms = 600 ms`).
+    // Part 2: Both retained `kv ro` regions and writable `kv rw` are pinned (`past_running = 2`,
+    // `reach = 63`). Pass 2 must split ONE shared 300 ms wait budget across ONLY the two retained
+    // `kv ro` regions (never `2 * 300 ms = 600 ms`) and NEVER issue a starving `Bound` to `kv rw`
+    // (`NoReclaimRwBeforeRoReleasable` + `NoStarveWriteArena`).
     let (tx2, rx2) = crossbeam_channel::unbounded::<Message>();
-    let bound_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let bound_count_bg = Arc::clone(&bound_count);
+    let ro_bound_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ro_bound_count_bg = Arc::clone(&ro_bound_count);
+    let rw_bound_count2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rw_bound_count2_bg = Arc::clone(&rw_bound_count2);
     let handler2 = std::thread::spawn(move || {
         while let Ok(msg) = rx2.recv() {
             match msg {
                 Message::InspectTail(_, _, _, reply) => {
                     let _ = reply.send(tail_state(KV_UNITS - 1, 2));
                 }
-                Message::Bound(_, _, deadline, _, reply) => {
-                    bound_count_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Message::Bound(region, _, deadline, _, reply) => {
+                    if region == rw_num {
+                        rw_bound_count2_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        ro_bound_count_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let now = Instant::now();
                     if deadline > now {
                         std::thread::sleep(deadline - now);
@@ -679,13 +714,18 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     handler2.join().unwrap();
 
     assert_eq!(
-        bound_count.load(std::sync::atomic::Ordering::Relaxed),
+        ro_bound_count.load(std::sync::atomic::Ordering::Relaxed),
         2,
-        "both pinned regions must receive a Pass 2 slice of the shared wait budget"
+        "both pinned retained kv ro regions must receive a Pass 2 slice of the shared wait budget"
+    );
+    assert_eq!(
+        rw_bound_count2.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "writable kv rw must never receive a blocking Pass 2 Bound while pinned (`NoStarveWriteArena`)"
     );
     assert!(
         elapsed2 >= Duration::from_millis(250) && elapsed2 < Duration::from_millis(520),
-        "Pass 2 must respect ONE shared 300 ms wait budget across both regions (took {elapsed2:?})"
+        "Pass 2 must respect ONE shared 300 ms wait budget across both retained regions (took {elapsed2:?})"
     );
 }
 

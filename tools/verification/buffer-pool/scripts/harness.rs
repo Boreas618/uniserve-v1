@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::Machine;
 use hlse_core::buffer_pool::{
-    BufferPool, Class, Output, TailReclaimEntry, reclaimable_tail_order, safe_reclaim_bound,
+    BufferPool, Class, Output, TailReclaimEntry, allows_switch_reclaim_bound,
+    reclaimable_tail_order, safe_reclaim_bound,
 };
 use hlse_core::key::Key;
 use hlse_core::replay::violate as fail;
@@ -1154,14 +1155,33 @@ fn main() {
             unpinned_tail_bytes: 3 * PAGE,
             releasable_bytes: 5 * PAGE,
         };
-        let ordered = reclaimable_tail_order(&vec![rw_unpinned, ro_unpinned]);
-        if ordered.first().map(|e| e.region) != Some(1) {
+        let ro_pinned = TailReclaimEntry {
+            region: 2,
+            retained: true,
+            target_bytes: PAGE,
+            reach_bytes: 6 * PAGE,
+            running_reach_bytes: 6 * PAGE,
+            immediately_free_bytes: 0,
+            unpinned_tail_bytes: 0,
+            releasable_bytes: 5 * PAGE,
+        };
+        let ordered = reclaimable_tail_order(&vec![rw_unpinned, ro_pinned, ro_unpinned]);
+        if ordered.iter().map(|e| e.region).collect::<Vec<_>>() != vec![1, 2, 0] {
             fail(
                 "TailReclaimSafe",
                 &format!(
-                    "reclaimable_tail_order placed RW before unpinned retained RO: {:?}",
+                    "reclaimable_tail_order placed RW before retained releasable RO: {:?}",
                     ordered.iter().map(|e| e.region).collect::<Vec<_>>()
                 ),
+            );
+        }
+        if allows_switch_reclaim_bound(false, true, 0, 2 * PAGE)
+            || allows_switch_reclaim_bound(false, false, 4 * PAGE, 4 * PAGE)
+            || allows_switch_reclaim_bound(false, false, 4 * PAGE, PAGE)
+        {
+            fail(
+                "TailReclaimSafe",
+                "allows_switch_reclaim_bound permitted starving or out-of-order writable RW bound",
             );
         }
     }

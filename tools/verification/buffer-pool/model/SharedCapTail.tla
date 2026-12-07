@@ -16,7 +16,10 @@
 (*   - `ReclaimBelowReach`: `SafeReclaimBound` drops below `running_reach` *)
 (*     (violates `TailReclaimSafe`).                                       *)
 (*   - `ReclaimRwBeforeRoUnpinned`: `TailReclaim` selects mutable `rw`     *)
-(*     before retained immutable `ro` while `ro` has an unpinned tail      *)
+(*     before retained immutable `ro` while `ro` still has releasable      *)
+(*     segments (violates `TailReclaimSafe`).                              *)
+(*   - `DeadlockedWriteArenaBound`: non-preempting `TailReclaimRw` bounds  *)
+(*     mutable `rw` at or below `rwRunReach` while `rwRunReach > 0`        *)
 (*     (violates `TailReclaimSafe`).                                       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
@@ -48,12 +51,13 @@ VARIABLES
     rwRunReach,    \* 0..MaxUnits: authoritative running_reach on `rw`
     badCapResize,  \* history flag: Resize exceeded an active writer peer's mapped ceiling
     badTailBelow,  \* history flag: TailReclaim shrunk below running_reach
-    badTailOrder,  \* history flag: TailReclaim picked `rw` while `ro` had unpinned tail
-    roReclaimed    \* history flag: retained `ro` unpinned tail was reclaimed (witness)
+    badTailOrder,  \* history flag: TailReclaim picked `rw` while `ro` still had releasable tail
+    badRwStarve,   \* history flag: TailReclaimRw bounded `rw` <= `rwRunReach` while running > 0
+    roReclaimed    \* history flag: retained `ro` tail was reclaimed (witness)
 
 vars == <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
           roReach, roRunReach, rwReach, rwRunReach,
-          badCapResize, badTailBelow, badTailOrder, roReclaimed>>
+          badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
 \* True active-writer predicate (`BufferPool::peer_active_writer_spec`).
 TrueActiveWriter(caller, peer) ==
@@ -84,8 +88,12 @@ ActivePeerCap(caller) ==
 SafeReclaimBound(runReach, reach) ==
     IF On("ReclaimBelowReach") THEN 0 ELSE Min2(runReach, reach)
 
-\* Retained `ro` has unpinned tail units strictly above `roRunReach`.
-RoHasUnpinnedTail == roReach > roRunReach
+\* Retained `ro` still holds releasable tail segments (`NoReclaimRwBeforeRoReleasable`).
+RoHasReleasable == roReach > 0
+
+\* Non-preempting switch reclaim bound admission (`allows_switch_reclaim_bound`).
+AllowsSwitchReclaimBound(retained, hasRoReleasable, runReach, target) ==
+    retained \/ (~hasRoReleasable /\ (runReach = 0 \/ target > runReach))
 
 Init ==
     /\ open = Sessions
@@ -102,6 +110,7 @@ Init ==
     /\ badCapResize = FALSE
     /\ badTailBelow = FALSE
     /\ badTailOrder = FALSE
+    /\ badRwStarve = FALSE
     /\ roReclaimed = FALSE
 
 \* A session maps additional segments up to `MaxUnits`.
@@ -112,7 +121,7 @@ GrowMapped(s, u) ==
     /\ mapped' = [mapped EXCEPT ![s] = u]
     /\ UNCHANGED <<open, trial, activeOwners, lentOwners, ledgerSize, capLifted,
                    roReach, roRunReach, rwReach, rwRunReach,
-                   badCapResize, badTailBelow, badTailOrder, roReclaimed>>
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
 \* Predecessor lends an active owner; when its last active owner is lent, it
 \* transitions to a passive drained lender and emits `Output::RegionCapLifted`.
@@ -125,7 +134,7 @@ LendOwner(s) ==
     /\ capLifted' = (capLifted \/ activeOwners[s] = 1)
     /\ UNCHANGED <<open, trial, mapped, ledgerSize,
                    roReach, roRunReach, rwReach, rwRunReach,
-                   badCapResize, badTailBelow, badTailOrder, roReclaimed>>
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
 \* A lent owner returns once the successor has grown to full capacity to import it.
 ReturnLent(s) ==
@@ -135,7 +144,7 @@ ReturnLent(s) ==
     /\ lentOwners' = [lentOwners EXCEPT ![s] = @ - 1]
     /\ UNCHANGED <<open, trial, mapped, activeOwners, ledgerSize, capLifted,
                    roReach, roRunReach, rwReach, rwRunReach,
-                   badCapResize, badTailBelow, badTailOrder, roReclaimed>>
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
 \* Trial promotion commits, ending trial coexistence and lifting peer caps.
 CommitTrial(s) ==
@@ -145,7 +154,7 @@ CommitTrial(s) ==
     /\ capLifted' = TRUE
     /\ UNCHANGED <<open, mapped, activeOwners, lentOwners, ledgerSize,
                    roReach, roRunReach, rwReach, rwRunReach,
-                   badCapResize, badTailBelow, badTailOrder, roReclaimed>>
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
 \* An idle session with no active or lent owners closes, lifting peer caps.
 CloseSession(s) ==
@@ -157,7 +166,7 @@ CloseSession(s) ==
     /\ capLifted' = TRUE
     /\ UNCHANGED <<trial, mapped, activeOwners, lentOwners, ledgerSize,
                    roReach, roRunReach, rwReach, rwRunReach,
-                   badCapResize, badTailBelow, badTailOrder, roReclaimed>>
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
 \* `BufferPool::resize`: clamps `target` to `ActivePeerCap(s)` (unless hazard).
 Resize(s, target) ==
@@ -174,13 +183,23 @@ Resize(s, target) ==
           /\ badCapResize' = (badCapResize \/ viol)
     /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, capLifted,
                    roReach, roRunReach, rwReach, rwRunReach,
-                   badTailBelow, badTailOrder, roReclaimed>>
+                   badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
-\* `BufferPool` tail reclaim: prioritizes retained `ro` unpinned tail strictly
-\* before local `rw`, and never shrinks below `SafeReclaimBound(runReach, reach)`.
+\* Dual-arena `refill_immutable` + `evacuate_tail` compacts live blocks in `ro`
+\* downward below a lowered bound while active decode continues in `rw`.
+CompactRoTail ==
+    /\ roRunReach > 0
+    /\ roRunReach' = roRunReach - 1
+    /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
+                   roReach, rwReach, rwRunReach,
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
+
+\* `BufferPool` tail reclaim: prioritizes retained `ro` strictly before local
+\* `rw`, never shrinks below `SafeReclaimBound(runReach, reach)`, and never
+\* starves active decode by bounding `rw` at or below `rwRunReach`.
 TailReclaimRo(target) ==
     /\ target \in 0..MaxUnits
-    /\ RoHasUnpinnedTail
+    /\ roReach > roRunReach
     /\ LET bound == SafeReclaimBound(roRunReach, roReach)
            newReach == Max2(target, bound)
        IN /\ newReach < roReach
@@ -188,24 +207,27 @@ TailReclaimRo(target) ==
           /\ badTailBelow' = (badTailBelow \/ newReach < roRunReach)
           /\ roReclaimed' = TRUE
     /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
-                   roRunReach, rwReach, rwRunReach, badCapResize, badTailOrder>>
+                   roRunReach, rwReach, rwRunReach, badCapResize, badTailOrder, badRwStarve>>
 
 TailReclaimRw(target) ==
     /\ target \in 0..MaxUnits
-    /\ rwReach > rwRunReach
-    /\ (~RoHasUnpinnedTail \/ On("ReclaimRwBeforeRoUnpinned"))
+    /\ rwReach > 0
+    /\ (~RoHasReleasable \/ On("ReclaimRwBeforeRoUnpinned"))
+    /\ ((rwRunReach = 0 \/ target > rwRunReach) \/ On("DeadlockedWriteArenaBound"))
     /\ LET bound == SafeReclaimBound(rwRunReach, rwReach)
-           newReach == Max2(target, bound)
+           newReach == IF On("DeadlockedWriteArenaBound") THEN target ELSE Max2(target, bound)
        IN /\ newReach < rwReach
           /\ rwReach' = newReach
           /\ badTailBelow' = (badTailBelow \/ newReach < rwRunReach)
-          /\ badTailOrder' = (badTailOrder \/ RoHasUnpinnedTail)
+          /\ badTailOrder' = (badTailOrder \/ RoHasReleasable)
+          /\ badRwStarve' = (badRwStarve \/ (rwRunReach > 0 /\ target <= rwRunReach))
     /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
                    roReach, roRunReach, rwRunReach, badCapResize, roReclaimed>>
 
 Next ==
     \/ \E s \in Sessions, u \in 1..MaxUnits : GrowMapped(s, u) \/ Resize(s, u)
     \/ \E s \in Sessions : LendOwner(s) \/ ReturnLent(s) \/ CommitTrial(s) \/ CloseSession(s)
+    \/ CompactRoTail
     \/ \E t \in 0..MaxUnits : TailReclaimRo(t) \/ TailReclaimRw(t)
 
 Spec == Init /\ [][Next]_vars
@@ -233,6 +255,7 @@ TypeOK ==
     /\ badCapResize \in BOOLEAN
     /\ badTailBelow \in BOOLEAN
     /\ badTailOrder \in BOOLEAN
+    /\ badRwStarve \in BOOLEAN
     /\ roReclaimed \in BOOLEAN
 
 ActiveWriterCapExact == ~badCapResize
@@ -240,6 +263,7 @@ ActiveWriterCapExact == ~badCapResize
 TailReclaimSafe ==
     /\ ~badTailBelow
     /\ ~badTailOrder
+    /\ ~badRwStarve
     /\ roRunReach <= roReach
     /\ rwRunReach <= rwReach
 

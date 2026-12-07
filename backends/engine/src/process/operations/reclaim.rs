@@ -876,6 +876,24 @@ pub(super) fn reclaim_gpu_with_budgets(
     let mut any_unshared = false;
     let mut credited_peers: BTreeSet<[u8; 16]> = BTreeSet::new();
     let mut deferred: Vec<ReclaimCandidate> = Vec::new();
+    let has_unshared_tail = |table: &[(storage::Segment, u32, u32)], retained: bool| -> bool {
+        let shared = if retained {
+            &shared_segments
+        } else {
+            &empty_shared
+        };
+        table
+            .iter()
+            .skip(1)
+            .any(|(seg, _, _)| !shared.contains(seg))
+    };
+    // Track how many retained read-only cache candidates (`kv_ro`) still hold unshared releasable
+    // segments on this GPU so `allows_switch_reclaim_bound` enforces `NoReclaimRwBeforeRoReleasable`
+    // across both Pass 1 and Pass 2 without touching writable `kv_rw`.
+    let mut retained_releasable = candidates
+        .iter()
+        .filter(|c| c.retained && has_unshared_tail(&c.table, c.retained))
+        .count();
 
     // Pass 1: Fast harvest across EVERY candidate region before waiting on ANY pinned region.
     // Harvests already-empty tails above `reach` (even on pinned regions), offloads unheld cached
@@ -887,6 +905,7 @@ pub(super) fn reclaim_gpu_with_budgets(
         if remaining == 0 {
             break;
         }
+        let had_retained = candidate.retained && has_unshared_tail(&candidate.table, true);
         let region_shared = if candidate.retained {
             &shared_segments
         } else {
@@ -899,9 +918,18 @@ pub(super) fn reclaim_gpu_with_budgets(
             candidate.unit_bytes,
             remaining,
         ) else {
+            if had_retained {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
             continue;
         };
         any_unshared = true;
+        // Enforce `NoReclaimRwBeforeRoReleasable`: never touch writable `kv_rw` while any retained
+        // read-only cache (`kv_ro`) still has releasable segments on this GPU.
+        if !candidate.retained && retained_releasable > 0 {
+            held_by_running = true;
+            continue;
+        }
         let inbox = schedulers
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
@@ -916,8 +944,9 @@ pub(super) fn reclaim_gpu_with_budgets(
             && state.reach > kept
         {
             let part = candidate.part_bytes.max(1);
+            let running_reach_bytes = u64::from(state.running_reach).saturating_mul(part);
             let safe_bytes = hlse_core::buffer_pool::safe_reclaim_bound(
-                u64::from(state.running_reach).saturating_mul(part),
+                running_reach_bytes,
                 u64::from(state.reach).saturating_mul(part),
             );
             let safe_units = u32::try_from(safe_bytes.div_ceil(part)).unwrap_or(u32::MAX);
@@ -929,35 +958,46 @@ pub(super) fn reclaim_gpu_with_budgets(
                 .filter(|&pos| pos >= 1 && pos < candidate.table.len());
             if let Some(pos) = partial_pos {
                 let partial_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);
-                let deadline = Instant::now() + fast_wait;
-                let empty_outcome = ask(std::slice::from_ref(inbox), |reply| {
-                    Message::Bound(candidate.number, partial_kept, deadline, false, reply)
-                })?
-                .into_iter()
-                .next();
-                match empty_outcome {
-                    Some(Bounded::Reached(_)) | None => {
-                        let released = release_region_tail(
-                            &release_ctx,
-                            &mut candidate,
-                            pos,
-                            "empty_tail",
-                            &mut credited_peers,
-                        )?;
-                        freed_bytes = freed_bytes.saturating_add(released);
-                        released_empty_tail = released > 0;
+                let partial_kept_bytes = u64::from(partial_kept).saturating_mul(part);
+                if hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                    candidate.retained,
+                    retained_releasable > 0,
+                    running_reach_bytes,
+                    partial_kept_bytes,
+                ) {
+                    let deadline = Instant::now() + fast_wait;
+                    let empty_outcome = ask(std::slice::from_ref(inbox), |reply| {
+                        Message::Bound(candidate.number, partial_kept, deadline, false, reply)
+                    })?
+                    .into_iter()
+                    .next();
+                    match empty_outcome {
+                        Some(Bounded::Reached(_)) | None => {
+                            let released = release_region_tail(
+                                &release_ctx,
+                                &mut candidate,
+                                pos,
+                                "empty_tail",
+                                &mut credited_peers,
+                            )?;
+                            freed_bytes = freed_bytes.saturating_add(released);
+                            released_empty_tail = released > 0;
+                        }
+                        Some(Bounded::Ended(_)) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Some(Bounded::Held { .. } | Bounded::Unkept { .. }) => {}
                     }
-                    Some(Bounded::Ended(_)) => {
-                        cancelled = true;
-                        break;
-                    }
-                    Some(Bounded::Held { .. } | Bounded::Unkept { .. }) => {}
                 }
             }
         }
 
         let remaining = bytes.saturating_sub(freed_bytes);
         if remaining == 0 {
+            if had_retained && !has_unshared_tail(&candidate.table, true) {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
             break;
         }
         let Some((first, kept)) = tail_plan(
@@ -967,6 +1007,9 @@ pub(super) fn reclaim_gpu_with_budgets(
             candidate.unit_bytes,
             remaining,
         ) else {
+            if had_retained && !has_unshared_tail(&candidate.table, true) {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
             continue;
         };
         if released_empty_tail {
@@ -978,6 +1021,10 @@ pub(super) fn reclaim_gpu_with_budgets(
         // (`kv_ro`) in Pass 1 BEFORE touching writable workspace (`kv_rw`), then defer any
         // remaining pinned shortfall to Pass 2.
         let past_running = tail.as_ref().map_or(0, |(state, _)| state.past_running);
+        let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
+            u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
+        });
+        let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
         if past_running > 0 {
             if candidate.retained
                 && let Some((ref state, _)) = tail
@@ -1075,12 +1122,26 @@ pub(super) fn reclaim_gpu_with_budgets(
                         Some(Bounded::Unkept { .. }) => {}
                     }
                     if freed_bytes >= bytes {
+                        if had_retained && !has_unshared_tail(&candidate.table, true) {
+                            retained_releasable = retained_releasable.saturating_sub(1);
+                        }
                         break;
                     }
                 }
             }
             held_by_running = true;
-            if tail_plan(
+            if had_retained && !has_unshared_tail(&candidate.table, true) {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
+            // Enforce `NoStarveWriteArena`: only defer into Pass 2 when `allows_switch_reclaim_bound`
+            // permits a non-preempting bound (retained `kv_ro` compacts via `evacuate_tail`;
+            // writable `kv_rw` must never be blocked below `running_reach` while requests run).
+            if hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                candidate.retained,
+                retained_releasable > 0,
+                running_reach_bytes,
+                kept_bytes,
+            ) && tail_plan(
                 &candidate.table,
                 region_shared,
                 candidate.reserved,
@@ -1090,6 +1151,18 @@ pub(super) fn reclaim_gpu_with_budgets(
             .is_some()
             {
                 deferred.push(candidate);
+            }
+            continue;
+        }
+
+        if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
+            candidate.retained,
+            retained_releasable > 0,
+            running_reach_bytes,
+            kept_bytes,
+        ) {
+            if running_reach_bytes > 0 {
+                held_by_running = true;
             }
             continue;
         }
@@ -1154,7 +1227,18 @@ pub(super) fn reclaim_gpu_with_budgets(
                     )?;
                     freed_bytes = freed_bytes.saturating_add(released);
                 }
-                if requests > 0 && bytes > freed_bytes {
+                if had_retained && !has_unshared_tail(&candidate.table, true) {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
+                if requests > 0
+                    && bytes > freed_bytes
+                    && hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                        candidate.retained,
+                        retained_releasable > 0,
+                        u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
+                        kept_bytes,
+                    )
+                {
                     deferred.push(candidate);
                 }
                 continue;
@@ -1174,6 +1258,9 @@ pub(super) fn reclaim_gpu_with_budgets(
                 &mut credited_peers,
             )?;
             freed_bytes = freed_bytes.saturating_add(released);
+        }
+        if had_retained && !has_unshared_tail(&candidate.table, true) {
+            retained_releasable = retained_releasable.saturating_sub(1);
         }
     }
 
@@ -1211,6 +1298,19 @@ pub(super) fn reclaim_gpu_with_budgets(
                 .ok_or_else(|| stopped(candidate.scheduler))?;
 
             let tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
+            let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
+                u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
+            });
+            let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
+            if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                candidate.retained,
+                retained_releasable > 0,
+                running_reach_bytes,
+                kept_bytes,
+            ) {
+                held_by_running = true;
+                continue;
+            }
             if let Some((ref state, ref unheld_keys)) = tail {
                 offload_tail_unheld(
                     schedulers,
@@ -1638,10 +1738,13 @@ mod tests {
         let ordered = reclaimable_tail_order(&vec![mutable_empty, immutable_partial]);
         assert_eq!(ordered[0].region, 1);
 
-        // A fully pinned region with zero unpinned tail still yields to an unpinned region.
+        // Even when a retained ImmutableArena has live blocks near its tail (`unpinned_tail = 0`),
+        // it still holds releasable segments and must strictly precede draining local MutableArena
+        // (`NoReclaimRwBeforeRoReleasable`) so active decode never starves.
         let immutable_pinned = make(1, true, 32 * gib, 32 * gib, 0, 0);
         let ordered = reclaimable_tail_order(&vec![immutable_pinned, mutable_empty]);
-        assert_eq!(ordered[0].region, 0);
+        assert_eq!(ordered[0].region, 1);
+        assert_eq!(ordered[1].region, 0);
     }
 
     #[test]

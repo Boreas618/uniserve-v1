@@ -2265,10 +2265,10 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
-    /// `DemoteUnheld`: stores to the host tier only the **unheld** published blocks
-    /// (`holder_count == 0`) of classes in `hosted ∪ switch_hosted` named by
-    /// `BufferPool::tail_unheld_blocks` that have not yet been offered, replying with
-    /// [`DemotedUnheld`] once all issued stores finish.
+    /// `DemoteUnheld`: offloads to the host tier and immediately demotes from device only the
+    /// **unheld** published blocks (`holder_count == 0`) of classes in `hosted ∪ switch_hosted`
+    /// named by `BufferPool::tail_unheld_blocks`, replying with [`DemotedUnheld`] once all issued
+    /// host stores finish (with already-stored blocks evicted immediately via `Input::Demote`).
     fn demote_unheld(
         &mut self,
         _region: u8,
@@ -2286,7 +2286,7 @@ impl Scheduler {
                 by_class: earlier.by_class,
             });
         }
-        let pending = self.store_unoffered_unheld(unheld_keys);
+        let pending = self.demote_unheld_blocks(unheld_keys);
         self.demoting_unheld = Some(DemoteUnheld {
             reply,
             pending,
@@ -2297,12 +2297,15 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
-    /// Stores to the host tier only the unheld (`holder_count == 0`) published blocks in
-    /// `unheld_keys` of classes with an active steady-state or switch-temporary host tier that
-    /// have not yet been offered.
-    fn store_unoffered_unheld(&mut self, unheld_keys: &[storage::Key]) -> HashSet<storage::Key> {
+    /// Offloads to the host tier and evicts from device (`Input::Demote`) only the unheld
+    /// (`holder_count == 0`) published blocks in `unheld_keys` of classes with an active
+    /// steady-state or switch-temporary host tier. Blocks not yet in the host tier copy to host
+    /// first and evict atomically upon `StoreEnd::Held`; blocks already in the host tier evict
+    /// from device immediately so they do not linger in a pinned reclaim tail.
+    fn demote_unheld_blocks(&mut self, unheld_keys: &[storage::Key]) -> HashSet<storage::Key> {
         let unheld_set: HashSet<storage::Key> = unheld_keys.iter().copied().collect();
-        let mut unoffered = Vec::new();
+        let mut to_demote = Vec::new();
+        let mut in_flight = HashSet::new();
         let mut seen = HashSet::new();
         let contexts = self.serving.contexts();
         for group in 0..self.groups.len() {
@@ -2319,21 +2322,26 @@ impl Scheduler {
                 let key = storage::Key(digest.0);
                 if unheld_set.contains(&key)
                     && contexts.holder_count(group, &digest) == 0
-                    && !self.offered.contains(&key)
                     && seen.insert(key)
                 {
-                    unoffered.push((block, key));
+                    if self.storing.contains_key(&key) {
+                        in_flight.insert(key);
+                    } else {
+                        to_demote.push((block, key));
+                    }
                 }
             }
         }
         self.issuing = Some(HashSet::new());
-        for (block, key) in unoffered {
+        for (block, key) in to_demote {
             self.offered.insert(key);
-            self.take(Input::Store { block });
+            self.take(Input::Demote { block });
         }
         self.perform();
-        let issued = self.issuing.take().unwrap_or_default();
+        let mut issued = self.issuing.take().unwrap_or_default();
+        issued.extend(in_flight);
         self.flush_stores();
+        self.flush_evicts();
         issued
     }
 

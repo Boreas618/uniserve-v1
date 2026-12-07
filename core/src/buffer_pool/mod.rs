@@ -63,7 +63,10 @@ pub use arena::ArenaState;
 pub use expand::{DualExpandPolicy, DualSide, ExpandInput, ExpandOutput, ExpandRule};
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
-pub use state::{TailReclaimEntry, TailReclaimPlan, reclaimable_tail_order, safe_reclaim_bound};
+pub use state::{
+    TailReclaimEntry, TailReclaimPlan, allows_switch_reclaim_bound, reclaimable_tail_order,
+    safe_reclaim_bound,
+};
 
 use arena::Arenas;
 #[cfg(verus_keep_ghost)]
