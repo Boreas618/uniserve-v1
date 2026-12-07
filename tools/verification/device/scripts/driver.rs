@@ -16,7 +16,8 @@ use std::process;
 
 use hlse_core::buffer_pool::expand::{DualExpandPolicy, ExpandInput, ExpandOutput, ExpandRule};
 use hlse_core::dual_pool::{
-    DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, SlotHandle, Subregion,
+    DualPool, DualPoolInput, DualPoolOutput, DualPoolRule, MigrateDir, RetireKind, SlotHandle,
+    Subregion,
 };
 use hlse_core::machine::Machine;
 
@@ -414,9 +415,31 @@ fn main() {
                         let sub = parse_subregion(arg1);
                         let owned = st.pool.owned_count(sub);
                         assert!(owned >= 1);
+                        let mapped_before = st.pool.mapped_held(sub);
+                        let mapped_after = st
+                            .pool
+                            .detach_mapped_after(sub, owned - 1)
+                            .expect("design trace never detaches while peer borrows");
+                        if mapped_after < mapped_before {
+                            st.pool.take(DualPoolInput::Detach {
+                                subregion: sub,
+                                keep_owned: owned - 1,
+                                bounded_mapped: mapped_after + 1,
+                                lease_drained: true,
+                                publish_drained: true,
+                            });
+                            let refused = drain_pool(&mut st.pool);
+                            assert_eq!(
+                                refused,
+                                vec![DualPoolOutput::Refused {
+                                    rule: DualPoolRule::UnboundedMappedSlot
+                                }]
+                            );
+                        }
                         st.pool.take(DualPoolInput::Detach {
                             subregion: sub,
                             keep_owned: owned - 1,
+                            bounded_mapped: mapped_after,
                             lease_drained: true,
                             publish_drained: true,
                         });

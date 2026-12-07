@@ -110,8 +110,8 @@ pub(crate) fn release(
     region: u8,
     units: u32,
 ) -> Result<(Released, u64)> {
-    let (from, released, part_bytes, groups) = {
-        let mut head = lock(head);
+    let (index, unsegmented, reserved, part_bytes, groups, table) = {
+        let head = lock(head);
         let (open, opened) = session(&head)?;
         let index = index_of(opened, region)?;
         let stated = open
@@ -119,10 +119,50 @@ pub(crate) fn release(
             .get(index)
             .context("the session states no such region")?;
         let unsegmented = dual_mutable_regions(open).contains(&index);
-        let (reserved, part_bytes) = (stated.reserved, stated.part_bytes);
         let groups = groups_of(open, index);
         let table = region_segment_table(open, opened, binding, index, region, &groups)?;
+        (
+            index,
+            unsegmented,
+            stated.reserved,
+            stated.part_bytes,
+            groups,
+            table,
+        )
+    };
 
+    let bounded_mapped =
+        crate::process::operations::reclaim::bounded_mapped_segments(&table, reserved, units);
+
+    if let Some(info) = binding.dual_reclaim_info(&groups, region)? {
+        if info.peer_borrowed > 0 {
+            tracing::info!(
+                region,
+                units,
+                peer_region = info.peer_region,
+                peer_borrowed = info.peer_borrowed,
+                "deferring dual-arena segment withdrawal while peer subregion still borrows handles"
+            );
+            return Ok((Vec::new(), 0));
+        }
+        // When `region` still maps borrowed peer handles above `bounded_mapped` without crossing
+        // into its own owned segments yet (`bounded_mapped >= table.len()`), park the freed
+        // borrowed tail into `DualPool::free_slots` so the peer subregion can detach without holes.
+        if info.borrowed_tail > 0 && bounded_mapped < info.mapped {
+            let parkable = info
+                .mapped
+                .saturating_sub(bounded_mapped)
+                .min(info.borrowed_tail);
+            if parkable > 0 && (bounded_mapped as usize) >= table.len() {
+                binding.park_dual_segments(&groups, region, parkable)?;
+                binding.place_peers(&mut lock(head), Some(&groups))?;
+                return Ok((Vec::new(), 0));
+            }
+        }
+    }
+
+    let (from, released) = {
+        let mut head = lock(head);
         let end = reserved.saturating_add(units);
         let first = table
             .iter()
@@ -147,14 +187,18 @@ pub(crate) fn release(
             .skip(from)
             .map(|&(_, _, units)| u64::from(units))
             .sum();
-        (from, released, part_bytes, groups)
+        (from, released)
     };
     if released == 0 {
         return Ok((Vec::new(), 0));
     }
 
-    let devices =
-        binding.release_segments(&groups, region, u32::try_from(from).unwrap_or(u32::MAX))?;
+    let devices = binding.release_segments_bounded(
+        &groups,
+        region,
+        u32::try_from(from).unwrap_or(u32::MAX),
+        bounded_mapped,
+    )?;
     binding.place_peers(&mut lock(head), Some(&groups))?;
     Ok((devices, released.saturating_mul(part_bytes)))
 }

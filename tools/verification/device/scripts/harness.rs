@@ -657,6 +657,7 @@ fn check_dual_pool() {
     dpool.take(DualPoolInput::Detach {
         subregion: Subregion::Immutable,
         keep_owned: 0,
+        bounded_mapped: 0,
         lease_drained: true,
         publish_drained: true,
     });
@@ -668,6 +669,81 @@ fn check_dual_pool() {
                 "Detach(Immutable) dropped peer Mutable handle: owned_count(Mutable)={}",
                 dpool.owned_count(Subregion::Mutable)
             ),
+        );
+    }
+
+    // 3. NoBorrowedPeerDetach: detaching Immutable while Mutable borrows an Immutable handle
+    //    must be refused with BorrowedByPeer rather than punching an ordinal hole.
+    let mut bpool = DualPool::new(4);
+    for id in [20u64, 21u64] {
+        bpool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Immutable,
+                column: 0,
+            },
+        });
+        let _ = drain_dual_pool(&mut bpool);
+    }
+    bpool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 1,
+    });
+    let _ = drain_dual_pool(&mut bpool);
+    bpool.take(DualPoolInput::ObserveLeaseDrain);
+    bpool.take(DualPoolInput::ObservePublishDrain);
+    bpool.take(DualPoolInput::CompleteRetire);
+    let _ = drain_dual_pool(&mut bpool);
+    bpool.take(DualPoolInput::Detach {
+        subregion: Subregion::Immutable,
+        keep_owned: 1,
+        bounded_mapped: 0,
+        lease_drained: true,
+        publish_drained: true,
+    });
+    let out = drain_dual_pool(&mut bpool);
+    if out
+        != vec![DualPoolOutput::Refused {
+            rule: DualPoolRule::BorrowedByPeer,
+        }]
+    {
+        violate(
+            "NoBorrowedPeerDetach",
+            format_args!("Detach(Immutable) while peer borrows got {out:?}"),
+        );
+    }
+
+    // 4. NoUnboundedDetach: detaching below bounded_mapped must be refused with
+    //    UnboundedMappedSlot rather than unmapping live pages.
+    let mut upool = DualPool::new(4);
+    for id in [30u64, 31u64] {
+        upool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Immutable,
+                column: 0,
+            },
+        });
+        let _ = drain_dual_pool(&mut upool);
+    }
+    upool.take(DualPoolInput::Detach {
+        subregion: Subregion::Immutable,
+        keep_owned: 1,
+        bounded_mapped: 2,
+        lease_drained: true,
+        publish_drained: true,
+    });
+    let out = drain_dual_pool(&mut upool);
+    if out
+        != vec![DualPoolOutput::Refused {
+            rule: DualPoolRule::UnboundedMappedSlot,
+        }]
+    {
+        violate(
+            "NoUnboundedDetach",
+            format_args!("Detach(Immutable) below bounded_mapped got {out:?}"),
         );
     }
 }

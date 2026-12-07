@@ -48,3 +48,27 @@ impl SegmentReach {
         }
     }
 }
+
+/// Authoritative dual-arena [`hlse_core::dual_pool::DualPool`] layout snapshot for one subregion
+/// (`Immutable` or `Mutable`) used by switch reclaim, shrink, and sleep so callers always bound
+/// mapped coordinates and return peer-borrowed handles before detaching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DualReclaimInfo {
+    /// Buffer-pool region number of the opposite dual-arena subregion (`kv_rw` for `kv_ro` and
+    /// vice versa).
+    pub peer_region: u8,
+    /// Currently mapped segments of this subregion (`ro_held` or `rw_held`).
+    pub mapped: u32,
+    /// Currently mapped segments of `peer_region`.
+    pub peer_mapped: u32,
+    /// Handles owned by this subregion currently borrowed and mapped inside `peer_region`.
+    pub peer_borrowed: u32,
+    /// Handles owned by this subregion currently parked in `DualPool::free_slots`.
+    pub parked_owned: u32,
+    /// Handles owned by `peer_region` currently borrowed at the tail of this subregion.
+    pub borrowed_tail: u32,
+    /// Total handles owned by this subregion across mapped and parked slots.
+    pub owned: u32,
+    /// Units per physical segment.
+    pub seg_units: u32,
+}

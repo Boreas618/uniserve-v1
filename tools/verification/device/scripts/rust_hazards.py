@@ -238,6 +238,28 @@ DEVICE_MODEL = rh.ModelSpec(
             ),
         ),
         rh.HazardSpec(
+            name="DetachWhilePeerBorrows",
+            expected_prop=r"NoBorrowedPeerDetach",
+            mutations=(
+                _dual(
+                    "if peer_borrowed > 0 {",
+                    "if false && peer_borrowed > 0 {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="DetachUnboundedMapped",
+            expected_prop=r"NoUnboundedDetach",
+            mutations=(
+                _dual(
+                    "if mapped_after < mapped_before"
+                    " && mapped_after < bounded_mapped {",
+                    "if false && mapped_after < mapped_before"
+                    " && mapped_after < bounded_mapped {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
             name="ExpandWhileShared",
             expected_prop=r"ExpandSingleSession",
             mutations=(

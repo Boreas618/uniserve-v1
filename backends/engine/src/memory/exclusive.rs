@@ -209,6 +209,19 @@ pub trait ExclusiveStorage {
         segments: &[usize],
     ) -> Result<()>;
 
+    /// Unmaps and releases the mapped parts `segments`, and drops the retained Storage Server keys
+    /// for BOTH `segments` and `key_parts` (whose CUDA handles were already released from the
+    /// parked free pool without touching any mapped VA slot) in a single retention update.
+    fn release_segments_with_keys(
+        &self,
+        config: &SegmentedConfig<'_>,
+        storage: &Storage,
+        segments: &[usize],
+        _key_parts: &[usize],
+    ) -> Result<()> {
+        self.release_segments(config, storage, segments)
+    }
+
     /// Gives back the storage of the parts `segments` across all `(config, storage)` planes
     /// together, allowing implementations backed by a Storage Server to release every plane's
     /// keys in one retention update instead of one per plane.

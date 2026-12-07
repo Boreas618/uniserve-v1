@@ -2023,6 +2023,55 @@ impl ExclusiveStorage for StorageClient {
         self.release_many(&[(config, storage)], segments)
     }
 
+    /// Unmaps `segments` and drops Storage Server retained keys for both `segments` and
+    /// already-parked `key_parts` in one retention RPC.
+    fn release_segments_with_keys(
+        &self,
+        config: &SegmentedConfig<'_>,
+        storage: &Storage,
+        segments: &[usize],
+        key_parts: &[usize],
+    ) -> Result<()> {
+        if segments.is_empty() && key_parts.is_empty() {
+            return Ok(());
+        }
+        let unmapped = std::time::Instant::now();
+        if !segments.is_empty() {
+            storage.release_segments(segments)?;
+        }
+        let unmapping = unmapped.elapsed();
+
+        let began = std::time::Instant::now();
+        let mut state = lock(&self.state);
+        let locked = began.elapsed();
+        let gpu = state.gpu(config.device)?;
+        let mut given = BTreeSet::new();
+        for &index in key_parts {
+            let Some(part) = config.parts.get(index) else {
+                continue;
+            };
+            if !part.is_retained() {
+                continue;
+            }
+            let key = self.part_key(config.name, part, &gpu)?;
+            state.taken.remove(&key);
+            given.insert(key);
+        }
+
+        let retaining = std::time::Instant::now();
+        let released = self.release_keys(&mut state, &given, "giving back segments");
+        tracing::info!(
+            segments = segments.len(),
+            parked_keys = key_parts.len(),
+            planes = 1usize,
+            lock_ms = locked.as_millis() as u64,
+            unmap_ms = unmapping.as_millis() as u64,
+            retain_ms = retaining.elapsed().as_millis() as u64,
+            "the stages of a give-back of segments"
+        );
+        released
+    }
+
     /// Unmaps the parts `segments` across every plane in `releases` and drops all of their
     /// retained keys at the Storage Server in a single `list` + `retain` round trip.
     fn release_many(

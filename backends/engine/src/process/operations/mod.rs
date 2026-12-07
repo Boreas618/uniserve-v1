@@ -201,7 +201,17 @@ pub(crate) fn shrink_for_limits(
 
             let scheduler = epoch::scheduler_of(open, opened, number)?;
             let kept = start.saturating_sub(stated.reserved);
-            releases.push((index, number, scheduler, first, kept, unsegmented));
+            releases.push((
+                index,
+                number,
+                scheduler,
+                first,
+                kept,
+                stated.reserved,
+                table,
+                groups,
+                unsegmented,
+            ));
         }
     }
 
@@ -215,71 +225,164 @@ pub(crate) fn shrink_for_limits(
         }
     }
 
-    for (index, number, scheduler, first, kept, unsegmented) in releases {
+    for (index, number, scheduler, first, kept, reserved, table, groups, unsegmented) in releases {
         // The region gives back its units from the segment's first on; the requests that hold
         // some of them run on, and the scheduler responds once the region reached the units it
         // keeps, which it does as they let them go.
         let inbox = schedulers
             .get(scheduler)
             .ok_or_else(|| stopped(scheduler))?;
-        if demote {
-            let demoted = ask(std::slice::from_ref(inbox), |reply| {
-                Message::Demote(number, kept, reply)
+
+        let mut dual_info = binding.dual_reclaim_info(&groups, number)?;
+        if let Some(info) = dual_info
+            && info.peer_borrowed > 0
+            && info.seg_units > 0
+        {
+            let (peer_scheduler, peer_reserved) = {
+                let head = lock(head);
+                let (open, opened) = epoch::session(&head)?;
+                let peer_sched =
+                    epoch::scheduler_of(open, opened, info.peer_region).unwrap_or(scheduler);
+                let peer_res = opened
+                    .regions
+                    .iter()
+                    .position(|&(num, _)| num == info.peer_region)
+                    .and_then(|idx| open.regions.get(idx))
+                    .map_or(0, |r| r.reserved);
+                (peer_sched, peer_res)
+            };
+            let peer_inbox = schedulers
+                .get(peer_scheduler)
+                .ok_or_else(|| stopped(peer_scheduler))?;
+            let target_peer_segs = info.peer_mapped.saturating_sub(info.peer_borrowed);
+            let target_peer_units = target_peer_segs
+                .saturating_mul(info.seg_units)
+                .saturating_sub(peer_reserved);
+            if demote {
+                let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
+                    Message::Demote(info.peer_region, target_peer_units, reply)
+                })?;
+            }
+            let peer_deadline = Instant::now() + wait;
+            let peer_bounded = ask(std::slice::from_ref(peer_inbox), |reply| {
+                Message::Bound(
+                    info.peer_region,
+                    target_peer_units,
+                    peer_deadline,
+                    demote,
+                    reply,
+                )
             })?;
-            tracing::info!(
-                region = number,
-                kept,
-                demoted = demoted.first().copied().unwrap_or(0),
-                "the KV cache demoted the blocks its yield evicts to the host tier"
-            );
-        }
-        let deadline = Instant::now() + wait;
-        let bounded = ask(std::slice::from_ref(inbox), |reply| {
-            Message::Bound(number, kept, deadline, demote, reply)
-        })?;
-        match bounded.first() {
-            Some(Bounded::Reached(_)) | None => {}
-            Some(Bounded::Held {
-                units,
-                reach,
-                requests,
-            }) => bail!(
-                "region {number} still holds {units} units after {} s, the update's preparation \
-                 bound: its pages reach unit {reach}, {} units past the {kept} a release of its \
-                 tail keeps, and {requests} running requests hold pages there",
-                wait.as_secs(),
-                reach.saturating_sub(kept)
-            ),
-            Some(Bounded::Ended(units)) => bail!(
-                "region {number} holds {units} units, past the {kept} a release of its tail \
-                 keeps: a drain or a new quota of the region ended its bound before its requests \
-                 let the units past it go"
-            ),
-            Some(Bounded::Unkept { requests }) => bail!(
-                "{requests} running requests hold region {number}'s pages past the {kept} units \
-                 a release of its tail keeps, and the host tier cannot keep their KV while they \
-                 give way: no host tier serves the region's classes, or a store of their blocks \
-                 failed"
-            ),
+            match peer_bounded.first() {
+                Some(Bounded::Reached(_)) | None => {
+                    binding.park_dual_segments(&groups, info.peer_region, info.peer_borrowed)?;
+                    binding.place_peers(&mut lock(head), Some(&groups))?;
+                    dual_info = binding.dual_reclaim_info(&groups, number)?;
+                }
+                Some(Bounded::Held {
+                    units,
+                    reach,
+                    requests,
+                }) => bail!(
+                    "peer region {} still borrows {} segments from region {number} (holds {units} \
+                     units after {} s, pages reach unit {reach}, {requests} running requests)",
+                    info.peer_region,
+                    info.peer_borrowed,
+                    wait.as_secs()
+                ),
+                Some(Bounded::Ended(units)) => bail!(
+                    "peer region {} holds {units} units while returning borrowed segments of \
+                     region {number}: a drain or new quota ended its bound",
+                    info.peer_region
+                ),
+                Some(Bounded::Unkept { requests }) => bail!(
+                    "{requests} running requests hold peer region {}'s borrowed pages from region \
+                     {number}, and the host tier cannot keep their KV while they give way",
+                    info.peer_region
+                ),
+            }
         }
 
-        // Withdraw and release the whole tail in one batch: `WeightBinding::release_segments`
+        let needs_mapped_bound = dual_info.is_none_or(|info| (first as u32) < info.mapped);
+        let bounded_mapped = if needs_mapped_bound {
+            if demote {
+                let demoted = ask(std::slice::from_ref(inbox), |reply| {
+                    Message::Demote(number, kept, reply)
+                })?;
+                tracing::info!(
+                    region = number,
+                    kept,
+                    demoted = demoted.first().copied().unwrap_or(0),
+                    "the KV cache demoted the blocks its yield evicts to the host tier"
+                );
+            }
+            let deadline = Instant::now() + wait;
+            let bounded = ask(std::slice::from_ref(inbox), |reply| {
+                Message::Bound(number, kept, deadline, demote, reply)
+            })?;
+            match bounded.first() {
+                Some(Bounded::Reached(reached_units)) => {
+                    reclaim::bounded_mapped_segments(&table, reserved, *reached_units)
+                }
+                None => u32::try_from(first).unwrap_or(u32::MAX),
+                Some(Bounded::Held {
+                    units,
+                    reach,
+                    requests,
+                }) => bail!(
+                    "region {number} still holds {units} units after {} s, the update's preparation \
+                     bound: its pages reach unit {reach}, {} units past the {kept} a release of its \
+                     tail keeps, and {requests} running requests hold pages there",
+                    wait.as_secs(),
+                    reach.saturating_sub(kept)
+                ),
+                Some(Bounded::Ended(units)) => bail!(
+                    "region {number} holds {units} units, past the {kept} a release of its tail \
+                     keeps: a drain or a new quota of the region ended its bound before its requests \
+                     let the units past it go"
+                ),
+                Some(Bounded::Unkept { requests }) => bail!(
+                    "{requests} running requests hold region {number}'s pages past the {kept} units \
+                     a release of its tail keeps, and the host tier cannot keep their KV while they \
+                     give way: no host tier serves the region's classes, or a store of their blocks \
+                     failed"
+                ),
+            }
+        } else {
+            dual_info.map_or(u32::try_from(first).unwrap_or(u32::MAX), |info| info.mapped)
+        };
+
+        // Withdraw and release the whole tail in one batch: `WeightBinding::release_segments_bounded`
         // detaches the segments on each rank's worker in <1 ms and performs the CUDA VMM unmaps
         // and Storage Server retention release off the worker thread, so serving batches keep
         // running without paying per-chunk RPC/unmap overhead.
-        let (from, withdrawn, groups) = {
+        let (from, withdrawn) = {
             let mut head = lock(head);
-            let groups = epoch::groups_of(epoch::session(&head)?.0, index);
             if unsegmented {
-                (first, Ok(()), groups)
+                (first, Ok(()))
             } else {
-                let (from, withdrawn) = epoch::withdraw_from(&mut head, index, first);
-                (from, withdrawn, groups)
+                epoch::withdraw_from(&mut head, index, first)
             }
         };
         // What the head withdrew is released whatever stopped the withdrawals.
-        binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
+        binding.release_segments_bounded(
+            &groups,
+            number,
+            u32::try_from(from).unwrap_or(u32::MAX),
+            bounded_mapped,
+        )?;
         binding.place_peers(&mut lock(head), Some(&groups))?;
+        if let Some(info) = dual_info
+            && let Some((ro_u, rw_u, free_u, _)) = binding.dual_pool_units(&groups, number)?
+        {
+            let rw_region = if unsegmented {
+                number
+            } else {
+                info.peer_region
+            };
+            let total_units = ro_u.saturating_add(rw_u).saturating_add(free_u);
+            let _ = inbox.send(Message::PoolCapacity(rw_region, total_units));
+        }
         withdrawn.context("withdrawing the KV cache's tail segments")?;
     }
     Ok(())
