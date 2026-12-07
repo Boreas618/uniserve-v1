@@ -631,6 +631,50 @@ pub(crate) proof fn lemma_step_retain_preserves(
     };
 }
 
+pub(crate) proof fn lemma_step_unretain_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    dropped: Set<(TensorKey, LocationId)>,
+)
+    requires
+        pre.spec_inv(),
+        spec_unretain(pre, post, proc_id, dropped),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+{
+    let ret = pre.retainer_of(proc_id);
+    lemma_drop_settle_tensor_inv(pre, post, gone_unretain(ret, dropped));
+
+    assert(post.dep_and_quota_inv());
+    assert(post.proc_inv());
+    assert(post.task_inv());
+    assert(post.reserved_live());
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
+        lemma_usage_le_frame(pre, post, dd, g);
+        assert(pre.fits(dd, g));
+    };
+    lemma_device_kept(pre, post, None);
+    lemma_outside_unchanged(pre, post);
+
+    // Unretain only removes `ret` and never adds any retainer.
+    assert(spec_scoped_step(pre, post)) by {
+        assert forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) implies {
+            &&& pre.tensors.contains_key(id)
+            &&& post.tensors[id] == SpecTensor { retainers: post.tensors[id].retainers, ..pre.tensors[id] }
+            &&& forall|r: Retainer| post.tensors[id].retainers.contains(r) ==> pre.tensors[id].retainers.contains(r)
+        } by {};
+    };
+}
+
 pub(crate) proof fn lemma_step_fenced_preserves(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,

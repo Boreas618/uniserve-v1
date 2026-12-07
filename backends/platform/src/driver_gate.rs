@@ -18,6 +18,9 @@ use hlse_core::graph_lease::{BipartiteGate, ThreadLockState};
 struct Gate {
     state: Mutex<BipartiteGate>,
     wake: Condvar,
+    /// Side-B callers deferring on `wake` without registering `waiters_b` so Side A retains
+    /// strict priority (`enter_b_prefer_a`). Checked on `exit_a` to avoid syscalls when zero.
+    deferred_b: std::sync::atomic::AtomicUsize,
 }
 
 impl Gate {
@@ -25,6 +28,7 @@ impl Gate {
         Self {
             state: Mutex::new(BipartiteGate::new()),
             wake: Condvar::new(),
+            deferred_b: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -47,13 +51,50 @@ impl Gate {
     fn exit_a(&self) {
         let mut state = crate::lock(&self.state);
         debug_assert!(state.active_a > 0);
-        if state.exit_a() {
+        if state.exit_a()
+            || (state.active_a == 0
+                && state.waiters_a == 0
+                && self.deferred_b.load(std::sync::atomic::Ordering::Acquire) > 0)
+        {
             self.wake.notify_all();
         }
     }
 
     fn enter_b(&self) {
         let mut state = crate::lock(&self.state);
+        if !state.can_enter_b() {
+            let waited = state.begin_wait_b();
+            while !state.can_enter_b() {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            let _ = state.finish_enter_b(waited);
+        } else {
+            let _ = state.finish_enter_b(false);
+        }
+    }
+
+    /// Side-B entry that strictly defers to active or waiting Side-A callers (live collective
+    /// graph launches) without registering `waiters_b` or flipping `prefer_a = false`.
+    ///
+    /// Deadlock-free because a thread looping here has not incremented `active_b` or `waiters_b`,
+    /// exerting zero blocking on `can_enter_a()`, and every Side-A exit calls `notify_all()`.
+    fn enter_b_prefer_a(&self) {
+        let mut state = crate::lock(&self.state);
+        if state.active_a > 0 || state.waiters_a > 0 {
+            self.deferred_b
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            while state.active_a > 0 || state.waiters_a > 0 {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            self.deferred_b
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
         if !state.can_enter_b() {
             let waited = state.begin_wait_b();
             while !state.can_enter_b() {
@@ -187,7 +228,7 @@ pub fn enter_driver_op() -> DriverOpGuard {
     let outer = ts.try_enter_driver_op();
     debug_assert!(outer.is_ok(), "driver-op entry failed: {outer:?}");
     if outer == Ok(true) {
-        GATE.enter_b();
+        GATE.enter_b_prefer_a();
     }
     LOCK_STATE.set(ts);
     DriverOpGuard { _private: () }
@@ -406,5 +447,59 @@ mod tests {
             !overlap.load(Ordering::Acquire),
             "capture and plan overlapped"
         );
+    }
+
+    #[test]
+    fn prefer_a_driver_op_never_blocks_waiting_collective_submit() {
+        let gate = Arc::new(Gate::new());
+        let (b_entered_tx, b_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (b_release_tx, b_release_rx) = std::sync::mpsc::sync_channel(1);
+
+        let g1 = Arc::clone(&gate);
+        let t1 = thread::spawn(move || {
+            g1.enter_b_prefer_a();
+            b_entered_tx.send(()).unwrap();
+            b_release_rx.recv().unwrap();
+            g1.exit_b();
+        });
+        b_entered_rx.recv().unwrap();
+
+        let a_ran = Arc::new(AtomicBool::new(false));
+        let a_ran_c = Arc::clone(&a_ran);
+        let g2 = Arc::clone(&gate);
+        let t2 = thread::spawn(move || {
+            g2.enter_a();
+            a_ran_c.store(true, Ordering::Release);
+            g2.exit_a();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::lock(&gate.state).waiters_a == 0 {
+            assert!(Instant::now() < deadline, "side A waiter did not register");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let b2_jumped = Arc::new(AtomicBool::new(false));
+        let b2_jumped_c = Arc::clone(&b2_jumped);
+        let a_obs = Arc::clone(&a_ran);
+        let g3 = Arc::clone(&gate);
+        let t3 = thread::spawn(move || {
+            g3.enter_b_prefer_a();
+            if !a_obs.load(Ordering::Acquire) {
+                b2_jumped_c.store(true, Ordering::Release);
+            }
+            g3.exit_b();
+        });
+
+        // Give `t3` time to park on `waiters_a > 0`; it must NOT register `waiters_b` or flip
+        // `prefer_a` while Side A is waiting.
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(crate::lock(&gate.state).waiters_b, 0);
+
+        b_release_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        assert!(!b2_jumped.load(Ordering::Acquire));
     }
 }

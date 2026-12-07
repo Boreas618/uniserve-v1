@@ -76,17 +76,43 @@ enum Kind {
 /// for tens of milliseconds during live switch-time host attachment.
 const HOST_REGISTER_CHUNK_BYTES: usize = 64 << 20;
 
-/// Process-local gate serializing individual `cuMemHostRegister` slices across local rank threads.
-///
-/// `attach_temporary_host_parts_here` spawns one thread per local GPU simultaneously. Letting all
-/// 4 ranks enter `platform::driver_gate::enter_driver_op()` (`Side B`) concurrently keeps
-/// `active_b == 4` continuously across multi-GiB registrations, starving live collective decode
-/// (`Side A`) for seconds. Serializing individual slices here guarantees at most 1 rank holds
-/// `driver_gate` Side B at a time while page pre-faulting (`prefault_host_slice`) runs completely
-/// outside both gates.
+/// Process-local gate serializing individual `cuMemHostRegister` slices across local rank threads
+/// and enforcing closed-loop `<= 20%` aggregate duty-cycle pacing (`4 * dt`, capped at 40 ms)
+/// whenever [`platform::live_release_pacing_active`] is true (switch-time live host attachment),
+/// while running at 100% full speed with zero sleep during cold start.
 ///
 /// Lock order: `extend_lock < HOST_REGISTER_GATE < driver_gate < CUDA driver locks`.
-static HOST_REGISTER_GATE: Mutex<()> = Mutex::new(());
+static HOST_REGISTER_GATE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Runs one `cuMemHostRegister` slice under `HOST_REGISTER_GATE`, enforcing the process-wide
+/// `<= 20%` aggregate duty cycle whenever live-release pacing is active. Never holds any lock
+/// while sleeping.
+fn run_paced_host_register<R>(op: impl FnOnce() -> R) -> R {
+    let mut next_allowed = loop {
+        let guard = lock(&HOST_REGISTER_GATE);
+        if platform::live_release_pacing_active()
+            && let Some(until) = *guard
+        {
+            let now = std::time::Instant::now();
+            if until > now {
+                let wait = until - now;
+                drop(guard);
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        break guard;
+    };
+    let started = std::time::Instant::now();
+    let out = op();
+    if platform::live_release_pacing_active() {
+        let delay = platform::live_release_pace_delay(started.elapsed());
+        *next_allowed = (!delay.is_zero()).then(|| std::time::Instant::now() + delay);
+    } else {
+        *next_allowed = None;
+    }
+    out
+}
 
 /// Non-destructively faults physical pages and installs page-table entries for
 /// `[pointer, pointer + len)` on the calling thread's NUMA node BEFORE entering
@@ -195,6 +221,57 @@ struct SharedMap {
     bytes: usize,
 }
 
+impl Drop for HostMapping {
+    fn drop(&mut self) {
+        // Drain registered slices explicitly BEFORE `_memory` (`SharedMap`) drops and unmaps
+        // the virtual address range. Multi-slice host KV mappings (up to 147 GiB across 4 ranks)
+        // unregister each <= 64 MiB / 122.8 MiB slice through `HOST_REGISTER_GATE` with
+        // closed-loop `4 * dt` pacing (<= 20% aggregate RM duty cycle) so switch teardown on a
+        // retiring predecessor never locks out the newly promoted live engine's CUDA driver.
+        let slices = {
+            let mut state = lock(&self.registrations);
+            state.registered_bytes = 0;
+            std::mem::take(&mut state.slices)
+        };
+        let slice_count = slices.len();
+        let multi_slice = slice_count > 1;
+        for (idx, (_, registration)) in slices.into_iter().enumerate() {
+            if multi_slice {
+                run_paced_host_unregister(|| drop(registration));
+                if idx + 1 < slice_count {
+                    std::thread::yield_now();
+                }
+            } else {
+                drop(registration);
+            }
+        }
+    }
+}
+
+/// Runs one `cuMemHostUnregister` slice under `HOST_REGISTER_GATE` with closed-loop `4 * dt`
+/// pacing (capped at 40 ms) unconditionally for multi-slice KV host regions, because a retiring
+/// predecessor process tears down its temporary host regions right alongside the newly promoted
+/// live engine sharing the same GPUs and kernel RM lock.
+fn run_paced_host_unregister(op: impl FnOnce()) {
+    let mut next_allowed = loop {
+        let guard = lock(&HOST_REGISTER_GATE);
+        if let Some(until) = *guard {
+            let now = std::time::Instant::now();
+            if until > now {
+                let wait = until - now;
+                drop(guard);
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        break guard;
+    };
+    let started = std::time::Instant::now();
+    op();
+    let delay = platform::live_release_pace_delay(started.elapsed());
+    *next_allowed = (!delay.is_zero()).then(|| std::time::Instant::now() + delay);
+}
+
 impl Drop for SharedMap {
     fn drop(&mut self) {
         // SAFETY: the last owner of this live mapping; no registration of it outlives it.
@@ -273,8 +350,7 @@ impl HostMapping {
             // Pre-fault backing memfd pages outside `HOST_REGISTER_GATE` and `driver_gate` so
             // kernel page allocation and zero-fill never block live collective decode.
             prefault_host_slice(slice_ptr, slice_len, writable);
-            let registration = {
-                let _serial = lock(&HOST_REGISTER_GATE);
+            let registration = run_paced_host_register(|| {
                 // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives
                 // every registration because `registrations` is declared before `_memory` and
                 // drops first, and slices are strictly disjoint.
@@ -285,7 +361,7 @@ impl HostMapping {
                         HostRegistration::new(device, slice_ptr, slice_len)
                     }
                 }
-            }?;
+            })?;
             slices.push((cursor, registration));
             cursor += slice_len;
             if cursor < register_len {
@@ -331,8 +407,7 @@ impl HostMapping {
             // Pre-fault backing memfd pages outside `HOST_REGISTER_GATE` and `driver_gate` so
             // kernel page allocation and zero-fill never block live collective decode.
             prefault_host_slice(pointer, slice_len, !read_only);
-            let registration = {
-                let _serial = lock(&HOST_REGISTER_GATE);
+            let registration = run_paced_host_register(|| {
                 // SAFETY: `cursor + slice_len <= self.total_bytes`, so
                 // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
                 // outlives this registration (`registrations` drops before `_memory`), and does
@@ -345,7 +420,7 @@ impl HostMapping {
                         HostRegistration::new(device, pointer, slice_len)
                     }
                 }
-            }?;
+            })?;
             let next_cursor = cursor + slice_len;
             {
                 let mut state = lock(&self.registrations);

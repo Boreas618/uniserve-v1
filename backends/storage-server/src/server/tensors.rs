@@ -570,53 +570,27 @@ impl Server {
         }
     }
 
-    /// `unretain` (version 56): ends the caller's scope+epoch retention of `keys` while keeping
-    /// every other tensor retained by that `(deployment, scope, epoch)` at `at` (every location
-    /// when `at` is empty). Computes the kept complement in memory against the authoritative
-    /// ledger and feeds [`Input::Retain`], avoiding O(N_retained) MessagePack wire serialization
-    /// on every segment give-back.
+    /// `unretain` (version 56): ends the caller's scope+epoch retention of `keys` at `at` (every
+    /// location when empty) directly in `O(|keys|)` via [`Input::Unretain`], leaving every other
+    /// retained tensor untouched without scanning or rewriting the retained set.
     pub(super) fn unretain(
         &mut self,
         id: ClientId,
         keys: &[Key],
         at: &[Location],
     ) -> Result<Handling, (ErrorKind, String)> {
-        let at_ids = self.names.location_ids(at)?;
-        let keep = if let Some(proc_state) = self.ledger.proc(id) {
-            let ret = (
-                proc_state.identity.deployment,
-                proc_state.identity.scope,
-                proc_state.epoch,
-            );
-            let dropped: std::collections::HashSet<Key> = keys.iter().copied().collect();
-            let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
-            let mut keep = Vec::new();
-            for (&(key, location), record) in self.ledger.list_tensors() {
-                if !dropped.contains(&key)
-                    && (at_ids.is_empty() || at_ids.contains(&location))
-                    && record.retainers.contains(&ret)
-                    && seen.insert(key)
-                {
-                    keep.push(key);
-                }
-            }
-            keep
-        } else {
-            // Unknown process: forward empty `keep` so `Input::Retain` emits `UnknownProcess`.
-            Vec::new()
-        };
-
-        match self.take(Input::Retain {
+        let at = self.names.location_ids(at)?;
+        match self.take(Input::Unretain {
             proc_id: id,
-            keys: keep,
-            at: at_ids,
+            keys: keys.to_vec(),
+            at,
         }) {
             Answer::Done(Done::Retained { released }) => Ok(Handling::Response(
                 Response::Retained { released },
                 Vec::new(),
             )),
-            Answer::Refused(reason) => Err(refused(reason, "retaining tensors")),
-            _ => Err(unanswered("retaining tensors")),
+            Answer::Refused(reason) => Err(refused(reason, "unretaining tensors")),
+            _ => Err(unanswered("unretaining tensors")),
         }
     }
 

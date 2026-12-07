@@ -89,8 +89,9 @@ pub use memory::lease::{
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, GuardPage, HandleType, PhysicalAllocation, Protection, ReleasedSegments,
-    SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
+    DualMapping, GuardPage, HandleType, LiveReleasePacingGuard, PhysicalAllocation, Protection,
+    ReleasedSegments, SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
+    enter_live_release_pacing, live_release_pace_delay, live_release_pacing_active,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};

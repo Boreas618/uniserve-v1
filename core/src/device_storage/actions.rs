@@ -472,6 +472,7 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
             spec_get(pre, post, proc_id, named_ids(pre, keys@, at@), mode)
             || spec_get_wait(pre, post, proc_id, named_ids(pre, keys@, at@)),
         Input::Retain { proc_id, keys, at } => spec_retain(pre, post, proc_id, named_ids(pre, keys@, at@)),
+        Input::Unretain { proc_id, keys, at } => spec_unretain(pre, post, proc_id, named_ids(pre, keys@, at@)),
         Input::Promote { proc_id, keys } => exists|ids: Set<TensorId>|
             (ids.subset_of(named_ids(pre, keys@, Seq::empty())))
             && (spec_promote(pre, post, proc_id, ids) || spec_promote_wait(pre, post, proc_id, ids)),
@@ -722,6 +723,7 @@ impl Machine for DeviceStorage {
             Input::Put { proc_id, tensors, storages } => self.do_put(proc_id, tensors, storages),
             Input::Get { proc_id, keys, at, mode } => self.do_get(proc_id, &keys, &at, mode),
             Input::Retain { proc_id, keys, at } => self.do_retain(proc_id, &keys, &at),
+            Input::Unretain { proc_id, keys, at } => self.do_unretain(proc_id, &keys, &at),
             Input::Promote { proc_id, keys } => self.do_promote(proc_id, &keys),
             Input::ReleaseWrite { proc_id, keys } => self.do_release_write(proc_id, &keys),
             Input::Reserve { proc_id, gpu, limit, items } => self.do_reserve(proc_id, gpu, limit, &items),

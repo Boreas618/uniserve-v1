@@ -2057,6 +2057,9 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
     } else if exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_retain(pre, post, p, ks) {
         let (p, ks) = choose|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_retain(pre, post, p, ks);
         lemma_step_retain_preserves(pre, post, p, ks);
+    } else if exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_unretain(pre, post, p, ks) {
+        let (p, ks) = choose|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_unretain(pre, post, p, ks);
+        lemma_step_unretain_preserves(pre, post, p, ks);
     } else if exists|p: ProcId| spec_fenced(pre, post, p) {
         let p = choose|p: ProcId| spec_fenced(pre, post, p);
         lemma_step_fenced_preserves(pre, post, p);

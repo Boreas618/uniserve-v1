@@ -1965,3 +1965,45 @@ fn disconnect_drops_outside_reservations_without_entering_lost() {
     tampered.lost[0].1.push(((0, SANITIZER_ITEM), 10));
     assert!(DeviceStorage::restore(tampered).is_none());
 }
+
+#[test]
+fn unretain_drops_only_named_keys_and_marks_only_touched_storages() {
+    let mut m = claimed();
+    let storages = put_shared(&mut m, 0..3, 100);
+    let (s0, s1, s2) = (storages[0], storages[1], storages[2]);
+    m.track_changes();
+    let _ = m.take_changed();
+
+    // Unretaining key(1) alone drops only s1 and leaves s0 and s2 untouched in `changed`.
+    m.take(Input::Unretain {
+        proc_id: 10,
+        keys: vec![key(1)],
+        at: vec![0],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Done(Done::Retained { released: 1 }),
+            Output::Release(Release { storages: vec![s1] }),
+        ]
+    );
+    assert!(m.tensor(key(0), 0).is_some());
+    assert!(m.tensor(key(1), 0).is_none());
+    assert!(m.tensor(key(2), 0).is_some());
+    assert_eq!(m.storage(s1), None);
+    let changed = m.take_changed();
+    assert!(!changed.contains(&s0));
+    assert!(!changed.contains(&s2));
+
+    // Repeating unretain on an absent key is a clean no-op with zero releases.
+    m.take(Input::Unretain {
+        proc_id: 10,
+        keys: vec![key(1)],
+        at: vec![0],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Retained { released: 0 })]
+    );
+    assert!(m.take_changed().is_empty());
+}

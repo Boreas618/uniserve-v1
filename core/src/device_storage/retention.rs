@@ -719,6 +719,166 @@ impl DeviceStorage {
         }
         count
     }
+
+    /// Ends `ret`'s retention of the exact distinct tensors `ids` alone (`O(|ids|)`), freeing any
+    /// tensor left with no retainer and any storage left with no tensor, appending freed storages
+    /// to `released`. Returns how many tensors went.
+    pub(crate) fn drop_pairs(
+        &mut self,
+        ret: Retainer,
+        ids: &Vec<TensorId>,
+        released: &mut Vec<StorageId>,
+    ) -> (count: u64)
+        requires
+            old(self).wf_ledger(),
+            old(self).spec_view().tensor_inv(),
+            seq_unique(ids@),
+            forall|x: TensorId| #[trigger] ids@.contains(x) ==> (
+                old(self).spec_view().tensors.contains_key(x)
+                && old(self).spec_view().tensors[x].retainers.contains(ret)),
+            released_ok(old(self).spec_view(), old(self).spec_view(), old(released)@, old(released)@.len()),
+        ensures
+            final(self).wf_ledger(),
+            spec_dropped(
+                old(self).spec_view().tensors,
+                final(self).spec_view().tensors,
+                gone_unretain(ret, ids@.to_set()),
+            ),
+            spec_settled(old(self).spec_view().storages, final(self).spec_view().tensors, final(self).spec_view().storages),
+            drop_progress(old(self).spec_view(), final(self).spec_view()),
+            final(self).spec_view() == (DeviceStorageSpec {
+                tensors: final(self).spec_view().tensors,
+                storages: final(self).spec_view().storages,
+                ..old(self).spec_view()
+            }),
+            final(released)@.subrange(0, old(released)@.len() as int) == old(released)@,
+            released_ok(old(self).spec_view(), final(self).spec_view(), final(released)@, old(released)@.len()),
+            final(self).same_small(old(self)),
+            final(self).next_storage == old(self).next_storage,
+    {
+        let ghost pre = old(self).spec_view();
+        let ghost len0 = old(released)@.len();
+        let ghost released0 = old(released)@;
+        proof {
+            lemma_drop_progress_refl(pre);
+            lemma_minus_empty(pre.tensors);
+        }
+        let mut count: u64 = 0;
+        let ghost mut gone: Set<(Retainer, TensorId)> = Set::empty();
+        let mut j: usize = 0;
+        while j < ids.len()
+            invariant
+                self.wf_ledger(),
+                0 <= j <= ids@.len(),
+                seq_unique(ids@),
+                forall|x: TensorId| #[trigger] ids@.contains(x) ==> (
+                    pre.tensors.contains_key(x) && pre.tensors[x].retainers.contains(ret)),
+                pre == old(self).spec_view(),
+                pre.tensor_inv(),
+                self.spec_view().tensors == minus(pre.tensors, gone),
+                drop_progress(pre, self.spec_view()),
+                self.spec_view() == (DeviceStorageSpec {
+                    tensors: self.spec_view().tensors,
+                    storages: self.spec_view().storages,
+                    ..pre
+                }),
+                forall|r2: Retainer, x: TensorId| #[trigger] gone.contains((r2, x)) <==> (
+                    r2 == ret && exists|n: int| 0 <= n < j && ids@[n] == x),
+                released@.subrange(0, len0 as int) == released0,
+                released_ok(pre, self.spec_view(), released@, len0),
+                self.same_small(old(self)),
+                self.next_storage == old(self).next_storage,
+            decreases ids@.len() - j,
+        {
+            let x = ids[j];
+            let ghost before = self.spec_view();
+            proof {
+                assert(ids@.contains(x)) by { assert(ids@[j as int] == x); };
+                assert(!gone.contains((ret, x))) by {
+                    if gone.contains((ret, x)) {
+                        let n = choose|n: int| 0 <= n < j && ids@[n] == x;
+                        assert(ids@[n] == ids@[j as int]);
+                    }
+                };
+                assert(pre.tensors[x].retainers.filter(|q: Retainer| !gone.contains((q, x))).contains(ret));
+                assert(before.tensors.contains_key(x));
+                assert(before.tensors[x].retainers.contains(ret));
+                assert(before.storages.contains_key(pre.tensors[x].storage));
+                lemma_minus_step(pre.tensors, gone, ret, x);
+            }
+            let (went, freed) = self.drop_one(x, ret);
+            if went && count < u64::MAX {
+                count = count + 1;
+            }
+            let ghost rel_before = released@;
+            match freed {
+                Some(s) => {
+                    released.push(s);
+                }
+                None => {}
+            }
+            proof {
+                let gone_before = gone;
+                gone = gone.insert((ret, x));
+                assert forall|r2: Retainer, x2: TensorId| #[trigger] gone.contains((r2, x2)) <==> (
+                    r2 == ret && exists|n: int| 0 <= n < j + 1 && ids@[n] == x2) by {
+                    if r2 == ret && x2 == x {
+                        assert(ids@[j as int] == x2);
+                    } else if gone.contains((r2, x2)) {
+                        assert(gone_before.contains((r2, x2)));
+                        let n = choose|n: int| 0 <= n < j && ids@[n] == x2;
+                        assert(0 <= n < j + 1 && ids@[n] == x2);
+                    } else if r2 == ret && exists|n: int| 0 <= n < j + 1 && ids@[n] == x2 {
+                        let n = choose|n: int| 0 <= n < j + 1 && ids@[n] == x2;
+                        if n == j {
+                            assert(x2 == x);
+                        } else {
+                            assert(gone_before.contains((r2, x2)));
+                        }
+                    }
+                };
+                let after = self.spec_view();
+                assert(after.tensors == minus(pre.tensors, gone));
+                assert(drop_progress(pre, after)) by {
+                    assert forall|s: StorageId| #[trigger] pre.storages.contains_key(s) && !after.storages.contains_key(s) implies (
+                        pre.storages[s].state == StorageState::Retained
+                        && forall|y: TensorId| #[trigger] after.tensors.contains_key(y) ==> after.tensors[y].storage != s) by {
+                        if !before.storages.contains_key(s) {
+                            assert forall|y: TensorId| #[trigger] after.tensors.contains_key(y) implies after.tensors[y].storage != s by {
+                                assert(before.tensors.contains_key(y));
+                            };
+                        } else {
+                            assert(before.storages[s] == pre.storages[s]);
+                        }
+                    };
+                };
+                assert(released@.subrange(0, len0 as int) == released0) by {
+                    assert(rel_before.subrange(0, len0 as int) == released0);
+                };
+                lemma_released_step(pre, before, after, rel_before, released@, len0, freed);
+            }
+            j += 1;
+        }
+        proof {
+            let post = self.spec_view();
+            let pred = gone_unretain(ret, ids@.to_set());
+            assert forall|r: Retainer, x: TensorId| pre.tensors.contains_key(x) && #[trigger] pre.tensors[x].retainers.contains(r)
+                && pred(x, pre.tensors[x], r) implies gone.contains((r, x)) by {
+                assert(ids@.to_set().contains(x));
+                let n = choose|n: int| 0 <= n < ids@.len() && ids@[n] == x;
+                assert(0 <= n < j && ids@[n] == x);
+            };
+            assert forall|r: Retainer, x: TensorId| #[trigger] gone.contains((r, x)) implies
+                pre.tensors.contains_key(x) && pre.tensors[x].retainers.contains(r) && pred(x, pre.tensors[x], r) by {
+                let n = choose|n: int| 0 <= n < ids@.len() && ids@[n] == x;
+                assert(ids@.contains(x));
+                assert(ids@.to_set().contains(x));
+            };
+            lemma_minus_dropped(pre.tensors, gone, pred);
+            lemma_drop_progress_settled(pre, post);
+        }
+        count
+    }
 }
 
 /// The entries of `released` from `len0` on name storages `pre` held and `cur` freed, each once,
