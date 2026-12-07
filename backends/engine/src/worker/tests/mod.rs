@@ -1545,4 +1545,84 @@ fn unplanned_cold_capture_waits_for_idle_and_yields_to_prepare() {
     output_of(&worker2.ready(2, None));
 }
 
+#[test]
+fn profiled_skips_uncaptured_cold_buckets_for_model_updates() {
+    let log = Log::default();
+    let kernels = serving();
+    let mut runner = LoggingRunner::new("model_prof", "decode", Arc::clone(&kernels), &log);
+    runner.buckets = vec![
+        Bucket::decode(16, true),
+        Bucket::decode(8, true),
+        Bucket::decode(4, true),
+        Bucket::decode(2, true),
+        Bucket::decode(1, true),
+    ];
+    runner.graphs.profile_run(&runner).unwrap();
+
+    // Only 2 of the 5 buckets have serving graphs in `held`; the other 3 are uncaptured cold
+    // buckets. `profiled()` must still profile all 5 buckets for `fits`, but emit ONLY the 2
+    // held buckets into `changed` so `Change::Model` never blasts uncaptured cold buckets.
+    let mut held = std::collections::BTreeMap::new();
+    let capture_inst = Box::new(LoggingRunner {
+        name: "cap",
+        functions: runner.functions.clone(),
+        buckets: runner.buckets.clone(),
+        graphs: Graphs::meta(Arc::clone(&kernels), INPUTS),
+        table: runner.table.clone(),
+        gain: runner.gain.clone(),
+        log: Arc::clone(&log),
+        held: None,
+        regions: runner.regions.clone(),
+        in_flight: None,
+        launched: Vec::new(),
+        writes: None,
+        meets: None,
+        page_work: None,
+        on_drop: None,
+    });
+    let plan_inst = Box::new(LoggingRunner {
+        name: "plan",
+        functions: runner.functions.clone(),
+        buckets: runner.buckets.clone(),
+        graphs: Graphs::meta(Arc::clone(&kernels), INPUTS),
+        table: runner.table.clone(),
+        gain: runner.gain.clone(),
+        log: Arc::clone(&log),
+        held: None,
+        regions: runner.regions.clone(),
+        in_flight: None,
+        launched: Vec::new(),
+        writes: None,
+        meets: None,
+        page_work: None,
+        on_drop: None,
+    });
+    let (l16, _) = capture_inst
+        .graphs
+        .forward_launches(&*capture_inst, &Bucket::decode(16, true), &kernels)
+        .unwrap();
+    let (l8, _) = capture_inst
+        .graphs
+        .forward_launches(&*capture_inst, &Bucket::decode(8, true), &kernels)
+        .unwrap();
+    held.insert(Bucket::decode(16, true), l16);
+    held.insert(Bucket::decode(8, true), l8);
+
+    // `moved = true` forces every held bucket to appear changed, while uncaptured cold buckets
+    // (`decode/{4,2,1}`) must still be skipped.
+    let result = super::profiled(
+        (capture_inst, plan_inst),
+        &held,
+        (u64::MAX, u64::MAX),
+        (&kernels, true),
+    )
+    .unwrap();
+    assert!(result.fits);
+    let changed_buckets: Vec<Bucket> = result.changed.into_iter().map(|(b, _)| b).collect();
+    assert_eq!(
+        changed_buckets,
+        vec![Bucket::decode(16, true), Bucket::decode(8, true)]
+    );
+}
+
 mod group;

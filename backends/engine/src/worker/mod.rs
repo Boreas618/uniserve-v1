@@ -1512,15 +1512,19 @@ fn profiled(
         // sized for the serving buckets: a model whose bucket outgrows it computes in a shape of
         // its own, whose measure states the larger planning region (`Worker::measure`).
         fits &= planning.graphs().plans(peak);
-        let kept = held.get(bucket);
-        if moved || kept != Some(&launches) {
-            if !moved
-                && let Some(kept) = kept
-                && let Some(map) = extract_retarget_map(kept, &launches)
-            {
+        // Only re-capture buckets that already have a serving graph (matching `Change::Kernels`
+        // and `Change::Sources`). Uncaptured cold buckets are still profiled above to validate
+        // `fits` and populate launch tables, but remain cold until hit on demand (`CaptureNow`)
+        // or captured while serving is idle, avoiding a foreground capture storm of hundreds of
+        // unused cold buckets during live serving.
+        let Some(kept) = held.get(bucket) else {
+            continue;
+        };
+        if moved || kept != &launches {
+            if !moved && let Some(map) = extract_retarget_map(kept, &launches) {
                 retarget_maps.insert(bucket.clone(), map);
             }
-            changed.push((bucket.clone(), kept.cloned()));
+            changed.push((bucket.clone(), Some(kept.clone())));
         }
     }
 
