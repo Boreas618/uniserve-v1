@@ -693,3 +693,154 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
     );
     drop(retained_weights);
 }
+
+/// Regression test for `#710`/`#711`/`#726`: when dual-arena `kv_ro` borrows units past its
+/// granted segment table via `BufferPool::grow_dual_from_peer` (`"is free or in a region"`),
+/// `grant_held_with_skipped` skips only the already-held prefix segment(s) and still grants
+/// brand-new tail segments in the same batch, caches skipped entries across subsequent rounds, and
+/// still propagates unrelated refusals (such as granting past `limit`).
+#[test]
+fn grant_held_skips_already_held_prefix_units_and_grants_new_tail_segments() {
+    use std::collections::BTreeSet;
+
+    use crate::storage::client::StorageClient;
+    use crate::storage::exclusive::CacheSegment;
+    use crate::storage::pool::info::CacheTable;
+    use storage::runtime::{Completion, Request, RequestId};
+    use storage::{Interest, QueuePair};
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let mut open = dual_open(1, "kv-rw-grow", "kv-ro-grow", false);
+    // Start `kv_rw` with 2 segments (`31` usable units) and `kv_ro` with ONLY segment 0 (`[0..16)`,
+    // `15` usable units, `limit = 64`), matching `#726` before `expand_arena` migrates `RwToRo`.
+    open.regions[0].units = 2 * SEGMENT_UNITS - 1;
+    open.regions[1].units = SEGMENT_UNITS - 1;
+    open.regions[1].segments = vec![(
+        storage::Segment {
+            epoch: 1,
+            ordinal: 0,
+        },
+        0,
+        SEGMENT_UNITS,
+    )];
+
+    let mut head =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let mut pairs = head.open(open).unwrap();
+    let mut pair = pairs.remove(0);
+    let (rw_num, ro_num) = {
+        let (_, opened) = super::session(&head).unwrap();
+        (opened.regions[0].0, opened.regions[1].0)
+    };
+
+    let mut seq = 0_u64;
+    let mut ask_pair = |pair: &mut QueuePair, req: Request| -> Completion {
+        seq += 1;
+        let id = RequestId(seq);
+        let mut buf = Vec::new();
+        req.encode(id, &mut buf);
+        assert!(pair.submit(&buf).unwrap());
+        let deadline = Instant::now() + LONG;
+        let mut record = Vec::new();
+        loop {
+            let seen = pair.signals();
+            if pair.next_completion(&mut record).unwrap() {
+                let (got_id, completion) = Completion::decode(&record).unwrap();
+                if got_id == id {
+                    return completion;
+                }
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                pair.wait(Interest::RECORDS, seen, Some(remaining)).unwrap(),
+                "timed out waiting for buffer-pool completion"
+            );
+        }
+    };
+
+    // Shrink `kv_rw` to 1 segment and grow `kv_ro` to 2 segments (`31` units): `BufferPool`
+    // borrows `[16..32)` via `grow_dual_from_peer`, so units `[16..32)` are held in `regions[kv_ro]`
+    // while `server_segments("kv-ro-grow")` still holds ONLY segment `1/0 @ [0..16)`.
+    assert_eq!(
+        ask_pair(
+            &mut pair,
+            Request::Resize {
+                arena: u32::from(rw_num),
+                bytes: u64::from(SEGMENT_UNITS - 1) * UNIT_BYTES,
+            }
+        ),
+        Completion::Resized {
+            bytes: u64::from(SEGMENT_UNITS - 1) * UNIT_BYTES,
+        }
+    );
+    assert_eq!(
+        ask_pair(
+            &mut pair,
+            Request::Resize {
+                arena: u32::from(ro_num),
+                bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
+            }
+        ),
+        Completion::Resized {
+            bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
+        }
+    );
+    assert_eq!(
+        head.server_segments("kv-ro-grow").unwrap(),
+        vec![segment(0)],
+        "kv_ro must hold units [16..32) in its region while only segment 0 is in server_segments"
+    );
+
+    // `grant_held_with_skipped` with 4 segments (`0..4`): missing run is `[1/1 @ 16, 1/2 @ 32,
+    // 1/3 @ 48]`. Storage Server rejects `1/1 @ 16` with `"is free or in a region"`; binary-split
+    // skips `1/1` cleanly and grants fresh tail segments `1/2` and `1/3` (`granted == 2`).
+    let table = CacheTable {
+        segments: (0..4)
+            .map(|ordinal| CacheSegment {
+                epoch: 1,
+                ordinal,
+                units: SEGMENT_UNITS,
+            })
+            .collect(),
+        held: 4,
+    };
+
+    let mut skipped = BTreeSet::new();
+    let granted =
+        super::grant_held_with_skipped(&mut head, 1, &[Some(table.clone())], &mut skipped).unwrap();
+    assert_eq!(
+        granted, 2,
+        "already-held segment 1/1 must be skipped while fresh tail segments 1/2 and 1/3 are granted"
+    );
+    assert!(skipped.contains(&segment(1)));
+    assert_eq!(
+        head.server_segments("kv-ro-grow").unwrap(),
+        vec![segment(0), segment(2), segment(3)]
+    );
+
+    // Subsequent grow round with the same `skipped` set grants 0 without re-trying segment `1/1`.
+    let second =
+        super::grant_held_with_skipped(&mut head, 1, &[Some(table)], &mut skipped).unwrap();
+    assert_eq!(second, 0);
+
+    // Non-overlap Storage Server refusals (for example granting past the region's `limit = 64`)
+    // must still surface as `Err` and never be swallowed.
+    let past_limit_table = CacheTable {
+        segments: (0..5)
+            .map(|ordinal| CacheSegment {
+                epoch: 1,
+                ordinal,
+                units: SEGMENT_UNITS,
+            })
+            .collect(),
+        held: 5,
+    };
+    let err = super::grant_held_with_skipped(&mut head, 1, &[Some(past_limit_table)], &mut skipped)
+        .unwrap_err();
+    assert!(
+        !super::is_unit_already_held(&err),
+        "past-limit refusal must not be misclassified as already-held: {err:#}"
+    );
+}

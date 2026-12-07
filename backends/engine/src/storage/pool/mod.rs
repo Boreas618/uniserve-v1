@@ -1986,9 +1986,16 @@ impl KvStorage {
 
     /// Records the segments restored by [`SplitRestore`] into [`DualPool`] (or single-arena
     /// `released_from`).
-    pub(crate) fn commit_wake(&mut self, region: u8, held: u32, parked: Option<bool>) {
+    pub(crate) fn commit_wake(
+        &mut self,
+        region: u8,
+        held: u32,
+        parked: Option<bool>,
+        part_indices: Option<&[usize]>,
+    ) {
         if let Some(subregion) = self.arena_subregion(region) {
-            self.arena.commit_restore_subregion(subregion, held, parked);
+            self.arena
+                .commit_restore_subregion(subregion, held, parked, part_indices);
         }
     }
 
@@ -2977,8 +2984,9 @@ mod tests {
         rel.run(&storage).unwrap();
         let wake = cache.prepare_wake(0, Some(2)).unwrap().unwrap();
         let parked = wake.parked();
+        let part_indices = wake.part_indices().to_vec();
         wake.run(&storage, &stream).unwrap();
-        cache.commit_wake(0, wake.count(), parked);
+        cache.commit_wake(0, wake.count(), parked, Some(&part_indices));
         assert_eq!(cache.dual_held_segments(), Some((6, 2)));
         assert!(
             read_arena_bytes(&cache, mut_base + granularity, 4096, &stream)
