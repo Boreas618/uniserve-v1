@@ -265,6 +265,9 @@ impl Sessions {
         let mut source: Sources = BTreeMap::new();
         for page in &pages {
             let region = region_of(page.read_pages())?;
+            if source.contains_key(&region) {
+                continue;
+            }
             let ranks = self
                 .ranks(&session.0, Some(lender_epoch), &region, memory)
                 .into_iter()
