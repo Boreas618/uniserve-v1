@@ -1470,11 +1470,11 @@ def run(
         top_indices = torch.empty(
             2, rows, top_width, dtype=torch.int32, device=dev
         )
-        # The radix selector's exchange, and its tie pass's members (as the
-        # package sizes them, `src/qsa.rs`).
-        ties = rows * (2 * 2048 + 3) if columns > 100_000 else 0
+        # The radix selector's exchange (`radix::row_words` in `select.cuh`,
+        # sized in `src/qsa.rs`): two alternating 4096-bin histograms and two
+        # counts per block, up to 16 blocks per row.
         scratch = torch.empty(
-            rows * 16 * (4096 + 2) + ties, dtype=torch.int32, device=dev
+            rows * 16 * (2 * 4096 + 2), dtype=torch.int32, device=dev
         )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
         # Steps of 32 or more rows in multiples of 16, and of 8 or more in

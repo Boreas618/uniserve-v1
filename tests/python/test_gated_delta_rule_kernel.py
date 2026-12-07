@@ -57,6 +57,16 @@ KERNELS = (
 SOURCE = KERNELS / "gated_delta_rule.py"
 CUDA_SOURCE = KERNELS / "gdn_cuda.cu"
 CHUNK_SOURCE = KERNELS / "gdn_chunk.cu"
+INCLUDE = (
+    Path(__file__).resolve().parents[2]
+    / "backends"
+    / "builder"
+    / "python"
+    / "kernels"
+    / "src"
+    / "hlse_kernels"
+    / "include"
+)
 
 #: Qwen3.6's head widths, over a quarter of its heads (one tensor-parallel
 #: rank's share).
@@ -700,6 +710,7 @@ def recurrence(tmp_path_factory):
                 "-cubin",
                 f"-arch=sm_{major}{minor}a",
                 "-std=c++20",
+                f"-I{INCLUDE}",
                 *[f"-D{name}={value}" for name, value in definitions.items()],
                 str(CUDA_SOURCE),
                 "-o",
@@ -844,6 +855,7 @@ def _nvcc(source: Path, cubin: Path, definitions: dict[str, int]) -> None:
             "-cubin",
             f"-arch=sm_{major}{minor}a",
             "-std=c++20",
+            f"-I{INCLUDE}",
             *[f"-D{name}={value}" for name, value in definitions.items()],
             str(source),
             "-o",

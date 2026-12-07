@@ -8,6 +8,7 @@ checkout than the one holding its tests is refused with the remedy.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,12 +17,30 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
+#: The support package holding ``hlse_testing.plugin`` in this checkout.
+SUPPORT = Path(__file__).resolve().parents[1] / "support" / "src"
+
 
 def _pytest(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """A pytest session run in `checkout` over its one test, with `args`."""
+    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{SUPPORT}{os.pathsep}{existing}" if existing else str(SUPPORT)
+    )
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "hlse_testing.plugin",
+            *args,
+        ],
         cwd=checkout,
+        env=env,
         capture_output=True,
         text=True,
         check=False,

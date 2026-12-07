@@ -51,6 +51,16 @@ KERNELS = (
 )
 SOURCE = KERNELS / "causal_conv1d.py"
 CUDA_SOURCE = KERNELS / "causal_conv1d_cuda.cu"
+INCLUDE = (
+    Path(__file__).resolve().parents[2]
+    / "backends"
+    / "builder"
+    / "python"
+    / "kernels"
+    / "src"
+    / "hlse_kernels"
+    / "include"
+)
 
 #: Channels of the convolved rows: not a multiple of any program's tile, so
 #: every program covers a partial tile, and a window of them is not a whole
@@ -363,6 +373,7 @@ def cuda_programs(tmp_path_factory):
                 "-cubin",
                 f"-arch=sm_{major}{minor}a",
                 "-std=c++20",
+                f"-I{INCLUDE}",
                 *[f"-D{name}={value}" for name, value in definitions.items()],
                 str(CUDA_SOURCE),
                 "-o",

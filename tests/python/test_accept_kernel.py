@@ -321,7 +321,7 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
 
     slots = Slots(1, 64)
     slots.lengths[0] = 40
-    committed_positions, _, cache_from, cache_into = launch_commit(
+    committed_positions, cache_from, cache_into = launch_commit(
         commit_kernels,
         slots,
         rows=[[0, 0, WIDTH, WIDTH, 0, NONE]],
@@ -360,6 +360,7 @@ class Slots:
         self.penalties = i32([0] * count * vocabulary).reshape(
             count, vocabulary
         )
+        self.rotation = u32([0] * held)
         self.distributions = (
             torch.full(
                 (held, WIDTH - 1, vocabulary), -1.0, dtype=torch.float32
@@ -388,7 +389,7 @@ def launch_commit(
     distributions they were drawn from. A model of no token history. Where
     ``slots`` keep the draft distributions and the step proposes, the copy of
     the proposal's distributions follows on the stream. Returns the rows'
-    committed counts and state sources and the tokens' entry moves.
+    committed counts and the tokens' entry moves.
     """
     from cuda.bindings import driver
 
@@ -396,7 +397,6 @@ def launch_commit(
     count, token_count, logit_count = len(rows), len(parents), len(tokens)
     out = [
         u32([9] * count),
-        i32([9] * count),
         i32([9] * token_count),
         i32([9] * token_count),
     ]
@@ -429,9 +429,9 @@ def launch_commit(
         ctypes.c_void_p(slots.penalties.data_ptr()),
         ctypes.c_void_p(stated.data_ptr()),
         ctypes.c_void_p(out[0].data_ptr()),
+        ctypes.c_void_p(slots.rotation.data_ptr()),
         ctypes.c_void_p(out[1].data_ptr()),
         ctypes.c_void_p(out[2].data_ptr()),
-        ctypes.c_void_p(out[3].data_ptr()),
         ctypes.c_int64(slots.penalties.shape[0]),
         ctypes.c_int64(token_count),
         ctypes.c_int64(logit_count),
@@ -440,6 +440,7 @@ def launch_commit(
         ctypes.c_int32(0),
         ctypes.c_int32(int(proposal is not None)),
         ctypes.c_int32(0),
+        ctypes.c_int32(1),
     ]
     ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
     stream = torch.cuda.current_stream().cuda_stream
@@ -513,7 +514,7 @@ def test_commit_installs_each_proposal_s_distributions_in_its_slot(
         i32([-1, 0, 1] * 4).reshape(4, WIDTH - 1),
         drawn_from,
     )
-    committed, _, _, _ = launch_commit(
+    committed, _, _ = launch_commit(
         commit_kernels,
         slots,
         rows=[

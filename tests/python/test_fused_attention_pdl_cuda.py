@@ -43,6 +43,16 @@ SOURCE = (
     / "attention"
     / "fused_attention.cu"
 )
+INCLUDE = (
+    Path(__file__).resolve().parents[2]
+    / "backends"
+    / "builder"
+    / "python"
+    / "kernels"
+    / "src"
+    / "hlse_kernels"
+    / "include"
+)
 
 #: The host program: the predecessor, the stage behind it with and without PDL,
 #: and the comparison of what the two launches wrote.
@@ -61,6 +71,8 @@ def _harness(tmp_path: Path, source: Path) -> Path:
             "-arch=sm_100a",
             "-I",
             str(source.parent),
+            "-I",
+            str(INCLUDE),
             "-o",
             str(binary),
             str(program),
