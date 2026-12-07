@@ -1474,6 +1474,7 @@ impl SegmentedMapping {
         let mut unmap_result = Ok(());
         for (idx, (address, bytes)) in runs.into_iter().enumerate() {
             {
+                let _serial = lock(&VMM_RELEASE_GATE);
                 let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 let unmapped =
@@ -2641,6 +2642,7 @@ impl DualMapping {
         let mut rw_ok = true;
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
             {
+                let _serial = lock(&VMM_RELEASE_GATE);
                 let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 let unmapped_rw =
@@ -2663,6 +2665,7 @@ impl DualMapping {
         let mut kernel_ok = true;
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
             {
+                let _serial = lock(&VMM_RELEASE_GATE);
                 let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 let unmapped_kernel = driver.check(
@@ -2798,6 +2801,7 @@ impl DualMapping {
         let kernel_count = kernel_runs.len();
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
             {
+                let _serial = lock(&VMM_RELEASE_GATE);
                 let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
@@ -2808,6 +2812,7 @@ impl DualMapping {
         }
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
             {
+                let _serial = lock(&VMM_RELEASE_GATE);
                 let _gate = crate::driver_gate::enter_driver_op();
                 driver.check(
                     // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
@@ -3689,18 +3694,32 @@ impl Drop for DualMapping {
     }
 }
 
+/// Process-local serializer acquired strictly OUTSIDE [`crate::driver_gate::enter_driver_op`]
+/// around each bounded `cuMemUnmap` chunk and `cuMemRelease` call.
+///
+/// Multi-rank `SplitRelease::run` spawns one thread per local GPU simultaneously. Because the
+/// NVIDIA kernel RM serializes concurrent VMM operations internally anyway, letting 4 threads
+/// enter `BipartiteGate` Side B (`active_b == 4`) simultaneously yields zero throughput gain while
+/// daisy-chaining `active_b > 0` across threads and stalling live collective decode (`Side A`) for
+/// hundreds of milliseconds. Serializing VMM release chunks outside `driver_gate` guarantees at
+/// most 1 VMM release op holds Side B at a time so `active_b` returns to `0` after every
+/// `<= 64 MiB` unmap (~1 ms) or single handle release (~0.3 ms).
+///
+/// Lock order: `mapping < VMM_RELEASE_GATE < driver_gate < CUDA driver locks` (strictly acyclic).
+static VMM_RELEASE_GATE: Mutex<()> = Mutex::new(());
+
 /// Maximum bytes unmapped in a single `cuMemUnmap` call while holding
 /// [`crate::driver_gate::enter_driver_op`].
 ///
 /// Coalescing contiguous segments avoids per-segment TLB shootdowns while capping each coalesced
-/// run at `<= 256 MiB` (never splitting an individual segment) and dropping `DriverOpGuard`
-/// between chunks so `BipartiteGate` (`prefer_a`) interleaves live collective decode launches
-/// within a few milliseconds even during 15–35 GiB KV tail releases.
-const UNMAP_CHUNK_BYTES: usize = 256 << 20;
+/// run at `<= 64 MiB` (never splitting an individual segment) and dropping both `DriverOpGuard`
+/// and `VMM_RELEASE_GATE` between chunks so `BipartiteGate` (`prefer_a`) interleaves live
+/// collective decode launches within ~1–2 ms even during multi-GiB KV tail releases.
+const UNMAP_CHUNK_BYTES: usize = 64 << 20;
 
 /// Number of `cuMemRelease` operations between cooperative `std::thread::yield_now()` hints so a
 /// multi-thousand-segment free never starves live serving threads on the CUDA driver gate.
-const RELEASE_YIELD_BATCH: usize = 16;
+const RELEASE_YIELD_BATCH: usize = 4;
 
 /// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted contiguous
 /// runs capped at `max_run_bytes` (without ever splitting an individual span) so `cuMemUnmap`
@@ -3790,6 +3809,7 @@ impl ReleasedSegments {
                     reservation,
                 } => {
                     {
+                        let _serial = lock(&VMM_RELEASE_GATE);
                         let _gate = crate::driver_gate::enter_driver_op();
                         if let Some(owned) = Arc::into_inner(handle) {
                             // SAFETY: this was the last segment referencing the imported handle.
@@ -3849,6 +3869,7 @@ fn release_backing(
     reservation: Option<crate::private::PrivateReservation>,
 ) -> Result<()> {
     let result = {
+        let _serial = lock(&VMM_RELEASE_GATE);
         let _gate = crate::driver_gate::enter_driver_op();
         match backing {
             SegmentBacking::Owned(handle) => {

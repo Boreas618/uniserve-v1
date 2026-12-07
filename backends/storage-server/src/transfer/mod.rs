@@ -470,6 +470,9 @@ struct Releasing {
     storages: Vec<u64>,
     /// The creating handles of those this process created with a fabric handle.
     created: Vec<(u64, PhysicalAllocation)>,
+    /// Whether any storage in this release was mapped in `self.allocations` and therefore queued
+    /// teardown work on [`platform::reclaim`].
+    had_mapped: bool,
 }
 
 /// Runs work that waits on another host, on a GPU's context or on
@@ -1352,12 +1355,19 @@ impl TransferServer {
 
         // Dropping the server's reference here ends its hold when no task copies the storage;
         // a task's reference ends with its copies, and its hold wakes the main thread.
+        let mut had_mapped = false;
         for storage in &storages {
-            self.allocations
-                .remove(&Allocation::Storage { storage: *storage });
+            had_mapped |= self
+                .allocations
+                .remove(&Allocation::Storage { storage: *storage })
+                .is_some();
         }
 
-        self.releasing.push(Releasing { storages, created });
+        self.releasing.push(Releasing {
+            storages,
+            created,
+            had_mapped,
+        });
         self.settle_releases();
     }
 
@@ -1377,19 +1387,59 @@ impl TransferServer {
                 });
         self.releasing = waiting;
 
-        for Releasing { storages, created } in ready {
+        for Releasing {
+            storages,
+            created,
+            had_mapped,
+        } in ready
+        {
             self.helpers.spawn(move || {
+                // Release fabric-creating handles in parallel per GPU when multiple devices are
+                // present so large multi-GPU frees do not serialize across devices on one thread.
+                let mut by_device: std::collections::BTreeMap<
+                    DeviceId,
+                    Vec<(u64, PhysicalAllocation)>,
+                > = std::collections::BTreeMap::new();
                 for (storage, allocation) in created {
-                    if let Err(error) = allocation.release() {
-                        tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
+                    by_device
+                        .entry(allocation.device())
+                        .or_default()
+                        .push((storage, allocation));
+                }
+                if by_device.len() <= 1 {
+                    for (_, batch) in by_device {
+                        for (storage, allocation) in batch {
+                            if let Err(error) = allocation.release() {
+                                tracing::warn!(
+                                    storage,
+                                    %error,
+                                    "releasing a freed storage's creating handle failed"
+                                );
+                            }
+                        }
                     }
+                } else {
+                    std::thread::scope(|scope| {
+                        for (_, batch) in by_device {
+                            scope.spawn(move || {
+                                for (storage, allocation) in batch {
+                                    if let Err(error) = allocation.release() {
+                                        tracing::warn!(
+                                            storage,
+                                            %error,
+                                            "releasing a freed storage's creating handle failed"
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
 
-                // The allocations' last drops queued their sessions' unmaps and import-handle
-                // releases before their holds ended, and the reclaimer runs this process's
-                // releases in order: once the flush returns they all ran. A failed one leaves
-                // its storage allocated until this process exits, which the flush reports.
-                if let Err(error) = platform::reclaim::flush() {
+                // Only flush the reclaimer when this batch dropped mapped allocations whose
+                // teardowns went through `platform::reclaim`; fabric-only releases ran
+                // synchronously via `allocation.release()` above.
+                if had_mapped && let Err(error) = platform::reclaim::flush() {
                     tracing::warn!(%error, "tearing down a freed storage's mappings failed");
                 }
                 Some(Done::Released { storages })
