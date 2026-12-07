@@ -478,7 +478,7 @@ pub(crate) enum Job {
     DetachHostRegions(Vec<u8>),
     /// Hand the foreground hot startup buckets the runners state and have no graph of to the
     /// capture thread, under the serving generation: the blocking warm-up phase.
-    Capture,
+    Capture { warm_sampled: bool },
     /// Queue remaining uncaptured cold startup buckets asynchronously onto the capture thread
     /// after warm instantiation and quota reservation complete.
     CaptureCold,
@@ -552,7 +552,7 @@ impl Job {
             Self::Stamp(_) => c"hlse.worker.stamp",
             Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
             Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
-            Self::Capture => c"hlse.worker.capture",
+            Self::Capture { .. } => c"hlse.worker.capture",
             Self::CaptureCold => c"hlse.worker.capture_cold",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
@@ -603,7 +603,9 @@ impl std::fmt::Display for Job {
                 "removing {} temporary host regions from the block tables",
                 regions.len()
             ),
-            Self::Capture => formatter.write_str("warming up: capturing the runners' hot buckets"),
+            Self::Capture { .. } => {
+                formatter.write_str("warming up: capturing the runners' hot buckets")
+            }
             Self::CaptureCold => {
                 formatter.write_str("warming up: queuing background cold bucket captures")
             }
@@ -1029,8 +1031,8 @@ impl Worker {
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn warm_up(&self) -> Result<Submission> {
-        let capture = self.queue.submit(Job::Capture)?;
+    pub(crate) fn warm_up(&self, warm_sampled: bool) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture { warm_sampled })?;
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 

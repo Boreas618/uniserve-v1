@@ -581,8 +581,8 @@ impl Thread {
                 self.tables.detach_host_regions(&regions);
                 Ok(done)
             }
-            Job::Capture => {
-                self.capture()?;
+            Job::Capture { warm_sampled } => {
+                self.capture(warm_sampled)?;
                 Ok(done)
             }
             Job::CaptureCold => {
@@ -1248,7 +1248,7 @@ impl Thread {
     /// Warms up: hands the minimal foreground hot startup buckets of each runner to the capture
     /// thread under the serving generation. Remaining cold buckets are queued asynchronously by
     /// [`Thread::capture_cold`] once warm instantiation and quota reservation complete.
-    fn capture(&mut self) -> Result<()> {
+    fn capture(&mut self, warm_sampled: bool) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -1263,7 +1263,7 @@ impl Thread {
         for (index, runner) in self.runners.iter().enumerate() {
             let captured = runner.graphs().buckets();
             let all = runner.buckets();
-            let hot = crate::runner::buckets::hot_startup_buckets(&all);
+            let hot = crate::runner::buckets::hot_startup_buckets(&all, warm_sampled);
             buckets.extend(
                 hot.into_iter()
                     .filter(|bucket| !captured.contains(bucket))

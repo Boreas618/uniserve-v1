@@ -398,10 +398,17 @@ const HOT_SAMPLED_DECODE_TIERS: [u32; 4] = [1, 4, 8, 16];
 /// Picks the minimal foreground bucket subset that must be captured and instantiated before an
 /// epoch or runner starts serving: all expert-join and media buckets, up to [`HOT_DECODE_CAP`]
 /// greedy decode/verify sizes per progress group (falling back to sampled decode when no greedy
-/// decode exists), low-concurrency sampled decode/verify tiers ([`HOT_SAMPLED_DECODE_TIERS`]),
-/// and the largest and smallest greedy prefill buckets plus the smallest `PREFILL_OUTPUT` bucket
-/// (when present) per prefill group. Preserves the relative order of `buckets`.
-pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
+/// decode exists), and the largest greedy prefill bucket (or largest prefill bucket) per prefill
+/// group.
+///
+/// When `warm_sampled` is true (an epoch replacement succeeding a live predecessor), also includes
+/// low-concurrency sampled decode/verify tiers ([`HOT_SAMPLED_DECODE_TIERS`]) and the smallest
+/// `PREFILL_GREEDY` and `PREFILL_OUTPUT` buckets (when present) per prefill group so sampled or
+/// `logprobs=True` workloads hit already-instantiated graphs immediately across promotion. Cold
+/// starts pass `warm_sampled = false` so greedy deployments do not pay the one-time NCCL
+/// `all_gather` graph-instantiation memory step before KV-cache quota settlement. Preserves the
+/// relative order of `buckets`.
+pub(crate) fn hot_startup_buckets(buckets: &[Bucket], warm_sampled: bool) -> Vec<Bucket> {
     if buckets.len() <= HOT_STARTUP_PASSTHROUGH {
         return buckets.to_vec();
     }
@@ -505,13 +512,16 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
         }
     }
 
-    // Also include low-concurrency sampled decode/verify tiers so sampled or `logprobs=True`
-    // steps hit already-instantiated graphs immediately after promotion.
-    for mut sampled in decode_sampled.into_values() {
-        sampled.sort_by_key(|b| (b.rows, b.tokens));
-        for target_rows in HOT_SAMPLED_DECODE_TIERS {
-            if let Some(bucket) = sampled.iter().find(|b| b.rows >= target_rows) {
-                selected.insert((*bucket).clone());
+    // On epoch replacement (`warm_sampled`), also include low-concurrency sampled decode/verify
+    // tiers so sampled or `logprobs=True` steps hit already-instantiated graphs immediately after
+    // promotion.
+    if warm_sampled {
+        for mut sampled in decode_sampled.into_values() {
+            sampled.sort_by_key(|b| (b.rows, b.tokens));
+            for target_rows in HOT_SAMPLED_DECODE_TIERS {
+                if let Some(bucket) = sampled.iter().find(|b| b.rows >= target_rows) {
+                    selected.insert((*bucket).clone());
+                }
             }
         }
     }
@@ -520,11 +530,13 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
         let chosen = prefill_greedy.remove(&family).unwrap_or(fallback);
         selected.insert(chosen.clone());
     }
-    for bucket in prefill_greedy_smallest.into_values() {
-        selected.insert(bucket.clone());
-    }
-    for bucket in prefill_output_smallest.into_values() {
-        selected.insert(bucket.clone());
+    if warm_sampled {
+        for bucket in prefill_greedy_smallest.into_values() {
+            selected.insert(bucket.clone());
+        }
+        for bucket in prefill_output_smallest.into_values() {
+            selected.insert(bucket.clone());
+        }
     }
 
     buckets
@@ -544,7 +556,7 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
         return buckets.to_vec();
     }
 
-    let mut selected: BTreeSet<Bucket> = hot_startup_buckets(buckets).into_iter().collect();
+    let mut selected: BTreeSet<Bucket> = hot_startup_buckets(buckets, true).into_iter().collect();
 
     type ModeFamily<'a> = (&'a str, StepMode, u32, u32, BatchExtent);
     let mut widest_per_mode: std::collections::BTreeMap<ModeFamily<'_>, &Bucket> =
@@ -614,7 +626,7 @@ pub(crate) fn order_for_update(
     let mut hot_set: BTreeSet<Bucket> = active.iter().cloned().collect();
     let mut hot = active;
     if hot.len() < 2 {
-        for candidate in hot_startup_buckets(buckets) {
+        for candidate in hot_startup_buckets(buckets, false) {
             if hot.len() >= HOT_UPDATE_CAP {
                 break;
             }
@@ -1108,9 +1120,19 @@ mod tests {
         let all: Vec<Bucket> = buckets.capture_order().cloned().collect();
         assert!(all.len() > 200);
 
-        let hot = hot_startup_buckets(&all);
-        // 5 greedy decode buckets + 3 low-concurrency sampled decode tiers (1, 8, 16)
-        // + largest/smallest greedy prefill + smallest prefill_output.
+        let cold_hot = hot_startup_buckets(&all, false);
+        // Cold start: 5 greedy decode buckets + 1 largest greedy prefill bucket (no sampled/output
+        // graphs instantiated before KV quota settlement).
+        assert_eq!(cold_hot.len(), 6);
+        assert!(cold_hot.contains(&Bucket::decode(64, true)));
+        assert!(cold_hot.contains(&Bucket::decode(1, true)));
+        assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(!cold_hot.iter().any(|b| !b.mode.greedy));
+        assert!(!cold_hot.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
+
+        let hot = hot_startup_buckets(&all, true);
+        // Epoch replacement: 5 greedy decode buckets + 3 low-concurrency sampled decode tiers
+        // (1, 8, 16) + largest/smallest greedy prefill + smallest prefill_output.
         assert_eq!(hot.len(), 11);
         assert!(hot.contains(&Bucket::decode(64, true)));
         assert!(hot.contains(&Bucket::decode(1, true)));
@@ -1177,11 +1199,6 @@ mod tests {
         // 9*2 verify + 58*4 prefill = 250 buckets (Qwen3.6 TP4 layout).
         assert_eq!(all.len(), 250);
 
-        let hot = hot_startup_buckets(&all);
-        // All 9 verify_greedy tiers + 4 verify_sampled ([1,4,8,16]) + largest/smallest
-        // prefill_greedy + smallest prefill_output = 16 buckets.
-        assert_eq!(hot.len(), 16);
-
         let verify = |rows: u32, greedy: bool| Bucket {
             function: "verify".into(),
             mode: if greedy {
@@ -1196,6 +1213,26 @@ mod tests {
             capacity: 0,
             microbatches: 1,
         };
+
+        // Cold start (`warm_sampled = false`): all 9 verify_greedy tiers + largest prefill_greedy
+        // (10 buckets), with zero verify_sampled or prefill_output buckets.
+        let cold_hot = hot_startup_buckets(&all, false);
+        assert_eq!(cold_hot.len(), 10);
+        for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
+            assert!(
+                cold_hot.contains(&verify(rows, true)),
+                "cold start missing verify_greedy/{rows}"
+            );
+        }
+        assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(!cold_hot.iter().any(|b| !b.mode.greedy));
+        assert!(!cold_hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_GREEDY)));
+        assert!(!cold_hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_OUTPUT)));
+
+        // Epoch replacement (`warm_sampled = true`): all 9 verify_greedy tiers + 4 verify_sampled
+        // ([1,4,8,16]) + largest/smallest prefill_greedy + smallest prefill_output = 16 buckets.
+        let hot = hot_startup_buckets(&all, true);
+        assert_eq!(hot.len(), 16);
         for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
             assert!(
                 hot.contains(&verify(rows, true)),
