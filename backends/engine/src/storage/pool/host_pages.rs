@@ -135,7 +135,10 @@ impl HostPart {
             .ok_or(Error::Resource(
                 "registered host region prefix exceeds the address space",
             ))?;
-        let storage = Storage::map_host_prefix(&descriptor, length, register_len, device, true)?;
+        let unit_bytes = usize::try_from(bytes)
+            .map_err(|_| Error::Resource("a host region unit size exceeds the address space"))?;
+        let storage =
+            Storage::map_host_prefix(&descriptor, length, register_len, unit_bytes, device, true)?;
         tracing::info!(
             region,
             limit_units = units,

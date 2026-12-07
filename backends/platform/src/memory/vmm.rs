@@ -1409,13 +1409,24 @@ impl SegmentedMapping {
         self.release_many(&[index])
     }
 
-    /// Unmaps every mapped segment in `indices` in one context entry and
-    /// releases its mapped handle and any unshared creating handle directly.
+    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
+    /// `cuMemUnmap` calls across contiguous VA runs, and releases their physical handles.
     ///
     /// # Errors
     ///
     /// Fails if any index is out of range or the driver refuses.
     pub fn release_many(&mut self, indices: &[usize]) -> Result<()> {
+        self.take_release_many(indices)?.release()
+    }
+
+    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
+    /// `cuMemUnmap` calls across contiguous VA runs, returning the detached physical handles in a
+    /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
+    ///
+    /// # Errors
+    ///
+    /// Fails if any index is out of range or the primary context / driver cannot be entered.
+    pub fn take_release_many(&mut self, indices: &[usize]) -> Result<ReleasedSegments> {
         let mut has_mapped = false;
         for &index in indices {
             let Some((_, _, handle, _)) = self.segments.get(index) else {
@@ -1426,7 +1437,7 @@ impl SegmentedMapping {
             }
         }
         if !has_mapped {
-            return Ok(());
+            return Ok(ReleasedSegments::empty(self.device));
         }
 
         // Retain and enter the context BEFORE mutating `self.segments` so a context or driver
@@ -1435,7 +1446,9 @@ impl SegmentedMapping {
         let _guard = context.enter()?;
         let driver = driver()?;
 
-        let mut to_release = Vec::with_capacity(indices.len());
+        let mut spans: Vec<(u64, usize)> = Vec::with_capacity(indices.len());
+        let mut trace_addrs: Vec<u64> = Vec::with_capacity(indices.len());
+        let mut items: Vec<ReleasedItem> = Vec::with_capacity(indices.len());
         for &index in indices {
             let (offset, bytes, handle, _) = &mut self.segments[index];
             let Some(handle) = handle.take() else {
@@ -1447,52 +1460,38 @@ impl SegmentedMapping {
             *bytes = self.reserved[index];
             let created = self.created[index].take();
             let reservation = self.private_reservations[index].take();
-            to_release.push((address, mapped, handle, created, reservation));
+            spans.push((address, mapped));
+            trace_addrs.push(address);
+            items.push(ReleasedItem::Single {
+                handle,
+                created,
+                reservation,
+            });
         }
 
-        let mut result = Ok(());
-        for (address, bytes, handle, created, reservation) in to_release {
-            {
-                let _gate = crate::driver_gate::enter_driver_op();
-                // SAFETY: the segment was mapped by this mapping.
+        let runs = coalesce_unmap_runs(spans);
+        let mut unmap_result = Ok(());
+        {
+            let _gate = crate::driver_gate::enter_driver_op();
+            for (address, bytes) in runs {
+                // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 let unmapped =
                     driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
-                if unmapped.is_ok() {
+                unmap_result = unmap_result.and(unmapped);
+            }
+            if unmap_result.is_ok() {
+                for address in trace_addrs {
                     crate::trace::release(crate::trace::Range::Address(address));
                     crate::trace::unmap(crate::trace::Range::Address(address));
                 }
-                result = result.and(unmapped);
-                if let Some(owned) = Arc::into_inner(handle) {
-                    // SAFETY: this was the last segment referencing the imported handle.
-                    let released = driver.check(
-                        unsafe { (driver.mem_release)(owned.into_raw()) },
-                        "cuMemRelease",
-                    );
-                    result = result.and(released);
-                }
-                if let Some(created) = created {
-                    // Release the creating handle synchronously when this mapping is its
-                    // last owner, avoiding a flood of per-segment reclaimer closures.
-                    if let Some(mut unique) = Arc::into_inner(created) {
-                        let (creating, created_bytes) = unique.take_created();
-                        if let Some(creating) = creating {
-                            // SAFETY: `unique` was the sole owner of the creating handle.
-                            let creating_released = driver
-                                .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
-                            if creating_released.is_ok() && created_bytes > 0 {
-                                count_created(self.device, created_bytes, false);
-                            }
-                            result = result.and(creating_released);
-                        }
-                        drop(unique);
-                    }
-                }
             }
-            // Drop reservation after `cuMemRelease` completes so `Item::Private` lowers after HBM
-            // returns to the driver.
-            drop(reservation);
         }
-        result
+
+        Ok(ReleasedSegments {
+            device: self.device,
+            unmap_result,
+            items,
+        })
     }
 
     /// Changes every mapped segment's access in place, at unchanged
@@ -2547,9 +2546,19 @@ impl DualMapping {
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry and releases unshared handles
-    /// synchronously. Unmapped or [`SegmentKind::Guard`] segments in `indices` are no-ops once
-    /// bounds are checked.
+    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
+    /// `cuMemUnmap` calls per alias and releases their physical handles synchronously. Unmapped or
+    /// [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are checked.
     pub fn release_segments(&mut self, indices: &[usize]) -> Result<()> {
+        self.take_release_segments(indices)?.release()
+    }
+
+    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
+    /// `cuMemUnmap` calls per alias and returns their detached physical handles in a
+    /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
+    /// Unmapped or [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are
+    /// checked.
+    pub fn take_release_segments(&mut self, indices: &[usize]) -> Result<ReleasedSegments> {
         let mut has_mapped = false;
         for &index in indices {
             let Some(seg) = self.segments.get(index) else {
@@ -2560,14 +2569,18 @@ impl DualMapping {
             }
         }
         if !has_mapped {
-            return Ok(());
+            return Ok(ReleasedSegments::empty(self.device));
         }
 
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
 
-        let mut to_release = Vec::with_capacity(indices.len());
+        let mut kernel_spans: Vec<(u64, usize)> = Vec::with_capacity(indices.len());
+        let mut rw_spans: Vec<(u64, usize)> = Vec::with_capacity(indices.len());
+        let mut kernel_trace: Vec<u64> = Vec::with_capacity(indices.len());
+        let mut rw_trace: Vec<u64> = Vec::with_capacity(indices.len());
+        let mut items: Vec<ReleasedItem> = Vec::with_capacity(indices.len());
         let mut result = Ok(());
         for &index in indices {
             let seg = &mut self.segments[index];
@@ -2605,36 +2618,63 @@ impl DualMapping {
             };
             seg.mapped = seg.reserved;
             let reservation = seg.reservation.take();
-            to_release.push((kernel_addr, rw_addr, mapped, backing, reservation));
+            kernel_spans.push((kernel_addr, mapped));
+            kernel_trace.push(kernel_addr);
+            if let Some(rw_addr) = rw_addr {
+                rw_spans.push((rw_addr, mapped));
+                rw_trace.push(rw_addr);
+            }
+            items.push(ReleasedItem::Dual {
+                backing,
+                reservation,
+            });
         }
 
-        for (kernel_addr, rw_addr, bytes, backing, reservation) in to_release {
-            {
-                let _gate = crate::driver_gate::enter_driver_op();
-                if let Some(rw_addr) = rw_addr {
-                    // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
-                    let unmapped_rw =
-                        driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
-                    if unmapped_rw.is_ok() {
-                        crate::trace::release(crate::trace::Range::Address(rw_addr));
-                        crate::trace::unmap(crate::trace::Range::Address(rw_addr));
-                    }
-                    result = result.and(unmapped_rw);
+        let rw_runs = coalesce_unmap_runs(rw_spans);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans);
+        {
+            let _gate = crate::driver_gate::enter_driver_op();
+            let mut rw_ok = true;
+            for (rw_addr, bytes) in rw_runs {
+                // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
+                let unmapped_rw =
+                    driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
+                if unmapped_rw.is_err() {
+                    rw_ok = false;
                 }
-                // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
+                result = result.and(unmapped_rw);
+            }
+            if rw_ok {
+                for addr in rw_trace {
+                    crate::trace::release(crate::trace::Range::Address(addr));
+                    crate::trace::unmap(crate::trace::Range::Address(addr));
+                }
+            }
+            let mut kernel_ok = true;
+            for (kernel_addr, bytes) in kernel_runs {
+                // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 let unmapped_kernel = driver.check(
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
                     "cuMemUnmap",
                 );
-                if unmapped_kernel.is_ok() {
-                    crate::trace::release(crate::trace::Range::Address(kernel_addr));
-                    crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
+                if unmapped_kernel.is_err() {
+                    kernel_ok = false;
                 }
                 result = result.and(unmapped_kernel);
             }
-            result = result.and(release_backing(self.device, driver, backing, reservation));
+            if kernel_ok {
+                for addr in kernel_trace {
+                    crate::trace::release(crate::trace::Range::Address(addr));
+                    crate::trace::unmap(crate::trace::Range::Address(addr));
+                }
+            }
         }
-        result
+
+        Ok(ReleasedSegments {
+            device: self.device,
+            unmap_result: result,
+            items,
+        })
     }
 
     /// Unmaps every mapped segment in `[start, start + count)` in one context entry, coalescing
@@ -3121,12 +3161,19 @@ impl DualMapping {
     /// Releases up to `count` parked physical handles from the shared free pool (`front = false`
     /// pops from the back first) and returns how many handles were released.
     pub fn release_parked(&mut self, count: usize, front: bool) -> Result<usize> {
+        let (n, batch) = self.take_release_parked(count, front);
+        batch.release().map(|()| n)
+    }
+
+    /// Detaches up to `count` parked physical handles from the shared free pool (`front = false`
+    /// pops from the back first) into a [`ReleasedSegments`] batch so callers can run
+    /// `cuMemRelease` outside the mapping mutex.
+    pub fn take_release_parked(&mut self, count: usize, front: bool) -> (usize, ReleasedSegments) {
         let n = count.min(self.parked.len());
         if n == 0 {
-            return Ok(0);
+            return (0, ReleasedSegments::empty(self.device));
         }
-        let driver = driver()?;
-        let mut result = Ok(());
+        let mut items = Vec::with_capacity(n);
         for _ in 0..n {
             let Some(parked) = (if front {
                 self.parked.pop_front()
@@ -3135,22 +3182,36 @@ impl DualMapping {
             }) else {
                 break;
             };
-            result = result.and(release_backing(
-                self.device,
-                driver,
-                parked.backing,
-                parked.reservation,
-            ));
+            items.push(ReleasedItem::Dual {
+                backing: parked.backing,
+                reservation: parked.reservation,
+            });
         }
-        result.map(|()| n)
+        let count = items.len();
+        (
+            count,
+            ReleasedSegments {
+                device: self.device,
+                unmap_result: Ok(()),
+                items,
+            },
+        )
     }
 
     /// Releases parked physical handles at the given indices in `self.parked` (deduplicated and
     /// removed in descending index order so indices stay stable) and returns how many handles were
     /// released.
     pub fn release_parked_indices(&mut self, indices: &[usize]) -> Result<usize> {
+        let (released, batch) = self.take_release_parked_indices(indices);
+        batch.release().map(|()| released)
+    }
+
+    /// Detaches parked physical handles at the given indices in `self.parked` (deduplicated and
+    /// removed in descending index order so indices stay stable) into a [`ReleasedSegments`] batch
+    /// so callers can run `cuMemRelease` outside the mapping mutex.
+    pub fn take_release_parked_indices(&mut self, indices: &[usize]) -> (usize, ReleasedSegments) {
         if indices.is_empty() {
-            return Ok(0);
+            return (0, ReleasedSegments::empty(self.device));
         }
         let mut sorted: Vec<usize> = indices
             .iter()
@@ -3160,23 +3221,26 @@ impl DualMapping {
         sorted.sort_unstable_by(|a, b| b.cmp(a));
         sorted.dedup();
         if sorted.is_empty() {
-            return Ok(0);
+            return (0, ReleasedSegments::empty(self.device));
         }
-        let driver = driver()?;
-        let mut released = 0usize;
-        let mut result = Ok(());
+        let mut items = Vec::with_capacity(sorted.len());
         for idx in sorted {
             if let Some(parked) = self.parked.remove(idx) {
-                released += 1;
-                result = result.and(release_backing(
-                    self.device,
-                    driver,
-                    parked.backing,
-                    parked.reservation,
-                ));
+                items.push(ReleasedItem::Dual {
+                    backing: parked.backing,
+                    reservation: parked.reservation,
+                });
             }
         }
-        result.map(|()| released)
+        let released = items.len();
+        (
+            released,
+            ReleasedSegments {
+                device: self.device,
+                unmap_result: Ok(()),
+                items,
+            },
+        )
     }
 
     /// Number of unmapped physical handles currently held in the shared free pool.
@@ -3606,6 +3670,147 @@ impl Drop for DualMapping {
     }
 }
 
+/// Number of `cuMemRelease` operations between cooperative `std::thread::yield_now()` hints so a
+/// multi-thousand-segment free never starves live serving threads on the CUDA driver gate.
+const RELEASE_YIELD_BATCH: usize = 64;
+
+/// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into the minimal sorted
+/// sequence of contiguous runs so one `cuMemUnmap` syscall covers each contiguous range instead of
+/// issuing one GPU TLB shootdown per segment.
+fn coalesce_unmap_runs(mut spans: Vec<(u64, usize)>) -> Vec<(u64, usize)> {
+    spans.retain(|&(_, len)| len > 0);
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_unstable_by_key(|&(addr, _)| addr);
+    let mut runs: Vec<(u64, usize)> = Vec::with_capacity(spans.len());
+    for (addr, len) in spans {
+        match runs.last_mut() {
+            Some((run_addr, run_len))
+                if run_addr.checked_add(*run_len as u64) == Some(addr)
+                    && run_len.checked_add(len).is_some() =>
+            {
+                *run_len += len;
+            }
+            _ => runs.push((addr, len)),
+        }
+    }
+    runs
+}
+
+enum ReleasedItem {
+    Dual {
+        backing: SegmentBacking,
+        reservation: Option<crate::private::PrivateReservation>,
+    },
+    Single {
+        handle: Arc<OwnedAllocationHandle>,
+        created: Option<Arc<PhysicalAllocation>>,
+        reservation: Option<crate::private::PrivateReservation>,
+    },
+}
+
+/// Already-unmapped physical handles detached from a [`SegmentedMapping`] or [`DualMapping`].
+///
+/// Calling [`Self::release`] runs `cuMemRelease` outside the mapping mutex so concurrent decode
+/// and transfer threads are never blocked on physical handle release. Dropping a non-empty batch
+/// without calling [`Self::release`] still releases every handle cleanly.
+pub struct ReleasedSegments {
+    device: DeviceId,
+    unmap_result: Result<()>,
+    items: Vec<ReleasedItem>,
+}
+
+impl ReleasedSegments {
+    fn empty(device: DeviceId) -> Self {
+        Self {
+            device,
+            unmap_result: Ok(()),
+            items: Vec::new(),
+        }
+    }
+
+    /// Runs `cuMemRelease` on every detached handle (yielding cooperatively every
+    /// [`RELEASE_YIELD_BATCH`] handles) and drops each private reservation only after its handle
+    /// returns to the driver.
+    pub fn release(mut self) -> Result<()> {
+        self.release_in_place()
+    }
+
+    fn release_in_place(&mut self) -> Result<()> {
+        let mut result = std::mem::replace(&mut self.unmap_result, Ok(()));
+        let items = std::mem::take(&mut self.items);
+        if items.is_empty() {
+            return result;
+        }
+        let driver = match driver() {
+            Ok(driver) => driver,
+            Err(error) => return result.and(Err(error)),
+        };
+        for (idx, item) in items.into_iter().enumerate() {
+            match item {
+                ReleasedItem::Dual {
+                    backing,
+                    reservation,
+                } => {
+                    result = result.and(release_backing(self.device, driver, backing, reservation));
+                }
+                ReleasedItem::Single {
+                    handle,
+                    created,
+                    reservation,
+                } => {
+                    {
+                        let _gate = crate::driver_gate::enter_driver_op();
+                        if let Some(owned) = Arc::into_inner(handle) {
+                            // SAFETY: this was the last segment referencing the imported handle.
+                            let released = driver.check(
+                                unsafe { (driver.mem_release)(owned.into_raw()) },
+                                "cuMemRelease",
+                            );
+                            result = result.and(released);
+                        }
+                        if let Some(created) = created {
+                            // Release the creating handle synchronously when this mapping is its
+                            // last owner, avoiding a flood of per-segment reclaimer closures.
+                            if let Some(mut unique) = Arc::into_inner(created) {
+                                let (creating, created_bytes) = unique.take_created();
+                                if let Some(creating) = creating {
+                                    // SAFETY: `unique` was the sole owner of the creating handle.
+                                    let creating_released = driver.check(
+                                        unsafe { (driver.mem_release)(creating) },
+                                        "cuMemRelease",
+                                    );
+                                    if creating_released.is_ok() && created_bytes > 0 {
+                                        count_created(self.device, created_bytes, false);
+                                    }
+                                    result = result.and(creating_released);
+                                }
+                                drop(unique);
+                            }
+                        }
+                    }
+                    // Drop reservation after `cuMemRelease` completes so `Item::Private` lowers
+                    // after HBM returns to the driver.
+                    drop(reservation);
+                }
+            }
+            if (idx + 1).is_multiple_of(RELEASE_YIELD_BATCH) {
+                std::thread::yield_now();
+            }
+        }
+        result
+    }
+}
+
+impl Drop for ReleasedSegments {
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            let _ = self.release_in_place();
+        }
+    }
+}
+
 /// Immediately releases an already-unmapped physical handle (`cuMemRelease` + `count_created`)
 /// and drops its [`crate::private::PrivateReservation`] afterwards.
 fn release_backing(
@@ -3875,6 +4080,28 @@ mod tests {
             resolve_write_span_offsets(&segs, 0, g as u64).unwrap(),
             (g as u64, g)
         );
+    }
+
+    #[test]
+    fn coalesce_unmap_runs_merges_contiguous_spans_regardless_of_order() {
+        // Descending order (typical tail shrink) collapses to a single cuMemUnmap run.
+        let desc = vec![(0x3000, 0x1000), (0x2000, 0x1000), (0x1000, 0x1000)];
+        assert_eq!(coalesce_unmap_runs(desc), vec![(0x1000, 0x3000)]);
+
+        // Scattered runs with a gap coalesce per contiguous range and ignore zero-length spans.
+        let mixed = vec![
+            (0x8000, 0x2000),
+            (0x1000, 0x1000),
+            (0x4000, 0),
+            (0xA000, 0x1000),
+            (0x2000, 0x2000),
+        ];
+        assert_eq!(
+            coalesce_unmap_runs(mixed),
+            vec![(0x1000, 0x3000), (0x8000, 0x3000)]
+        );
+
+        assert!(coalesce_unmap_runs(vec![]).is_empty());
     }
 
     #[test]

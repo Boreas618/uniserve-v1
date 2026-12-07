@@ -191,6 +191,12 @@ impl HostCache {
         (detached, removed_names, dropped_parts)
     }
 
+    /// Whether temporary switch-time host region `region` is already installed in this host tier.
+    pub(crate) fn has_temporary_region(&self, region: u8) -> bool {
+        let number = u32::from(region);
+        self.temporary.iter().any(|(num, _)| *num == number)
+    }
+
     /// Whether this host tier currently maps no host parts at all.
     pub(crate) fn is_empty(&self) -> bool {
         self.parts.is_empty()

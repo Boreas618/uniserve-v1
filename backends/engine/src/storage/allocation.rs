@@ -68,16 +68,65 @@ enum Kind {
     },
 }
 
+/// Maximum bytes pinned in a single `cuMemHostRegister` call for unit-indexed host KV parts.
+///
+/// Bounding each registration slice to <= 256 MiB (aligned to an exact common multiple of
+/// `unit_bytes` and the OS page size) prevents a single `cuMemHostRegister` call from holding
+/// Linux `mmap_lock` and the CUDA driver for seconds when registering tens of GiB of host memory.
+const HOST_REGISTER_CHUNK_BYTES: usize = 256 << 20;
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
+/// Computes the largest byte quantum `<= max_chunk_bytes` that is an exact multiple of both
+/// `unit_bytes` and `page_size` (falling back to one aligned quantum when the least common
+/// multiple exceeds `max_chunk_bytes`).
+///
+/// Every non-final `cuMemHostRegister` slice boundary placed at a multiple of this quantum is
+/// simultaneously OS-page-aligned and unit-aligned so individual unit transfers never straddle two
+/// registrations. Returns `usize::MAX` when `unit_bytes == 0` (monolithic host mappings that
+/// expose a single [`HostMapping::primary_range`]).
+pub(crate) fn host_register_chunk_bytes(
+    unit_bytes: usize,
+    page_size: usize,
+    max_chunk_bytes: usize,
+) -> usize {
+    if unit_bytes == 0 {
+        return usize::MAX;
+    }
+    let page = page_size.max(1);
+    let stride_units = page / gcd_usize(unit_bytes, page);
+    let align_bytes = stride_units.saturating_mul(unit_bytes).max(unit_bytes);
+    if align_bytes >= max_chunk_bytes {
+        align_bytes
+    } else {
+        (max_chunk_bytes / align_bytes) * align_bytes
+    }
+}
+
 /// A shared mapping of a host memfd, registered incrementally in page-aligned contiguous prefix
 /// slices with CUDA so device copies read and write it directly without pinning unused tail pages.
 struct HostMapping {
     /// Registered contiguous slices covering `[0, registered_bytes)` of `memory`. Fields drop in
     /// declaration order, so every registration unregisters before `memory` unmaps the range.
     registrations: Mutex<HostRegistrations>,
+    /// Serializes incremental registration growth in [`Self::register_through`] so `cuMemHostRegister`
+    /// runs outside [`Self::registrations`] and never blocks concurrent [`Self::slice_range`]
+    /// readers on live decode or offload paths.
+    extend_lock: Mutex<()>,
     /// Base virtual address of `memory` (immutable for the lifetime of this mapping).
     address: u64,
     /// Total virtual length of `memory` in bytes.
     total_bytes: usize,
+    /// Maximum bytes registered per `cuMemHostRegister` slice (`usize::MAX` for monolithic
+    /// mappings; unit- and page-aligned <= 256 MiB for unit-indexed KV host parts).
+    chunk_bytes: usize,
     _memory: SharedMap,
 }
 
@@ -109,11 +158,13 @@ impl HostMapping {
     /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins only
     /// `[0, initial_register_bytes)` in `device`'s context (`cuMemHostRegister_v2`). Additional
     /// prefix bytes up to `total_bytes` can later be pinned on demand via
-    /// [`HostMapping::register_through`].
+    /// [`HostMapping::register_through`]. When `unit_bytes > 0`, registration is split into
+    /// unit- and OS-page-aligned slices of at most [`HOST_REGISTER_CHUNK_BYTES`].
     fn map_prefix(
         descriptor: &OwnedFd,
         total_bytes: usize,
         initial_register_bytes: usize,
+        unit_bytes: usize,
         device: DeviceId,
         writable: bool,
     ) -> Result<Self> {
@@ -161,54 +212,90 @@ impl HostMapping {
         // (GB200 reports no support) a plain registration is the only one it takes, and the
         // engine's devices still only read it, since it maps no write access.
         let read_only = !writable && HostRegistration::read_only_supported(device)?;
-        // SAFETY: the range lies within `memory`, which outlives every registration because
-        // `registrations` is declared before `_memory` and therefore drops first.
-        let registration = unsafe {
-            if read_only {
-                HostRegistration::read_only(device, pointer, register_len)
-            } else {
-                HostRegistration::new(device, pointer, register_len)
+        let chunk_bytes = host_register_chunk_bytes(
+            unit_bytes,
+            crate::storage::pool::host_pages::os_page_size() as usize,
+            HOST_REGISTER_CHUNK_BYTES,
+        );
+        let mut slices = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < register_len {
+            let slice_len = (register_len - cursor).min(chunk_bytes);
+            let slice_ptr = pointer.wrapping_add(cursor);
+            // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives every
+            // registration because `registrations` is declared before `_memory` and drops first,
+            // and slices are strictly disjoint.
+            let registration = unsafe {
+                if read_only {
+                    HostRegistration::read_only(device, slice_ptr, slice_len)
+                } else {
+                    HostRegistration::new(device, slice_ptr, slice_len)
+                }
+            }?;
+            slices.push((cursor, registration));
+            cursor += slice_len;
+            if cursor < register_len {
+                std::thread::yield_now();
             }
-        }?;
+        }
+        let base_address = slices
+            .first()
+            .map_or(address as u64, |(_, reg)| reg.address());
 
         Ok(Self {
-            address: registration.address(),
+            address: base_address,
             total_bytes,
+            chunk_bytes,
+            extend_lock: Mutex::new(()),
             registrations: Mutex::new(HostRegistrations {
                 device,
                 read_only,
                 registered_bytes: register_len,
-                slices: vec![(0, registration)],
+                slices,
             }),
             _memory: memory,
         })
     }
 
     /// Extends page-locked CUDA registration through `target_bytes` (`<= total_bytes`), pinning
-    /// only the newly added suffix `[registered_bytes, target_bytes)`. Callers must keep every
-    /// non-final boundary OS-page-aligned and unit-aligned so individual transfers never cross
-    /// two registrations.
+    /// only the newly added suffix `[registered_bytes, target_bytes)` in unit- and page-aligned
+    /// slices outside [`Self::registrations`] so concurrent [`Self::slice_range`] readers never
+    /// stall on `cuMemHostRegister`.
     fn register_through(&self, target_bytes: usize) -> Result<()> {
         let clamped = target_bytes.min(self.total_bytes);
-        let mut state = lock(&self.registrations);
-        if clamped <= state.registered_bytes {
-            return Ok(());
-        }
-        let start = state.registered_bytes;
-        let delta = clamped - start;
-        let pointer = (self.address as *mut u8).wrapping_add(start);
-        // SAFETY: `start + delta <= self.total_bytes`, so `[base + start, base + start + delta)`
-        // lies strictly inside `_memory`, outlives this registration (`registrations` drops before
-        // `_memory`), and does not overlap any earlier slice in `state.slices`.
-        let registration = unsafe {
-            if state.read_only {
-                HostRegistration::read_only(state.device, pointer, delta)
-            } else {
-                HostRegistration::new(state.device, pointer, delta)
+        let _extend = lock(&self.extend_lock);
+        let (device, read_only, mut cursor) = {
+            let state = lock(&self.registrations);
+            if clamped <= state.registered_bytes {
+                return Ok(());
             }
-        }?;
-        state.slices.push((start, registration));
-        state.registered_bytes = clamped;
+            (state.device, state.read_only, state.registered_bytes)
+        };
+        while cursor < clamped {
+            let slice_len = (clamped - cursor).min(self.chunk_bytes);
+            let pointer = (self.address as *mut u8).wrapping_add(cursor);
+            // SAFETY: `cursor + slice_len <= self.total_bytes`, so
+            // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
+            // outlives this registration (`registrations` drops before `_memory`), and does not
+            // overlap any earlier slice in `state.slices` because `extend_lock` serializes growth.
+            let registration = unsafe {
+                if read_only {
+                    HostRegistration::read_only(device, pointer, slice_len)
+                } else {
+                    HostRegistration::new(device, pointer, slice_len)
+                }
+            }?;
+            let next_cursor = cursor + slice_len;
+            {
+                let mut state = lock(&self.registrations);
+                state.slices.push((cursor, registration));
+                state.registered_bytes = next_cursor;
+            }
+            cursor = next_cursor;
+            if cursor < clamped {
+                std::thread::yield_now();
+            }
+        }
         Ok(())
     }
 
@@ -387,14 +474,16 @@ impl Storage {
         }
     }
 
-    /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
-    /// The caller has retired every device access to them.
+    /// Unmaps every segment in `indices` in one context entry using coalesced `cuMemUnmap` runs,
+    /// then releases their physical handles outside the mapping mutex. The caller has retired
+    /// every device access to them.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
-        match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).release_many(indices)?),
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).release_segments(indices)?),
-            _ => Err(Error::Invariant("the storage is not segmented".into())),
-        }
+        let released = match &self.kind {
+            Kind::Segmented { mapping, .. } => lock(mapping).take_release_many(indices)?,
+            Kind::DualSegmented { mapping, .. } => lock(mapping).take_release_segments(indices)?,
+            _ => return Err(Error::Invariant("the storage is not segmented".into())),
+        };
+        Ok(released.release()?)
     }
 
     /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
@@ -450,27 +539,36 @@ impl Storage {
     }
 
     /// Releases up to `count` parked physical handles from the [`DualMapping`] shared free pool
-    /// (`front = false` pops from the back first) and returns how many handles were released.
+    /// (`front = false` pops from the back first) outside the mapping mutex and returns how many
+    /// handles were released.
     pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<usize> {
-        match &self.kind {
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).release_parked(count, front)?),
-            _ => Err(Error::Invariant(
-                "free-pool release requires a dual-segmented storage".into(),
-            )),
-        }
+        let (released, batch) = match &self.kind {
+            Kind::DualSegmented { mapping, .. } => lock(mapping).take_release_parked(count, front),
+            _ => {
+                return Err(Error::Invariant(
+                    "free-pool release requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        batch.release()?;
+        Ok(released)
     }
 
     /// Releases parked physical handles at the given indices in the [`DualMapping`] shared free
-    /// pool and returns how many handles were released.
+    /// pool outside the mapping mutex and returns how many handles were released.
     pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<usize> {
-        match &self.kind {
+        let (released, batch) = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).release_parked_indices(indices)?)
+                lock(mapping).take_release_parked_indices(indices)
             }
-            _ => Err(Error::Invariant(
-                "free-pool release requires a dual-segmented storage".into(),
-            )),
-        }
+            _ => {
+                return Err(Error::Invariant(
+                    "free-pool release requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        batch.release()?;
+        Ok(released)
     }
 
     /// Base-private `Lease<ReadWrite>` corresponding to kernel-range span
@@ -559,16 +657,19 @@ impl Storage {
         device: DeviceId,
         writable: bool,
     ) -> Result<Arc<Self>> {
-        Self::map_host_prefix(&descriptor, bytes, bytes, device, writable)
+        Self::map_host_prefix(&descriptor, bytes, bytes, 0, device, writable)
     }
 
     /// Maps `total_bytes` of host storage `descriptor` while pinning only the initial prefix
     /// `[0, initial_register_bytes)` with `cuMemHostRegister_v2`, allowing temporary switch host
     /// regions to grow registration incrementally via [`Storage::register_host_through`].
+    /// When `unit_bytes > 0`, registration splits into unit- and OS-page-aligned slices of at most
+    /// [`HOST_REGISTER_CHUNK_BYTES`].
     pub(crate) fn map_host_prefix(
         descriptor: &OwnedFd,
         total_bytes: usize,
         initial_register_bytes: usize,
+        unit_bytes: usize,
         device: DeviceId,
         writable: bool,
     ) -> Result<Arc<Self>> {
@@ -576,6 +677,7 @@ impl Storage {
             descriptor,
             total_bytes,
             initial_register_bytes,
+            unit_bytes,
             device,
             writable,
         )?;
@@ -774,5 +876,43 @@ impl Storage {
         let tensor =
             unsafe { ops::external(&window, shape, dtype, &ops::cuda(device.0 as usize)) }?;
         Ok(tensor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HOST_REGISTER_CHUNK_BYTES, host_register_chunk_bytes};
+
+    #[test]
+    fn host_register_chunk_bytes_respects_unit_and_page_alignment() {
+        // Monolithic mapping (unit_bytes == 0) keeps one single slice.
+        assert_eq!(
+            host_register_chunk_bytes(0, 65_536, HOST_REGISTER_CHUNK_BYTES),
+            usize::MAX
+        );
+
+        // Non-power-of-two GDN unit bytes (16,097,280 B) on 64 KiB ARM64 pages:
+        // gcd(16_097_280, 65_536) = 8_192 -> stride = 8 units (128,778,240 B).
+        // Two strides (257,556,480 B) fit under 256 MiB and are exact multiples of both.
+        let gdn_unit = 16_097_280usize;
+        let page = 65_536usize;
+        let chunk = host_register_chunk_bytes(gdn_unit, page, HOST_REGISTER_CHUNK_BYTES);
+        assert_eq!(chunk % gdn_unit, 0);
+        assert_eq!(chunk % page, 0);
+        assert!(chunk <= HOST_REGISTER_CHUNK_BYTES);
+        assert_eq!(chunk, 16 * gdn_unit);
+
+        // Standard 2 MiB attention unit bytes on 64 KiB pages -> exact 256 MiB chunk.
+        let attn_unit = 2usize << 20;
+        let attn_chunk = host_register_chunk_bytes(attn_unit, page, HOST_REGISTER_CHUNK_BYTES);
+        assert_eq!(attn_chunk, HOST_REGISTER_CHUNK_BYTES);
+        assert_eq!(attn_chunk % attn_unit, 0);
+        assert_eq!(attn_chunk % page, 0);
+
+        // When a single aligned quantum exceeds max_chunk_bytes, returns that aligned quantum.
+        let huge_unit = 300usize << 20;
+        let huge_chunk = host_register_chunk_bytes(huge_unit, page, HOST_REGISTER_CHUNK_BYTES);
+        assert_eq!(huge_chunk, huge_unit);
+        assert_eq!(huge_chunk % page, 0);
     }
 }

@@ -157,7 +157,6 @@ struct TemporaryHost {
     name: String,
     limit_units: u32,
     active_units: u32,
-    offloaded_blocks: u32,
     limit_bytes: u64,
 }
 
@@ -224,31 +223,6 @@ impl SwitchHostState {
             .iter()
             .map(|entry| (entry.class, (entry.active_units, entry.limit_units)))
             .collect()
-    }
-
-    /// Cumulative blocks already offloaded to the temporary host region of `class` during this
-    /// switch.
-    fn offloaded_blocks(&self, class: u8) -> u32 {
-        self.attached
-            .iter()
-            .find(|entry| entry.class == class)
-            .map_or(0, |entry| entry.offloaded_blocks)
-    }
-
-    /// Records newly offloaded per-class block counts returned by `Message::DemoteUnheld` so
-    /// later reclaims in the same switch grow active host units only as needed.
-    fn record_offloaded(&mut self, by_class: &[u32]) {
-        for (idx, &count) in by_class.iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            let Ok(class) = u8::try_from(idx) else {
-                continue;
-            };
-            if let Some(entry) = self.attached.iter_mut().find(|entry| entry.class == class) {
-                entry.offloaded_blocks = entry.offloaded_blocks.saturating_add(count);
-            }
-        }
     }
 
     /// Combined sparse `limit` byte footprint of all currently attached temporary switch-time host
@@ -883,22 +857,27 @@ fn offload_tail_unheld(
     tail: &crate::scheduler::TailState,
     unheld_keys: &[storage::Key],
 ) -> Result<()> {
+    let has_unhosted_tail = tail.tail_by_class.iter().any(|&blocks| blocks > 0);
+    let has_hosted_blocks = tail.hosted_by_class.iter().any(|&blocks| blocks > 0);
     if tail.reach <= kept
         || (tail.past_unowned == 0 && unheld_keys.is_empty())
-        || !tail.tail_by_class.iter().any(|&blocks| blocks > 0)
+        || (!has_unhosted_tail && !has_hosted_blocks)
     {
         return Ok(());
     }
-    ensure_switch_host_attached(
-        schedulers,
-        head,
-        binding,
-        switch_host,
-        config,
-        host_link_bps,
-        &tail.tail_by_class,
-        &tail.resident_by_class,
-    )?;
+    if has_unhosted_tail {
+        ensure_switch_host_attached(
+            schedulers,
+            head,
+            binding,
+            switch_host,
+            config,
+            host_link_bps,
+            &tail.tail_by_class,
+            &tail.hosted_by_class,
+            &tail.resident_by_class,
+        )?;
+    }
 
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
@@ -907,7 +886,6 @@ fn offload_tail_unheld(
     .into_iter()
     .next()
     .unwrap_or_default();
-    lock(switch_host).record_offloaded(&demoted.by_class);
     let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
     let lower_bound_ms = host_link_bps
         .filter(|&bps| bps > 0)
@@ -1019,6 +997,37 @@ fn tail_plan(
         .unwrap_or(1);
     let &(_, start, _) = table.get(first)?;
     Some((first, start.saturating_sub(reserved)))
+}
+
+/// Unpinned-tail headroom target for retained `kv_ro` arenas during Pass 1 switch reclaim.
+///
+/// Successor startup allocates weights, workspaces, and CUDA graph pools in dozens of small
+/// increments (a few MiB to tens of MiB). Freeing only exact `bytes` leaves near-zero headroom
+/// and triggers a rapid storm of 1–5 segment reclaim cycles, each paying full `InspectTail` +
+/// `Bound` + 4-rank `retain` overhead. When a retained `kv_ro` arena holds abundant unpinned tail
+/// strictly above `running_reach`, harvesting up to one 2 GiB quantum in a single Pass 1 shrink
+/// amortizes synchronization overhead across subsequent startup allocations without touching
+/// pinned running requests or Pass 2 waits.
+const SWITCH_RECLAIM_PASS1_HEADROOM: u64 = 2 << 30;
+
+/// Computes the Pass 1 harvest byte target for one candidate region.
+///
+/// Expands small demands up to `quantum` strictly on retained `kv_ro` arenas with large releasable
+/// capacity (`>= 4 * quantum`), capped by both `unpinned_tail_bytes` (never encroaching on
+/// `running_reach`) and `releasable_bytes / 4`. Non-retained arenas (`kv_rw`), Pass 2 waits, and
+/// small pools always receive exact `required`.
+pub(super) fn switch_reclaim_pass1_target(
+    required: u64,
+    retained: bool,
+    unpinned_tail_bytes: u64,
+    releasable_bytes: u64,
+    quantum: u64,
+) -> u64 {
+    if !retained || quantum == 0 || releasable_bytes < quantum.saturating_mul(4) {
+        return required;
+    }
+    let headroom = quantum.min(unpinned_tail_bytes).min(releasable_bytes / 4);
+    required.max(headroom)
 }
 
 /// Responds to `Event::Reclaim { gpu, bytes }` on the serial operations thread without preempting
@@ -1386,6 +1395,13 @@ pub(super) fn reclaim_gpu_with_budgets(
             }
         };
         let dual_peer = dual_info.map(|info| info.peer_region);
+        let pass1_target = switch_reclaim_pass1_target(
+            remaining,
+            candidate.retained,
+            candidate.unpinned_tail_bytes,
+            candidate.releasable_bytes,
+            SWITCH_RECLAIM_PASS1_HEADROOM,
+        );
         if let Some(info) = dual_info {
             let parked_released = release_parked_owned_tail(
                 &release_ctx,
@@ -1393,10 +1409,11 @@ pub(super) fn reclaim_gpu_with_budgets(
                 &mut candidate,
                 info,
                 region_shared,
-                remaining,
+                pass1_target,
                 &mut credited_peers,
             )?;
             freed_bytes = freed_bytes.saturating_add(parked_released);
+            candidate.releasable_bytes = candidate.releasable_bytes.saturating_sub(parked_released);
         }
         let remaining = bytes.saturating_sub(freed_bytes);
         if remaining == 0 {
@@ -1405,12 +1422,19 @@ pub(super) fn reclaim_gpu_with_budgets(
             }
             break;
         }
+        let pass1_target = switch_reclaim_pass1_target(
+            remaining,
+            candidate.retained,
+            candidate.unpinned_tail_bytes,
+            candidate.releasable_bytes,
+            SWITCH_RECLAIM_PASS1_HEADROOM,
+        );
         let Some((_, kept)) = tail_plan(
             &candidate.table,
             region_shared,
             candidate.reserved,
             candidate.unit_bytes,
-            remaining,
+            pass1_target,
         ) else {
             if had_retained && !has_unshared_tail(&candidate.table, true) {
                 retained_releasable = retained_releasable.saturating_sub(1);
@@ -1475,6 +1499,10 @@ pub(super) fn reclaim_gpu_with_budgets(
                                     &mut credited_peers,
                                 )?;
                                 freed_bytes = freed_bytes.saturating_add(released);
+                                candidate.unpinned_tail_bytes =
+                                    candidate.unpinned_tail_bytes.saturating_sub(released);
+                                candidate.releasable_bytes =
+                                    candidate.releasable_bytes.saturating_sub(released);
                                 released_empty_tail = released > 0;
                             }
                         }
@@ -1491,6 +1519,10 @@ pub(super) fn reclaim_gpu_with_budgets(
                                 &mut credited_peers,
                             )?;
                             freed_bytes = freed_bytes.saturating_add(released);
+                            candidate.unpinned_tail_bytes =
+                                candidate.unpinned_tail_bytes.saturating_sub(released);
+                            candidate.releasable_bytes =
+                                candidate.releasable_bytes.saturating_sub(released);
                             released_empty_tail = released > 0;
                         }
                         Some(Bounded::Ended(_)) => {
@@ -1510,12 +1542,19 @@ pub(super) fn reclaim_gpu_with_budgets(
             }
             break;
         }
+        let pass1_target = switch_reclaim_pass1_target(
+            remaining,
+            candidate.retained,
+            candidate.unpinned_tail_bytes,
+            candidate.releasable_bytes,
+            SWITCH_RECLAIM_PASS1_HEADROOM,
+        );
         let Some((first, kept)) = tail_plan(
             &candidate.table,
             region_shared,
             candidate.reserved,
             candidate.unit_bytes,
-            remaining,
+            pass1_target,
         ) else {
             if had_retained && !has_unshared_tail(&candidate.table, true) {
                 retained_releasable = retained_releasable.saturating_sub(1);
@@ -1672,23 +1711,26 @@ pub(super) fn reclaim_gpu_with_budgets(
                 retained_releasable = retained_releasable.saturating_sub(1);
             }
             // Enforce `NoStarveWriteArena`: only defer into Pass 2 when `allows_switch_reclaim_bound`
-            // permits a non-preempting bound (retained `kv_ro` compacts via `evacuate_tail`;
-            // writable `kv_rw` must never be blocked below `running_reach` while requests run).
-            if hlse_core::buffer_pool::allows_switch_reclaim_bound(
-                candidate.retained,
-                retained_releasable > 0,
-                running_reach_bytes,
-                kept_bytes,
-            ) && tail_plan(
+            // permits a non-preempting bound for the exact residual demand (retained `kv_ro`
+            // compacts via `evacuate_tail`; writable `kv_rw` must never be blocked below
+            // `running_reach` while requests run).
+            if let Some((_, exact_kept)) = tail_plan(
                 &candidate.table,
                 region_shared,
                 candidate.reserved,
                 candidate.unit_bytes,
                 bytes.saturating_sub(freed_bytes),
-            )
-            .is_some()
-            {
-                deferred.push(candidate);
+            ) {
+                let exact_kept_bytes =
+                    u64::from(exact_kept).saturating_mul(candidate.part_bytes.max(1));
+                if hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                    candidate.retained,
+                    retained_releasable > 0,
+                    running_reach_bytes,
+                    exact_kept_bytes,
+                ) {
+                    deferred.push(candidate);
+                }
             }
             continue;
         }
@@ -2026,27 +2068,30 @@ fn ensure_switch_host_attached(
     config: &EngineConfig,
     host_link_bps: Option<u64>,
     tail_by_class: &[u32],
+    hosted_by_class: &[u32],
     resident_by_class: &[u32],
 ) -> Result<()> {
     let Some((cache_layout, _arena_bytes)) = binding.cache_layout() else {
         // Rankless CPU test harness: no device arena to map host parts onto.
         return Ok(());
     };
-    let (attached_units, already_bytes, needed_by_class) = {
+    let needed_by_class: Vec<u32> = tail_by_class
+        .iter()
+        .enumerate()
+        .map(|(idx, &tail)| {
+            if tail == 0 {
+                return 0;
+            }
+            hosted_by_class
+                .get(idx)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(tail)
+        })
+        .collect();
+    let (attached_units, already_bytes) = {
         let state = lock(switch_host);
-        let needed: Vec<u32> = tail_by_class
-            .iter()
-            .enumerate()
-            .map(|(idx, &tail)| {
-                if tail == 0 {
-                    return 0;
-                }
-                u8::try_from(idx)
-                    .map_or(0, |class| state.offloaded_blocks(class))
-                    .saturating_add(tail)
-            })
-            .collect();
-        (state.attached_units(), state.attached_bytes(), needed)
+        (state.attached_units(), state.attached_bytes())
     };
     let host_available = platform::host::available_memory().unwrap_or(0);
     let reserve = storage::ServerSettings::default().host_reserve_bytes();
@@ -2113,7 +2158,6 @@ fn ensure_switch_host_attached(
                     name,
                     limit_units,
                     active_units: actual_units,
-                    offloaded_blocks: 0,
                     limit_bytes: plan.limit_bytes,
                 });
             }
