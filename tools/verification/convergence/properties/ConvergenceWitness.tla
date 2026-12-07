@@ -70,4 +70,7 @@ NoRevokedRollback == ~\E l \in rolled : eng[l].life = "revoked"
 \* A program update's first replica declines the target's program, and the generation update it
 \* leaves commits.
 NoDeclinedCommit == \A l \in Launches : eng[l].gen = 1
+\* A world enters trial with a hot bucket subset switched while at least one cold bucket remains
+\* on the kept generation and switches during trial.
+NoHotSubsetTrial == ~\E w \in Worlds : eng[w].gst = "trial" /\ switching[w] # {} /\ switching[w] # Buckets
 =============================================================================

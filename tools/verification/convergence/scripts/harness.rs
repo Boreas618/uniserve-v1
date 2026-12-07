@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use hlse_core::graph_lease::{CaptureCoordinator, GraphLifecycle};
 use hlse_core::machine::Machine;
 use hlse_core::replay::violate as fail;
 use hlse_core::updater::sanitizer::{
@@ -120,8 +121,18 @@ enum StreamJob {
     Batch { b: &'static str },
 }
 
+fn bucket_id(b: &str) -> u64 {
+    match b {
+        "b1" => 1,
+        "b2" => 2,
+        _ => 0,
+    }
+}
+
 struct GenEnv {
     updater: Updater,
+    lifecycle: BTreeMap<u64, GraphLifecycle>,
+    coordinator: BTreeMap<u64, CaptureCoordinator>,
     now_ns: u64,
     cmds: BTreeMap<u64, Vec<EngineCommand>>,
     gst: BTreeMap<u64, &'static str>,
@@ -143,6 +154,8 @@ struct GenEnv {
 impl GenEnv {
     fn new() -> Self {
         let updater = serving_updater();
+        let mut lifecycle = BTreeMap::new();
+        let mut coordinator = BTreeMap::new();
         let mut gst = BTreeMap::new();
         let mut cur_gen = BTreeMap::new();
         let mut next_gen = BTreeMap::new();
@@ -152,6 +165,18 @@ impl GenEnv {
         let mut pos = BTreeMap::new();
         let mut cmds = BTreeMap::new();
         for l in [1u64, 2u64] {
+            let mut lc = GraphLifecycle::new(1);
+            lc.map_range(0).expect("map range 0");
+            lc.install_background(1, 1, true, &[0])
+                .expect("install b1 gen 1");
+            lc.install_background(2, 1, true, &[0])
+                .expect("install b2 gen 1");
+            lifecycle.insert(l, lc);
+
+            let mut cc = CaptureCoordinator::new();
+            assert!(cc.register_instance(0, 1));
+            coordinator.insert(l, cc);
+
             gst.insert(l, "steady");
             cur_gen.insert(l, 1);
             next_gen.insert(l, 0);
@@ -169,6 +194,8 @@ impl GenEnv {
         }
         Self {
             updater,
+            lifecycle,
+            coordinator,
             now_ns: 1_000,
             cmds,
             gst,
@@ -260,6 +287,14 @@ impl GenEnv {
                 self.tag.insert(l, update);
                 self.gst.insert(l, "preparing");
                 self.next_gen.insert(l, generation);
+                self.lifecycle
+                    .get_mut(&l)
+                    .unwrap()
+                    .prepare(generation, &[1, 2])
+                    .expect("lifecycle prepare");
+                let cc = self.coordinator.get_mut(&l).unwrap();
+                cc.cancel_background_older_than(generation);
+                assert!(cc.submit_work(generation));
             }
             EngineCommand::Switch { generation, update } => {
                 self.tag.insert(l, update);
@@ -302,6 +337,11 @@ impl GenEnv {
             EngineCommand::Commit { .. } => {
                 let old_g = self.cur_gen[&l];
                 let next_g = self.next_gen[&l];
+                self.lifecycle
+                    .get_mut(&l)
+                    .unwrap()
+                    .commit(next_g)
+                    .expect("lifecycle commit");
                 self.gst.insert(l, "steady");
                 self.cur_gen.insert(l, next_g);
                 self.next_gen.insert(l, 0);
@@ -329,6 +369,11 @@ impl GenEnv {
     fn install(&mut self, l: u64, b: &'static str) {
         let g = self.next_gen[&l];
         self.installed.get_mut(&l).unwrap().insert((b, g));
+        self.lifecycle
+            .get_mut(&l)
+            .unwrap()
+            .install_background(bucket_id(b), g, true, &[0])
+            .expect("lifecycle install_background");
     }
 
     fn switch_bucket(&mut self, b: &'static str) -> bool {
@@ -358,9 +403,19 @@ impl GenEnv {
         self.run_all_ranks();
         self.gst.insert(1, "trial");
         let kept = self.cur_gen[&1];
-        // GUARD:ReleaseAtSwitch (mirrors `Graphs::switch` keeping `Update::Trial { kept }` until `commit`)
-        let release_at_switch = false;
-        if release_at_switch {
+        // Drive shipped `GraphLifecycle::switch` on every rank: keeping `kept_gen == Some(kept)`
+        // until `Commit` is the `ReleaseAtSwitch` guard.
+        for r in [1u64, 2u64] {
+            self.lifecycle
+                .get_mut(&r)
+                .unwrap()
+                .switch(g)
+                .expect("lifecycle switch");
+        }
+        if [1u64, 2u64]
+            .iter()
+            .any(|r| self.lifecycle[r].kept_gen != Some(kept))
+        {
             self.stream.push(StreamJob::Release { g: kept });
         }
         let update = self.tag.get(&1).copied().unwrap_or(0);
@@ -393,9 +448,20 @@ impl GenEnv {
                 }
             }
             StreamJob::Bucket { b, g } => {
+                let _ = self
+                    .lifecycle
+                    .get_mut(&r)
+                    .unwrap()
+                    .switch_buckets(g, &[bucket_id(b)]);
                 self.graph.get_mut(&r).unwrap().insert(b, g);
             }
             StreamJob::Rollback { g, kept } => {
+                let cc = self.coordinator.get_mut(&r).unwrap();
+                cc.cancel_and_drain(g);
+                cc.finish_active_work();
+                let _ = cc.flush_drains();
+                assert!(cc.is_drained(g));
+                let _ = self.lifecycle.get_mut(&r).unwrap().rollback(g);
                 for b in ["b1", "b2"] {
                     self.graph.get_mut(&r).unwrap().insert(b, kept);
                 }
@@ -609,7 +675,43 @@ fn check_generation_scenarios() {
         env.check_c2();
     }
 
-    // Scenario 1d: ReleaseAtSwitch (check immediately after SwitchEnds before Commit)
+    // Scenario 1d: ReleaseAtSwitch + hot-subset Trial + in-trial cold switch before Commit
+    {
+        let mut env = GenEnv::new();
+        env.apply_gen();
+        env.receive_one(1);
+        env.receive_one(2);
+        env.prepare_ends(1);
+        env.prepare_ends(2);
+        env.receive_one(1);
+        env.receive_one(2);
+        // Only hot bucket `b1` installs and switches before entering `Trial`.
+        env.install(1, "b1");
+        env.install(2, "b1");
+        assert!(env.switch_bucket("b1"));
+        env.switch_whole_and_end();
+        // Cold bucket `b2` still executes on `kept` (gen 1) during `Trial`.
+        env.form_batch("b2");
+        env.run_all_ranks();
+        env.check_c2(); // ReleaseAtSwitch fails HeldGraphs/ReleasedAfterCommit right here!
+        // Cold bucket `b2` installs and switches during `Trial`, then runs gen 2 before `Commit`.
+        env.install(1, "b2");
+        env.install(2, "b2");
+        assert!(env.switch_bucket("b2"));
+        env.form_batch("b2");
+        env.run_all_ranks();
+        env.check_c2();
+        // Commit cleanly on baseline once all buckets switched.
+        env.now_ns += 1_000;
+        let outs = drive(&mut env.updater, Input::Commit { now_ns: env.now_ns });
+        env.deliver(outs);
+        env.receive_one(1);
+        env.receive_one(2);
+        env.run_all_ranks();
+        env.check_c2();
+    }
+
+    // Scenario 1e: Hot-subset Trial followed by Rollback before cold bucket installs
     {
         let mut env = GenEnv::new();
         env.apply_gen();
@@ -621,19 +723,25 @@ fn check_generation_scenarios() {
         env.receive_one(2);
         env.install(1, "b1");
         env.install(2, "b1");
-        env.install(1, "b2");
-        env.install(2, "b2");
         assert!(env.switch_bucket("b1"));
-        assert!(env.switch_bucket("b2"));
         env.switch_whole_and_end();
+        env.form_batch("b1");
+        env.form_batch("b2");
         env.run_all_ranks();
-        env.check_c2(); // ReleaseAtSwitch fails ReleasedAfterCommit right here!
-        // Commit cleanly on baseline
+        env.check_c2();
         env.now_ns += 1_000;
-        let outs = drive(&mut env.updater, Input::Commit { now_ns: env.now_ns });
+        let outs = drive(
+            &mut env.updater,
+            Input::Rollback {
+                failure: Failure::new(FailureKind::Decision, "op".to_owned()),
+                now_ns: env.now_ns,
+            },
+        );
         env.deliver(outs);
         env.receive_one(1);
         env.receive_one(2);
+        env.form_batch("b1");
+        env.form_batch("b2");
         env.run_all_ranks();
         env.check_c2();
     }
