@@ -36,7 +36,7 @@ tensor_parallel_size = 4
 
 `hlse serve <address>` takes one thing, the address of the package: a local directory, or a git address (`https://`, `ssh://`, `git@host:path`, `file://`, with `#<reference>` naming a branch, tag or commit), which is cloned into the user's cache and checked out at the commit the reference names. A package whose dependencies reach the interface crate `hlse` (`sdk/hlse`), directly or through another package, has a module: the engines build it with cargo for `wasm32-unknown-unknown`, offline, and its `main` registers the packages it composes (schedules, runners, controllers, handlers, processors, models, kernels, probes) by calling each one's `register`. A package whose dependencies do not reach it serves what is built in. Only the root package's options are read; a package's own parameters are the arguments of its `register`. The registry crates a module builds with must lie in Cargo's cache beforehand: `cargo fetch --manifest-path "$(hlse sysroot)/Cargo.toml"` fetches what every package of the sysroot builds with.
 
-A package's kernel sources are the files of its `kernels` directory, beside `src`: data the base reads and compiles through the compile cache ([`builder_config`](#builder_config)), never part of the module, so an edit of one changes the kernels compiled from it, not the module.
+A package's kernel sources are the files of its `kernels` directory, beside `src`: data the base reads and compiles through the kernel builder cache ([`builder_config`](#builder_config)), never part of the module, so an edit of one changes the kernels compiled from it, not the module.
 
 The first run of a package's name on a node starts serving it, in the foreground; ending the command (`SIGINT` or `SIGTERM`) stops serving. **Running the command again while that name serves is the deployment's update** ([admin](admin.md#updates)): the command finds the daemon that serves the name, submits the address, and the daemon reads the package, compares it with the current revision and decides how each difference takes effect ([Effects](#effects)). The command prints the update's phases and ends with status 0 once the change converged, or status 1 with the reason; while it runs the change is on trial, and interrupting it rolls the change back. `hlse stats <address>` prints the time series of the deployment the package's name serves.
 
@@ -59,7 +59,7 @@ An `hlse` executable serves with sources it reads as it serves, which lie in its
 2. The live source of a development build: the checkout the executable was compiled in (a Cargo build of `hlse` or the editable install of the development environment).
 3. The installation's: `<prefix>/share/hlse` beside `<prefix>/bin/hlse`.
 
-An installation's sysroot is written as it serves (the compile environment is created in it, and Cargo writes its workspace's lockfile), so its prefix is one the serving user can write. A deployment's package names a package of the sysroot by its path there, `hlse = { path = "<sysroot>/sdk/hlse" }`. An update run by another `hlse` executable, or with another `HLSE_SYSROOT`, moves the deployment to that executable's sysroot ([The daemon's exec](admin.md#the-daemons-exec)); when the new sysroot locks another compile environment, or the executable is of another engine build, the change is an epoch.
+An installation's sysroot is written as it serves (the compile environment is created in it, and Cargo writes its workspace's lockfile), so its prefix is one the serving user can write. A deployment's package names a package of the sysroot by its path there, `hlse = { path = "<sysroot>/sdk/hlse" }`. An update run by another `hlse` executable, or with another `HLSE_SYSROOT`, moves the deployment to that executable's sysroot ([Dual-process daemon switchover](admin.md#dual-process-daemon-switchover)); when the new sysroot locks another compile environment, or the executable is of another engine build, the change is an epoch.
 
 ### Nodes
 
@@ -74,7 +74,7 @@ ranks = ["cuda:0-3", "rank-1.pods.example.svc.cluster.local/cuda:0-3"]
 queue_depth = 2
 ```
 
-The leader serves the API, applies every package and runs the engines' control; every other node joins the leader at the first entry's `admin_config.join` port and runs the processes the layout places on it under a lease (`admin_config.node_lease`): a node that loses the leader for a third of the lease ends its processes, and the leader takes a lost node's processes as ended once the whole lease passed. A leader's exec renews no heartbeat until its next image serves, so the leader states it to the nodes first with its deadline (two minutes): a node holds its lease that much longer and still ends its processes if the next image renewed nothing by then, and the leader takes a node it loses meanwhile as ended no earlier than the whole lease and the deadline past that statement. A node other than the leader reads its own package's `hosts`, `admin_config.join` and `storage_config`; the rest of the deployment is the leader's. An update is the command run again on the leader's host, which carries the change and the module's source to the other nodes. A deployment of one node grows to several by an update of `hosts` (the daemon's exec, then an epoch on trial whose engines start on the new nodes once each runs `hlse serve <package>` there and joins), and leadership moves to another joined node by an update that puts it first in `hosts`.
+The leader serves the API, applies every package and runs the engines' control; every other node joins the leader at the first entry's `admin_config.join` port and runs the processes the layout places on it under a lease (`admin_config.node_lease`): a node that loses the leader for a third of the lease ends its processes, and the leader takes a lost node's processes as ended once the whole lease passed. A leader's daemon switchover renews no heartbeat until its successor serves, so the leader states the switchover to the nodes first with its deadline (two minutes): a node holds its lease that much longer and still ends its processes if the successor renewed nothing by then, and the leader takes a node it loses meanwhile as ended no earlier than the whole lease and the deadline past that statement. A node other than the leader reads its own package's `hosts`, `admin_config.join` and `storage_config`; the rest of the deployment is the leader's. An update is the command run again on the leader's host, which carries the change and the module's source to the other nodes. A deployment of one node grows to several by an update of `hosts` (a daemon switchover, then an epoch on trial whose engines start on the new nodes once each runs `hlse serve <package>` there and joins), and leadership moves to another joined node by an update that puts it first in `hosts`.
 
 ### Revisions
 
@@ -88,11 +88,11 @@ Every package a deployment converged to is a revision, numbered upward and kept 
   current -> revisions/42
 ```
 
-`source/` holds the root package's own files. `module_keys` records the key of every compiled kernel module the revision's engines loaded ([The compile cache](architecture.md#the-compile-cache)), so engines started for it compile none of them. `revision.toml` records the change: when it began (`time`); who submitted it (`submitter`: `start`, `operator`, or the name of the controller whose options it is, [Controllers](#controllers)); where the package was read from (`source`: its `address`, `directory`, git `commit` and module `digest`); the commit each checkpoint resolved to (`checkpoints`, each `hf://<owner>/<name>@<commit>[/<folder>]`); the `hlse` version and executable digest (`hlse`); each option it changed with its effect and its values before and after (`changes`); its heaviest effect (`effect`); how it ended (`result`: `converging`, `converged`, `rolled_back` or `abandoned`), why (`reason`) and how long it took (`seconds`). A converged change replaces `current` in one rename. A revision started again (a restart on the current revision's package, or a change the daemon's exec goes on converging) resolves each checkpoint through the commit it recorded, never through the reference its package states. The newest 64 revisions are kept. To undo a change that converged, run the command on the package of the revision before it.
+`source/` holds the root package's own files. `module_keys` records the key of every compiled kernel module the revision's engines loaded ([The kernel builder cache](architecture.md#the-kernel-builder-cache)), so engines started for it compile none of them. `revision.toml` records the change: when it began (`time`); who submitted it (`submitter`: `start`, `operator`, or the name of the controller whose options it is, [Controllers](#controllers)); where the package was read from (`source`: its `address`, `directory`, git `commit` and module `digest`); the commit each checkpoint resolved to (`checkpoints`, each `hf://<owner>/<name>@<commit>[/<folder>]`); the `hlse` version and executable digest (`hlse`); each option it changed with its effect and its values before and after (`changes`); its heaviest effect (`effect`); how it ended (`result`: `converging`, `converged`, `rolled_back` or `abandoned`), why (`reason`) and how long it took (`seconds`). A converged change replaces `current` in one rename. A revision started again (a restart on the current revision's package, or a change a daemon `Switchover` goes on converging) resolves each checkpoint through the commit it recorded, never through the reference its package states. The newest 64 revisions are kept. To undo a change that converged, run the command on the package of the revision before it.
 
 ### Schedule
 
-Who computes in a step, on which group and how many tokens is the deployment's **schedule**: the implementation of `hlse::schedule::Schedule` registered at the key `schedule`. A deployment that registers none is served by the built-in package `packages/schedules/arrival`; a deployment whose `main` calls a schedule package's `register` covers it, and an edit of the schedule is a `program` change, swapped at the engines' next step ([Effects](#effects)).
+Who computes in a step, on which group and how many tokens is the deployment's **schedule**: the implementation of `hlse::schedule::Schedule` registered under the `policy` family (`packages/schedules` provides composable `SchedClass` + `Compose` policies). A deployment that registers none is served by the built-in `arrival` schedule; a deployment whose `main` registers another schedule covers it, and an edit of the schedule is a `program` change, swapped at the engines' next step ([Effects](#effects)).
 
 ```rust
 pub trait Schedule {
@@ -122,7 +122,7 @@ fn main() {
 }
 ```
 
-`packages/schedules/` holds schedule packages a deployment depends on:
+The `packages/schedules` library crate provides built-in `SchedClass` policies (which also compose statically via `Compose<A, B>`):
 
 | Package | Decision |
 | --- | --- |
@@ -168,9 +168,9 @@ fn main() {
 }
 ```
 
-The controller packages under `packages/controllers/`:
+The built-in controllers in `packages/controllers`:
 
-| Package | Returns |
+| Controller | Returns |
 | --- | --- |
 | `chunk` | `chunked_prefill_size`: halved while p99 TPOT is over `tpot`, down to `low`; doubled while p99 TTFT is over `ttft` and TPOT is not, up to `high` |
 | `layout` | `tensor_parallel_size` and `data_parallel_size` of the listed layout whose measured throughput at the running load exceeds the serving one's by more than `margin` |
@@ -178,7 +178,7 @@ The controller packages under `packages/controllers/`:
 
 #### The trial controller
 
-The built-in packages register the trial controller (`packages/controllers/trial`) under `trial` with `trial::Thresholds::default()`, which states no threshold and rolls an epoch update back when it loses a target. A deployment states its thresholds by registering `trial` again in its `main`, which covers the built-in registration; a deployment whose thresholds state no readable bound does not load. A kernel generation's preparation is judged before its trial by the engine's colocated sanitizer under [`sanitizer_config`](#sanitizer_config) ([admin](admin.md#the-sanitizer)).
+The built-in packages register the trial controller (`packages/controllers`) under `trial` with `trial::Thresholds::default()`, which states no threshold and rolls an epoch update back when it loses a target. A deployment states its thresholds by registering `trial` again in its `main`, which covers the built-in registration; a deployment whose thresholds state no readable bound does not load. Before a kernel generation prepares or a successor epoch promotes, the on-demand colocated `Sanitizer` evaluates the candidate on real `ReplayBuffer` traffic under [`sanitizer_config`](#sanitizer_config) ([admin](admin.md#the-sanitizer)).
 
 ```rust
 // The deployment's main: roll a trial back once a tenth of its requests failed, or once its
@@ -247,17 +247,17 @@ Every option declares how a change of it takes effect, and a change takes the he
 | Effect | What happens |
 | --- | --- |
 | `step` | Takes effect at each scheduler's next step (the step values) or the daemon's next operation, and converges at once |
-| `program` | An edit of host code alone in the modules (a `Schedule`, `Allocator`, `Handler`, `Processor`, `Controller`, `KvPolicy` or `Probe`) that leaves the module's device slice unchanged: swapped at the next step boundary, with no graph captured, converging at once |
+| `program` | An edit of host code alone in the modules (a `Schedule`, `Allocator`, `Handler`, `Processor`, `Controller`, `KvConnector` or `Probe`) that leaves the module's device slice unchanged: swapped at the next step boundary, with no graph captured, converging at once |
 | `order` | The experts' new order (`moe_config.expert_order`) is prepared beside the batches and committed at one computation boundary, converging at once |
-| `generation` | A change of a module's device code (a `Model`, `Kernel`, `Runner` or `Tier`), a kernel source, or a graph-shaping option (`cuda_graph_config`, `max_logprobs`, `speculative_config`): the serving engines compile and load the new kernels through the compile cache, capture their graphs beside the serving ones and switch to them, as an update on trial |
-| `epoch` | New engines start beside the serving ones, take over their requests, and the previous epoch drains, as an update on trial |
-| `daemon` | The daemon hands its deployment to a started successor process ([The daemon's exec](admin.md#the-daemons-exec)), keeping every connection, request and block, and its successor applies the rest of the change; an update run by another `hlse` executable starts that executable as the successor |
+| `generation` | A change of a module's device code (a `Model`, `Kernel`, `Runner` or `Tier`), a kernel source, or a graph-shaping option (`cuda_graph_config`, `max_logprobs`, `speculative_config`): the serving engines compile and load the new kernels through `builder_config`, verify them with the on-demand `Sanitizer`, capture their graphs beside the serving ones and switch to them, as an update on trial |
+| `epoch` | New engines start beside the serving ones, verify with `Sanitizer`, migrate in-flight requests, and the previous epoch drains, as an update on trial |
+| `daemon` | The daemon executes a dual-process `Switchover` (`Checkpoint`/`Restore` to a started successor process via `serve --succeed FD`, [Dual-process daemon switchover](admin.md#dual-process-daemon-switchover)), keeping every connection, `Wal` request record and `StorageServer` block, and its successor applies the rest of the change; an update run by another `hlse` executable starts that executable as the successor |
 
 An update on trial (`generation` or `epoch`) commits by itself once it served for `update_config.trial` with no fault and no threshold rolling it back. The options tables below state each option's effect where a section's options differ.
 
 ### A deployment's servers
 
-Each node of a deployment runs the daemon (`hlse serve`), the node's state-holding process, and the engine processes it starts from its own image. The daemon serves the deployment's storage on the node itself, the Storage Server ([The Storage Server](architecture.md#the-storage-server)), configured by [`storage_config`](#storage_config); copies between the storage it holds run in its Transfer Server, a child process that holds the CUDA contexts the copies need. Kernels compile in compile jobs ([`builder_config`](#builder_config)), and every engine process builds the deployment's module itself (the daemon executes no package code). No server is shared between deployments, and each GPU belongs to one deployment: before an engine starts, the daemon claims its GPUs in the node's GPU registration file (`hlse-gpus` in the system's temporary directory), and a GPU another deployment holds refuses the start, naming the holder. GPUs are named by their CUDA ordinal on the node, through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows its devices. `hlse storage-server status` and `hlse storage-server list` print the running Storage Server's readiness record and what it holds.
+Each node of a deployment runs the daemon (`hlse serve`), the node's state-holding process, and the engine processes it starts from its own image. The daemon serves the deployment's storage on the node itself, `StorageServer` ([The Storage Server](architecture.md#the-storage-server)), configured by [`storage_config`](#storage_config); copies between the storage it holds run in its Transfer Server, a child process that holds the CUDA contexts the copies need. Kernels compile in build jobs ([`builder_config`](#builder_config)), and every engine process builds the deployment's module itself (the daemon executes no package code). No server is shared between deployments, and each GPU belongs to one deployment: before an engine starts, the daemon claims its GPUs in the node's GPU registration file (`hlse-gpus` in the system's temporary directory), and a GPU another deployment holds refuses the start, naming the holder. GPUs are named by their CUDA ordinal on the node, through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows its devices. `hlse storage-server status` and `hlse storage-server list` print the running `StorageServer`'s readiness record and what it holds.
 
 ### Media component
 
@@ -339,13 +339,13 @@ The daemon's listeners. The admin API is served apart, on the Unix socket `admin
 
 ### `storage_config`
 
-The settings of the Storage Server on every node ([A deployment's servers](#a-deployments-servers)). Effect: `step` for the settings the running server reads when it acts; `daemon` for `tcp`, `transfer_calibration`, `nixl_transports`, `buffer_pool_trace` and `server_trace` (and the two deadlines while a buffer pool trace records), which the server takes across the daemon's exec. A deployment of several nodes accepts other hosts on `0.0.0.0:0` unless `tcp` states an endpoint.
+The settings of the Storage Server on every node ([A deployment's servers](#a-deployments-servers)). Effect: `step` for the settings the running server reads when it acts; `daemon` for `tcp`, `transfer_calibration`, `nixl_transports`, `buffer_pool_trace` and `server_trace` (and the two deadlines while a buffer pool trace records), which the server takes across a daemon switchover. A deployment of several nodes accepts other hosts on `0.0.0.0:0` unless `tcp` states an endpoint.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `tcp` | Unset | TCP endpoint (`HOST:PORT`, port `0` picks one) on which the server also accepts other hosts; local connections only when unset |
 | `host_reserve_gib` | `10` | Host memory, in GiB, that new host storage (host KV regions, host copies of weights) leaves to the host's other processes |
-| `transfer_calibration` | The host's own record | The host's transfer calibration, the JSON `hlse storage-server calibrate --output PATH` writes. Unset, the server uses `hlse/transfer-calibration.json` in the user's state directory (`transfer-calibration-<devices>.json` when `CUDA_VISIBLE_DEVICES` names the devices), recording the host into it at its first start while its GPUs are quiet. Calibration happens only when the Storage Server starts: across the daemon's exec of a live update the server keeps the calibration its previous image copied by, or reads this record when it is current, and only times, with bounded copies, a path from another host the deployment now copies over that neither states; a record of an earlier format is measured at the next start. A deployment over several hosts needs NIXL READs timed (`calibrate --reads`), which needs the NIXL 1.5.1 and UCX packages and a usable RDMA port; `--mooncake-reads` times Mooncake Transfer Engine READs |
+| `transfer_calibration` | The host's own record | The host's transfer calibration, the JSON `hlse storage-server calibrate --output PATH` writes. Unset, the server uses `hlse/transfer-calibration.json` in the user's state directory (`transfer-calibration-<devices>.json` when `CUDA_VISIBLE_DEVICES` names the devices), recording the host into it at its first start while its GPUs are quiet. Calibration happens only when the Storage Server starts: across a daemon switchover of a live update the server keeps the calibration its previous image copied by, or reads this record when it is current, and only times, with bounded copies, a path from another host the deployment now copies over that neither states; a record of an earlier format is measured at the next start. A deployment over several hosts needs NIXL READs timed (`calibrate --reads`), which needs the NIXL 1.5.1 and UCX packages and a usable RDMA port; `--mooncake-reads` times Mooncake Transfer Engine READs |
 | `transfer_chunk_us` | `1000` | Duration of one chunk of the Transfer Server's copies at the link's bandwidth, in microseconds |
 | `transfer_progress_ms` | `100` | Most frequent progress report of a transfer task, in milliseconds |
 | `nixl_transports` | `"selected"` | Transports the Transfer Server's NIXL agent takes between hosts: `"selected"`, those UCX selects; `"rdma"`, RDMA between processes and CUDA copies within one. NIXL transfers need the NIXL 1.5.1 and UCX packages installed on each host, so the loader's default path finds `libnixl_capi.so` |
@@ -359,7 +359,7 @@ The settings of the Storage Server on every node ([A deployment's servers](#a-de
 | `directory` | Set by the leader | TCP endpoint of the leader node's Storage Server, which holds the cluster directory of which node holds which pages |
 | `peer_hosts` | Set from `hosts` | The deployment's other hosts, for which each GPU keeps room for a transfer staging of up to 512 MiB |
 | `directory_period_ms` | `1000` | How often the server reports its node's pages to the cluster directory, in milliseconds |
-| `handoff_transports` | `["nixl"]` | Transports a handoff's pages may cross hosts by: `"nixl"` and `"mooncake"` (Mooncake Transfer Engine, which needs the Mooncake 0.3.13.post1 package with `libtransfer_engine.so` on each host); empty, a cross-host handoff computes its prompt on the decode replica ([Replicas](#replicas)) |
+| `handoff_transports` | `["nixl"]` | RDMA `Transport` backends cross-host KV migration (`KvConnector`) may use: `"nixl"` and `"mooncake"` (Mooncake Transfer Engine, which needs the Mooncake 0.3.13.post1 package with `libtransfer_engine.so` on each host); empty, a cross-host decode replica recomputes the prompt ([Replicas](#replicas)) |
 
 ### `load_config`
 
@@ -371,26 +371,25 @@ Effect: `epoch`.
 
 ### `kv_cache_config`
 
-Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`) and `boundary_interval`, `checkpoint_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Beside the KV cache, every rank of a text model reserves a standing update room from its start, the device memory a kernel generation takes beside the serving graphs (the planning region the rank's load grew to the planning walks of the buckets the runner captures, the runner's region itself being sized for the widest step the deployment's options allow, and room for a second instantiation of every graph) and reserves beside its process the device memory its start's kernel modules, its runners' serving shapes and the constants its deployment package copied from the host took, which a generation of other kernels, graph options or package allocates again beside the serving ones (a generation's storages are lent that room out of the process's reservation until the update ends), so a generation update gives back no KV segment; a generation that needs more than that room and the quota's room beside it is refused before it captures, naming each GPU with the bytes it takes and the bytes its room holds, and the deployment serves on as it was.
+Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`), `checkpoint_interval` (`step`), and `boundary_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Every rank's device KV cache is backed by a single dynamic 2 MiB VMM physical segment pool (`Arena`, no static immutable/mutable split) accounted strictly by exact `DeviceStorage` requests and serialized per-process NVML device windows (`no memory estimation`). When an update encounters a GPU memory shortfall, unheld cached KV blocks are offloaded to temporary host storage rather than dropped (`host_tier = false` keeps steady-state capacity unchanged).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `arena_bytes` | The device memory left after weights, workspaces and graphs | Bytes of each rank's device arena, which holds every context's pages |
+| `arena_bytes` | The device storage left after weights, workspaces and graphs | Bytes of each rank's single dynamic device `Arena`, which holds every context's pages |
 | `block_size` | `64` | Tokens per page of the cache group with the widest token rows, a power of two |
 | `dtype` | Each layer's compute type | `bfloat16`, `float16`, `float32` or `float8_e4m3fn`. A model whose cache holds its own encoding (DeepSeek-V4.1) refuses any type but the one it declares |
 | `dtypes` | `{}` | Element type by context kind, in place of `dtype` for that kind: `full_attention`, `sliding_window`, `draft` (vLLM's `--kv-cache-dtype-skip-layers`) |
 | `prefix_caching` | `true` | Reuse and retain cached prompt prefixes across requests |
-| `host_tier` | `true` | With `prefix_caching`, offload prompt pages to the host KV cache of each host's Storage Server and load them back on a later prefix match |
-| `host_ratio` | `2.0` | With `host_tier`, the host KV cache's tokens over the device KV cache's (SGLang's `--hicache-ratio`), capped at a quarter of the host memory available when the epoch opens |
-| `host_gib` | Unset | With `host_tier`, the host KV cache per host in GiB, in place of `host_ratio` (SGLang's `--hicache-size`) |
-| `mooncake` | Unset | With `host_tier`, keep the host KV cache's pages in Mooncake Store and prefetch long hits back: `master` (`host:port`, required), `metadata` (`"P2PHANDSHAKE"`, the default, or an `http://`, `etcd://` or `redis://` URL), `transport` (`"tcp"`, the default, or `"rdma"`), `device` (RDMA devices, automatic when empty), `segment_gib` (host memory each host contributes, `0`), `events` (the master's KV event publisher, `host:port`). Needs the Mooncake 0.3.13.post1 package on each host, whose `libmooncake_store.so` (built with `WITH_STORE_C_SHARED`) the loader's default path finds |
+| `host_tier` | `true` | With `prefix_caching`, offload prompt pages to `HostCache` on each host's `StorageServer` and load them back on a later prefix match; setting `false` disables steady-state host caching while still permitting temporary switch-time host offload on GPU memory shortfall |
+| `host_ratio` | `2.0` | With `host_tier`, the `HostCache`'s tokens over the device KV cache's (SGLang's `--hicache-ratio`), capped at a quarter of the host memory available when the epoch opens |
+| `host_gib` | Unset | With `host_tier`, `HostCache` per host in GiB, in place of `host_ratio` (SGLang's `--hicache-size`) |
+| `mooncake` | Unset | With `host_tier`, keep `HostCache`'s pages in Mooncake Store and prefetch long hits back: `master` (`host:port`, required), `metadata` (`"P2PHANDSHAKE"`, the default, or an `http://`, `etcd://` or `redis://` URL), `transport` (`"tcp"`, the default, or `"rdma"`), `device` (RDMA devices, automatic when empty), `segment_gib` (host memory each host contributes, `0`), `events` (the master's KV event publisher, `host:port`). Needs the Mooncake 0.3.13.post1 package on each host, whose `libmooncake_store.so` (built with `WITH_STORE_C_SHARED`) the loader's default path finds |
 | `boundary_interval` | `64` | With `host_tier`, the pages between the aligned boundaries a long prompt offloads its sliding windows before |
 | `prefetch_timeout_base` | `"1s"` | Time a copy of cached blocks may take whatever its size before the scheduler gives it up and computes those tokens (SGLang's `prefetch_timeout_base`) |
 | `prefetch_timeout_per_ki_token` | `"250ms"` | Time such a copy may take beyond the base for every 1024 tokens |
-| `lease` | `"30s"` | How long a prefill replica keeps a handed-off request's KV for the decode replica's import, at most ([Replicas](#replicas)) |
-| `write_protection` | `"always"` | Hardware KV write-protection mode (`epoch`): `"always"` (dual `ImmutableArena`/`MutableArena` with `TableRing` and `Publisher`), `"trial"` (single writable arena in steady state, read-only freeze during update trials), or `"off"` (no KV dual-mapping protection) |
-| `mutable_fraction` | `0.15` | Fraction of device arena virtual space reserved for `MutableArena` under `write_protection = "always"` (`epoch`) |
-| `checkpoint_interval` | `64` | Recurrent-state checkpoint interval in tokens (`step`) |
+| `lease` | `"30s"` | How long a prefill replica keeps a migrated request's KV for the decode replica's import, at most ([Replicas](#replicas)) |
+| `write_protection` | `"always"` | Hardware write-protection mode for device KV storage (`"always"` or `"off"`). `"always"` maps the single `N`-segment physical pool through dual full-span virtual windows `[ImmutableArena \| GuardPage \| MutableArena]` (`immut_segs + mut_segs <= N`, zero static partition split, zero steady-state VMM calls) with hardware-RO `TableRing` and `SmCopier` copy-on-publish; `"off"` disables KV/table dual mapping while retaining read-only `WeightStore`, host-RAM `Wal` zero-copy hard-fault restart, and `Sanitizer`. Effect: `epoch` |
+| `checkpoint_interval` | `64` | Periodic recurrent-state checkpoint interval in positions (matching `block_size`), published into `ImmutableArena` for soft-fault and hard-fault `Recovery`. Effect: `step` |
 
 ### `scheduler_config`
 
@@ -482,34 +481,34 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 | `copy_budget` | `"512MiB"` | Bytes, summed over a worker group's ranks, the copies started with one batch may move beside its forward; a larger copy starts alone |
 | `host_threads` | Half the CPUs the process may run on | Threads of a main process's host work: its media pool and condition media conversion |
 | `host_queue_depth` | `4` | Tasks one media pool thread has room for |
-| `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch, promoted in place when its failure domain fails; each holds its own CUDA context, graph pools and workspaces within `mem_fraction_static` |
+| `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch, promoted in place on `Failover` when its failure domain fails; each holds its own CUDA context, graph pools and workspaces within `mem_fraction_static` |
 | `device_check` | `false` | Check every device operation of the epoch's engine processes, from each process's first one on, against the verified device model, and report what was checked and refused ([admin](admin.md#checking-the-device-interface)); a refused operation is counted and serving goes on. Off, the processes run no checker |
 | `standby_storage` | `"auto"` | How a parked standby keeps its graph pools, scratch, expert all-to-all workspaces and NCCL communicators: `resident`; `suspended`, released and restored at promotion; `auto`, resident while every device keeps a tenth of its storage free beside it |
 
 ### `sanitizer_config`
 
-Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). Runs on demand in an independent non-MPS child process (`hlse engine --sanitizer`), replaying real captured batches from `ReplayBuffer` against pinned Gen 0 `GoldenRef` inside a `0x7FC0_0000`-poisoned `PoisonPool` with matched-sample `B/2 + B/2` self-calibrated Jensen–Shannon gating (`NumericGate`). Effect: `step`.
+Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). Spawns on demand in an independent non-MPS child process (`hlse engine --sanitizer`, `0` idle workers at cold start), replaying real captured batches from the leader's in-memory `ReplayBuffer` against pinned Gen 0 `GoldenRef` inside a `0x7FC0_0000` NaN-poisoned `PoisonPool` with `D = 4` teacher-forced decode steps and matched-sample `B/2 + B/2` self-calibrated Jensen–Shannon gating (`NumericGate`). Internal invariants (`D = 4`, `0x7FC0_0000`, `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) stay engine-internal. Effect: `step`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Whether pre-switch sanitizer verification runs before preparing generations and promoting successor epochs |
+| `enabled` | `true` | Whether pre-switch `Sanitizer` verification runs before preparing generations and promoting successor epochs |
 | `timeout` | `"5m"` | Wall-clock deadline for one sanitizer verification pass (waiting for `ReplayBuffer` traffic, replay, and judgement); positive |
-| `memory_limit` | `"2GiB"` | Hard per-GPU device memory limit booked under `Item::Sanitizer` outside the serving quota; positive |
-| `replay_tokens` | `8192` | Maximum total prompt and decode tokens selected from `ReplayBuffer` per sanitizer pass; positive |
-| `tolerance` | `2.0` | Self-calibrated JSD gate multiplier (`d_max <= tolerance * max(eps_nat_max, 1e-4)` and `d_mean <= tolerance * max(eps_nat_mean, 1e-4)`); finite and positive |
+| `memory_limit` | `"2GiB"` | Hard per-GPU outside-quota device storage limit booked under `QuotaClass::DeviceRoomOnly` (`StorageTag::Sanitizer`); positive |
+| `replay_tokens` | `8192` | Maximum total prompt and decode tokens selected from `ReplayBuffer` per pass; positive |
+| `tolerance` | `2.0` | Fixed multiplier $\alpha$ for the matched-sample `B/2 + B/2` self-calibrated `NumericGate` ($d_{\max} \le \alpha \cdot \max(\epsilon_{\text{nat,max}}, 10^{-4})$ and $d_{\text{mean}} \le \alpha \cdot \max(\epsilon_{\text{nat,mean}}, 10^{-4})$); finite positive |
 
 ### `builder_config`
 
-The compile cache the engines find and compile their kernels' modules in ([The compile cache](architecture.md#the-compile-cache)). Engines compile while they prepare, before their first serving step, with the compile environment of the executable's [sysroot](#sysroot) ([its README](../backends/builder/python/README.md)), which the engine creates with uv; a host that cannot create it compiles nothing and serves what the roots hold. Effect: `epoch`.
+The kernel builder cache the engines find and compile their kernels' modules in ([The kernel builder cache](architecture.md#the-kernel-builder-cache), `backends/builder`). Engines compile while they prepare, before their first serving step (and off the control loop during generation updates), with the compile environment of the executable's [sysroot](#sysroot) ([its README](../backends/builder/python/README.md)), which the engine creates with uv; a host that cannot create it compiles nothing and serves what the roots hold. Effect: `epoch`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `read_only_roots` | `[]` | Roots searched in order before the writable root and never written, such as a module root a release ships |
-| `writable_root` | `$XDG_CACHE_HOME/hlse/deployments/<name>/modules` (`~/.cache/...` without it) | The root compile jobs publish into, its modules sealed under the key the root holds in `.keys` (readable by the user alone), so every host that mounts the root finds the modules any of them published. Ranks of one tensor group across hosts state one writable root on storage every host mounts at one path |
-| `max_jobs` | `4` | Compile jobs the host runs at once, and the compiler processes each job runs |
-| `host_reserve` | `"8GiB"` | Host memory compile jobs leave free: a job starts only when available memory less this holds its toolchain's `peak_memory` |
+| `writable_root` | `$XDG_CACHE_HOME/hlse/deployments/<name>/modules` (`~/.cache/...` without it) | The root build jobs publish into, its modules sealed under the key the root holds in `.keys` (readable by the user alone), so every host that mounts the root finds the modules any of them published. Ranks of one tensor group across hosts state one writable root on storage every host mounts at one path |
+| `max_jobs` | `4` | Build jobs the host runs at once, and the compiler processes each job runs |
+| `host_reserve` | `"8GiB"` | Host memory build jobs leave free: a job starts only when available memory less this holds its toolchain's `peak_memory` |
 | `peak_memory` | `{ triton = "8GiB", cute_dsl = "10GiB", cuda = "8GiB" }` | Host memory one job of each toolchain reserves, and the most its processes may hold before it is killed |
-| `timeout` | `"5m"` | Wall-clock deadline enforced on each build job and on module compilation during sanitizer verification |
+| `timeout` | `"5m"` | Wall-clock deadline enforced on each kernel build job and sanitizer module compilation; positive |
 
 To ship precompiled kernels for hosts of the same GPU model, start the deployment once on a host with the target GPU and compile environment, distribute its `writable_root` (with its `toolchain` record, and without its `.keys` directory: a read-only root is verified by its content), and name it in `read_only_roots`:
 
@@ -612,11 +611,11 @@ fn main() {
 }
 ```
 
-A route that names two replicas is a handoff:
+A route that names two replicas migrates the request's KV via `KvConnector`:
 
 1. The prefill replica computes the prompt and samples the first token, which the client receives, and lends the request's pages for at most `kv_cache_config.lease`.
-2. The decode replica imports the lent pages by a read through its host's Transfer Server: a device copy on one host, and across hosts a READ over the first transport of `storage_config.handoff_transports` ([Transfers](architecture.md#transfers)).
-3. Pages of contexts the model splits by heads or channels are resharded, so the two replicas may run other tensor-parallel degrees; other contexts need replicas split alike. A model with a recurrent state hands its state off with its pages. An import that fails computes the prompt again on the decode replica, and the import's end releases the prefill replica's pages.
+2. The decode replica imports the lent pages by a read through its host's Transfer Server: a device copy on one host, and across hosts a READ over the first `Transport` of `storage_config.handoff_transports` ([Transfers](architecture.md#transfers)).
+3. Pages of contexts the model splits by heads or channels are resharded, so the two replicas may run other tensor-parallel degrees; other contexts need replicas split alike. A model with a recurrent state migrates its state with its pages. An import that fails computes the prompt again on the decode replica, and the import's end releases the prefill replica's pages.
 
 ## Deployment layout
 

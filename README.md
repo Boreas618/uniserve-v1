@@ -8,15 +8,15 @@ HLSE is organized into three strict layers linked by a shared SDK ([docs/archite
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| **Verified core** | `core/` (`hlse-core`) | Pure, `unsafe`-free state machines (`BufferPool`, `DeviceStorage`, `Updater`, `Contexts`, `Scheduler`/`Executor`, `Registry`/`Handles`, `Connections`, `Requests`). Depends only on `vstd`, `verus_builtin`, and `verus_builtin_macros`. |
-| **Cross-layer SDK** | `sdk/` (`hlse`, `proto`, `service`, `storage`) | Contracts shared across native backends and WebAssembly packages: public package interface (`sdk/hlse`), Protobuf/IPC schemas (`sdk/proto`), host/framing services (`sdk/service`), and buffer-pool/manifest protocols (`sdk/storage`). |
-| **Native backends** | `backends/` (`daemon`, `engine`, `registry`, `storage-server`, `platform`, `tensor`, `ops`, `nn`, `compile`, `download`, `media`) | OS sockets and shared-memory buffers, Storage Server and Transfer Server (CUDA VMM, host tier, NIXL/Mooncake RDMA), CUDA streams/graphs/NCCL, `wasmtime` package runtime (`backends/registry`), kernel compilation cache, checkpoint download, tokenization/parsing, and media codecs. |
-| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `chat`, `models/*`, `protocols/*`, `schedules/*`, `allocators/*`, `runners/*`, `probes/*`, `controllers/*`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`, `deepseek-v41` with its DSpark drafter, `minimax-h3`), shared neural layers (`packages/layers`) and chat formats (`packages/chat`), protocol handler (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`), schedule (`arrival`, `pd-schedule`, `priority`, `hierarchical`, …), allocator (`slab`, `bands`), runner (`graph-runner`), probe (`request-probes`, `step-probes`, `latency`), controller (`chunk`, `layout`, `agreement`, `trial`), and kernel package (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`hlse-builtins` + deployment module). |
+| **Verified core** | `core/` (`hlse-core`) | Pure, `unsafe`-free state machines (`BufferPool`, `DeviceStorage`, `Updater`, `Contexts`, `Scheduler`/`Executor`, `Registry`/`Handles`, `Connections`, `Requests`, `PermissionMap`) and the shared `core::replay` trace driver. Depends only on `vstd`, `verus_builtin`, and `verus_builtin_macros`. |
+| **Cross-layer SDK** | `sdk/` (`hlse`, `proto`, `service`, `storage`) | Contracts shared across native backends and WebAssembly packages: public package interface with 6 registration families and 9 capability host APIs (`sdk/hlse`), Protobuf/IPC schemas (`sdk/proto`), `Checkpointable`/`FdTable`/`shm` and host framing services (`sdk/service`), and buffer-pool/manifest/`ByteSpan`/storage protocols (`sdk/storage`). |
+| **Native backends** | `backends/` (`daemon`, `engine`, `registry`, `storage-server`, `platform`, `tensor`, `ops`, `weights`, `builder`, `download`, `media`) | OS sockets and shared-memory buffers, `StorageServer` and Transfer Server (CUDA VMM, `HostCache`, NIXL/Mooncake RDMA `Transport`), CUDA streams/graphs/NCCL, `wasmtime` package runtime (`backends/registry`), three-layer compute stack (`tensor` → `ops` + `weights`), kernel builder cache (`backends/builder`), checkpoint download, tokenization/parsing, and media codecs. |
+| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `chat`, `models/*`, `protocols/*`, `schedules`, `allocators`, `runners/*`, `tiers/*`, `probes`, `controllers`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`, `deepseek-v41` with its DSpark drafter, `ergo` with DSpark, `minimax-h3`), sole neural layers library (`packages/layers`) and chat formats (`packages/chat`), protocol handlers (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`), composable `SchedClass` schedules (`packages/schedules`), `Arena` allocators (`packages/allocators`), runner policies (`graph-runner`), storage tiers (`HostCache`), probes (`packages/probes`), controllers (`packages/controllers`), and kernel packages (`accept`, `builtin-kernels`, `fused-layers`), executed on one `wasmtime` path (`hlse-builtins` + deployment module). |
 
 Each node runs two processes from the single `hlse` binary:
 
-- **`hlse serve` (daemon)** — owns listening sockets, shared-memory connection buffers, durable request records, and the Storage Server (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via `exec` without dropping connections, records, or cached blocks.
-- **`hlse engine`** — spawned by the daemon per epoch; owns CUDA contexts, communicators, compiled kernels, captured graphs, and the WebAssembly `Registry`. Configuration and code updates launch a new generation or epoch on trial and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
+- **`hlse serve` (daemon)** — owns listening sockets, shared-memory connection buffers, the single zero-clone in-memory `Wal` (`Recovery`) and `ReplayBuffer`, and `StorageServer` (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via dual-process `Switchover` (`Checkpoint`/`Restore` over `serve --succeed FD`) without dropping connections, request records, or cached blocks.
+- **`hlse engine`** — spawned by the daemon per epoch; owns CUDA contexts, hardware read-only `WeightStore`, single-pool dynamic `Arena` (`[ImmutableArena | GuardPage | MutableArena]`) with hardware-RO `TableRing`, communicators, compiled kernels, captured graphs (`ModelRunner`/`MediaRunner`), the WebAssembly `Registry`, and the on-demand colocated `Sanitizer` (`hlse engine --sanitizer`, 0 idle workers at cold start). Configuration and code updates verify candidates on real `ReplayBuffer` traffic (`NumericGate`) and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
 
 ## Formal Verification
 
@@ -68,7 +68,7 @@ uv sync --locked --python /usr/bin/python3.12 --extra dev --extra test
 # Add --extra media for the media component (video generation)
 ```
 
-`uv run hlse ...` builds and runs the `hlse` binary in `.venv`, an editable install: a development build, which serves this checkout as its live source, as every Cargo build of `hlse` here does (`target/release/hlse`). `HLSE_SYSROOT=<directory>` names another sysroot for any build. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/builder/python/README.md](backends/builder/python/README.md) for the compile environment.
+`uv run hlse ...` builds and runs the `hlse` binary in `.venv`, an editable install: a development build, which serves this checkout as its live source, as every Cargo build of `hlse` here does (`target/release/hlse`). `HLSE_SYSROOT=<directory>` names another sysroot for any build. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/builder/python/README.md](backends/builder/python/README.md) for the kernel builder environment.
 
 HLSE serves text, and chat with image inputs (PNG, JPEG, WebP and GIF, decoded in the engine's process by HLSE's own Apache-licensed image reader), without the media component. Video generation and its audio and video inputs need it: `hlse-media`, a separate GPL-3.0-or-later package ([License](#license)) that `--extra media` builds and installs into the environment beside `hlse` (or `uv pip install ./backends/media/package` into any environment). Without it, a video deployment's start is refused and an audio or video input fails, each with an error naming the component and how to install it ([docs/configuration.md](docs/configuration.md#media-component)).
 
@@ -98,7 +98,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3-8B","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-To update a running deployment (options, schedules, models, or a new `hlse` binary), edit the package and run `hlse serve .` again. The daemon computes the minimal effect (step, generation, epoch, or in-place daemon `exec`), runs a trial, and commits automatically or rolls back on fault ([docs/admin.md](docs/admin.md)).
+To update a running deployment (options, schedules, models, or a new `hlse` binary), edit the package and run `hlse serve .` again. The daemon computes the minimal effect (`step`, `program`, `order`, `generation`, `epoch`, or dual-process daemon `Switchover`), verifies kernel/epoch candidates via the on-demand `Sanitizer`, runs a trial, and commits automatically or rolls back on fault ([docs/admin.md](docs/admin.md)).
 
 ### Serve FastH3 video generation
 
@@ -185,30 +185,30 @@ target/release/hlse-eval run  --config <profile.toml> <point>
 cli/                    `hlse` CLI entrypoint (`serve`, `engine`, `storage-server`, `stats`)
 core/                   In-place Verus-verified pure state machines (`hlse-core`, zero unsafe/serde)
 sdk/
-  hlse/             Public package interface crate (`#[interface]` objects and package traits)
-  proto/                Cross-build Protobuf/IPC schemas and configuration types
-  service/              Deployment runtime directories, owner locks, detached starts, and framing
-  storage/              Storage Server protocol/client, queue pair, and copy manifests
+  hlse/                 Public package interface crate (6 registration families, 9 capability host APIs)
+  proto/                Cross-build Protobuf/IPC schemas and configuration types (`builder_config`, `sanitizer_config`, `kv_cache_config`)
+  service/              Deployment runtime directories, owner locks, detached starts, `Checkpointable`/`FdTable`, `shm`, and framing
+  storage/              `StorageServer` protocol/client, `QuotaClass`/`StorageTag`, `ByteSpan`, queue pair, and copy manifests
 backends/
-  daemon/               State-holding node daemon: connections, request records, updates, supervision (no wasmtime)
-  engine/               Per-epoch main process: schedulers, executor, device workers, wasm Registry hosts
-  registry/             `wasmtime` package runtime (`hlse-builtins` embedding, fuel/epoch interruption, package builds)
-  storage-server/       Multi-tier buffer pool, Storage Server, Transfer Server (NIXL / Mooncake)
-  platform/, tensor/, ops/, nn/  CUDA driver/VMM/NCCL, tensor runtime, operators, shared computation library
-  compile/, download/, media/  Kernel compile cache and compile environment, checkpoint fetch, FFmpeg
+  daemon/               State-holding node daemon: connections, zero-clone `Wal`/`Recovery`, `ReplayBuffer`, `Switchover`, updates, supervision (no wasmtime)
+  engine/               Per-epoch main process: `process/{control,ingress,topology,updates,sanitizer}`, `storage/` (`KvStorage`, `Arena`, `PageTable<B>`, `CapacityPlanner`), `ModelRunner`/`MediaRunner`, `executor`, `worker`
+  registry/             `wasmtime` package runtime (`HostObject`, `Tracer`, `hlse-builtins` embedding, fuel/epoch interruption, package builds)
+  storage-server/       Multi-tier buffer pool, `StorageServer`, Transfer Server (`Transport` for NIXL/Mooncake)
+  platform/, tensor/, ops/, weights/  CUDA driver/VMM/NCCL (`DualMapping`, `GuardPage`, `Lease<A>`, `Event<S, T>`, `StorageAccounting`), tensor runtime, GPU/Meta operators, checkpoint/Safetensors weight loader
+  builder/, download/, media/  Kernel builder cache and compile environment (`builder_config`), checkpoint fetch, FFmpeg
 packages/
   builtins/             Precompiled `hlse-builtins` WebAssembly bundle of built-in packages
-  layers/               Reusable neural layers linked by model packages
+  layers/               Sole reusable neural layers library linked by model packages
   chat/                 Chat templates, conversations, and reasoning/tool-call formats for model processors
-  models/               Model packages (`deepseek-v41` with DSpark, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`)
+  models/               Model packages (`deepseek-v41` with DSpark, `ergo` with DSpark, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`)
   protocols/            Protocol packages (`dynamo`, `http-api`, `kv-events`, `openai`, `sql-query`, `telemetry`)
-  schedules/            Schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `hierarchical`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
-  allocators/           Allocator packages (`slab`, `bands`)
+  schedules/            Composable schedule library (`SchedClass` + `Compose`: `arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `hierarchical`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
+  allocators/           Allocator library (`arena`, `slab`, `bands`)
   runners/              Runner policy packages (`graph-runner`)
-  tiers/                Storage tier packages (`host-tier`)
-  probes/               Built-in and reference probe packages (`latency`, `request-probes`, `step-probes`)
-  controllers/          Controller and validation packages (`agreement`, `chunk`, `layout`, `trial`)
-  kernels/              Kernel packages (`accept`, `builtin-kernels`)
+  tiers/                Storage tier packages (`HostCache`)
+  probes/               Built-in and reference probe library (`latency`, `request`, `step`)
+  controllers/          Controller and validation library (`agreement`, `chunk`, `layout`, `trial`)
+  kernels/              Kernel packages (`accept`, `builtin-kernels`, `fused-layers`)
 configs/                Published deployment packages (`minimax_h3/`, `qwen3_moe/`, `afd/`)
 tests/                  Rust test crates (`crates/`), test-only packages (`packages/`), deployments (`deployments/`), and Python suites (`python/`, `support/`)
 tools/
@@ -225,9 +225,11 @@ docs/                   User and architecture documentation
 
 | Document | Topic |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Three-layer architecture, processes, request path, epochs, and transfers |
-| [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree, schedules, runners, handlers, and controllers |
-| [docs/admin.md](docs/admin.md) | Live updates, daemon `exec`, revisions, `/admin/query` SQL observability, request timelines and `hlse stats` |
+| [docs/architecture.md](docs/architecture.md) | Three-layer architecture, hardware-protected storage, single-pool `Arena`, `Wal`/`Recovery`, `Sanitizer`, epochs, and transfers |
+| [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree (`builder_config`, `sanitizer_config`, `kv_cache_config`), schedules, runners, handlers, and controllers |
+| [docs/admin.md](docs/admin.md) | Live updates, on-demand `Sanitizer`, dual-process daemon `Switchover`, revisions, `/admin/query` SQL observability, request timelines and `hlse stats` |
+| [docs/release-notes.md](docs/release-notes.md) | Release summary, upgrade boundaries, hardware/operational disclosures, and Wave 3/4 gate and benchmark tables |
+| [docs/precision-table.md](docs/precision-table.md) | Model precision matrix, greedy near-tie and `Sanitizer` `NumericGate` records, disclosed numerics, and stop-token differences |
 | [docs/licenses.md](docs/licenses.md) | What each distribution contains under which license, third-party code, the license policy and inventory |
 | [tools/verification/README.md](tools/verification/README.md) | Formal verification matrix (Verus, TLAPS, TLC ↔ Rust, assumption composition) |
 
