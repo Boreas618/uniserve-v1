@@ -52,7 +52,7 @@ mod relief;
 mod reserve;
 mod tier;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use hlse_core::Machine as _;
@@ -1054,12 +1054,20 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
-        // The shared blocks it still held may have lost their last holder.
+        // The shared blocks it still held may have lost their last holder. Release in descending
+        // `(context, index)` order so leaf/tail blocks enter the oldest end of each class's LRU
+        // queue ahead of earlier prefix blocks (protecting block 0 of a prefix hash chain).
         let mut unheld_shared = false;
         {
             let contexts = self.serving.contexts();
-            for key in entry.shared.values() {
-                if let Some(block) = self.blocks.id_of(key) {
+            let mut shared: Vec<((usize, usize), Key)> = entry
+                .shared
+                .iter()
+                .map(|(&cell, &key)| (cell, key))
+                .collect();
+            shared.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, key) in shared {
+                if let Some(block) = self.blocks.id_of(&key) {
                     self.blocks.release(block);
                     if home
                         .is_some_and(|h| contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0)
@@ -1760,17 +1768,23 @@ impl Scheduler {
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
                 // or cross-frontier migration immediately.
                 if !migrate && answers.is_ok() {
-                    let unplaced: Vec<(u32, u64)> = self
-                        .allocator
-                        .unplaced_by_arena()
-                        .iter()
-                        .filter(|&(_, &bytes)| bytes > 0)
-                        .map(|(&arena, &bytes)| (arena, bytes))
-                        .collect();
-                    for (arena, missing_bytes) in unplaced {
+                    let mut unplaced_by_arena: BTreeMap<u32, Places> = BTreeMap::new();
+                    for (&(arena, bytes, align), &count) in self.allocator.unplaced_places() {
+                        if count > 0 {
+                            unplaced_by_arena
+                                .entry(arena)
+                                .or_default()
+                                .add((arena, bytes, align), count);
+                        }
+                    }
+                    for (arena, unplaced) in unplaced_by_arena {
+                        let missing_bytes = unplaced.bytes().get(&arena).copied().unwrap_or(0);
+                        if missing_bytes == 0 {
+                            continue;
+                        }
                         if let Some((rw, ro)) = self.dual_pair(arena) {
                             if arena == ro {
-                                self.relieve_immutable_publish(ro, missing_bytes);
+                                self.relieve_immutable_publish(ro, &unplaced);
                             } else if self.free_pool_bytes(rw, ro) > 0
                                 || self.allocator.bytes(ro) > 0
                             {

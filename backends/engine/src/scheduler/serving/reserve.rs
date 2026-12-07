@@ -145,6 +145,35 @@ impl Places {
     }
 }
 
+/// Maps unplaced immutable-arena publish demands onto the exact page sizes declared by
+/// `ro_classes`, never converting bytes of one page size into eviction counts of another.
+///
+/// Matches `(ro, bytes, align)` verbatim when declared; if a demand's alignment normalization
+/// differs (for example `align = 1` vs `0`), falls back to the declared `(ro, bytes)` entry in
+/// `ro_classes` with the largest alignment.
+fn publish_wanted(ro: u32, unplaced: &Places, ro_classes: &[ClassRoom]) -> Places {
+    let mut wanted = Places::default();
+    for (&(arena, bytes, align), &count) in unplaced.iter() {
+        if arena != ro || count == 0 {
+            continue;
+        }
+        let exact = (ro, bytes, align);
+        let matched = if ro_classes.iter().any(|class| class.places.get(&exact) > 0) {
+            Some(exact)
+        } else {
+            ro_classes
+                .iter()
+                .flat_map(|class| class.places.iter().map(|(&size, _)| size))
+                .filter(|&(size_arena, size_bytes, _)| size_arena == ro && size_bytes == bytes)
+                .max_by_key(|&(_, _, size_align)| size_align)
+        };
+        if let Some(size) = matched {
+            wanted.add(size, count);
+        }
+    }
+    wanted
+}
+
 /// The candidates, in their order, that relieve `target` beyond what `freed` already counts
 /// ([`Places::relieved_by`]), each counted into `freed` as it is chosen, until `freed` covers
 /// `target`.
@@ -530,14 +559,20 @@ impl Scheduler {
     }
 
     /// Reactively relieves a failed publish `Allocate` in immutable arena `ro` (when `free_pool`
-    /// is empty) by evicting cold unheld cached blocks in `ro`, falling back to cross-frontier
-    /// migration from `rw` only when `ro` holds zero unheld cached blocks and zero returning frees
-    /// (verified `DualExpandPolicy` enforces `ro_reclaimable` and `rw_high` hysteresis).
-    pub(super) fn relieve_immutable_publish(&mut self, ro: u32, missing_bytes: u64) {
+    /// is empty) by evicting only cold unheld cached blocks whose page sizes match `unplaced`
+    /// (preserving per-size isolation in hybrid models so one unplaced large state page never
+    /// evicts thousands of small-context prefix blocks), falling back to cross-frontier migration
+    /// from `rw` only when `ro` holds zero unheld cached blocks and zero returning frees (verified
+    /// `DualExpandPolicy` enforces `ro_reclaimable` and `rw_high` hysteresis).
+    pub(super) fn relieve_immutable_publish(&mut self, ro: u32, unplaced: &Places) {
         let Some((rw, ro_arena)) = self.dual_pair(ro) else {
             return;
         };
         if ro != ro_arena {
+            return;
+        }
+        let missing_bytes = unplaced.bytes().get(&ro).copied().unwrap_or(0);
+        if missing_bytes == 0 {
             return;
         }
         let ro_bounded = self.active_bounds().iter().any(|&(a, _)| a == ro);
@@ -557,19 +592,7 @@ impl Scheduler {
             if ro_classes.is_empty() {
                 continue;
             }
-            let mut wanted = Places::default();
-            for class in &ro_classes {
-                let block_bytes: u64 = class
-                    .places
-                    .iter()
-                    .map(|(&(_, b, _), &n)| b.saturating_mul(n))
-                    .sum();
-                if block_bytes == 0 {
-                    continue;
-                }
-                let blocks = missing_bytes.div_ceil(block_bytes).max(1);
-                wanted.add_all(&class.places, blocks);
-            }
+            let wanted = publish_wanted(ro, unplaced, &ro_classes);
             let returning = self.reserve.returning(index, completed);
             if self.immutable_has_reclaimable(index, ro, &returning) {
                 any_ro_reclaimable = true;
@@ -977,5 +1000,59 @@ mod tests {
         reserve.evicted(0, 11, &places(&[(STATE, 1)]));
         assert_eq!(reserve.returning(0, 12), places(&[(STATE, 1)]));
         assert!(reserve.returning(0, 13).is_empty());
+    }
+
+    /// Reactive immutable-arena publish relief (`publish_wanted`) must map unplaced demands only
+    /// onto their own page sizes across mixed hybrid classes (Flash-Next's 14.43 MB state vs
+    /// 2.3 KB ring state, a 6,264x ratio), never dividing one large unplaced page's bytes into
+    /// eviction counts for unrelated small context classes.
+    #[test]
+    fn publish_wanted_isolates_unplaced_page_sizes_across_mixed_hybrid_classes() {
+        const RO: u32 = 1;
+        const RW: u32 = 0;
+        const GDN: Size = (RO, 14_432_256, 262_144);
+        const KV_RO: Size = (RO, 442_368, 4096);
+        const PLE: Size = (RO, 184_320, 4096);
+        const MTP: Size = (RO, 36_864, 4096);
+        const RING: Size = (RO, 15_360, 1024);
+        const MTP_RING: Size = (RO, 2_304, 2048);
+
+        let all_sizes = [KV_RO, GDN, PLE, RING, MTP, MTP_RING];
+        let ro_classes: Vec<ClassRoom> = all_sizes
+            .iter()
+            .enumerate()
+            .map(|(class, &size)| ClassRoom {
+                class: class as u8,
+                places: places(&[(size, 1)]),
+                demand: 1,
+            })
+            .collect();
+
+        // One unplaced 14.43 MB GDN page must ask for exactly one GDN page and zero small pages.
+        let unplaced = places(&[(GDN, 1)]);
+        let wanted = publish_wanted(RO, &unplaced, &ro_classes);
+        assert_eq!(wanted, places(&[(GDN, 1)]));
+
+        let mut candidates: Vec<(usize, Places)> = Vec::new();
+        for &small in &[KV_RO, PLE, RING, MTP, MTP_RING] {
+            for _ in 0..64 {
+                candidates.push((candidates.len(), places(&[(small, 1)])));
+            }
+        }
+        let first_gdn = candidates.len();
+        for _ in 0..3 {
+            candidates.push((candidates.len(), places(&[(GDN, 1)])));
+        }
+
+        let mut freed = Places::default();
+        let chosen = choose(&wanted, &mut freed, candidates);
+        assert_eq!(chosen, vec![first_gdn]);
+        assert_eq!(freed, places(&[(GDN, 1)]));
+
+        // Alignment normalization (`align = 1` on demand) still resolves cleanly to GDN alone,
+        // and multi-size unplaced demands ignore other arenas while isolating each lacking size.
+        let mixed = places(&[((RO, GDN.1, 1), 2), (KV_RO, 3), ((RW, GDN.1, GDN.2), 5)]);
+        let wanted_mixed = publish_wanted(RO, &mixed, &ro_classes);
+        assert_eq!(wanted_mixed, places(&[(GDN, 2), (KV_RO, 3)]));
     }
 }

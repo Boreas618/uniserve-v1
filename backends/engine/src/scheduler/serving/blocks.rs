@@ -854,7 +854,11 @@ impl Scheduler {
         let mut unheld_shared = false;
         if let Some(entry) = self.cache.get_mut(&id) {
             let contexts = self.serving.contexts();
-            for cell in &cells {
+            // Release in descending `(context, index)` order so leaf/tail blocks enter the oldest
+            // end of each class's LRU queue ahead of earlier prefix blocks (protecting block 0 of
+            // a prefix hash chain when a request releases its full range together). `cells` stays
+            // sorted ascending for coalesced span release below.
+            for cell in cells.iter().rev() {
                 // A shared block whose cell leaves may have lost its last holder: it enters the
                 // eviction order the reserve and the relief read.
                 if let Some(key) = entry.shared.remove(cell)
