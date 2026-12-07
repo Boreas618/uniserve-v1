@@ -81,7 +81,7 @@ use super::super::{Owed, Scheduler};
 /// A bound the scheduler waits for its region to reach.
 pub(in crate::scheduler) struct Bound {
     /// The region's arena, by the pool's number.
-    arena: u32,
+    pub(in crate::scheduler) arena: u32,
     /// The bound in bytes: units of the arena's part bytes.
     bytes: u64,
     /// When the bound is answered as held, if the region has not reached it by then; none for a

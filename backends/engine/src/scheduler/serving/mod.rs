@@ -1722,6 +1722,9 @@ impl Scheduler {
                 self.approach_bounds(None);
                 self.wake_short_imports();
             }
+            (runtime::Request::Resize { arena, bytes }, Completion::Refused { cause }) => {
+                self.resize_refused(*arena, *bytes, cause);
+            }
             (_, Completion::Refused { cause }) => {
                 tracing::warn!(?request, ?cause, "the buffer pool refused a request");
             }
