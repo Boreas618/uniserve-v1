@@ -1744,7 +1744,7 @@ fn load_rank(
     let media_planned = if computes_tokens {
         None
     } else {
-        let (functions, computes) = model_runner.media_functions()?;
+        let (_, computes) = model_runner.media_functions()?;
         let (processors, modules) = model_runner.processors();
         let records = model_runner
             .media_records(&processors, &modules)
@@ -1755,7 +1755,7 @@ fn load_rank(
             .with_context(|| format!("creating device {}'s stream", device.0))?;
         let plan = MediaRunner::plan_load(
             &model,
-            (&functions, &captures),
+            (&computes, &captures),
             &partitionings,
             &MediaRunner::whole_plans(&records),
             (stream, &kernels, peaks.inputs),

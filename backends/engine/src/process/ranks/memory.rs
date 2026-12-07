@@ -224,6 +224,7 @@ impl ModelRunner {
         };
 
         let kv = &self.engine_config().kv_cache;
+        let write_protection = arena_write_protection(&layout, kv.write_protection);
         KvCacheConfig {
             layout,
             units,
@@ -234,7 +235,7 @@ impl ModelRunner {
             workspace_bytes,
             step,
             queue_depth: self.queue_depth().unwrap_or(2),
-            write_protection: kv.write_protection,
+            write_protection,
         }
     }
 
@@ -496,6 +497,21 @@ fn slot_states(layout: &CacheLayout, least: u32, states: u32) -> Option<u32> {
         .then(|| least.saturating_add(states))
 }
 
+/// The effective write-protection mode for an arena of `layout`: an arena of overwritten classes
+/// alone (such as a media model's latent state) publishes no shared read-only prefix blocks and is
+/// sized tightly to live per-slot state ([`slot_states`]), so it stays a single writable arena
+/// even when the deployment configures `WriteProtection::Always`.
+pub(crate) fn arena_write_protection(
+    layout: &CacheLayout,
+    configured: proto::config::WriteProtection,
+) -> proto::config::WriteProtection {
+    if layout.appended().next().is_some() {
+        configured
+    } else {
+        proto::config::WriteProtection::Off
+    }
+}
+
 /// The bytes of one unit of an arena of `layout` on a device of `granularity`-byte segments, and
 /// what a unit costs: its bytes and the per-page state of its pages. Under
 /// [`WriteProtection::Always`], the dual arena reserves both an immutable and a mutable virtual
@@ -507,7 +523,7 @@ pub(crate) fn arena_unit(
     write_protection: WriteProtection,
 ) -> (u64, u64) {
     let unit = granularity.max(1);
-    let per_page_regions = match write_protection {
+    let per_page_regions = match arena_write_protection(layout, write_protection) {
         WriteProtection::Always => 2,
         WriteProtection::Off => 1,
     };
@@ -1092,5 +1108,68 @@ mod tests {
         let (segments, stated) = plane_segments(2, (1024, 0), PART, GRANULARITY, &whole).unwrap();
         assert_eq!(segments.len(), 16);
         assert!(stated.is_empty());
+    }
+
+    /// Overwritten-only media arenas stay single writable arenas under `WriteProtection::Always`,
+    /// while arenas with appended KV classes preserve the configured write-protection mode.
+    #[test]
+    fn arena_write_protection_disables_dual_arena_without_appended_classes() {
+        use proto::config::WriteProtection;
+
+        let overwritten = CacheLayout::new(
+            &[
+                ContextLayout::overwritten(
+                    "video",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[24, 1024])]],
+                ),
+                ContextLayout::overwritten(
+                    "audio",
+                    0,
+                    vec![vec![field("latents", DType::F32, &[64, 603])]],
+                ),
+            ],
+            1,
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(
+            arena_write_protection(&overwritten, WriteProtection::Always),
+            WriteProtection::Off
+        );
+        assert_eq!(
+            arena_write_protection(&overwritten, WriteProtection::Off),
+            WriteProtection::Off
+        );
+
+        let hybrid = CacheLayout::new(
+            &[
+                ContextLayout::appended_planes(
+                    "kv",
+                    (0, 0),
+                    2,
+                    vec![
+                        field("key", DType::BF16, &[2, 64]),
+                        field("value", DType::BF16, &[2, 64]),
+                    ],
+                ),
+                ContextLayout::overwritten(
+                    "state",
+                    0,
+                    vec![vec![field("conv", DType::BF16, &[128])]; 2],
+                ),
+            ],
+            64,
+            DType::BF16,
+        )
+        .unwrap();
+        assert_eq!(
+            arena_write_protection(&hybrid, WriteProtection::Always),
+            WriteProtection::Always
+        );
+        assert_eq!(
+            arena_write_protection(&hybrid, WriteProtection::Off),
+            WriteProtection::Off
+        );
     }
 }

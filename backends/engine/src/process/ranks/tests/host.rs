@@ -509,3 +509,52 @@ fn page_aligned_units_matches_gdn_and_kv_arm64_page_boundaries() {
         6_782
     );
 }
+
+#[test]
+fn overwritten_only_media_layout_omits_dual_ro_region_under_write_protection_always() {
+    let mut launch = layout_launch(2, 1);
+    launch.engine_config.kv_cache.write_protection = proto::config::WriteProtection::Always;
+    launch.engine_config.kv_cache.host_tier = false;
+
+    let video = ContextLayout::overwritten(
+        "video",
+        0,
+        vec![vec![StateField {
+            name: "latents".to_owned(),
+            dtype: DType::F32,
+            dims: vec![24, 1024],
+        }]],
+    );
+    let audio = ContextLayout::overwritten(
+        "audio",
+        0,
+        vec![vec![StateField {
+            name: "latents".to_owned(),
+            dtype: DType::F32,
+            dims: vec![64, 603],
+        }]],
+    );
+    let media_cache = CacheLayout::new(&[video, audio], 1, DType::F32).unwrap();
+    let media_open = text_layout(&launch, (&media_cache, 20, UNIT), 2, (1, 0), 0).unwrap();
+
+    // Every overwritten class maps to a single writable KV region (no unused `ro` region).
+    assert!(
+        media_open
+            .regions
+            .iter()
+            .all(|region| !region.name.ends_with(" ro")),
+        "overwritten-only media layout must not create a read-only KV region: {:?}",
+        media_open.regions
+    );
+    assert_eq!(media_open.groups[0].regions[0].len(), 1);
+    assert_eq!(media_open.groups[0].regions[1].len(), 1);
+
+    // Hybrid (appended + overwritten) layouts still retain `[kv_rw, kv_ro]` under Always.
+    let hybrid_cache = rank_cache(2, DType::BF16);
+    let hybrid_open =
+        text_layout(&launch, (&hybrid_cache, UNITS, UNIT), 2, (4, 1 << 20), 0).unwrap();
+    assert_eq!(hybrid_open.groups[0].regions[0].len(), 2);
+    assert_eq!(hybrid_open.groups[0].regions[1].len(), 2);
+    let kv_ro = usize::from(hybrid_open.groups[0].regions[0][1]);
+    assert!(hybrid_open.regions[kv_ro].name.ends_with(" ro"));
+}
