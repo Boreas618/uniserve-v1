@@ -127,6 +127,8 @@ pub enum MigrationDirection {
 struct PoolHandleMeta {
     /// Storage Server segment key `(epoch, ordinal, units)` created under `owner_column(owner)`.
     segment: CacheSegment,
+    /// Part index in `Segments::parts` whose retained Storage Server key backs this handle.
+    part_index: usize,
     /// Storage Server plane run retained for this physical handle (if keyed).
     run: Option<CachePlaneRun>,
 }
@@ -156,11 +158,19 @@ impl DualShell {
         &mut self,
         owner: Subregion,
         segment: CacheSegment,
+        part_index: usize,
         run: Option<CachePlaneRun>,
     ) -> SlotHandle {
         let handle_id = self.next_handle_id;
         self.next_handle_id += 1;
-        self.meta.insert(handle_id, PoolHandleMeta { segment, run });
+        self.meta.insert(
+            handle_id,
+            PoolHandleMeta {
+                segment,
+                part_index,
+                run,
+            },
+        );
         SlotHandle {
             handle_id,
             owner,
@@ -879,6 +889,33 @@ impl Arena {
         Some((ro_units, rw_units, free_units, seg_units))
     }
 
+    /// Authoritative [`DualPool`] ownership/mapping snapshot for `subregion` (`peer_region` filled
+    /// by the caller), or `None` outside `"always"` dual-arena mode.
+    pub(crate) fn dual_reclaim_info(
+        &self,
+        subregion: ArenaSubregion,
+        peer_region: u8,
+    ) -> Option<super::info::DualReclaimInfo> {
+        let sub = DualShell::subregion_of(subregion)?;
+        let segments = self.device.as_ref()?.segments.as_ref()?;
+        let dual = segments.dual.as_ref()?;
+        let seg_units = segments.segments.first().map_or(0, |s| s.units);
+        let (mapped, peer_mapped) = match sub {
+            Subregion::Immutable => (dual.pool.ro_held() as u32, dual.pool.rw_held() as u32),
+            Subregion::Mutable => (dual.pool.rw_held() as u32, dual.pool.ro_held() as u32),
+        };
+        Some(super::info::DualReclaimInfo {
+            peer_region,
+            mapped,
+            peer_mapped,
+            peer_borrowed: dual.pool.borrowed_by_peer(sub) as u32,
+            parked_owned: dual.pool.parked_owned(sub) as u32,
+            borrowed_tail: dual.pool.borrowed_tail_count(sub) as u32,
+            owned: dual.pool.owned_count(sub) as u32,
+            seg_units,
+        })
+    }
+
     /// Maps up to `count` parked physical segments from [`DualPool`]'s free pool into `subregion`
     /// in one batched VMM call (`DualMapping::map_parked_range`). Returns segments mapped.
     pub(crate) fn map_free(&mut self, subregion: ArenaSubregion, count: u32) -> Result<u32> {
@@ -962,6 +999,59 @@ impl Arena {
             let _ = self.map_free(ArenaSubregion::Immutable, want_ro)?;
         }
         Ok(())
+    }
+
+    /// Phase 1 (non-blocking) of a two-phase dual-arena park: asks [`DualPool`] to shrink
+    /// `subregion`'s live extent by `count` segments so subsequent launches never address the
+    /// retiring tail before parking its handles into `free_slots`.
+    pub(crate) fn begin_park_segments(
+        &mut self,
+        subregion: ArenaSubregion,
+        count: u32,
+    ) -> Result<()> {
+        let Some(sub) = DualShell::subregion_of(subregion) else {
+            return Err(Error::State(
+                "parking dual segments requires write_protection = \"always\" mode",
+            ));
+        };
+        if !self.is_dual() {
+            return Err(Error::State(
+                "parking dual segments requires write_protection = \"always\" mode",
+            ));
+        }
+        let unit_bytes = self.unit_bytes;
+        let device = self.device.as_mut().ok_or(Error::State(
+            "the arena holds no device: it has no physical segment to park",
+        ))?;
+        let segments = device
+            .segments
+            .as_mut()
+            .ok_or(Error::State("dual arena must be segmented to park"))?;
+        let seg_list = &segments.segments;
+        let dual = segments
+            .dual
+            .as_mut()
+            .ok_or(Error::State("dual pool missing"))?;
+        dual.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Park(sub),
+            count: count as usize,
+        });
+        match dual.pool.next() {
+            Some(DualPoolOutput::ShrinkExtent { source, new_units }) => {
+                let bytes = u64::from(first_unit_of(seg_list, new_units as u32)) * unit_bytes;
+                match source {
+                    Subregion::Immutable => self.extent.set_ro(bytes),
+                    Subregion::Mutable => self.extent.set(dual.mut_va_start + bytes),
+                }
+                Ok(())
+            }
+            Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
+                "DualPool refused BeginRetire(Park({sub:?}), {count}): {rule:?}"
+            ))),
+            other => Err(Error::Invariant(format!(
+                "unexpected DualPool output for BeginRetire(Park): {other:?}"
+            ))),
+        }
     }
 
     /// Phase 1 (non-blocking) of a two-phase dual-arena frontier migration: asks [`DualPool`] to
@@ -1589,13 +1679,15 @@ impl Arena {
         )))
     }
 
-    /// Marks the segments from `first` on of `subregion` as given back and returns the unmap and
-    /// Storage-Server release work, for the caller to run off the worker thread and outside the
-    /// cache's lock.
+    /// Marks the segments from `first` on of `subregion` as given back (enforcing that `subregion`
+    /// has already been bounded in the scheduler down to `bounded_mapped` mapped segments) and
+    /// returns the unmap and Storage-Server release work, for the caller to run off the worker
+    /// thread and outside the cache's lock.
     pub(crate) fn detach_release_subregion(
         &mut self,
         subregion: ArenaSubregion,
         first: u32,
+        bounded_mapped: u32,
     ) -> Result<Option<SplitRelease>> {
         let units = self.units;
         let unit_bytes = self.unit_bytes;
@@ -1613,131 +1705,179 @@ impl Arena {
 
         let own_epoch = segments.own_epoch;
         let seg_list = &segments.segments;
-        let (indices, park_tail, park_tail_front, release_parked_indices, released, held, wait_ro) =
-            match (&mut segments.dual, DualShell::subregion_of(subregion)) {
-                (Some(dual), Some(sub)) => {
-                    let owned_before = dual.pool.owned_count(sub) as u32;
-                    if first >= owned_before {
-                        return Ok(None);
+        let (
+            indices,
+            key_parts,
+            park_tail,
+            park_tail_front,
+            release_parked_indices,
+            released,
+            held,
+            wait_ro,
+        ) = match (&mut segments.dual, DualShell::subregion_of(subregion)) {
+            (Some(dual), Some(sub)) => {
+                let owned_before = dual.pool.owned_count(sub) as u32;
+                if first >= owned_before {
+                    return Ok(None);
+                }
+                // Snapshot handle ids before detach so we can resolve the exact Storage Server
+                // `part_index` for every released handle (both parked and mapped) and drop their
+                // metadata cleanly afterward.
+                let pre_free_ids: Vec<u64> =
+                    dual.pool.free_slots().iter().map(|h| h.handle_id).collect();
+                let pre_mapped_ids: Vec<u64> = match sub {
+                    Subregion::Immutable => {
+                        dual.pool.ro_slots().iter().map(|h| h.handle_id).collect()
                     }
-                    // Collect handle ids about to be released so we drop their metadata cleanly.
-                    let prev_ids: Vec<u64> = dual
-                        .pool
-                        .ro_slots()
-                        .iter()
-                        .chain(dual.pool.rw_slots())
-                        .chain(dual.pool.free_slots())
-                        .map(|h| h.handle_id)
-                        .collect();
+                    Subregion::Mutable => {
+                        dual.pool.rw_slots().iter().map(|h| h.handle_id).collect()
+                    }
+                };
+                let prev_ids: Vec<u64> = dual
+                    .pool
+                    .ro_slots()
+                    .iter()
+                    .chain(dual.pool.rw_slots())
+                    .chain(dual.pool.free_slots())
+                    .map(|h| h.handle_id)
+                    .collect();
 
-                    dual.pool.take(DualPoolInput::Detach {
-                        subregion: sub,
-                        keep_owned: first as usize,
-                        lease_drained: true,
-                        publish_drained: true,
-                    });
-                    let (
+                dual.pool.take(DualPoolInput::Detach {
+                    subregion: sub,
+                    keep_owned: first as usize,
+                    bounded_mapped: bounded_mapped as usize,
+                    lease_drained: true,
+                    publish_drained: true,
+                });
+                let (
+                    park_tail_start,
+                    park_tail_count,
+                    release_parked_indices,
+                    release_mapped_start,
+                    release_mapped_count,
+                ) = match dual.pool.next() {
+                    Some(DualPoolOutput::Detached {
                         park_tail_start,
                         park_tail_count,
                         release_parked_indices,
                         release_mapped_start,
                         release_mapped_count,
-                    ) = match dual.pool.next() {
-                        Some(DualPoolOutput::Detached {
-                            park_tail_start,
-                            park_tail_count,
-                            release_parked_indices,
-                            release_mapped_start,
-                            release_mapped_count,
-                            ..
-                        }) => (
-                            park_tail_start,
-                            park_tail_count,
-                            release_parked_indices,
-                            release_mapped_start,
-                            release_mapped_count,
-                        ),
-                        Some(DualPoolOutput::Refused { rule }) => {
-                            return Err(Error::Invalid(format!(
-                                "DualPool refused Detach({sub:?}, {first}): {rule:?}"
-                            )));
-                        }
-                        other => {
-                            return Err(Error::Invariant(format!(
-                                "unexpected DualPool output for Detach: {other:?}"
-                            )));
-                        }
-                    };
-                    for id in prev_ids {
-                        let still_held = dual
-                            .pool
-                            .ro_slots()
-                            .iter()
-                            .chain(dual.pool.rw_slots())
-                            .chain(dual.pool.free_slots())
-                            .any(|h| h.handle_id == id);
-                        if !still_held {
-                            dual.meta.remove(&id);
-                        }
-                    }
-                    dual.sync_views(seg_list, own_epoch);
-                    let indices: Vec<usize> = (release_mapped_start
-                        ..release_mapped_start + release_mapped_count)
-                        .collect();
-                    let park_tail =
-                        (park_tail_count > 0).then_some((park_tail_start, park_tail_count));
-                    let park_tail_front = sub == Subregion::Immutable;
-                    let mapped_after = match sub {
-                        Subregion::Immutable => dual.pool.ro_held() as u32,
-                        Subregion::Mutable => dual.pool.rw_held() as u32,
-                    };
-                    let seg_units = seg_list.first().map_or(0, |s| s.units);
-                    let released = (owned_before - first).saturating_mul(seg_units);
-                    let (held, wait_ro) = match sub {
-                        Subregion::Immutable => {
-                            let held =
-                                u64::from(first_unit_of(seg_list, mapped_after)) * unit_bytes;
-                            self.extent.set_ro(held);
-                            (held, true)
-                        }
-                        Subregion::Mutable => {
-                            let rw_bytes =
-                                u64::from(first_unit_of(seg_list, mapped_after)) * unit_bytes;
-                            let held = dual.mut_va_start + rw_bytes;
-                            self.extent.set(held);
-                            (held, false)
-                        }
-                    };
-                    (
-                        indices,
-                        park_tail,
-                        park_tail_front,
+                        ..
+                    }) => (
+                        park_tail_start,
+                        park_tail_count,
                         release_parked_indices,
-                        released,
-                        held,
-                        wait_ro,
-                    )
-                }
-                _ => {
-                    let from = segments.released_from;
-                    if first >= from {
-                        tracing::info!(
-                            first,
-                            released_from = from,
-                            "no segment is left to give back: these were given back already"
-                        );
-                        return Ok(None);
+                        release_mapped_start,
+                        release_mapped_count,
+                    ),
+                    Some(DualPoolOutput::Refused { rule }) => {
+                        return Err(Error::Invalid(format!(
+                            "DualPool refused Detach({sub:?}, keep_owned={first}, \
+                             bounded_mapped={bounded_mapped}): {rule:?}"
+                        )));
                     }
-                    let indices = (first..from).map(|index| index as usize).collect();
-                    let released = first_unit_of(seg_list, from) - first_unit_of(seg_list, first);
-                    segments.released_from = first;
-                    // The extent shrinks before the segments are unmapped: every step issued from here
-                    // on refuses an entry of them.
-                    let held = u64::from(first_unit_of(seg_list, first)) * unit_bytes;
-                    self.extent.set(held);
-                    (indices, None, false, Vec::new(), released, held, false)
+                    other => {
+                        return Err(Error::Invariant(format!(
+                            "unexpected DualPool output for Detach: {other:?}"
+                        )));
+                    }
+                };
+                let mapped_after = match sub {
+                    Subregion::Immutable => dual.pool.ro_held(),
+                    Subregion::Mutable => dual.pool.rw_held(),
+                };
+                let mut key_parts: Vec<usize> =
+                    Vec::with_capacity(release_parked_indices.len() + release_mapped_count);
+                for &fi in &release_parked_indices {
+                    if let Some(&id) = pre_free_ids.get(fi)
+                        && let Some(meta) = dual.meta.get(&id)
+                    {
+                        key_parts.push(meta.part_index);
+                    }
                 }
-            };
+                for offset in 0..release_mapped_count {
+                    if let Some(&id) = pre_mapped_ids.get(mapped_after + offset)
+                        && let Some(meta) = dual.meta.get(&id)
+                    {
+                        key_parts.push(meta.part_index);
+                    }
+                }
+                for id in prev_ids {
+                    let still_held = dual
+                        .pool
+                        .ro_slots()
+                        .iter()
+                        .chain(dual.pool.rw_slots())
+                        .chain(dual.pool.free_slots())
+                        .any(|h| h.handle_id == id);
+                    if !still_held {
+                        dual.meta.remove(&id);
+                    }
+                }
+                dual.sync_views(seg_list, own_epoch);
+                let indices: Vec<usize> =
+                    (release_mapped_start..release_mapped_start + release_mapped_count).collect();
+                let park_tail = (park_tail_count > 0).then_some((park_tail_start, park_tail_count));
+                let park_tail_front = sub == Subregion::Immutable;
+                let mapped_after_u32 = mapped_after as u32;
+                let seg_units = seg_list.first().map_or(0, |s| s.units);
+                let released = (owned_before - first).saturating_mul(seg_units);
+                let (held, wait_ro) = match sub {
+                    Subregion::Immutable => {
+                        let held =
+                            u64::from(first_unit_of(seg_list, mapped_after_u32)) * unit_bytes;
+                        self.extent.set_ro(held);
+                        (held, true)
+                    }
+                    Subregion::Mutable => {
+                        let rw_bytes =
+                            u64::from(first_unit_of(seg_list, mapped_after_u32)) * unit_bytes;
+                        let held = dual.mut_va_start + rw_bytes;
+                        self.extent.set(held);
+                        (held, false)
+                    }
+                };
+                (
+                    indices,
+                    key_parts,
+                    park_tail,
+                    park_tail_front,
+                    release_parked_indices,
+                    released,
+                    held,
+                    wait_ro,
+                )
+            }
+            _ => {
+                let from = segments.released_from;
+                if first >= from {
+                    tracing::info!(
+                        first,
+                        released_from = from,
+                        "no segment is left to give back: these were given back already"
+                    );
+                    return Ok(None);
+                }
+                let indices: Vec<usize> = (first..from).map(|index| index as usize).collect();
+                let key_parts = indices.clone();
+                let released = first_unit_of(seg_list, from) - first_unit_of(seg_list, first);
+                segments.released_from = first;
+                // The extent shrinks before the segments are unmapped: every step issued from here
+                // on refuses an entry of them.
+                let held = u64::from(first_unit_of(seg_list, first)) * unit_bytes;
+                self.extent.set(held);
+                (
+                    indices,
+                    key_parts,
+                    None,
+                    false,
+                    Vec::new(),
+                    released,
+                    held,
+                    false,
+                )
+            }
+        };
 
         Ok(Some(SplitRelease {
             device: device.device,
@@ -1746,6 +1886,7 @@ impl Arena {
             dual_storage: segments.dual_storage,
             storage: Arc::clone(&device.storage),
             indices,
+            key_parts,
             park_tail,
             park_tail_front,
             release_parked_indices,
@@ -1799,6 +1940,7 @@ impl Arena {
                 let h = rebuilt.alloc_handle(
                     Subregion::Immutable,
                     segments.segments[i],
+                    i,
                     device.runs.get(i).cloned(),
                 );
                 rebuilt.pool.take(DualPoolInput::SeedMapped {
@@ -1813,7 +1955,7 @@ impl Arena {
                     ordinal: i as u32,
                     units: segments.segments[i].units,
                 };
-                let h = rebuilt.alloc_handle(Subregion::Mutable, seg, None);
+                let h = rebuilt.alloc_handle(Subregion::Mutable, seg, rw_start + i, None);
                 rebuilt.pool.take(DualPoolInput::SeedMapped {
                     subregion: Subregion::Mutable,
                     handle: h,
@@ -1893,8 +2035,8 @@ impl Arena {
                         ),
                     };
                     let park = (has_foreign || mapped != owned).then_some(dual_ro);
-                    let start_slot = mapped;
-                    let end_slot = mapped + add;
+                    let start_slot = mapped.max(owned);
+                    let end_slot = start_slot + add;
                     let first =
                         base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
                     let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
@@ -1948,11 +2090,21 @@ impl Arena {
             match (&mut segments.dual, DualShell::subregion_of(subregion)) {
                 (Some(dual), Some(sub)) => {
                     let owned = dual.pool.owned_count(sub) as u32;
+                    let mapped_before = match sub {
+                        Subregion::Immutable => dual.pool.ro_held(),
+                        Subregion::Mutable => dual.pool.rw_held(),
+                    };
+                    let base_idx = match sub {
+                        Subregion::Immutable => 0usize,
+                        Subregion::Mutable => dual.pool.rw_start_index(),
+                    };
+                    let start_slot = mapped_before.max(owned as usize);
                     let add = held.saturating_sub(owned) as usize;
                     if add > 0 {
                         let mut handles = Vec::with_capacity(add);
                         for k in 0..add {
                             let ord = (owned as usize) + k;
+                            let part_index = base_idx + start_slot + k;
                             let (seg, run) = match sub {
                                 Subregion::Immutable => (
                                     all_ro[ord.min(all_ro.len().saturating_sub(1))],
@@ -1970,7 +2122,7 @@ impl Arena {
                                     device.runs_rw.get(ord).cloned(),
                                 ),
                             };
-                            handles.push(dual.alloc_handle(sub, seg, run));
+                            handles.push(dual.alloc_handle(sub, seg, part_index, run));
                         }
                         if let Some(front) = parked {
                             for handle in handles {
@@ -2005,6 +2157,9 @@ pub(crate) struct SplitRelease {
     dual_storage: bool,
     storage: Arc<Storage>,
     indices: Vec<usize>,
+    /// Exact `parts` indices whose retained Storage Server keys must be dropped (covering both
+    /// mapped handles in `indices` and parked handles in `release_parked_indices`).
+    key_parts: Vec<usize>,
     /// Borrowed peer tail range `(start, count)` to park back into `DualMapping::parked` before
     /// unmapping owned segments (matches `DualPool::detach` Step 2).
     park_tail: Option<(usize, usize)>,
@@ -2048,8 +2203,9 @@ impl SplitRelease {
                 .park_range(start, count, self.park_tail_front, true)?;
             parked_back = count;
         }
-        // Step 3: unmap and release subregion-owned mapped tail segments.
-        if !self.indices.is_empty() {
+        // Step 3: unmap subregion-owned mapped tail segments and drop all released Storage Server
+        // keys (both mapped and already-parked handles) in one retention round trip.
+        if !self.indices.is_empty() || !self.key_parts.is_empty() {
             let config = SegmentedConfig {
                 name: ARENA,
                 device: self.device,
@@ -2059,7 +2215,12 @@ impl SplitRelease {
                 spares: &[],
                 dual: self.dual_storage,
             };
-            owner.release_segments(&config, &self.storage, &self.indices)?;
+            owner.release_segments_with_keys(
+                &config,
+                &self.storage,
+                &self.indices,
+                &self.key_parts,
+            )?;
         }
 
         tracing::info!(
@@ -2786,7 +2947,7 @@ fn split(
             rw_table_segments: Vec::new(),
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
-            let handle = shell.alloc_handle(Subregion::Immutable, seg, runs.get(i).cloned());
+            let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
             shell.pool.take(DualPoolInput::SeedMapped {
                 subregion: Subregion::Immutable,
                 handle,
@@ -2803,7 +2964,12 @@ fn split(
                 ordinal: i as u32,
                 units: ro_seg.units,
             };
-            let handle = shell.alloc_handle(Subregion::Mutable, seg, runs_rw.get(i).cloned());
+            let handle = shell.alloc_handle(
+                Subregion::Mutable,
+                seg,
+                rw_start_index + i,
+                runs_rw.get(i).cloned(),
+            );
             shell.pool.take(DualPoolInput::SeedMapped {
                 subregion: Subregion::Mutable,
                 handle,

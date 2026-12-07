@@ -12,7 +12,9 @@
 (* 2. Two-phase non-blocking retire/migration (`BeginRetire`,              *)
 (*    `ObserveLeaseDrain`, `ObservePublishDrain`, `CompleteRetire`,        *)
 (*    `CancelRetire`) enforcing `SlideGuardAfterObserved`.                 *)
-(* 3. Owner-exact symmetrical `Detach` & `Restore` (`OwnerExactDetach`).   *)
+(* 3. Owner-exact, hole-free, bound-respecting symmetrical `Detach` &      *)
+(*    `Restore` (`OwnerExactDetach`, `NoBorrowedPeerDetach`,               *)
+(*    `NoUnboundedDetach`).                                                *)
 (* 4. `DualExpandPolicy` admission & event-driven pinned-donor backoff     *)
 (*    (`ExpandSingleSession`, `NoExpandDuringDrain`,                       *)
 (*    `NoConcurrentExpandOrBound`, `NoRwToRoStealWhileRoReclaimable`,      *)
@@ -48,6 +50,8 @@ VARIABLES
     pending,        \* "none" or [kind, count, leaseDrained, publishDrained]
     slidBeforeObserved, \* TRUE if CompleteRetire ran before required drains observed
     droppedForeign,     \* TRUE if Detach dropped a peer-owned handle
+    detachedWhileBorrowed, \* TRUE if Detach ran while peer mapped sub-owned handles
+    detachedBelowBound,    \* TRUE if Detach shrank mapped slots below scheduler bound
 
     (* --- DualExpandPolicy admission & hysteresis --- *)
     sessions,       \* 1..MaxSessions: open session count across the dual pair
@@ -68,18 +72,25 @@ VARIABLES
     everDetachedWithPeer,
     everExpandedFromDonor
 
-poolVars == <<roSlots, rwSlots, freeSlots, pending, slidBeforeObserved, droppedForeign>>
+poolVars == <<roSlots, rwSlots, freeSlots, pending, slidBeforeObserved, droppedForeign,
+              detachedWhileBorrowed, detachedBelowBound>>
 policyVars == <<sessions, draining, resizing, bounded, roReclaimable, donorPinned, expandFlight,
                 expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
                 stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
 witnessVars == <<everMigrated, everDetachedWithPeer, everExpandedFromDonor>>
 vars == <<roSlots, rwSlots, freeSlots, pending, slidBeforeObserved, droppedForeign,
+          detachedWhileBorrowed, detachedBelowBound,
           sessions, draining, resizing, bounded, roReclaimable, donorPinned, expandFlight,
           expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
           stoleRwWhileRoReclaimable, spunOnPinnedDonor,
           everMigrated, everDetachedWithPeer, everExpandedFromDonor>>
 
 TotalHeld == Len(roSlots) + Len(rwSlots) + Len(freeSlots)
+
+PeerBorrowed(sub) ==
+    IF sub = "ro"
+    THEN \E i \in 1..Len(rwSlots) : rwSlots[i] = "ro"
+    ELSE \E i \in 1..Len(roSlots) : roSlots[i] = "rw"
 
 PendingRec ==
     [active : BOOLEAN, kind : RetireKinds, count : 1..Cap,
@@ -106,6 +117,8 @@ Init ==
     /\ pending = NoPending
     /\ slidBeforeObserved = FALSE
     /\ droppedForeign = FALSE
+    /\ detachedWhileBorrowed = FALSE
+    /\ detachedBelowBound = FALSE
     /\ sessions = 1
     /\ draining = FALSE
     /\ resizing = FALSE
@@ -138,7 +151,8 @@ MapFree(target, count) ==
        ELSE /\ roSlots' = roSlots
             /\ rwSlots' = rwSlots \o RevSuffix(freeSlots, count)
             /\ freeSlots' = SubSeq(freeSlots, 1, Len(freeSlots) - count)
-    /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
@@ -152,7 +166,8 @@ BeginRetire(kind, count) ==
           /\ pending' = [active |-> TRUE, kind |-> kind, count |-> count,
                          leaseDrained |-> FALSE,
                          publishDrained |-> ~NeedsPublishDrain(kind)]
-    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
@@ -161,7 +176,8 @@ ObserveLeaseDrain ==
     /\ pending.active
     /\ ~pending.leaseDrained
     /\ pending' = [pending EXCEPT !.leaseDrained = TRUE]
-    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
@@ -170,7 +186,8 @@ ObservePublishDrain ==
     /\ pending.active
     /\ ~pending.publishDrained
     /\ pending' = [pending EXCEPT !.publishDrained = TRUE]
-    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
@@ -204,7 +221,7 @@ CompleteRetire ==
                  /\ roSlots' = roSlots
                  /\ freeSlots' = freeSlots \o RevSuffix(rwSlots, c)
                  /\ UNCHANGED everMigrated
-    /\ UNCHANGED droppedForeign
+    /\ UNCHANGED <<droppedForeign, detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED <<everDetachedWithPeer, everExpandedFromDonor>>
 
@@ -212,28 +229,39 @@ CompleteRetire ==
 CancelRetire ==
     /\ pending.active
     /\ pending' = NoPending
-    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<roSlots, rwSlots, freeSlots, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
 (* Symmetrical detach of 1 owned tail handle (when freeSlots holds no sub-owned handle).
-   Hazard DropForeignHandleOnDetach drops the tail even if peer-owned. *)
+   Hazards:
+   - DropForeignHandleOnDetach drops the tail even if peer-owned.
+   - DetachWhilePeerBorrows detaches while peer still maps sub-owned handles (ordinal hole).
+   - DetachUnboundedMapped shrinks mapped slots below the scheduler's bound. *)
 DetachOwnedTail(sub) ==
     /\ ~pending.active
     /\ sub \in Sides
     /\ \A i \in 1..Len(freeSlots) : freeSlots[i] # sub
-    /\ IF sub = "ro" THEN
-           /\ Len(roSlots) >= 1
-           /\ roSlots[Len(roSlots)] = "ro" \/ H("DropForeignHandleOnDetach")
-           /\ droppedForeign' = (droppedForeign \/ (roSlots[Len(roSlots)] # "ro"))
-           /\ roSlots' = SubSeq(roSlots, 1, Len(roSlots) - 1)
-           /\ UNCHANGED <<rwSlots, freeSlots>>
-       ELSE
-           /\ Len(rwSlots) >= 1
-           /\ rwSlots[Len(rwSlots)] = "rw" \/ H("DropForeignHandleOnDetach")
-           /\ droppedForeign' = (droppedForeign \/ (rwSlots[Len(rwSlots)] # "rw"))
-           /\ rwSlots' = SubSeq(rwSlots, 1, Len(rwSlots) - 1)
-           /\ UNCHANGED <<roSlots, freeSlots>>
+    /\ ~PeerBorrowed(sub) \/ H("DetachWhilePeerBorrows")
+    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ PeerBorrowed(sub))
+    /\ \E bound \in 0..Cap :
+         IF sub = "ro" THEN
+             /\ Len(roSlots) >= 1
+             /\ roSlots[Len(roSlots)] = "ro" \/ H("DropForeignHandleOnDetach")
+             /\ (Len(roSlots) - 1 >= bound) \/ H("DetachUnboundedMapped")
+             /\ droppedForeign' = (droppedForeign \/ (roSlots[Len(roSlots)] # "ro"))
+             /\ detachedBelowBound' = (detachedBelowBound \/ (Len(roSlots) - 1 < bound))
+             /\ roSlots' = SubSeq(roSlots, 1, Len(roSlots) - 1)
+             /\ UNCHANGED <<rwSlots, freeSlots>>
+         ELSE
+             /\ Len(rwSlots) >= 1
+             /\ rwSlots[Len(rwSlots)] = "rw" \/ H("DropForeignHandleOnDetach")
+             /\ (Len(rwSlots) - 1 >= bound) \/ H("DetachUnboundedMapped")
+             /\ droppedForeign' = (droppedForeign \/ (rwSlots[Len(rwSlots)] # "rw"))
+             /\ detachedBelowBound' = (detachedBelowBound \/ (Len(rwSlots) - 1 < bound))
+             /\ rwSlots' = SubSeq(rwSlots, 1, Len(rwSlots) - 1)
+             /\ UNCHANGED <<roSlots, freeSlots>>
     /\ UNCHANGED <<pending, slidBeforeObserved>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
@@ -244,20 +272,27 @@ DetachWithPeerTail(sub) ==
     /\ ~pending.active
     /\ sub \in Sides
     /\ \A i \in 1..Len(freeSlots) : freeSlots[i] # sub
-    /\ IF sub = "ro" THEN
-           /\ Len(roSlots) >= 2
-           /\ roSlots[Len(roSlots)] = "rw"
-           /\ roSlots[Len(roSlots) - 1] = "ro"
-           /\ roSlots' = SubSeq(roSlots, 1, Len(roSlots) - 2)
-           /\ freeSlots' = <<roSlots[Len(roSlots)]>> \o freeSlots
-           /\ UNCHANGED rwSlots
-       ELSE
-           /\ Len(rwSlots) >= 2
-           /\ rwSlots[Len(rwSlots)] = "ro"
-           /\ rwSlots[Len(rwSlots) - 1] = "rw"
-           /\ rwSlots' = SubSeq(rwSlots, 1, Len(rwSlots) - 2)
-           /\ freeSlots' = freeSlots \o <<rwSlots[Len(rwSlots)]>>
-           /\ UNCHANGED roSlots
+    /\ ~PeerBorrowed(sub) \/ H("DetachWhilePeerBorrows")
+    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ PeerBorrowed(sub))
+    /\ \E bound \in 0..Cap :
+         IF sub = "ro" THEN
+             /\ Len(roSlots) >= 2
+             /\ roSlots[Len(roSlots)] = "rw"
+             /\ roSlots[Len(roSlots) - 1] = "ro"
+             /\ (Len(roSlots) - 2 >= bound) \/ H("DetachUnboundedMapped")
+             /\ detachedBelowBound' = (detachedBelowBound \/ (Len(roSlots) - 2 < bound))
+             /\ roSlots' = SubSeq(roSlots, 1, Len(roSlots) - 2)
+             /\ freeSlots' = <<roSlots[Len(roSlots)]>> \o freeSlots
+             /\ UNCHANGED rwSlots
+         ELSE
+             /\ Len(rwSlots) >= 2
+             /\ rwSlots[Len(rwSlots)] = "ro"
+             /\ rwSlots[Len(rwSlots) - 1] = "rw"
+             /\ (Len(rwSlots) - 2 >= bound) \/ H("DetachUnboundedMapped")
+             /\ detachedBelowBound' = (detachedBelowBound \/ (Len(rwSlots) - 2 < bound))
+             /\ rwSlots' = SubSeq(rwSlots, 1, Len(rwSlots) - 2)
+             /\ freeSlots' = freeSlots \o <<rwSlots[Len(rwSlots)]>>
+             /\ UNCHANGED roSlots
     /\ everDetachedWithPeer' = TRUE
     /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign>>
     /\ UNCHANGED policyVars
@@ -267,10 +302,12 @@ DetachWithPeerTail(sub) ==
 DetachParkedOwned(sub) ==
     /\ ~pending.active
     /\ sub \in Sides
+    /\ ~PeerBorrowed(sub) \/ H("DetachWhilePeerBorrows")
+    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ PeerBorrowed(sub))
     /\ Len(freeSlots) >= 1
     /\ freeSlots[Len(freeSlots)] = sub
     /\ freeSlots' = SubSeq(freeSlots, 1, Len(freeSlots) - 1)
-    /\ UNCHANGED <<roSlots, rwSlots, pending, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<roSlots, rwSlots, pending, slidBeforeObserved, droppedForeign, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
@@ -292,7 +329,8 @@ RestoreOne(sub) ==
                 /\ UNCHANGED <<roSlots, freeSlots>>
            ELSE /\ freeSlots' = Append(freeSlots, "rw")
                 /\ UNCHANGED <<roSlots, rwSlots>>
-    /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign>>
+    /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
 
@@ -442,6 +480,8 @@ TypeOK ==
     /\ pending \in PendingRec
     /\ slidBeforeObserved \in BOOLEAN
     /\ droppedForeign \in BOOLEAN
+    /\ detachedWhileBorrowed \in BOOLEAN
+    /\ detachedBelowBound \in BOOLEAN
     /\ sessions \in 1..MaxSessions
     /\ draining \in BOOLEAN
     /\ resizing \in BOOLEAN
@@ -468,6 +508,10 @@ GuardPageIsolation ==
 SlideGuardAfterObserved == ~slidBeforeObserved
 
 OwnerExactDetach == ~droppedForeign
+
+NoBorrowedPeerDetach == ~detachedWhileBorrowed
+
+NoUnboundedDetach == ~detachedBelowBound
 
 ExpandSingleSession ==
     /\ ~expandedWhileShared

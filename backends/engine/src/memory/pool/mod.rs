@@ -560,6 +560,29 @@ impl KvCacheMemory {
         self.arena.dual_pool_units()
     }
 
+    /// Authoritative [`hlse_core::dual_pool::DualPool`] layout snapshot for `region`, or `None`
+    /// outside `"always"` dual-arena mode.
+    pub(crate) fn dual_reclaim_info(&self, region: u8) -> Option<info::DualReclaimInfo> {
+        let regions = self.regions.as_ref()?;
+        let arena_ro = regions.arena_ro?;
+        let (subregion, peer_region) = if region == regions.arena {
+            (ArenaSubregion::Mutable, arena_ro)
+        } else if region == arena_ro {
+            (ArenaSubregion::Immutable, regions.arena)
+        } else {
+            return None;
+        };
+        self.arena.dual_reclaim_info(subregion, peer_region)
+    }
+
+    /// Phase 1 (non-blocking) of a two-phase dual-arena park driven by [`hlse_core::DualPool`].
+    pub(crate) fn begin_park_segments(&mut self, region: u8, count: u32) -> Result<()> {
+        let subregion = self
+            .arena_subregion(region)
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+        self.arena.begin_park_segments(subregion, count)
+    }
+
     /// Maps up to `count` parked physical segments from the dual-arena free pool into `subregion`.
     pub(crate) fn map_free(&mut self, subregion: ArenaSubregion, count: u32) -> Result<u32> {
         self.arena.map_free(subregion, count)
@@ -1964,12 +1987,14 @@ impl KvCacheMemory {
         }
     }
 
-    /// Marks the segments of `region` from `first` on as given back, returning the work that
-    /// gives them back (draining in-flight publishes if releasing `ImmutableArena`).
+    /// Marks the segments of `region` from `first` on as given back (requiring `region` to already
+    /// be bounded in the scheduler down to `bounded_mapped` mapped segments), returning the work
+    /// that gives them back (draining in-flight publishes if releasing `ImmutableArena`).
     pub(crate) fn detach_release(
         &mut self,
         region: u8,
         first: u32,
+        bounded_mapped: u32,
     ) -> Result<Option<SplitRelease>> {
         let subregion = self
             .arena_subregion(region)
@@ -1977,7 +2002,8 @@ impl KvCacheMemory {
         if subregion == ArenaSubregion::Immutable {
             self.publisher.drain()?;
         }
-        self.arena.detach_release_subregion(subregion, first)
+        self.arena
+            .detach_release_subregion(subregion, first, bounded_mapped)
     }
 
     /// Reconciles the segments given back with what the storage maps after a failed release.
@@ -2930,7 +2956,7 @@ mod tests {
         );
 
         // Sub-region detach_release + prepare_wake/commit_wake on MutableArena (arena 0).
-        let rel = cache.detach_release(0, 1).unwrap().unwrap();
+        let rel = cache.detach_release(0, 1, 1).unwrap().unwrap();
         assert_eq!(cache.dual_held_segments(), Some((6, 1)));
         rel.run(&storage).unwrap();
         let wake = cache.prepare_wake(0, Some(2)).unwrap().unwrap();

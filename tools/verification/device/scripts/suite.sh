@@ -15,7 +15,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 device="NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased"
 ownership="DriverHostStateSync NoHandleLeak NoDoubleUnmap NoGuardChunkMapped NoBackingUAF NoPermanentLeak InFlightLeased"
-dual_pool="DualPoolConservation GuardPageIsolation SlideGuardAfterObserved OwnerExactDetach ExpandSingleSession NoExpandDuringDrain NoConcurrentExpandOrBound NoRwToRoStealWhileRoReclaimable NoPinnedDonorSpin"
+dual_pool="DualPoolConservation GuardPageIsolation SlideGuardAfterObserved OwnerExactDetach NoBorrowedPeerDetach NoUnboundedDetach ExpandSingleSession NoExpandDuringDrain NoConcurrentExpandOrBound NoRwToRoStealWhileRoReclaimable NoPinnedDonorSpin"
 
 hazards="
 MC_Order UnawaitedMove ReportCovers
@@ -54,6 +54,8 @@ MC_Ownership EarlyLeaseDrop InFlightLeased
 dual_pool_hazards="
 MC_DualPool SlideGuardBeforeObserved SlideGuardAfterObserved
 MC_DualPool DropForeignHandleOnDetach OwnerExactDetach
+MC_DualPool DetachWhilePeerBorrows NoBorrowedPeerDetach
+MC_DualPool DetachUnboundedMapped NoUnboundedDetach
 MC_DualPool ExpandWhileShared ExpandSingleSession
 MC_DualPool ExpandDuringDrain NoExpandDuringDrain
 MC_DualPool ExpandDuringResizeOrBound NoConcurrentExpandOrBound

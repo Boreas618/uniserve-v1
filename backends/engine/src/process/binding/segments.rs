@@ -3,7 +3,7 @@
 use super::*;
 use crate::memory::client::unit_runs;
 use crate::memory::division;
-use crate::memory::pool::info::SegmentReach;
+use crate::memory::pool::info::{DualReclaimInfo, SegmentReach};
 use crate::process::ranks::Place;
 
 impl WeightBinding {
@@ -26,14 +26,27 @@ impl WeightBinding {
         region: u8,
         first: u32,
     ) -> Result<Released> {
+        self.release_segments_bounded(groups, region, first, first)
+    }
+
+    /// Releases tail segments of `region` from `first` on while asserting to [`hlse_core::DualPool`]
+    /// that the scheduler has already bounded `region` down to `bounded_mapped` mapped segments.
+    pub(crate) fn release_segments_bounded(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        first: u32,
+        bounded_mapped: u32,
+    ) -> Result<Released> {
         let responses = self.ask_peers(Some(groups), || DataOperation::ReleaseSegments {
             groups: groups.to_vec(),
             region,
             from: first,
+            bounded_mapped: Some(bounded_mapped),
         })?;
         let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
         let here = self
-            .release_of(Some(groups), Some(region), first)
+            .release_of(Some(groups), Some(region), first, bounded_mapped)
             .map(|tables| {
                 // A rank whose planes are split gave segments back.
                 tables
@@ -53,7 +66,7 @@ impl WeightBinding {
         Ok(released)
     }
 
-    /// [`Self::release_segments`] of device region `region` on the ranks of `groups`, or on
+    /// [`Self::release_segments_bounded`] of device region `region` on the ranks of `groups`, or on
     /// every rank for `None`, and of every split region of each rank's cache for `None` (a
     /// sleep): each such rank's segment table of the region (of its KV region for every region);
     /// none for a rank that keeps no cache or whose memory of the region is not split, which has
@@ -63,6 +76,7 @@ impl WeightBinding {
         groups: Option<&[GroupId]>,
         region: Option<u8>,
         first: u32,
+        bounded_mapped: u32,
     ) -> Result<Vec<Option<CacheTable>>> {
         // Phase 1 (on each rank's worker): settle active work and mark the tail segments
         // withdrawn under the cache lock (< 1 ms), releasing the worker immediately so serving
@@ -80,15 +94,25 @@ impl WeightBinding {
                 let Some(&reported) = split.first() else {
                     return Ok((index, None, Vec::new()));
                 };
-                let released: Vec<u8> = match region {
+                let mut released: Vec<u8> = match region {
                     Some(region) if split.contains(&region) => vec![region],
                     Some(_) => return Ok((index, None, Vec::new())),
                     None => split,
                 };
+                // On full-arena sleep (`region.is_none()`), detach any dual subregion whose peer
+                // borrows none of its handles FIRST so borrowed handles park cleanly into
+                // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
+                if region.is_none() && released.len() > 1 {
+                    released.sort_by_key(|&r| {
+                        cache
+                            .dual_reclaim_info(r)
+                            .map_or(0, |info| info.peer_borrowed)
+                    });
+                }
 
                 let mut works = Vec::with_capacity(released.len());
                 for region in &released {
-                    if let Some(work) = cache.detach_release(*region, first)? {
+                    if let Some(work) = cache.detach_release(*region, first, bounded_mapped)? {
                         works.push(work);
                     }
                     publish(gauge.as_deref(), &cache);
@@ -816,7 +840,7 @@ impl WeightBinding {
         let responses = self.ask_peers(None, || DataOperation::Sleep)?;
         let here = self
             .suspend_here()
-            .and_then(|()| self.release_of(None, None, 0));
+            .and_then(|()| self.release_of(None, None, 0, 0));
         let tables = joined_tables(here, responses)?;
 
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
@@ -1319,6 +1343,144 @@ impl WeightBinding {
         })
     }
 
+    /// Authoritative dual-arena ownership/mapping snapshot for `region` across every rank of
+    /// `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
+    pub(crate) fn dual_reclaim_info(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<DualReclaimInfo>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DualReclaimInfo {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.dual_reclaim_info_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualReclaim(info) => Ok(info),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_reclaim(here, peers)
+    }
+
+    fn dual_reclaim_info_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<DualReclaimInfo>> {
+        let mut expected: Option<DualReclaimInfo> = None;
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let cache = lock(cache);
+            let Some(info) = cache.dual_reclaim_info(region) else {
+                continue;
+            };
+            if let Some(prev) = expected {
+                if prev != info {
+                    return Err(Error::Invariant(format!(
+                        "ranks disagree on dual-arena reclaim state for region {region}: \
+                         {prev:?} vs {info:?}"
+                    )));
+                }
+            } else {
+                expected = Some(info);
+            }
+        }
+        Ok(expected)
+    }
+
+    /// Parks `count` tail physical segments of `region` into the dual-arena free pool across every
+    /// rank of `groups` (here and on peers) completely off the worker step loop: shrinks retiring
+    /// extent -> polls non-blocking `poll_dual_retire_drained` outside the cache lock -> executes
+    /// one batched `park_range` -> updates `Place`.
+    pub(crate) fn park_dual_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        if count == 0 {
+            return self.dual_pool_units(groups, region);
+        }
+        let responses = self.ask_peers(Some(groups), || DataOperation::ParkDualSegments {
+            groups: groups.to_vec(),
+            region,
+            count,
+        })?;
+        let here = self.park_dual_segments_here(groups, region, count);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn park_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
+        const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            {
+                let mut guard = lock(cache);
+                if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                guard.begin_park_segments(region, count)?;
+            }
+
+            let deadline = std::time::Instant::now() + DRAIN_BOUND;
+            loop {
+                let drained = {
+                    let mut guard = lock(cache);
+                    match guard.poll_dual_retire_drained() {
+                        Ok(done) => done,
+                        Err(error) => {
+                            guard.cancel_dual_retire();
+                            return Err(error);
+                        }
+                    }
+                };
+                if drained {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    lock(cache).cancel_dual_retire();
+                    return Err(Error::Invalid(format!(
+                        "timed out waiting for in-flight launches to drain before parking \
+                         {count} segments of region {region}"
+                    )));
+                }
+                std::thread::sleep(DRAIN_POLL);
+            }
+
+            let pool = {
+                let mut guard = lock(cache);
+                if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
+                    guard.cancel_dual_retire();
+                    return Err(error);
+                }
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                guard.dual_pool_units()
+            };
+            place_units(client, cache)?;
+            Ok(pool)
+        })
+    }
+
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -1407,6 +1569,25 @@ fn agree_dual_pool(
             (Some(a), Some(b)) if a != b => {
                 return Err(Error::Invariant(format!(
                     "hosts disagree on dual-arena pool state: {a:?} vs {b:?}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(expected)
+}
+
+fn agree_dual_reclaim(
+    here: Option<DualReclaimInfo>,
+    peers: Vec<Option<DualReclaimInfo>>,
+) -> Result<Option<DualReclaimInfo>> {
+    let mut expected = here;
+    for peer in peers {
+        match (expected, peer) {
+            (None, Some(info)) => expected = Some(info),
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::Invariant(format!(
+                    "hosts disagree on dual-arena reclaim state: {a:?} vs {b:?}"
                 )));
             }
             _ => {}

@@ -43,6 +43,7 @@ enum ReplyKind {
     ServingOrder,
     DualPool,
     ReclaimGpuInfo,
+    DualReclaim,
     Rank,
 }
 
@@ -60,7 +61,9 @@ impl ReplyKind {
             DataOperation::DualPoolUnits { .. }
             | DataOperation::PremapDualBuffers { .. }
             | DataOperation::MapFreeSegments { .. }
-            | DataOperation::MigrateDualSegments { .. } => Self::DualPool,
+            | DataOperation::MigrateDualSegments { .. }
+            | DataOperation::ParkDualSegments { .. } => Self::DualPool,
+            DataOperation::DualReclaimInfo { .. } => Self::DualReclaim,
             DataOperation::LoweredLimits { .. } => Self::LoweredLimits,
             DataOperation::SetFractions { .. }
             | DataOperation::SuspendGraphs
@@ -121,6 +124,9 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::ReclaimGpuInfo => service::msgpack::decode(bytes)
                 .map(OperatedReply::ReclaimGpuInfo)
+                .map_err(decode_err),
+            Self::DualReclaim => service::msgpack::decode(bytes)
+                .map(OperatedReply::DualReclaim)
                 .map_err(decode_err),
             Self::Rank => service::msgpack::decode(bytes)
                 .map(OperatedReply::Rank)

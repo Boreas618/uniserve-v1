@@ -219,12 +219,15 @@ pub(crate) struct FromPeer {
 #[serde(rename_all = "snake_case")]
 pub enum DataOperation {
     /// Releases the segments of device region `region` (the buffer pool's number of a KV region)
-    /// from segment `from` on, on every rank of `groups`. Responds to the CUDA
-    /// ordinals of the devices of the ranks that gave segments back.
+    /// from segment `from` on, on every rank of `groups`, enforcing that `region` is already
+    /// bounded down to `bounded_mapped` mapped segments (defaults to `from` when `None`).
+    /// Responds to the CUDA ordinals of the devices of the ranks that gave segments back.
     ReleaseSegments {
         groups: Vec<GroupId>,
         region: u8,
         from: u32,
+        #[serde(default)]
+        bounded_mapped: Option<u32>,
     },
     /// Creates again the segments of device region `region` the ranks of `groups` gave back that
     /// lie before segment `to`, counted from each arena's first, or all of them. Responds to each
@@ -275,6 +278,17 @@ pub enum DataOperation {
     MigrateDualSegments {
         groups: Vec<GroupId>,
         target_region: u8,
+        count: u32,
+    },
+    /// Responds with authoritative [`crate::memory::pool::info::DualReclaimInfo`] for `region`
+    /// across `groups`, or `None` outside `"always"` dual-arena mode.
+    DualReclaimInfo { groups: Vec<GroupId>, region: u8 },
+    /// Parks `count` tail physical segments of `region` into the dual-arena free pool across every
+    /// rank of `groups` off the worker step loop (non-blocking lease drain + one batched
+    /// `park_range`), returning borrowed handles before the peer detaches.
+    ParkDualSegments {
+        groups: Vec<GroupId>,
+        region: u8,
         count: u32,
     },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
@@ -459,6 +473,8 @@ pub(crate) enum OperatedReply {
     DualPool(Option<(u32, u32, u32, u32)>),
     /// Per-GPU reclaim context from a peer host's Storage Server (`DataOperation::ReclaimGpuInfo`).
     ReclaimGpuInfo(ReclaimGpuInfo),
+    /// Authoritative dual-arena ownership/mapping snapshot for reclaim (`DualReclaimInfo`).
+    DualReclaim(Option<crate::memory::pool::info::DualReclaimInfo>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -479,6 +495,7 @@ impl OperatedReply {
             Self::ServingOrder(_) => "serving_order",
             Self::DualPool(_) => "dual_pool",
             Self::ReclaimGpuInfo(_) => "reclaim_gpu_info",
+            Self::DualReclaim(_) => "dual_reclaim",
             Self::Rank(_) => "rank",
         }
     }
@@ -904,6 +921,7 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 4,
                 from: 3,
+                bounded_mapped: Some(2),
             },
             DataOperation::CreateSegments {
                 groups: groups.clone(),
@@ -950,8 +968,17 @@ mod link_tests {
                 count: 2,
             },
             DataOperation::MigrateDualSegments {
-                groups,
+                groups: groups.clone(),
                 target_region: 6,
+                count: 2,
+            },
+            DataOperation::DualReclaimInfo {
+                groups: groups.clone(),
+                region: 5,
+            },
+            DataOperation::ParkDualSegments {
+                groups,
+                region: 6,
                 count: 2,
             },
             DataOperation::Sleep,
@@ -1086,6 +1113,20 @@ mod link_tests {
                     }]),
                     has_other_epoch: true,
                 }),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::DualReclaim(Some(
+                    crate::memory::pool::info::DualReclaimInfo {
+                        peer_region: 0,
+                        mapped: 4,
+                        peer_mapped: 2,
+                        peer_borrowed: 1,
+                        parked_owned: 0,
+                        borrowed_tail: 0,
+                        owned: 5,
+                        seg_units: 16,
+                    },
+                )),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Rank(RankReports::None),

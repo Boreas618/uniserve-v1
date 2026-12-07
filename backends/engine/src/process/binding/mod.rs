@@ -1580,8 +1580,14 @@ impl WeightBinding {
                 groups,
                 region,
                 from,
+                bounded_mapped,
             } => {
-                let released = self.release_segments(&groups, region, from)?;
+                let released = self.release_segments_bounded(
+                    &groups,
+                    region,
+                    from,
+                    bounded_mapped.unwrap_or(from),
+                )?;
                 let devices: Vec<u32> = released
                     .into_iter()
                     .flat_map(|(_, devices)| devices)
@@ -1624,6 +1630,14 @@ impl WeightBinding {
                 target_region,
                 count,
             )?),
+            Op::DualReclaimInfo { groups, region } => {
+                service::msgpack::encode(&self.dual_reclaim_info(&groups, region)?)
+            }
+            Op::ParkDualSegments {
+                groups,
+                region,
+                count,
+            } => service::msgpack::encode(&self.park_dual_segments(&groups, region, count)?),
             Op::LoweredLimits { fractions } => {
                 service::msgpack::encode(&self.lowered_here(&fractions)?)
             }

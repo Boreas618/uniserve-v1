@@ -37,6 +37,7 @@ use service::lock;
 use storage::protocol::Event;
 
 use crate::memory::client::{ReclaimGpuInfo, StorageClient};
+use crate::memory::pool::info::DualReclaimInfo;
 use crate::process::binding::WeightBinding;
 use crate::process::epoch::{self, ask, stopped};
 use crate::process::ranks::switch_host_attachments;
@@ -389,13 +390,252 @@ pub(crate) fn report_reclaimed(
     lock(head).reclaimed(gpu, exhausted)
 }
 
+/// Converts a scheduler-bounded unreserved unit extent `units` into the exact leading mapped
+/// segment count that could still hold live pages in `BufferPool`, including borrowed peer tail
+/// segments when `reserved + units` extends past `table`'s owned segments.
+pub(crate) fn bounded_mapped_segments(
+    table: &[(storage::Segment, u32, u32)],
+    reserved: u32,
+    units: u32,
+) -> u32 {
+    let end = reserved.saturating_add(units);
+    let table_end = table
+        .last()
+        .map_or(0, |&(_, start, seg_units)| start.saturating_add(seg_units));
+    if end <= table_end {
+        let pos = table
+            .iter()
+            .position(|&(_, start, _)| start.max(reserved) >= end)
+            .unwrap_or(table.len());
+        u32::try_from(pos).unwrap_or(u32::MAX)
+    } else {
+        let tail_units = table
+            .last()
+            .map_or(1, |&(_, _, seg_units)| seg_units.max(1));
+        let extra = (end - table_end).div_ceil(tail_units);
+        u32::try_from(table.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(extra)
+    }
+}
+
+/// Refreshes the scheduler's dual-arena physical pool capacity (`ro + rw + free`) after parking or
+/// detaching segments so `DualExpandPolicy` always sees exact live capacity.
+fn sync_dual_pool_capacity(
+    binding: &WeightBinding,
+    inbox: &Sender<Message>,
+    candidate: &ReclaimCandidate,
+    peer_region: u8,
+) -> Result<()> {
+    if let Some((ro_units, rw_units, free_units, _)) =
+        binding.dual_pool_units(&candidate.groups, candidate.number)?
+    {
+        let rw_region = if candidate.unsegmented {
+            candidate.number
+        } else {
+            peer_region
+        };
+        let total_units = ro_units.saturating_add(rw_units).saturating_add(free_units);
+        let _ = inbox.send(Message::PoolCapacity(rw_region, total_units));
+    }
+    Ok(())
+}
+
+/// Result of returning peer-borrowed dual-arena handles to `DualPool::free_slots` before detaching
+/// a candidate subregion (`NoBorrowedPeerDetach`).
+enum PeerReturn {
+    /// Either not a dual-arena region (`None`), or all peer-borrowed handles have been parked
+    /// (`peer_borrowed == 0`).
+    Ready(Option<DualReclaimInfo>),
+    /// Running requests on the borrowing peer subregion still hold borrowed handles past the wait
+    /// deadline; callers must NOT detach while `peer_borrowed > 0`.
+    Held,
+    /// The active bound was cancelled by a drain or `Event::LiftReclaim`.
+    Cancelled,
+}
+
+/// Bounds and parks any handles owned by `candidate` that are currently borrowed by its opposite
+/// dual-arena subregion (`info.peer_borrowed > 0`), without preempting running requests (`yields =
+/// false`). Parking moves those handles back into `DualPool::free_slots` in exact ordinal order so
+/// subsequent `Detach` releases the highest Storage Server ordinals with zero ordinal hole and zero
+/// live mapped unmap.
+fn return_peer_borrowed_segments(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    gpu: [u8; 16],
+    candidate: &ReclaimCandidate,
+    deadline: Instant,
+) -> Result<PeerReturn> {
+    let Some(info) = binding.dual_reclaim_info(&candidate.groups, candidate.number)? else {
+        return Ok(PeerReturn::Ready(None));
+    };
+    if info.peer_borrowed == 0 || info.seg_units == 0 {
+        return Ok(PeerReturn::Ready(Some(info)));
+    }
+
+    let (peer_scheduler, peer_reserved) = {
+        let head = lock(head);
+        let (open, opened) = epoch::session(&head)?;
+        let peer_sched =
+            epoch::scheduler_of(open, opened, info.peer_region).unwrap_or(candidate.scheduler);
+        let peer_res = opened
+            .regions
+            .iter()
+            .position(|&(num, _)| num == info.peer_region)
+            .and_then(|idx| open.regions.get(idx))
+            .map_or(0, |region| region.reserved);
+        (peer_sched, peer_res)
+    };
+    let peer_inbox = schedulers
+        .get(peer_scheduler)
+        .ok_or_else(|| stopped(peer_scheduler))?;
+    let target_peer_segs = info.peer_mapped.saturating_sub(info.peer_borrowed);
+    let target_peer_units = target_peer_segs
+        .saturating_mul(info.seg_units)
+        .saturating_sub(peer_reserved);
+
+    let wait_started = Instant::now();
+    let outcome = ask(std::slice::from_ref(peer_inbox), |reply| {
+        Message::Bound(info.peer_region, target_peer_units, deadline, false, reply)
+    })?
+    .into_iter()
+    .next();
+    let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
+
+    match outcome {
+        Some(Bounded::Reached(_)) | None => {
+            binding.park_dual_segments(&candidate.groups, info.peer_region, info.peer_borrowed)?;
+            binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+            sync_dual_pool_capacity(binding, peer_inbox, candidate, info.peer_region)?;
+            let updated = binding.dual_reclaim_info(&candidate.groups, candidate.number)?;
+            tracing::info!(
+                gpu = %platform::DeviceUuid(gpu),
+                region = candidate.number,
+                peer_region = info.peer_region,
+                parked = info.peer_borrowed,
+                wait_ms,
+                "parked peer-borrowed dual-arena handles before switch reclaim detach"
+            );
+            if updated.is_some_and(|u| u.peer_borrowed > 0) {
+                Ok(PeerReturn::Held)
+            } else {
+                Ok(PeerReturn::Ready(updated))
+            }
+        }
+        Some(Bounded::Held { units, reach, .. }) => {
+            // Park any already-drained borrowed tail above `reach` so Pass 2 starts closer to
+            // `peer_borrowed == 0`, but refuse to detach while any borrowed handle remains mapped.
+            let keep_segs = peer_reserved
+                .saturating_add(reach)
+                .div_ceil(info.seg_units)
+                .max(target_peer_segs);
+            if keep_segs < info.peer_mapped {
+                let partial_kept = keep_segs
+                    .saturating_mul(info.seg_units)
+                    .saturating_sub(peer_reserved);
+                let actual_units = if units > partial_kept {
+                    ask(std::slice::from_ref(peer_inbox), |reply| {
+                        Message::Resize(info.peer_region, partial_kept, reply)
+                    })?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(units)
+                } else {
+                    units
+                };
+                let actual_segs = peer_reserved
+                    .saturating_add(actual_units.max(partial_kept))
+                    .div_ceil(info.seg_units)
+                    .max(target_peer_segs);
+                let parkable = info
+                    .peer_mapped
+                    .saturating_sub(actual_segs)
+                    .min(info.peer_borrowed);
+                if parkable > 0 {
+                    binding.park_dual_segments(&candidate.groups, info.peer_region, parkable)?;
+                    binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                    sync_dual_pool_capacity(binding, peer_inbox, candidate, info.peer_region)?;
+                    let updated = binding.dual_reclaim_info(&candidate.groups, candidate.number)?;
+                    if updated.is_none_or(|u| u.peer_borrowed == 0) {
+                        return Ok(PeerReturn::Ready(updated));
+                    }
+                }
+            }
+            tracing::info!(
+                gpu = %platform::DeviceUuid(gpu),
+                region = candidate.number,
+                peer_region = info.peer_region,
+                peer_borrowed = info.peer_borrowed,
+                reach,
+                wait_ms,
+                "peer dual-arena subregion still holds borrowed handles; deferring detach"
+            );
+            Ok(PeerReturn::Held)
+        }
+        Some(Bounded::Ended(_)) => Ok(PeerReturn::Cancelled),
+        Some(Bounded::Unkept { .. }) => Ok(PeerReturn::Held),
+    }
+}
+
+/// Harvests up to `remaining` bytes from handles owned by `candidate` that are already parked in
+/// `DualPool::free_slots` (`peer_borrowed == 0 && parked_owned > 0`), without issuing
+/// `Message::Bound`, evicting cached prefix blocks, or unmapping any live VA slot.
+fn release_parked_owned_tail(
+    ctx: &ReleaseContext<'_>,
+    inbox: &Sender<Message>,
+    candidate: &mut ReclaimCandidate,
+    info: DualReclaimInfo,
+    region_shared: &BTreeSet<storage::Segment>,
+    remaining: u64,
+    credited_peers: &mut BTreeSet<[u8; 16]>,
+) -> Result<u64> {
+    if info.peer_borrowed > 0 || info.parked_owned == 0 || remaining == 0 {
+        return Ok(0);
+    }
+    let Some((first, _)) = tail_plan(
+        &candidate.table,
+        region_shared,
+        candidate.reserved,
+        candidate.unit_bytes,
+        remaining,
+    ) else {
+        return Ok(0);
+    };
+    let parked_floor = candidate
+        .table
+        .len()
+        .saturating_sub(info.parked_owned as usize)
+        .max(1);
+    let release_from = first.max(parked_floor);
+    if release_from >= candidate.table.len() {
+        return Ok(0);
+    }
+    release_region_tail(
+        ctx,
+        inbox,
+        candidate,
+        release_from,
+        info.mapped,
+        Some(info.peer_region),
+        "parked_tail",
+        credited_peers,
+    )
+}
+
 /// Withdraws and releases tail segments `[release_from..candidate.table.len())` of `candidate`,
-/// re-checking live shared segments when `candidate.retained` is true, updating `candidate.table`
-/// in place, crediting peer GPUs, and returning the unshared physical bytes freed.
+/// passing the scheduler-verified `bounded_mapped` extent to `DualPool::detach`
+/// (`NoUnboundedDetach`), re-checking live shared segments when `candidate.retained` is true,
+/// updating `candidate.table` in place, crediting peer GPUs, and returning the unshared physical
+/// bytes freed.
+#[expect(clippy::too_many_arguments)]
 fn release_region_tail(
     ctx: &ReleaseContext<'_>,
+    inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     release_from: usize,
+    bounded_mapped: u32,
+    dual_peer: Option<u8>,
     phase: &'static str,
     credited_peers: &mut BTreeSet<[u8; 16]>,
 ) -> Result<u64> {
@@ -413,7 +653,7 @@ fn release_region_tail(
         return Ok(0);
     }
 
-    // Snapshot per-GPU generations BEFORE `release_segments` sends `Request::Retain` so
+    // Snapshot per-GPU generations BEFORE `release_segments_bounded` sends `Request::Retain` so
     // `credit_freed` never subtracts this release from a fresh residual `Event::Reclaim` emitted
     // by the Storage Server after already accounting for the release.
     let pre_release_gens = lock(ctx.switch_host).snapshot_gens(&candidate.touched_gpus);
@@ -425,13 +665,17 @@ fn release_region_tail(
     };
     let mut released_bytes = 0u64;
     if from < candidate.table.len() {
-        ctx.binding.release_segments(
+        ctx.binding.release_segments_bounded(
             &candidate.groups,
             candidate.number,
             u32::try_from(from).unwrap_or(u32::MAX),
+            bounded_mapped,
         )?;
         ctx.binding
             .place_peers(&mut lock(ctx.head), Some(&candidate.groups))?;
+        if let Some(peer_region) = dual_peer {
+            sync_dual_pool_capacity(ctx.binding, inbox, candidate, peer_region)?;
+        }
         let region_shared = if candidate.retained {
             ctx.shared_segments
         } else {
@@ -457,6 +701,7 @@ fn release_region_tail(
             gpu = %platform::DeviceUuid(ctx.gpu),
             region = candidate.number,
             from,
+            bounded_mapped,
             released_bytes,
             "released reclaimed KV tail segments"
         );
@@ -474,16 +719,17 @@ fn release_region_tail(
     Ok(released_bytes)
 }
 
-/// Computes a partial tail-release start segment strictly above `reach.max(kept)` when a
-/// non-preempting bound returns `Bounded::Held`, shrinking the BufferPool region first so empty
-/// segments in `[reach..units)` withdraw cleanly.
+/// Computes a partial tail-release start segment and its scheduler-verified `bounded_mapped`
+/// segment count strictly above `reach.max(kept)` when a non-preempting bound returns
+/// `Bounded::Held`, shrinking the BufferPool region first so empty segments in `[reach..units)`
+/// withdraw cleanly.
 fn partial_release_from(
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
     units: u32,
     reach: u32,
-) -> Result<Option<usize>> {
+) -> Result<Option<(usize, u32)>> {
     let end = candidate.reserved.saturating_add(reach.max(kept));
     let Some(pos) = candidate
         .table
@@ -501,14 +747,19 @@ fn partial_release_from(
         .into_iter()
         .next()
         .unwrap_or(units);
+        let bounded = bounded_mapped_segments(&candidate.table, candidate.reserved, resized);
         let actual_end = candidate.reserved.saturating_add(resized.max(partial_kept));
         Ok(candidate
             .table
             .iter()
             .position(|&(_, start, _)| start.max(candidate.reserved) >= actual_end)
-            .filter(|&p| p >= 1 && p < candidate.table.len()))
+            .filter(|&p| p >= 1 && p < candidate.table.len())
+            .map(|p| (p.max(bounded as usize), bounded))
+            .filter(|&(p, _)| p < candidate.table.len()))
     } else {
-        Ok(Some(pos))
+        let bounded = bounded_mapped_segments(&candidate.table, candidate.reserved, units);
+        let release_pos = pos.max(bounded as usize);
+        Ok((release_pos < candidate.table.len()).then_some((release_pos, bounded)))
     }
 }
 
@@ -945,7 +1196,7 @@ pub(super) fn reclaim_gpu_with_budgets(
         } else {
             &empty_shared
         };
-        let Some((_, kept)) = tail_plan(
+        let Some((_, _kept)) = tail_plan(
             &candidate.table,
             region_shared,
             candidate.reserved,
@@ -967,6 +1218,62 @@ pub(super) fn reclaim_gpu_with_budgets(
         let inbox = schedulers
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
+
+        // Step 0a/0b (dual-arena `NoBorrowedPeerDetach` + parked-handle fast path): return any
+        // handles owned by `candidate` that are currently borrowed by its peer subregion into
+        // `DualPool::free_slots`, then immediately release parked owned tail handles without
+        // evicting or unmapping any live mapped slot.
+        let dual_info = match return_peer_borrowed_segments(
+            schedulers,
+            head,
+            binding,
+            gpu,
+            &candidate,
+            Instant::now() + fast_wait,
+        )? {
+            PeerReturn::Ready(info) => info,
+            PeerReturn::Held => {
+                held_by_running = true;
+                deferred.push(candidate);
+                continue;
+            }
+            PeerReturn::Cancelled => {
+                cancelled = true;
+                break;
+            }
+        };
+        let dual_peer = dual_info.map(|info| info.peer_region);
+        if let Some(info) = dual_info {
+            let parked_released = release_parked_owned_tail(
+                &release_ctx,
+                inbox,
+                &mut candidate,
+                info,
+                region_shared,
+                remaining,
+                &mut credited_peers,
+            )?;
+            freed_bytes = freed_bytes.saturating_add(parked_released);
+        }
+        let remaining = bytes.saturating_sub(freed_bytes);
+        if remaining == 0 {
+            if had_retained && !has_unshared_tail(&candidate.table, true) {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
+            break;
+        }
+        let Some((_, kept)) = tail_plan(
+            &candidate.table,
+            region_shared,
+            candidate.reserved,
+            candidate.unit_bytes,
+            remaining,
+        ) else {
+            if had_retained && !has_unshared_tail(&candidate.table, true) {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
+            continue;
+        };
 
         let mut tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
 
@@ -1006,11 +1313,37 @@ pub(super) fn reclaim_gpu_with_budgets(
                     .into_iter()
                     .next();
                     match empty_outcome {
-                        Some(Bounded::Reached(_)) | None => {
+                        Some(Bounded::Reached(reached_units)) => {
+                            let bounded = bounded_mapped_segments(
+                                &candidate.table,
+                                candidate.reserved,
+                                reached_units,
+                            );
+                            let release_from = pos.max(bounded as usize);
+                            if release_from < candidate.table.len() {
+                                let released = release_region_tail(
+                                    &release_ctx,
+                                    inbox,
+                                    &mut candidate,
+                                    release_from,
+                                    bounded,
+                                    dual_peer,
+                                    "empty_tail",
+                                    &mut credited_peers,
+                                )?;
+                                freed_bytes = freed_bytes.saturating_add(released);
+                                released_empty_tail = released > 0;
+                            }
+                        }
+                        None => {
+                            let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
                             let released = release_region_tail(
                                 &release_ctx,
+                                inbox,
                                 &mut candidate,
                                 pos,
+                                bounded,
+                                dual_peer,
                                 "empty_tail",
                                 &mut credited_peers,
                             )?;
@@ -1121,18 +1454,43 @@ pub(super) fn reclaim_gpu_with_budgets(
                         "completed Pass 1 unpinned-tail harvest above running_reach"
                     );
                     match outcome {
-                        Some(Bounded::Reached(_)) | None => {
+                        Some(Bounded::Reached(reached_units)) => {
+                            let bounded = bounded_mapped_segments(
+                                &candidate.table,
+                                candidate.reserved,
+                                reached_units,
+                            );
+                            let release_from = pos.max(bounded as usize);
+                            if release_from < candidate.table.len() {
+                                let released = release_region_tail(
+                                    &release_ctx,
+                                    inbox,
+                                    &mut candidate,
+                                    release_from,
+                                    bounded,
+                                    dual_peer,
+                                    "unpinned_tail",
+                                    &mut credited_peers,
+                                )?;
+                                freed_bytes = freed_bytes.saturating_add(released);
+                            }
+                        }
+                        None => {
+                            let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
                             let released = release_region_tail(
                                 &release_ctx,
+                                inbox,
                                 &mut candidate,
                                 pos,
+                                bounded,
+                                dual_peer,
                                 "unpinned_tail",
                                 &mut credited_peers,
                             )?;
                             freed_bytes = freed_bytes.saturating_add(released);
                         }
                         Some(Bounded::Held { units, reach, .. }) => {
-                            if let Some(partial) = partial_release_from(
+                            if let Some((partial, bounded)) = partial_release_from(
                                 inbox,
                                 &candidate,
                                 unpinned_kept,
@@ -1141,8 +1499,11 @@ pub(super) fn reclaim_gpu_with_budgets(
                             )? {
                                 let released = release_region_tail(
                                     &release_ctx,
+                                    inbox,
                                     &mut candidate,
                                     partial,
+                                    bounded,
+                                    dual_peer,
                                     "unpinned_tail_partial",
                                     &mut credited_peers,
                                 )?;
@@ -1240,8 +1601,14 @@ pub(super) fn reclaim_gpu_with_budgets(
             "completed Pass 1 fast-harvest phase for switch reclaim"
         );
 
-        let release_from = match outcome {
-            Some(Bounded::Reached(_)) | None => Some(first),
+        let release_plan = match outcome {
+            Some(Bounded::Reached(reached_units)) => {
+                let bounded =
+                    bounded_mapped_segments(&candidate.table, candidate.reserved, reached_units);
+                let release_from = first.max(bounded as usize);
+                (release_from < candidate.table.len()).then_some((release_from, bounded))
+            }
+            None => Some((first, u32::try_from(first).unwrap_or(u32::MAX))),
             Some(Bounded::Held {
                 units,
                 reach,
@@ -1251,11 +1618,14 @@ pub(super) fn reclaim_gpu_with_budgets(
                     held_by_running = true;
                 }
                 let partial = partial_release_from(inbox, &candidate, kept, units, reach)?;
-                if let Some(pos) = partial {
+                if let Some((pos, bounded)) = partial {
                     let released = release_region_tail(
                         &release_ctx,
+                        inbox,
                         &mut candidate,
                         pos,
+                        bounded,
+                        dual_peer,
                         "fast_harvest_partial",
                         &mut credited_peers,
                     )?;
@@ -1283,11 +1653,14 @@ pub(super) fn reclaim_gpu_with_budgets(
             }
             Some(Bounded::Unkept { .. }) => None,
         };
-        if let Some(pos) = release_from {
+        if let Some((pos, bounded)) = release_plan {
             let released = release_region_tail(
                 &release_ctx,
+                inbox,
                 &mut candidate,
                 pos,
+                bounded,
+                dual_peer,
                 "fast_harvest",
                 &mut credited_peers,
             )?;
@@ -1318,6 +1691,40 @@ pub(super) fn reclaim_gpu_with_budgets(
             } else {
                 &empty_shared
             };
+            let inbox = schedulers
+                .get(candidate.scheduler)
+                .ok_or_else(|| stopped(candidate.scheduler))?;
+
+            let dual_info = match return_peer_borrowed_segments(
+                schedulers, head, binding, gpu, &candidate, deadline,
+            )? {
+                PeerReturn::Ready(info) => info,
+                PeerReturn::Held => {
+                    held_by_running = true;
+                    continue;
+                }
+                PeerReturn::Cancelled => {
+                    cancelled = true;
+                    break;
+                }
+            };
+            let dual_peer = dual_info.map(|info| info.peer_region);
+            if let Some(info) = dual_info {
+                let parked_released = release_parked_owned_tail(
+                    &release_ctx,
+                    inbox,
+                    &mut candidate,
+                    info,
+                    region_shared,
+                    remaining,
+                    &mut credited_peers,
+                )?;
+                freed_bytes = freed_bytes.saturating_add(parked_released);
+            }
+            let remaining = bytes.saturating_sub(freed_bytes);
+            if remaining == 0 {
+                break;
+            }
             let Some((first, kept)) = tail_plan(
                 &candidate.table,
                 region_shared,
@@ -1327,9 +1734,6 @@ pub(super) fn reclaim_gpu_with_budgets(
             ) else {
                 continue;
             };
-            let inbox = schedulers
-                .get(candidate.scheduler)
-                .ok_or_else(|| stopped(candidate.scheduler))?;
 
             let tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
             let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
@@ -1381,8 +1785,17 @@ pub(super) fn reclaim_gpu_with_budgets(
                 "completed Pass 2 bounded non-preempting wait phase for switch reclaim"
             );
 
-            let release_from = match outcome {
-                Some(Bounded::Reached(_)) | None => Some(first),
+            let release_plan = match outcome {
+                Some(Bounded::Reached(reached_units)) => {
+                    let bounded = bounded_mapped_segments(
+                        &candidate.table,
+                        candidate.reserved,
+                        reached_units,
+                    );
+                    let release_from = first.max(bounded as usize);
+                    (release_from < candidate.table.len()).then_some((release_from, bounded))
+                }
+                None => Some((first, u32::try_from(first).unwrap_or(u32::MAX))),
                 Some(Bounded::Held {
                     units,
                     reach,
@@ -1399,11 +1812,14 @@ pub(super) fn reclaim_gpu_with_budgets(
                 }
                 Some(Bounded::Unkept { .. }) => None,
             };
-            if let Some(pos) = release_from {
+            if let Some((pos, bounded)) = release_plan {
                 let released = release_region_tail(
                     &release_ctx,
+                    inbox,
                     &mut candidate,
                     pos,
+                    bounded,
+                    dual_peer,
                     "wait",
                     &mut credited_peers,
                 )?;
