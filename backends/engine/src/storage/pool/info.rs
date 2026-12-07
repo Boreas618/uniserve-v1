@@ -78,3 +78,18 @@ pub(crate) struct DualReclaimInfo {
     /// Units per physical segment.
     pub seg_units: u32,
 }
+
+impl DualReclaimInfo {
+    /// Returns the smallest `keep_owned` count at or above `from` that `DualPool::detach` can
+    /// accept without shrinking mapped slots below `bounded_mapped` or dropping `peer_borrowed`
+    /// handles (`NoUnboundedDetach` + `MutablePeerPreserved`).
+    pub(crate) fn safe_keep_owned(self, from: u32, bounded_mapped: u32) -> u32 {
+        let shrink_mapped_budget = self
+            .mapped
+            .saturating_sub(bounded_mapped)
+            .saturating_sub(self.borrowed_tail);
+        let max_releasable = self.parked_owned.saturating_add(shrink_mapped_budget);
+        let safe_keep = self.owned.saturating_sub(max_releasable);
+        from.max(safe_keep).max(self.peer_borrowed)
+    }
+}

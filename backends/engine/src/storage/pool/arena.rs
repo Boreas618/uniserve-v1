@@ -285,20 +285,27 @@ impl DualShell {
         let ro_target = total.saturating_sub(rw_target);
 
         let used_parts: HashSet<usize> = self.meta.values().map(|m| m.part_index).collect();
+        // Rebuild `ro_table_segments[0..ro_owned]` across ALL three slot pools (`ro_slots`,
+        // `free_slots`, and `rw_slots`) in strictly ascending `handle_id` (chronological creation)
+        // order so `RoToRw` borrowing and `AllocateParked(front=true)` never omit borrowed handles
+        // or reorder previously granted Storage Server segment ordinals.
+        let mut owned_ro: Vec<(u64, CacheSegment)> = self
+            .pool
+            .ro_slots()
+            .iter()
+            .chain(self.pool.free_slots())
+            .chain(self.pool.rw_slots())
+            .filter(|h| h.owner == Subregion::Immutable)
+            .filter_map(|h| {
+                self.meta
+                    .get(&h.handle_id)
+                    .map(|m| (h.handle_id, m.segment))
+            })
+            .collect();
+        owned_ro.sort_unstable_by_key(|&(id, _)| id);
         self.ro_table_segments.clear();
-        for h in self.pool.ro_slots() {
-            if h.owner == Subregion::Immutable
-                && let Some(meta) = self.meta.get(&h.handle_id)
-            {
-                self.ro_table_segments.push(meta.segment);
-            }
-        }
-        for h in self.pool.free_slots() {
-            if h.owner == Subregion::Immutable
-                && let Some(meta) = self.meta.get(&h.handle_id)
-            {
-                self.ro_table_segments.push(meta.segment);
-            }
+        for (_, seg) in owned_ro {
+            self.ro_table_segments.push(seg);
         }
         for (idx, &seg) in all_ro.iter().enumerate() {
             if self.ro_table_segments.len() >= ro_target as usize {
@@ -2288,10 +2295,22 @@ impl Arena {
                             handles.push(dual.alloc_handle(sub, seg, part_index, run));
                         }
                         if let Some(front) = parked {
-                            for handle in handles {
-                                dual.pool
-                                    .take(DualPoolInput::AllocateParked { handle, front });
-                                let _ = dual.pool.next();
+                            // `AllocateParked { front: true }` inserts at `free_slots[0]`; push in
+                            // reverse so each newly parked Immutable batch sits in ascending
+                            // `handle_id` / Storage Server ordinal order (matching `ParkTail` and
+                            // descending-ordinal `detach_parked_immutable`).
+                            if front {
+                                for handle in handles.into_iter().rev() {
+                                    dual.pool
+                                        .take(DualPoolInput::AllocateParked { handle, front });
+                                    let _ = dual.pool.next();
+                                }
+                            } else {
+                                for handle in handles {
+                                    dual.pool
+                                        .take(DualPoolInput::AllocateParked { handle, front });
+                                    let _ = dual.pool.next();
+                                }
                             }
                         } else {
                             dual.pool.take(DualPoolInput::Restore {
@@ -3550,5 +3569,73 @@ mod tests {
         );
         assert_eq!(shell.ro_table_segments[0].ordinal, 0);
         assert_eq!(shell.ro_table_segments[1].ordinal, 1);
+
+        // Case 6 (Defect B regression): `sync_views` MUST retain borrowed `Immutable` handles
+        // residing in `rw_slots` AND preserve strict append-only creation order across multiple
+        // `AllocateParked { front: true }` grow rounds so `grant_held` never shifts or duplicates
+        // previously granted Storage Server segment ordinals.
+        let all_ro10: Vec<CacheSegment> = (0..10u32)
+            .map(|ordinal| CacheSegment {
+                epoch: 3,
+                ordinal,
+                units: 1,
+            })
+            .collect();
+        let mut shell = make_shell(10, 4, 1);
+        shell.sync_views(&all_ro10, 3);
+        let initial_ordinals: Vec<u32> = shell
+            .ro_table_segments
+            .iter()
+            .take(4)
+            .map(|s| s.ordinal)
+            .collect();
+        assert_eq!(initial_ordinals, vec![0, 1, 2, 3]);
+
+        // Migrate 2 Immutable segments (`[3, 2]`) into `rw_slots` without rehoming: `ro_owned` is
+        // still 4, and `ro_table_segments[0..4]` MUST remain `[0, 1, 2, 3]` (not omit `2, 3`).
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 2,
+        });
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        let _ = shell.pool.next();
+        shell.sync_views(&all_ro10, 3);
+        let after_borrow: Vec<u32> = shell
+            .ro_table_segments
+            .iter()
+            .take(shell.pool.owned_count(Subregion::Immutable))
+            .map(|s| s.ordinal)
+            .collect();
+        assert_eq!(after_borrow, vec![0, 1, 2, 3]);
+
+        // Two successive `AllocateParked { front: true }` grow rounds (segments `4..6`, then
+        // `6..8`) MUST strictly append `[4, 5]` and `[6, 7]` at indices `4..8` without shifting or
+        // reversing `[0, 1, 2, 3]`.
+        for batch in [&[4usize, 5][..], &[6usize, 7][..]] {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|&idx| shell.alloc_handle(Subregion::Immutable, all_ro10[idx], idx, None))
+                .collect();
+            for handle in handles.into_iter().rev() {
+                shell.pool.take(DualPoolInput::AllocateParked {
+                    handle,
+                    front: true,
+                });
+                let _ = shell.pool.next();
+            }
+            shell.sync_views(&all_ro10, 3);
+        }
+        let after_grows: Vec<u32> = shell
+            .ro_table_segments
+            .iter()
+            .take(shell.pool.owned_count(Subregion::Immutable))
+            .map(|s| s.ordinal)
+            .collect();
+        assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

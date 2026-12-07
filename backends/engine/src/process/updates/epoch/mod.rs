@@ -136,6 +136,7 @@ pub(crate) fn release(
         &table, reserved, units,
     );
 
+    let mut dual_info: Option<crate::storage::pool::info::DualReclaimInfo> = None;
     let mut owned_before_dual: Option<(u32, u32)> = None;
     if let Some(mut info) = binding.dual_reclaim_info(&groups, region)? {
         if info.peer_borrowed > 0 && info.seg_units > 0 {
@@ -261,20 +262,26 @@ pub(crate) fn release(
             }
         }
         owned_before_dual = Some((info.owned, info.seg_units));
-        // When `region` still maps borrowed peer handles above `bounded_mapped` without crossing
-        // into its own owned segments yet (`bounded_mapped >= table.len()`), park the freed
-        // borrowed tail into `DualPool::free_slots` so the peer subregion can detach without holes.
+        // Park any borrowed peer tail above `bounded_mapped` into `DualPool::free_slots` so the
+        // peer subregion can detach without holes and `Detach` never needs to cross
+        // `bounded_mapped` when parking a borrowed tail longer than `mapped - bounded_mapped`.
         if info.borrowed_tail > 0 && bounded_mapped < info.mapped {
             let parkable = info
                 .mapped
                 .saturating_sub(bounded_mapped)
                 .min(info.borrowed_tail);
-            if parkable > 0 && (bounded_mapped as usize) >= table.len() {
+            if parkable > 0 && (unsegmented || (bounded_mapped as usize) >= table.len()) {
                 binding.park_dual_segments(&groups, region, parkable)?;
                 binding.place_peers(&mut lock(head), Some(&groups))?;
-                return Ok((Vec::new(), 0));
+                if !unsegmented && (bounded_mapped as usize) >= table.len() {
+                    return Ok((Vec::new(), 0));
+                }
+                if let Some(updated) = binding.dual_reclaim_info(&groups, region)? {
+                    info = updated;
+                }
             }
         }
+        dual_info = Some(info);
     }
 
     let (from, mut released) = {
@@ -305,16 +312,24 @@ pub(crate) fn release(
             .sum();
         (from, released)
     };
-    if released == 0 {
+    let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+    // For dual-arena subregions, clamp `keep_owned` to the exact conservation floor that keeps
+    // mapped slots `>= bounded_mapped` even when `peer_borrowed > 0` (e.g., `kv_ro` still maps
+    // borrowed `Mutable` handles during `Drain`) or `borrowed_tail > 0`, preventing
+    // `DualPoolRule::UnboundedMappedSlot` refusals while releasing every unborrowed parked and
+    // tail handle above `bounded_mapped`.
+    let keep_owned = dual_info.map_or(from_u32, |info| {
+        info.safe_keep_owned(from_u32, bounded_mapped)
+    });
+    let dual_has_releasable = dual_info.is_some_and(|info| keep_owned < info.owned);
+    if dual_info.is_some() && !dual_has_releasable {
+        return Ok((Vec::new(), 0));
+    }
+    if released == 0 && !dual_has_releasable {
         return Ok((Vec::new(), 0));
     }
 
-    let devices = binding.release_segments_bounded(
-        &groups,
-        region,
-        u32::try_from(from).unwrap_or(u32::MAX),
-        bounded_mapped,
-    )?;
+    let devices = binding.release_segments_bounded(&groups, region, keep_owned, bounded_mapped)?;
     if let Some((owned_before, seg_units)) = owned_before_dual
         && let Some(after) = binding.dual_reclaim_info(&groups, region)?
     {

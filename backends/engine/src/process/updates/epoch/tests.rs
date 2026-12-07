@@ -909,3 +909,172 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
         "past-limit refusal must not be misclassified as already-held: {err:#}"
     );
 }
+
+/// Regression test for Defect A (`#812` `TP8->TP4` and `dev-r0` `TP2->TP4` Drain crash):
+/// `DualReclaimInfo::safe_keep_owned` clamps `keep_owned` to the exact conservation floor that
+/// keeps `DualPool::detach(Mutable, keep_owned, bounded_mapped)` above `bounded_mapped` across
+/// `peer_borrowed > 0`, `parked_owned > 0`, and `borrowed_tail > 0`, preventing
+/// `DualPoolRule::UnboundedMappedSlot` refusals while releasing every unborrowed parked and tail
+/// handle above `bounded_mapped`.
+#[test]
+fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_borrow_and_tail() {
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, SlotHandle, Subregion,
+    };
+    use hlse_core::machine::Machine;
+
+    use crate::storage::pool::info::DualReclaimInfo;
+
+    let info_of = |pool: &DualPool, sub: Subregion| -> DualReclaimInfo {
+        let peer = match sub {
+            Subregion::Immutable => Subregion::Mutable,
+            Subregion::Mutable => Subregion::Immutable,
+        };
+        let (mapped, peer_mapped) = match sub {
+            Subregion::Immutable => (pool.ro_held() as u32, pool.rw_held() as u32),
+            Subregion::Mutable => (pool.rw_held() as u32, pool.ro_held() as u32),
+        };
+        DualReclaimInfo {
+            peer_region: 1,
+            mapped,
+            peer_mapped,
+            peer_borrowed: pool.borrowed_by_peer(sub) as u32,
+            peer_borrowed_floor: pool.peer_borrowed_floor(sub) as u32,
+            parked_owned: pool.parked_owned(sub) as u32,
+            peer_parked_owned: pool.parked_owned(peer) as u32,
+            borrowed_tail: pool.borrowed_tail_count(sub) as u32,
+            owned: pool.owned_count(sub) as u32,
+            seg_units: 1,
+        }
+    };
+
+    // Case 1 & 2: `ro_slots` borrows 2 `Mutable` handles (`peer_borrowed == 2`), `free_slots`
+    // holds 1 parked `Mutable` handle (`parked_owned == 1`), and `rw_slots` maps 4 `Mutable`
+    // handles (`owned == 7`, `mapped == 4`).
+    let mut pool = DualPool::new(12);
+    for id in 0..2u64 {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Immutable,
+                column: 0,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    for id in 100..107u64 {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Mutable,
+                column: 3,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    // Migrate 2 Mutable handles into `ro_slots` (`RwToRo`), then park 1 Mutable handle into
+    // `free_slots`: `rw_held == 4`, `ro_held == 4`, `peer_borrowed(Mutable) == 2`,
+    // `parked_owned(Mutable) == 1`, `owned(Mutable) == 7`.
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RwToRo),
+        count: 2,
+    });
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    pool.take(DualPoolInput::CompleteRetire);
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Mutable),
+        count: 1,
+    });
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    pool.take(DualPoolInput::CompleteRetire);
+    while pool.next().is_some() {}
+
+    // Case 1: Scheduler shrunk `kv_rw` to `bounded_mapped = 4` (`from = 4`, equal to `mapped = 4`).
+    // Naive `keep_owned = 4` would try to drop 3 handles (1 parked + 2 mapped -> mapped=2 < 4)
+    // and fail with `UnboundedMappedSlot`. `safe_keep_owned(4, 4)` returns `6`, releasing only the
+    // 1 parked handle while leaving `rw_held == 4` and `ro_held == 4` intact.
+    let info = info_of(&pool, Subregion::Mutable);
+    assert_eq!(info.owned, 7);
+    assert_eq!(info.mapped, 4);
+    assert_eq!(info.peer_borrowed, 2);
+    assert_eq!(info.parked_owned, 1);
+    let keep = info.safe_keep_owned(4, 4);
+    assert_eq!(keep, 6);
+    pool.take(DualPoolInput::Detach {
+        subregion: Subregion::Mutable,
+        keep_owned: keep as usize,
+        bounded_mapped: 4,
+        lease_drained: true,
+        publish_drained: true,
+    });
+    let mut detached = false;
+    while let Some(out) = pool.next() {
+        assert!(
+            !matches!(out, DualPoolOutput::Refused { .. }),
+            "must never refuse with UnboundedMappedSlot: {out:?}"
+        );
+        if matches!(out, DualPoolOutput::Detached { .. }) {
+            detached = true;
+        }
+    }
+    assert!(detached);
+    assert_eq!(pool.rw_held(), 4);
+    assert_eq!(pool.ro_held(), 4);
+    assert_eq!(pool.owned_count(Subregion::Mutable), 6);
+
+    // Repeating at `bounded_mapped = 4` with `parked_owned == 0` yields `safe_keep == owned (6)`
+    // so callers skip the no-op detach cleanly without refusing.
+    let info2 = info_of(&pool, Subregion::Mutable);
+    assert_eq!(info2.safe_keep_owned(4, 4), 6);
+
+    // Case 2: Scheduler shrinks `kv_rw` further to `bounded_mapped = 2` (`from = 2`):
+    // `safe_keep_owned(2, 2)` returns `4` (`2` mapped + `2` peer_borrowed), releasing exactly 2
+    // mapped tail handles down to `rw_held == 2` while preserving `ro_slots` verbatim.
+    let keep2 = info2.safe_keep_owned(2, 2);
+    assert_eq!(keep2, 4);
+    pool.take(DualPoolInput::Detach {
+        subregion: Subregion::Mutable,
+        keep_owned: keep2 as usize,
+        bounded_mapped: 2,
+        lease_drained: true,
+        publish_drained: true,
+    });
+    let mut detached2 = false;
+    while let Some(out) = pool.next() {
+        assert!(
+            !matches!(out, DualPoolOutput::Refused { .. }),
+            "must never refuse with UnboundedMappedSlot: {out:?}"
+        );
+        if matches!(out, DualPoolOutput::Detached { .. }) {
+            detached2 = true;
+        }
+    }
+    assert!(detached2);
+    assert_eq!(pool.rw_held(), 2);
+    assert_eq!(pool.ro_held(), 4);
+    assert_eq!(pool.owned_count(Subregion::Mutable), 4);
+
+    // Case 3: `borrowed_tail > mapped - bounded_mapped` with `parked_owned > 0` releases ONLY
+    // `parked_owned` from `free_slots` without shrinking mapped slots below `bounded_mapped`.
+    let synthetic = DualReclaimInfo {
+        peer_region: 1,
+        mapped: 10,
+        peer_mapped: 2,
+        peer_borrowed: 0,
+        peer_borrowed_floor: 2,
+        parked_owned: 3,
+        peer_parked_owned: 0,
+        borrowed_tail: 5,
+        owned: 8,
+        seg_units: 1,
+    };
+    assert_eq!(synthetic.safe_keep_owned(8, 8), 8);
+    assert_eq!(synthetic.safe_keep_owned(4, 8), 5);
+}
