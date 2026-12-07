@@ -579,4 +579,4 @@ impl WeightBinding {
     }
 }
 
-pub(crate) use crate::memory::room::WeightsUpdated;
+pub(crate) use crate::memory::weights::WeightsUpdated;

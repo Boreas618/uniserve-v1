@@ -450,7 +450,7 @@ impl GraphPool {
 
     /// The bytes the pools map now: what the rank's process holds through them, which a
     /// measurement of the process leaves out
-    /// ([`process_bytes`](super::division::process_bytes)).
+    /// ([`CapacityPlanner::process_bytes`](super::capacity::CapacityPlanner::process_bytes)).
     pub fn mapped(&self) -> u64 {
         let allocator = lock(&self.allocator);
         PoolKind::ALL

@@ -2,13 +2,13 @@
 //! among its storages.
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
-//! are stated or measured by then (`crate::memory::division`): the process's own bytes, the
+//! are stated or measured by then (`crate::memory::capacity::CapacityPlanner`): the process's own bytes, the
 //! graph regions the runners' profile runs state, the expert transport of a union member, on a
 //! rank that encodes images its runner's content staging, and the storages its request slots and
 //! its arena's tables and step pages take, within its own share of the GPU (its worker group's
 //! `mem_fraction_static`). The request slots are the deployment's running requests, or as many
 //! as the share holds beside the rest and the arena's fewest units when fewer fit
-//! (`division::request_slots`).
+//! (`CapacityPlanner::request_slots`).
 //!
 //! The arena takes `kv_cache_config.arena_bytes`, or what remains when it is unset, in whole
 //! units agreed over the rank's host group. A unit is one allocation of the device's granularity
@@ -30,9 +30,9 @@
 use std::sync::Arc;
 
 use crate::memory::allocation::Storage;
+use crate::memory::capacity::CapacityPlanner;
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::context::ContextLayout;
-use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
 use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
 use crate::parallel::HostGroup;
@@ -249,7 +249,7 @@ impl ModelRunner {
         let granularity = pool_granularity(device)?;
         let regions: Vec<u64> = peaks.iter().map(|peaks| peaks.graph).collect();
 
-        Ok(division::pool_bytes(granularity, &regions))
+        Ok(CapacityPlanner::pool_bytes(granularity, &regions))
     }
 
     /// The device bytes the storages of `slots` request slots take on this rank, serving `model`
@@ -308,7 +308,7 @@ impl ModelRunner {
     ///
     /// The request slots are the deployment's running requests, or as many as what the GPU's
     /// quota holds now leaves once the weights are mapped and those regions and the cache's
-    /// fewest units are taken out, when fewer fit ([`division::request_slots`]), each slot's
+    /// fewest units are taken out, when fewer fit ([`CapacityPlanner::request_slots`]), each slot's
     /// storages as [`Self::slot_storage`] states them and, for a model that keeps a recurrent
     /// state, its state blocks in the pool ([`slot_states`]); agreed over `host` as
     /// the fewest any of its ranks holds, since the ranks of a group serve the same requests. The
@@ -384,7 +384,7 @@ impl ModelRunner {
         );
         let least = fewest_units(layout, unit);
         let state_bytes = layout.state_bytes();
-        let left_alone = division::remainder(
+        let left_alone = CapacityPlanner::remainder(
             alone,
             regions,
             u64::from(least),
@@ -392,7 +392,7 @@ impl ModelRunner {
         )?;
         // A slot of a model that keeps a recurrent state costs its state in the arena (`alone`)
         // beside its fixed startup storages.
-        let slots = division::request_slots(self.slots(), left_alone, |slots| {
+        let slots = CapacityPlanner::request_slots(self.slots(), left_alone, |slots| {
             let states = u64::from(slots).saturating_mul(state_bytes);
             Ok::<u64, anyhow::Error>(
                 self.slot_storage(model, (layout, unit), slots)?
@@ -410,7 +410,7 @@ impl ModelRunner {
             .copied()
             .chain([("request slots", storage)])
             .collect();
-        let whole = division::remainder(alone, &regions, 0, &[])?;
+        let whole = CapacityPlanner::remainder(alone, &regions, 0, &[])?;
 
         // The arena holds the fewest units and every slot's state; a stated arena is its units.
         let states = u64::from(slots)
@@ -425,7 +425,7 @@ impl ModelRunner {
                 slots,
             )
         });
-        let units = division::cache_units(
+        let units = CapacityPlanner::cache_units(
             whole,
             cost,
             u64::from(least).saturating_add(states),
@@ -664,7 +664,7 @@ pub(crate) fn first_units(
 /// `(now, alone)`: what the GPU's quota leaves once the process's own bytes, the epoch's
 /// reservations and what the scope keeps are taken out; and the same as if the rank's epoch
 /// served the GPU alone, the storages other epochs of the deployment hold apart from it being
-/// given back (`division::held_elsewhere`). Both are at most the rank's own `share` of the GPU
+/// given back (`CapacityPlanner::held_elsewhere`). Both are at most the rank's own `share` of the GPU
 /// less the storages its scope holds there.
 ///
 /// # Errors
@@ -677,18 +677,16 @@ pub(crate) fn unreserved(
 ) -> Result<(u64, u64)> {
     // Exact driver/context/module bytes plus booked private VMM bytes (`Item::Private`).
     let nvml = platform::Nvml::init().context("opening NVML")?;
-    let process = division::process_bytes(&nvml, device, 0)?;
+    let process = CapacityPlanner::process_bytes(&nvml, device, 0)?;
     let private = platform::private::reserved_bytes(device);
     let local = process.saturating_add(private);
 
     let (quota, _) = client.usage(device)?;
     let (held, kept) = client.scope_bytes(device)?;
     let memory = device.memory_info()?;
-    let epoch = client.epoch();
 
-    let now = client.unreserved(&quota, kept, local, memory.free)?;
-    let elsewhere = division::held_elsewhere(&quota, epoch);
-    let alone = client.unreserved(&quota, kept.saturating_add(elsewhere), local, memory.free)?;
+    let planner = client.capacity_planner(&quota, kept, local, memory.free)?;
+    let (now, alone) = (planner.unreserved_now(), planner.unreserved_alone());
 
     // A rank of a group that states its own share holds no more of the GPU than it, whatever
     // the deployment's quota of the GPU holds for the other ranks placed there.
