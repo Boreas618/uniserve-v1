@@ -1909,4 +1909,227 @@ fn main() {
         assert!(pool.segments_of(rw).is_empty());
         assert!(pool.check().is_ok());
     }
+
+    // =========================================================================
+    // 25. HardFaultPreservesRetainedImmutable:
+    //     When the sole serving dual-arena session ends (`pool.end(1)`) while
+    //     `kv_ro` still holds retained segments, `BufferPool` preserves `kv_ro`
+    //     and its published cached blocks across the zero-session gap while
+    //     draining and zero-shrinking `kv_rw`; a relaunched session lists and
+    //     zero-copy pins published `kv_ro` blocks and misses dead `kv_rw`
+    //     blocks; and orphaned segment reclaim (`withdraw_segment_for(..., None)`)
+    //     retires both `kv_ro` and its paired `kv_rw`.
+    // =========================================================================
+    {
+        let make_dual_open = |epoch: u64| Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                OpenRegion {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-rw".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 6,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-ro".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 6,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                rows("slots".to_owned(), "slot-space".to_owned(), 2),
+            ],
+            classes: vec![kv_class(None)],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let nums1 = pool.admit(1, &make_dual_open(1)).expect("admit epoch 1");
+        let rw = nums1[0].0;
+        let ro = nums1[1].0;
+        let seg0 = Segment {
+            epoch: 1,
+            ordinal: 0,
+        };
+        pool.grant_segments_for(ro, 0, &[(seg0, 1)], Some(1))
+            .expect("grant ro 1/0");
+
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::Resize {
+                arena: u32::from(rw),
+                bytes: 2 * PAGE,
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::Resize {
+                arena: u32::from(ro),
+                bytes: PAGE,
+            },
+        );
+        let _ = pool.next_completion();
+
+        let k_pub = Key([41u8; 32]);
+        let k_rw = Key([42u8; 32]);
+
+        pool.take(
+            q1,
+            RequestId(3),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q1,
+            RequestId(4),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 2)])],
+            },
+        );
+        if let Some(Output::Allocate(a)) = pool.next_asked() {
+            Machine::take(&mut pool, a.answer(vec![Some(0), Some(PAGE)]));
+        }
+        let _ = pool.next_completion();
+
+        pool.take(
+            q1,
+            RequestId(5),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k_pub,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        let _ = pool.next_completion();
+        if let Some(Output::Allocate(pub_a)) = pool.next_asked() {
+            Machine::take(&mut pool, pub_a.answer(vec![Some(0)]));
+        }
+        if let Some(Output::Move(mv)) = pool.next_asked() {
+            Machine::take(&mut pool, mv.finished(true, Vec::new()));
+        }
+        while pool.next_asked().is_some() {}
+
+        pool.take(
+            q1,
+            RequestId(6),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 1,
+                key: k_rw,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        let _ = pool.next_completion();
+        if let Some(Output::Allocate(pub_b)) = pool.next_asked() {
+            Machine::take(&mut pool, pub_b.answer(vec![None]));
+        }
+        while pool.next_asked().is_some() {}
+
+        // Sole session ends (`SIGKILL` hard fault -> zero open sessions).
+        pool.end(1);
+        while pool.next_asked().is_some() {}
+
+        // Relaunched session re-admits same layout and must list + pin `k_pub` zero-copy.
+        let nums2 = pool.admit(2, &make_dual_open(1)).expect("admit relaunch");
+        if nums2[0] != (rw, 0) || nums2[1] != (ro, 1) {
+            fail(
+                "HardFaultPreservesRetainedImmutable",
+                &format!(
+                    "unexpected reopened units after sole-session end: rw={:?} ro={:?}",
+                    nums2[0], nums2[1]
+                ),
+            );
+        }
+        pool.take(q2, RequestId(20), Request::List);
+        match pool.next_completion() {
+            Some((_, RequestId(20), Completion::Listing { keys }))
+                if keys.len() == 1 && keys[0].0 == k_pub && keys[0].4 != 0 => {}
+            other => fail(
+                "HardFaultPreservesRetainedImmutable",
+                &format!("relaunch List lost retained kv_ro block or leaked kv_rw: {other:?}"),
+            ),
+        }
+        pool.take(
+            q2,
+            RequestId(21),
+            Request::Attach {
+                owner: OwnerId(2),
+                group: GroupId(0),
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q2,
+            RequestId(22),
+            Request::Pin {
+                owner: OwnerId(2),
+                class: 0,
+                at: 0,
+                keys: vec![k_pub, k_rw],
+            },
+        );
+        match pool.next_completion() {
+            Some((_, RequestId(22), Completion::Pinned { blocks, .. }))
+                if blocks.len() == 1 && blocks[0][0].arena == u32::from(ro) => {}
+            other => fail(
+                "HardFaultPreservesRetainedImmutable",
+                &format!("relaunch Pin failed to hit retained kv_ro block: {other:?}"),
+            ),
+        }
+
+        // End relaunch and reclaim orphaned segment -> both `ro` and `rw` must retire cleanly.
+        pool.end(2);
+        while pool.next_asked().is_some() {}
+        if let Err(err) = pool.withdraw_segment_for(ro, seg0, None) {
+            fail(
+                "HardFaultPreservesRetainedImmutable",
+                &format!("reclaim withdraw_segment_for refused retained kv_ro: {err}"),
+            );
+        }
+        if !pool.retired(ro) || !pool.retired(rw) {
+            fail(
+                "HardFaultPreservesRetainedImmutable",
+                "reclaim of final segment did not retire both kv_ro and paired kv_rw",
+            );
+        }
+        assert!(pool.check().is_ok());
+    }
 }

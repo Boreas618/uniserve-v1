@@ -3697,3 +3697,470 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     }
     assert!(pool.check().is_ok());
 }
+
+/// Regression test for Defect K (sole-engine hard fault): when the only serving session in
+/// dual-arena (`[kv_rw, kv_ro]`) mode ends while `StorageServer` still retains `kv_ro`'s segments,
+/// `BufferPool::end` retains `kv_ro` and its published cached blocks across the zero-session gap,
+/// drains and zero-shrinks the dead engine's private `kv_rw`, and lets the relaunched engine list
+/// and zero-copy pin every published `kv_ro` block while missing unpublished `kv_rw` blocks and
+/// seeing zero stale publish retries.
+#[test]
+fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
+    const EPOCH1: u32 = 1;
+    const RELAUNCH: u32 = 2;
+
+    let make_layout = |epoch: u64| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 8;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 8;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let (layout1, ro_idx) = make_layout(1);
+    let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
+    let rw_num = opened1[0].0;
+    let ro_num = opened1[usize::from(ro_idx)].0;
+
+    pool.grant_segments_for(
+        ro_num,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            1,
+        )],
+        Some(1),
+    )
+    .expect("grant ro segment 1/0");
+
+    let q1 = (EPOCH1, 0);
+    pool.take(
+        q1,
+        RequestId(1),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: 3 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(1), Completion::Resized { bytes: 3 * PAGE }))
+    );
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(2), Completion::Resized { bytes: PAGE }))
+    );
+
+    pool.take(
+        q1,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(3), Completion::Attached { .. }))
+    ));
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 2)])],
+        },
+    );
+    let Some(Output::Allocate(alloc1)) = pool.next_asked() else {
+        panic!("grow allocate upcall");
+    };
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0), Some(PAGE)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(4), Completion::Place { .. }))
+    ));
+
+    // Commit position 0 (`key(41)`) -> publishes into `kv_ro[0]`.
+    pool.take(
+        q1,
+        RequestId(5),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(41),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(5), Completion::Committed))
+    );
+    let Some(Output::Allocate(pub1)) = pool.next_asked() else {
+        panic!("publish key(41) to kv_ro");
+    };
+    assert_eq!(pub1.demands()[0].arena, u32::from(ro_num));
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(0)]));
+    let Some(Output::Move(mv1)) = pool.next_asked() else {
+        panic!("publish key(41) move");
+    };
+    crate::machine::Machine::take(&mut pool, mv1.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Commit position 1 (`key(42)`) while `kv_ro` is full -> remains unpublished in `kv_rw`
+    // and queued in `unpublished`.
+    pool.take(
+        q1,
+        RequestId(6),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 1,
+            key: key(42),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(6), Completion::Committed))
+    );
+    let Some(Output::Allocate(pub2)) = pool.next_asked() else {
+        panic!("publish attempt for key(42)");
+    };
+    crate::machine::Machine::take(&mut pool, pub2.answer(vec![None]));
+    while pool.next_asked().is_some() {}
+
+    // Sole serving engine dies (`SIGKILL` -> zero open sessions).
+    pool.end(EPOCH1);
+    while pool.next_asked().is_some() {}
+    assert!(pool.check().is_ok());
+    assert!(!pool.retired(ro_num), "retained kv_ro must stay open");
+    assert!(
+        !pool.retired(rw_num),
+        "paired kv_rw slot must stay open while kv_ro holds published blocks"
+    );
+    assert_eq!(pool.segments_of(ro_num).len(), 1);
+    assert!(pool.segments_of(rw_num).is_empty());
+
+    // Replacement engine relaunches into the same epoch and layout.
+    let (layout2, _) = make_layout(1);
+    let opened2 = pool.admit(RELAUNCH, &layout2).expect("relaunch admits");
+    assert_eq!(
+        opened2[0],
+        (rw_num, 0),
+        "dead engine's kv_rw must reopen at 0 units"
+    );
+    assert_eq!(
+        opened2[usize::from(ro_idx)],
+        (ro_num, 1),
+        "retained kv_ro must reopen with its preserved units"
+    );
+
+    let q2 = (RELAUNCH, 0);
+    // Catalogue listing must expose published `key(41)` and exclude dead `key(42)`.
+    pool.take(q2, RequestId(20), Request::List);
+    match pool.next_completion() {
+        Some((_, RequestId(20), Completion::Listing { keys })) => {
+            assert_eq!(keys.len(), 1, "only published kv_ro block should be listed");
+            assert_eq!(keys[0].0, key(41));
+            assert_ne!(keys[0].4, 0, "group 0 must see key(41) on device");
+        }
+        other => panic!("unexpected List completion on relaunch: {other:?}"),
+    }
+
+    // Pin `[key(41), key(42)]` hits `key(41)` zero-copy in `kv_ro` and misses `key(42)`.
+    pool.take(
+        q2,
+        RequestId(21),
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(21), Completion::Attached { .. }))
+    ));
+    pool.take(
+        q2,
+        RequestId(22),
+        Request::Pin {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![key(41), key(42)],
+        },
+    );
+    match pool.next_completion() {
+        Some((_, RequestId(22), Completion::Pinned { blocks, .. })) => {
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0][0].arena, u32::from(ro_num));
+            assert_eq!(blocks[0][0].offset, 0);
+        }
+        other => panic!("unexpected Pin completion on relaunch: {other:?}"),
+    }
+
+    // Growing `kv_ro` and `kv_rw` emits zero stale `Output::Allocate` retries from dead Engine 1,
+    // and the relaunched engine's first `Grow` receives `held: Some([ro_num@0])` (fresh lease).
+    pool.grant_segments_for(
+        ro_num,
+        1,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 1,
+            },
+            1,
+        )],
+        Some(1),
+    )
+    .expect("grant ro segment 1/1");
+    pool.take(
+        q2,
+        RequestId(23),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 2 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(23), Completion::Resized { bytes: 2 * PAGE }))
+    );
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Allocate(_)),
+            "stale dead-engine publish retry emitted on relaunch resize: {out:?}"
+        );
+    }
+    pool.take(
+        q2,
+        RequestId(24),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: 2 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(24), Completion::Resized { bytes: 2 * PAGE }))
+    );
+    pool.take(
+        q2,
+        RequestId(25),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(2), vec![(0, 2)])],
+        },
+    );
+    let Some(Output::Allocate(alloc2)) = pool.next_asked() else {
+        panic!("relaunch grow allocate upcall");
+    };
+    let held_snapshot = alloc2
+        .held()
+        .expect("fresh relaunch lease must deliver held snapshot");
+    assert_eq!(held_snapshot.len(), 1);
+    assert_eq!(held_snapshot[0].arena, u32::from(ro_num));
+    assert_eq!(held_snapshot[0].offset, 0);
+    crate::machine::Machine::take(&mut pool, alloc2.answer(vec![Some(0)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, RequestId(25), Completion::Place { .. }))
+    ));
+    assert!(pool.check().is_ok());
+}
+
+/// Regression test for Defect K reclaim lifecycle: when `StorageServer` reclaim withdraws
+/// orphaned segments (`by_epoch == None`) from an unnamed retained `kv_ro`, partial tail
+/// withdrawal evicts only tail blocks and preserves earlier segments, while withdrawing the final
+/// segment closes both `kv_ro` and its paired unnamed 0-unit `kv_rw` with zero leaked slots.
+#[test]
+fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segments() {
+    const EPOCH1: u32 = 1;
+    const EPOCH2: u32 = 2;
+    const EPOCH3: u32 = 3;
+
+    let make_layout = |epoch: u64| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 8;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 8;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let (layout1, ro_idx) = make_layout(1);
+    let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
+    let rw_num = opened1[0].0;
+    let ro_num = opened1[usize::from(ro_idx)].0;
+
+    let seg0 = Segment {
+        epoch: 1,
+        ordinal: 0,
+    };
+    let seg1 = Segment {
+        epoch: 1,
+        ordinal: 1,
+    };
+    pool.grant_segments_for(ro_num, 0, &[(seg0, 1), (seg1, 1)], Some(1))
+        .expect("grant ro segments 1/0 and 1/1");
+
+    let q1 = (EPOCH1, 0);
+    pool.take(
+        q1,
+        RequestId(1),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: 2 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 2 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow 2 blocks and publish key(51) to `kv_ro[0]` (seg0) and key(52) to `kv_ro[PAGE]` (seg1).
+    pool.take(
+        q1,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 2)])],
+        },
+    );
+    let Some(Output::Allocate(alloc1)) = pool.next_asked() else {
+        panic!("grow allocate");
+    };
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0), Some(PAGE)]));
+    let _ = pool.next_completion();
+
+    for (rid, at, k, ro_off) in [(5, 0, 51, 0), (6, 1, 52, PAGE)] {
+        pool.take(
+            q1,
+            RequestId(rid),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: key(k),
+                tokens: 1,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let Some(Output::Allocate(pub_req)) = pool.next_asked() else {
+            panic!("publish key({k})");
+        };
+        crate::machine::Machine::take(&mut pool, pub_req.answer(vec![Some(ro_off)]));
+        let Some(Output::Move(mv)) = pool.next_asked() else {
+            panic!("move key({k})");
+        };
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Sole session ends; both segments stay retained.
+    pool.end(EPOCH1);
+    while pool.next_asked().is_some() {}
+    assert_eq!(pool.segments_of(ro_num).len(), 2);
+
+    // Partial tail reclaim withdraws `seg1` while preserving `seg0` and `key(51)`.
+    pool.withdraw_segment_for(ro_num, seg1, None)
+        .expect("reclaim tail segment 1/1");
+    assert_eq!(pool.segments_of(ro_num).len(), 1);
+    assert!(!pool.retired(ro_num));
+    assert!(!pool.retired(rw_num));
+
+    let (layout2, _) = make_layout(1);
+    let opened2 = pool.admit(EPOCH2, &layout2).expect("epoch 2 admits");
+    assert_eq!(opened2[0], (rw_num, 0));
+    assert_eq!(opened2[usize::from(ro_idx)], (ro_num, 1));
+    pool.take((EPOCH2, 0), RequestId(10), Request::List);
+    match pool.next_completion() {
+        Some((_, RequestId(10), Completion::Listing { keys })) => {
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].0, key(51));
+        }
+        other => panic!("unexpected list after tail reclaim: {other:?}"),
+    }
+    pool.end(EPOCH2);
+    while pool.next_asked().is_some() {}
+
+    // Full epoch retirement withdraws final `seg0` -> closes both `kv_ro` and paired `kv_rw`.
+    pool.withdraw_segment_for(ro_num, seg0, None)
+        .expect("reclaim final segment 1/0");
+    assert!(pool.segments_of(ro_num).is_empty());
+    assert!(
+        pool.retired(ro_num),
+        "kv_ro must retire after final reclaim"
+    );
+    assert!(
+        pool.retired(rw_num),
+        "paired 0-unit kv_rw must retire once kv_ro closes"
+    );
+
+    let (layout3, _) = make_layout(2);
+    let opened3 = pool.admit(EPOCH3, &layout3).expect("epoch 3 admits");
+    assert_eq!(opened3[0], (rw_num, 0));
+    assert_eq!(opened3[usize::from(ro_idx)], (ro_num, 0));
+    pool.take((EPOCH3, 0), RequestId(20), Request::List);
+    match pool.next_completion() {
+        Some((_, RequestId(20), Completion::Listing { keys })) => {
+            assert!(keys.is_empty(), "all retired kv_ro blocks must be gone");
+        }
+        other => panic!("unexpected list after full reclaim: {other:?}"),
+    }
+    assert!(pool.check().is_ok());
+}
