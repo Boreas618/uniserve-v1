@@ -2,6 +2,50 @@
 
 use super::*;
 
+/// Settles the WAL's active trial state when a generation or epoch update ends without committing.
+///
+/// Fault-driven rollbacks (non-finite logits, engine/device faults, stalls, crashes, or engine
+/// self-rollbacks) invoke [`crate::leader::wal::Wal::plan_soft_fault_recovery`] so streams that
+/// emitted untrusted trial tokens terminate cleanly instead of stitching contradictory text.
+/// Healthy rollbacks (operator `SIGINT`, controller returning to kept options, or deadline
+/// expiration) clear trial tracking via [`crate::leader::wal::Wal::cancel_trial`] so healthy
+/// in-flight streams continue uninterrupted on the kept generation or epoch.
+fn settle_rolled_back_trial(
+    wal: &crate::leader::wal::Wal,
+    updater: &crate::updates::Updater,
+    number: u64,
+    scope: &str,
+) {
+    let failure = updater.failure_of(number);
+    if crate::leader::wal::requires_soft_fault_recovery(failure.as_ref()) {
+        let reason = failure.as_ref().map_or_else(
+            || format!("{scope} update {number} rolled back after fault"),
+            |f| {
+                format!(
+                    "{scope} update {number} rolled back ({}): {}",
+                    f.kind, f.reason
+                )
+            },
+        );
+        let plan = wal.plan_soft_fault_recovery(reason);
+        info!(
+            update = number,
+            scope,
+            terminated_streams = plan.terminated_count(),
+            restored_streams = plan.restored_count(),
+            "planned soft-fault WAL recovery after fault rollback"
+        );
+    } else {
+        wal.cancel_trial(number);
+        info!(
+            update = number,
+            scope,
+            failure = failure.as_ref().map(|f| f.kind.name()),
+            "cleared WAL trial state after healthy rollback without terminating streams"
+        );
+    }
+}
+
 impl Replica {
     /// Applies what of `target` no update moves.
     pub(crate) async fn apply(
@@ -285,15 +329,7 @@ impl Replica {
                 }
                 Some(Phase::RolledBack | Phase::Abandoned) => {
                     if began {
-                        let plan = self.wal.plan_soft_fault_recovery(format!(
-                            "generation update {number} rolled back or abandoned"
-                        ));
-                        info!(
-                            update = number,
-                            terminated_streams = plan.terminated_count(),
-                            restored_streams = plan.restored_count(),
-                            "planned soft-fault WAL recovery after generation rollback"
-                        );
+                        settle_rolled_back_trial(&self.wal, updater, number, "generation");
                     }
                     return;
                 }
@@ -724,6 +760,7 @@ impl Replicas {
         let mut on_target = vec![false; previous.len()];
         let mut recovering = vec![false; previous.len()];
         let mut returned = false;
+        let mut wal_settled = false;
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
             if phase == Some(Phase::Trial) && !began {
@@ -918,6 +955,10 @@ impl Replicas {
             }
             if !returned && *served.borrow_and_update() < epoch {
                 returned = true;
+                if began && !wal_settled {
+                    settle_rolled_back_trial(&first.wal, updater, number, "epoch");
+                    wal_settled = true;
+                }
                 go_back(&routed, &serving_again, &on_target);
                 warn!(
                     epoch,
@@ -982,19 +1023,13 @@ impl Replicas {
             (routed, _) = make_whole(&clients);
             retire_beside(&beside, &routed);
         }
-        if phase != Some(Phase::Committed) && !returned {
-            if began {
-                let plan = first.wal.plan_soft_fault_recovery(format!(
-                    "epoch update {number} rolled back to kept predecessor"
-                ));
-                info!(
-                    update = number,
-                    terminated_streams = plan.terminated_count(),
-                    restored_streams = plan.restored_count(),
-                    "planned soft-fault WAL recovery while promoting kept predecessor"
-                );
+        if phase != Some(Phase::Committed) {
+            if began && !wal_settled {
+                settle_rolled_back_trial(&first.wal, updater, number, "epoch");
             }
-            go_back(&routed, &serving_again, &on_target);
+            if !returned {
+                go_back(&routed, &serving_again, &on_target);
+            }
         }
         if phase != Some(Phase::Committed) {
             let kept = previous

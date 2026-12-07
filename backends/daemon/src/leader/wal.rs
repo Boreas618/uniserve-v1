@@ -535,6 +535,23 @@ impl Wal {
         }
     }
 
+    /// Cancels the active trial after a healthy (non-fault) rollback — such as operator `SIGINT`,
+    /// controller selection of kept options, or trial deadline expiration. Clears the WAL's trial
+    /// tracking state without terminating healthy in-flight streams or promoting uncommitted trial
+    /// blocks to `ImmutableArena`.
+    pub fn cancel_trial(&self, generation: u64) {
+        let mut state = self.lock();
+        if state.active_trial != Some(generation) {
+            return;
+        }
+        state.active_trial = None;
+        for entry in state.entries.values() {
+            let mut guard = lock_entry(entry);
+            guard.cursor.trial_start_emitted = None;
+            guard.cursor.trial_tainted = false;
+        }
+    }
+
     /// Computes an honest soft-fault recovery plan (trial degradation, NaN, or explicit rollback
     /// with healthy worker CUDA context) and updates in-memory WAL entries accordingly:
     ///
@@ -649,6 +666,30 @@ impl Wal {
     pub fn finish_request(&self, request_id: RequestId) {
         self.lock().entries.remove(&request_id);
     }
+}
+
+/// Returns `true` when an update rollback failure indicates a soft fault or untrustworthy trial
+/// execution (non-finite logits, engine/device/weights fault, stall, schedule fault, target
+/// process crash, or autonomous engine rollback) that requires
+/// [`Wal::plan_soft_fault_recovery`].
+///
+/// Healthy rollbacks — operator/submitter `Decision` (e.g. `SIGINT` or controller selecting the
+/// kept configuration), trial `Deadline` expiration, and pre-serving setup refusals — keep
+/// in-flight streams alive via [`Wal::cancel_trial`] because trial tokens already passed
+/// sanitizer admission and computed cleanly.
+pub fn requires_soft_fault_recovery(failure: Option<&proto::admin::Failure>) -> bool {
+    use proto::admin::FailureKind;
+    matches!(
+        failure.map(|f| f.kind),
+        Some(
+            FailureKind::NonFiniteLogits
+                | FailureKind::Fault(_)
+                | FailureKind::Stalled
+                | FailureKind::ScheduleRolledBack
+                | FailureKind::ProcessExit
+                | FailureKind::RolledBack
+        )
+    )
 }
 
 /// Returns `true` when an engine failure message indicates a sticky hard GPU fault (such as

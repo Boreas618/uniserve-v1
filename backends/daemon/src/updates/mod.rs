@@ -31,7 +31,8 @@ use crate::supervision::processes::{Event, Processes};
 use observe::{Trial, TrialSample};
 use update::{
     ActivePayload, Update, active_model_json, command_from_core, epoch_state_to_status,
-    epoch_status_to_state, event_to_core, failure_to_core, snapshot_to_report, stage_to_phase,
+    epoch_status_to_state, event_to_core, failure_from_core, failure_to_core, snapshot_to_report,
+    stage_to_phase,
 };
 
 /// Why applying a configuration change did not start an update.
@@ -196,6 +197,9 @@ struct State {
     trial: Option<Trial>,
     transfers: Option<Arc<Mutex<StepTime>>>,
     last: Option<UpdateReport>,
+    /// Failure recorded for each ended update by update number, so async followers observing
+    /// rollback/abandonment after a subsequent update starts still read the exact cause.
+    ended_failures: BTreeMap<u64, Failure>,
     unavailable: BTreeMap<String, Unavailable>,
     /// The effects whose requests are at the nodes, awaiting their replies.
     awaiting: Vec<effects::Awaiting>,
@@ -378,6 +382,7 @@ impl Updater {
                 trial: None,
                 transfers: None,
                 last: None,
+                ended_failures: BTreeMap::new(),
                 unavailable: BTreeMap::new(),
                 awaiting: Vec::new(),
                 configs: BTreeMap::new(),
@@ -678,6 +683,9 @@ impl Updater {
                             at,
                         },
                     );
+                }
+                if let Some(failure) = report.failure.clone() {
+                    state.ended_failures.insert(number, failure);
                 }
                 state.last = Some(report.clone());
                 state.payload = None;
@@ -1335,6 +1343,18 @@ impl Updater {
     /// for a number the updater never ran an update of.
     pub(crate) fn phase_of(&self, number: u64) -> Option<Phase> {
         self.lock().core.stage_of(number).map(stage_to_phase)
+    }
+
+    /// The failure that rolled back or abandoned update `number`, whether the update is still in
+    /// flight (draining/cleaning up) or has already ended; `None` if no failure was recorded.
+    pub(crate) fn failure_of(&self, number: u64) -> Option<Failure> {
+        let state = self.lock();
+        if let Some(snap) = state.core.snapshot()
+            && snap.number == number
+        {
+            return snap.failure.map(failure_from_core);
+        }
+        state.ended_failures.get(&number).cloned()
     }
 
     /// Starts `update`: its `Preparing` begins, and its acknowledgements arrive through

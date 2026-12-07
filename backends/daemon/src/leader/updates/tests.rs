@@ -1340,3 +1340,375 @@ fn a_targets_predecessor_names_the_modules_its_engines_serve() {
             .is_empty()
     );
 }
+
+/// Runs a scripted generation trial through `Replica::follow_generation` with two live streaming
+/// requests (one that emits a token during the trial and one that does not), then rolls the trial
+/// back with `failure` and emits post-rollback continuation tokens + finish on both streams.
+async fn run_generation_trial_rollback_scenario(
+    failure: proto::admin::Failure,
+) -> (
+    Leader,
+    crate::leader::wal::RequestEvents,
+    crate::leader::wal::RequestEvents,
+    std::sync::mpsc::Sender<Vec<(proto::request::RequestId, Vec<proto::request::Event>)>>,
+    crate::test_support::DelayedLink,
+) {
+    use proto::request::{Event, FinishReason, RequestId};
+
+    const LAUNCH: u64 = 1;
+    const BUILD: &str = "2.0.0+gen";
+
+    let options = Config {
+        served_model_name: Some(crate::test_support::SERVED_MODEL.to_owned()),
+        logging_config: crate::config::LoggingConfig {
+            log_requests: false,
+            log_stats: false,
+            ..crate::config::LoggingConfig::default()
+        },
+        ..Config::default()
+    };
+    let host = crate::config::leader_host(&options);
+    let epochs = Arc::new(crate::epoch::Epochs::default());
+    let (mut engines, link) =
+        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    engines.serve(LAUNCH);
+    let processes = crate::supervision::processes::Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        crate::test_support::recorder(),
+    );
+    let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+    let serving = Epoch::of(options.clone()).expect("the configuration resolves");
+    let recorded = epochs.record(
+        1,
+        crate::epoch::EpochRecord {
+            config: serving.engine.clone(),
+            previous: None,
+            status: proto::admin::EpochState::Serving,
+            generation: Some(1),
+        },
+    );
+    updater.adopt_records(Vec::new());
+
+    // Scripted request link that accepts both requests and forwards events pushed on `emit_tx`.
+    let (daemon_end, mut engine_end, network) = crate::test_support::DelayedLink::open();
+    let writer = daemon_end.writer().expect("write half");
+    let (emit_tx, emit_rx) = std::sync::mpsc::channel::<Vec<(RequestId, Vec<Event>)>>();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<RequestId>();
+    std::thread::spawn(move || {
+        let mut accepted = 0usize;
+        while accepted < 2 {
+            let Ok(frame) = engine_end.recv_next::<proto::request::wire::ToEngine>() else {
+                return;
+            };
+            let Some(submit) = submitted(&mut engine_end, frame) else {
+                continue;
+            };
+            for request in submit.requests {
+                let id = RequestId(request.id);
+                let _ = accepted_tx.send(id);
+                send_events(
+                    &mut engine_end,
+                    id,
+                    vec![
+                        scheduled(),
+                        Event::TextToken {
+                            id: 10 + request.id as u32,
+                            logprob: None,
+                        },
+                    ],
+                );
+                accepted += 1;
+            }
+        }
+        while let Ok(batch) = emit_rx.recv() {
+            for (id, evs) in batch {
+                send_events(&mut engine_end, id, evs);
+            }
+        }
+    });
+
+    let client = EngineClient::new(
+        daemon_end,
+        writer,
+        1,
+        crate::engine::client::EngineInfo::try_from(wire_info()).expect("info"),
+        crate::engine::client::EngineState::Serving,
+        Box::new(|_| {}),
+        crate::test_support::unsupervised(LAUNCH),
+    )
+    .expect("client");
+
+    let leader = Leader::new_optional(
+        vec![Some(Arc::new(client))],
+        &options,
+        crate::config::ModelKind::Chat,
+        Arc::new(Observer::new(observe_span(&options.update_config))),
+        crate::test_support::recorder(),
+        Arc::clone(&updater),
+        Arc::clone(&epochs),
+    )
+    .expect("leader");
+
+    let (mut emitted_stream, _) = leader.submit(generating()).await.expect("submit 1");
+    let (mut clean_stream, _) = leader.submit(generating()).await.expect("submit 2");
+    let emitted_id = tokio::task::block_in_place(|| {
+        accepted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("req 1 accepted")
+    });
+    let clean_id = tokio::task::block_in_place(|| {
+        accepted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("req 2 accepted")
+    });
+
+    // Drain pre-trial Scheduled + initial TextToken on both streams.
+    let recv_t = Duration::from_secs(5);
+    assert!(matches!(
+        tokio::time::timeout(recv_t, emitted_stream.recv())
+            .await
+            .expect("emitted scheduled"),
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, emitted_stream.recv())
+            .await
+            .expect("emitted pre-trial token"),
+        Some(Event::TextToken { .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, clean_stream.recv())
+            .await
+            .expect("clean scheduled"),
+        Some(Event::Scheduled { .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, clean_stream.recv())
+            .await
+            .expect("clean pre-trial token"),
+        Some(Event::TextToken { .. })
+    ));
+
+    // Start a generation update with a long trial and drive it into `Phase::Trial`.
+    let mut target = serving.clone();
+    target.engine.builtins.digest = "next-gen".to_owned();
+    let node = Node::new(
+        host,
+        0,
+        LAUNCH,
+        LAUNCH,
+        vec![proto::process::Scope {
+            group: "model".to_owned(),
+            rank: 0,
+        }],
+        target.engine.layout(),
+        1,
+    );
+    let number = 1;
+    let update = Update::generation(
+        number,
+        target.clone(),
+        recorded,
+        "engine".to_owned(),
+        vec![node],
+        Duration::from_secs(3600),
+    );
+    updater.apply(update).expect("apply generation update");
+
+    let replica = Arc::clone(&leader.replicas()[0]);
+    let follower = Arc::clone(&updater);
+    let update_opts = options.update_config.clone();
+    let mut following = tokio::spawn(async move {
+        replica
+            .follow_generation(&follower, number, &update_opts, target, 2, Built::default())
+            .await;
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while leader.wal().active_trial() != Some(number) {
+        tokio::task::block_in_place(|| engines.run(&updater, BUILD));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(Instant::now() < deadline, "trial did not enter WAL");
+    }
+
+    // Emit one token on `emitted_stream` during the trial so it crosses `trial_start_emitted`,
+    // leaving `clean_stream` with zero trial-emitted tokens.
+    emit_tx
+        .send(vec![(
+            emitted_id,
+            vec![Event::TextToken {
+                id: 777,
+                logprob: None,
+            }],
+        )])
+        .expect("emit trial token");
+    assert!(matches!(
+        tokio::time::timeout(recv_t, emitted_stream.recv())
+            .await
+            .expect("trial token"),
+        Some(Event::TextToken { id: 777, .. })
+    ));
+
+    // Roll back the active trial with the requested failure cause and let `follow_generation` end.
+    updater.rollback(failure).expect("rollback active trial");
+    loop {
+        tokio::task::block_in_place(|| engines.run(&updater, BUILD));
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(20), &mut following).await {
+            done.expect("follow_generation finished");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "follow_generation did not finish"
+        );
+    }
+    assert_eq!(updater.phase_of(number), Some(Phase::RolledBack));
+    assert_eq!(leader.wal().active_trial(), None);
+
+    // Send post-rollback continuation tokens + clean finish on both streams.
+    emit_tx
+        .send(vec![
+            (
+                emitted_id,
+                vec![
+                    Event::TextToken {
+                        id: 778,
+                        logprob: None,
+                    },
+                    Event::Finished {
+                        reason: FinishReason::Stop,
+                        prompt_tokens: 4,
+                        completion_tokens: 3,
+                        stop_reason: None,
+                    },
+                ],
+            ),
+            (
+                clean_id,
+                vec![
+                    Event::TextToken {
+                        id: 888,
+                        logprob: None,
+                    },
+                    Event::Finished {
+                        reason: FinishReason::Stop,
+                        prompt_tokens: 4,
+                        completion_tokens: 2,
+                        stop_reason: None,
+                    },
+                ],
+            ),
+        ])
+        .expect("emit post-rollback continuation");
+
+    (leader, emitted_stream, clean_stream, emit_tx, network)
+}
+
+/// A healthy trial rollback (`FailureKind::Decision`, as on operator `SIGINT` or controller
+/// selection of kept options) clears WAL trial tracking without terminating healthy in-flight
+/// streams, so streams continue uninterrupted on the kept generation.
+#[tokio::test(flavor = "multi_thread")]
+async fn healthy_generation_trial_rollback_keeps_inflight_streams_alive() {
+    use proto::admin::{Failure, FailureKind};
+    use proto::request::{Event, FinishReason};
+
+    let (leader, mut emitted_stream, mut clean_stream, emit_tx, network) =
+        run_generation_trial_rollback_scenario(Failure::new(
+            FailureKind::Decision,
+            "the command that submitted the change was interrupted".to_owned(),
+        ))
+        .await;
+
+    let recv_t = Duration::from_secs(5);
+    assert!(matches!(
+        tokio::time::timeout(recv_t, emitted_stream.recv())
+            .await
+            .expect("emitted post-rb token"),
+        Some(Event::TextToken { id: 778, .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, emitted_stream.recv())
+            .await
+            .expect("emitted finish"),
+        Some(Event::Finished {
+            reason: FinishReason::Stop,
+            ..
+        })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, clean_stream.recv())
+            .await
+            .expect("clean post-rb token"),
+        Some(Event::TextToken { id: 888, .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, clean_stream.recv())
+            .await
+            .expect("clean finish"),
+        Some(Event::Finished {
+            reason: FinishReason::Stop,
+            ..
+        })
+    ));
+    drop(emit_tx);
+    drop(network);
+    tokio::time::timeout(Duration::from_secs(5), leader.shutdown())
+        .await
+        .expect("leader shutdown")
+        .unwrap();
+}
+
+/// A soft-fault trial rollback (`FailureKind::NonFiniteLogits`) invokes WAL soft-fault recovery,
+/// cleanly terminating streams whose trial tokens already crossed `emitted_cursor` while leaving
+/// streams with no trial-emitted tokens un-terminated to continue cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_restores_clean_ones() {
+    use proto::admin::{Failure, FailureKind};
+    use proto::request::{Event, FinishReason};
+
+    let (leader, mut emitted_stream, mut clean_stream, emit_tx, network) =
+        run_generation_trial_rollback_scenario(Failure::new(
+            FailureKind::NonFiniteLogits,
+            "non-finite logits for request 1".to_owned(),
+        ))
+        .await;
+
+    let recv_t = Duration::from_secs(5);
+    match tokio::time::timeout(recv_t, emitted_stream.recv())
+        .await
+        .expect("emitted WAL termination")
+    {
+        Some(Event::Error { message }) => {
+            assert!(
+                message.contains("emitted past cursor") && message.contains("non-finite logits"),
+                "unexpected WAL termination message: {message}"
+            );
+        }
+        other => panic!("expected clean WAL termination Event::Error, got {other:?}"),
+    }
+
+    // The stream with zero trial-emitted tokens was restored without error termination.
+    assert!(matches!(
+        tokio::time::timeout(recv_t, clean_stream.recv())
+            .await
+            .expect("clean post-rb token"),
+        Some(Event::TextToken { id: 888, .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(recv_t, clean_stream.recv())
+            .await
+            .expect("clean finish"),
+        Some(Event::Finished {
+            reason: FinishReason::Stop,
+            ..
+        })
+    ));
+    drop(emit_tx);
+    drop(network);
+    tokio::time::timeout(Duration::from_secs(5), leader.shutdown())
+        .await
+        .expect("leader shutdown")
+        .unwrap();
+}

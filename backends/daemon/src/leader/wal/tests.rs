@@ -1232,3 +1232,71 @@ async fn an_exec_preserves_recovery_cursor_and_trial_rollback_across_daemon_upgr
     }
     assert_eq!(leader.wal().active_count(), 0);
 }
+
+#[test]
+fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
+    use proto::admin::{Failure, FailureKind};
+    use proto::process::FaultKind;
+
+    // Healthy rollback kinds must not trigger destructive soft-fault stream termination.
+    for kind in [
+        FailureKind::Decision,
+        FailureKind::Deadline,
+        FailureKind::PrepareFailed,
+        FailureKind::SpawnFailed,
+        FailureKind::ClaimFailed,
+        FailureKind::BuildMismatch,
+        FailureKind::StaleModules,
+    ] {
+        let failure = Failure::new(kind, "healthy rollback".to_owned());
+        assert!(
+            !requires_soft_fault_recovery(Some(&failure)),
+            "expected healthy rollback for {kind:?}"
+        );
+    }
+    assert!(!requires_soft_fault_recovery(None));
+
+    // Soft-fault and engine-failure rollback kinds must trigger WAL soft-fault recovery.
+    for kind in [
+        FailureKind::NonFiniteLogits,
+        FailureKind::Fault(FaultKind::Device),
+        FailureKind::Fault(FaultKind::Weights),
+        FailureKind::Fault(FaultKind::Work),
+        FailureKind::Fault(FaultKind::Scheduler),
+        FailureKind::Stalled,
+        FailureKind::ScheduleRolledBack,
+        FailureKind::ProcessExit,
+        FailureKind::RolledBack,
+    ] {
+        let failure = Failure::new(kind, "fault rollback".to_owned());
+        assert!(
+            requires_soft_fault_recovery(Some(&failure)),
+            "expected soft-fault recovery for {kind:?}"
+        );
+    }
+
+    // Healthy cancellation clears trial bookkeeping without terminating streams that emitted
+    // valid trial tokens, and without promoting uncommitted trial blocks to committed_len.
+    let wal = Wal::new();
+    let req = RequestId(99);
+    wal.open_request(req, (0..70).collect(), Vec::new(), 64, 64);
+    wal.record_scheduled(req, 64);
+    wal.record_token(req, 100, true);
+    assert_eq!(wal.cursor(req).unwrap().committed_len, 64);
+
+    wal.enter_trial(11);
+    assert_eq!(wal.active_trial(), Some(11));
+    wal.record_token(req, 101, true);
+    let during = wal.cursor(req).unwrap();
+    assert!(during.crossed_emitted_cursor());
+    assert!(during.trial_tainted);
+
+    wal.cancel_trial(11);
+    assert_eq!(wal.active_trial(), None);
+    let after = wal.cursor(req).unwrap();
+    assert_eq!(after.committed_len, 64);
+    assert_eq!(after.emitted_cursor, 2);
+    assert_eq!(after.trial_start_emitted, None);
+    assert!(!after.trial_tainted);
+    assert_eq!(after.terminated_reason, None);
+}
