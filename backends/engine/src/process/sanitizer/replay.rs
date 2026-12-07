@@ -943,9 +943,86 @@ pub(crate) fn shrink_row_counts(upper: usize) -> Vec<usize> {
     counts
 }
 
-/// Computes the union of buckets and maximum slot count across all candidate batches and halved
-/// shrink sizes that [`select_fitting_batch`] can emit, so `load_ranks` profiles every bucket
-/// `CalibratedPlan::build` may subsequently run.
+/// Monotonically decreasing power-of-two per-row prefix caps (`< max_len`, `>= max(page, 64)`)
+/// tried before halving batch row count `B` when a real batch exceeds
+/// `sanitizer_config.memory_limit`.
+///
+/// Preserving `B` (for example `B = 4` -> `B/2 = 2` instead of degrading to `B = 2` -> `B/2 = 1`)
+/// keeps matched-sample `B/2` self-calibration faithful on tighter layouts such as `TP2` without
+/// relaxing `memory_limit` or synthesizing tokens.
+pub(crate) fn shrink_prefix_caps(max_len: usize, page: u32) -> Vec<usize> {
+    let min_cap = (page as usize).max(64);
+    if max_len <= min_cap {
+        return Vec::new();
+    }
+    let mut caps = Vec::new();
+    let mut cap = 1_usize << (usize::BITS - 1 - (max_len - 1).leading_zeros());
+    while cap >= min_cap {
+        caps.push(cap);
+        cap >>= 1;
+    }
+    caps
+}
+
+fn row_trimmable_len(row: &ReplayRow) -> usize {
+    match row.kind {
+        ReplayKind::Decode => row.prefix_tokens.len(),
+        ReplayKind::Prefill => captured_len(row),
+    }
+}
+
+/// Extracts a contiguous position-0 real token window from `row` whose trimmable length is at most
+/// `cap`, preserving `kind`, exact `step_tokens.len()`, and up to `followup_tokens.len()` real
+/// follow-up tokens without synthesizing tokens or introducing a token discontinuity.
+pub(crate) fn trim_row_to_cap(row: &ReplayRow, cap: usize) -> ReplayRow {
+    if row_trimmable_len(row) <= cap {
+        return row.clone();
+    }
+    let stream_len = row.prefix_tokens.len() + row.step_tokens.len() + row.followup_tokens.len();
+    let mut stream = Vec::with_capacity(stream_len);
+    stream.extend_from_slice(&row.prefix_tokens);
+    stream.extend_from_slice(&row.step_tokens);
+    stream.extend_from_slice(&row.followup_tokens);
+
+    let (prefix_tokens, step_tokens, followup_tokens) = match row.kind {
+        ReplayKind::Decode => {
+            let step_len = row.step_tokens.len().min(stream.len().saturating_sub(cap));
+            let step_end = cap + step_len;
+            let followup_end = (step_end + row.followup_tokens.len()).min(stream.len());
+            (
+                stream[..cap].to_vec(),
+                stream[cap..step_end].to_vec(),
+                stream[step_end..followup_end].to_vec(),
+            )
+        }
+        ReplayKind::Prefill => {
+            let step_end = cap.min(stream.len());
+            let followup_end = (step_end + row.followup_tokens.len()).min(stream.len());
+            (
+                Vec::new(),
+                stream[..step_end].to_vec(),
+                stream[step_end..followup_end].to_vec(),
+            )
+        }
+    };
+    ReplayRow {
+        request_id: row.request_id,
+        prefix_tokens,
+        step_tokens,
+        followup_tokens,
+        seed: row.seed,
+        kind: row.kind,
+        has_multimodal: row.has_multimodal,
+    }
+}
+
+fn trim_rows_to_cap(rows: &[ReplayRow], cap: usize) -> Vec<ReplayRow> {
+    rows.iter().map(|row| trim_row_to_cap(row, cap)).collect()
+}
+
+/// Computes the union of buckets and maximum slot count across all candidate batches, halved row
+/// counts, and prefix-trimmed variants that [`select_fitting_batch`] can emit, so `load_ranks`
+/// profiles every bucket `CalibratedPlan::build` may subsequently run.
 pub(crate) fn candidate_buckets(
     batches: &[ReplayBatch],
     shape: &ReplayShape,
@@ -955,6 +1032,17 @@ pub(crate) fn candidate_buckets(
     let max_decode_rows = shape.decode_rows.max(1) as usize;
     let mut buckets = Vec::new();
     let mut max_slots = 1_u32;
+
+    let mut record_plan = |sub: &ReplayBatch| -> Result<()> {
+        let plan = CalibratedPlan::build(sub, shape, page)?;
+        max_slots = max_slots.max(plan.full.slots);
+        for bucket in plan.all_buckets {
+            if !buckets.contains(&bucket) {
+                buckets.push(bucket);
+            }
+        }
+        Ok(())
+    };
 
     for batch in batches {
         let valid_rows: Vec<ReplayRow> = batch
@@ -966,16 +1054,17 @@ pub(crate) fn candidate_buckets(
             .collect();
         let upper = valid_rows.len().min(max_decode_rows);
         for k in shrink_row_counts(upper) {
-            let sub = ReplayBatch {
+            let slice = &valid_rows[..k];
+            record_plan(&ReplayBatch {
                 seq: batch.seq,
-                rows: valid_rows[..k].to_vec(),
-            };
-            let plan = CalibratedPlan::build(&sub, shape, page)?;
-            max_slots = max_slots.max(plan.full.slots);
-            for bucket in plan.all_buckets {
-                if !buckets.contains(&bucket) {
-                    buckets.push(bucket);
-                }
+                rows: slice.to_vec(),
+            })?;
+            let max_len = slice.iter().map(row_trimmable_len).max().unwrap_or(0);
+            for cap in shrink_prefix_caps(max_len, page) {
+                record_plan(&ReplayBatch {
+                    seq: batch.seq,
+                    rows: trim_rows_to_cap(slice, cap),
+                })?;
             }
         }
     }
@@ -990,10 +1079,12 @@ pub(crate) fn candidate_buckets(
 /// is measured), and `avail_bytes` using exact [`poison::build_poison_layout`] and
 /// `non_arena_bytes_for_plan(slots, all_buckets)` byte counts (zero estimation or headroom).
 ///
-/// Prefers batches with `B >= 2` rows (for `B/2 + B/2` self-calibration), picking the largest
-/// fitting `k` from [`shrink_row_counts`] (`upper`, then halving down to `2` and `1`) so every
-/// emitted row count matches a pre-profiled bucket from [`candidate_buckets`]. Returns `None`
-/// when no real row fits; never fabricates synthetic tokens.
+/// Prefers batches with larger row counts (`B >= 2` for `B/2 + B/2` self-calibration), trying
+/// verbatim rows at each `k` from [`shrink_row_counts`] first (preserving exact `batch_digest`
+/// whenever verbatim fits) and then shortening long per-row real prefixes via
+/// [`shrink_prefix_caps`] before halving `k` down to smaller row counts. Every emitted candidate
+/// matches a pre-profiled bucket from [`candidate_buckets`]. Returns `None` when no real row fits;
+/// never fabricates synthetic tokens.
 pub(crate) fn select_fitting_batch<F>(
     batches: &[ReplayBatch],
     layout: &CacheLayout,
@@ -1036,8 +1127,10 @@ where
         (arena_bytes <= arena_budget).then(|| non_arena.saturating_add(arena_bytes))
     };
 
-    let mut best_multi: Option<(ReplayBatch, u64)> = None;
-    let mut fallback_single: Option<(ReplayBatch, u64)> = None;
+    // Track `(batch, trimmed, total_bytes)`: prefer more rows `k`, then verbatim over trimmed
+    // (preserving cross-epoch `batch_digest`), then smaller exact GPU footprint and token count.
+    let mut best_multi: Option<(ReplayBatch, bool, u64)> = None;
+    let mut fallback_single: Option<(ReplayBatch, bool, u64)> = None;
 
     for batch in batches {
         let valid_rows: Vec<ReplayRow> = batch
@@ -1062,42 +1155,66 @@ where
         let upper = valid_rows.len().min(max_decode_rows);
         // Filter the pre-profiled `shrink_row_counts(upper)` schedule by `max_rows_cap` so every
         // narrowed candidate is guaranteed to have pre-profiled buckets from `candidate_buckets`.
-        // At equal row count `k`, prefer the real batch with smaller exact GPU footprint (and
-        // fewer tokens) so cross-layout successors (e.g. TP4 -> TP8 with higher communicator base
-        // memory) retain maximum headroom to replay the exact same `batch_digest` within
-        // `sanitizer_config.memory_limit`.
+        // At each `k`, try verbatim rows first so cross-epoch `batch_digest` matches whenever it
+        // fits; only when verbatim exceeds `avail_bytes` or `max_replay_tokens`, try shorter
+        // contiguous real prefix windows (`shrink_prefix_caps`) to preserve `k` before halving
+        // rows down (avoiding `B = 4 -> B = 2` degradation on tighter layouts like `TP2`).
         for k in shrink_row_counts(upper)
             .into_iter()
             .filter(|&k| max_rows_cap.is_none_or(|cap| k <= cap))
         {
-            if let Some(total_bytes) = fitting_bytes(batch.seq, &valid_rows[..k]) {
-                let candidate = ReplayBatch {
-                    seq: batch.seq,
-                    rows: valid_rows[..k].to_vec(),
-                };
+            let slice = &valid_rows[..k];
+            let max_len = slice.iter().map(row_trimmable_len).max().unwrap_or(0);
+            let mut chosen_for_k: Option<(ReplayBatch, bool, u64)> = None;
+            if let Some(total_bytes) = fitting_bytes(batch.seq, slice) {
+                chosen_for_k = Some((
+                    ReplayBatch {
+                        seq: batch.seq,
+                        rows: slice.to_vec(),
+                    },
+                    false,
+                    total_bytes,
+                ));
+            } else {
+                for cap in shrink_prefix_caps(max_len, page) {
+                    let trimmed = trim_rows_to_cap(slice, cap);
+                    if let Some(total_bytes) = fitting_bytes(batch.seq, &trimmed) {
+                        chosen_for_k = Some((
+                            ReplayBatch {
+                                seq: batch.seq,
+                                rows: trimmed,
+                            },
+                            true,
+                            total_bytes,
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some((candidate, trimmed, total_bytes)) = chosen_for_k {
                 if k >= 2 {
                     let better = match &best_multi {
                         None => true,
-                        Some((best, best_bytes)) => {
+                        Some((best, best_trimmed, best_bytes)) => {
                             k > best.rows.len()
                                 || (k == best.rows.len()
-                                    && (total_bytes, candidate.total_tokens())
-                                        < (*best_bytes, best.total_tokens()))
+                                    && (trimmed, total_bytes, candidate.total_tokens())
+                                        < (*best_trimmed, *best_bytes, best.total_tokens()))
                         }
                     };
                     if better {
-                        best_multi = Some((candidate, total_bytes));
+                        best_multi = Some((candidate, trimmed, total_bytes));
                     }
                 } else {
                     let better = match &fallback_single {
                         None => true,
-                        Some((best, best_bytes)) => {
-                            (total_bytes, candidate.total_tokens())
-                                < (*best_bytes, best.total_tokens())
+                        Some((best, best_trimmed, best_bytes)) => {
+                            (trimmed, total_bytes, candidate.total_tokens())
+                                < (*best_trimmed, *best_bytes, best.total_tokens())
                         }
                     };
                     if better {
-                        fallback_single = Some((candidate, total_bytes));
+                        fallback_single = Some((candidate, trimmed, total_bytes));
                     }
                 }
                 break;
@@ -1105,7 +1222,7 @@ where
         }
     }
 
-    best_multi.or(fallback_single).map(|(batch, _)| batch)
+    best_multi.or(fallback_single).map(|(batch, _, _)| batch)
 }
 
 struct ReplayPlanBuilder<'a> {

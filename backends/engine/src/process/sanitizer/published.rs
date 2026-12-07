@@ -295,6 +295,10 @@ impl Publisher {
         }
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.storage.epoch
+    }
+
     fn client(&mut self) -> Result<Arc<StorageClient>> {
         if let Some(client) = &self.client {
             return Ok(Arc::clone(client));

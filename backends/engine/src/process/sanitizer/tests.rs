@@ -29,10 +29,13 @@ use super::progress::Progress;
 use super::published::Identity;
 use super::replay::{
     CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind, ReplayPlan,
-    ReplayRing, ReplayRow, ReplayShape, ReplaySource, StepOutputs, candidate_buckets,
-    select_fitting_batch, shrink_row_counts,
+    ReplayRing, ReplayRow, ReplayShape, ReplaySource, StepOutputs, batch_digest, candidate_buckets,
+    select_fitting_batch, shrink_prefix_caps, shrink_row_counts, trim_row_to_cap,
 };
-use super::worker::{ReplaySide, run_calibrated_verification, run_lazy_calibrated_verification};
+use super::worker::{
+    ReplaySide, merge_calibration_baselines, resolve_publish_calibration,
+    run_calibrated_verification, run_lazy_calibrated_verification,
+};
 use super::*;
 
 fn test_shape(decode_rows: u32) -> ReplayShape {
@@ -1599,4 +1602,292 @@ fn pre_resolved_toolchain_roundtrip_rebuilds_exact_identities() {
     );
     decoded.rebuild_identities();
     assert_eq!(decoded.identities(), original.identities());
+}
+
+#[test]
+fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
+    let layout = test_cache_layout(64, 64);
+    let shape = ReplayShape {
+        max_model_len: 2048,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("decode"),
+        decode_rows: 8,
+        drafts: 3,
+        max_prefill_chunk: 512,
+        vocabulary: 32,
+    };
+
+    let make_long_decode_row = |req_id: u64, prefix_len: usize| -> ReplayRow {
+        let prefix: Vec<u32> = (0..prefix_len)
+            .map(|pos| ((pos as u32 + req_id as u32) % 30) + 1)
+            .collect();
+        let step: Vec<u32> = (prefix_len..prefix_len + 4)
+            .map(|pos| ((pos as u32 + req_id as u32) % 30) + 1)
+            .collect();
+        let followup: Vec<u32> = (prefix_len + 4..prefix_len + 8)
+            .map(|pos| ((pos as u32 + req_id as u32) % 30) + 1)
+            .collect();
+        sample_row(req_id, &prefix, &step, &followup, ReplayKind::Decode)
+    };
+
+    // Regression for live TP4 -> TP2 under 2 GiB: a 4-row x 507-token batch whose verbatim KV
+    // pages exceed the budget, while 4 rows x 256 tokens fit strictly within budget.
+    let long_batch = ReplayBatch {
+        seq: 66310,
+        rows: (1..=4).map(|id| make_long_decode_row(id, 507)).collect(),
+    };
+    assert_eq!(shrink_prefix_caps(507, 64), vec![256, 128, 64]);
+    assert!(shrink_prefix_caps(64, 64).is_empty());
+
+    let unit = crate::memory::pool::layout::MAX_ALIGN;
+    let plan_4x507 = CalibratedPlan::build(&long_batch, &shape, 64).unwrap();
+    let trimmed_4x256 = ReplayBatch {
+        seq: long_batch.seq,
+        rows: long_batch
+            .rows
+            .iter()
+            .map(|row| trim_row_to_cap(row, 256))
+            .collect(),
+    };
+    let plan_4x256 = CalibratedPlan::build(&trimmed_4x256, &shape, 64).unwrap();
+    let bytes_4x507 = build_poison_layout(&layout, &plan_4x507.full.pages, Some(0))
+        .total_bytes
+        .div_ceil(unit)
+        * unit;
+    let bytes_4x256 = build_poison_layout(&layout, &plan_4x256.full.pages, Some(0))
+        .total_bytes
+        .div_ceil(unit)
+        * unit;
+    assert!(
+        bytes_4x507 > bytes_4x256,
+        "4x507 ({bytes_4x507}) must strictly exceed 4x256 ({bytes_4x256})"
+    );
+
+    // 1. When 4x507 fits verbatim, verbatim batch is returned untouched (exact `batch_digest`).
+    let verbatim = select_fitting_batch(
+        std::slice::from_ref(&long_batch),
+        &layout,
+        &shape,
+        8192,
+        None,
+        bytes_4x507,
+        |_, _| 0,
+    )
+    .expect("verbatim 4x507 must fit");
+    assert_eq!(batch_digest(&verbatim), batch_digest(&long_batch));
+
+    // 2. Under tighter budget (`bytes_4x256 < bytes_4x507`), `select_fitting_batch` preserves all
+    //    4 rows (`B = 4 -> B/2 = 2`) by trimming contiguous position-0 real tokens instead of
+    //    degrading `B` to 2.
+    let preserved_b4 = select_fitting_batch(
+        std::slice::from_ref(&long_batch),
+        &layout,
+        &shape,
+        8192,
+        None,
+        bytes_4x256,
+        |_, _| 0,
+    )
+    .expect("prefix-trimmed 4-row batch must fit");
+    assert_eq!(preserved_b4.rows.len(), 4);
+    for (orig, trimmed) in long_batch.rows.iter().zip(&preserved_b4.rows) {
+        assert_eq!(trimmed.prefix_tokens.len(), 256);
+        assert_eq!(trimmed.step_tokens.len(), orig.step_tokens.len());
+        assert_eq!(trimmed.followup_tokens.len(), orig.followup_tokens.len());
+        // Verify contiguous position-0 real token stream (zero discontinuity / synthetic tokens).
+        let orig_stream: Vec<u32> = orig
+            .prefix_tokens
+            .iter()
+            .chain(&orig.step_tokens)
+            .chain(&orig.followup_tokens)
+            .copied()
+            .collect();
+        let trimmed_stream: Vec<u32> = trimmed
+            .prefix_tokens
+            .iter()
+            .chain(&trimmed.step_tokens)
+            .chain(&trimmed.followup_tokens)
+            .copied()
+            .collect();
+        assert_eq!(
+            trimmed_stream.as_slice(),
+            &orig_stream[..trimmed_stream.len()]
+        );
+    }
+
+    // Every bucket required by the trimmed 4-row plan must be covered by `candidate_buckets`.
+    let (profiled, max_slots) =
+        candidate_buckets(std::slice::from_ref(&long_batch), &shape, 64).unwrap();
+    let trimmed_plan = CalibratedPlan::build(&preserved_b4, &shape, 64).unwrap();
+    assert!(trimmed_plan.full.slots <= max_slots);
+    for bucket in &trimmed_plan.all_buckets {
+        assert!(
+            profiled.contains(bucket),
+            "candidate_buckets missed trimmed bucket {bucket:?}"
+        );
+    }
+
+    // 3. When slot-scaled fixed overhead prevents even 4x64, falls back cleanly to 2 rows.
+    let fallback_b2 = select_fitting_batch(
+        std::slice::from_ref(&long_batch),
+        &layout,
+        &shape,
+        8192,
+        None,
+        bytes_4x507,
+        |slots, _| if slots > 3 { bytes_4x507 + 1 } else { 0 },
+    )
+    .expect("must fall back to 2 rows when 5 slots exceed fixed budget");
+    assert_eq!(fallback_b2.rows.len(), 2);
+
+    // 4. Multi-batch tie at equal `k = 4`: verbatim batch beats a trimmed batch.
+    let short_verbatim = ReplayBatch {
+        seq: 66311,
+        rows: (1..=4).map(|id| make_long_decode_row(id, 200)).collect(),
+    };
+    let prefer_verbatim = select_fitting_batch(
+        &[long_batch, short_verbatim.clone()],
+        &layout,
+        &shape,
+        8192,
+        None,
+        bytes_4x256,
+        |_, _| 0,
+    )
+    .expect("verbatim 4-row batch must fit");
+    assert_eq!(prefer_verbatim.seq, short_verbatim.seq);
+    assert_eq!(
+        batch_digest(&prefer_verbatim),
+        batch_digest(&short_verbatim)
+    );
+
+    // 5. Prefill rows also trim contiguously from position 0 while keeping follow-up tokens.
+    let prefill_row = sample_row(
+        99,
+        &(1..=100).map(|t| (t % 30) + 1).collect::<Vec<_>>(),
+        &(101..=300).map(|t| (t % 30) + 1).collect::<Vec<_>>(),
+        &[7, 8, 9, 10],
+        ReplayKind::Prefill,
+    );
+    let trimmed_prefill = trim_row_to_cap(&prefill_row, 128);
+    assert!(trimmed_prefill.prefix_tokens.is_empty());
+    assert_eq!(trimmed_prefill.step_tokens.len(), 128);
+    assert_eq!(trimmed_prefill.followup_tokens.len(), 4);
+    assert_eq!(
+        &trimmed_prefill.step_tokens[..100],
+        prefill_row.prefix_tokens.as_slice()
+    );
+    assert_eq!(
+        &trimmed_prefill.step_tokens[100..],
+        &prefill_row.step_tokens[..28]
+    );
+    assert_eq!(
+        &trimmed_prefill.followup_tokens[..],
+        &prefill_row.step_tokens[28..32]
+    );
+}
+
+#[test]
+fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_reference() {
+    use super::numeric_gate::CalibrationBaseline;
+
+    let shape = test_shape(4);
+    let batch = sample_multi_row_batch(81, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.05;
+    let golden_full = super::worker::run_replay_steps(&mut golden, &plan.full, None).unwrap();
+
+    // 1. Regression for Defect H-1 (`Uncompared` rebuild / `PublishReference` / Gen 0 `exact_zero`
+    //    with no prior calibrated publication): must run `B/2` self-calibration before publishing
+    //    so `HSB1` never records `rows == 0` (`eps_nat_max = 0.0, eps_nat_mean = 0.0`).
+    let (calibrated, ran) = resolve_publish_calibration(
+        &mut golden,
+        golden_full.as_ref(),
+        &plan,
+        CalibrationBaseline::default(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        ran,
+        "uncalibrated publish must execute B/2 self-calibration"
+    );
+    assert!(calibrated.rows > 0);
+    assert!(calibrated.eps_nat_max > 0.0 && calibrated.eps_nat_max.is_finite());
+    assert!(calibrated.eps_nat_mean > 0.0 && calibrated.eps_nat_mean.is_finite());
+
+    // 2. When an in-session baseline or matching published epoch baseline already has `rows > 0`,
+    //    reuse it without running redundant `B/2` passes.
+    let (reused_in_session, ran_in_session) =
+        resolve_publish_calibration(&mut golden, golden_full.as_ref(), &plan, calibrated, None)
+            .unwrap();
+    assert!(!ran_in_session);
+    assert_eq!(reused_in_session, calibrated);
+
+    let (reused_published, ran_published) = resolve_publish_calibration(
+        &mut golden,
+        golden_full.as_ref(),
+        &plan,
+        CalibrationBaseline::default(),
+        Some(calibrated),
+    )
+    .unwrap();
+    assert!(!ran_published);
+    assert_eq!(reused_published, calibrated);
+
+    // 3. Merging predecessor and target calibrations preserves the conservative `max` baseline
+    //    across layouts without relaxing `tolerance = 2.0`, and real corruption stays refused.
+    let pred = CalibrationBaseline {
+        eps_nat_max: 0.026,
+        eps_nat_mean: 0.0024,
+        rows: 272,
+        non_finite_rows: 0,
+    };
+    let target = CalibrationBaseline {
+        eps_nat_max: 0.017,
+        eps_nat_mean: 0.0012,
+        rows: 136,
+        non_finite_rows: 0,
+    };
+    let merged = merge_calibration_baselines([pred, target]);
+    assert_eq!(merged.eps_nat_max, 0.026);
+    assert_eq!(merged.eps_nat_mean, 0.0024);
+    assert_eq!(merged.rows, 272);
+
+    let make_metrics = |d_max: f64, d_mean: f64, cal: CalibrationBaseline| -> GateMetrics {
+        GateMetrics {
+            d_max,
+            d_mean,
+            eps_nat_max: cal.eps_nat_max,
+            eps_nat_mean: cal.eps_nat_mean,
+            max_bound: (DEFAULT_TOLERANCE * cal.eps_nat_max.max(EPS_MIN_NATS))
+                .min(CATASTROPHIC_JS_CAP),
+            mean_bound: (DEFAULT_TOLERANCE * cal.eps_nat_mean.max(EPS_MIN_NATS))
+                .min(CATASTROPHIC_JS_CAP),
+            l_inf: 0.0,
+            l1_mean: 0.0,
+            rows: cal.rows,
+            flips: 0,
+            draft_mismatches: 0,
+            diverged_rows: 0,
+            non_finite_rows: 0,
+            poison_tampered_bytes: 0,
+            poison_tampering: None,
+            worst_step: None,
+        }
+    };
+
+    let ok_cross_layout = make_metrics(0.019, 0.0030, merged);
+    assert_eq!(
+        evaluate_gate(&ok_cross_layout, DEFAULT_TOLERANCE),
+        Verdict::Admitted
+    );
+
+    let broken_candidate = make_metrics(0.080, 0.0100, merged);
+    assert!(matches!(
+        evaluate_gate(&broken_candidate, DEFAULT_TOLERANCE),
+        Verdict::Refused(_)
+    ));
 }
