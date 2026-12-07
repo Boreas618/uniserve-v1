@@ -117,7 +117,7 @@ impl Service {
                 let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
                 let timeout = Duration::from_millis(timeout_ms).min(CALL_DEADLINE);
                 let container = probe::probe_container(slice, &refs, timeout)?;
-                Ok((Response::ContainerFormat(container), Vec::new()))
+                Ok((Response::Container(container), Vec::new()))
             }
             Request::DecodedTrack { bytes } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
