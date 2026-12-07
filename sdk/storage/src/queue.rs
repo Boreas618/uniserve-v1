@@ -644,7 +644,11 @@ impl QueuePair {
     /// The first byte of `ring`'s bytes.
     fn data(&self, ring: usize) -> *mut u8 {
         // SAFETY: both rings lie inside the mapping.
-        unsafe { self.mapping.as_ptr().add(self.rings + ring * self.ring_bytes) }
+        unsafe {
+            self.mapping
+                .as_ptr()
+                .add(self.rings + ring * self.ring_bytes)
+        }
     }
 
     fn push(&mut self, record: &[u8]) -> Result<bool> {

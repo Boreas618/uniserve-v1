@@ -88,7 +88,10 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
         if serving {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "node did not enter serving");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node did not enter serving"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 

@@ -208,10 +208,7 @@ pub fn validate_workspace_path(workspace: &Path, relative: &str) -> Result<PathB
                 if metadata.file_type().is_symlink() {
                     return Err(Error::WorkspacePath {
                         path: relative.to_owned(),
-                        reason: format!(
-                            "component `{}` is a symbolic link",
-                            cursor.display()
-                        ),
+                        reason: format!("component `{}` is a symbolic link", cursor.display()),
                     });
                 }
             }

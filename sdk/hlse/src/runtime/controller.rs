@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::boundary::{Event, Trial, TrialPhase};
 use crate::base;
+pub use crate::boundary::{Event, Trial, TrialPhase};
 use crate::interface;
 use crate::options::Options;
 use crate::time::Duration;

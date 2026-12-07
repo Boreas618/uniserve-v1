@@ -38,8 +38,14 @@ pub trait Checkpoint: Send {
     /// The tensor `name`, whole or the part `split` of axis `axis`, read in element type
     /// `dtype` (a floating tensor stored in another floating type converted, any other read as
     /// stored) and laid out as `layout` states.
-    fn tensor(&self, name: &str, axis: u32, split: Split, dtype: u32, layout: Layout)
-    -> Result<u32> {
+    fn tensor(
+        &self,
+        name: &str,
+        axis: u32,
+        split: Split,
+        dtype: u32,
+        layout: Layout,
+    ) -> Result<u32> {
         let _ = (name, axis, split, dtype, layout);
         Err(Error::new("this checkpoint serves no tensors"))
     }

@@ -188,8 +188,8 @@ mod sorted;
 
 pub use handoff::HandoffSnapshot;
 // Globs: the specification items are erased outside Verus.
-pub use safety::*;
 use ranges::*;
+pub use safety::*;
 use sorted::*;
 
 verus! {
@@ -1402,18 +1402,18 @@ impl Machine for Connections {
 impl fmt::Debug for Connections {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connections")
-.field("listeners", &self.listeners)
-.field("connections", &self.connections)
-.field("closed_ranges", &self.closed_ranges)
-.field("execing", &self.execing)
-.field("exec_count", &self.exec_count)
-.field("engine_alive", &self.engine_alive)
-.field("engine_gen", &self.engine_gen)
-.field("loss_count", &self.loss_count)
-.field("accept_flight", &self.accept_flight)
-.field("outputs", &self.outputs)
-.field("refused", &self.refused)
-.finish()
+            .field("listeners", &self.listeners)
+            .field("connections", &self.connections)
+            .field("closed_ranges", &self.closed_ranges)
+            .field("execing", &self.execing)
+            .field("exec_count", &self.exec_count)
+            .field("engine_alive", &self.engine_alive)
+            .field("engine_gen", &self.engine_gen)
+            .field("loss_count", &self.loss_count)
+            .field("accept_flight", &self.accept_flight)
+            .field("outputs", &self.outputs)
+            .field("refused", &self.refused)
+            .finish()
     }
 }
 
@@ -1495,7 +1495,10 @@ impl fmt::Display for ConnectionFault {
             Self::NotExecing => f.write_str("daemon exec is not in progress"),
             Self::IntakeStopped => f.write_str("the listeners' intake is stopped for an exec"),
             Self::NotTaken(listener) => {
-                write!(f, "a connection of listener {listener} was accepted under no take")
+                write!(
+                    f,
+                    "a connection of listener {listener} was accepted under no take"
+                )
             }
             Self::NoTake => f.write_str("a take was settled with none outstanding"),
             Self::TooManyTakes => f.write_str("too many takes are outstanding"),

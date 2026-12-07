@@ -929,7 +929,10 @@ mod tests {
         assert_eq!(fit, Some(bucket("prefill", 512, 4)));
 
         // More requests than any bucket of the function holds fit none.
-        assert_eq!(Bucket::fit(&buckets, &Forward::new("prefill", 600), 5), None);
+        assert_eq!(
+            Bucket::fit(&buckets, &Forward::new("prefill", 600), 5),
+            None
+        );
         assert_eq!(Bucket::fit(&buckets, &Forward::new("decode", 33), 33), None);
     }
 

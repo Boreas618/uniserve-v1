@@ -40,5 +40,8 @@ fn a_named_directory_without_built_in_packages_is_refused() {
     assert!(!refused.status.success());
     let message = String::from_utf8_lossy(&refused.stderr);
     assert!(message.contains("HLSE_SYSROOT"), "{message}");
-    assert!(message.contains("packages/builtins/Cargo.toml"), "{message}");
+    assert!(
+        message.contains("packages/builtins/Cargo.toml"),
+        "{message}"
+    );
 }

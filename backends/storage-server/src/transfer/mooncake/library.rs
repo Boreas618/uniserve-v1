@@ -27,10 +27,15 @@ pub(crate) fn api() -> Result<&'static Api> {
     // SAFETY: opening a library runs its initializers; the Transfer Engine's set up its
     // logging and flags and have no other effect on this process.
     unsafe {
-        LOADED.get_or_init(LIBRARY, super::RELEASE, "createTransferEngine", |validated| {
-            Api::resolve(validated.library())
-                .map_err(|missing| format!("it lacks the entry point {missing}"))
-        })
+        LOADED.get_or_init(
+            LIBRARY,
+            super::RELEASE,
+            "createTransferEngine",
+            |validated| {
+                Api::resolve(validated.library())
+                    .map_err(|missing| format!("it lacks the entry point {missing}"))
+            },
+        )
     }
     .map_err(|reason| Error::TransferEngineLibrary {
         library: LIBRARY,

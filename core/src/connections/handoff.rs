@@ -293,6 +293,7 @@ impl Connections {
 } // verus!
 
 /// Durable daemon state serialized across in-place `exec` handovers (C3).
+#[rustfmt::skip]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]

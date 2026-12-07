@@ -396,7 +396,10 @@ fn sparse_moe(
         config.hidden_size,
         &[
             (weights.at("gate"), std::slice::from_ref(&gate_run)),
-            (weights.at("shared_expert_gate"), shared_gate_runs.as_slice()),
+            (
+                weights.at("shared_expert_gate"),
+                shared_gate_runs.as_slice(),
+            ),
             (shared_weights.at("gate_proj"), shared_runs),
             (shared_weights.at("up_proj"), shared_runs),
         ],

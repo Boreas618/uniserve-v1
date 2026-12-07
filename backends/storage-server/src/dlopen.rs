@@ -65,9 +65,10 @@ pub(crate) unsafe fn open_validated(
     validate_soname(soname)?;
 
     // SAFETY: the caller guarantees the shared library's constructors are safe to run.
-    let library = unsafe { Library::open(Some(soname), RTLD_NOW | RTLD_LOCAL) }.map_err(|error| {
-        format!("it is not installed where the loader finds it (release {release}): {error}")
-    })?;
+    let library =
+        unsafe { Library::open(Some(soname), RTLD_NOW | RTLD_LOCAL) }.map_err(|error| {
+            format!("it is not installed where the loader finds it (release {release}): {error}")
+        })?;
     let address = entry_point(&library, anchor)?;
     let path = verify_loaded_dso(address, soname)?;
 
@@ -288,20 +289,25 @@ pub(crate) fn load_mooncake_store() -> Result<(), String> {
     // SAFETY: `libmooncake_store.so` is Mooncake's C shared library; its constructors set up
     // Mooncake's logging and flags and have no unsound side effects.
     unsafe {
-        MOONCAKE_STORE.get_or_init(soname, MOONCAKE_RELEASE, MOONCAKE_STORE_SYMBOLS[0], |validated| {
-            for name in MOONCAKE_STORE_SYMBOLS {
-                entry_point(validated.library(), name)?;
-            }
-            let target: &std::ffi::OsStr = validated
-                .path()
-                .map_or_else(|| soname.as_ref(), Path::as_os_str);
-            mooncake_store::load_library(target).map_err(|error| {
+        MOONCAKE_STORE.get_or_init(
+            soname,
+            MOONCAKE_RELEASE,
+            MOONCAKE_STORE_SYMBOLS[0],
+            |validated| {
+                for name in MOONCAKE_STORE_SYMBOLS {
+                    entry_point(validated.library(), name)?;
+                }
+                let target: &std::ffi::OsStr = validated
+                    .path()
+                    .map_or_else(|| soname.as_ref(), Path::as_os_str);
+                mooncake_store::load_library(target).map_err(|error| {
                 format!(
                     "binding Mooncake Store ({soname}, release {MOONCAKE_RELEASE}) failed after \
                      validation: {error}"
                 )
             })
-        })
+            },
+        )
     }
     .map(|&()| ())
 }

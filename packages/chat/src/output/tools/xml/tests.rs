@@ -3,9 +3,9 @@
 use serde_json::{Value, json};
 
 use super::XmlToolParser;
+use crate::conversation::{Function, Tool};
 use crate::output::Error;
 use crate::output::tools::{ToolParser, ToolParserItem, ToolParserOutput};
-use crate::conversation::{Function, Tool};
 use crate::testing::tool_parsing::{chunks_of, parse_chunks, parse_whole};
 
 /// A function tool named `name` whose parameters are `parameters`.

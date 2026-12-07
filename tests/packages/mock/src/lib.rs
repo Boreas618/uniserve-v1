@@ -9,7 +9,6 @@
 //! Each dummy is an ordinary registration at a key the base already resolves, so deployments can
 //! register all four via [`register`] or mix real and mock registrations key by key.
 
-use layers::ops::{Sample, SampleArgs};
 use hlse::checkpoint::{Load, LoadArgs};
 use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
 use hlse::kernel::Kernel;
@@ -17,6 +16,7 @@ use hlse::progress::{Accept, AcceptArgs};
 use hlse::tensor::{DType, Tensor};
 use hlse::tier::{Key, Tier};
 use hlse::{Error, Result, register};
+use layers::ops::{Sample, SampleArgs};
 
 const FILL_SOURCE: Source = Source::Triton {
     files: &[hlse::kernel_file!("fill.py", "fill.py")],

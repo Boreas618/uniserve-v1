@@ -931,12 +931,12 @@ impl Drafter {
                 Some(kept),
             )?)?,
             (true, None) if all_greedy => self.markov.chain(&base, &anchors, width)?,
-            (true, None) => by_row(self.markov.draw(
-                &base,
-                &anchors,
-                (&temperatures, &uniforms),
-                reduce,
-            )?)?,
+            (true, None) => {
+                by_row(
+                    self.markov
+                        .draw(&base, &anchors, (&temperatures, &uniforms), reduce)?,
+                )?
+            }
             (false, _) => self.markov.chain(&base, &anchors, width)?,
         };
         drop((base, anchors, temperatures, uniforms));

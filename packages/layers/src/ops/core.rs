@@ -485,9 +485,7 @@ impl Op for AllReduceAddRmsNorm {
         ]
     }
 
-    fn from_arguments<'a>(
-        arguments: Vec<Arg<'a>>,
-    ) -> hlse::Result<AllReduceAddRmsNormArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<AllReduceAddRmsNormArgs<'a>> {
         let [axis, x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AllReduceAddRmsNormArgs {
             axis: axis.integer()?,
@@ -606,9 +604,7 @@ impl Op for AllGatherRmsNorm {
         ]
     }
 
-    fn from_arguments<'a>(
-        arguments: Vec<Arg<'a>>,
-    ) -> hlse::Result<AllGatherRmsNormArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<AllGatherRmsNormArgs<'a>> {
         let [axis, x, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AllGatherRmsNormArgs {
             axis: axis.integer()?,

@@ -65,8 +65,9 @@ pub fn extract_sql(req: &http::Request) -> Result<String, http::Response> {
                 .header("content-type")
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            let raw = std::str::from_utf8(req.body())
-                .map_err(|e| error_response(400, "invalid_utf8", format!("body is not UTF-8: {e}")))?;
+            let raw = std::str::from_utf8(req.body()).map_err(|e| {
+                error_response(400, "invalid_utf8", format!("body is not UTF-8: {e}"))
+            })?;
             if ct.starts_with("application/x-www-form-urlencoded") {
                 return extract_query_param(raw, "q")
                     .filter(|q| !q.trim().is_empty())
@@ -311,7 +312,12 @@ impl TableDemand {
     }
 
     fn visit_select(&mut self, select: &SelectStmt) {
-        match select.from.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        match select
+            .from
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("stats") => self.stats = true,
             Some("events") => {
                 self.events = true;
@@ -349,9 +355,9 @@ impl TableDemand {
                 self.visit_expr(map);
                 self.visit_expr(key);
             }
-            Expr::Unary { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. } => self.visit_expr(expr),
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+                self.visit_expr(expr)
+            }
             Expr::Binary { left, right, .. } => {
                 self.visit_expr(left);
                 self.visit_expr(right);
@@ -367,7 +373,12 @@ impl TableDemand {
                     self.visit_expr(arg);
                 }
             }
-            Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String(_) | Expr::Ident(_) => {}
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::String(_)
+            | Expr::Ident(_) => {}
         }
     }
 }
@@ -576,7 +587,10 @@ mod tests {
 
         let get = http::Request::new("GET", "/admin/query?q=SELECT%201+%2B+1", vec![], vec![]);
         assert_eq!(extract_sql(&get).unwrap(), "SELECT 1 + 1");
-        let form = post("application/x-www-form-urlencoded", "q=SELECT+name+FROM+stats");
+        let form = post(
+            "application/x-www-form-urlencoded",
+            "q=SELECT+name+FROM+stats",
+        );
         assert_eq!(extract_sql(&form).unwrap(), "SELECT name FROM stats");
         let json = post("application/json", r#"{"q": "SELECT 1"}"#);
         assert_eq!(extract_sql(&json).unwrap(), "SELECT 1");
@@ -658,7 +672,10 @@ mod tests {
         };
         let head = std::str::from_utf8(head).unwrap();
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-        assert!(head.contains("content-type: text/event-stream\r\n"), "{head}");
+        assert!(
+            head.contains("content-type: text/event-stream\r\n"),
+            "{head}"
+        );
         assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
         assert!(!head.contains("content-length"), "{head}");
         assert_eq!(*after, 7);
@@ -667,7 +684,10 @@ mod tests {
 
         let first = notify(
             &request,
-            &batch(vec![event(8, "request", "stop"), event(9, "request", "length")]),
+            &batch(vec![
+                event(8, "request", "stop"),
+                event(9, "request", "length"),
+            ]),
         );
         assert!(!first.finished);
         assert_eq!(
@@ -682,7 +702,10 @@ mod tests {
         assert!(!second.finished);
         assert_eq!(
             chunk_text(&second.bytes),
-            ("id: 12\ndata: [{\"reason\":\"abort\"}]\n\n".to_owned(), false)
+            (
+                "id: 12\ndata: [{\"reason\":\"abort\"}]\n\n".to_owned(),
+                false
+            )
         );
     }
 
@@ -1166,6 +1189,9 @@ mod tests {
             &snap,
         )
         .unwrap();
-        assert_eq!(nested, vec![json!({"value": 1992.0}), json!({"value": 1994.0})]);
+        assert_eq!(
+            nested,
+            vec![json!({"value": 1992.0}), json!({"value": 1994.0})]
+        );
     }
 }

@@ -22,7 +22,13 @@ fn parser(
     tools: Option<Vec<crate::conversation::Tool>>,
     in_reasoning: bool,
 ) -> Parser {
-    Parser::new(Options { reasoning, tools }, Some(THINK), Some(format), in_reasoning).unwrap()
+    Parser::new(
+        Options { reasoning, tools },
+        Some(THINK),
+        Some(format),
+        in_reasoning,
+    )
+    .unwrap()
 }
 
 /// Runs `parser` over `deltas`, then finishes it.

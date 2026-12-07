@@ -222,9 +222,10 @@ mod tests {
         assert_eq!(polls, 4);
 
         let now = Instant::now();
-        let err =
-            poll_until(now, now + Duration::from_secs(1), None, || Err("transport failed"))
-                .unwrap_err();
+        let err = poll_until(now, now + Duration::from_secs(1), None, || {
+            Err("transport failed")
+        })
+        .unwrap_err();
         assert_eq!(err, PollError::Inner("transport failed"));
     }
 

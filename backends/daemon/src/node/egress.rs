@@ -139,7 +139,12 @@ async fn carry(
             let accepted = inbound.accept(connections, engine, accept.listener, token);
             command::Kind::Accepted(Accepted {
                 id: accept.id,
-                connection: accepted.as_ref().ok().copied().flatten().unwrap_or_default(),
+                connection: accepted
+                    .as_ref()
+                    .ok()
+                    .copied()
+                    .flatten()
+                    .unwrap_or_default(),
                 error: accepted.err().unwrap_or_default(),
             })
         }

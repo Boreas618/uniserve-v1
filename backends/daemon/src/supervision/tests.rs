@@ -1,6 +1,6 @@
 use proto::process::{
-    Downstream, Engine, NodesQuery, Request, Reserve, Stop, Upstream, downstream, reply,
-    request, upstream,
+    Downstream, Engine, NodesQuery, Request, Reserve, Stop, Upstream, downstream, reply, request,
+    upstream,
 };
 
 use super::*;
@@ -1269,10 +1269,7 @@ fn member_exec_partial_failure_rolls_back_upgraded_member() {
     assert_eq!(outcome.succeeded, vec!["m1".to_owned()]);
     assert_eq!(
         outcome.errors,
-        vec![(
-            "m2".to_owned(),
-            "opening /missing/hlse: ENOENT".to_owned()
-        )]
+        vec![("m2".to_owned(), "opening /missing/hlse: ENOENT".to_owned())]
     );
 
     let rb = leader

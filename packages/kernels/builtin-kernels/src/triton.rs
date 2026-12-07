@@ -462,10 +462,7 @@ pub(crate) fn launch_gemm(
     let constants: [Constant; 6] = [
         ("HLSE_INPUT_TYPE", Value::Text(in_ty)),
         ("HLSE_WEIGHT_TYPE", Value::Text(w_ty)),
-        (
-            "HLSE_ACCUMULATE_TYPE",
-            Value::Text("CUBLAS_COMPUTE_32F"),
-        ),
+        ("HLSE_ACCUMULATE_TYPE", Value::Text("CUBLAS_COMPUTE_32F")),
         ("HLSE_OUTPUT_TYPE", Value::Text(out_ty)),
         ("HLSE_KXN", Value::Bool(kxn)),
         ("HLSE_BIAS", Value::Bool(bias.is_some())),
@@ -573,8 +570,15 @@ pub(crate) fn launch_act_linear_relu2(
     }
     let mut activated = Tensor::temporary(&[m, k], DType::Bf16);
     let mut workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);
-    let (program, mut args) =
-        act_linear_relu2_call(input, weight, out, &mut activated, &mut workspace, kxn, alpha)?;
+    let (program, mut args) = act_linear_relu2_call(
+        input,
+        weight,
+        out,
+        &mut activated,
+        &mut workspace,
+        kxn,
+        alpha,
+    )?;
     compute::launch(&program, Grid::linear(1), &mut args)
 }
 

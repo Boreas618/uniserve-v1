@@ -46,8 +46,7 @@ impl Routing {
     /// The base's refusal of the declaration, or an order that is no permutation of the block's
     /// experts.
     pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<Held> {
-        let order =
-            hlse::base::routed(&self.block, self.experts, self.top, width, self.hidden)?;
+        let order = hlse::base::routed(&self.block, self.experts, self.top, width, self.hidden)?;
         let window = mesh.experts.range(self.experts);
         if order.is_empty() {
             return Ok(Held {
@@ -129,12 +128,7 @@ pub struct Moe {
 impl Moe {
     /// The block over the stacks of the experts `held` names, in the representation their
     /// checkpoint stores them in ([`Stacks`]), at the rank `mesh` places.
-    pub fn new(
-        stacks: Stacks,
-        routing: Routing,
-        held: &Held,
-        mesh: &DeviceMesh,
-    ) -> Result<Self> {
+    pub fn new(stacks: Stacks, routing: Routing, held: &Held, mesh: &DeviceMesh) -> Result<Self> {
         let slots = Tensor::host(&held.slots, &[held.slots.len()])?.to_device(stacks.tensor())?;
         let identity_slots = held.first == 0
             && held.experts.len() == routing.experts
@@ -644,13 +638,9 @@ impl SparseMoe {
                 local_intermediate,
                 down,
                 ..
-            } => self.forward_fused_with_shared(
-                x,
-                combined,
-                *gate_stride,
-                *local_intermediate,
-                down,
-            ),
+            } => {
+                self.forward_fused_with_shared(x, combined, *gate_stride, *local_intermediate, down)
+            }
             _ => self.forward(x),
         }
     }

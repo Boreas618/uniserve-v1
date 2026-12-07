@@ -11,12 +11,12 @@
 //! The expected-output checks inside each iteration are `debug_assert`s: they run only in builds
 //! with debug assertions and are compiled out of the release-profile build `cargo bench` times.
 
+use chat::ToolCallFormat;
+use chat::output::tools::{JsonToolParser, ToolParser, ToolParserOutput};
 use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
 use itertools::Itertools as _;
-use chat::ToolCallFormat;
-use chat::output::tools::{JsonToolParser, ToolParser, ToolParserOutput};
 
 /// Characters per streamed chunk, each a point of the benchmark.
 const CHUNK_CHARS: [usize; 3] = [1, 4, 64];

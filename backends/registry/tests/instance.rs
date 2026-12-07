@@ -18,13 +18,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use hlse::abi::{dtype_code, dtype_of};
 use hlse::context::Context;
+use hlse::decision::Brand;
 use hlse::interface::Interface;
+use hlse::interface::Stub;
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::model::Forward;
 use hlse::objects::{Checkpoint, Device, Media, Metrics, Scheduler, Tensor};
 use hlse::request::{Request, RequestId};
-use hlse::decision::Brand;
-use hlse::interface::Stub;
 use hlse::schedule::{Budget as StepBudget, Group, Queue, Schedule as _};
 use hlse::tensor::DType;
 use hlse::tier::Key;
@@ -474,8 +474,7 @@ impl HostObject for TestDevice {
             }
             // tensor_host(shape, dtype, bytes)
             2 => {
-                let (shape, dtype_val, bytes): (Vec<u64>, u32, Vec<u8>) =
-                    hlse::abi::decode(input)?;
+                let (shape, dtype_val, bytes): (Vec<u64>, u32, Vec<u8>) = hlse::abi::decode(input)?;
                 let mut t = Shaped::contiguous(shape, dtype_val);
                 t.bytes = bytes;
                 let handle = handles
@@ -648,8 +647,7 @@ fn lend_checkpoint(registry: &mut Registry) -> Handle {
 enum Failure {
     Registry(Error),
     Refused(
-        #[expect(dead_code, reason = "the refusal is read in an assertion's message")]
-        hlse::Error,
+        #[expect(dead_code, reason = "the refusal is read in an assertion's message")] hlse::Error,
     ),
 }
 
@@ -1709,8 +1707,7 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
             Instant::from_nanos(0),
         )
     };
-    *state.function.lock().expect("fn") =
-        Some(hlse::probe::Function::new("Schedule::pick", false));
+    *state.function.lock().expect("fn") = Some(hlse::probe::Function::new("Schedule::pick", false));
     *state.queue.lock().expect("q") = Some(make_queue());
     let span = hlse::probe::Span::new(
         1,

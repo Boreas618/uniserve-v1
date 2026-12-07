@@ -720,7 +720,10 @@ mod tests {
             next.scheduler_config.chunked_prefill_size,
             std::num::NonZeroUsize::new(512)
         );
-        assert_eq!(next.max_num_batched_tokens, std::num::NonZeroUsize::new(4096));
+        assert_eq!(
+            next.max_num_batched_tokens,
+            std::num::NonZeroUsize::new(4096)
+        );
         assert!((next.update_config.share - 0.5).abs() < f64::EPSILON);
         assert_eq!(next.max_running_requests.get(), 64);
         assert_eq!(next.tensor_parallel_size, serving.tensor_parallel_size);
@@ -743,7 +746,8 @@ mod tests {
         assert!(refusal.contains("max_running_requests"), "{refusal}");
 
         let mut side = read.clone();
-        side.extra.insert("trial.side".to_owned(), "kept".to_owned());
+        side.extra
+            .insert("trial.side".to_owned(), "kept".to_owned());
         let refusal = tuned_config(&config, &read, &side).unwrap_err();
         assert!(refusal.contains("trial.side"), "{refusal}");
     }

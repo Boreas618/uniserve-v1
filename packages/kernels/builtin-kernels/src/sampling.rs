@@ -2,12 +2,12 @@
 //! of each row's token over the sampling record the step lends (`sample`), the distribution that
 //! choice is drawn from (`distribution`), and the scores of the chosen tokens.
 
-use layers::ops::{Distribution, DistributionArgs, Sample, SampleArgs};
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::kernel::Kernel;
 use hlse::sampling::{self, Logprobs, LogprobsArgs, Sampling};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
+use layers::ops::{Distribution, DistributionArgs, Sample, SampleArgs};
 
 // ---------------------------------------------------------------------------
 // The choice of each row's token
@@ -773,9 +773,10 @@ impl Kernel<Sample> for SampleKernel {
         }
 
         if record.logprobs.is_bound() {
-            let requested = record
-                .parameters
-                .narrow(1, sampling::parameters::LOGPROBS as usize, 1)?;
+            let requested =
+                record
+                    .parameters
+                    .narrow(1, sampling::parameters::LOGPROBS as usize, 1)?;
             let stride = requested.strides()[0];
             let Sampling {
                 logprobs,

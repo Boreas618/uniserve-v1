@@ -10,16 +10,16 @@
 //! Soft state persists across restarts and module replacements through
 //! [`Checkpointable`](crate::Checkpointable).
 
-use serde::{Deserialize, Serialize};
 pub use hlse_core::storage::Medium;
+use serde::{Deserialize, Serialize};
 
 pub use crate::abi::Level;
 pub use crate::base::log;
 use crate::interface;
 
 mod serde_medium {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use hlse_core::storage::Medium;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
     #[serde(remote = "Medium", rename = "Medium", rename_all = "snake_case")]
@@ -29,7 +29,10 @@ mod serde_medium {
         Remote,
     }
 
-    pub(super) fn serialize<S: Serializer>(value: &Medium, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(
+        value: &Medium,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         Wire::serialize(value, serializer)
     }
 

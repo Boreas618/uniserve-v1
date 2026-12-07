@@ -59,13 +59,7 @@ pub fn decode_audio(
 }
 
 /// Encodes RGB24 frames (`[frames, height, width, 3]`) at `fps` into an H.264 MP4 unit.
-pub fn encode_video(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    frames: u32,
-    fps: u32,
-) -> Result<Vec<u8>> {
+pub fn encode_video(rgb: &[u8], width: u32, height: u32, frames: u32, fps: u32) -> Result<Vec<u8>> {
     base::media_encode_video(rgb, width, height, frames, fps)
 }
 

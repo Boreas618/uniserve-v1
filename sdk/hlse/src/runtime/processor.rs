@@ -741,9 +741,12 @@ mod tests {
         let mut placed = Typed::<Placed>::new();
         let mut optioned = Typed::<Optioned>::new();
         let checkpoint = abi::encode(&0_u32).unwrap();
-        let opened =
-            <dyn Processing as Interface>::dispatch(&mut placed as &mut dyn Processing, 0, &checkpoint)
-                .unwrap();
+        let opened = <dyn Processing as Interface>::dispatch(
+            &mut placed as &mut dyn Processing,
+            0,
+            &checkpoint,
+        )
+        .unwrap();
         let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
             .unwrap()
             .unwrap();

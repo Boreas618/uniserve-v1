@@ -267,7 +267,10 @@ mod tests {
         let mut ends = vec![None; count];
         while let Some((choice, event)) = choices.recv().await {
             let choice = usize::try_from(choice).unwrap();
-            assert!(ends[choice].is_none(), "choice {choice} delivered after its end");
+            assert!(
+                ends[choice].is_none(),
+                "choice {choice} delivered after its end"
+            );
             match event {
                 Event::TextToken { id, .. } => tokens[choice].push(id),
                 event if event.is_terminal() => ends[choice] = Some(event),
@@ -299,7 +302,10 @@ mod tests {
                 .all(|end| matches!(end, Some(Event::Finished { .. }))),
             "{ends:?}"
         );
-        assert!(choices.checkpoint().is_none(), "no choice is left to checkpoint");
+        assert!(
+            choices.checkpoint().is_none(),
+            "no choice is left to checkpoint"
+        );
     }
 
     /// Each choice's engine request is recorded once when it ends, as `docs/admin.md` states the

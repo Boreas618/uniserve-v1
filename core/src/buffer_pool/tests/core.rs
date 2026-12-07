@@ -486,7 +486,10 @@ fn an_owner_number_stays_taken_while_a_copy_writes_for_it() {
             key: key(7),
         },
     );
-    assert!(matches!(fixture.response(id), Some(Completion::Copy { .. })));
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Copy { .. })
+    ));
     assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
 
     let attach_apart = |fixture: &mut Fixture| {

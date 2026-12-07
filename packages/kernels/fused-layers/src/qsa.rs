@@ -479,7 +479,13 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
     // Run split-K `tcgen05` PDL `hc_down` + `hc_low_reduce` directly in the module for all
     // multi-row steps (`5..=256`), overlapping weight preload with `combine_norm_vector_kernel`
     // and eliminating all non-PDL cuBLASLt GEMM barriers.
-    let k_splits = if at.rows <= 16 { 10 } else if at.rows > 64 && at.rows <= 128 { 20 } else { 16 };
+    let k_splits = if at.rows <= 16 {
+        10
+    } else if at.rows > 64 && at.rows <= 128 {
+        20
+    } else {
+        16
+    };
     let mut partial = Tensor::temporary(&[at.rows, k_splits * 336], DType::F32);
     Launch::new(Stage::HyperLow)
         .step(at.rows, at.tokens, at.multiprocessors)
@@ -1341,7 +1347,11 @@ impl Kernel<PackExperts> for NativePackExperts {
             NAME,
             "first scales",
             a.first_scales,
-            &[EXPERTS, first_rows, (SPARSE_HIDDEN / 16).next_multiple_of(4)],
+            &[
+                EXPERTS,
+                first_rows,
+                (SPARSE_HIDDEN / 16).next_multiple_of(4),
+            ],
             DType::Fp8,
         )?;
         expect(

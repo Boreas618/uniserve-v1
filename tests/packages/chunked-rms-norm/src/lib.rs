@@ -20,8 +20,7 @@ use hlse::mesh::Axis;
 use hlse::tensor::DType;
 use hlse::{Error, Result, register};
 use layers::ops::{
-    AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, RmsNorm,
-    RmsNormArgs,
+    AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, RmsNorm, RmsNormArgs,
 };
 
 /// The kernel's source: the Triton function `add_rms_norm` of the module `add_rms_norm`.

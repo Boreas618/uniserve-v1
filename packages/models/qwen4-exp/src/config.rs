@@ -1,11 +1,11 @@
 //! The fields of `config.json` the model reads.
 
-use layers::quantization::Quantization;
-use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
-use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
-use serde::Deserialize;
 use hlse::context::Context;
 use hlse::prelude::{DType, Error, Result, Split};
+use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
+use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
+use layers::quantization::Quantization;
+use serde::Deserialize;
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
 /// fields are under `text_config`.

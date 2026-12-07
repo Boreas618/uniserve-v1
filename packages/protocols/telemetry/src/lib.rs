@@ -182,10 +182,7 @@ impl Probe for OtlpProbe {
 /// The rows of an observation store `read` of `what` (`stats` or `events`), JSON as the base
 /// lends them; a failed read or a decode error is logged and states no rows, so the push waits
 /// for the next pass.
-fn rows<T: serde::de::DeserializeOwned>(
-    read: hlse::Result<Vec<u8>>,
-    what: &str,
-) -> Option<Vec<T>> {
+fn rows<T: serde::de::DeserializeOwned>(read: hlse::Result<Vec<u8>>, what: &str) -> Option<Vec<T>> {
     let failed = |verb: &str, error: &dyn std::fmt::Display| {
         hlse::base::log(
             hlse::abi::Level::Warn,
@@ -305,7 +302,9 @@ mod tests {
         ];
 
         let text = exposition(&points);
-        assert!(text.contains("# TYPE generation_tokens_total counter\ngeneration_tokens_total 7\n"));
+        assert!(
+            text.contains("# TYPE generation_tokens_total counter\ngeneration_tokens_total 7\n")
+        );
         assert!(text.contains("# TYPE num_requests_running gauge\nnum_requests_running 5\n"));
         assert!(text.contains("kernel_seconds_bucket{kernel=\"kernel::gemm\",le=\"0.002\"} 1\n"));
         assert!(text.contains("kernel_seconds_bucket{kernel=\"kernel::gemm\",le=\"0.004\"} 2\n"));

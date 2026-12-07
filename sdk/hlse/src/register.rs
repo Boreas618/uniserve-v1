@@ -303,9 +303,9 @@ impl<M: Model> Architecture for Typed<M> {
 pub mod model {
     use crate::interface;
     use crate::model::Model;
+    use crate::processor::Processor;
     #[cfg(not(hlse_slice = "device"))]
     use crate::processor::{self, Processing};
-    use crate::processor::Processor;
 
     use super::{Architecture, Typed};
 
@@ -504,9 +504,8 @@ mod tests {
             Vec::<(String, u32)>::new(),
         ))
         .unwrap();
-        let forward_reply =
-            <dyn Architecture as Interface>::dispatch(&mut arch, 3, &forward_input)
-                .expect("non-token forward with unbound ids must succeed without querying handle 0");
+        let forward_reply = <dyn Architecture as Interface>::dispatch(&mut arch, 3, &forward_input)
+            .expect("non-token forward with unbound ids must succeed without querying handle 0");
         let _outputs: Outputs = abi::decode(&forward_reply[1..]).unwrap();
     }
 

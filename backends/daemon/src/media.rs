@@ -525,7 +525,10 @@ mod tests {
         let (address, _) = origin(b"a reference", Duration::ZERO);
         let url = format!("http://{address}/reference.mp4");
         let connector = Connector::with_helper(&config(None), in_process()).unwrap();
-        let media = connector.resolve(std::slice::from_ref(&url), 0).await.unwrap();
+        let media = connector
+            .resolve(std::slice::from_ref(&url), 0)
+            .await
+            .unwrap();
         assert_eq!(media[0].bytes(), b"a reference");
 
         let refused = connector
@@ -542,7 +545,10 @@ mod tests {
             in_process(),
         )
         .unwrap();
-        let refused = local.resolve(std::slice::from_ref(&url), 0).await.unwrap_err();
+        let refused = local
+            .resolve(std::slice::from_ref(&url), 0)
+            .await
+            .unwrap_err();
         assert!(refused.message.contains("allow_remote"), "{refused:?}");
 
         let public = Connector::with_helper(&MediaConfig::default(), in_process()).unwrap();
@@ -564,7 +570,12 @@ mod tests {
         .unwrap();
         let url = format!("file://{}/a.png", directory.display());
 
-        assert!(connector.resolve(std::slice::from_ref(&url), 36).await.is_ok());
+        assert!(
+            connector
+                .resolve(std::slice::from_ref(&url), 36)
+                .await
+                .is_ok()
+        );
         let refused = connector.resolve(&[url], 37).await.unwrap_err();
         assert_eq!(
             refused.message,

@@ -28,8 +28,8 @@ use actson::feeder::PushJsonFeeder;
 use actson::{JsonEvent, JsonParser};
 
 use super::{ToolCallDelta, ToolParser, ToolParserOutput, text_before};
-use crate::output::{Error, Result};
 use crate::output::ToolCallFormat;
+use crate::output::{Error, Result};
 
 /// The format this module parses.
 const FORMAT: ToolCallFormat = ToolCallFormat::Json;
@@ -126,7 +126,6 @@ impl ToolParser for JsonToolParser {
         output.push_text(&std::mem::take(&mut self.buffer));
         Ok(output)
     }
-
 }
 
 /// Where a call's object is in the format's grammar.

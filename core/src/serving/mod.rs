@@ -160,16 +160,17 @@ use std::collections::BTreeMap;
 use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue};
-pub use crate::contexts::{Chained, Placeholder};
 use crate::contexts::{
     BlockKey, ContextDecl, Contexts, Input as CtxInput, KeyForm, Output as CtxOutput, RequestState,
 };
+pub use crate::contexts::{Chained, Placeholder};
 use crate::fault::{Fault, GroupId, RequestId};
 use crate::key::Key;
 use crate::machine::Machine;
 use crate::requests::{Input as ReqInput, Output as ReqOutput, RecordState, Requests, Stop, Token};
 use crate::scheduler::{
-    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler, Work,
+    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler,
+    Work,
 };
 
 verus! {

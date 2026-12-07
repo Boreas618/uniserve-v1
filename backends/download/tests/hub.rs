@@ -290,7 +290,11 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
         .into_iter()
         .filter(|seen| seen.path.contains("/resolve/"))
         .collect();
-    assert_eq!(fetched.len(), 1, "only the missing file is fetched: {fetched:?}");
+    assert_eq!(
+        fetched.len(),
+        1,
+        "only the missing file is fetched: {fetched:?}"
+    );
     assert!(fetched[0].path.ends_with("/model.safetensors"));
     assert_eq!(
         fetched[0].range.as_deref(),
@@ -304,7 +308,11 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
         .await
         .unwrap();
     assert_eq!(again.directory, resolved.directory);
-    assert_eq!(hub.seen().len(), before, "a complete snapshot needs no Hub request");
+    assert_eq!(
+        hub.seen().len(),
+        before,
+        "a complete snapshot needs no Hub request"
+    );
 }
 
 /// A file whose bytes differ from what the listing states, or that fails at the Hub, never
@@ -365,10 +373,15 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
             .await;
         assert!(resolved.is_err(), "{name:?} is refused");
         assert!(
-            hub.seen().iter().all(|seen| !seen.path.contains("/resolve/")),
+            hub.seen()
+                .iter()
+                .all(|seen| !seen.path.contains("/resolve/")),
             "nothing is fetched for {name:?}"
         );
-        assert!(!snapshot(&cache).exists(), "no snapshot is made for {name:?}");
+        assert!(
+            !snapshot(&cache).exists(),
+            "no snapshot is made for {name:?}"
+        );
     }
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 

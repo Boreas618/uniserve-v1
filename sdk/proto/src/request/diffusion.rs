@@ -46,7 +46,9 @@ pub enum MediaRequestError {
     #[error("a media request's prompt is empty")]
     EmptyPrompt,
     /// A request that generates nothing, or in no step or unit.
-    #[error("a media request generates {frames} frames at {fps} fps in {steps} steps and {units} units")]
+    #[error(
+        "a media request generates {frames} frames at {fps} fps in {steps} steps and {units} units"
+    )]
     Empty {
         frames: u32,
         fps: u32,
@@ -57,9 +59,7 @@ pub enum MediaRequestError {
     #[error("a prompt of {prompt} tokens exceeds the request's text capacity of {capacity} rows")]
     TextCapacity { prompt: usize, capacity: u32 },
     /// Condition rows beyond the request's rung, or a rung beyond the deployment's capacity.
-    #[error(
-        "the conditions take {rows} rows of a rung of {rung} under a capacity of {capacity}"
-    )]
+    #[error("the conditions take {rows} rows of a rung of {rung} under a capacity of {capacity}")]
     ConditionCapacity { rows: u32, rung: u32, capacity: u32 },
     /// More frames than the deployment computes.
     #[error("{frames} frames exceed the deployment's {capacity}")]
@@ -212,7 +212,10 @@ mod tests {
         long.media.capacity.text_rows = 3;
         assert!(matches!(
             long.validate(),
-            Err(MediaRequestError::TextCapacity { prompt: 4, capacity: 3 })
+            Err(MediaRequestError::TextCapacity {
+                prompt: 4,
+                capacity: 3
+            })
         ));
 
         let mut rung = request();

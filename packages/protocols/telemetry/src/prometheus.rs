@@ -24,16 +24,17 @@ pub fn exposition(points: &[StatRow]) -> String {
         let (_, series) = metrics
             .entry(point.name.clone())
             .or_insert_with(|| (point.instrument, BTreeMap::new()));
-        let combined = series
-            .entry(point.labels.clone())
-            .or_insert_with(|| match point.instrument {
-                Instrument::Histogram => Combined::Histogram {
-                    count: 0,
-                    sum: 0.0,
-                    buckets: BTreeMap::new(),
-                },
-                Instrument::Counter | Instrument::Gauge => Combined::Number(0.0),
-            });
+        let combined =
+            series
+                .entry(point.labels.clone())
+                .or_insert_with(|| match point.instrument {
+                    Instrument::Histogram => Combined::Histogram {
+                        count: 0,
+                        sum: 0.0,
+                        buckets: BTreeMap::new(),
+                    },
+                    Instrument::Counter | Instrument::Gauge => Combined::Number(0.0),
+                });
         match (combined, point.instrument) {
             (
                 Combined::Histogram {
@@ -46,7 +47,10 @@ pub fn exposition(points: &[StatRow]) -> String {
                 if let Some(hist) = &point.histogram {
                     *count += hist.count;
                     *sum += hist.sum;
-                    for Bucket { upper, count: c, .. } in &hist.buckets {
+                    for Bucket {
+                        upper, count: c, ..
+                    } in &hist.buckets
+                    {
                         let key = upper.to_bits();
                         let entry = buckets.entry(key).or_insert((*upper, 0));
                         entry.1 += *c;

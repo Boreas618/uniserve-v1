@@ -11,11 +11,11 @@
 //! host arithmetic in `f64`, as the reference computes them; the passes are integer arithmetic on
 //! the device, so the result is the reference's to the bit.
 
-use layers::ops::{Patchify, PatchifyArgs, ResizeBicubic, ResizeBicubicArgs, TensorExt};
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
+use layers::ops::{Patchify, PatchifyArgs, ResizeBicubic, ResizeBicubicArgs, TensorExt};
 
 use crate::triton::{I32_PTR_UNALIGNED, I64_ARG, ptr_name};
 

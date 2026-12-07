@@ -176,7 +176,10 @@ impl Kernel<Accept> for TritonAccept {
             ("RATES_LEN", Value::from(rates_len)),
             ("BLOCK", Value::from(block)),
             ("TILE", Value::from(TILE)),
-            ("HAS_DRAFT", Value::from(usize::from(drafted && distributions))),
+            (
+                "HAS_DRAFT",
+                Value::from(usize::from(drafted && distributions)),
+            ),
             ("num_warps", Value::Integer(4)),
         ];
         let module = compute::module(SOURCE, &constants)?;

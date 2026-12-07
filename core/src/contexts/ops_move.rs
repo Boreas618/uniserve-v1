@@ -8,12 +8,12 @@ use vstd::prelude::*;
 use crate::collections::DenseMap;
 use crate::key::Key;
 
-use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::ops_fault::{
     config_body, content_body, lemma_below, lemma_config_wf, lemma_content_inv, lemma_req_inv,
     lemma_retained_inv, lemma_step_inv, req_body, retained_body, step_body,
 };
+use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
     has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame, spec_snaps_kept,

@@ -2,10 +2,10 @@
 //! template, the region its completion begins in, its images' inputs, and a completion parsed
 //! in the model's formats.
 
-use serde_json::{Value, json};
 use hlse::processor::{
     ChatOptions, Completion, ContentFormat, Messages, Piece, Prompt, ReasoningParser,
 };
+use serde_json::{Value, json};
 
 use super::{Chat, Formats, ImageMarkup, ReasoningFormat, ToolCallFormat};
 
@@ -74,7 +74,9 @@ fn parsed(chat: &Chat, completion: &Completion) -> Value {
 fn the_prompt_states_the_region_its_completion_begins_in() {
     let chat = chat();
     let thinking = chat
-        .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
+        .render(&messages(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ))
         .unwrap();
     assert!(markup(&thinking).ends_with("<|im_start|>assistant\n<think>\n"));
     assert!(thinking.reasoning);
@@ -96,7 +98,10 @@ fn the_prompt_states_the_region_its_completion_begins_in() {
         .unwrap();
     assert!(!earlier.reasoning);
 
-    let message = parsed(&chat, &Completion::new("plan</think>\n\nanswer", true, true));
+    let message = parsed(
+        &chat,
+        &Completion::new("plan</think>\n\nanswer", true, true),
+    );
     assert_eq!(message["reasoning_content"], "plan");
     assert_eq!(message["content"], "\n\nanswer");
 }
@@ -115,12 +120,16 @@ fn a_completion_parses_into_its_tool_calls() {
     let message = parsed(&chat, &completion);
     assert!(message["content"].is_null());
     assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
-    let arguments: Value =
-        serde_json::from_str(message["tool_calls"][0]["function"]["arguments"].as_str().unwrap())
-            .unwrap();
+    let arguments: Value = serde_json::from_str(
+        message["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(arguments, json!({"city": "Paris", "days": 3}));
 
-    let streaming = Completion::new("Sure<tool_c", false, false).with_tools(Some(tools.to_string()));
+    let streaming =
+        Completion::new("Sure<tool_c", false, false).with_tools(Some(tools.to_string()));
     assert_eq!(parsed(&chat, &streaming)["content"], "Sure");
     let reasoning = parsed(&chat, &Completion::new("plan</thi", false, true));
     assert_eq!(reasoning["reasoning_content"], "plan");
@@ -155,7 +164,13 @@ fn the_formats_declare_the_delimiter_tokens_their_parse_consumes() {
     };
     assert!(plain.delimiters().is_empty());
 
-    let chat = Chat::new(control, Some(TEMPLATE.to_owned()), None, ChatOptions::default()).unwrap();
+    let chat = Chat::new(
+        control,
+        Some(TEMPLATE.to_owned()),
+        None,
+        ChatOptions::default(),
+    )
+    .unwrap();
     let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"x": {"type": "integer"}}}}}]);
     let text = r#"plan<ctrl2>answer<ctrl3>{"name":"f","arguments":{"x":1}}<ctrl4>"#;
@@ -191,7 +206,10 @@ fn an_image_is_an_input_at_its_placeholder() {
     assert_eq!(prompt.inputs.len(), 1);
     assert_eq!(prompt.inputs[0].function, "encode");
     assert_eq!(prompt.inputs[0].mime, "image/png");
-    assert_eq!(prompt.inputs[0].bytes, [0x89, b'P', b'N', b'G', b'\r', b'\n']);
+    assert_eq!(
+        prompt.inputs[0].bytes,
+        [0x89, b'P', b'N', b'G', b'\r', b'\n']
+    );
     assert_eq!(
         markup(&prompt)
             .matches(prompt.inputs[0].placeholder.as_str())
@@ -200,7 +218,10 @@ fn an_image_is_an_input_at_its_placeholder() {
     );
 
     let text = Chat::new(
-        Formats { images: None, ..FORMATS },
+        Formats {
+            images: None,
+            ..FORMATS
+        },
         Some(TEMPLATE.to_owned()),
         None,
         ChatOptions::default(),
@@ -214,9 +235,14 @@ fn an_image_is_an_input_at_its_placeholder() {
 fn a_checkpoint_without_a_template_refuses_conversations() {
     let chat = Chat::new(FORMATS, None, None, ChatOptions::default()).unwrap();
     let refusal = chat
-        .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
+        .render(&messages(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ))
         .unwrap_err();
-    assert!(refusal.message.contains("chat template is required"), "{refusal:?}");
+    assert!(
+        refusal.message.contains("chat template is required"),
+        "{refusal:?}"
+    );
 }
 
 /// The deployment's options: its template renders in place of the checkpoint's, with its
@@ -224,12 +250,14 @@ fn a_checkpoint_without_a_template_refuses_conversations() {
 #[test]
 fn the_deployments_template_and_arguments_render_beneath_the_requests() {
     let options = ChatOptions {
-        template: Some(concat!(
-            "{{ greeting }} {{ name }}:",
-            "{% for message in messages %}{% if message.content is string %}[string]",
-            "{% else %}[parts]{% endif %}{% endfor %}",
-        )
-        .to_owned()),
+        template: Some(
+            concat!(
+                "{{ greeting }} {{ name }}:",
+                "{% for message in messages %}{% if message.content is string %}[string]",
+                "{% else %}[parts]{% endif %}{% endfor %}",
+            )
+            .to_owned(),
+        ),
         template_kwargs: json!({"greeting": "hello", "name": "deployment"})
             .as_object()
             .cloned()
@@ -266,12 +294,20 @@ fn a_deployment_that_parses_no_reasoning_streams_it_as_content() {
     .unwrap();
 
     let prompt = chat
-        .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
+        .render(&messages(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ))
         .unwrap();
     assert!(!prompt.reasoning);
     assert_eq!(chat.delimiters(), FORMATS.delimiters());
 
-    let message = parsed(&chat, &Completion::new("<think>\nplan</think>\n\nanswer", true, false));
+    let message = parsed(
+        &chat,
+        &Completion::new("<think>\nplan</think>\n\nanswer", true, false),
+    );
     assert_eq!(message["content"], "<think>\nplan</think>\n\nanswer");
-    assert!(message.get("reasoning_content").is_none_or(Value::is_null), "{message}");
+    assert!(
+        message.get("reasoning_content").is_none_or(Value::is_null),
+        "{message}"
+    );
 }

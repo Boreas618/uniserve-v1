@@ -1623,7 +1623,10 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\nexit 4\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (pid, pidfd) = shell
-            .spawn(image(path.to_str().unwrap()).as_fd(), Command::new("script"))
+            .spawn(
+                image(path.to_str().unwrap()).as_fd(),
+                Command::new("script"),
+            )
             .unwrap();
         exited(&pidfd);
         assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(4));

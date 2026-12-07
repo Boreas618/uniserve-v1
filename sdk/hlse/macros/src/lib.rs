@@ -21,10 +21,7 @@ impl Parse for InterfaceArgs {
         }
         let key: syn::Ident = input.parse()?;
         if key != "name" {
-            return Err(syn::Error::new_spanned(
-                key,
-                "expected `name = \"...\"`",
-            ));
+            return Err(syn::Error::new_spanned(key, "expected `name = \"...\"`"));
         }
         let _eq: Token![=] = input.parse()?;
         let value: LitStr = input.parse()?;

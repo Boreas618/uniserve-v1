@@ -16,11 +16,11 @@ use crate::collections::DenseMap;
 use crate::key::Key;
 
 use super::keys::{block_digest, snap_digest};
-use super::safety::{dec_unheld_named, inc_unheld_named};
 #[cfg(verus_keep_ghost)]
 use super::ops_basic::lemma_learned_preserves;
 #[cfg(verus_keep_ghost)]
 use super::safety::*;
+use super::safety::{dec_unheld_named, inc_unheld_named};
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;

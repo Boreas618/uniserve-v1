@@ -175,11 +175,7 @@ fn closing_the_request_socket_ends_every_wait_for_a_dial() {
         })
     };
     let control = Arc::clone(&leader.control);
-    let front = spawn(move || {
-        control
-            .adopt(8, 1, None, Box::new(|_| {}), None)
-            .map(drop)
-    });
+    let front = spawn(move || control.adopt(8, 1, None, Box::new(|_| {}), None).map(drop));
 
     leader.control.close();
     for (wait, ended) in [("the join", join), ("the borrowed front", front)] {

@@ -254,7 +254,10 @@ mod tests {
                     lookup: Lookup::Pinned,
                 })
                 .await;
-            assert!(matches!(resp, Response::Error { .. }), "{locator}: {resp:?}");
+            assert!(
+                matches!(resp, Response::Error { .. }),
+                "{locator}: {resp:?}"
+            );
         }
     }
 

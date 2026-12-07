@@ -382,13 +382,7 @@ impl MtpChain {
                     },
                     contexts,
                 )?;
-                drop((
-                    step_rope,
-                    step_pos,
-                    step_lens,
-                    step_slots,
-                    current_hidden,
-                ));
+                drop((step_rope, step_pos, step_lens, step_slots, current_hidden));
 
                 draft_cols.push(drafter.greedy(&next_hidden)?);
                 current_hidden = next_hidden;

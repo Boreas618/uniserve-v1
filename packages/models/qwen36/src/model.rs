@@ -241,7 +241,8 @@ impl Model for Qwen36 {
     /// MTP drafting), or the `encode` of an image's rows into the context keyed by content.
     fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
         if batch.function() == qwen3_vl::ENCODE {
-            self.visual.encode(batch.requests, &mut batch.contexts.image)?;
+            self.visual
+                .encode(batch.requests, &mut batch.contexts.image)?;
             return Ok(Outputs::default());
         }
 
