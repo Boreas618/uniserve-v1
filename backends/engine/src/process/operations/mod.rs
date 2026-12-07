@@ -510,6 +510,11 @@ fn operate(
             }
             encoded(&())
         }
+        Operation::ReclaimGpuInfo { gpu } => encoded(&lock(hosts).reclaim_gpu_info(gpu)),
+        Operation::ReportReclaimed { gpu, exhausted } => {
+            lock(hosts).reclaimed(gpu, exhausted)?;
+            encoded(&())
+        }
         Operation::Rank(operation) => encoded(&here(binding, &operation)?),
         _ => unreachable!("handled by WeightBinding::run_data_operation"),
     };

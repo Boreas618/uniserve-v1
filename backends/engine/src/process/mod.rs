@@ -3065,7 +3065,7 @@ impl MainProcess {
                     %error,
                     "handling Storage Server GPU reclaim failed"
                 );
-                let _ = lock(&head).reclaimed(gpu, true);
+                let _ = operations::reclaim::report_reclaimed(&head, &binding, gpu, true);
             }
             Completed::Noop
         }));
@@ -3153,6 +3153,48 @@ impl MainProcess {
                 Ok(watch) => self.reclaim_watch = Some(watch),
                 Err(error) => {
                     tracing::warn!(%error, "starting head reclaim watcher failed");
+                }
+            }
+            // Subscribe to unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals relayed
+            // from each peer host's local Storage Server over its peer link.
+            for remote in &engine.remotes {
+                let completed = self.completed.0.clone();
+                let binding = Arc::clone(&engine.binding);
+                let remote_rank = remote.rank();
+                remote.on_reclaim(move |signal| {
+                    let message = match signal {
+                        crate::executor::messages::PeerReclaim::Reclaim { gpu, bytes } => {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                            Completed::Reclaim { gpu, bytes }
+                        }
+                        crate::executor::messages::PeerReclaim::LiftReclaim { gpu } => {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                            Completed::LiftReclaim { gpu }
+                        }
+                    };
+                    let _ = completed.send(message);
+                });
+            }
+        } else if let (Some(peer_hosts), Some(upstream)) =
+            (engine.peer_hosts.as_ref(), engine.upstream.as_ref())
+        {
+            // On a multi-host peer, watch this host's local Storage Server head connection and
+            // forward every GPU reclaim/lift signal to the scheduler node over the peer link.
+            let notify = upstream.reclaim_notifier();
+            match operations::reclaim::ReclaimWatch::start(peer_hosts, move |signal| {
+                let peer_signal = match signal {
+                    operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
+                        crate::executor::messages::PeerReclaim::Reclaim { gpu, bytes }
+                    }
+                    operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
+                        crate::executor::messages::PeerReclaim::LiftReclaim { gpu }
+                    }
+                };
+                notify(peer_signal);
+            }) {
+                Ok(watch) => self.reclaim_watch = Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error, "starting peer head reclaim watcher failed");
                 }
             }
         }

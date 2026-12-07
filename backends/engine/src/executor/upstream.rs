@@ -11,7 +11,8 @@ use service::{Connection, lock};
 use storage::runtime::{Completion, GroupId, Request};
 
 use super::messages::{
-    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply,
+    PeerReclaim, ToPeer,
 };
 use super::peers::Liveness;
 use super::route::Route;
@@ -41,6 +42,7 @@ enum ReplyKind {
     WeightsUpdated,
     ServingOrder,
     DualPool,
+    ReclaimGpuInfo,
     Rank,
 }
 
@@ -70,10 +72,12 @@ impl ReplyKind {
             | DataOperation::StartSanitizerMember(_)
             | DataOperation::EndSanitizerMember { .. }
             | DataOperation::AttachHost { .. }
-            | DataOperation::DetachHost { .. } => Self::Unit,
+            | DataOperation::DetachHost { .. }
+            | DataOperation::ReportReclaimed { .. } => Self::Unit,
             DataOperation::AwaitModules { .. } => Self::Bool,
             DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
             DataOperation::ServingOrder => Self::ServingOrder,
+            DataOperation::ReclaimGpuInfo { .. } => Self::ReclaimGpuInfo,
             DataOperation::Rank(_) => Self::Rank,
         }
     }
@@ -115,6 +119,9 @@ impl ReplyKind {
             Self::DualPool => service::msgpack::decode(bytes)
                 .map(OperatedReply::DualPool)
                 .map_err(decode_err),
+            Self::ReclaimGpuInfo => service::msgpack::decode(bytes)
+                .map(OperatedReply::ReclaimGpuInfo)
+                .map_err(decode_err),
             Self::Rank => service::msgpack::decode(bytes)
                 .map(OperatedReply::Rank)
                 .map_err(decode_err),
@@ -131,6 +138,7 @@ type Awaited = (u64, Option<GroupId>, Submission);
 /// sends to this process's ranks, and responds to each once its ranks completed it.
 pub struct Upstream {
     closing: Arc<AtomicBool>,
+    responses: Sender<FromPeer>,
     wake: service::Wake,
     /// The link's thread, which returns the connection when the scheduler node closed it in
     /// order.
@@ -197,6 +205,7 @@ impl Upstream {
         )?;
 
         let operator = {
+            let responses = responses.clone();
             let wake = wake.clone();
 
             std::thread::Builder::new()
@@ -240,11 +249,28 @@ impl Upstream {
 
         Ok(Self {
             closing,
+            responses,
             wake,
             link: Mutex::new(Some(link)),
             threads: Mutex::new(vec![responder, table_responder, readiness, operator]),
             held: Mutex::new(None),
         })
+    }
+
+    /// Returns a non-blocking notifier that relays unsolicited peer Storage Server reclaim
+    /// signals (`Event::Reclaim` / `Event::LiftReclaim`) to the scheduler node over this link.
+    pub(crate) fn reclaim_notifier(&self) -> impl Fn(PeerReclaim) + Send + 'static {
+        let responses = self.responses.clone();
+        let wake = self.wake.clone();
+        move |signal| {
+            let response = match signal {
+                PeerReclaim::Reclaim { gpu, bytes } => MainProcessResponse::Reclaim { gpu, bytes },
+                PeerReclaim::LiftReclaim { gpu } => MainProcessResponse::LiftReclaim { gpu },
+            };
+            if responses.send(FromPeer { id: 0, response }).is_ok() {
+                wake.wake();
+            }
+        }
     }
 
     /// Ends the link's threads, which release what they hold of this process (the route, the
@@ -1211,5 +1237,76 @@ mod tests {
             channel.recv::<FromPeer>(LONG).is_err(),
             "the peer's connection stayed open after its close"
         );
+    }
+
+    /// Unsolicited peer reclaim notifications travel from `Upstream::reclaim_notifier` to
+    /// `Remote::on_reclaim` — buffering signals that arrive before attachment and delivering
+    /// subsequent signals live without interfering with solicited `DataOperation` RPCs.
+    #[test]
+    fn peer_reclaim_signals_buffer_before_attach_and_deliver_live_beside_operations() {
+        let (listener, address) = listener();
+        let (head_liveness, _) = self::liveness();
+        let (peer_liveness, _) = self::liveness();
+
+        let peer = std::thread::spawn(move || {
+            let channel = register(&address, 4, 7, LONG).expect("the peer registers");
+            let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
+            let operate: Operate = Box::new(|op| match op {
+                DataOperation::ReportReclaimed { .. } => Ok(rmp_serde::to_vec(&()).unwrap()),
+                other => Err(format!("unexpected op {other:?}")),
+            });
+            Upstream::serve(channel, Arc::new(route), peer_liveness, operate)
+                .expect("the peer serves")
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 7, LONG)
+            .expect("the peer registers")
+            .pop()
+            .expect("one peer");
+        assert_eq!(accepted, 4);
+        let remote = Remote::spawn(accepted, channel, head_liveness).expect("the remote");
+        let upstream = peer.join().expect("the peer");
+
+        let gpu = [0xA4_u8; 16];
+        let notify = upstream.reclaim_notifier();
+
+        // Emit one signal BEFORE `on_reclaim` is attached; it must be buffered, not dropped.
+        notify(PeerReclaim::Reclaim {
+            gpu,
+            bytes: 4 << 30,
+        });
+        // Run a solicited operation over the same link so we know the peer frame has been processed.
+        let reply = remote
+            .operate(DataOperation::ReportReclaimed {
+                gpu,
+                exhausted: false,
+            })
+            .expect("operate");
+        assert!(matches!(
+            super::super::peers::operated(accepted, &reply).expect("operated"),
+            OperatedReply::Unit
+        ));
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        remote.on_reclaim(move |sig| {
+            let _ = tx.send(sig);
+        });
+        assert_eq!(
+            rx.recv_timeout(LONG).expect("buffered reclaim"),
+            PeerReclaim::Reclaim {
+                gpu,
+                bytes: 4 << 30,
+            }
+        );
+
+        // Subsequent signals deliver live once attached.
+        notify(PeerReclaim::LiftReclaim { gpu });
+        assert_eq!(
+            rx.recv_timeout(LONG).expect("live lift"),
+            PeerReclaim::LiftReclaim { gpu }
+        );
+
+        remote.close();
+        upstream.close();
     }
 }

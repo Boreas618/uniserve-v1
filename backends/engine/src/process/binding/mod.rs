@@ -97,7 +97,7 @@ use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, OperatedReply, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
-use crate::memory::client::{StorageClient, quota_limit};
+use crate::memory::client::{ReclaimGpuInfo, StorageClient, quota_limit};
 use crate::memory::division::process_bytes;
 use crate::memory::graph_pool::{GraphPool, Usage};
 use crate::memory::pool::KvCacheMemory;
@@ -356,6 +356,10 @@ pub(crate) struct WeightBinding {
     /// The links to the epoch's other main processes, each with the worker groups it holds ranks
     /// of, in the order of their first ranks; none on a peer and on an epoch of one process.
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    /// Peer GPU UUID -> index in `remotes`, populated from relayed peer reclaim signals and
+    /// `device_rooms` replies so reclaim queries and `Request::Reclaimed` route to the GPU's
+    /// owning host Storage Server.
+    peer_gpus: Mutex<BTreeMap<[u8; 16], usize>>,
     /// What the ranks serve now.
     target: Mutex<Target>,
     /// The models a kernel generation of other drafts loaded on the ranks, until its commit or
@@ -656,6 +660,7 @@ impl WeightBinding {
             gauges,
             ranks: ranks.into_iter().map(Mutex::new).collect(),
             remotes,
+            peer_gpus: Mutex::new(BTreeMap::new()),
             target: Mutex::new(target),
             models: Mutex::new(None),
             experts: Mutex::new(None),

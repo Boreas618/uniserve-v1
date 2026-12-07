@@ -894,6 +894,7 @@ mod tests {
                 Vec::new(),
             )),
             head: None,
+            peer_hosts: None,
             remotes: Vec::new(),
             upstream: None,
             peer_modules: None,

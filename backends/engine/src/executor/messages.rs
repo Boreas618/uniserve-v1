@@ -37,9 +37,18 @@ use storage::runtime::{
 };
 
 use crate::batch::{BatchOutput, Capacity, ErrorCode, ScheduleOutput};
+use crate::memory::client::ReclaimGpuInfo;
 use crate::memory::pool::info::{CacheTable, SegmentReach};
 use crate::memory::room::{Room, WeightsUpdated};
 use crate::worker::capture::Key;
+
+/// Unsolicited Storage Server reclaim signal relayed from a peer host's local head connection to
+/// the scheduler node over the peer link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerReclaim {
+    Reclaim { gpu: [u8; 16], bytes: u64 },
+    LiftReclaim { gpu: [u8; 16] },
+}
 
 /// Engine-to-worker request envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -318,6 +327,12 @@ pub enum DataOperation {
     /// Detaches temporary switch-time host regions from a peer's ranks and Storage Server
     /// (`WeightBinding::detach_temporary_host_parts`).
     DetachHost { names: Vec<String> },
+    /// Queries reclaim context (`host_link_bytes_per_second`, `shared_cache_segments`,
+    /// `has_other_epoch`) for `gpu` from the peer's local Storage Server head connection.
+    ReclaimGpuInfo { gpu: [u8; 16] },
+    /// Reports switch reclaim progress or exhaustion for `gpu` to the peer's local Storage Server
+    /// head connection (`Request::Reclaimed`).
+    ReportReclaimed { gpu: [u8; 16], exhausted: bool },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
@@ -442,6 +457,8 @@ pub(crate) enum OperatedReply {
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across ranks.
     DualPool(Option<(u32, u32, u32, u32)>),
+    /// Per-GPU reclaim context from a peer host's Storage Server (`DataOperation::ReclaimGpuInfo`).
+    ReclaimGpuInfo(ReclaimGpuInfo),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -461,6 +478,7 @@ impl OperatedReply {
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
             Self::DualPool(_) => "dual_pool",
+            Self::ReclaimGpuInfo(_) => "reclaim_gpu_info",
             Self::Rank(_) => "rank",
         }
     }
@@ -476,6 +494,10 @@ pub(crate) enum ResponseKind {
     Result,
     /// The value of a data plane's operation.
     Operated,
+    /// Unsolicited Storage Server `Event::Reclaim` relayed from a peer host.
+    Reclaim,
+    /// Unsolicited Storage Server `Event::LiftReclaim` relayed from a peer host.
+    LiftReclaim,
     /// Structured worker failure.
     Error,
 }
@@ -541,6 +563,12 @@ pub(crate) enum MainProcessResponse {
         /// The operation's typed reply.
         reply: OperatedReply,
     },
+    /// Unsolicited Storage Server `Event::Reclaim { gpu, bytes }` relayed from a peer host's
+    /// local head connection (`FromPeer::id == 0`).
+    Reclaim { gpu: [u8; 16], bytes: u64 },
+    /// Unsolicited Storage Server `Event::LiftReclaim { gpu }` relayed from a peer host's local
+    /// head connection (`FromPeer::id == 0`).
+    LiftReclaim { gpu: [u8; 16] },
     /// Returns a structured worker failure.
     Error {
         /// Structured failure details.
@@ -562,6 +590,8 @@ impl MainProcessResponse {
             Self::Placed { .. } => ResponseKind::Placed,
             Self::Result { .. } => ResponseKind::Result,
             Self::Operated { .. } => ResponseKind::Operated,
+            Self::Reclaim { .. } => ResponseKind::Reclaim,
+            Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
             Self::Error { .. } => ResponseKind::Error,
         }
     }
@@ -739,6 +769,7 @@ mod link_tests {
     };
     use crate::batch::cache::ContextPolicy;
     use crate::batch::{self, Capacity, ErrorCode, TimingCounters};
+    use crate::memory::client::ReclaimGpuInfo;
 
     /// Returns `message` as a receiver decodes it from the payload a sender encoded.
     fn round_trip<M: Message>(message: &M) -> M {
@@ -930,6 +961,11 @@ mod link_tests {
             DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
+            DataOperation::ReclaimGpuInfo { gpu: [7; 16] },
+            DataOperation::ReportReclaimed {
+                gpu: [7; 16],
+                exhausted: false,
+            },
             DataOperation::Rank(RankOperation::LoadAdapter {
                 slot: 1,
                 path: "/adapters/a".into(),
@@ -1042,8 +1078,23 @@ mod link_tests {
                 reply: OperatedReply::Bool(true),
             },
             MainProcessResponse::Operated {
+                reply: OperatedReply::ReclaimGpuInfo(ReclaimGpuInfo {
+                    host_link_bytes_per_second: Some(50_000_000_000),
+                    shared_cache_segments: std::collections::BTreeSet::from([storage::Segment {
+                        epoch: 1,
+                        ordinal: 2,
+                    }]),
+                    has_other_epoch: true,
+                }),
+            },
+            MainProcessResponse::Operated {
                 reply: OperatedReply::Rank(RankReports::None),
             },
+            MainProcessResponse::Reclaim {
+                gpu: [7; 16],
+                bytes: 1 << 30,
+            },
+            MainProcessResponse::LiftReclaim { gpu: [7; 16] },
             MainProcessResponse::Error {
                 error: MainProcessResponseError {
                     message: "device fault on decode".into(),
