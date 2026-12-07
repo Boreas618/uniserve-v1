@@ -385,14 +385,22 @@ impl Buckets {
 const HOT_STARTUP_PASSTHROUGH: usize = 8;
 
 /// Maximum number of progress (decode/verify) sizes per `(function, capacity, microbatches, extent)`
-/// group warmed synchronously in the foreground at startup.
-const HOT_DECODE_CAP: usize = 6;
+/// group warmed synchronously in the foreground at startup. Covers standard 9-tier decode/verify
+/// ladders (`[1, 2, 4, 8, 16, 24, 32, 48, 64]`) in full without lazy first-replay instantiation on
+/// intermediate tiers (`2`, `8`, `32`).
+const HOT_DECODE_CAP: usize = 12;
+
+/// Low-concurrency sampled decode/verify row tiers warmed alongside greedy decode buckets so
+/// sampled or `logprobs=True` workloads do not hit synchronous on-demand capture and first-replay
+/// `cuGraphInstantiate` right across an epoch switchover.
+const HOT_SAMPLED_DECODE_TIERS: [u32; 4] = [1, 4, 8, 16];
 
 /// Picks the minimal foreground bucket subset that must be captured and instantiated before an
 /// epoch or runner starts serving: all expert-join and media buckets, up to [`HOT_DECODE_CAP`]
 /// greedy decode/verify sizes per progress group (falling back to sampled decode when no greedy
-/// decode exists), and the largest greedy prefill bucket (or largest prefill bucket) per prefill
-/// group. Preserves the relative order of `buckets`.
+/// decode exists), low-concurrency sampled decode/verify tiers ([`HOT_SAMPLED_DECODE_TIERS`]),
+/// and the largest and smallest greedy prefill buckets plus the smallest `PREFILL_OUTPUT` bucket
+/// (when present) per prefill group. Preserves the relative order of `buckets`.
 pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
     if buckets.len() <= HOT_STARTUP_PASSTHROUGH {
         return buckets.to_vec();
@@ -405,9 +413,15 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
     type Family<'a> = (&'a str, u32, u32, BatchExtent);
     let mut decode_greedy: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
         std::collections::BTreeMap::new();
+    let mut decode_sampled: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
+        std::collections::BTreeMap::new();
     let mut decode_any: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
         std::collections::BTreeMap::new();
     let mut prefill_greedy: std::collections::BTreeMap<Family<'_>, &Bucket> =
+        std::collections::BTreeMap::new();
+    let mut prefill_greedy_smallest: std::collections::BTreeMap<Family<'_>, &Bucket> =
+        std::collections::BTreeMap::new();
+    let mut prefill_output_smallest: std::collections::BTreeMap<Family<'_>, &Bucket> =
         std::collections::BTreeMap::new();
     let mut prefill_any: std::collections::BTreeMap<Family<'_>, &Bucket> =
         std::collections::BTreeMap::new();
@@ -426,16 +440,37 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
         if bucket.is_decode() {
             if bucket.mode.greedy {
                 decode_greedy.entry(family).or_default().push(bucket);
+            } else {
+                decode_sampled.entry(family).or_default().push(bucket);
             }
             decode_any.entry(family).or_default().push(bucket);
         } else if bucket.is_prefill() {
-            let better =
+            let larger =
                 |held: &Bucket, next: &Bucket| (next.tokens, next.rows) > (held.tokens, held.rows);
+            let smaller =
+                |held: &Bucket, next: &Bucket| (next.tokens, next.rows) < (held.tokens, held.rows);
             if bucket.mode == StepMode::PREFILL_GREEDY {
                 prefill_greedy
                     .entry(family)
                     .and_modify(|held| {
-                        if better(held, bucket) {
+                        if larger(held, bucket) {
+                            *held = bucket;
+                        }
+                    })
+                    .or_insert(bucket);
+                prefill_greedy_smallest
+                    .entry(family)
+                    .and_modify(|held| {
+                        if smaller(held, bucket) {
+                            *held = bucket;
+                        }
+                    })
+                    .or_insert(bucket);
+            } else if bucket.mode == StepMode::PREFILL_OUTPUT {
+                prefill_output_smallest
+                    .entry(family)
+                    .and_modify(|held| {
+                        if smaller(held, bucket) {
                             *held = bucket;
                         }
                     })
@@ -444,7 +479,7 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
             prefill_any
                 .entry(family)
                 .and_modify(|held| {
-                    if better(held, bucket) {
+                    if larger(held, bucket) {
                         *held = bucket;
                     }
                 })
@@ -470,9 +505,26 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
         }
     }
 
+    // Also include low-concurrency sampled decode/verify tiers so sampled or `logprobs=True`
+    // steps hit already-instantiated graphs immediately after promotion.
+    for mut sampled in decode_sampled.into_values() {
+        sampled.sort_by_key(|b| (b.rows, b.tokens));
+        for target_rows in HOT_SAMPLED_DECODE_TIERS {
+            if let Some(bucket) = sampled.iter().find(|b| b.rows >= target_rows) {
+                selected.insert((*bucket).clone());
+            }
+        }
+    }
+
     for (family, fallback) in prefill_any {
         let chosen = prefill_greedy.remove(&family).unwrap_or(fallback);
         selected.insert(chosen.clone());
+    }
+    for bucket in prefill_greedy_smallest.into_values() {
+        selected.insert(bucket.clone());
+    }
+    for bucket in prefill_output_smallest.into_values() {
+        selected.insert(bucket.clone());
     }
 
     buckets
@@ -695,7 +747,7 @@ mod tests {
     fn planned_shape(function: &'static str, requests: u32, tokens: u32) -> hlse::schedule::Bucket {
         use hlse::schedule::Bucket as Planned;
         let flags = match function {
-            "decode" | "chain" => Planned::PROGRESS,
+            "decode" | "chain" | "verify" => Planned::PROGRESS,
             "expert_join" => Planned::JOIN,
             _ => 0,
         };
@@ -1057,15 +1109,21 @@ mod tests {
         assert!(all.len() > 200);
 
         let hot = hot_startup_buckets(&all);
-        // 5 greedy decode buckets + 1 largest greedy prefill bucket.
-        assert_eq!(hot.len(), 6);
+        // 5 greedy decode buckets + 3 low-concurrency sampled decode tiers (1, 8, 16)
+        // + largest/smallest greedy prefill + smallest prefill_output.
+        assert_eq!(hot.len(), 11);
         assert!(hot.contains(&Bucket::decode(64, true)));
         assert!(hot.contains(&Bucket::decode(1, true)));
+        assert!(hot.contains(&Bucket::decode(1, false)));
+        assert!(hot.contains(&Bucket::decode(8, false)));
+        assert!(hot.contains(&Bucket::decode(16, false)));
         assert!(hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(hot.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
+        assert!(hot.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_OUTPUT)));
 
         let planned = load_plan_buckets(&all);
-        // 6 hot buckets + largest of decode_sampled, prefill_scored, prefill_output, prefill_write.
-        assert_eq!(planned.len(), 10);
+        // 11 hot buckets + largest of decode_sampled, prefill_scored, prefill_output, prefill_write.
+        assert_eq!(planned.len(), 15);
         assert!(planned.contains(&Bucket::decode(64, false)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
@@ -1097,5 +1155,61 @@ mod tests {
             ordered[2],
             Bucket::prefill(1, 8192, StepMode::PREFILL_WRITE)
         );
+    }
+
+    #[test]
+    fn hot_startup_buckets_covers_speculative_sampled_and_small_prefill_tiers() {
+        let mut shapes = Vec::new();
+        for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
+            shapes.push(planned_shape("verify", rows, rows * 4));
+        }
+        for rows in [8, 16, 32, 64] {
+            for tokens in [
+                8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+            ] {
+                if tokens >= rows {
+                    shapes.push(planned_shape("prefill", rows, tokens));
+                }
+            }
+        }
+        let buckets = Buckets::from_planned(&shapes, true).unwrap();
+        let all: Vec<Bucket> = buckets.capture_order().cloned().collect();
+        // 9*2 verify + 58*4 prefill = 250 buckets (Qwen3.6 TP4 layout).
+        assert_eq!(all.len(), 250);
+
+        let hot = hot_startup_buckets(&all);
+        // All 9 verify_greedy tiers + 4 verify_sampled ([1,4,8,16]) + largest/smallest
+        // prefill_greedy + smallest prefill_output = 16 buckets.
+        assert_eq!(hot.len(), 16);
+
+        let verify = |rows: u32, greedy: bool| Bucket {
+            function: "verify".into(),
+            mode: if greedy {
+                StepMode::DECODE_GREEDY
+            } else {
+                StepMode::DECODE_SAMPLED
+            },
+            rows,
+            tokens: rows * 4,
+            extent: BatchExtent::None,
+            serves: None,
+            capacity: 0,
+            microbatches: 1,
+        };
+        for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
+            assert!(
+                hot.contains(&verify(rows, true)),
+                "missing verify_greedy/{rows}"
+            );
+        }
+        for rows in [1, 4, 8, 16] {
+            assert!(
+                hot.contains(&verify(rows, false)),
+                "missing verify_sampled/{rows}"
+            );
+        }
+        assert!(hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_GREEDY)));
+        assert!(hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_OUTPUT)));
     }
 }
