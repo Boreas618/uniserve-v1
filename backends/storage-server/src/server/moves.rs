@@ -139,7 +139,10 @@ impl Server {
                 }
             }
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
-            let caller_dep_epoch = Some((dep_id, epoch));
+            // `Request::Restore` is a daemon control-plane head (`epoch == 0`) restoring weights
+            // (which may belong to an older epoch being woken or rolled back to), not an engine
+            // epoch fighting a starting successor.
+            let caller_dep_epoch = Some((dep_id, 0));
             for (&loc, &needed_bytes) in &per_gpu_bytes {
                 let shortfall =
                     self.compute_shortfall(caller_dep_epoch, loc, needed_bytes, true, None);

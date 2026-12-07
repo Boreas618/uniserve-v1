@@ -284,6 +284,55 @@ pub open spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < targets.len() ==> targets[i] != targets[j]
 }
 
+/// Same-deployment epoch monotonicity for one reclaim target:
+/// - Pending admissions (`allow_self == false`) may only target strictly older epochs of the same
+///   deployment (`tgt.0 == d ==> tgt.1 < e`), never self or a starting successor.
+/// - Physical driver overruns (`allow_self == true`) may target self or older epochs of the same
+///   deployment (`tgt.0 == d ==> tgt.1 <= e`), never a starting successor.
+/// - Targets in other deployments (`tgt.0 != d`) are unrestricted.
+pub open spec fn target_monotone(
+    self_dep: Option<DeploymentId>,
+    self_ep: Option<EpochId>,
+    allow_self: bool,
+    tgt: (DeploymentId, EpochId),
+) -> bool {
+    match (self_dep, self_ep) {
+        (Some(d), Some(e)) => {
+            if e > 0 && tgt.0 == d {
+                if allow_self {
+                    tgt.1 <= e
+                } else {
+                    tgt.1 < e
+                }
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+pub open spec fn targets_monotone(
+    targets: Seq<(DeploymentId, EpochId)>,
+    self_dep: Option<DeploymentId>,
+    self_ep: Option<EpochId>,
+    allow_self: bool,
+) -> bool {
+    forall|i: int|
+        0 <= i < targets.len() ==> target_monotone(self_dep, self_ep, allow_self, #[trigger] targets[i])
+}
+
+/// Same-deployment epoch monotonicity for an overrun owned by `owner` against `live_procs`.
+pub open spec fn overrun_targets_monotone(
+    live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
+    owner: WindowOwner,
+    targets: Seq<(DeploymentId, EpochId)>,
+) -> bool {
+    forall|pi: int|
+        0 <= pi < live_procs.len() && owner == WindowOwner::Proc(live_procs[pi].0) ==>
+            targets_monotone(targets, Some(live_procs[pi].1), Some(live_procs[pi].2), true)
+}
+
 pub open spec fn demands_has(
     demands: Seq<ReclaimDemand>,
     gpu: LocationId,
@@ -388,6 +437,7 @@ pub open spec fn spec_wf_core(
         &&& (entry.targets@.len() > 0 ==> entry.bytes > 0)
         &&& owner_live(live_procs, entry.requester)
         &&& targets_unique(entry.targets@)
+        &&& targets_monotone(entry.targets@, entry.deployment, entry.epoch, false)
     })
 }
 
@@ -404,6 +454,7 @@ pub open spec fn spec_wf_overruns(
         &&& ov.bytes > 0
         &&& owner_live(live_procs, ov.owner)
         &&& targets_unique(ov.targets@)
+        &&& overrun_targets_monotone(live_procs, ov.owner, ov.targets@)
     })
 }
 
@@ -1566,6 +1617,7 @@ impl ReclaimQueue {
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
+                    &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(d), Some(e)) => !demands_has(prev_demands, pe.gpu, d, e),
                         _ => true,
@@ -1618,6 +1670,7 @@ impl ReclaimQueue {
                         &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                         &&& owner_live(self.live_procs@, pe.requester)
                         &&& targets_unique(pe.targets@)
+                        &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                         &&& (match (pe.deployment, pe.epoch) {
                             (Some(d), Some(e)) => !demands_has(prev_demands, pe.gpu, d, e),
                             _ => true,
@@ -1634,6 +1687,12 @@ impl ReclaimQueue {
                             assert(self.pending@[s].id == kept@[a].id);
                         } else {
                             assert(kept@[a].targets@ =~= src_e.targets@);
+                            assert(targets_monotone(
+                                kept@[a].targets@,
+                                kept@[a].deployment,
+                                kept@[a].epoch,
+                                false,
+                            ));
                             assert forall|ti: int| 0 <= ti < kept@[a].targets@.len() implies {
                                 let tgt = #[trigger] kept@[a].targets@[ti];
                                 demands_has(prev_demands, kept@[a].gpu, tgt.0, tgt.1)
@@ -2270,6 +2329,7 @@ impl ReclaimQueue {
                     &&& pe.requester != owner
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
+                    &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(d), Some(e)) => !demands_has(prev_demands, pe.gpu, d, e),
                         _ => true,
@@ -2291,6 +2351,15 @@ impl ReclaimQueue {
                     gpu: entry.gpu,
                     reason: ReclaimRefusal::RequesterGone,
                 });
+                proof {
+                    assert forall|a: int| 0 <= a < kept@.len() implies {
+                        let pe = #[trigger] kept@[a];
+                        exists|s: int| 0 <= s < pi + 1 && self.pending@[s].id == pe.id
+                    } by {
+                        let s = choose|s: int| 0 <= s < pi && self.pending@[s].id == kept@[a].id;
+                        assert(0 <= s < pi + 1 && self.pending@[s].id == kept@[a].id);
+                    };
+                }
             } else {
                 let ghost prev_kept = kept@;
                 proof {
@@ -2298,6 +2367,7 @@ impl ReclaimQueue {
                     assert(pe.targets@.len() > 0 ==> pe.bytes > 0);
                     assert(owner_live(self.live_procs@, pe.requester));
                     assert(targets_unique(pe.targets@));
+                    assert(targets_monotone(pe.targets@, pe.deployment, pe.epoch, false));
                 }
                 kept.push(PendingEntry {
                     id: entry.id,
@@ -2316,6 +2386,7 @@ impl ReclaimQueue {
                         &&& ke.requester != owner
                         &&& owner_live(self.live_procs@, ke.requester)
                         &&& targets_unique(ke.targets@)
+                        &&& targets_monotone(ke.targets@, ke.deployment, ke.epoch, false)
                         &&& (match (ke.deployment, ke.epoch) {
                             (Some(d), Some(e)) => !demands_has(prev_demands, ke.gpu, d, e),
                             _ => true,
@@ -2332,6 +2403,12 @@ impl ReclaimQueue {
                         } else {
                             assert(kept@[a].targets@ =~= pe.targets@);
                             assert(targets_unique(kept@[a].targets@));
+                            assert(targets_monotone(
+                                kept@[a].targets@,
+                                kept@[a].deployment,
+                                kept@[a].epoch,
+                                false,
+                            ));
                             if let (Some(d), Some(e)) = (pe.deployment, pe.epoch) {
                                 if demands_has(prev_demands, pe.gpu, d, e) {
                                     let di = choose|di: int|
@@ -2381,6 +2458,7 @@ impl ReclaimQueue {
                     &&& ov.owner != owner
                     &&& owner_live(self.live_procs@, ov.owner)
                     &&& targets_unique(ov.targets@)
+                    &&& overrun_targets_monotone(self.live_procs@, ov.owner, ov.targets@)
                     &&& (forall|ti: int| 0 <= ti < ov.targets@.len() ==> {
                         let tgt = #[trigger] ov.targets@[ti];
                         demands_has(prev_demands, ov.gpu, tgt.0, tgt.1)
@@ -2413,6 +2491,7 @@ impl ReclaimQueue {
                         &&& kv.owner != owner
                         &&& owner_live(self.live_procs@, kv.owner)
                         &&& targets_unique(kv.targets@)
+                        &&& overrun_targets_monotone(self.live_procs@, kv.owner, kv.targets@)
                         &&& (forall|ti: int| 0 <= ti < kv.targets@.len() ==> {
                             let tgt = #[trigger] kv.targets@[ti];
                             demands_has(prev_demands, kv.gpu, tgt.0, tgt.1)
@@ -2431,6 +2510,11 @@ impl ReclaimQueue {
                         } else {
                             assert(kept_ov@[a].targets@ =~= src.targets@);
                             assert(targets_unique(kept_ov@[a].targets@));
+                            assert(overrun_targets_monotone(
+                                self.live_procs@,
+                                kept_ov@[a].owner,
+                                kept_ov@[a].targets@,
+                            ));
                             assert(self.overruns@[oi as int].owner == kept_ov@[a].owner);
                         }
                     };
@@ -2484,6 +2568,16 @@ impl ReclaimQueue {
                     let s = choose|s: int| 0 <= s < self.live_procs@.len() && self.live_procs@[s].0 == q;
                     assert(self.live_procs@[s].0 != p);
                 };
+                assert forall|ok: int| 0 <= ok < self.overruns@.len() implies
+                    overrun_targets_monotone(next_live@, self.overruns@[ok].owner, self.overruns@[ok].targets@) by {
+                    let ov = self.overruns@[ok];
+                    assert forall|npi: int|
+                        0 <= npi < next_live@.len() && ov.owner == WindowOwner::Proc(next_live@[npi].0) implies
+                            targets_monotone(ov.targets@, Some(next_live@[npi].1), Some(next_live@[npi].2), true) by {
+                        let s = choose|s: int| 0 <= s < self.live_procs@.len() && self.live_procs@[s] == next_live@[npi];
+                        assert(ov.owner == WindowOwner::Proc(self.live_procs@[s].0));
+                    };
+                };
             }
             self.live_procs = next_live;
         }
@@ -2528,9 +2622,11 @@ impl ReclaimQueue {
         raw: &Vec<(DeploymentId, EpochId)>,
         self_dep: Option<DeploymentId>,
         self_ep: Option<EpochId>,
+        allow_self: bool,
     ) -> (res: Vec<(DeploymentId, EpochId)>)
         ensures
             targets_unique(res@),
+            targets_monotone(res@, self_dep, self_ep, allow_self),
     {
         let mut out: Vec<(DeploymentId, EpochId)> = Vec::new();
         let mut i: usize = 0;
@@ -2538,14 +2634,17 @@ impl ReclaimQueue {
             invariant
                 0 <= i <= raw@.len(),
                 targets_unique(out@),
+                targets_monotone(out@, self_dep, self_ep, allow_self),
             decreases raw@.len() - i,
         {
             let pair = raw[i];
-            let is_self = match (self_dep, self_ep) {
-                (Some(d), Some(e)) => pair.0 == d && pair.1 == e,
+            let forbidden = match (self_dep, self_ep) {
+                (Some(d), Some(e)) => {
+                    e > 0 && pair.0 == d && if allow_self { pair.1 > e } else { pair.1 >= e }
+                }
                 _ => false,
             };
-            if !is_self {
+            if !forbidden {
                 let mut seen = false;
                 let mut j: usize = 0;
                 while j < out.len() && !seen
@@ -2601,6 +2700,21 @@ impl ReclaimQueue {
                         assert(self.live_procs@[idx].0 == q);
                     }
                 }
+            };
+            assert forall|ok: int| 0 <= ok < self.overruns@.len() implies
+                overrun_targets_monotone(self.live_procs@, self.overruns@[ok].owner, self.overruns@[ok].targets@) by {
+                let ov = self.overruns@[ok];
+                assert(owner_live(prev_live, ov.owner));
+                assert forall|pi: int|
+                    0 <= pi < self.live_procs@.len() && ov.owner == WindowOwner::Proc(self.live_procs@[pi].0) implies
+                        targets_monotone(ov.targets@, Some(self.live_procs@[pi].1), Some(self.live_procs@[pi].2), true) by {
+                    if pi == prev_live.len() {
+                        let old_idx = choose|idx: int| 0 <= idx < prev_live.len() && prev_live[idx].0 == proc_id;
+                        assert(prev_live[old_idx].0 == proc_id);
+                    } else {
+                        assert(self.live_procs@[pi] == prev_live[pi]);
+                    }
+                };
             };
         }
         // Re-emit every standing non-exhausted reclaim demand for `(deployment, epoch)` (covering
@@ -2723,7 +2837,30 @@ impl ReclaimQueue {
         if !self.is_owner_live(owner) {
             return;
         }
-        let targets = Self::dedup_targets(&raw_targets, None, None);
+        let (owner_dep, owner_ep) = match owner {
+            WindowOwner::Proc(pid) => match self.find_live(pid) {
+                Some(li) => (Some(self.live_procs[li].1), Some(self.live_procs[li].2)),
+                None => (None, None),
+            },
+            WindowOwner::TransferServer => (None, None),
+        };
+        let targets = Self::dedup_targets(&raw_targets, owner_dep, owner_ep, true);
+        proof {
+            assert(overrun_targets_monotone(self.live_procs@, owner, targets@)) by {
+                match owner {
+                    WindowOwner::TransferServer => {}
+                    WindowOwner::Proc(pid) => {
+                        let li = choose|li: int| 0 <= li < self.live_procs@.len() && self.live_procs@[li].0 == pid;
+                        assert forall|pi: int|
+                            0 <= pi < self.live_procs@.len() && owner == WindowOwner::Proc(self.live_procs@[pi].0) implies
+                                targets_monotone(targets@, Some(self.live_procs@[pi].1), Some(self.live_procs@[pi].2), true) by {
+                            assert(self.live_procs@[pi].0 == self.live_procs@[li].0);
+                            assert(pi == li);
+                        };
+                    }
+                }
+            };
+        }
         let notify = Self::clone_targets(&targets);
         let prev_bytes = match self.find_overrun(owner, gpu, item) {
             Some(oi) => {
@@ -2893,7 +3030,7 @@ impl ReclaimQueue {
             self.outputs.push_back(ReclaimOutput::PendingQueued { id, gpu });
             return;
         }
-        let targets = Self::dedup_targets(&raw_targets, deployment, epoch);
+        let targets = Self::dedup_targets(&raw_targets, deployment, epoch, false);
         if targets.len() == 0 {
             self.outputs.push_back(ReclaimOutput::PendingRefused {
                 id,
@@ -3042,7 +3179,7 @@ impl ReclaimQueue {
 
         let ghost prev_pending = self.pending@;
         let ghost prev_demands = self.demands@;
-        let targets = Self::dedup_targets(&raw_targets, deployment, epoch);
+        let targets = Self::dedup_targets(&raw_targets, deployment, epoch, false);
         if targets.len() == 0 {
             let entry = self.pending.remove(idx);
             self.outputs.push_back(ReclaimOutput::PendingRefused {
@@ -3136,6 +3273,7 @@ impl ReclaimQueue {
                 &&& (entry.targets@.len() > 0 ==> entry.bytes > 0)
                 &&& owner_live(self.live_procs@, entry.requester)
                 &&& targets_unique(entry.targets@)
+                &&& targets_monotone(entry.targets@, entry.deployment, entry.epoch, false)
             } by {
                 if i != idx as int {
                     assert(self.pending@[i] == prev_pending[i]);
@@ -3455,6 +3593,7 @@ impl ReclaimQueue {
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
+                    &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                         _ => true,
@@ -3495,6 +3634,7 @@ impl ReclaimQueue {
                     assert(src_e.targets@.len() > 0 ==> src_e.bytes > 0);
                     assert(owner_live(self.live_procs@, src_e.requester));
                     assert(targets_unique(src_e.targets@));
+                    assert(targets_monotone(src_e.targets@, src_e.deployment, src_e.epoch, false));
                 }
                 kept.push(PendingEntry {
                     id: entry.id,
@@ -3512,6 +3652,7 @@ impl ReclaimQueue {
                         &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                         &&& owner_live(self.live_procs@, pe.requester)
                         &&& targets_unique(pe.targets@)
+                        &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                         &&& (match (pe.deployment, pe.epoch) {
                             (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                             _ => true,
@@ -3528,6 +3669,12 @@ impl ReclaimQueue {
                         } else {
                             assert(kept@[a].targets@ =~= src_e.targets@);
                             assert(targets_unique(kept@[a].targets@));
+                            assert(targets_monotone(
+                                kept@[a].targets@,
+                                kept@[a].deployment,
+                                kept@[a].epoch,
+                                false,
+                            ));
                             if let (Some(pd), Some(pe_ep)) = (src_e.deployment, src_e.epoch) {
                                 if demands_has(prev_demands, src_e.gpu, pd, pe_ep) {
                                     let di = choose|di: int|
@@ -3603,6 +3750,7 @@ impl ReclaimQueue {
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
+                    &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                         _ => true,
@@ -3643,6 +3791,7 @@ impl ReclaimQueue {
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
+                    &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                         _ => true,
@@ -3676,13 +3825,15 @@ impl ReclaimQueue {
                         }
                         assert forall|ti: int| 0 <= ti < next_pending@[a].targets@.len() implies {
                             let tgt = #[trigger] next_pending@[a].targets@[ti];
-                            demands_has(prev_demands, next_pending@[a].gpu, tgt.0, tgt.1)
+                            &&& demands_has(prev_demands, next_pending@[a].gpu, tgt.0, tgt.1)
+                            &&& target_monotone(next_pending@[a].deployment, next_pending@[a].epoch, false, tgt)
                         } by {
                             let f = next_pending@[a].targets@[ti];
                             assert(Self::targets_prefix_has(src_e.targets@, src_e.targets@.len() as int, f));
                             let s = choose|s: int| 0 <= s < src_e.targets@.len() && src_e.targets@[s] == f;
                             let tgt = src_e.targets@[s];
                             assert(demand_covers(prev_demands, src_e.gpu, tgt.0, tgt.1, src_e.bytes));
+                            assert(target_monotone(src_e.deployment, src_e.epoch, false, tgt));
                         };
                         assert(self.pending@[pi as int].id == next_pending@[a].id);
                     }
@@ -3713,6 +3864,7 @@ impl ReclaimQueue {
                     &&& ov.bytes > 0
                     &&& owner_live(self.live_procs@, ov.owner)
                     &&& targets_unique(ov.targets@)
+                    &&& overrun_targets_monotone(self.live_procs@, ov.owner, ov.targets@)
                     &&& (forall|ti: int| 0 <= ti < ov.targets@.len() ==> {
                         let tgt = #[trigger] ov.targets@[ti];
                         demands_has(prev_demands, ov.gpu, tgt.0, tgt.1)
@@ -3747,6 +3899,7 @@ impl ReclaimQueue {
                     &&& kv.bytes > 0
                     &&& owner_live(self.live_procs@, kv.owner)
                     &&& targets_unique(kv.targets@)
+                    &&& overrun_targets_monotone(self.live_procs@, kv.owner, kv.targets@)
                     &&& (forall|ti: int| 0 <= ti < kv.targets@.len() ==> {
                         let tgt = #[trigger] kv.targets@[ti];
                         demands_has(prev_demands, kv.gpu, tgt.0, tgt.1)
@@ -3772,6 +3925,41 @@ impl ReclaimQueue {
                             let s = choose|s: int| 0 <= s < src_ov.targets@.len() && src_ov.targets@[s] == f;
                             let tgt = src_ov.targets@[s];
                             assert(demands_has(prev_demands, src_ov.gpu, tgt.0, tgt.1));
+                        };
+                        assert(overrun_targets_monotone(self.live_procs@, next_overruns@[a].owner, next_overruns@[a].targets@)) by {
+                            assert forall|lpi: int|
+                                0 <= lpi < self.live_procs@.len()
+                                && next_overruns@[a].owner == WindowOwner::Proc(self.live_procs@[lpi].0) implies
+                                    targets_monotone(
+                                        next_overruns@[a].targets@,
+                                        Some(self.live_procs@[lpi].1),
+                                        Some(self.live_procs@[lpi].2),
+                                        true,
+                                    ) by {
+                                assert(targets_monotone(
+                                    src_ov.targets@,
+                                    Some(self.live_procs@[lpi].1),
+                                    Some(self.live_procs@[lpi].2),
+                                    true,
+                                ));
+                                assert forall|ti: int| 0 <= ti < next_overruns@[a].targets@.len() implies
+                                    target_monotone(
+                                        Some(self.live_procs@[lpi].1),
+                                        Some(self.live_procs@[lpi].2),
+                                        true,
+                                        #[trigger] next_overruns@[a].targets@[ti],
+                                    ) by {
+                                    let f = next_overruns@[a].targets@[ti];
+                                    assert(Self::targets_prefix_has(src_ov.targets@, src_ov.targets@.len() as int, f));
+                                    let s = choose|s: int| 0 <= s < src_ov.targets@.len() && src_ov.targets@[s] == f;
+                                    assert(target_monotone(
+                                        Some(self.live_procs@[lpi].1),
+                                        Some(self.live_procs@[lpi].2),
+                                        true,
+                                        src_ov.targets@[s],
+                                    ));
+                                };
+                            };
                         };
                         assert(self.overruns@[oi as int].owner == next_overruns@[a].owner);
                     }
@@ -3851,6 +4039,7 @@ impl ReclaimQueue {
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
+                    &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                         _ => true,
@@ -3888,6 +4077,7 @@ impl ReclaimQueue {
                     assert(src_e.targets@.len() > 0 ==> src_e.bytes > 0);
                     assert(owner_live(self.live_procs@, src_e.requester));
                     assert(targets_unique(src_e.targets@));
+                    assert(targets_monotone(src_e.targets@, src_e.deployment, src_e.epoch, false));
                 }
                 kept.push(PendingEntry {
                     id: entry.id,
@@ -3905,6 +4095,7 @@ impl ReclaimQueue {
                         &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                         &&& owner_live(self.live_procs@, pe.requester)
                         &&& targets_unique(pe.targets@)
+                        &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                         &&& (match (pe.deployment, pe.epoch) {
                             (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                             _ => true,
@@ -3921,6 +4112,12 @@ impl ReclaimQueue {
                         } else {
                             assert(kept@[a].targets@ =~= src_e.targets@);
                             assert(targets_unique(kept@[a].targets@));
+                            assert(targets_monotone(
+                                kept@[a].targets@,
+                                kept@[a].deployment,
+                                kept@[a].epoch,
+                                false,
+                            ));
                             if let (Some(pd), Some(pe_ep)) = (src_e.deployment, src_e.epoch) {
                                 if demands_has(prev_demands, src_e.gpu, pd, pe_ep) {
                                     let di = choose|di: int|
@@ -4732,5 +4929,104 @@ mod tests {
                 reason: ReclaimRefusal::NothingToReclaim,
             }]
         );
+    }
+
+    #[test]
+    fn older_epoch_never_targets_newer_same_deployment_epoch() {
+        let mut q = ReclaimQueue::new();
+        connect(&mut q, 10, 1, 1);
+        connect(&mut q, 20, 1, 2);
+        connect(&mut q, 30, 2, 5);
+        let _ = machine::drain(&mut q);
+
+        // Epoch 2 queues a pending admission targeting older epoch (1, 1).
+        q.take(ReclaimInput::Enqueue {
+            id: 400,
+            requester: WindowOwner::Proc(20),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(2),
+            bytes: 128,
+            targets: vec![(1, 1)],
+        });
+        let _ = machine::drain(&mut q);
+        assert_eq!(q.pending_on(0), vec![400]);
+
+        // Epoch 1 settles an overrun whose raw targets include newer same-deployment epoch (1, 2)
+        // plus itself (1, 1): `(1, 2)` must be stripped by same-deployment monotonicity while
+        // `(1, 1)` self-absorption is preserved and epoch 2's pending entry 400 is NOT evicted.
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::Proc(10),
+            gpu: 0,
+            item: 7,
+            bytes: 256,
+            targets: vec![(1, 2), (1, 1)],
+        });
+        let out = machine::drain(&mut q);
+        assert!(!q.has_demand_targeting(0, 1, 2));
+        assert!(q.has_demand_targeting(0, 1, 1));
+        assert_eq!(q.pending_on(0), vec![400]);
+        assert!(out.contains(&ReclaimOutput::SendReclaim {
+            proc_id: 10,
+            gpu: 0,
+            deployment: 1,
+            epoch: 1,
+            bytes: 256,
+        }));
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, ReclaimOutput::PendingRefused { id: 400, .. }))
+        );
+
+        // Clear overrun and lift epoch 2's demand so epoch 1 can try enqueuing directly.
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::Proc(10),
+            gpu: 0,
+            item: 7,
+            bytes: 0,
+            targets: Vec::new(),
+        });
+        q.take(ReclaimInput::Resolve {
+            id: 400,
+            granted: true,
+        });
+        let _ = machine::drain(&mut q);
+
+        // Epoch 1 enqueue targeting newer same-deployment epoch (1, 2) is stripped -> refused
+        // (`NothingToReclaim`) without creating any demand on (1, 2).
+        q.take(ReclaimInput::Enqueue {
+            id: 401,
+            requester: WindowOwner::Proc(10),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(1),
+            bytes: 64,
+            targets: vec![(1, 2)],
+        });
+        assert_eq!(
+            machine::drain(&mut q),
+            vec![ReclaimOutput::PendingRefused {
+                id: 401,
+                requester: WindowOwner::Proc(10),
+                gpu: 0,
+                reason: ReclaimRefusal::NothingToReclaim,
+            }]
+        );
+        assert!(!q.has_demand_targeting(0, 1, 2));
+
+        // Cross-deployment targeting `(2, 5)` from `(1, 1)` remains permitted.
+        q.take(ReclaimInput::Enqueue {
+            id: 402,
+            requester: WindowOwner::Proc(10),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(1),
+            bytes: 64,
+            targets: vec![(1, 2), (2, 5)],
+        });
+        let out = machine::drain(&mut q);
+        assert!(out.contains(&ReclaimOutput::PendingQueued { id: 402, gpu: 0 }));
+        assert!(!q.has_demand_targeting(0, 1, 2));
+        assert!(q.has_demand_targeting(0, 2, 5));
     }
 }

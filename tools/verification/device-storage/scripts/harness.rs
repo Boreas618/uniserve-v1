@@ -752,26 +752,26 @@ fn no_exhausted_check_on_promote() {
     step_reclaim(
         &mut q,
         ReclaimInput::SetOverrun {
-            owner: WindowOwner::Proc(1),
+            owner: WindowOwner::Proc(2),
             gpu: GPU,
             item: 1,
             bytes: 100,
-            targets: vec![(1, 2)],
+            targets: vec![(1, 1)],
         },
     );
-    step_reclaim(&mut q, ReclaimInput::Reclaimed { proc_id: 2, gpu: GPU, exhausted: true });
+    step_reclaim(&mut q, ReclaimInput::Reclaimed { proc_id: 1, gpu: GPU, exhausted: true });
     premise(
-        q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2 && d.exhausted),
+        q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 1 && d.exhausted),
         "target epoch is marked exhausted under standing overrun demand",
     );
     step_reclaim(
         &mut q,
         ReclaimInput::Enqueue {
             id: 1,
-            requester: WindowOwner::Proc(1),
+            requester: WindowOwner::Proc(2),
             gpu: GPU,
             deployment: Some(1),
-            epoch: Some(1),
+            epoch: Some(2),
             bytes: 0,
             targets: Vec::new(),
         },
@@ -779,7 +779,7 @@ fn no_exhausted_check_on_promote() {
     premise(q.pending_on(GPU) == vec![1], "zero-shortfall waiter queued");
     let outs = step_reclaim(
         &mut q,
-        ReclaimInput::Promote { id: 1, bytes: 50, targets: vec![(1, 2)] },
+        ReclaimInput::Promote { id: 1, bytes: 50, targets: vec![(1, 1)] },
     );
     if !q.pending_on(GPU).is_empty()
         || !outs.iter().any(|o| matches!(
@@ -809,27 +809,27 @@ fn refuse_zero_shortfall_on_exhausted() {
     step_reclaim(
         &mut q,
         ReclaimInput::SetOverrun {
-            owner: WindowOwner::Proc(1),
+            owner: WindowOwner::Proc(2),
             gpu: GPU,
             item: 1,
             bytes: 100,
-            targets: vec![(1, 2)],
+            targets: vec![(1, 1)],
         },
     );
     step_reclaim(
         &mut q,
         ReclaimInput::Enqueue {
             id: 1,
-            requester: WindowOwner::Proc(1),
+            requester: WindowOwner::Proc(2),
             gpu: GPU,
             deployment: Some(1),
-            epoch: Some(1),
+            epoch: Some(2),
             bytes: 0,
             targets: Vec::new(),
         },
     );
     premise(q.pending_on(GPU) == vec![1], "zero-shortfall waiter queued");
-    let outs = step_reclaim(&mut q, ReclaimInput::Reclaimed { proc_id: 2, gpu: GPU, exhausted: true });
+    let outs = step_reclaim(&mut q, ReclaimInput::Reclaimed { proc_id: 1, gpu: GPU, exhausted: true });
     if !q.pending_on(GPU).contains(&1)
         || outs.iter().any(|o| matches!(o, ReclaimOutput::PendingRefused { id: 1, .. }))
     {
@@ -855,6 +855,67 @@ fn drop_overrun_demand_on_death() {
     step_reclaim(
         &mut q,
         ReclaimInput::SetOverrun {
+            owner: WindowOwner::Proc(2),
+            gpu: GPU,
+            item: 1,
+            bytes: 100,
+            targets: vec![(1, 1)],
+        },
+    );
+    premise(
+        q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 1 && d.bytes == 100),
+        "overrun demand stands against predecessor epoch 1",
+    );
+    step_reclaim(&mut q, ReclaimInput::ProcGone { proc_id: 1 });
+    if !q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 1 && d.bytes == 100) {
+        violated(
+            "OverrunDemandKept",
+            format!("overrun demand against epoch 1 dropped on predecessor death: demands={:?}", q.demands()),
+        );
+    }
+    let outs = step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 3, deployment: 1, epoch: 1, reclaimable: true },
+    );
+    if !outs.iter().any(|o| matches!(
+        o,
+        ReclaimOutput::SendReclaim { proc_id: 3, gpu, deployment: 1, epoch: 1, bytes: 100 } if *gpu == GPU
+    )) {
+        violated(
+            "OverrunDemandKept",
+            format!("restarting predecessor proc 3 did not receive overrun reclaim demand: outs={outs:?}"),
+        );
+    }
+}
+
+/// An older epoch must never target a strictly newer epoch of the same deployment via `SetOverrun`
+/// or `Enqueue`, nor evict the starting successor's pending admission.
+fn allow_newer_epoch_target() {
+    let mut q = ReclaimQueue::new();
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 1, deployment: 1, epoch: 1, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 2, deployment: 1, epoch: 2, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::Enqueue {
+            id: 1,
+            requester: WindowOwner::Proc(2),
+            gpu: GPU,
+            deployment: Some(1),
+            epoch: Some(2),
+            bytes: 50,
+            targets: vec![(1, 1)],
+        },
+    );
+    premise(q.pending_on(GPU) == vec![1], "successor epoch 2 queued waiting on epoch 1");
+    let outs = step_reclaim(
+        &mut q,
+        ReclaimInput::SetOverrun {
             owner: WindowOwner::Proc(1),
             gpu: GPU,
             item: 1,
@@ -862,28 +923,17 @@ fn drop_overrun_demand_on_death() {
             targets: vec![(1, 2)],
         },
     );
-    premise(
-        q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2 && d.bytes == 100),
-        "overrun demand stands against predecessor epoch 2",
-    );
-    step_reclaim(&mut q, ReclaimInput::ProcGone { proc_id: 2 });
-    if !q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2 && d.bytes == 100) {
+    if q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2)
+        || q.pending_on(GPU) != vec![1]
+        || outs.iter().any(|o| matches!(o, ReclaimOutput::PendingRefused { id: 1, .. }))
+    {
         violated(
-            "OverrunDemandKept",
-            format!("overrun demand against epoch 2 dropped on predecessor death: demands={:?}", q.demands()),
-        );
-    }
-    let outs = step_reclaim(
-        &mut q,
-        ReclaimInput::ProcConnected { proc_id: 3, deployment: 1, epoch: 2, reclaimable: true },
-    );
-    if !outs.iter().any(|o| matches!(
-        o,
-        ReclaimOutput::SendReclaim { proc_id: 3, gpu, deployment: 1, epoch: 2, bytes: 100 } if *gpu == GPU
-    )) {
-        violated(
-            "OverrunDemandKept",
-            format!("restarting predecessor proc 3 did not receive overrun reclaim demand: outs={outs:?}"),
+            "EpochMonotoneTargets",
+            format!(
+                "older epoch 1 overrun targeted newer epoch 2: demands={:?} pending={:?} outs={outs:?}",
+                q.demands(),
+                q.pending_on(GPU),
+            ),
         );
     }
 }
@@ -1006,7 +1056,7 @@ fn no_outside_limit_admission() {
 }
 
 fn main() {
-    let scenarios: [(&str, fn()); 27] = [
+    let scenarios: [(&str, fn()); 28] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
@@ -1028,6 +1078,7 @@ fn main() {
         ("RefuseZeroShortfallOnExhausted", refuse_zero_shortfall_on_exhausted),
         ("DropOverrunDemandOnDeath", drop_overrun_demand_on_death),
         ("WindowBlockDropsRequest", window_block_drops_request),
+        ("AllowNewerEpochTarget", allow_newer_epoch_target),
         ("NoBatchAdmission", no_batch_admission),
         ("BatchStatedAdmission", batch_stated_admission),
         ("NoBatchDeviceAdmission", no_batch_device_admission),

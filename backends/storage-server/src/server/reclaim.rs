@@ -403,7 +403,7 @@ impl Waiter for RestoreWaiter {
         server
             .names
             .find_deployment(&self.deployment)
-            .map(|dep| (dep, self.epoch))
+            .map(|dep| (dep, 0))
     }
 
     fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
@@ -1173,29 +1173,46 @@ impl Server {
     }
 
     /// Returns reclaimable `(deployment, epoch)` holders on `location`:
-    /// - excludes `caller_dep_epoch` first;
-    /// - if `allow_self_fallback` is true and no other epoch holds reclaimable memory (single-epoch
-    ///   OOM recovery or overrun absorption), falls back to `caller_dep_epoch` if it is reclaimable.
+    /// - enforces same-deployment epoch monotonicity for engine epochs (`caller_epoch > 0`): an
+    ///   engine epoch never targets itself or any newer epoch of its own deployment
+    ///   (`dep == caller_dep ==> epoch < caller_epoch`), while cross-deployment epochs remain
+    ///   eligible;
+    /// - control-plane callers (`None` for Transfer Server, or `epoch == 0` for daemon `Restore`)
+    ///   may reclaim any live engine epoch, targeting only each deployment's oldest epoch when
+    ///   multiple epochs coexist;
+    /// - if `allow_self_fallback` is true and no older/other epoch holds reclaimable memory
+    ///   (single-epoch OOM recovery or overrun absorption), falls back to `caller_dep_epoch`
+    ///   itself (never to a newer epoch of the same deployment).
     fn reclaim_targets(
         &self,
         location: LocationId,
         caller_dep_epoch: Option<(DeploymentId, u64)>,
         allow_self_fallback: bool,
     ) -> Vec<(DeploymentId, u64)> {
+        let is_control_plane = matches!(caller_dep_epoch, None | Some((_, 0)));
         let holders = self.ledger.gpu_epoch_holders(location);
         let mut targets: Vec<(DeploymentId, u64)> = holders
             .iter()
             .copied()
             .filter(|&(dep, epoch)| {
                 self.reclaim.queue.is_reclaimable_epoch(dep, epoch)
-                    && Some((dep, epoch)) != caller_dep_epoch
+                    && match caller_dep_epoch {
+                        Some((caller_dep, caller_epoch))
+                            if caller_epoch > 0 && dep == caller_dep =>
+                        {
+                            epoch < caller_epoch
+                        }
+                        _ => true,
+                    }
             })
             .collect();
         if targets.is_empty() && allow_self_fallback {
             if let Some((dep, epoch)) = caller_dep_epoch
-                && self.reclaim.queue.is_reclaimable_epoch(dep, epoch)
+                && epoch > 0
             {
-                targets.push((dep, epoch));
+                if self.reclaim.queue.is_reclaimable_epoch(dep, epoch) {
+                    targets.push((dep, epoch));
+                }
             } else {
                 targets = holders
                     .into_iter()
@@ -1216,11 +1233,11 @@ impl Server {
         if !cache_holders.is_empty() {
             targets = cache_holders;
         }
-        // When a non-epoch caller (such as the Transfer Server retaining its CUDA context during an
-        // epoch switch) triggers reclaim while multiple epochs of the same deployment coexist on
-        // `location`, target only each deployment's oldest epoch so a starting successor is never
-        // marked as a reclaim target against its own switch.
-        if caller_dep_epoch.is_none() && targets.len() > 1 {
+        // When a control-plane caller (such as the Transfer Server retaining its CUDA context or
+        // the daemon restoring offloaded weights) triggers reclaim while multiple epochs of the
+        // same deployment coexist on `location`, target only each deployment's oldest epoch so a
+        // starting successor is never marked as a reclaim target against its own switch.
+        if is_control_plane && targets.len() > 1 {
             let mut oldest_by_dep: BTreeMap<DeploymentId, u64> = BTreeMap::new();
             for &(dep, epoch) in &targets {
                 oldest_by_dep

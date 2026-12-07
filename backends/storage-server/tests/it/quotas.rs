@@ -2962,3 +2962,259 @@ fn transfer_server_overrun_does_not_poison_starting_successor_private_reserve() 
 
     let _succ_worker = succ_thread.join().unwrap();
 }
+
+/// Regression test for `#442` #1 (same-deployment epoch monotonicity): when older epoch 1 triggers
+/// a `WindowEnd` overrun (or a guarded raise) while starting successor epoch 2 already holds
+/// `CacheSegment`s and has a pending admission in `ReclaimQueue`, epoch 1 must NEVER target epoch 2
+/// or evict epoch 2's pending admission. Instead, epoch 1 self-absorbs its own overrun, and once
+/// epoch 1 releases KV cache, epoch 2's pending admission succeeds cleanly.
+#[test]
+fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
+    use ::storage::protocol::{
+        Event, Link, LinkBandwidth, LinkEnd, Location, Request as ServerRequest, Segment,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let host_link = Link {
+        source: LinkEnd::Host,
+        destination: LinkEnd::Host,
+    };
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: host_link,
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 10)],
+            },
+            &[],
+        )
+        .unwrap();
+    transfer.wait_response(meas_id, None, None).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    // Epoch 1 head + worker: 50 B process + 700 B CacheSegment = 750 B.
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 50)])
+        .unwrap();
+
+    let pred_alloc = std::thread::spawn(move || {
+        let (sid, record, _) = pred_worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                700,
+                Some(Segment {
+                    epoch: 1,
+                    ordinal: 0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(record.bytes, 700);
+        (pred_worker, sid)
+    });
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Allocate { request, .. }, _)) => {
+                let fd = memfd(&[0u8; 700]);
+                let id = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes: 700,
+                            fabric: None,
+                            failure: None,
+                        },
+                        &[fd.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(id, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected event allocating epoch 1 cache segment: {other:?}"),
+        }
+    }
+    let (mut pred_worker, pred_seg_id) = pred_alloc.join().unwrap();
+    pred_worker
+        .put(
+            vec![pred_seg_id],
+            vec![tensor(key(0x61), "arena", 0, 0, Sharing::Private)],
+        )
+        .unwrap();
+
+    // Epoch 2 head + worker: 50 B process + 200 B CacheSegment = 250 B (total 1000 / 1000).
+    let mut succ_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 2,
+            generation: 2,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut succ_worker = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    succ_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 50)])
+        .unwrap();
+    let succ_alloc = std::thread::spawn(move || {
+        let (sid, record, _) = succ_worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                200,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(record.bytes, 200);
+        (succ_worker, sid)
+    });
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Allocate { request, .. }, _)) => {
+                let fd = memfd(&[0u8; 200]);
+                let id = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes: 200,
+                            fabric: None,
+                            failure: None,
+                        },
+                        &[fd.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(id, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected event allocating epoch 2 cache segment: {other:?}"),
+        }
+    }
+    let (mut succ_worker, succ_seg_id) = succ_alloc.join().unwrap();
+    succ_worker
+        .put(
+            vec![succ_seg_id],
+            vec![tensor(key(0x62), "arena", 0, 0, Sharing::Private)],
+        )
+        .unwrap();
+
+    // Epoch 2 queues a 150 B admission; epoch 1 receives `Event::Reclaim(150)`.
+    let succ_thread = std::thread::spawn(move || {
+        succ_worker
+            .reserve(GPU, 2000, None, vec![(StorageTag::Private, 150)])
+            .expect("epoch 2 pending reserve must not be evicted by epoch 1 overrun");
+        succ_worker
+    });
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!(gpu, GPU);
+            assert_eq!(bytes, 150);
+        }
+        other => panic!("expected Event::Reclaim(150) on epoch 1, got {other:?}"),
+    }
+
+    // While epoch 2 is queued in `ReclaimQueue` AND holds `cache_segment 2/0`, older epoch 1
+    // settles a 200 B `WindowEnd` overrun: epoch 1 must self-absorb (`Event::Reclaim(200)` to
+    // epoch 1) and must NOT target epoch 2 or evict epoch 2's pending reserve.
+    let wb = pred_worker
+        .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+        .unwrap();
+    pred_worker.wait_response(wb, None, Some(deadline)).unwrap();
+    let we = pred_worker
+        .submit(
+            &ServerRequest::WindowEnd {
+                gpu: GPU,
+                total: 2000,
+                tag: StorageTag::Private,
+                bytes: 200,
+            },
+            &[],
+        )
+        .unwrap();
+    pred_worker.wait_response(we, None, Some(deadline)).unwrap();
+
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!(gpu, GPU);
+            assert_eq!(bytes, 200);
+        }
+        other => panic!("expected self-absorption Event::Reclaim(200) on epoch 1, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            succ_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(50))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "newer epoch 2 must NEVER receive Event::Reclaim from older epoch 1's overrun"
+    );
+
+    // Epoch 1 releases its 700 B segment -> overrun absorbs and epoch 2's reserve succeeds!
+    pred_worker.retain(Vec::new(), Vec::new()).unwrap();
+    pred_head.reclaimed(GPU, false).unwrap();
+    let _succ_worker = succ_thread.join().unwrap();
+
+    // Now epoch 1 tries a guarded raise past the 1000 B quota while epoch 2 still holds
+    // `cache_segment 2/0` (200 B): epoch 1 must be refused immediately (`Quota`) without
+    // targeting epoch 2.
+    let err = pred_worker
+        .reserve(GPU, 2000, None, vec![(StorageTag::Private, 600)])
+        .expect_err("older epoch 1 guarded raise must not target newer epoch 2");
+    assert!(
+        format!("{err:#}").contains("Quota") || format!("{err:#}").contains("quota"),
+        "expected quota refusal, got {err:#}"
+    );
+    assert!(
+        matches!(
+            succ_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(50))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "newer epoch 2 must NEVER receive Event::Reclaim from older epoch 1's raise"
+    );
+}

@@ -56,6 +56,7 @@ MC_Reclaim NoExhaustedCheckOnPromote Safety
 MC_Reclaim RefuseZeroShortfallOnExhausted Safety
 MC_Reclaim DropOverrunDemandOnDeath Safety
 MC_Reclaim WindowBlockDropsRequest Safety
+MC_Reclaim AllowNewerEpochTarget Safety
 "
 
 # configuration and the witnesses it must violate.

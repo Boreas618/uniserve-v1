@@ -55,12 +55,15 @@
 (*   - `WindowBlockDropsRequest`: dropping a zero-shortfall request behind *)
 (*     an active window instead of queuing FIFO -> breaks                  *)
 (*     NoWindowBlockDrop.                                                  *)
+(*   - `AllowNewerEpochTarget`: allowing an older epoch to target a newer  *)
+(*     epoch of the same deployment -> breaks EpochMonotoneTargets.        *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Gpus,       \* set of GPUs
     Epochs,     \* set of epochs (e.g. {"e1", "e2"})
+    EpochRank,  \* [Epochs -> Nat]: strictly increasing epoch number within deployment
     Owners,     \* set of owners (processes / Transfer Server)
     OwnerEpoch, \* [Owners -> Epochs]
     Reqs,       \* finite set of request ids
@@ -77,6 +80,7 @@ NoExhaustedCheckOnPromote == H("NoExhaustedCheckOnPromote")
 RefuseZeroShortfallOnExhausted == H("RefuseZeroShortfallOnExhausted")
 DropOverrunDemandOnDeath == H("DropOverrunDemandOnDeath")
 WindowBlockDropsRequest == H("WindowBlockDropsRequest")
+AllowNewerEpochTarget == H("AllowNewerEpochTarget")
 
 VARIABLES
     alive,      \* [Owners -> BOOLEAN]: whether the owner process is currently connected
@@ -282,26 +286,36 @@ EnterWindow(w, g) ==
            /\ UNCHANGED <<win, win2>>
     /\ UNCHANGED <<alive, held, reclaimable, pqueue, req, overrun, demand, notified>>
 
+\* Holders on `g` eligible as reclaim targets for epoch `e` of the same deployment:
+\* strictly older epochs (`EpochRank[e2] < EpochRank[e]`), unless `AllowNewerEpochTarget` is injected.
+OlderHolders(g, e) ==
+    IF AllowNewerEpochTarget
+    THEN {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
+    ELSE {e2 \in Epochs : EpochRank[e2] < EpochRank[e] /\ held[<<g, e2>>] > 0}
+
 \* Driver operation inside the held window settles and exits the window:
 \* - If `DeviceUsage(g) + delta <= Room[g]`, books `delta` directly into `held`.
-\* - If `delta = 1` and `DeviceUsage(g) = Room[g]` (physical growth past soft/room bound) and
-\*   another epoch holds memory on `g`, records an unabsorbed `overrun` of 1 segment targeting
-\*   other holders, raising the unified standing `demand` (and evicting any pending waiter of a
-\*   targeted epoch).
+\* - If `delta = 1` and `DeviceUsage(g) = Room[g]` (physical growth past soft/room bound), records
+\*   an unabsorbed `overrun` of 1 segment targeting strictly older holders, or falling back to `e`
+\*   itself (self-absorption) when no older holder exists; never targets a newer epoch of the same
+\*   deployment.
 SettleAndExitWindow(w, g, delta) ==
     /\ alive[w]
     /\ (win[g] = w \/ w \in win2[g])
     /\ delta \in 0..1
     /\ LET e == OwnerEpoch[w]
-           otherHolders == {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
+           olderHolders == OlderHolders(g, e)
+           ovTargets == IF olderHolders # {} THEN olderHolders
+                        ELSE IF held[<<g, e>>] > 0 THEN {e}
+                        ELSE {}
            fits == DeviceUsage(g) + delta <= Room[g]
-           canOverrun == ~fits /\ delta = 1 /\ overrun[<<w, g>>].bytes = 0 /\ otherHolders # {}
+           canOverrun == ~fits /\ delta = 1 /\ overrun[<<w, g>>].bytes = 0 /\ ovTargets # {}
        IN /\ (fits \/ canOverrun)
           /\ IF fits THEN
                  /\ held' = [held EXCEPT ![<<g, e>>] = @ + delta]
                  /\ UNCHANGED <<pqueue, req, overrun, demand, notified>>
              ELSE
-                 LET ov1 == [overrun EXCEPT ![<<w, g>>] = [bytes |-> 1, targets |-> otherHolders]]
+                 LET ov1 == [overrun EXCEPT ![<<w, g>>] = [bytes |-> 1, targets |-> ovTargets]]
                      demRaw == RecomputeDemands(req, ov1, demand)
                      reqEv == EvictTargetedReqs(req, demRaw)
                      dem1 == RecomputeDemands(reqEv, ov1, demRaw)
@@ -309,7 +323,7 @@ SettleAndExitWindow(w, g, delta) ==
                     /\ req' = reqEv
                     /\ pqueue' = SyncPendingQueues(pqueue, reqEv)
                     /\ demand' = dem1
-                    /\ notified' = NotifyTargets(notified, dem1, g, otherHolders)
+                    /\ notified' = NotifyTargets(notified, dem1, g, ovTargets)
                     /\ UNCHANGED held
     /\ IF win[g] = w THEN
            /\ IF Len(wqueue[g]) > 0 THEN
@@ -349,7 +363,7 @@ SubmitReq(r, w, g, ask) ==
     /\ alive[w]
     /\ ask \in 1..MaxAsk
     /\ LET e == OwnerEpoch[w]
-           otherHolders == {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
+           otherHolders == OlderHolders(g, e)
            mustQueue == (win[g] # None /\ win[g] # w) \/ Len(pqueue[g]) > 0 \/ OverrunOn(g) > 0
            fits == DeviceUsage(g) + OverrunOn(g) + ask <= Room[g]
        IN IF demand[<<g, e>>].on THEN
@@ -409,7 +423,7 @@ PromoteHead(r) ==
     /\ LET g == req[r].gpu
            e == req[r].epoch
            ask == req[r].ask
-           otherHolders == {e2 \in Epochs : e2 # e /\ held[<<g, e2>>] > 0}
+           otherHolders == OlderHolders(g, e)
        IN /\ win[g] = None
           /\ Len(pqueue[g]) > 0 /\ Head(pqueue[g]) = r
           /\ DeviceUsage(g) + OverrunOn(g) + ask > Room[g]
@@ -639,6 +653,14 @@ NoZeroShortfallExhaustedRefusal ==
 NoWindowBlockDrop ==
     \A r \in Reqs : req[r].st # "dropped"
 
+EpochMonotoneTargets ==
+    /\ \A r \in Reqs :
+          req[r].st = "pending" =>
+              \A e \in req[r].targets : EpochRank[e] < EpochRank[req[r].epoch]
+    /\ \A w \in Owners, g \in Gpus :
+          overrun[<<w, g>>].bytes > 0 =>
+              \A e \in overrun[<<w, g>>].targets : EpochRank[e] <= EpochRank[OwnerEpoch[w]]
+
 Safety ==
     /\ DeviceBound
     /\ WindowExclusive
@@ -650,6 +672,7 @@ Safety ==
     /\ NoExhaustedPending
     /\ NoZeroShortfallExhaustedRefusal
     /\ NoWindowBlockDrop
+    /\ EpochMonotoneTargets
 
 PendingFinality == \A r \in Reqs : Pending(r) ~> (Granted(r) \/ Refused(r))
 
