@@ -2437,3 +2437,103 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
         );
     }
 }
+
+#[test]
+fn watch_intra_step_pacing_drains_at_collective_boundaries_and_launch_stride() {
+    use super::progress::IntraStepPace;
+    use super::worker::{
+        COLOCATED_INTER_STEP_PAUSE, COLOCATED_INTRA_STEP_BASE_YIELD,
+        COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES, COLOCATED_INTRA_STEP_LAUNCH_STRIDE,
+        COLOCATED_INTRA_STEP_MAX_YIELD, effective_inter_step_pause, effective_intra_step_pace,
+    };
+
+    // Colocated baseline pacing is always non-zero even before `SanitizerPacer` escalates, and
+    // scales monotonically under escalation while staying bounded.
+    assert_eq!(
+        effective_inter_step_pause(Duration::ZERO),
+        COLOCATED_INTER_STEP_PAUSE
+    );
+    assert_eq!(
+        effective_inter_step_pause(Duration::from_millis(5)),
+        COLOCATED_INTER_STEP_PAUSE
+    );
+    assert_eq!(
+        effective_inter_step_pause(Duration::from_millis(50)),
+        Duration::from_millis(50)
+    );
+
+    let base = effective_intra_step_pace(Duration::ZERO);
+    assert_eq!(base.yield_pause, COLOCATED_INTRA_STEP_BASE_YIELD);
+    assert_eq!(
+        base.collective_min_launches,
+        COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES
+    );
+    assert_eq!(base.launch_stride, COLOCATED_INTRA_STEP_LAUNCH_STRIDE);
+
+    let escalated = effective_intra_step_pace(Duration::from_millis(40));
+    assert!(escalated.yield_pause > base.yield_pause);
+    assert!(escalated.yield_pause <= COLOCATED_INTRA_STEP_MAX_YIELD);
+
+    let capped = effective_intra_step_pace(Duration::from_secs(10));
+    assert_eq!(capped.yield_pause, COLOCATED_INTRA_STEP_MAX_YIELD);
+
+    // Unarmed `Watch` records operators for diagnostics without triggering any stream drain.
+    let progress = Progress::default();
+    let watch = progress.watch(0);
+    for idx in 0..100 {
+        assert!(!watch.record_launch_and_should_pace("all_reduce", &format!("all_reduce/{idx}")));
+    }
+    assert_eq!(watch.pace_events(), 0);
+    assert_eq!(
+        progress.report()[0].operator.as_deref(),
+        Some("all_reduce/99")
+    );
+
+    // Armed `Watch` triggers at collective boundaries once `collective_min_launches` have issued,
+    // falls back to `launch_stride` for TP1 / non-collective sequences, resets on new steps, and
+    // automatically disarms when the RAII guard drops.
+    let pace = IntraStepPace {
+        collective_min_launches: 4,
+        launch_stride: 10,
+        yield_pause: Duration::from_millis(3),
+    };
+    {
+        let _guard = watch.pace_guard(Some(pace));
+        watch.step("step 1/5".to_owned());
+
+        // Early collectives before `collective_min_launches` do not drain prematurely.
+        assert!(!watch.record_launch_and_should_pace("rms_norm", "rms_norm/0"));
+        assert!(!watch.record_launch_and_should_pace("all_reduce", "all_reduce/0"));
+        assert!(!watch.record_launch_and_should_pace("linear", "linear/0"));
+        // 4th launch is a collective (`all_reduce_add_rms_norm`) -> triggers drain and resets count.
+        assert!(
+            watch.record_launch_and_should_pace(
+                "all_reduce_add_rms_norm",
+                "all_reduce_add_rms_norm/0"
+            )
+        );
+        assert_eq!(watch.pace_events(), 1);
+
+        // Non-collective launches (TP1 path) still drain cleanly at `launch_stride = 10`.
+        for idx in 0..9 {
+            assert!(!watch.record_launch_and_should_pace("linear", &format!("linear/{idx}")));
+        }
+        assert!(watch.record_launch_and_should_pace("linear", "linear/9"));
+        assert_eq!(watch.pace_events(), 2);
+
+        // Starting a new step resets the launch counter cleanly.
+        assert!(!watch.record_launch_and_should_pace("linear", "linear/a"));
+        assert!(!watch.record_launch_and_should_pace("linear", "linear/b"));
+        watch.step("step 2/5".to_owned());
+        assert!(!watch.record_launch_and_should_pace("all_reduce", "all_reduce/early"));
+        assert_eq!(watch.pace_events(), 2);
+    }
+
+    // After guard drop, pacing is disarmed cleanly.
+    for idx in 0..20 {
+        assert!(
+            !watch.record_launch_and_should_pace("all_reduce", &format!("all_reduce/post/{idx}"))
+        );
+    }
+    assert_eq!(watch.pace_events(), 2);
+}
