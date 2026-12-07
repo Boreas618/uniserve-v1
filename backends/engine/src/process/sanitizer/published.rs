@@ -23,7 +23,7 @@ use sha2::{Digest as _, Sha256};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, TensorRecord};
 
-use crate::memory::client::{StorageClient, StorageLaunch};
+use crate::storage::client::{StorageClient, StorageLaunch};
 
 use super::numeric_gate::CalibrationBaseline;
 use super::replay::{ReplayBatch, StepOutputs, SuiteOutputs};

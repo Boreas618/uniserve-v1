@@ -84,7 +84,7 @@ pub(crate) fn claim(
     launch: &EngineArgs,
     agreed: proto::Version,
 ) -> Result<(
-    crate::memory::client::StorageLaunch,
+    crate::storage::client::StorageLaunch,
     Vec<proto::process::Command>,
 )> {
     // The daemon keys this connection by the engine number, so a process that states none would
@@ -192,7 +192,7 @@ pub(crate) fn claim(
             claimed.claim.len()
         )
     })?;
-    let storage = crate::memory::client::StorageLaunch {
+    let storage = crate::storage::client::StorageLaunch {
         socket: claimed.socket,
         deployment: launch.deployment.clone(),
         claim: token,

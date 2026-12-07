@@ -24,11 +24,11 @@ use super::jobs::{Job, Lane, OperatedJob};
 use super::lifecycle::{self, Lifecycle};
 use super::{MainProcess, daemon};
 use crate::executor::messages::{RankOperation, RankReports};
-use crate::memory::client::StorageClient;
 use crate::process::ingress::{chat, handlers, router};
 use crate::process::topology::binding::{WeightBinding, WeightsUpdated};
 use crate::process::updates::{epoch, generation, operations};
 use crate::scheduler::Message;
+use crate::storage::client::StorageClient;
 
 impl MainProcess {
     /// States the lifecycle state the engine is in on every live front, `described` with what it

@@ -15,18 +15,18 @@ use super::model::ModelRunner;
 use crate::batch::Capacity;
 use crate::executor::Route;
 use crate::executor::peers::Remote;
-use crate::memory::client::unit_runs;
-use crate::memory::graph_pool::GraphPool;
-use crate::memory::pool::host_pages::HostParts;
-use crate::memory::pool::{
-    CacheRegions, KvCacheMemory, PageTable, Placement, Subregion as ArenaSubregion,
-};
 use crate::process::topology::binding::{self, Served};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graphs, LaunchBarrier};
 use crate::runner::media::{Captures, MediaRunner};
 use crate::runner::step;
 use crate::runner::{Runner, RunnerId};
+use crate::storage::client::unit_runs;
+use crate::storage::graph_pool::GraphPool;
+use crate::storage::pool::host_pages::HostParts;
+use crate::storage::pool::{
+    CacheRegions, KvStorage, PageTable, Placement, Subregion as ArenaSubregion,
+};
 use crate::worker::{Watermark, Worker};
 
 /// Opens every rank of `ranks` over the session `layout` opened and `opened` responded, whose
@@ -206,11 +206,11 @@ fn open_rank(
             // physical budget (`ro + rw == total`, 0 extra HBM).
             if let Some((_, ro_table)) = ro_spec {
                 let existing_ro: u32 = ro_table.iter().map(|&(_, _, u)| u).sum();
-                let warm_rw = crate::memory::pool::warm_rw_segments(units);
+                let warm_rw = crate::storage::pool::warm_rw_segments(units);
                 let creates = !standing_by && (!rank.replaces || ro_table.is_empty());
                 let (target_ro, target_rw) = if ro_table.is_empty() {
                     let target_total = if creates { rank.first.min(units) } else { 0 };
-                    crate::memory::pool::initial_dual_seed(units, (0, 0), target_total)
+                    crate::storage::pool::initial_dual_seed(units, (0, 0), target_total)
                 } else {
                     // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
                     // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always
@@ -244,7 +244,7 @@ fn open_rank(
                     // empty, `ImmutableArena` reserves its VA layout with all segments initially
                     // unmapped.
                     let mut segs =
-                        crate::memory::pool::segments::own(epoch, units, rank.unit, rank.unit)
+                        crate::storage::pool::segments::own(epoch, units, rank.unit, rank.unit)
                             .ok_or_else(|| {
                                 anyhow::anyhow!(
                                     "the dual arena's {units} units do not split into segments"
@@ -322,7 +322,7 @@ fn open_rank(
     let created = (created_rw, created_ro);
     let cache_config =
         model_runner.cache_config(Arc::clone(&layout), (units, rank.unit), segments, step);
-    let meta_cache = KvCacheMemory::meta(cache_config.clone())?;
+    let meta_cache = KvStorage::meta(cache_config.clone())?;
 
     let Some(client) = client.clone() else {
         // Steps 18 and 21-22 over owners that hold no device.
@@ -393,7 +393,7 @@ fn open_rank(
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
     // The arena's step pages lie after its region's memory in the same view.
-    let cache = KvCacheMemory::open_with_rw(
+    let cache = KvStorage::open_with_rw(
         cache_config,
         initial_rw_segments,
         defer_shared_prefix,
@@ -527,7 +527,7 @@ fn media_runner(
     rank: &TextRank,
     (graphs, buffers): (Graphs, Option<ops::Context>),
     stream: Option<Stream>,
-    cache: &Arc<Mutex<KvCacheMemory>>,
+    cache: &Arc<Mutex<KvStorage>>,
 ) -> Result<MediaRunner> {
     if rank.union.is_some() {
         bail!("a model of no token step routes no expert, so its ranks join no expert union");
@@ -1113,7 +1113,7 @@ fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<(u
 /// every peer's rank serves, in rank order. The ranks of a group state alike.
 ///
 /// A cache group's page seed is `storage::key::page_seed` of its page identity
-/// (`KvCacheMemory::page_identities`) for the identity of the weights every rank of the deployment
+/// (`KvStorage::page_identities`) for the identity of the weights every rank of the deployment
 /// serves, in rank order (`crate::process::binding::page_identity`): what the weight binding keys
 /// the ranks' pages by, so a block computed by other weights or in another layout is another
 /// block.
@@ -1216,7 +1216,7 @@ pub(crate) fn capacities(
 pub(crate) struct SanitizerRankMemory {
     /// The device memory the runner's activation region lies in, kept for as long as the runner
     /// addresses it.
-    pub(crate) region: Arc<crate::memory::allocation::Storage>,
+    pub(crate) region: Arc<crate::storage::allocation::Storage>,
     /// Exact bytes of `region`.
     pub(crate) region_bytes: usize,
     /// The stream the runner computes on.
@@ -1228,22 +1228,22 @@ const SANITIZER_VMM_GRANULARITY: usize = 2 * 1024 * 1024;
 
 /// One unit of a sanitizer rank's `PoisonPool` arena: the largest page alignment, so every class's
 /// blocks align cleanly without excess padding.
-const SANITIZER_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
+const SANITIZER_UNIT: u64 = crate::storage::pool::layout::MAX_ALIGN;
 
 /// Exact attention workspace bytes lent to the sanitizer's bounded replay batches (`32 MiB`,
 /// replacing the serving engine's `512 MiB` workspace sized for 128 concurrent 131K-token
 /// requests; `trtllm-gen` adapts dynamically to `workspace_bytes - counter`).
 pub(crate) const SANITIZER_ATTENTION_WORKSPACE_BYTES: u64 = 32 << 20;
 
-/// Exact [`crate::memory::pool::KvCacheConfig`] for a sanitizer rank with `units` arena units and
+/// Exact [`crate::storage::pool::KvCacheConfig`] for a sanitizer rank with `units` arena units and
 /// `slots` request slots: uses [`SANITIZER_ATTENTION_WORKSPACE_BYTES`] when the layout holds
 /// appended KV classes and `queue_depth = 1` (sanitizer steps execute synchronously one at a time).
 pub(crate) fn sanitizer_cache_config(
     model_runner: &ModelRunner,
-    layout: Arc<crate::memory::pool::CacheLayout>,
+    layout: Arc<crate::storage::pool::CacheLayout>,
     (units, unit_bytes): (u32, u64),
-    step: crate::memory::pool::StepCounts,
-) -> crate::memory::pool::KvCacheConfig {
+    step: crate::storage::pool::StepCounts,
+) -> crate::storage::pool::KvCacheConfig {
     let mut config = model_runner.cache_config(layout, (units, unit_bytes), None, step);
     if config.workspace_bytes > 0 {
         config.workspace_bytes = SANITIZER_ATTENTION_WORKSPACE_BYTES;
@@ -1409,10 +1409,10 @@ fn open_sanitizer_rank(
     );
     let mut booked = baseline.saturating_add(kv_total_bytes);
     crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
-    let mut cache = KvCacheMemory::open(
+    let mut cache = KvStorage::open(
         cache_config,
         (device, &[], super::SANITIZER_ENGINE_ID),
-        &crate::memory::exclusive::LocalStorage,
+        &crate::storage::exclusive::LocalStorage,
         &stream,
     )
     .context("opening the sanitizer rank's PoisonPool arena")?;
@@ -1441,7 +1441,7 @@ fn open_sanitizer_rank(
     let slot_bytes = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
     crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
-    let region = crate::memory::allocation::Storage::linear(device, region_bytes)
+    let region = crate::storage::allocation::Storage::linear(device, region_bytes)
         .context("allocating the sanitizer rank's activation region")?;
     let graphs = Graphs::new(
         stream.clone(),
@@ -1515,11 +1515,11 @@ fn open_sanitizer_rank(
 /// `sanitizer_config.memory_limit` or whole-GPU room, or if CUDA allocation fails.
 pub(crate) fn sanitizer_comparison(
     device: DeviceId,
-    client: Option<&crate::memory::client::StorageClient>,
+    client: Option<&crate::storage::client::StorageClient>,
     graphs: &Graphs,
     buckets: &[Bucket],
     memory_limit: u64,
-) -> Result<Option<(Arc<crate::memory::allocation::Storage>, usize, u64)>> {
+) -> Result<Option<(Arc<crate::storage::allocation::Storage>, usize, u64)>> {
     let peak = usize::try_from(graphs.shadow_peak(buckets))
         .context("a sanitizer rank's diagnostic comparison region exceeds the address space")?;
     if peak == 0 {
@@ -1534,7 +1534,7 @@ pub(crate) fn sanitizer_comparison(
         .checked_add(bytes as u64)
         .ok_or_else(|| anyhow::anyhow!("sanitizer diagnostic reservation overflow on {device}"))?;
     crate::process::sanitizer::worker::reserve_outside(client, device, next, memory_limit)?;
-    let region = crate::memory::allocation::Storage::linear(device, bytes).with_context(|| {
+    let region = crate::storage::allocation::Storage::linear(device, bytes).with_context(|| {
         let _ =
             crate::process::sanitizer::worker::reserve_outside(client, device, base, memory_limit);
         format!("allocating the sanitizer rank's offline diagnostic region of {bytes} bytes")

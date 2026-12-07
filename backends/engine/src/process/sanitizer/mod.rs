@@ -53,7 +53,7 @@ use proto::config::{EngineArgs, GraphOptions};
 use serde::{Deserialize, Serialize};
 use service::shm::ChildSection;
 
-use crate::memory::client::StorageLaunch;
+use crate::storage::client::StorageLaunch;
 
 pub(crate) use self::member::SanitizerMember;
 pub(crate) use self::numeric_gate::{GateMetrics, OperatorCheck, SanitizerSettings, Verdict};

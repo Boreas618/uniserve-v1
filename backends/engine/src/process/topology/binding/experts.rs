@@ -82,8 +82,8 @@ impl WeightBinding {
         replacement.loaded = true;
 
         // The ranks derive what copies give them from one copy manifest of the host, which they
-        // meet to compute ([`crate::memory::derive::host`]).
-        let shares = crate::memory::derive::host::HostPlan::shares(inputs.len());
+        // meet to compute ([`crate::storage::derive::host`]).
+        let shares = crate::storage::derive::host::HostPlan::shares(inputs.len());
         let orders: Vec<Result<Vec<(WeightKey, bool)>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = inputs
                 .iter()
@@ -579,4 +579,4 @@ impl WeightBinding {
     }
 }
 
-pub(crate) use crate::memory::weights::WeightsUpdated;
+pub(crate) use crate::storage::weights::WeightsUpdated;

@@ -14,8 +14,8 @@ use proto::config::GraphOptions;
 use proto::request::StandbyStorage;
 use tensor::DType;
 
-use crate::memory::context::{ContextLayout, StateField};
-use crate::memory::pool::CacheLayout;
+use crate::storage::context::{ContextLayout, StateField};
+use crate::storage::pool::CacheLayout;
 
 use super::group::{Leader, Lost, Member, Peers};
 use super::numeric_gate::{
@@ -751,7 +751,7 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
     let batch = sample_multi_row_batch(9, 8);
 
     // Compute exact compact bytes needed for 2 rows vs 4 rows.
-    let unit = crate::memory::pool::layout::MAX_ALIGN;
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
     let two_rows_compact = build_poison_layout(&layout, &[2, 2], Some(0)).total_bytes;
     let four_rows_compact = build_poison_layout(&layout, &[2; 4], Some(0)).total_bytes;
     let budget_for_two = two_rows_compact.div_ceil(unit) * unit;
@@ -1654,7 +1654,7 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     assert_eq!(shrink_prefix_caps(507, 64), vec![256, 128, 64]);
     assert!(shrink_prefix_caps(64, 64).is_empty());
 
-    let unit = crate::memory::pool::layout::MAX_ALIGN;
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
     let plan_4x507 = CalibratedPlan::build(&long_batch, &shape, 64).unwrap();
     let trimmed_4x256 = ReplayBatch {
         seq: long_batch.seq,
@@ -1946,7 +1946,7 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
         compact.total_bytes
     );
 
-    let unit = crate::memory::pool::layout::MAX_ALIGN;
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
     let dense_aligned = dense.total_bytes.div_ceil(unit) * unit;
     let compact_aligned = compact.total_bytes.div_ceil(unit) * unit;
     let fixed_plus_region = 116_000_000_u64;

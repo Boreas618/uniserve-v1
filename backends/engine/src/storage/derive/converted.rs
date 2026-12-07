@@ -29,7 +29,7 @@ use storage::manifest::{
 };
 use storage::protocol::Region;
 
-use crate::memory::manifest::WIDENED;
+use crate::storage::manifest::WIDENED;
 
 /// How the planned weights read the bytes of one staging: a run of the staging's bytes.
 type Position = u64;
@@ -960,8 +960,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::memory::manifest::storage;
-    use crate::memory::weights::storage_key;
+    use crate::storage::manifest::storage;
+    use crate::storage::weights::storage_key;
 
     /// Every layout's name reads back as the layout, padded and expanded ones among them.
     #[test]

@@ -1561,7 +1561,7 @@ fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
 
 #[test]
 fn multi_field_encoded_group_sharing_stored_bytes_copies_once_across_gpus() {
-    // Models a fused encoded weight (e.g. qkv_proj / gate_up_proj from `engine::memory::manifest`)
+    // Models a fused encoded weight (e.g. qkv_proj / gate_up_proj from `engine::storage::manifest`)
     // where multiple logical fields in the same `Encoding::Encoded` group declare the identical
     // stored byte span `[0..total_bytes)` and disjoint canonical offsets. Cross-GPU derivation
     // (e.g. DP 1 -> DP 2) must emit a single non-overlapping stored copy verified by `check_plan`.

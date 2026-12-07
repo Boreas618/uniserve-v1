@@ -8,7 +8,7 @@
 //!   bystander guard blocks (leading guard, interleaved bystander guards between slots, trailing
 //!   guard, plus every alignment gap and trailing arena byte).
 //! - Only the active slots' own allocated blocks are zero-initialized (matching serving
-//!   `KvCacheMemory::apply` semantics for masked attention tail positions and fresh recurrent
+//!   `KvStorage::apply` semantics for masked attention tail positions and fresh recurrent
 //!   states), while **every bystander/guard block and unallocated byte stays `0x7FC0_0000`**.
 //! - After candidate execution completes, every bystander range and unallocated tail is read back
 //!   and verified byte-for-byte against `0x7FC0_0000`. Any single modified byte (even writing
@@ -18,8 +18,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, OwnerId, Page, Request, RequestId};
 
-use crate::memory::pool::{CacheLayout, PageTable};
 use crate::process::topology::ranks::ProbeBlock;
+use crate::storage::pool::{CacheLayout, PageTable};
 
 /// Canonical IEEE-754 quiet NaN 32-bit word (`0x7FC0_0000`) written to every unallocated and
 /// bystander block of `PoisonPool` before every replay. Never zero-fill.

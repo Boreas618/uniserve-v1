@@ -478,7 +478,7 @@ pub(crate) struct MainProcess {
     pub(in crate::process) incompatible_predecessor: Option<crate::package::processor::Modules>,
     /// The Storage Server the engine's ranks map their storage from, which its shadow sandbox
     /// maps the serving weights from too.
-    pub(in crate::process) storage: Option<crate::memory::client::StorageLaunch>,
+    pub(in crate::process) storage: Option<crate::storage::client::StorageLaunch>,
     /// The engine's colocated sanitizer, which verifies every generation update before the
     /// engine prepares it (`sanitizer`); `None` before the engine serves, and for an engine of
     /// ranks on a peer or media-only deployments. Hold/run/parked invariants are owned by

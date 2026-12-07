@@ -12,11 +12,11 @@ use super::load::{Loaded, TextRank};
 use super::{
     Backing, LoadedRank, Meeting, bind, capacities, layout, load_ranks, open_ranks, spawn,
 };
-use crate::memory::client::StorageClient;
-use crate::memory::pool::KvCacheMemory;
 use crate::runner::graphs::Graphs;
 use crate::runner::model::Model;
 use crate::runner::step;
+use crate::storage::client::StorageClient;
+use crate::storage::pool::KvStorage;
 use std::sync::Arc;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, SLOTS, StorageServer, launch};
@@ -349,7 +349,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let (region, segments) = created[0].clone();
     let (ro_region, ro_segments) = created[1].clone();
     assert!(segments.is_empty(), "dual kv_rw must stay unsegmented");
-    let (expected_ro, _) = crate::memory::pool::initial_dual_seed(NUMBERING, (0, 0), HELD);
+    let (expected_ro, _) = crate::storage::pool::initial_dual_seed(NUMBERING, (0, 0), HELD);
     assert_eq!(ro_segments.len(), expected_ro as usize);
     let ro_held = ro_segments.len() as u32;
     lost.grant(&region, &segments).unwrap();
@@ -407,7 +407,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
 
     let created = open_ranks(&mut successors, &successor_open, &successor_opened).unwrap();
     assert_eq!(created.len(), 2);
-    let (target_ro, _) = crate::memory::pool::initial_dual_seed(NUMBERING, (0, 0), NUMBERING);
+    let (target_ro, _) = crate::storage::pool::initial_dual_seed(NUMBERING, (0, 0), NUMBERING);
     assert!(created[0].1.is_empty(), "dual kv_rw must stay unsegmented");
     let past_ro: Vec<(u64, u32)> = created[1]
         .1
@@ -437,7 +437,7 @@ fn drafting(drafts: u32) -> EngineArgs {
 
 /// The digest of `cache`'s layout: what names its device region, which an epoch's generations
 /// keep.
-fn layout_digest(cache: &std::sync::Mutex<KvCacheMemory>) -> [u8; 32] {
+fn layout_digest(cache: &std::sync::Mutex<KvStorage>) -> [u8; 32] {
     let mut digest = storage::key::Digest::new(b"layout");
     service::lock(cache).layout().digest(&mut digest);
     digest.finish()
@@ -468,7 +468,7 @@ fn a_shape_that_starts_speculating_steps_through_spare_pages_of_its_own() {
 
     // The spare pages each arena laid out at its open, and the bytes one page takes of every
     // layer field.
-    let laid = |cache: &std::sync::Mutex<KvCacheMemory>| {
+    let laid = |cache: &std::sync::Mutex<KvStorage>| {
         let cache = service::lock(cache);
         let per_token: u64 = cache.layout().fields.iter().map(|page| page.bytes).sum();
         (cache.step_counts().pages, per_token)

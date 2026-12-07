@@ -446,7 +446,7 @@ mod tests {
     use storage::{Location, Scope};
 
     use super::*;
-    use crate::memory::weights::storage_key;
+    use crate::storage::weights::storage_key;
 
     /// Query rows, key and value rows, output projection and norm of a model of hidden width 8,
     /// whose two query heads and two key-value heads of 4 channels split across tensor-parallel
@@ -907,7 +907,7 @@ mod tests {
 
     /// The ranks of a new tensor-parallel degree on one host derive from one manifest whose target
     /// holds all of them, each fixed on its GPU, as their meeting computes it
-    /// ([`crate::memory::derive::host`]): every weight a rank holds is mapped where its GPU
+    /// ([`crate::storage::derive::host`]): every weight a rank holds is mapped where its GPU
     /// retains it already and derived from copies of the GPUs holding it otherwise, the spans of
     /// each rank's derivable weights write that weight's record on the rank's GPU and nothing
     /// another rank derives, and the copies give the bytes a cold load would.
@@ -972,7 +972,7 @@ mod tests {
 
         for (rank, (own, keys)) in targets.iter().enumerate() {
             let (derivable, mapped) =
-                crate::memory::derive::derivable(&manifest, rank as u32, keys.len());
+                crate::storage::derive::derivable(&manifest, rank as u32, keys.len());
             // A weight the rank's GPU retains already (one both degrees hold whole) is mapped in
             // place; every other is derived.
             for (position, key) in keys.iter().enumerate() {

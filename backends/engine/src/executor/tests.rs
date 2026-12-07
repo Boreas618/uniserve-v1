@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use crate::batch::{BatchId, BatchOutput, CallOutput, CallStatus, Columns, ScheduleOutput, Shape};
 use crate::executor::Route;
-use crate::memory::pool::{BlockCopy, PageTable};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
+use crate::storage::pool::{BlockCopy, PageTable};
 use crate::worker::Watermark;
 use crate::worker::completion::Status;
 use crossbeam_channel::Receiver;

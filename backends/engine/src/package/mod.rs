@@ -49,11 +49,11 @@ use service::lock;
 use tensor::{DType, Tensor};
 use weights::CheckpointLoader;
 
-use crate::memory::context::{self, ContextLayout, StateField};
-use crate::memory::pool::Blocks;
-use crate::memory::pool::View;
 use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
+use crate::storage::context::{self, ContextLayout, StateField};
+use crate::storage::pool::Blocks;
+use crate::storage::pool::View;
 use host::{Files, Overwritten, Replaced, ShapeHost, TensorHost};
 pub(crate) use host::{element, package_element};
 use shapes::{

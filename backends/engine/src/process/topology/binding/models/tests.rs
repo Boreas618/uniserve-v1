@@ -16,11 +16,11 @@ use testkit::StorageServer;
 use weights::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 
 use super::{Drafting, Loaded};
-use crate::memory::client::{StorageClient, StorageLaunch};
-use crate::memory::graph_pool::GraphPool;
-use crate::memory::weights::WeightStore;
 use crate::process::topology::binding::{ModelLoad, Rank, Target, WeightBinding};
 use crate::runner::RunnerId;
+use crate::storage::client::{StorageClient, StorageLaunch};
+use crate::storage::graph_pool::GraphPool;
+use crate::storage::weights::WeightStore;
 
 const DEPLOYMENT: &str = "model";
 const GROUP: &str = "text";

@@ -41,8 +41,8 @@ use proto::request::wire::{DeviceMemory, PoolMemory};
 use storage::StorageTag;
 
 use crate::error::{Error, Result};
-use crate::memory::client::{StorageClient, quota_limit};
 use crate::runner::RunnerId;
+use crate::storage::client::{StorageClient, quota_limit};
 use service::lock;
 
 /// What a device's pools map, as the pools' reservation last reserved it: published at every

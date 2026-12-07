@@ -81,12 +81,12 @@ use super::ranks::{
 };
 use super::shapes::{lowered, step_budget};
 use crate::executor::{Executor, WorkerExecutor};
-use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::parallel::{Rendezvous, SERVING};
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::updates::{epoch, operations};
 use crate::scheduler::{Ceilings, ceilings};
 use crate::scheduler::{Message, Output, Scheduler};
+use crate::storage::client::{StorageClient, StorageLaunch};
 
 /// The started epoch: its schedulers and the ranks they drive (module documentation).
 pub struct Engine {
@@ -684,7 +684,7 @@ pub(crate) type Loading = (
 /// differently, here and on peers.
 pub(crate) fn start(
     launch: &EngineArgs,
-    storage: &crate::memory::client::StorageLaunch,
+    storage: &crate::storage::client::StorageLaunch,
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
 ) -> Result<Engine> {

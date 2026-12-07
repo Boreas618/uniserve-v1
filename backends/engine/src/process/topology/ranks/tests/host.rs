@@ -9,10 +9,10 @@ use storage::runtime::{Medium, Open, Region};
 use tensor::DType;
 use testkit::serving::{DEPLOYMENT, StorageServer, launch};
 
-use crate::memory::client::StorageClient;
-use crate::memory::context::{ContextLayout, StateField};
-use crate::memory::pool::CacheLayout;
 use crate::process::topology::ranks::text_layout;
+use crate::storage::client::StorageClient;
+use crate::storage::context::{ContextLayout, StateField};
+use crate::storage::pool::CacheLayout;
 
 /// The key-value heads of the fixture's model, which a group of `tensor` ranks splits evenly.
 const HEADS: usize = 4;
@@ -413,7 +413,7 @@ fn switch_host_attachments_size_from_tail_and_grow_incrementally() {
     assert!(!first[0].is_growth);
     assert_eq!(first[0].attachment.region.limit, 6_785);
     let expected_first_active =
-        crate::memory::pool::host_pages::page_aligned_units(12, 6_785, bytes[0], PAGE_SIZE);
+        crate::storage::pool::host_pages::page_aligned_units(12, 6_785, bytes[0], PAGE_SIZE);
     assert_eq!(first[0].attachment.region.units, expected_first_active);
     assert!(first[0].attachment.region.units < 6_785);
     assert_eq!(first[0].limit_bytes, 6_785 * bytes[0] * 2);
@@ -437,7 +437,7 @@ fn switch_host_attachments_size_from_tail_and_grow_incrementally() {
     assert!(!second[0].is_growth);
     assert_eq!(second[0].attachment.region.limit, 500);
     let expected_class1_active =
-        crate::memory::pool::host_pages::page_aligned_units(5, 500, bytes[1], PAGE_SIZE);
+        crate::storage::pool::host_pages::page_aligned_units(5, 500, bytes[1], PAGE_SIZE);
     assert_eq!(second[0].attachment.region.units, expected_class1_active);
 
     // Growing class 0 past `expected_first_active` emits an in-place growth plan with `limit_bytes = 0`.
@@ -480,7 +480,7 @@ fn switch_host_attachments_size_from_tail_and_grow_incrementally() {
 
 #[test]
 fn page_aligned_units_matches_gdn_and_kv_arm64_page_boundaries() {
-    use crate::memory::pool::host_pages::page_aligned_units;
+    use crate::storage::pool::host_pages::page_aligned_units;
 
     const ARM64_PAGE: u64 = 65_536;
     // Attention KV (`655,360 B` = 10 × 64 KiB): stride = 1 unit (exact).

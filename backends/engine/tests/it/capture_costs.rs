@@ -21,10 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
-use engine::memory::pool::PageTable;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Costs, FirstUses, Graph, Graphs};
 use engine::runner::{Forward, Runner};
+use engine::storage::pool::PageTable;
 use engine::worker::{Error, Result};
 use ops::Generation;
 use ops::gemm::WeightOrder;

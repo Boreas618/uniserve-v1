@@ -10,7 +10,7 @@
 //! model again for them, through the rank's own store: every weight the rank maps already is
 //! returned as it is, and only the drafter's weights are published, when it starts speculating.
 //! The
-//! load runs twice, as an expert redistribution's does ([`crate::memory::reload`]): first over
+//! load runs twice, as an expert redistribution's does ([`crate::storage::reload`]): first over
 //! meta weights, which states what the shapes are measured with and the device bytes the
 //! drafter's weights take beside what serves ([`WeightBinding::meta_models`]), then on the
 //! device once the room is made ([`WeightBinding::load_models`]).
@@ -29,13 +29,13 @@ use service::lock;
 use weights::WeightKey;
 
 use super::{Target, WeightBinding};
-use crate::memory::reload::MetaWeights;
 use crate::runner::GraphOptions;
+use crate::storage::reload::MetaWeights;
 use crate::worker::{Error, Result, Worker};
 
 /// The model a kernel generation serves a rank's shapes with, loaded over meta weights, the
 /// device bytes the weights its load adds to the rank's take
-/// ([`crate::memory::weights::WeightStore::added_bytes`]), and every kernel launch recorded during
+/// ([`crate::storage::weights::WeightStore::added_bytes`]), and every kernel launch recorded during
 /// `Model::open` under the generation's kernel sources ([`WeightBinding::meta_models`]).
 pub(crate) type MetaModel = (Model, u64, crate::modules::kernels::Keys);
 
@@ -97,7 +97,7 @@ impl WeightBinding {
 
     /// For each of `workers`, in their order, the model a kernel generation of `options` serves
     /// its shapes with, loaded over meta weights, the device bytes the weights its load adds to
-    /// the rank's take ([`crate::memory::weights::WeightStore::added_bytes`]), and every kernel
+    /// the rank's take ([`crate::storage::weights::WeightStore::added_bytes`]), and every kernel
     /// launch `Model::open` recorded under `kernels` (when provided) so staging compiles new or
     /// updated open-time kernels before device load; `None` for a worker of no text rank of this
     /// process, and for every worker when the generation serves the serving model

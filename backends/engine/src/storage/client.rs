@@ -22,7 +22,7 @@
 //! its own ([`storage::Role::Worker`], [`StorageClient::connect_rank`]), which the
 //! [`StorageLaunch`] names. The owners of exclusive storage take it through the client
 //! ([`ExclusiveStorage`]), the weight store publishes and maps weights through it
-//! ([`WeightStore`](crate::memory::weights::WeightStore)), and the rank's share of its GPU's quota
+//! ([`WeightStore`](crate::storage::weights::WeightStore)), and the rank's share of its GPU's quota
 //! is stated and read through it. Over it the rank also states where its part of a device region's
 //! units lies ([`StorageClient::place`]) and takes its part of a host region
 //! ([`StorageClient::host_part`]).
@@ -62,9 +62,9 @@ use storage::{
 };
 
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::capacity::CapacityPlanner;
-use crate::memory::exclusive::{
+use crate::storage::allocation::Storage;
+use crate::storage::capacity::CapacityPlanner;
+use crate::storage::exclusive::{
     CachePlaneRun, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
 
@@ -1561,7 +1561,7 @@ impl StorageClient {
 impl StorageClient {
     /// States where the rank's part of the units of the device region `region` lies in the
     /// device memory `memory` its group addresses: `runs`, each field of a unit as the rank's
-    /// cache planes hold it (`KvCacheMemory::info`). A transfer or a store that touches the
+    /// cache planes hold it (`KvStorage::info`). A transfer or a store that touches the
     /// rank's units is turned into copies with it.
     ///
     /// # Errors
@@ -2446,7 +2446,7 @@ mod tests {
     /// rather than create anew.
     #[test]
     fn a_relaunched_storage_that_creates_parts_leaves_the_next_storage_s_parts() {
-        use crate::memory::exclusive::CacheSegment;
+        use crate::storage::exclusive::CacheSegment;
         use storage::Claimant;
         use testkit::serving::{DEPLOYMENT, StorageServer};
 
@@ -2571,7 +2571,7 @@ mod tests {
     /// and releases the orphaned ungranted segments of that plane without touching the next plane.
     #[test]
     fn a_relaunch_releases_ungranted_orphan_segments_from_an_interrupted_grow() {
-        use crate::memory::exclusive::CacheSegment;
+        use crate::storage::exclusive::CacheSegment;
         use storage::Claimant;
         use testkit::serving::{DEPLOYMENT, StorageServer};
 

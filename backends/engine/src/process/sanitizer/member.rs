@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result};
 use proto::config::EngineArgs;
 use service::shm::ChildSection;
 
-use crate::memory::client::StorageLaunch;
+use crate::storage::client::StorageLaunch;
 
 use super::{MemberStart, Role, SanitizerSpec, kill_group, spawn_process};
 

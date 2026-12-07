@@ -27,10 +27,10 @@ use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Obj
 use tensor::{DType, Shape, Tensor};
 use weights::{CheckpointLoader, WeightLoader as _};
 
-use crate::memory::context::StateField;
-use crate::memory::pool::Blocks;
-use crate::memory::pool::View;
 use crate::runner::model::Sampling;
+use crate::storage::context::StateField;
+use crate::storage::pool::Blocks;
+use crate::storage::pool::View;
 
 pub(crate) use backends::tensor_objects;
 pub(crate) use files::Files;
@@ -1412,7 +1412,7 @@ impl TensorHost {
     pub(crate) fn prepare_encode_content(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        backings: &[crate::memory::context::ContextLayout],
+        backings: &[crate::storage::context::ContextLayout],
         payload: &Tensor,
         fields: &[(String, Tensor)],
     ) -> (Vec<(String, u32, u32)>, [hlse::request::Request; 1]) {

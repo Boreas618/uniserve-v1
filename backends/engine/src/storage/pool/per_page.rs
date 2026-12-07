@@ -19,8 +19,8 @@ use tensor::{DType, Tensor};
 use super::arena::ARENA;
 use super::layout::{Appended, MAX_ALIGN};
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::exclusive::{ExclusiveConfig, ExclusiveStorage};
+use crate::storage::allocation::Storage;
+use crate::storage::exclusive::{ExclusiveConfig, ExclusiveStorage};
 
 /// Neutral FP8 E4M3 scale (`1.0f32`) as raw bits for 32-bit fills.
 pub(crate) const UNIT_SCALE: u32 = 1.0_f32.to_bits();
@@ -1057,7 +1057,7 @@ mod tests {
     }
 
     fn scaled_appended() -> (super::super::layout::CacheLayout, Appended) {
-        use crate::memory::context::{ContextLayout, StateField};
+        use crate::storage::context::{ContextLayout, StateField};
         let field = |name: &str| StateField {
             name: name.to_owned(),
             dtype: DType::BF16,
@@ -1074,7 +1074,7 @@ mod tests {
     #[ignore = "requires a CUDA device"]
     fn high_virtual_aligned_enforces_ro_immut_guard_gap_and_rw_mut_on_gpu() {
         const MODE_ENV: &str = "HLSE_PER_PAGE_SPLIT_FAULT_MODE";
-        const TEST_NAME: &str = "memory::pool::per_page::tests::high_virtual_aligned_enforces_ro_immut_guard_gap_and_rw_mut_on_gpu";
+        const TEST_NAME: &str = "storage::pool::per_page::tests::high_virtual_aligned_enforces_ro_immut_guard_gap_and_rw_mut_on_gpu";
         let (layout, appended) = scaled_appended();
         let device = DeviceId(0);
         let g = DualMapping::granularity(device).unwrap();

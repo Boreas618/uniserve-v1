@@ -10,9 +10,9 @@ use tensor::{DType, Tensor};
 use super::super::buckets::Bucket;
 use crate::batch::{BatchExtent, StepMode};
 use crate::error::{Error, Result};
-use crate::memory::context::ContextLayout;
-use crate::memory::pool::KvCacheMemory;
 use crate::package::PackageModel;
+use crate::storage::context::ContextLayout;
+use crate::storage::pool::KvStorage;
 
 /// The block every allocation of a context's allocator takes whole (`ops::Allocator`).
 pub(super) const BLOCK: u64 = 256;
@@ -237,7 +237,7 @@ pub(super) fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> 
 
 /// Each overwritten context's present page of slot `slot` in `cache`, by context index.
 pub(super) fn live_pages(
-    cache: &KvCacheMemory,
+    cache: &KvStorage,
     contexts: &[ContextLayout],
     slot: u32,
 ) -> Result<Vec<Option<Tensor>>> {
@@ -266,7 +266,7 @@ pub(super) fn meta_pages(contexts: &[ContextLayout]) -> Result<Vec<Option<Tensor
 }
 
 /// The one field of the one layer of `context`, an overwritten context a media call is lent.
-fn one_field(context: &ContextLayout) -> Result<&crate::memory::context::StateField> {
+fn one_field(context: &ContextLayout) -> Result<&crate::storage::context::StateField> {
     match context.fields.as_slice() {
         [layer] => match layer.as_slice() {
             [field] => Ok(field),

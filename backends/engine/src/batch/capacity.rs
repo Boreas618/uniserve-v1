@@ -78,7 +78,7 @@ pub struct Capacity {
     pub encoder_identity: String,
     /// The calls of one request the group holds unresolved at once: the bound on a request's
     /// pipelined decodes, `min(queue_depth * calls, max(queue_depth, 2))` for batches of up to
-    /// `calls` calls (`crate::memory::capacity::CapacityPlanner::call_window`).
+    /// `calls` calls (`crate::storage::capacity::CapacityPlanner::call_window`).
     pub call_window: u32,
     /// Encoder functions served by this group, keyed by [`ImageEncoder`] kind.
     #[serde(default)]

@@ -8,7 +8,7 @@
 //! each one's device, layout and chunks. A weight is one storage of one
 //! chunk, keyed by the record its GPU's copy is retained under, at its
 //! offset in the allocation that holds it. The engine writes it
-//! (`engine::memory::manifest`); the ranks of an epoch
+//! (`engine::storage::manifest`); the ranks of an epoch
 //! that receives weights and the ranks a daemon prepares it with
 //! read the storages of every manifest an epoch retains as the source epoch
 //! of a copy manifest ([`sources`]), all from the same listing and texts and

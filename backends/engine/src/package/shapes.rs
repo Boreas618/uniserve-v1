@@ -14,8 +14,8 @@ use service::lock;
 use tensor::DType;
 
 use super::host::{self, Paged, ShapeHost};
-use crate::memory::context::{self, ContextLayout, StateField};
 use crate::modules::kernels::StageCache;
+use crate::storage::context::{self, ContextLayout, StateField};
 
 /// The interface a model is registered under.
 pub(super) const MODEL: &str = "Model";
@@ -451,7 +451,7 @@ fn shards(context: &Context) -> Vec<Option<hlse::context::Shard>> {
 /// The layers of the appended context `name` the arena keeps in pages, as the model declared
 /// them, each keeping the context's fields (`Context::append`). The arena lays every field out by
 /// its declaration alone, whatever their number, shapes and element types
-/// (`crate::memory::pool::layout`), and a kernel borrows each by its name
+/// (`crate::storage::pool::layout`), and a kernel borrows each by its name
 /// (`hlse::context::pages`), so the base reads no role into a field: an attention layer's
 /// keys and values, an indexer's keys and a model's own encoded planes are all fields of a page.
 /// What no page can keep is refused: a context of no layer or no field, or a field whose entry

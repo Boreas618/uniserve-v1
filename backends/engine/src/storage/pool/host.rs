@@ -17,9 +17,9 @@ use storage::runtime::Page;
 
 use super::host_pages::{self, HostPart, HostParts};
 use crate::error::{Error, Result};
-use crate::memory::client::StorageClient;
+use crate::storage::client::StorageClient;
 
-/// One temporary switch-time host part mapped and CUDA-registered outside `KvCacheMemory`'s lock,
+/// One temporary switch-time host part mapped and CUDA-registered outside `KvStorage`'s lock,
 /// ready for microsecond installation into [`HostCache`].
 pub(crate) struct MappedTemporaryHost {
     pub(crate) class: u8,
@@ -102,7 +102,7 @@ impl HostCache {
 
     /// Maps and CUDA-registers temporary switch-time host parts `entries` (`(class, region_name,
     /// part_bytes, region_number, active_units)` each) for `part` on `device` WITHOUT requiring
-    /// `&mut HostCache`, so callers never hold `KvCacheMemory`'s mutex across Storage Server RPCs
+    /// `&mut HostCache`, so callers never hold `KvStorage`'s mutex across Storage Server RPCs
     /// or `cuMemHostRegister`. When `active_units` is `Some(u)`, only `[0, u)` (page-aligned) is
     /// registered upfront, growing incrementally on subsequent switch reclaims.
     pub(crate) fn map_temporary(
@@ -159,7 +159,7 @@ impl HostCache {
     /// Removes temporary switch-time host parts matching `names` (or all temporary parts when
     /// `names` is empty) from this tier's lookup tables, returning `(detached_region_numbers,
     /// removed_names, dropped_parts)` so the caller unregisters (`HostParts::remove`) and drops
-    /// `Arc<HostPart>` (`cuMemHostUnregister`) AFTER releasing `KvCacheMemory`'s mutex.
+    /// `Arc<HostPart>` (`cuMemHostUnregister`) AFTER releasing `KvStorage`'s mutex.
     pub(crate) fn detach_temporary(
         &mut self,
         names: &[String],

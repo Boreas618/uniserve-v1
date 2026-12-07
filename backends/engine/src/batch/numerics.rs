@@ -1,7 +1,7 @@
 //! The identity of the numerics a kernel generation computes with.
 //!
 //! The bytes a forward writes into a request's contexts follow from three things beside the
-//! request's tokens: the weights (the page identity, `crate::memory::pool::host::page_identities`,
+//! request's tokens: the weights (the page identity, `crate::storage::pool::host::page_identities`,
 //! and, for a separate drafter checkpoint that a kernel generation can replace within one epoch,
 //! the drafter's weights digest), the layout of a page (the same), and the code that computes
 //! them. [`Numerics`] names what can change across kernel generations within an epoch: the

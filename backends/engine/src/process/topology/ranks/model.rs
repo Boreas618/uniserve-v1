@@ -233,7 +233,7 @@ pub(crate) use super::blocks::Collective;
 /// Whether `model` computes token steps: it declares an appended context the arena keeps in
 /// pages, which its steps write. A model that declares none computes calls of media requests.
 pub(crate) fn computes_tokens(model: &crate::package::PackageModel) -> bool {
-    crate::memory::context::pages(&model.contexts()).is_some()
+    crate::storage::context::pages(&model.contexts()).is_some()
 }
 
 impl ModelRunner {
@@ -244,7 +244,7 @@ impl ModelRunner {
     /// # Errors
     ///
     /// A rank no group places, or a group `blocks::stated` refuses.
-    pub(crate) fn offloaded(&self) -> Result<Option<crate::memory::offload::Scope>> {
+    pub(crate) fn offloaded(&self) -> Result<Option<crate::storage::offload::Scope>> {
         let group = self
             .worker_group()
             .with_context(|| format!("the deployment states no worker group {}", self.group))?;
@@ -256,7 +256,7 @@ impl ModelRunner {
     }
 
     /// This rank holding `slots` request slots, as the division of its GPU's share decides
-    /// (`crate::memory::capacity::CapacityPlanner::request_slots`): the storages its slots take are sized by them,
+    /// (`crate::storage::capacity::CapacityPlanner::request_slots`): the storages its slots take are sized by them,
     /// and its buckets are the deployment's.
     pub(crate) fn with_slots(&self, slots: u32) -> Self {
         Self {

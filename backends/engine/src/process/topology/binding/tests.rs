@@ -3,7 +3,7 @@ use crate::executor::messages::{
     FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
 };
 use crate::executor::peers::{Liveness, accept, register};
-use crate::memory::pool::info::{CacheSegment, SegmentReach};
+use crate::storage::pool::info::{CacheSegment, SegmentReach};
 use std::thread::JoinHandle;
 
 use testkit::LONG;

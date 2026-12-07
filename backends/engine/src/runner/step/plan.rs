@@ -731,9 +731,9 @@ pub(crate) mod parts {
 
     use super::super::ModelRunner;
     use crate::error::{Error, Result};
-    use crate::memory::pool::{Blocks, View};
     use crate::package::{Proposed, StepOutput};
     use crate::runner::model::Sampling;
+    use crate::storage::pool::{Blocks, View};
 
     /// The rows of each of `parts` parts of a step of `rows` rows: consecutive runs in row order, each
     /// row in exactly one, the first `rows % parts` of them one row longer than the others.
@@ -955,7 +955,7 @@ pub(crate) mod parts {
 pub(crate) mod wiring {
     //! A causal runner over the rank's arena: the pages of every context a request keeps.
     //!
-    //! The arena belongs to the rank ([`KvCacheMemory`]). This module is the one place its tensors
+    //! The arena belongs to the rank ([`KvStorage`]). This module is the one place its tensors
     //! and its per-batch work are joined to a runner, so an engine states neither the tensors a
     //! forward is lent nor the order of a batch's page work:
     //!
@@ -965,7 +965,7 @@ pub(crate) mod wiring {
     //! - [`page_work`] builds the hook that issues a batch's page work on the runner's stream, in
     //!   the order the arena module documents.
     //!
-    //! Both work over an arena that holds no device (`KvCacheMemory::meta`): the runner then
+    //! Both work over an arena that holds no device (`KvStorage::meta`): the runner then
     //! computes over meta tensors, and the hook keeps the arena's host tables and issues nothing.
 
     use std::sync::{Arc, Mutex};
@@ -977,10 +977,10 @@ pub(crate) mod wiring {
     use super::super::{ModelRunner, PageWork, PageWorkHook, State, StepConfig};
     use crate::batch::ScheduleOutput;
     use crate::error::{Error, Result};
-    use crate::memory::allocation::Storage;
-    use crate::memory::pool::{KvCacheMemory, ShapePages};
-    use crate::memory::pool::PageTable;
     use crate::runner::graphs::Graphs;
+    use crate::storage::allocation::Storage;
+    use crate::storage::pool::PageTable;
+    use crate::storage::pool::{KvStorage, ShapePages};
     use service::lock;
 
     /// The I64 constants a captured forward reads at fixed addresses, each `(values, shape)`, laid
@@ -1042,7 +1042,7 @@ pub(crate) mod wiring {
             config: StepConfig,
             graphs: Graphs,
             stream: Option<Stream>,
-            cache: &KvCacheMemory,
+            cache: &KvStorage,
         ) -> Result<Self> {
             if cache.slots() != config.slots {
                 return Err(Error::Invalid(format!(
@@ -1076,7 +1076,7 @@ pub(crate) mod wiring {
             config: StepConfig,
             graphs: Graphs,
             stream: Option<Stream>,
-            cache: &Arc<Mutex<KvCacheMemory>>,
+            cache: &Arc<Mutex<KvStorage>>,
         ) -> Result<Self> {
             let mut runner = {
                 let cache = lock(cache);
@@ -1089,7 +1089,7 @@ pub(crate) mod wiring {
 
         /// What a shape of the runner under `config` addresses a recurrent state through: the
         /// arena's step pages when they hold what its steps step through (`ModelRunner::step_counts`),
-        /// or step pages of its own past them (`KvCacheMemory::shape_pages`), mapped on the device
+        /// or step pages of its own past them (`KvStorage::shape_pages`), mapped on the device
         /// when `device` and laid out alone for a shape measured over meta tensors. `None` for a model
         /// that keeps no recurrent state.
         ///
@@ -1139,7 +1139,7 @@ pub(crate) mod wiring {
     ///
     /// Step pages of fewer spare pages than the request slots' state rings take.
     fn state(
-        cache: &KvCacheMemory,
+        cache: &KvStorage,
         config: &StepConfig,
         stream: Option<&Stream>,
         pages: Option<ShapePages>,
@@ -1247,7 +1247,7 @@ pub(crate) mod wiring {
     impl State {
         /// Whether the state's spare pages hold what steps of `counts` step through: the spares of
         /// every request slot's state ring.
-        fn holds(&self, counts: crate::memory::pool::StepCounts) -> bool {
+        fn holds(&self, counts: crate::storage::pool::StepCounts) -> bool {
             // `[fields, slots, ring − 1]`: the pages of a field are the last two extents.
             let pages = self
                 .spares
@@ -1284,11 +1284,8 @@ pub(crate) mod wiring {
     ///   ([`state_copies`]), each a checkpoint's pages and the live pages of the request that
     ///   continues from it, and issued, ahead of the forward that reads the live pages.
     /// - [`PageWork::Holds`]: the flag is set when the region is the arena's
-    ///   (`KvCacheMemory::holds`).
-    pub(crate) fn page_work(
-        cache: Arc<Mutex<KvCacheMemory>>,
-        stream: Option<Stream>,
-    ) -> PageWorkHook {
+    ///   (`KvStorage::holds`).
+    pub(crate) fn page_work(cache: Arc<Mutex<KvStorage>>, stream: Option<Stream>) -> PageWorkHook {
         Box::new(move |work: PageWork<'_>| {
             let mut cache = lock(&cache);
 
@@ -1339,7 +1336,7 @@ pub(crate) mod wiring {
     /// checkpoint whose position holds no entry, or live pages that are missing or that a batch may
     /// not write: the batch is refused before anything of it is launched.
     pub(crate) fn state_copies(
-        cache: &KvCacheMemory,
+        cache: &KvStorage,
         batch: &ScheduleOutput,
         tables: &PageTable,
     ) -> Result<Vec<(Vec<Page>, Vec<Page>)>> {

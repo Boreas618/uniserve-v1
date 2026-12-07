@@ -2,7 +2,7 @@
 //! among its storages.
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
-//! are stated or measured by then (`crate::memory::capacity::CapacityPlanner`): the process's own bytes, the
+//! are stated or measured by then (`crate::storage::capacity::CapacityPlanner`): the process's own bytes, the
 //! graph regions the runners' profile runs state, the expert transport of a union member, on a
 //! rank that encodes images its runner's content staging, and the storages its request slots and
 //! its arena's tables and step pages take, within its own share of the GPU (its worker group's
@@ -29,14 +29,14 @@
 
 use std::sync::Arc;
 
-use crate::memory::allocation::Storage;
-use crate::memory::capacity::CapacityPlanner;
-use crate::memory::client::{StorageClient, quota_limit};
-use crate::memory::context::ContextLayout;
-use crate::memory::pool::segments::{self, PlaneSegment};
-use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
 use crate::parallel::HostGroup;
 use crate::runner::step::{self, StepConfig};
+use crate::storage::allocation::Storage;
+use crate::storage::capacity::CapacityPlanner;
+use crate::storage::client::{StorageClient, quota_limit};
+use crate::storage::context::ContextLayout;
+use crate::storage::pool::segments::{self, PlaneSegment};
+use crate::storage::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
 use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
 use proto::config::{WorkerGroupConfig, WriteProtection};
@@ -171,7 +171,7 @@ impl ModelRunner {
 
     /// The layout of the rank's arena for `model` (step 5): the pages of every context the model
     /// declares, in blocks of the deployment's block size, a field kept at every position stored
-    /// in the deployment's cache element type (`crate::memory::pool::layout`).
+    /// in the deployment's cache element type (`crate::storage::pool::layout`).
     ///
     /// # Errors
     ///
@@ -834,7 +834,7 @@ pub(crate) fn fewest_units(layout: &CacheLayout, unit: u64) -> u32 {
 
 /// The element type the cache pool stores, from the deployment when it states one.
 ///
-use crate::memory::pool::layout::stored_types;
+use crate::storage::pool::layout::stored_types;
 
 impl ModelRunner {
     /// The config of the rank's token-step runner of `model` (step 7): the phases its buckets
@@ -871,7 +871,7 @@ pub(crate) fn block_positions(contexts: &[ContextLayout], block: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::context::{ContextLayout, StateField};
+    use crate::storage::context::{ContextLayout, StateField};
     use storage::Segment;
     use tensor::DType;
 

@@ -5,7 +5,7 @@
 //!
 //! It opens the target's model on the meta device for each of the host's ranks, as a rank's start
 //! does before it loads (no GPU memory, no share of a quota, no claim), states each rank's weights
-//! as the copy manifest's storages ([`crate::memory::manifest::storage`]), reads the weights the
+//! as the copy manifest's storages ([`crate::storage::manifest::storage`]), reads the weights the
 //! host's epochs retain from their weights manifests ([`storage::manifest::weights::sources`]),
 //! and states what placing each rank on each GPU the launch gives the host's ranks costs
 //! ([`Manifest::costs`]): the bytes of its weights that GPU already holds, and the time of the
@@ -26,9 +26,9 @@ use storage::manifest::weights::{Fingerprints, Retained};
 use storage::manifest::{Epoch, Manifest, Rank, Request, Storage};
 
 use super::ranks::ModelRunner;
-use crate::memory::manifest;
-use crate::memory::reload::MetaWeights;
-use crate::memory::storage_key;
+use crate::storage::manifest;
+use crate::storage::reload::MetaWeights;
+use crate::storage::storage_key;
 
 /// What placing each rank `describing.launch` places on its host on each GPU the launch gives
 /// those ranks costs ([`Description`]).

@@ -26,7 +26,7 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneSegment {
     /// The segment: the epoch that created its storage, its ordinal there and its units.
-    pub segment: crate::memory::pool::info::CacheSegment,
+    pub segment: crate::storage::pool::info::CacheSegment,
     /// Whether the rank creates the segment when its storage does not exist; one that is not
     /// created is left unmapped, as a segment given back.
     pub create: bool,
@@ -93,7 +93,7 @@ pub fn own(
     Some(
         (0..count)
             .map(|ordinal| PlaneSegment {
-                segment: crate::memory::pool::info::CacheSegment {
+                segment: crate::storage::pool::info::CacheSegment {
                     epoch,
                     ordinal,
                     units,
@@ -131,7 +131,7 @@ pub fn of_table(table: &[(storage::Segment, u32, u32)]) -> Result<Vec<PlaneSegme
             next += units;
 
             Ok(PlaneSegment {
-                segment: crate::memory::pool::info::CacheSegment {
+                segment: crate::storage::pool::info::CacheSegment {
                     epoch: segment.epoch,
                     ordinal: segment.ordinal,
                     units: *units,

@@ -4,7 +4,7 @@
 //! An owner whose contents outlive the engine's process takes its storage through
 //! [`ExclusiveStorage`] instead of allocating it: the cache planes, which are the memory of a
 //! buffer pool region. Two things implement the interface. The rank's
-//! [`StorageClient`](crate::memory::client::StorageClient) takes each storage at the host's
+//! [`StorageClient`](crate::storage::client::StorageClient) takes each storage at the host's
 //! Storage Server, keyed by the region's memory and what fixes its shape, so every epoch that
 //! names the region, and a restarted engine of the same scope, maps the same storage; every
 //! one of them maps it writable, and the buffer pool keeps the blocks they write apart.
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use storage::Key;
 
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
+use crate::storage::allocation::Storage;
 
 /// One segment of a rank's KV cache planes: an allocation of whole units on
 /// every plane, which an epoch created and the Storage Server retains.

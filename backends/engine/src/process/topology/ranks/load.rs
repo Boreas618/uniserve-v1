@@ -17,18 +17,18 @@ use super::memory::{Peaks, fewest_units};
 use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
 use super::text::{Keys, keys, profile};
 use crate::batch::ScheduleOutput;
-use crate::memory::client::StorageClient;
-use crate::memory::graph_pool::GraphPool;
-use crate::memory::pool::{CacheLayout, KvCacheMemory};
-use crate::memory::reload::MetaWeights;
-use crate::memory::weights::WeightStore;
-use crate::memory::weights::convert::Converter;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::runner::graphs::{Graphs, LoadPlan, Profiles};
 use crate::runner::media::MediaRunner;
 use crate::runner::step::plan::JoinHook;
 use crate::runner::step::stage::ContentState;
 use crate::runner::step::{self, StepConfig};
+use crate::storage::client::StorageClient;
+use crate::storage::graph_pool::GraphPool;
+use crate::storage::pool::{CacheLayout, KvStorage};
+use crate::storage::reload::MetaWeights;
+use crate::storage::weights::WeightStore;
+use crate::storage::weights::convert::Converter;
 use crate::worker::Worker;
 
 /// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
@@ -234,7 +234,7 @@ pub(crate) enum Backing<'a> {
     /// generation (staging on the host concurrently with weight derivation and loading on CUDA
     /// inside a measured window).
     Serving {
-        storage: &'a crate::memory::client::StorageLaunch,
+        storage: &'a crate::storage::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
     /// The engine's colocated sanitizer (`process::sanitizer`) over the node's Storage Server:
@@ -245,7 +245,7 @@ pub(crate) enum Backing<'a> {
     /// ([`super::open_sanitizer_ranks`]). Each rank profiles its buckets as probe steps
     /// (`step::ModelRunner::shadow_forward`), whose logits projection the generation resolves too.
     Sanitizer {
-        storage: &'a crate::memory::client::StorageLaunch,
+        storage: &'a crate::storage::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
@@ -388,7 +388,7 @@ pub(crate) struct TextRank {
     /// The rank's cache, its recurrent state's blocks included, which its runner reads and the
     /// weight binding operates: the profile run's owner, which holds no device, until the rank is
     /// opened over the session's memory.
-    pub(crate) cache: Arc<Mutex<KvCacheMemory>>,
+    pub(crate) cache: Arc<Mutex<KvStorage>>,
     /// The rank's serving runner, from its opening until its worker takes it ([`spawn`]).
     pub(crate) runner: Option<step::ModelRunner>,
     /// The rank's media runner in place of [`Self::runner`], for a model of no token step
@@ -604,8 +604,8 @@ pub(crate) fn load_ranks_with_hook(
     };
 
     // The ranks derive their weights from one copy manifest of the host, which they meet to
-    // compute ([`crate::memory::derive::host`]).
-    let mut host_shares = crate::memory::derive::host::HostPlan::shares(count).into_iter();
+    // compute ([`crate::storage::derive::host`]).
+    let mut host_shares = crate::storage::derive::host::HostPlan::shares(count).into_iter();
 
     let ranks = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(count);
@@ -1021,7 +1021,7 @@ fn load_rank(
     union: Option<(HostGroup, Members)>,
     (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
-    host_share: (usize, crate::memory::derive::host::HostShare),
+    host_share: (usize, crate::storage::derive::host::HostShare),
     weights_loaded: Option<Arc<WeightsLoadedHook>>,
 ) -> Result<LoadedRank> {
     let device = model_runner
@@ -1666,7 +1666,7 @@ fn load_rank(
             // (`weight_peers`) are derived on this rank's GPU from their copies, by the copy
             // manifest the host's ranks compute together, before the load maps them; the rest it
             // reads.
-            let derived = crate::memory::derive::derive(
+            let derived = crate::storage::derive::derive(
                 store.as_ref(),
                 &loads,
                 &model_runner.launch.weight_peers,
@@ -2010,7 +2010,7 @@ fn plan_load(
     (model, config, cache): (
         &Arc<crate::package::PackageModel>,
         &StepConfig,
-        &Arc<Mutex<KvCacheMemory>>,
+        &Arc<Mutex<KvStorage>>,
     ),
     (device, kernels): (DeviceId, &Arc<Generation>),
     (group, union): (Option<&Arc<ops::Group>>, &Option<UnionMember>),
@@ -2376,7 +2376,7 @@ fn profile_instances(
 
 /// The bytes of one unit of an arena on the meta device, which allocates nothing: the largest
 /// alignment a page is read at, so every page of the layout lies whole in its units.
-pub(crate) const META_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
+pub(crate) const META_UNIT: u64 = crate::storage::pool::layout::MAX_ALIGN;
 
 /// The meta owner of a text rank's arena over `layout`, at the fewest units the arena serves
 /// with, and the config of its runner of `model` over it, as `model_runner` sizes them (steps
@@ -2390,11 +2390,11 @@ fn meta_owners(
     model_runner: &ModelRunner,
     model: &crate::package::PackageModel,
     layout: &Arc<CacheLayout>,
-) -> Result<(StepConfig, Arc<Mutex<KvCacheMemory>>)> {
+) -> Result<(StepConfig, Arc<Mutex<KvStorage>>)> {
     let least = fewest_units(layout, META_UNIT);
     let config = model_runner.causal_config(model)?;
     let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
-    let cache = KvCacheMemory::meta(model_runner.cache_config(
+    let cache = KvStorage::meta(model_runner.cache_config(
         Arc::clone(layout),
         (least, META_UNIT),
         None,

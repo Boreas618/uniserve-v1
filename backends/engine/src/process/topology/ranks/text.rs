@@ -2,7 +2,7 @@
 //! state's blocks included.
 //!
 //! A rank builds its runner twice from the same config. First over a cache that holds no device
-//! (`KvCacheMemory::meta`) and graphs that hold none (`Graphs::meta`): its
+//! (`KvStorage::meta`) and graphs that hold none (`Graphs::meta`): its
 //! profile run, the rank's one profile pass, states the region and input bytes the
 //! division sizes the rank's pools by, every kernel the rank launches and each bucket's launch
 //! table. Then over the device's owners, in the region of the graph pool the division mapped, as
@@ -23,11 +23,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::memory::pool::{CacheLayout, KvCacheMemory};
 use crate::runner::graphs::{Graphs, Profiles};
 use crate::runner::step::plan::Member;
 use crate::runner::step::stage::ContentState;
 use crate::runner::step::{self, StepConfig};
+use crate::storage::pool::{CacheLayout, KvStorage};
 use anyhow::{Context as _, Result};
 use ops::Generation;
 use platform::Stream;
@@ -35,7 +35,7 @@ use proto::config::WorkerGroupRole;
 
 use super::model::{ModelRunner, member};
 use crate::batch::Capacity;
-use crate::memory::capacity::CapacityPlanner;
+use crate::storage::capacity::CapacityPlanner;
 
 /// The kernels a rank's runner and owners launch, as `(operator, key)`: what the engine resolves
 /// the rank's serving generation for.
@@ -68,7 +68,7 @@ impl ModelRunner {
         config: StepConfig,
         graphs: Graphs,
         stream: Option<Stream>,
-        cache: &Arc<Mutex<KvCacheMemory>>,
+        cache: &Arc<Mutex<KvStorage>>,
         group: Option<Arc<ops::Group>>,
         union_member: Option<Member>,
         kernels: &Generation,

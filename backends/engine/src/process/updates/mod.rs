@@ -1841,7 +1841,7 @@ impl Job for SuspendGraphsJob {
 /// Readies an epoch update's target for promotion before it parks.
 struct ReadyPromotionJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Arc<std::sync::Mutex<crate::memory::client::StorageClient>>,
+    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
     binding: Arc<binding::WeightBinding>,
     epoch: u64,
 }
@@ -1866,7 +1866,7 @@ impl Job for ReadyPromotionJob {
 /// schedulers.
 struct OpenAdmissionJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Option<Arc<std::sync::Mutex<crate::memory::client::StorageClient>>>,
+    head: Option<Arc<std::sync::Mutex<crate::storage::client::StorageClient>>>,
     binding: Arc<binding::WeightBinding>,
     readied: bool,
     promoted: Instant,
@@ -2431,7 +2431,7 @@ impl Job for DrainFinishJob {
 /// Releases shrunk KV region segments on the serialized operations thread and reports freed
 /// device memory per host.
 struct ReleaseShrunkJob {
-    head: Arc<std::sync::Mutex<crate::memory::client::StorageClient>>,
+    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
     binding: Arc<binding::WeightBinding>,
     region: u8,
     units: u32,
@@ -2484,7 +2484,7 @@ struct ExpertsRoomJob {
     front: usize,
     id: u64,
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Arc<std::sync::Mutex<crate::memory::client::StorageClient>>,
+    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
     binding: Arc<binding::WeightBinding>,
     devices: BTreeMap<[u8; 16], u64>,
     wait: Duration,

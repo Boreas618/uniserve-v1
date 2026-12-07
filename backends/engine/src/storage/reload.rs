@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use weights::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
 
 use crate::error::{Error, Result};
-use crate::memory::weights::{WeightStore, refusal};
+use crate::storage::weights::{WeightStore, refusal};
 
 /// The first address [`MetaWeights`] states a tensor at, and the address of every table a
 /// [`Reload`] states: an address nothing reads, far from zero so that no argument check takes
@@ -398,7 +398,7 @@ mod tests {
     use weights::{DType, Layout};
 
     use super::*;
-    use crate::memory::fixtures::identity;
+    use crate::storage::fixtures::identity;
 
     /// The key of a weight read from `tensors` of the checkpoint file `file`, a stack of
     /// `slots` slots when it has several parts.
