@@ -646,7 +646,14 @@ impl Scheduler {
                 continue;
             }
             let needed = usize::try_from(needed).unwrap_or(usize::MAX);
-            let window = needed.saturating_mul(2).max(RELIEF_WINDOW);
+            let unheld_for_class = self.unheld_named_for_class(index, class);
+            if unheld_for_class == 0 {
+                continue;
+            }
+            let mut window = needed.saturating_mul(2).max(RELIEF_WINDOW);
+            if self.groups.len() <= 1 {
+                window = window.min(unheld_for_class);
+            }
             let oldest = self.blocks.oldest_unheld(class, window, |key| {
                 contexts.holder_count(index, &hlse_core::key::Key(key.0))
             });
@@ -1076,7 +1083,16 @@ impl Scheduler {
             if !reclaim_unheld_after_preempt_allowed(cache_role) {
                 continue;
             }
-            let oldest = self.blocks.oldest_unheld(class, usize::MAX, |key| {
+            let unheld_for_class = self.unheld_named_for_class(index, class);
+            if unheld_for_class == 0 {
+                continue;
+            }
+            let limit = if self.groups.len() <= 1 {
+                unheld_for_class
+            } else {
+                usize::MAX
+            };
+            let oldest = self.blocks.oldest_unheld(class, limit, |key| {
                 contexts.holder_count(index, &hlse_core::key::Key(key.0))
             });
             unheld.extend(oldest.into_iter().map(|(block, _)| block));

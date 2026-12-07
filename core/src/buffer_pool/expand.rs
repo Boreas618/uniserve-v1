@@ -22,6 +22,13 @@ pub const DUAL_EXPAND_BATCH_MIN_UNITS: u32 = 16;
 /// Upper cap (in segments) on proactive lookahead watermark and coarse expansion batch.
 pub const DUAL_EXPAND_CAP_UNITS: u32 = 256;
 
+/// Minimum steady-state `kv_rw` headroom cushion (in segments) kept when `free_pool == 0`.
+pub const DUAL_STEADY_RW_HEADROOM_MIN_UNITS: u32 = 2;
+
+/// Upper cap (in segments) on steady-state `kv_rw` headroom cushion when `free_pool == 0`, so
+/// large pools (`2000+` segments) never trap a percentage of VRAM in `kv_rw`.
+pub const DUAL_STEADY_RW_HEADROOM_CAP_UNITS: u32 = 16;
+
 /// Which side of a dual-arena pair is the target or donor of an expansion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DualSide {
@@ -210,6 +217,53 @@ pub fn expand_batch_units(pool_units: u32) -> (u: u32)
     };
     let quarter = if pool_units / 4 == 0 { 1 } else { pool_units / 4 };
     if clamped < quarter { clamped } else { quarter }
+}
+
+/// Steady-state `kv_rw` headroom cushion (in segments) when `free_pool == 0`:
+/// `pool_units / 64` clamped to `2..=16`, scaled down for tiny pools (`<= (pool_units / 8).max(1)`).
+///
+/// Establishes a compact, non-overlapping hysteresis band between proactive `RoToRw` lookahead
+/// (`rw_free < headroom`) and `RwToRo` donor shifts (`rw_mapped >= rw_keep + headroom`, where
+/// `rw_keep = rw_held + rw_reserve + headroom`), avoiding both ping-pong and multi-GiB static
+/// capacity loss in `kv_rw`.
+pub open spec fn spec_steady_rw_headroom_units(pool_units: u32) -> u32 {
+    if pool_units == 0 {
+        0u32
+    } else {
+        let frac = pool_units / 64;
+        let clamped = if frac < DUAL_STEADY_RW_HEADROOM_MIN_UNITS {
+            DUAL_STEADY_RW_HEADROOM_MIN_UNITS
+        } else if frac > DUAL_STEADY_RW_HEADROOM_CAP_UNITS {
+            DUAL_STEADY_RW_HEADROOM_CAP_UNITS
+        } else {
+            frac
+        };
+        let eighth = if pool_units / 8 == 0 { 1u32 } else { pool_units / 8 };
+        if clamped < eighth { clamped } else { eighth }
+    }
+}
+
+/// Executable counterpart of [`spec_steady_rw_headroom_units`].
+pub fn steady_rw_headroom_units(pool_units: u32) -> (u: u32)
+    ensures
+        u == spec_steady_rw_headroom_units(pool_units),
+{
+    if pool_units == 0 {
+        return 0;
+    }
+    let frac = pool_units / 64;
+    let floored = if frac < DUAL_STEADY_RW_HEADROOM_MIN_UNITS {
+        DUAL_STEADY_RW_HEADROOM_MIN_UNITS
+    } else {
+        frac
+    };
+    let clamped = if floored > DUAL_STEADY_RW_HEADROOM_CAP_UNITS {
+        DUAL_STEADY_RW_HEADROOM_CAP_UNITS
+    } else {
+        floored
+    };
+    let eighth = if pool_units / 8 == 0 { 1 } else { pool_units / 8 };
+    if clamped < eighth { clamped } else { eighth }
 }
 
 /// Input accepted by [`DualExpandPolicy`].
@@ -746,6 +800,7 @@ impl DualExpandPolicy {
             return self.refuse(ExpandRule::NoRoom);
         }
         let from_free = free > 0;
+        let mut rw_max_shift: u32 = donor_units;
         if !from_free {
             // ExpandSingleSession: cross-frontier shift strictly forbidden while shared across
             // multiple open sessions.
@@ -756,18 +811,29 @@ impl DualExpandPolicy {
             if donor_pinned {
                 return self.refuse(ExpandRule::DonorPinned);
             }
-            // NoRwToRoStealWhileRoReclaimable + rw_high hysteresis on RwToRo shifts.
+            // NoRwToRoStealWhileRoReclaimable + bounded steady-state hysteresis on RwToRo shifts.
             if !is_rw {
                 if ro_has_reclaimable {
                     return self.refuse(ExpandRule::RoReclaimable);
                 }
-                let low = low_watermark_units(p.pool_units);
-                let batch = expand_batch_units(p.pool_units);
-                let rw_high: u64 = (rw_held_units as u64)
+                let headroom = steady_rw_headroom_units(p.pool_units);
+                let rw_keep: u64 = (rw_held_units as u64)
                     + (rw_reserve_units as u64)
-                    + (low as u64) * 2
-                    + (batch as u64);
-                if (p.rw_mapped as u64) <= rw_high {
+                    + (headroom as u64);
+                let rw_high: u64 = rw_keep + (headroom as u64);
+                if (p.rw_mapped as u64) < rw_high {
+                    return self.refuse(ExpandRule::InsufficientRwHeadroom);
+                }
+                // Clamp the shift to `rw_mapped - rw_keep` so `kv_rw` always retains
+                // `rw_held + rw_reserve + headroom` (strictly above `RoToRw`'s `headroom`
+                // lookahead trigger) and never drops below `MIN_DONOR_SEGS >= 1`.
+                let avail: u64 = (p.rw_mapped as u64) - rw_keep;
+                rw_max_shift = if avail > (donor_units as u64) {
+                    donor_units
+                } else {
+                    avail as u32
+                };
+                if rw_max_shift == 0 {
                     return self.refuse(ExpandRule::InsufficientRwHeadroom);
                 }
             }
@@ -779,9 +845,10 @@ impl DualExpandPolicy {
             let want = if missing_units > b { missing_units } else { b };
             if want < free { want } else { free }
         } else {
-            let b = if batch < donor_units { batch } else { donor_units };
+            let cap = if is_rw { donor_units } else { rw_max_shift };
+            let b = if batch < cap { batch } else { cap };
             let want = if missing_units > b { missing_units } else { b };
-            if want < donor_units { want } else { donor_units }
+            if want < cap { want } else { cap }
         };
         let units = if units == 0 { 1 } else { units };
         p.in_flight = Some(ExpandFlight {
@@ -1024,6 +1091,106 @@ mod tests {
                 target_arena: 0,
                 donor_arena: 1,
                 units: 16,
+                from_free: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn steady_rw_headroom_and_rw_to_ro_clamp_preserve_keep_floor() {
+        assert_eq!(steady_rw_headroom_units(0), 0);
+        assert_eq!(steady_rw_headroom_units(4), 1);
+        assert_eq!(steady_rw_headroom_units(8), 1);
+        assert_eq!(steady_rw_headroom_units(16), 2);
+        assert_eq!(steady_rw_headroom_units(64), 2);
+        assert_eq!(steady_rw_headroom_units(256), 4);
+        assert_eq!(steady_rw_headroom_units(2281), 16);
+        assert_eq!(steady_rw_headroom_units(6024), 16);
+
+        // Model the steady-state 2281-segment dual pool (`rw_held = 30`, `rw_reserve = 20`,
+        // `headroom = 16`, `rw_keep = 66`, `rw_high = 82`, `batch = 91`): `kv_ro` must expand in
+        // coarse 91-unit batches and clamp the final shift to `rw_mapped - rw_keep` so `kv_ro`
+        // reaches 2215/2281 (97.1%) without ever dropping `kv_rw` below `rw_keep`.
+        let mut pol = DualExpandPolicy::new();
+        pol.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 582,
+            ro_mapped: 1699,
+            pool_units: 2281,
+        });
+        let mut rw_mapped = 582u32;
+        let mut ro_mapped = 1699u32;
+        let mut shifts = Vec::new();
+        loop {
+            pol.take(ExpandInput::RequestExpand {
+                target_arena: 1,
+                missing_units: 1,
+                ro_has_reclaimable: false,
+                rw_held_units: 30,
+                rw_reserve_units: 20,
+            });
+            match drain(&mut pol).as_slice() {
+                [
+                    ExpandOutput::Expand {
+                        target_arena: 1,
+                        donor_arena: 0,
+                        units,
+                        from_free: false,
+                    },
+                ] => {
+                    shifts.push(*units);
+                    let prev_rw = rw_mapped;
+                    let prev_ro = ro_mapped;
+                    rw_mapped -= *units;
+                    ro_mapped += *units;
+                    pol.take(ExpandInput::Resized {
+                        arena: 0,
+                        units: rw_mapped,
+                        given_units: prev_rw,
+                    });
+                    pol.take(ExpandInput::Resized {
+                        arena: 1,
+                        units: ro_mapped,
+                        given_units: prev_ro,
+                    });
+                    assert!(drain(&mut pol).is_empty());
+                }
+                [
+                    ExpandOutput::Refused {
+                        rule: ExpandRule::InsufficientRwHeadroom,
+                    },
+                ] => break,
+                other => panic!("unexpected RwToRo output: {other:?}"),
+            }
+        }
+        assert_eq!(shifts, vec![91, 91, 91, 91, 91, 61]);
+        assert_eq!(rw_mapped, 66);
+        assert_eq!(ro_mapped, 2215);
+
+        // Even a huge `missing_units` request must clamp strictly to `rw_mapped - rw_keep`
+        // instead of draining `kv_rw` below `rw_keep`.
+        let mut clamped = DualExpandPolicy::new();
+        clamped.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 90,
+            ro_mapped: 2191,
+            pool_units: 2281,
+        });
+        clamped.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 500,
+            ro_has_reclaimable: false,
+            rw_held_units: 30,
+            rw_reserve_units: 20,
+        });
+        assert_eq!(
+            drain(&mut clamped),
+            vec![ExpandOutput::Expand {
+                target_arena: 1,
+                donor_arena: 0,
+                units: 24,
                 from_free: false,
             }]
         );

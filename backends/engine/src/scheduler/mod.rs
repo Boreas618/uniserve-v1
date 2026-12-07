@@ -50,7 +50,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use hlse_core::Machine as _;
-use hlse_core::buffer_pool::expand::low_watermark_units;
+use hlse_core::buffer_pool::expand::{low_watermark_units, steady_rw_headroom_units};
 use hlse_core::buffer_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
 use hlse_core::scheduler::Budget as CoreBudget;
 use hlse_core::serving::{Grow, Input, Serving};
@@ -2124,6 +2124,14 @@ impl Scheduler {
         let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
         let pool_units = self.expand.pool_units(rw).unwrap_or(0);
         u64::from(low_watermark_units(pool_units)).saturating_mul(part)
+    }
+
+    /// Steady-state `kv_rw` headroom cushion (in bytes) for dual-arena pair keyed by `rw` when
+    /// `free_pool == 0`, computed by the verified [`steady_rw_headroom_units`] formula.
+    pub(in crate::scheduler) fn dual_steady_rw_headroom_bytes(&self, rw: u32) -> u64 {
+        let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let pool_units = self.expand.pool_units(rw).unwrap_or(0);
+        u64::from(steady_rw_headroom_units(pool_units)).saturating_mul(part)
     }
 
     /// Delegates dual-arena expansion admission and coarse batch sizing to the verified

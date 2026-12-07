@@ -277,6 +277,26 @@ DEVICE_MODEL = rh.ModelSpec(
                 ),
             ),
         ),
+        rh.HazardSpec(
+            name="RwToRoBelowHysteresis",
+            expected_prop=r"PreserveRwKeepFloor",
+            mutations=(
+                _exp(
+                    "if (p.rw_mapped as u64) < rw_high {",
+                    "if false && (p.rw_mapped as u64) < rw_high {",
+                ),
+            ),
+        ),
+        rh.HazardSpec(
+            name="RwToRoBelowKeepFloor",
+            expected_prop=r"PreserveRwKeepFloor",
+            mutations=(
+                _exp(
+                    "let cap = if is_rw { donor_units } else { rw_max_shift };",
+                    "let cap = donor_units;",
+                ),
+            ),
+        ),
     ),
 )
 

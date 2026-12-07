@@ -189,16 +189,23 @@ impl Blocks {
         holders: impl Fn(&Key) -> usize,
     ) -> Vec<(usize, Instant)> {
         let mut oldest = Vec::new();
+        if limit == 0 {
+            return oldest;
+        }
         let Some(mut order) = self.unheld.remove(&class) else {
             return oldest;
         };
-        // Each entry present when the read began is met at most once.
+        // Pop from the front in O(1) so skipping held or stale entries behind kept blocks never
+        // shifts the `VecDeque` (`O(k * N)` -> `O(scanned)`). Each entry present when the read
+        // began is met at most once.
         let mut unread = order.len();
-        let mut at = 0;
+        let mut kept = Vec::new();
         let mut used = Vec::new();
-        while unread > 0 && at < order.len() && oldest.len() < limit {
+        while unread > 0 && oldest.len() < limit {
+            let Some((sequence, id)) = order.pop_front() else {
+                break;
+            };
             unread -= 1;
-            let (sequence, id) = order[at];
             let current = self
                 .released
                 .get(&id)
@@ -208,24 +215,33 @@ impl Blocks {
             match (current, key) {
                 (Some(released), Some(key)) if holders(&key) == 0 => {
                     oldest.push((id, released));
-                    at += 1;
+                    kept.push((sequence, id));
                 }
                 (Some(_), Some(_)) if self.superseded.contains(&id) => {
-                    at += 1;
+                    kept.push((sequence, id));
                 }
                 (Some(_), Some(_)) => {
-                    order.remove(at);
                     used.push(id);
                 }
-                _ => {
-                    order.remove(at);
-                }
+                _ => {}
+            }
+        }
+        // Restore kept entries (unheld + held superseded checkpoints) to the front in their
+        // original relative order.
+        for entry in kept.into_iter().rev() {
+            order.push_front(entry);
+        }
+        if !used.is_empty() {
+            // Re-append held blocks directly into `order` with one clock read, avoiding per-block
+            // `Instant::now()` calls, `BTreeMap` lookups, and `HashMap::entry` probes.
+            let now = Instant::now();
+            for id in used {
+                self.sequence += 1;
+                self.released.insert(id, (self.sequence, now));
+                order.push_back((self.sequence, id));
             }
         }
         self.unheld.insert(class, order);
-        for id in used {
-            self.release(id);
-        }
         oldest
     }
 }
@@ -727,6 +743,80 @@ mod tests {
             [
                 PREPARING, PREPARING, DENOISING, DENOISING, DECODING, DECODING
             ]
+        );
+    }
+
+    #[test]
+    fn oldest_unheld_skips_zero_limit_and_stops_at_limit_preserving_order() {
+        let key_of = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Key(bytes)
+        };
+        let mut blocks = Blocks::default();
+        let class = 0u8;
+
+        // Publish 2 held blocks, 1 superseded held checkpoint, 2 unheld blocks, and 2000 held
+        // blocks behind them.
+        let held_front_a = blocks.identity(key_of(1), class);
+        let held_front_b = blocks.identity(key_of(2), class);
+        let unheld_a = blocks.identity(key_of(3), class);
+        let superseded_held = blocks.identity(key_of(4), class);
+        blocks.supersede(superseded_held);
+        let unheld_b = blocks.identity(key_of(5), class);
+        let mut held_keys: HashSet<Key> = [key_of(1), key_of(2), key_of(4)].into_iter().collect();
+        for n in 6u64..2006 {
+            let k = key_of(n);
+            let _ = blocks.identity(k, class);
+            held_keys.insert(k);
+        }
+
+        // `limit == 0` performs zero holder probes.
+        let probes = std::cell::Cell::new(0usize);
+        let empty = blocks.oldest_unheld(class, 0, |k| {
+            probes.set(probes.get() + 1);
+            usize::from(held_keys.contains(k))
+        });
+        assert!(empty.is_empty());
+        assert_eq!(probes.get(), 0);
+
+        // Requesting `limit == 2` must stop once the 2 unheld blocks are found, skipping the
+        // 2000 held blocks behind them while keeping the superseded checkpoint and unheld
+        // blocks at the front and rotating only the 2 scanned held blocks to the back.
+        let found = blocks.oldest_unheld(class, 2, |k| {
+            probes.set(probes.get() + 1);
+            usize::from(held_keys.contains(k))
+        });
+        let found_ids: Vec<usize> = found.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found_ids, vec![unheld_a, unheld_b]);
+        assert_eq!(
+            probes.get(),
+            5,
+            "expected probes only for [superseded, held_a, held_b, unheld_a, unheld_b]"
+        );
+
+        // On a subsequent read, the 2 front held blocks were rotated to the back so the
+        // unheld blocks are found immediately behind the superseded checkpoint in original order.
+        let second_probes = std::cell::Cell::new(0usize);
+        let again = blocks.oldest_unheld(class, 2, |k| {
+            second_probes.set(second_probes.get() + 1);
+            usize::from(held_keys.contains(k))
+        });
+        let again_ids: Vec<usize> = again.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(again_ids, vec![unheld_a, unheld_b]);
+        assert_eq!(
+            second_probes.get(),
+            3,
+            "expected probes only for [superseded, unheld_a, unheld_b] after held rotation"
+        );
+        // Once the rotated held blocks become unheld, they remain tracked in the eviction order.
+        held_keys.remove(&key_of(1));
+        held_keys.remove(&key_of(2));
+        let all = blocks.oldest_unheld(class, 4, |k| usize::from(held_keys.contains(k)));
+        let all_ids: Vec<usize> = all.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            all_ids,
+            vec![unheld_a, unheld_b, held_front_a, held_front_b]
         );
     }
 }

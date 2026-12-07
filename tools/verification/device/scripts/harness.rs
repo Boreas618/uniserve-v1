@@ -802,6 +802,60 @@ fn check_dual_expand_policy() {
             format_args!("RequestExpand on pinned donor got {out:?}"),
         );
     }
+
+    // 5. RwToRoBelowHysteresis + RwToRoBelowKeepFloor -> PreserveRwKeepFloor.
+    // `pool_units = 256` => `steady_rw_headroom_units(256) == 4`, `batch == 10`.
+    let mut keep_pol = DualExpandPolicy::new();
+    keep_pol.take(ExpandInput::RegisterPair {
+        rw_arena: 10,
+        ro_arena: 11,
+        rw_mapped: 16,
+        ro_mapped: 240,
+        pool_units: 256,
+    });
+    let _ = drain_policy(&mut keep_pol);
+    // Below `rw_high` (`rw_held=7 + rw_reserve=2 + 2*4 = 17 > 16`) must refuse.
+    keep_pol.take(ExpandInput::RequestExpand {
+        target_arena: 11,
+        missing_units: 16,
+        ro_has_reclaimable: false,
+        rw_held_units: 7,
+        rw_reserve_units: 2,
+    });
+    let out = drain_policy(&mut keep_pol);
+    if out
+        != vec![ExpandOutput::Refused {
+            rule: ExpandRule::InsufficientRwHeadroom,
+        }]
+    {
+        violate(
+            "PreserveRwKeepFloor",
+            format_args!("RwToRo below rw_high got {out:?}"),
+        );
+    }
+    // At `rw_high` (`rw_held=6 + rw_reserve=2 + 4 = 12`, `rw_high = 16`), a large `missing_units`
+    // must clamp the shift to `rw_mapped - rw_keep = 4` so `kv_rw` never drops below `rw_keep`.
+    keep_pol.take(ExpandInput::RequestExpand {
+        target_arena: 11,
+        missing_units: 16,
+        ro_has_reclaimable: false,
+        rw_held_units: 6,
+        rw_reserve_units: 2,
+    });
+    let out = drain_policy(&mut keep_pol);
+    if out
+        != vec![ExpandOutput::Expand {
+            target_arena: 11,
+            donor_arena: 10,
+            units: 4,
+            from_free: false,
+        }]
+    {
+        violate(
+            "PreserveRwKeepFloor",
+            format_args!("RwToRo shift violated rw_keep clamp: got {out:?}"),
+        );
+    }
 }
 
 fn main() {
