@@ -443,6 +443,40 @@ int fastest(cublasLtHandle_t handle, const Plan* plan, cublasLtMatmulDesc_t oper
 /// planning walk orders behind nothing else and on which it issues no collective, so the wait
 /// meets no other rank. Returns null with `error` set when cuBLASLt offers no algorithm for the
 /// shape, the timing fails, or the table fails.
+/// Scratch operands zeroed lazily right before any GPU execution in `hlse_plan`, so returning
+/// `plan->runs == 0` never leaves an async `cudaMemsetAsync` writing into `PlanningRegion`.
+struct PlannedZero {
+  void* codes = nullptr;
+  size_t codes_bytes = 0;
+  void* a_scale = nullptr;
+  size_t a_scale_bytes = 0;
+  void* w_scale = nullptr;
+  size_t w_scale_bytes = 0;
+  bool* zeroed = nullptr;
+};
+
+bool zero_planned_operands(const PlannedZero& targets, cudaStream_t stream, std::string* error) {
+  if (targets.zeroed != nullptr && *targets.zeroed) {
+    return true;
+  }
+  for (const auto& [zeroed, bytes] : {std::make_pair(targets.codes, targets.codes_bytes),
+                                      std::make_pair(targets.a_scale, targets.a_scale_bytes),
+                                      std::make_pair(targets.w_scale, targets.w_scale_bytes)}) {
+    if (zeroed == nullptr || bytes == 0) {
+      continue;
+    }
+    const cudaError_t err = cudaMemsetAsync(zeroed, 0, bytes, stream);
+    if (err != cudaSuccess) {
+      *error = std::string("zeroing the planned operands: ") + cudaGetErrorString(err);
+      return false;
+    }
+  }
+  if (targets.zeroed != nullptr) {
+    *targets.zeroed = true;
+  }
+  return true;
+}
+
 std::unique_ptr<Plan> build_plan(
     const PlanKey& key,
     cublasLtHandle_t handle,
@@ -454,7 +488,8 @@ std::unique_ptr<Plan> build_plan(
     const void* sample_asf,
     cudaStream_t stream,
     int* timed,
-    std::string* error) {
+    std::string* error,
+    const PlannedZero* zero = nullptr) {
   auto plan = std::make_unique<Plan>();
   // The building call's own operation, over its sample scales, for the heuristic and the timing.
   cublasLtMatmulDescOpaque_t operation;
@@ -586,6 +621,9 @@ std::unique_ptr<Plan> build_plan(
   if (found == 0) {
     int proposed = first;
     if (returned > 1 && sample_w != nullptr && sample_a != nullptr && sample_out != nullptr) {
+      if (zero != nullptr && !zero_planned_operands(*zero, stream, error)) {
+        return nullptr;
+      }
       proposed = fastest(handle, plan.get(), &operation, heur, returned, first, workspace,
                          sample_w, sample_a, sample_out, stream, timed, error);
       if (proposed < 0) {
@@ -997,6 +1035,18 @@ extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, vo
     return fail(call, "%s", error.c_str());
   }
 
+  const PlanKey pkey{call->groups,         call->m,          call->n,
+                     call->k,              call->a_row_stride, call->out_row_stride,
+                     call->workspace_bytes};
+  Plan* matmul = state->find(pkey);
+  if (matmul != nullptr) {
+    AlgorithmKey cached_algorithm{};
+    std::memcpy(cached_algorithm.data(), &matmul->algo, sizeof(matmul->algo));
+    if (loaded().contains(device, cached_algorithm)) {
+      return 0;
+    }
+  }
+
   const bool w_arranged = (call->w_scale_block_n == 0);
   const size_t codes_bytes =
       static_cast<size_t>(call->m) * static_cast<size_t>(call->a_row_stride);
@@ -1022,33 +1072,28 @@ extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, vo
     return scratch.request_more(plan);
   }
 
-  // The products read the codes and the scales as values, so they read zeros rather than
-  // whatever the scratch held.
+  // Zero codes and scales lazily right before any GPU execution (`fastest` or the one-time
+  // algorithm load run) so returning `plan->runs == 0` never leaves async `cudaMemsetAsync`
+  // writes in flight on `PlanningRegion`.
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-  for (const auto& [zeroed, bytes] : {std::make_pair(codes, codes_bytes),
-                                      std::make_pair(a_scale, a_scale_bytes),
-                                      std::make_pair(w_arranged ? nullptr : w_scale,
-                                                     w_scale_bytes)}) {
-    if (zeroed == nullptr || bytes == 0) {
-      continue;
-    }
-    err = cudaMemsetAsync(zeroed, 0, bytes, stream);
-    if (err != cudaSuccess) {
-      return fail(call, "zeroing the planned operands: %s", cudaGetErrorString(err));
-    }
-  }
-
+  bool operands_zeroed = false;
+  const PlannedZero zero{codes,
+                         codes_bytes,
+                         a_scale,
+                         a_scale_bytes,
+                         w_arranged ? nullptr : w_scale,
+                         w_scale_bytes,
+                         &operands_zeroed};
   const Workspace workspace{workspace_ptr, static_cast<size_t>(call->workspace_bytes)};
-  const PlanKey pkey{call->groups,         call->m,          call->n,
-                     call->k,              call->a_row_stride, call->out_row_stride,
-                     call->workspace_bytes};
-  Plan* matmul = state->find(pkey);
   if (matmul == nullptr) {
     int timed = 0;
     std::unique_ptr<Plan> built = build_plan(pkey, handle, workspace, call->weight, codes, out,
-                                             w_scale, a_scale, stream, &timed, &error);
+                                             w_scale, a_scale, stream, &timed, &error, &zero);
     plan->runs += timed;
     if (built == nullptr) {
+      if (operands_zeroed) {
+        cudaStreamSynchronize(stream);
+      }
       return fail(call, "%s", error.c_str());
     }
     matmul = state->publish(pkey, std::move(built));
@@ -1058,6 +1103,9 @@ extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, vo
   std::memcpy(algorithm.data(), &matmul->algo, sizeof(matmul->algo));
   if (loaded().contains(device, algorithm)) {
     return 0;
+  }
+  if (!zero_planned_operands(zero, stream, &error)) {
+    return fail(call, "%s", error.c_str());
   }
   // One product of the plan's algorithm: the whole batch of a strided-batched plan, group 0 of a
   // per-group one, whose operands start at the bases.
@@ -1071,6 +1119,7 @@ extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, vo
                             workspace.ptr, matmul->workspace_bytes, stream);
   }
   if (status != CUBLAS_STATUS_SUCCESS) {
+    cudaStreamSynchronize(stream);
     return fail(call, "running the planned MXFP8 GEMM m=%lld n=%lld k=%lld groups=%lld: %s",
                 static_cast<long long>(call->m), static_cast<long long>(call->n),
                 static_cast<long long>(call->k), static_cast<long long>(call->groups),

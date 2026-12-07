@@ -570,6 +570,7 @@ impl MediaRunner {
         (stream, kernels, values): (Stream, &Arc<ops::Generation>, u64),
     ) -> Result<MediaPlan> {
         let began = std::time::Instant::now();
+        let sync_stream = stream.clone();
         let graphs = Graphs::load_planning(
             stream,
             Arc::clone(kernels),
@@ -683,8 +684,10 @@ impl MediaRunner {
             .graphs
             .planning_held()
             .map_or(0, |region| region.bytes());
-        // Drop the walk and flush deferred CUDA frees so the media planning region is actually
-        // released before the division measures this process's device memory.
+        // Wait for every stream-ordered planning operation before dropping the walk and flushing
+        // deferred CUDA frees so the media planning region is never unmapped while GPU work is
+        // still in flight, and is actually released before the division measures device memory.
+        sync_stream.synchronize()?;
         drop(walk);
         platform::reclaim::flush()?;
         plan.walk = began.elapsed();

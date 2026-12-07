@@ -286,6 +286,12 @@ struct Sample {
   void* workspace = nullptr;
   const float* alpha = nullptr;
   cublasLtMatmulDesc_t operation = nullptr;
+  // When non-null (`plan` only), `scratch_input` is zeroed lazily right before any GPU timing run
+  // so cached or selection-table-resolved shapes never enqueue async `cudaMemsetAsync` work on
+  // `PlanningRegion` when returning `plan->runs == 0`.
+  void* scratch_input = nullptr;
+  size_t scratch_input_bytes = 0;
+  bool* scratch_zeroed = nullptr;
 };
 
 /// A cuBLASLt algorithm as a planning record's key: its serialized description, which names the
@@ -379,6 +385,13 @@ struct MatmulKeyHash {
 /// leave with its one choice; the first matmul inserted is kept.
 class MatmulCache {
  public:
+  /// Returns the cached matmul for `key`, or null when the shape has not been built yet.
+  Matmul* find(const MatmulKey& key) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto found = matmuls_.find(key);
+    return found == matmuls_.end() ? nullptr : found->second.get();
+  }
+
   /// The matmul for one shape, built when it is first asked for; a build that timed candidates
   /// on `sample` adds their count to `timed`.
   Matmul* of(const MatmulKey& key, cublasLtHandle_t handle, const Sample& sample,
@@ -688,6 +701,16 @@ class MatmulCache {
     if (found == 0) {
       int proposed = 0;
       if (valid_count > 1 && sample.operation != nullptr) {
+        if (sample.scratch_input != nullptr && sample.scratch_input_bytes > 0 &&
+            sample.scratch_zeroed != nullptr && !*sample.scratch_zeroed) {
+          const cudaError_t cleared =
+              cudaMemsetAsync(sample.scratch_input, 0, sample.scratch_input_bytes, stream);
+          if (cleared != cudaSuccess) {
+            *error = std::string("zeroing the planned input: ") + cudaGetErrorString(cleared);
+            return false;
+          }
+          *sample.scratch_zeroed = true;
+        }
         proposed = fastest(handle, matmul, sample, valid, valid_count, stream);
         *timed = valid_count;
       }
@@ -857,6 +880,12 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
     return fail(call, "%s", error.c_str());
   }
 
+  const MatmulKey key = key_of(call, device);
+  if (const Matmul* cached = matmuls().find(key);
+      cached != nullptr && loaded().contains(device, algorithm_key(cached->algorithm))) {
+    return 0;
+  }
+
   cublasLtMatmulDescOpaque_t operation;
   cublasStatus_t status =
       describe(&operation, call->bias, call->weight_scale, call->input_scale, &error);
@@ -882,19 +911,27 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
     return scratch.request_more(plan);
   }
 
-  // The products read the input's values, so they read zeros rather than whatever the scratch
-  // held; the output and the workspace are only written.
+  // Zero the planned input lazily right before any GPU execution (`fastest` or the one-time
+  // algorithm load run) so returning `plan->runs == 0` never leaves an async `cudaMemsetAsync`
+  // writing into `PlanningRegion` across subsequent scratch growth or drop.
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  current = cudaMemsetAsync(input, 0, input_bytes, cuda_stream);
-  if (current != cudaSuccess) {
-    return fail(call, "zeroing the planned input: %s", cudaGetErrorString(current));
-  }
-
-  const Sample sample{call->weight, input, out, workspace, &call->alpha, &operation};
+  bool input_zeroed = false;
+  const Sample sample{call->weight,
+                      input,
+                      out,
+                      workspace,
+                      &call->alpha,
+                      &operation,
+                      input,
+                      static_cast<size_t>(input_bytes),
+                      &input_zeroed};
   int timed = 0;
-  Matmul* matmul = matmuls().of(key_of(call, device), handle, sample, cuda_stream, &timed, &error);
+  Matmul* matmul = matmuls().of(key, handle, sample, cuda_stream, &timed, &error);
   plan->runs += timed;
   if (matmul == nullptr) {
+    if (input_zeroed) {
+      cudaStreamSynchronize(cuda_stream);
+    }
     return fail(call, "%s", error.c_str());
   }
 
@@ -902,12 +939,20 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
   if (loaded().contains(device, algorithm)) {
     return 0;
   }
+  if (!input_zeroed && input_bytes > 0) {
+    current = cudaMemsetAsync(input, 0, input_bytes, cuda_stream);
+    if (current != cudaSuccess) {
+      return fail(call, "zeroing the planned input: %s", cudaGetErrorString(current));
+    }
+    input_zeroed = true;
+  }
   const float beta = 0.0f;
   status = cublasLtMatmul(handle, &operation, &call->alpha, call->weight, matmul->a, input,
                           matmul->b, &beta, out, matmul->c, out, matmul->d, &matmul->algorithm,
                           matmul->workspace_bytes > 0 ? workspace : nullptr,
                           matmul->workspace_bytes, cuda_stream);
   if (status != CUBLAS_STATUS_SUCCESS) {
+    cudaStreamSynchronize(cuda_stream);
     return fail(call, "running the planned [%lld, %lld] over %lld: %s",
                 static_cast<long long>(call->m), static_cast<long long>(call->n),
                 static_cast<long long>(call->k), cublas_status(status));
