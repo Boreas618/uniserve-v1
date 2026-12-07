@@ -1339,34 +1339,90 @@ impl KvCacheMemory {
         poison_word: u32,
         active_zero_runs: &[(u64, u64)],
     ) -> Result<()> {
-        let bytes = self.arena.held_bytes();
-        let aligned_bytes = bytes & !3_u64;
         let mut filled = Event::recording(stream);
-        if aligned_bytes > 0 {
-            filled.join(platform::fill_u32(
-                &self.arena.range(0, aligned_bytes)?,
-                poison_word,
-                stream,
-            )?)?;
-        }
-        // Only active batch slots' own allocated blocks are zero-initialized (matching serving
-        // `KvCacheMemory::apply` semantics for masked attention tails and initial recurrent
-        // states); every bystander guard block and unallocated byte stays poisoned.
-        for &(offset, len) in active_zero_runs {
-            if len == 0 {
-                continue;
+        if self.arena.is_dual() {
+            // In `write_protection = "always"` mode, `[ImmutableArena | GuardPage | MutableArena]`
+            // cannot be filled as one contiguous range: `ImmutableArena` is hardware-RO at kernel
+            // VA and must be filled through `write_lease_at` (`immut_rw`), while `MutableArena`
+            // starts past `GuardPage` at `mut_va_start()`.
+            let ro_held = self.arena.immutable_held_bytes();
+            let ro_aligned = ro_held & !3_u64;
+            if ro_aligned > 0 {
+                filled.join(platform::fill_u32(
+                    &self.arena.write_lease_at(0, ro_aligned)?,
+                    poison_word,
+                    stream,
+                )?)?;
             }
-            if offset.saturating_add(len) > bytes {
-                return Err(Error::Invalid(format!(
-                    "active zero range [{offset}..{}) exceeds held arena ({bytes} bytes)",
-                    offset.saturating_add(len)
-                )));
+            let mut_start = self.arena.mut_va_start();
+            let rw_held = self.arena.mutable_held_bytes();
+            let mut_end = mut_start + rw_held;
+            let rw_aligned = rw_held & !3_u64;
+            if rw_aligned > 0 {
+                filled.join(platform::fill_u32(
+                    &self.arena.range(mut_start, rw_aligned)?,
+                    poison_word,
+                    stream,
+                )?)?;
             }
-            filled.join(platform::fill_u8(
-                &self.arena.range(offset, len)?,
-                0,
-                stream,
-            )?)?;
+            // Only active batch slots' own allocated blocks are zero-initialized (matching serving
+            // `KvCacheMemory::apply` semantics for masked attention tails and initial recurrent
+            // states); every bystander guard block and unallocated byte stays poisoned.
+            for &(offset, len) in active_zero_runs {
+                if len == 0 {
+                    continue;
+                }
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| Error::Invalid("active zero range overflows u64".into()))?;
+                if end <= ro_held {
+                    filled.join(platform::fill_u8(
+                        &self.arena.write_lease_at(offset, len)?,
+                        0,
+                        stream,
+                    )?)?;
+                } else if offset >= mut_start && end <= mut_end {
+                    filled.join(platform::fill_u8(
+                        &self.arena.range(offset, len)?,
+                        0,
+                        stream,
+                    )?)?;
+                } else {
+                    return Err(Error::Invalid(format!(
+                        "active zero range [{offset}..{end}) lies outside dual-arena held regions \
+                         (immutable [0..{ro_held}), mutable [{mut_start}..{mut_end}))"
+                    )));
+                }
+            }
+        } else {
+            let bytes = self.arena.held_bytes();
+            let aligned_bytes = bytes & !3_u64;
+            if aligned_bytes > 0 {
+                filled.join(platform::fill_u32(
+                    &self.arena.range(0, aligned_bytes)?,
+                    poison_word,
+                    stream,
+                )?)?;
+            }
+            // Only active batch slots' own allocated blocks are zero-initialized (matching serving
+            // `KvCacheMemory::apply` semantics for masked attention tails and initial recurrent
+            // states); every bystander guard block and unallocated byte stays poisoned.
+            for &(offset, len) in active_zero_runs {
+                if len == 0 {
+                    continue;
+                }
+                if offset.saturating_add(len) > bytes {
+                    return Err(Error::Invalid(format!(
+                        "active zero range [{offset}..{}) exceeds held arena ({bytes} bytes)",
+                        offset.saturating_add(len)
+                    )));
+                }
+                filled.join(platform::fill_u8(
+                    &self.arena.range(offset, len)?,
+                    0,
+                    stream,
+                )?)?;
+            }
         }
         for per_page in &self.per_page {
             filled.join(per_page.reset_all(stream)?)?;
@@ -2496,6 +2552,10 @@ mod tests {
         assert_eq!(next, 1);
         cache.poison_arena(&stream, 0x7FC0_0000, &[]).unwrap();
         stream.synchronize().unwrap();
+        assert_eq!(
+            read_arena_bytes(&cache, cache.arena.mut_va_start(), 4, &stream),
+            0x7FC0_0000_u32.to_le_bytes()
+        );
         platform::copy_to_host(
             &mut flags,
             &w_lease.slice(base_idx as u64, 8).unwrap(),
@@ -2883,6 +2943,23 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0)
         );
+
+        // `poison_arena` handles both hardware-RO `ImmutableArena` (via `write_lease_at`) and
+        // `MutableArena` (past `GuardPage`) without crossing `GuardPage`, zeroing only the active
+        // runs in each sub-arena while leaving bystander words poisoned.
+        cache
+            .poison_arena(&stream, 0x7FC0_0000, &[(0, 64), (mut_base, 64)])
+            .unwrap();
+        let sampled = cache
+            .read_arena_ranges(
+                &[(0, 64), (64, 4), (mut_base, 64), (mut_base + 64, 4)],
+                &stream,
+            )
+            .unwrap();
+        assert!(sampled[0].iter().all(|&b| b == 0));
+        assert_eq!(sampled[1], 0x7FC0_0000_u32.to_le_bytes());
+        assert!(sampled[2].iter().all(|&b| b == 0));
+        assert_eq!(sampled[3], 0x7FC0_0000_u32.to_le_bytes());
     }
 
     /// Hardware write-protection fault proofs (subprocess-isolated so CUDA context poisoning never

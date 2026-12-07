@@ -32,9 +32,17 @@ const MIB: u64 = 1 << 20;
 const ROWS: usize = 512;
 const COLUMNS: usize = 1024;
 
+/// The body of this test binary's supervisor shell (`service::shell::testing`), which starts
+/// the Transfer Server child process for the in-process Storage Server.
+#[test]
+fn supervisor_shell() {
+    service::shell::testing::entry();
+}
+
 /// The engine's helper executable, which serves the `storage-server` command the Transfer
 /// Server runs from: `target/<profile>/engine-helper`, beside the directory of the test binary.
 fn helper() -> storage_server::Program {
+    service::shell::testing::install("process::binding::models::tests::supervisor_shell");
     let test = std::env::current_exe().unwrap();
     let path = test
         .parent()
