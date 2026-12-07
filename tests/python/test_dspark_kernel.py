@@ -59,6 +59,16 @@ SOURCES = (
     / "kernels"
     / "speculative"
 )
+INCLUDE = (
+    Path(__file__).resolve().parents[2]
+    / "backends"
+    / "builder"
+    / "python"
+    / "kernels"
+    / "src"
+    / "hlse_kernels"
+    / "include"
+)
 
 NONE = 0xFFFFFFFF
 
@@ -182,6 +192,7 @@ def compiled(
             str(Path(CUDA_HOME) / "bin" / "nvcc"),
             f"-arch={arch}",
             "-std=c++20",
+            f"-I{INCLUDE}",
             *flags,
             str(source),
             "-o",

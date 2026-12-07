@@ -656,7 +656,7 @@ def test_indexed_attention_reads_an_e4m3_cache_through_its_page_scales(
     0's positions in two tiles, so the online softmax rescales across them.
     """  # noqa: D205
     heads = 2 * KV_HEADS
-    rows, max_pages = 2, 4
+    rows, max_pages = 2, 5
     arena = Arena(
         count=2 * LAYERS * rows * max_pages, dtype=torch.float8_e4m3fn
     )

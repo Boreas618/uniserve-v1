@@ -604,7 +604,10 @@ def test_flags_past_a_rows_tokens_commit_none_of_them(
     # The slot continues after its last token, from the token chosen there.
     assert after.logical[1] == 42
     assert after.future[1][0] == 12
-    assert check(kernel, step, slots=2) == outputs
+    assert check(kernel, step, slots=2) == {
+        **outputs,
+        "rotation": after.rotation,
+    }
 
 
 def test_a_staged_row_commits_its_chunk_and_samples_after_it(
@@ -651,7 +654,7 @@ def test_every_logits_row_stands_without_commit_flags(
 
     assert outputs["committed"] == [1, 1]
     # A step of one token a row writes its state in its live page.
-    assert outputs["rotation"] == [0, 1, 0]
+    assert outputs["rotation"] == [0, 1, 2]
 
 
 def test_a_token_past_the_vocabulary_is_a_row_error(
@@ -743,7 +746,10 @@ def test_a_slots_history_takes_the_ids_of_the_positions_its_row_commits(
         # The padding row is as it was.
         [440, 441, 442],
     ]
-    assert check(kernel, step, slots=4, history=3) == outputs
+    assert check(kernel, step, slots=4, history=3) == {
+        **outputs,
+        "rotation": after.rotation,
+    }
 
 
 def test_a_slots_history_continues_across_verifications(

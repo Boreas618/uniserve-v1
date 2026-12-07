@@ -829,6 +829,7 @@ def _build(build: str, directory: Path):
             require_kernels=lambda: types.SimpleNamespace(include=str(INCLUDE)),
         )
         request = types.SimpleNamespace(
+            module=build,
             package=KERNELS,
             output=output,
             target=Target.named("sm_100a"),

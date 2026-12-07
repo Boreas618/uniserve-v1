@@ -321,6 +321,7 @@ def write_keys(write: ModuleType, arena: Arena, slots: torch.Tensor) -> None:
     key = torch.ones(tokens, 1, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     pages = (arena.region + arena.unit - KV_PAGE) // KV_PAGE + 1
     flags = torch.zeros(pages, dtype=torch.uint8, device="cuda")
+    scales = torch.ones(pages, dtype=torch.float32, device="cuda")
     keys = Pointer(arena.base, torch.bfloat16)
     values = Pointer(arena.base + KV_PART, torch.bfloat16)
     write._kv_write_kernel[(tokens, 1, 1)](
@@ -331,6 +332,8 @@ def write_keys(write: ModuleType, arena: Arena, slots: torch.Tensor) -> None:
         slots,
         flags,
         flags,
+        scales,
+        scales,
         tokens,
         key.stride(0),
         key.stride(0),

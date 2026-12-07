@@ -54,6 +54,16 @@ KERNELS = (
     / "kernels"
     / "moe"
 )
+INCLUDE = (
+    Path(__file__).resolve().parents[2]
+    / "backends"
+    / "builder"
+    / "python"
+    / "kernels"
+    / "src"
+    / "hlse_kernels"
+    / "include"
+)
 
 #: The ctypes of a build signature's argument types.
 CTYPES = {"i64": ctypes.c_int64, "i32": ctypes.c_int32, "fp32": ctypes.c_float}
@@ -95,7 +105,7 @@ class Program:
             def __init__(self, name, warps, signature, **options) -> None:
                 self.name, self.warps, self.signature = name, warps, signature
 
-        def cubin(request, unit, kernel) -> None:
+        def cubin(request, unit, kernel, predecessors=()) -> None:
             recorded["unit"], recorded["kernel"] = unit, kernel
 
         package = types.ModuleType("hlse_compile")
@@ -134,6 +144,7 @@ class Program:
                 "-cubin",
                 f"-arch=sm_{major}{minor}a",
                 f"-std={unit.standard}",
+                f"-I{INCLUDE}",
                 *[f"-D{k}={int(v)}" for k, v in unit.definitions.items()],
                 str(unit.source),
                 "-o",
