@@ -261,8 +261,8 @@ pub(super) struct Allocator {
     /// The bytes of each page the last `allocate` placed nowhere: what a shortage that follows
     /// it lacked, by page size (a context class's pages).
     unplaced: Vec<u64>,
-    /// Total unplaced bytes per arena from the last `allocate` answer.
-    unplaced_by_arena: BTreeMap<u32, u64>,
+    /// Unplaced page counts per `(arena, bytes, align)` from the last `allocate` answer.
+    unplaced_places: BTreeMap<(u32, u64, u64), u64>,
     /// Whether the last `room` answered a size short of room now that the allocator's own moves
     /// make ([`hlse::allocator::Fit`]): the next empty periodic `migrate` asks for them.
     compacting: bool,
@@ -310,7 +310,7 @@ impl Allocator {
             indexed: BTreeMap::new(),
             unstarted: BTreeMap::new(),
             unplaced: Vec::new(),
-            unplaced_by_arena: BTreeMap::new(),
+            unplaced_places: BTreeMap::new(),
             compacting: false,
             fixed: BTreeMap::new(),
         })
@@ -571,12 +571,13 @@ impl Allocator {
                 // Refilled in place: an answer that places everything leaves it empty without
                 // allocating.
                 self.unplaced.clear();
-                self.unplaced_by_arena.clear();
+                self.unplaced_places.clear();
                 for (demand, offset) in demands.iter().zip(&offsets) {
                     if offset.is_none() {
                         self.unplaced.push(demand.bytes);
-                        let entry = self.unplaced_by_arena.entry(demand.arena).or_default();
-                        *entry = entry.saturating_add(demand.bytes);
+                        let key = (demand.arena, demand.bytes, demand.align.max(1));
+                        let entry = self.unplaced_places.entry(key).or_default();
+                        *entry = entry.saturating_add(1);
                     }
                 }
                 let mut places = lock(&self.host.0);
@@ -615,9 +616,9 @@ impl Allocator {
         &self.unplaced
     }
 
-    /// Total unplaced bytes per arena from the last `allocate` answer.
-    pub(super) fn unplaced_by_arena(&self) -> &BTreeMap<u32, u64> {
-        &self.unplaced_by_arena
+    /// Unplaced page counts per `(arena, bytes, align)` from the last `allocate` answer.
+    pub(super) fn unplaced_places(&self) -> &BTreeMap<(u32, u64, u64), u64> {
+        &self.unplaced_places
     }
 
     /// Pages the pool learned are free: the host holds them no more, and the allocator is told.

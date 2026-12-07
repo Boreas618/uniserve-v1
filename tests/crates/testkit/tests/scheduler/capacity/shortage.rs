@@ -1251,3 +1251,189 @@ fn dual_arena_rw_shortage_preempts_rw_without_evicting_ro_prefix_cache() {
     );
     assert_eq!(harness.held(), 0);
 }
+
+/// In dual-arena mode (`[rw, ro]`) for a hybrid model mixing large overwritten state pages (such
+/// as Flash-Next's GDN state) with small appended and overwritten contexts (KV, MTP, ring states),
+/// filling `ro` with superseded decode checkpoints of the large state class must evict only the
+/// large state class on publish pressure, preserving the smaller contexts' shared prefix cache
+/// blocks so a follow-up request sharing the earlier prompt hits the entire cached prefix.
+#[test]
+fn dual_arena_mixed_hybrid_publish_eviction_preserves_small_context_prefix_cache() {
+    let hybrid = [
+        (ContextPolicy::append(), BLOCK),    // kv
+        (ContextPolicy::overwrite(), BLOCK), // gdn (large state)
+        (ContextPolicy::overwrite(), BLOCK), // ple
+        (ContextPolicy::overwrite(), BLOCK), // ring
+        (ContextPolicy::append(), BLOCK),    // mtp
+        (ContextPolicy::overwrite(), BLOCK), // mtp_ring (tiny state)
+    ];
+    // 1,536x size ratio between GDN (3 MiB, one 4 MiB cell per checkpoint) and mtp_ring (2 KiB).
+    let shapes = [64 << 10, 3 << 20, 32 << 10, 8 << 10, 16 << 10, 2 << 10];
+    // `rw` = 32 slabs (64 MiB), `ro` = 40 slabs (80 MiB = 20 cells of 4 MiB), `free_pool == 0`.
+    // The 5 small classes take 5 cells, leaving 15 cells for 3 MiB GDN checkpoints: room for
+    // `seed`'s prompt checkpoint (1) + 4 decode prompt checkpoints (4) + 4 concurrent step
+    // checkpoints (4) = 9 non-superseded cells, while 4 x 7 = 28 superseded decode checkpoints
+    // overflow `ro` and force repeated GDN publish eviction.
+    let mut harness = Deployment::tokens()
+        .cache(&hybrid)
+        .shapes(&shapes)
+        .kv_units(32)
+        .dual_arena(40)
+        .kv_limit(72)
+        .batch(8, 32)
+        .chunk(16)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(engine::scheduler::Message::PoolCapacity(rw, 72));
+
+    // Seed a 16-token shared prefix (4 blocks across all 6 contexts) and let its publish into `ro`
+    // settle completely.
+    let shared_prefix = prompt(50, 16);
+    let mut seed = token(1, 16, 1);
+    seed.prompt_token_ids = shared_prefix.clone();
+    let seed = harness.submit(seed);
+    harness.settle(400);
+    assert!(
+        harness.finished_with(seed, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    harness.run(12);
+
+    // Burst concurrent decodes whose large overwritten checkpoints overflow `ro`'s 20 cells,
+    // exercising both `refill_immutable` and reactive `relieve_immutable_publish` while
+    // `free_pool == 0`.
+    let burst_start = harness.outputs().len();
+    let decodes: Vec<_> = (10..14u64)
+        .map(|seq| harness.submit(token(seq, 4, 32)))
+        .collect();
+    harness.settle(2000);
+    for id in decodes {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "decode {id:?} failed: {:?}",
+            harness.terminal(id)
+        );
+    }
+    assert!(
+        !evicted(&harness).is_empty(),
+        "expected GDN eviction pressure in ro: {}",
+        harness.summary()
+    );
+
+    // A follow-up request extending the earlier 16-token shared prefix must still hit all 16
+    // cached prefix tokens across every context class (prefill starts at position 16, never 0).
+    let mut probe = token(99, 20, 1);
+    probe.prompt_token_ids = shared_prefix.into_iter().chain(prompt(70, 4)).collect();
+    let probe = harness.submit(probe);
+    harness.settle(400);
+    assert!(
+        harness.finished_with(probe, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let first_written = harness
+        .batches()
+        .into_iter()
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&probe))
+        .and_then(|batch| row_positions(&batch, probe).first().copied());
+    assert_eq!(
+        first_written,
+        Some(16),
+        "small-context prefix blocks must survive large-state publish eviction: {}",
+        harness.summary()
+    );
+
+    // `ro` recycled unheld large-state checkpoints in place without stealing from `rw`.
+    let rw_to_ro_expands: Vec<_> = harness.outputs()[burst_start..]
+        .iter()
+        .filter(|out| {
+            matches!(
+                out,
+                engine::scheduler::Output::ExpandArena { target, donor, .. }
+                    if *target == ro && *donor == rw
+            )
+        })
+        .collect();
+    assert!(
+        rw_to_ro_expands.is_empty(),
+        "ro with unheld large-state blocks must not steal from rw: {rw_to_ro_expands:?}"
+    );
+    assert_eq!(harness.held(), 0);
+}
+
+/// When a request finishes and releases its full block range together, tail blocks must enter the
+/// oldest end of the LRU eviction queue ahead of earlier prefix blocks so partial eviction removes
+/// the decode tail rather than block 0 (which would invalidate the entire prefix hash chain).
+#[test]
+fn releasing_a_request_evicts_tail_blocks_before_prefix_root_block_zero() {
+    // 10 KV units (blocks of 4 tokens). Request 1 computes 24 + 16 = 40 positions (generating 17
+    // tokens: 6 prompt blocks plus 4 decode blocks), filling all 10 blocks and releasing 0..10
+    // together on completion.
+    let mut harness = Deployment::tokens()
+        .kv_units(10)
+        .batch(4, 32)
+        .chunk(32)
+        .build();
+    let shared_prefix = prompt(100, 24);
+    let mut first = token(1, 24, 17);
+    first.prompt_token_ids = shared_prefix.clone();
+    let first = harness.submit(first);
+    harness.settle(600);
+    assert!(
+        harness.finished_with(first, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let first_committed = harness.committed(harness.owner(first, A).unwrap());
+    assert_eq!(first_committed.len(), 10, "{}", harness.summary());
+
+    // A short distinct request (2 prompt blocks + 1 decode block) forces partial eviction of 3..4
+    // blocks out of request 1's 10 blocks.
+    let pressure = harness.submit(token(2, 8, 4));
+    harness.settle(400);
+    assert!(
+        harness.finished_with(pressure, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let victims = evicted(&harness);
+    assert!(
+        !victims.is_empty() && victims.len() < 7,
+        "expected partial eviction of 1..6 blocks, got {}: {}",
+        victims.len(),
+        harness.summary()
+    );
+    assert!(
+        !victims.contains(&first_committed[0]),
+        "prefix root block 0 must not be evicted before tail blocks; evicted={victims:?} committed={first_committed:?}"
+    );
+
+    // A follow-up request sharing the first 12 tokens (blocks 0..3) must still hit the prefix
+    // cache instead of recomputing from position 0.
+    let mut probe = token(3, 16, 1);
+    probe.prompt_token_ids = shared_prefix[..12]
+        .iter()
+        .copied()
+        .chain(prompt(200, 4))
+        .collect();
+    let probe = harness.submit(probe);
+    harness.settle(400);
+    assert!(
+        harness.finished_with(probe, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let first_written = harness
+        .batches()
+        .into_iter()
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&probe))
+        .and_then(|batch| row_positions(&batch, probe).first().copied());
+    assert_eq!(
+        first_written,
+        Some(12),
+        "prefix root blocks 0..3 must remain cached after tail eviction: {}",
+        harness.summary()
+    );
+}
