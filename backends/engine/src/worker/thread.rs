@@ -209,7 +209,7 @@ impl Thread {
         let _close_barriers = CloseBarriers(
             self.runners
                 .iter()
-                .filter_map(|runner| runner.graphs().launch_barrier())
+                .flat_map(|runner| runner.graphs().all_launch_barriers())
                 .collect(),
         );
 
@@ -410,7 +410,11 @@ impl Thread {
         let (sequence, first, forward_step) = match &job {
             Job::Execute {
                 batch, sequence, ..
-            } => (*sequence, true, forwards(batch).then_some(batch.id.0)),
+            } => (
+                *sequence,
+                true,
+                (forwards(batch) || !batch.media.is_empty()).then_some(batch.id.0),
+            ),
             Job::Resume { sequence, .. } => (Some(*sequence), false, None),
             Job::Pass { sequence, .. } => (Some(*sequence), true, None),
             _ => (None, false, None),
@@ -2120,11 +2124,11 @@ impl Thread {
         }
     }
 
-    /// Permanently closes every runner's collective launch barrier so peer ranks cannot hang
+    /// Permanently closes every runner's collective launch barriers so peer ranks cannot hang
     /// after a sticky error or worker shutdown.
     fn close_launch_barriers(&self) {
         for runner in &self.runners {
-            if let Some(barrier) = runner.graphs().launch_barrier() {
+            for barrier in runner.graphs().all_launch_barriers() {
                 barrier.close();
             }
         }

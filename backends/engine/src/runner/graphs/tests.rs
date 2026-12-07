@@ -1391,3 +1391,95 @@ fn union_launch_barrier_keys_by_agreed_round_and_ignores_pre_agreement_batch_abo
     assert!(b0.enter(2).is_ok());
     assert!(t.join().unwrap());
 }
+
+#[test]
+fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_all() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::LaunchBarrier;
+
+    let kernels = Arc::new(crate::modules::kernels::generation(1));
+    let denoise = Arc::new(LaunchBarrier::new(2));
+    let decode = Arc::new(LaunchBarrier::new(2));
+
+    let rank0 = Graphs::meta(Arc::clone(&kernels), 0);
+    let rank1 = Graphs::meta(kernels, 0);
+    rank0.register_launch_barrier(Arc::clone(&denoise));
+    rank0.register_launch_barrier(Arc::clone(&decode));
+    rank1.register_launch_barrier(Arc::clone(&denoise));
+    rank1.register_launch_barrier(Arc::clone(&decode));
+
+    // All registered barriers are visible for shutdown closing even before any call selects an
+    // active barrier, and selecting one as active does not duplicate it.
+    assert_eq!(rank0.all_launch_barriers().len(), 2);
+    rank0.set_launch_barrier(Arc::clone(&denoise));
+    assert_eq!(rank0.all_launch_barriers().len(), 2);
+
+    // Step 4 (`denoise`): rank 1 parks at the media barrier while rank 0 runs lazy
+    // `cuGraphInstantiateWithFlags` under `platform::driver_gate::enter_driver_op`, proving
+    // rank 1 never launches a partial collective or deadlocks the driver gate.
+    rank0.set_align_step(4);
+    rank1.set_launch_barrier(Arc::clone(&denoise));
+    rank1.set_align_step(4);
+
+    let instantiated = Arc::new(AtomicBool::new(false));
+    let peer_barrier = rank1.launch_barrier().expect("active media barrier");
+    let peer_step = rank1.state.borrow_mut().align_step.take().unwrap();
+    let peer_saw = Arc::clone(&instantiated);
+    let peer = std::thread::spawn(move || {
+        let _permit = peer_barrier
+            .enter(peer_step)
+            .expect("peer aligned on media step 4");
+        peer_saw.load(Ordering::Acquire)
+    });
+
+    std::thread::sleep(Duration::from_millis(5));
+    {
+        let _instantiate = platform::driver_gate::enter_driver_op();
+        instantiated.store(true, Ordering::Release);
+    }
+    let local_barrier = rank0.launch_barrier().expect("active media barrier");
+    let local_step = rank0.state.borrow_mut().align_step.take().unwrap();
+    let permit = local_barrier
+        .enter(local_step)
+        .expect("local rank aligned on media step 4");
+    drop(permit);
+    assert!(
+        peer.join().unwrap(),
+        "peer media rank must wait for lazy instantiation before launching step 4"
+    );
+
+    // Pre-replay failure on rank 0 (e.g. `write_tables` / `turn` error before `set_launch_barrier`
+    // is reached for batch 5): clearing the active barrier leaves the registered barriers intact,
+    // so `abort_pending_launch(Some(5))` wakes rank 1 immediately without poisoning batch 6.
+    rank0.clear_launch_barrier();
+    assert!(rank0.launch_barrier().is_none());
+    let waiting_peer = Arc::clone(&denoise);
+    let aborted = std::thread::spawn(move || waiting_peer.enter(5).is_err());
+    std::thread::sleep(Duration::from_millis(2));
+    rank0.abort_pending_launch(Some(5));
+    assert!(
+        aborted.join().unwrap(),
+        "pre-replay media failure must abort waiting peer on batch 5"
+    );
+
+    let d0 = Arc::clone(&denoise);
+    let d1 = Arc::clone(&denoise);
+    let step6 = std::thread::spawn(move || d1.enter(6).is_ok());
+    assert!(d0.enter(6).is_ok());
+    assert!(step6.join().unwrap());
+
+    // Closing every barrier reported by `all_launch_barriers()` (worker exit / sticky error)
+    // wakes peers waiting on any registered per-function barrier even when no barrier is active.
+    let decode_peer = Arc::clone(&decode);
+    let closed = std::thread::spawn(move || decode_peer.enter(7).is_err());
+    std::thread::sleep(Duration::from_millis(2));
+    for barrier in rank0.all_launch_barriers() {
+        barrier.close();
+    }
+    assert!(
+        closed.join().unwrap(),
+        "worker shutdown must close all registered per-function media barriers"
+    );
+}

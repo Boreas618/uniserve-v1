@@ -397,6 +397,10 @@ pub struct Graphs {
     /// Optional local collective launch barrier aligning peer ranks immediately before
     /// `cuGraphLaunch` under `platform::driver_gate`.
     launch_barrier: RefCell<Option<(Arc<LaunchBarrier>, AlignKey)>>,
+    /// Additional per-function collective launch barriers registered on these graphs (such as a
+    /// media runner's per-function model-parallel barriers) so pre-replay aborts and worker
+    /// shutdown close/wake every peer barrier even when no single barrier is currently active.
+    extra_launch_barriers: RefCell<Vec<Arc<LaunchBarrier>>>,
     /// The page-locked buffer eager forwards stage their host values through
     /// ([`Graphs::run_eager`]): allocated by the first eager run and kept for the
     /// later ones, so serving allocates no page-locked memory a call.
@@ -444,6 +448,7 @@ impl Graphs {
             slots: 2,
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
+            extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(None),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
@@ -503,6 +508,7 @@ impl Graphs {
             slots,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
+            extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(None),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
@@ -552,6 +558,7 @@ impl Graphs {
             slots: 1,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
+            extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(None),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
@@ -609,6 +616,7 @@ impl Graphs {
             // No input tensor of a planning walk's forward lies anywhere until it plans.
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
+            extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(None),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
@@ -725,6 +733,7 @@ impl Graphs {
             slots: 1,
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
+            extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(None),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
@@ -878,6 +887,7 @@ impl Graphs {
             slots: self.slots,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
+            extra_launch_barriers: RefCell::new(self.extra_launch_barriers.borrow().clone()),
             // Graphs of a shape stage through a buffer of their own, made when they first
             // stage, rather than the serving graphs' buffer a serving call may be using.
             eager_staging: RefCell::new(None),
@@ -904,11 +914,44 @@ impl Graphs {
     }
 
     /// Returns the local collective launch barrier attached to these graphs, if any.
+    #[cfg(test)]
     pub(crate) fn launch_barrier(&self) -> Option<Arc<LaunchBarrier>> {
         self.launch_barrier
             .borrow()
             .as_ref()
             .map(|(barrier, _)| Arc::clone(barrier))
+    }
+
+    /// Registers an additional batch-keyed collective launch barrier owned by this runner (for
+    /// example, a media runner's per-function barrier) so failure aborts and worker shutdown
+    /// cover it even before that function selects it as the active barrier.
+    pub(crate) fn register_launch_barrier(&self, barrier: Arc<LaunchBarrier>) {
+        let mut extras = self.extra_launch_barriers.borrow_mut();
+        if !extras.iter().any(|held| Arc::ptr_eq(held, &barrier)) {
+            extras.push(barrier);
+        }
+    }
+
+    /// Clears the active launch barrier and any armed alignment step before a replay that runs
+    /// without a local collective rendezvous.
+    pub(crate) fn clear_launch_barrier(&self) {
+        *self.launch_barrier.borrow_mut() = None;
+        self.state.borrow_mut().align_step = None;
+    }
+
+    /// Returns every distinct local collective launch barrier associated with these graphs
+    /// (both the active barrier and any additional registered barriers).
+    pub(crate) fn all_launch_barriers(&self) -> Vec<Arc<LaunchBarrier>> {
+        let mut barriers = Vec::new();
+        if let Some((active, _)) = self.launch_barrier.borrow().as_ref() {
+            barriers.push(Arc::clone(active));
+        }
+        for barrier in self.extra_launch_barriers.borrow().iter() {
+            if !barriers.iter().any(|held| Arc::ptr_eq(held, barrier)) {
+                barriers.push(Arc::clone(barrier));
+            }
+        }
+        barriers
     }
 
     /// Graphs that hold no device, serving `kernels`, for a forward instance of another shape of
@@ -1077,12 +1120,24 @@ impl Graphs {
     /// wake peers.
     pub(crate) fn abort_pending_launch(&self, batch_step: Option<u64>) {
         let pending = self.state.borrow_mut().align_step.take();
-        if let Some((barrier, scope)) = self.launch_barrier.borrow().as_ref() {
+        let active = self.launch_barrier.borrow().clone();
+        if let Some((barrier, scope)) = active.as_ref() {
             let step = match scope {
                 AlignKey::Batch => pending.or(batch_step),
                 AlignKey::Union => pending,
             };
             if let Some(step) = step {
+                barrier.abort_step(step);
+            }
+        }
+        if let Some(step) = pending.or(batch_step) {
+            for barrier in self.extra_launch_barriers.borrow().iter() {
+                if active
+                    .as_ref()
+                    .is_some_and(|(current, _)| Arc::ptr_eq(current, barrier))
+                {
+                    continue;
+                }
                 barrier.abort_step(step);
             }
         }

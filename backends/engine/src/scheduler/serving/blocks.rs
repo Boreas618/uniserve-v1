@@ -1017,17 +1017,21 @@ impl Scheduler {
     /// a drain's lend marks the request's last step on this engine.
     pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
         let id = RequestId(lend.request());
-        // A drain does not lend a request whose positions are still being copied to another
-        // group (`Migrate`) or whose overwritten live state page (position 0) was never placed on
-        // this engine (for example, a request that only mapped a cached prefix and hit `Shortage`
-        // on its first `Grow`, so `BufferPool::import` would fail looking up position 0). The
-        // refusal evicts it cleanly without pinning a doomed lend lease.
+        // A drain does not lend a media request (its continuation never imports a lend:
+        // `scheduler/media.rs` clears `lend`, and the daemon drops `lend` for `Request::Media`,
+        // so lending would only pin a doomed 30s lease and stall drain), a request whose
+        // positions are still being copied to another group (`Migrate`), or a request whose
+        // overwritten live state page (position 0) was never placed on this engine (for example,
+        // a request that only mapped a cached prefix and hit `Shortage` on its first `Grow`, so
+        // `BufferPool::import` would fail looking up position 0). The refusal evicts it cleanly
+        // without pinning a doomed lend lease.
         let Some((owner, _)) = self
             .cache
             .get(&id)
             .filter(|entry| {
                 !(lend.drains()
-                    && (entry.moving
+                    && (entry.media.is_some()
+                        || entry.moving
                         || !self
                             .overwritten
                             .iter()
