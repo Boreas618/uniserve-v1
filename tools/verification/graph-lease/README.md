@@ -1,6 +1,6 @@
 # The GraphLease model
 
-The formal model and verification suite for EvoServe's graph-lease, dual-generation bucket lifecycle, capture-thread coordination, and two-tier CUDA driver-gate state machines (`core/src/graph_lease/{mod,lifecycle,capture,gate}.rs`, consumed by `backends/platform/src/driver_gate.rs`, `backends/engine/src/runner/graphs/update.rs`, and `backends/engine/src/worker/{capture,thread,mod}.rs`).
+The formal model and verification suite for HLSE's graph-lease, dual-generation bucket lifecycle, capture-thread coordination, and two-tier CUDA driver-gate state machines (`core/src/graph_lease/{mod,lifecycle,capture,gate}.rs`, consumed by `backends/platform/src/driver_gate.rs`, `backends/engine/src/runner/graphs/update.rs`, and `backends/engine/src/worker/{capture,thread,mod}.rs`).
 
 The model covers four coupled domains:
 
@@ -13,7 +13,7 @@ The model covers four coupled domains:
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `GraphLease.tla`: unified 4-sub-model specification, 11 named hazards in `Hazards`, 9 non-vacuity witnesses, safety (`Safety`) and liveness (`FairSpec`) properties |
+| `model/` | `GraphLease.tla`: combined 4-sub-model specification, 11 named hazards in `Hazards`, 9 non-vacuity witnesses, safety (`Safety`) and liveness (`FairSpec`) properties |
 | `proof/` | `GraphLeaseProof.tla`: unbounded TLAPS inductive safety proof over arbitrary finite/infinite constant sets (`515/515` obligations proved) |
 | `configs/` | `MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, `MC_Gate` (symmetry-free finite TLC instances) |
 | `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh`, `tlc_drive.py` + `driver.rs` (bidirectional TLC -> Rust trace replay), `rust_hazards.py` + `harness.rs` (11 single-guard Rust mutations), and `suite.sh` |

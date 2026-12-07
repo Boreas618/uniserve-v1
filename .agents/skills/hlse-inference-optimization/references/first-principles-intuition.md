@@ -118,7 +118,7 @@ Notice the final row: once a serving stack already runs at ~3.7–23.3 ms, there
 1. **Profile Before Guessing**: Attach `<probe-package-dir>`, collect `kernel_seconds` and launch counts, and compare against hardware byte floors.
 2. **Isolate One Causal Change**: Group edits into attributable units so regressions and gains have unambiguous owners.
 3. **Inspect `ptxas` and SASS**: Confirm zero spill, target register budget, and clean `LDG`/`STG`/`ATOM`/`MEMBAR` emission before deploying.
-4. **Hot-Push on the Live Server**: Deploy via `effect generation` and read the shadow sandbox's graded verdict (`l_inf`, Jensen–Shannon, L1, top-1 log-probability, near ties, worst operator) to catch numerical drift before the update loads.
-5. **Wait Quiet Period & Sweep Full BS Range**: Enforce `>= 28 s` quiet time after `capture.rs`/`planes.rs`, then benchmark BS=1..128.
+4. **Hot-Push on the Live Server**: Deploy via `effect generation` and read the on-demand `Sanitizer` verdict (`d_max`/`max_bound`, `d_mean`/`mean_bound`, `eps_nat_max`/`eps_nat_mean`, `poison_tampered_bytes`, and offline `worst_operator` on refusal) to catch numerical drift before the update loads.
+5. **Wait Quiet Period & Sweep Full BS Range**: Enforce `>= 28 s` quiet time after background `capture.rs`/VMM activity, then benchmark BS=1..128.
 6. **Peel Back or Narrow Regressions Immediately**: Never hide a per-BS regression behind an aggregate score—either tighten the physical dispatch gate or revert cleanly.
 7. **Close with Lossless Verification**: Run the `<nospec-package-dir>` vs. `<spec-package-dir>` greedy exactness suite on every numerical, state, routing, or drafting change, and return the live server to `<package-dir>`.
