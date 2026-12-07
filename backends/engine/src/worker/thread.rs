@@ -1300,13 +1300,14 @@ impl Thread {
             .into_iter()
             .map(|(key, held)| (key, held, true))
             .collect();
+        let pace_beside = !matches!(profile, crate::runner::buckets::WarmupProfile::Cold);
         self.hand_with_retargets(
             kernels,
             None,
             buckets,
             Vec::new(),
             (capture::Instances::new(), extra_capturers, false),
-            (hot_len, false),
+            (hot_len, false, pace_beside),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
     }
@@ -1357,6 +1358,7 @@ impl Thread {
             resident: BTreeMap::new(),
             cancelled,
             idle_only: true,
+            pace_beside: false,
         })
     }
 
@@ -1484,7 +1486,7 @@ impl Thread {
             buckets,
             retargets,
             (instances, BTreeMap::new(), recapture),
-            (foreground, force_replan),
+            (foreground, force_replan, true),
         )
     }
 
@@ -1508,6 +1510,7 @@ impl Thread {
         let mut planned = Vec::with_capacity(self.runners.len());
         for runner in &self.runners {
             let graphs = runner.graphs();
+            let _ = graphs.evict_unused();
             let held: BTreeMap<Bucket, crate::runner::graphs::Launches> = graphs
                 .held()
                 .into_iter()
@@ -1603,7 +1606,7 @@ impl Thread {
             buckets,
             retargets,
             (capture::Instances::new(), BTreeMap::new(), false),
-            (foreground, false),
+            (foreground, false, true),
         )
     }
 
@@ -1644,9 +1647,13 @@ impl Thread {
                      compute with it"
                 )));
             }
+            let evicted = runner.graphs().evict_unused();
             let uses = runner.graphs().uses_snapshot();
             let mut changed: BTreeMap<Bucket, Option<crate::runner::graphs::Launches>> =
                 profiled.changed.into_iter().collect();
+            for bucket in &evicted {
+                changed.remove(bucket);
+            }
             let retarget_maps = profiled.retarget_maps;
             let order = runner
                 .graphs()
@@ -1713,8 +1720,10 @@ impl Thread {
             _ => false,
         };
         if !shaped {
-            // Every bucket the runner serves from a graph is examined under the generation.
+            // Drop un-launched startup buckets while actively serving so live generation updates
+            // only recapture active buckets; evicted buckets capture on demand if ever needed.
             let graphs = runner.graphs();
+            let _ = graphs.evict_unused();
             let uses = graphs.uses_snapshot();
             let mut held: BTreeMap<Bucket, crate::runner::graphs::Launches> = graphs
                 .held()
@@ -1784,7 +1793,7 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): CaptureExtras,
-        (foreground, force_replan): (usize, bool),
+        (foreground, force_replan, pace_beside): (usize, bool, bool),
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1832,6 +1841,7 @@ impl Thread {
             resident,
             cancelled,
             idle_only: false,
+            pace_beside,
         })
     }
 
