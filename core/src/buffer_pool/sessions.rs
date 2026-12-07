@@ -21,12 +21,15 @@ use super::util::{
     medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize,
     segment_eq, sort_task_keys, str_eq, versions_agree,
 };
-use super::{BlockId, BufferPool, Class, ClientId, Group, Memories, Validity};
+use super::{
+    BlockId, BufferPool, Class, ClientId, Group, LEDGER_MUTABLE, LEDGER_SHARED,
+    MUTABLE_LEDGER_FIRST_ID, Memories, Validity,
+};
 #[cfg(verus_keep_ghost)]
 use super::{
-    QueueId, bid_seq_count, block_refs_ok_fields, block_roles_ok_fields, cache_entries_wf,
-    entry_refs, f_bid_count, f_deferred_pair_commit_refs, f_deferred_pair_refs, f_device_refs,
-    f_entry_device_refs, f_entry_host_refs, f_entry_refs, f_placing_block_refs,
+    LedgerId, QueueId, bid_seq_count, block_refs_ok_fields, block_roles_ok_fields,
+    cache_entries_wf, entry_refs, f_bid_count, f_deferred_pair_commit_refs, f_deferred_pair_refs,
+    f_device_refs, f_entry_device_refs, f_entry_host_refs, f_entry_refs, f_placing_block_refs,
     fill_copies_cache_wf, group_refs, held_at, held_eq, lemma_bid_seq_count_suffix_step,
     lemma_deferred_commit_refs_reverse, lemma_deferred_refs_reverse,
     lemma_placing_blocks_suffix_step, placing_refs, roles_ok_fields,
@@ -1346,7 +1349,6 @@ impl BufferPool {
                         && self.regions[region as usize].units() == 0
                     {
                         self.close_region(region);
-                        self.close_orphaned_empty_device_regions();
                     }
                 }
             }
@@ -1363,7 +1365,6 @@ impl BufferPool {
                 let still = self.named_by_sessions();
                 if !contains_u8(still.as_slice(), region) {
                     self.close_region(region);
-                    self.close_orphaned_empty_device_regions();
                 }
             }
             if let (Some(epoch), Some(first)) = (by_epoch, seg_first) {
@@ -1907,10 +1908,12 @@ impl BufferPool {
                 0 <= i <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - i,
         {
-            if self.entry_copy_in_at(i, region).is_some() {
-                cached.push((*self.cache.key_at(i), region));
-            }
             let entry = self.cache.val_at(i);
+            if let Some((hid, _, _)) = entry.host {
+                if self.block_region(hid) == region {
+                    cached.push((*self.cache.key_at(i), region));
+                }
+            }
             let mut d: usize = 0;
             while d < entry.device.len()
                 invariant
@@ -1922,7 +1925,14 @@ impl BufferPool {
             {
                 let id = entry.device[d].0;
                 let blk_region = self.block_region(id);
-                if blk_region != region && self.block_has_page_in(id, region as u32) {
+                let in_region = if self.block_paged(id) {
+                    self.block_has_page_in(id, region as u32)
+                        || (blk_region == region
+                            && !self.block_published_elsewhere(id, region as u32))
+                } else {
+                    blk_region == region
+                };
+                if in_region {
                     cached.push((*self.cache.key_at(i), blk_region));
                 }
                 d = d + 1;
@@ -2204,7 +2214,7 @@ impl BufferPool {
                 found_num
             }
             None => {
-                let space = self.space(region, false);
+                let space = self.space(region, false, region.limit);
                 self.open_region_with(
                     region.name.as_str(),
                     Medium::Host,
@@ -2497,11 +2507,23 @@ impl BufferPool {
             let stated = &open.regions[rj];
             let known = self.region_number(stated.name.as_str());
             let grant_full = Self::is_open_dual_mutable(open, rj);
+            let eff_limit = if grant_full && known.is_none() {
+                match self.open_dual_mutable_limit(open, rj) {
+                    Some(lim) if lim >= stated.reserved => lim,
+                    _ => stated.limit,
+                }
+            } else {
+                stated.limit
+            };
             let space = match known {
                 Some(num) => self.regions[num as usize].space,
-                None => self.space(stated, grant_full),
+                None => self.space(stated, grant_full, eff_limit),
             };
-            let limit = self.stated_limit(stated);
+            let limit = if grant_full && known.is_none() {
+                eff_limit
+            } else {
+                self.stated_limit(stated)
+            };
             let numbering = (space, stated.unit_bytes, (stated.reserved, limit));
             let ghost r_len = self.regions@.len();
             let mut si: usize = 0;
@@ -2550,7 +2572,7 @@ impl BufferPool {
                 (stated.unit_bytes, stated.part_bytes),
                 stated.reserved,
                 stated.units,
-                stated.limit,
+                eff_limit,
                 memory,
             );
             numbers.push(number);
@@ -2765,10 +2787,60 @@ impl BufferPool {
         false
     }
 
+    /// When `open.regions[region_idx]` is a fresh epoch-private dual mutable arena (`kv_rw`),
+    /// returns the authoritative `span().1` limit of its already-existing paired immutable arena
+    /// (`kv_ro`) if that immutable region already exists in `self.regions`. This keeps `kv_rw`'s
+    /// numbering span aligned with the shared `kv_ro` even when a new epoch's initial device
+    /// memory measurement differs slightly from the serving epoch's.
+    fn open_dual_mutable_limit(&self, open: &Open, region_idx: usize) -> Option<u32>
+        requires
+            self.inv(),
+    {
+        if region_idx >= open.regions.len() {
+            return None;
+        }
+        let mut g: usize = 0;
+        while g < open.groups.len()
+            invariant
+                self.inv(),
+                0 <= g <= open.groups@.len(),
+            decreases open.groups@.len() - g,
+        {
+            let group = &open.groups[g];
+            let mut c: usize = 0;
+            while c < open.classes.len() && c < group.regions.len()
+                invariant
+                    self.inv(),
+                    0 <= c,
+                decreases open.classes@.len() - c,
+            {
+                if open.classes[c].context.is_some()
+                    && group.regions[c].len() == 2
+                    && (group.regions[c][0] as usize) == region_idx
+                    && (group.regions[c][1] as usize) != region_idx
+                {
+                    let ro_idx = group.regions[c][1] as usize;
+                    if ro_idx < open.regions.len() {
+                        if let Some(ro_num) =
+                            self.region_number(open.regions[ro_idx].name.as_str())
+                        {
+                            if (ro_num as usize) < self.regions.len() {
+                                return Some(self.regions[ro_num as usize].span().1);
+                            }
+                        }
+                    }
+                }
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+        None
+    }
+
     /// The number of the memory space a region of a layout states. When `grant_full` is true for
     /// an unsegmented device region (the epoch-private `MutableArena` of a dual-arena pair), the
-    /// space's quota covers `[reserved, limit)` while the region still opens at `stated.units`.
-    fn space(&mut self, stated: &crate::storage::Region, grant_full: bool) -> (sp: u8)
+    /// space's quota covers `[reserved, eff_limit)` while the region still opens at `stated.units`.
+    fn space(&mut self, stated: &crate::storage::Region, grant_full: bool, eff_limit: u32) -> (sp: u8)
         requires
             old(self).inv(),
         ensures
@@ -2805,7 +2877,7 @@ impl BufferPool {
             return space;
         }
         let end = if medium_eq(stated.tier, Medium::Host) || grant_full {
-            stated.limit
+            eff_limit
         } else {
             sat_add_u32(stated.reserved, stated.units)
         };
@@ -3208,9 +3280,12 @@ impl BufferPool {
     }
 
     /// The ledger that holds the arenas of scheduler `s` of `open` (`arenas`, from
-    /// [`Self::arenas_of`]), if one does: `Err` unless no ledger holds any of them, or one ledger
-    /// holds all of them and no other arena. A scheduler whose arenas a ledger holds opens them
-    /// as that ledger's: it maps them, and places pages once it holds the ledger's lease.
+    /// Checks that scheduler `s`'s arenas fit the ledger partition rules:
+    /// - Every dual-arena mutable (`kv_rw`) region of scheduler `s` is epoch-private and must not
+    ///   already belong to a live ledger (each epoch opens its own private [`LEDGER_MUTABLE`]
+    ///   ledger so its mutable extent accounting never collides with an earlier epoch's `kv_rw`).
+    /// - All remaining (shared / single-arena / `kv_ro`) arenas of scheduler `s` are either all
+    ///   fresh or all held by one [`LEDGER_SHARED`] ledger and no other arena.
     fn ledger_of(
         &self,
         open: &Open,
@@ -3222,7 +3297,7 @@ impl BufferPool {
     {
         let mut found: Option<usize> = None;
         let mut fresh = false;
-        let mut count: usize = 0;
+        let mut shared_count: usize = 0;
         let mut a: usize = 0;
         while a < arenas.len()
             invariant
@@ -3235,7 +3310,6 @@ impl BufferPool {
             decreases arenas@.len() - a,
         {
             if arenas[a].1 == s {
-                count = if count < usize::MAX { count + 1 } else { count };
                 let stated = arenas[a].0 as usize;
                 let held = if stated < open.regions.len() {
                     match self.region_number(open.regions[stated].name.as_str()) {
@@ -3245,14 +3319,37 @@ impl BufferPool {
                 } else {
                     None
                 };
-                match held {
-                    None => fresh = true,
-                    Some(lidx) => match found {
-                        None => found = Some(lidx),
-                        Some(known) => if known != lidx {
-                            return Err("the arenas of a scheduler are held by two ledgers".to_owned());
-                        },
-                    },
+                if Self::is_open_dual_mutable(open, stated) {
+                    if held.is_some() {
+                        return Err(
+                            "a dual-arena mutable region must be private to its session".to_owned()
+                        );
+                    }
+                } else {
+                    shared_count =
+                        if shared_count < usize::MAX { shared_count + 1 } else { shared_count };
+                    match held {
+                        None => fresh = true,
+                        Some(lidx) => {
+                            if self.ledgers.key_at(lidx).1 != LEDGER_SHARED {
+                                return Err(
+                                    "a shared arena cannot join a private dual-mutable ledger"
+                                        .to_owned(),
+                                );
+                            }
+                            match found {
+                                None => found = Some(lidx),
+                                Some(known) => {
+                                    if known != lidx {
+                                        return Err(
+                                            "the arenas of a scheduler are held by two ledgers"
+                                                .to_owned(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             a = a + 1;
@@ -3260,13 +3357,15 @@ impl BufferPool {
         match found {
             None => Ok(None),
             Some(lidx) => {
-                // A lease covers a ledger whole: the scheduler names every arena of the ledger
-                // and no arena beside them.
-                if fresh || self.ledgers.val_at(lidx).arenas().len() != count {
-                    return Err("the arenas of a scheduler are not the arenas of one ledger".to_owned());
+                // A lease covers a shared ledger whole: the scheduler names every arena of the
+                // ledger and no shared arena beside them.
+                if fresh || self.ledgers.val_at(lidx).arenas().len() != shared_count {
+                    return Err(
+                        "the arenas of a scheduler are not the arenas of one ledger".to_owned()
+                    );
                 }
                 Ok(Some(lidx))
-            },
+            }
         }
     }
 
@@ -3400,7 +3499,8 @@ impl BufferPool {
                 self.regions@.len() == old(self).regions@.len(),
             decreases open.schedulers@.len() - s,
         {
-            let mut owned: Vec<(u32, Medium, u64)> = Vec::new();
+            let mut shared: Vec<(u32, Medium, u64)> = Vec::new();
+            let mut private_rw: Vec<(u32, Medium, u64)> = Vec::new();
             let mut a: usize = 0;
             while a < arenas.len()
                 invariant
@@ -3410,22 +3510,33 @@ impl BufferPool {
                 decreases arenas@.len() - a,
             {
                 if arenas[a].1 == s as u16 && (arenas[a].0 as usize) < numbers.len() {
-                    let region = numbers[arenas[a].0 as usize];
-                    let medium = if (region as usize) < self.regions.len() { self.regions[region as usize].tier } else { Medium::Device };
-                    owned.push((region as u32, medium, self.arena_bytes(region)));
+                    let stated_idx = arenas[a].0 as usize;
+                    let region = numbers[stated_idx];
+                    let medium = if (region as usize) < self.regions.len() {
+                        self.regions[region as usize].tier
+                    } else {
+                        Medium::Device
+                    };
+                    let entry = (region as u32, medium, self.arena_bytes(region));
+                    if Self::is_open_dual_mutable(open, stated_idx) {
+                        private_rw.push(entry);
+                    } else {
+                        shared.push(entry);
+                    }
                 }
                 a = a + 1;
             }
             let queue = (client, s as u16);
-            let held = if owned.len() > 0 && owned[0].0 <= 255 {
-                self.arena_ledger(owned[0].0 as u8)
+            // 1. Shared / single-arena / `kv_ro` ledger (`LEDGER_SHARED`, IDs starting at 0).
+            let held = if shared.len() > 0 && shared[0].0 <= 255 {
+                self.arena_ledger(shared[0].0 as u8)
             } else {
                 None
             };
             if let Some(lidx) = held {
-                // The arenas are another ledger's: the queue pair maps them. It is granted the
-                // lease when the lessee's session closed (its end is the evidence the lease
-                // waited for); otherwise it takes the lease when it is promoted (`Lease`).
+                // The shared arenas are another ledger's: the queue pair maps them. It is granted
+                // the lease when the lessee's session closed; otherwise it takes the lease when
+                // promoted (`Lease`).
                 let name = *self.ledgers.key_at(lidx);
                 let lessee = self.ledgers.val_at(lidx).lessee();
                 if lessee.0 == client || self.sessions_find(lessee.0).is_none() {
@@ -3441,13 +3552,14 @@ impl BufferPool {
                         arena_ids.push(ledger_arenas[ai].index());
                         ai = ai + 1;
                     }
-                    let effects = self.ledger_take(name, super::arena::Input::Lease { lessee: queue });
+                    let effects =
+                        self.ledger_take(name, super::arena::Input::Lease { lessee: queue });
                     self.apply(effects);
                     if prev_client != client {
                         self.purge_dual_mutable_on_takeover(name, arena_ids.as_slice());
                     }
                     let mut oa: usize = 0;
-                    while oa < owned.len()
+                    while oa < shared.len()
                         invariant
                             self.inv(),
                             held_eq(self.ghost_held@, old(self).ghost_held@),
@@ -3456,11 +3568,11 @@ impl BufferPool {
                             super::keeps_outputs(*old(self), *self),
                             self.now == old(self).now,
                             self.regions@.len() == old(self).regions@.len(),
-                            0 <= oa <= owned@.len(),
-                        decreases owned@.len() - oa,
+                            0 <= oa <= shared@.len(),
+                        decreases shared@.len() - oa,
                     {
-                        let aid = owned[oa].0;
-                        let cur_bytes = owned[oa].2;
+                        let aid = shared[oa].0;
+                        let cur_bytes = shared[oa].2;
                         let ledger_bytes = match self.ledger_find(name) {
                             Some(li) => self.ledgers.val_at(li).arena_bytes(aid),
                             None => None,
@@ -3480,13 +3592,36 @@ impl BufferPool {
                         oa = oa + 1;
                     }
                 }
-            } else if owned.len() > 0 {
-                if let Some(ledger) = super::arena::Arenas::new(queue, &owned) {
+            } else if shared.len() > 0 {
+                if let Some(ledger) =
+                    super::arena::Arenas::new_with_first_id(queue, &shared, 0)
+                {
+                    let key = (queue, LEDGER_SHARED);
                     let ghost before = self.ledgers.map_view();
-                    let _ = self.ledgers.insert(queue, ledger);
+                    let _ = self.ledgers.insert(key, ledger);
                     proof {
-                        assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
-                            if q != queue {
+                        assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                            if q != key {
+                                assert(before.dom().contains(q));
+                            }
+                        };
+                    }
+                }
+            }
+            // 2. Epoch-private dual-mutable (`kv_rw`) ledger (`LEDGER_MUTABLE`, IDs starting at
+            //    `MUTABLE_LEDGER_FIRST_ID` so they never collide with `LEDGER_SHARED` IDs).
+            if private_rw.len() > 0 {
+                if let Some(ledger) = super::arena::Arenas::new_with_first_id(
+                    queue,
+                    &private_rw,
+                    MUTABLE_LEDGER_FIRST_ID,
+                ) {
+                    let key = (queue, LEDGER_MUTABLE);
+                    let ghost before = self.ledgers.map_view();
+                    let _ = self.ledgers.insert(key, ledger);
+                    proof {
+                        assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                            if q != key {
                                 assert(before.dom().contains(q));
                             }
                         };
@@ -4258,78 +4393,14 @@ impl BufferPool {
         space < self.segments.len() && self.segments[space].len() > 0
     }
 
-    /// Whether any live block in `self.blocks` still records `region` as its home region
-    /// (`Block::region`), or any cache entry carries a device copy attributed to `region`.
-    fn region_has_live_blocks(&self, region: u8) -> bool
-        requires
-            self.inv(),
-    {
-        let mut bi: usize = 0;
-        while bi < self.blocks.len()
-            invariant
-                self.inv(),
-                0 <= bi <= self.blocks@.len(),
-            decreases self.blocks@.len() - bi,
-        {
-            if self.blocks[bi].is_some() && self.block_region(bi) == region {
-                return true;
-            }
-            bi = bi + 1;
-        }
-        false
-    }
-
-    /// Closes any unnamed empty device region that holds neither segments nor live blocks
-    /// (cleaning up an orphaned `kv_rw` region slot once its paired retained `kv_ro` closes).
-    fn close_orphaned_empty_device_regions(&mut self)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            held_eq(final(self).ghost_commit@, old(self).ghost_commit@),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-    {
-        let still = self.named_by_sessions();
-        let mut r: usize = 0;
-        while r < self.regions.len() && r <= 255
-            invariant
-                self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                held_eq(self.ghost_commit@, old(self).ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                0 <= r <= self.regions@.len(),
-            decreases self.regions@.len() - r,
-        {
-            let region = r as u8;
-            if medium_eq(self.regions[r].tier, Medium::Device)
-                && !self.regions[r].is_closed()
-                && self.regions[r].units() == 0
-                && !contains_u8(still.as_slice(), region)
-                && !self.region_has_segments(region)
-                && !self.region_has_live_blocks(region)
-            {
-                self.close_region(region);
-            }
-            r = r + 1;
-        }
-    }
-
-    /// Dual-arena `(kv_rw, kv_ro)` device regions named by `client` whose `kv_ro` space holds
-    /// retained backing segments in `self.segments` (and therefore survives a zero-session gap
+    /// Dual-arena `ImmutableArena` (`kv_ro`) device regions named by `client` whose space holds
+    /// retained backing segments in `self.segments` (and therefore survive a zero-session gap
     /// until either a relaunched engine re-admits them or `StorageServer` reclaim withdraws the
     /// segments).
-    fn retained_dual_regions_of(&self, client: ClientId) -> (Vec<u8>, Vec<u8>)
+    fn retained_dual_immutable_of(&self, client: ClientId) -> Vec<u8>
         requires
             self.inv(),
     {
-        let mut retained_rw: Vec<u8> = Vec::new();
         let mut retained_ro: Vec<u8> = Vec::new();
         let mut gi: usize = 0;
         while gi < self.groups.len()
@@ -4356,13 +4427,9 @@ impl BufferPool {
                             && medium_eq(self.regions[rw as usize].tier, Medium::Device)
                             && medium_eq(self.regions[ro as usize].tier, Medium::Device)
                             && self.region_has_segments(ro)
+                            && !contains_u8(retained_ro.as_slice(), ro)
                         {
-                            if !contains_u8(retained_rw.as_slice(), rw) {
-                                retained_rw.push(rw);
-                            }
-                            if !contains_u8(retained_ro.as_slice(), ro) {
-                                retained_ro.push(ro);
-                            }
+                            retained_ro.push(ro);
                         }
                     }
                     ci = ci + 1;
@@ -4370,13 +4437,14 @@ impl BufferPool {
             }
             gi = gi + 1;
         }
-        (retained_rw, retained_ro)
+        retained_ro
     }
 
     /// Ends a session: closes it and closes every device region it named that no other open
     /// session names, except dual-arena `ImmutableArena` (`kv_ro`) regions backed by retained
     /// segments (preserving their published cached blocks across a sole-engine hard-fault
-    /// relaunch while draining and zero-shrinking their paired `kv_rw`).
+    /// relaunch; epoch-private `kv_rw` closes and retires immediately while `close_region`
+    /// preserves blocks already published to `kv_ro`).
     pub fn end(&mut self, client: ClientId)
         requires
             old(self).inv(),
@@ -4390,7 +4458,7 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
         let named = self.named(client);
-        let (retained_rw, retained_ro) = self.retained_dual_regions_of(client);
+        let retained_ro = self.retained_dual_immutable_of(client);
         self.close(client);
         let ghost closed = *self;
         let still = self.named_by_sessions();
@@ -4415,8 +4483,6 @@ impl BufferPool {
             {
                 if contains_u8(retained_ro.as_slice(), region) {
                     // Retain `kv_ro` open while its segments stay backed by `StorageServer`.
-                } else if contains_u8(retained_rw.as_slice(), region) {
-                    self.drain_unnamed_dual_mutable(region);
                 } else {
                     self.close_region(region);
                 }
@@ -4890,6 +4956,7 @@ impl BufferPool {
         self.sessions_remove(client);
         self.mapped_remove_client(client);
         self.notify_cap_lifted(&caps_before);
+        self.evict_dual_mutable_for_client(client);
         self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
         self.lends_remove_client(client);

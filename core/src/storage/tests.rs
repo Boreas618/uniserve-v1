@@ -135,12 +135,21 @@ fn arena_records_round_trip() {
                 },
             ],
             held: Some(vec![page]),
+            arena: None,
         },
         Completion::Upcall {
             question: 12,
             migrate: true,
             demands: Vec::new(),
             held: None,
+            arena: None,
+        },
+        Completion::Upcall {
+            question: 13,
+            migrate: true,
+            demands: Vec::new(),
+            held: Some(vec![page]),
+            arena: Some(3),
         },
         Completion::Place {
             owner: OwnerId(4),

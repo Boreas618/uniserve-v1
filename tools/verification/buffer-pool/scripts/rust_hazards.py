@@ -423,13 +423,55 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             ),
         ),
         shared_hazards.HazardSpec(
-            name="HardFaultClosesPairedMutable",
+            name="HardFaultOrphanedImmutableNotRetired",
             expected_prop="HardFaultPreservesRetainedImmutable",
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/sessions.rs",
-                    old="                } else if contains_u8(retained_rw.as_slice(), region) {",
-                    new="                } else if false && contains_u8(retained_rw.as_slice(), region) {",
+                    old="        if by_epoch.is_none() {",
+                    new="        if false && by_epoch.is_none() {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="DualMutableSameRegionAdmit",
+            expected_prop="DualMutableRegionPrivate",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="                if Self::is_open_dual_mutable(open, stated) {\n"
+                    "                    if held.is_some() {",
+                    new="                if Self::is_open_dual_mutable(open, stated) {\n"
+                    "                    if false && held.is_some() {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="DualMutableSharedLedger",
+            expected_prop="DualMutableLedgerIsolation",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="                    if Self::is_open_dual_mutable(open, stated_idx) {\n"
+                    "                        private_rw.push(entry);\n"
+                    "                    } else {",
+                    new="                    if false && Self::is_open_dual_mutable(open, stated_idx) {\n"
+                    "                        private_rw.push(entry);\n"
+                    "                    } else {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="DualMutablePublishedEvictedOnRwClose",
+            expected_prop="DualMutablePublishedSurvivesRwClose",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="                    self.block_has_page_in(id, region as u32)\n"
+                    "                        || (blk_region == region\n"
+                    "                            && !self.block_published_elsewhere(id, region as u32))",
+                    new="                    self.block_has_page_in(id, region as u32)\n"
+                    "                        || blk_region == region",
                 ),
             ),
         ),

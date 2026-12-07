@@ -216,26 +216,31 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(capacity.call_window, 2);
     assert_eq!(capacity.eos_token_ids, vec![2]);
 
-    // A successor epoch of the same layout names the same region, whose response states the
-    // segments the first epoch's rank created: its rank lays its planes out over them and
-    // creates none.
+    // A successor epoch of the same layout shares the `kv_ro` region and its segments, while
+    // receiving its own epoch-private `kv_rw` region so live mutable offsets never leak across
+    // epochs.
+    let ro_number = opened.regions[kv_ro].0;
     let mut successor = launch.clone();
     successor.epoch = 2;
+    successor.engine = 2;
     let mut successors = loaded(&successor);
     let next_open = stated(&successor, &successors);
-    assert_eq!(next_open.regions[kv].name, open.regions[kv].name);
+    assert_ne!(next_open.regions[kv].name, open.regions[kv].name);
+    assert_eq!(next_open.regions[kv_ro].name, open.regions[kv_ro].name);
 
     let mut next_client = engine_head(&server, 2, 2);
     let _next_pairs = next_client.open(next_open.clone()).unwrap();
     let next_opened = next_client.session().unwrap().1.clone();
-    assert_eq!(next_opened.regions[kv], (number, units));
+    assert_ne!(next_opened.regions[kv].0, number);
+    assert_eq!(next_opened.regions[kv].1, 0);
+    assert_eq!(next_opened.regions[kv_ro].0, ro_number);
     assert_eq!(next_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut successors, &next_open, &next_opened).unwrap();
     assert_eq!(
         none,
         vec![
-            (open.regions[kv].name.clone(), Vec::new()),
+            (next_open.regions[kv].name.clone(), Vec::new()),
             (open.regions[kv_ro].name.clone(), Vec::new()),
         ]
     );
@@ -243,11 +248,12 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     next_client.close().unwrap();
 
     // A successor of the same layout whose own division numbers its cache otherwise, as one
-    // whose figure of its GPU's quota rounds to another count of segments does, still names the
-    // regions, and takes the numbering the buffer pool holds for them: its rank creates none,
-    // and lays its cache out over the regions' units.
+    // whose figure of its GPU's quota rounds to another count of segments does, still shares
+    // `kv_ro` and aligns its private `kv_rw` limit to the buffer pool's authoritative `kv_ro`
+    // numbering: its rank creates none, and lays its cache out over the regions' units.
     let mut measured = launch.clone();
     measured.epoch = 3;
+    measured.engine = 3;
     let mut others = loaded(&measured);
     {
         let Loaded::Text(text) = &mut others[0].loaded;
@@ -255,7 +261,8 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         text.first = 2 * units;
     }
     let other_open = stated(&measured, &others);
-    assert_eq!(other_open.regions[kv].name, open.regions[kv].name);
+    assert_ne!(other_open.regions[kv].name, open.regions[kv].name);
+    assert_eq!(other_open.regions[kv_ro].name, open.regions[kv_ro].name);
     assert_eq!(other_open.regions[kv].limit, 2 * units);
 
     let mut other_client = engine_head(&server, 3, 3);
@@ -265,15 +272,18 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         (held.clone(), responded.clone())
     };
     assert_eq!(other_opened.limits[kv], units);
+    assert_eq!(other_opened.limits[kv_ro], units);
     assert_eq!(held.regions[kv].limit, units);
-    assert_eq!(other_opened.regions[kv], (number, units));
+    assert_ne!(other_opened.regions[kv].0, number);
+    assert_eq!(other_opened.regions[kv].1, 0);
+    assert_eq!(other_opened.regions[kv_ro].0, ro_number);
     assert_eq!(other_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut others, &held, &other_opened).unwrap();
     assert_eq!(
         none,
         vec![
-            (open.regions[kv].name.clone(), Vec::new()),
+            (held.regions[kv].name.clone(), Vec::new()),
             (open.regions[kv_ro].name.clone(), Vec::new()),
         ]
     );
@@ -370,7 +380,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     assert_eq!(
         none,
         vec![
-            (region.clone(), Vec::new()),
+            (relaunch_open.regions[kv].name.clone(), Vec::new()),
             (ro_region.clone(), Vec::new())
         ]
     );

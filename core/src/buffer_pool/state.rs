@@ -5634,32 +5634,39 @@ impl BufferPool {
         self.check_counts(blocks.as_slice(), words.as_slice())
     }
 
-    /// Checks that the pages a paged block records are live pages of its page set in its ledger.
+    /// Checks that the pages a paged block records are live pages of its page set in their
+    /// owning ledgers.
     fn check_paged(&self, bid: BlockId, paged: &super::pages::PageTable) -> Result<(), String>
         requires
             self.inv(),
     {
-        let lidx = match self.ledger_find(paged.ledger) {
-            Some(i) => i,
-            None => return Ok(()),
-        };
-        let ledger = self.ledgers.val_at(lidx);
-        proof {
-            self.ledgers.lemma_map_view_at(lidx as int);
-        }
         let mut i: usize = 0;
         while i < paged.pages.len()
             invariant
+                self.inv(),
                 0 <= i <= paged.pages@.len(),
-                ledger.wf(),
             decreases paged.pages@.len() - i,
         {
             if let crate::storage::Location::Page(page) = paged.pages[i] {
-                if !ledger.live_at(page, paged.set) {
-                    let mut msg = "block ".to_owned();
-                    push_u64(&mut msg, bid as u64);
-                    msg.push_str(" records a page its ledger does not hold live for it");
-                    return Err(msg);
+                let lidx = if page.arena <= 255 {
+                    match self.arena_ledger(page.arena as u8) {
+                        Some(idx) => Some(idx),
+                        None => self.ledger_find((paged.ledger, paged.tag)),
+                    }
+                } else {
+                    self.ledger_find((paged.ledger, paged.tag))
+                };
+                if let Some(lidx) = lidx {
+                    let ledger = self.ledgers.val_at(lidx);
+                    proof {
+                        self.ledgers.lemma_map_view_at(lidx as int);
+                    }
+                    if !ledger.live_at(page, paged.set) {
+                        let mut msg = "block ".to_owned();
+                        push_u64(&mut msg, bid as u64);
+                        msg.push_str(" records a page its ledger does not hold live for it");
+                        return Err(msg);
+                    }
                 }
             }
             i = i + 1;
@@ -6285,6 +6292,82 @@ proof fn lemma_tail_entry_le_total(a: TailReclaimEntry, b: TailReclaimEntry)
 {
 }
 
+proof fn lemma_tail_order_insert_multiset(
+    pre_sorted: Seq<TailReclaimEntry>,
+    entries_prefix: Seq<TailReclaimEntry>,
+    entries_next: Seq<TailReclaimEntry>,
+    pos: int,
+    e: TailReclaimEntry,
+)
+    requires
+        0 <= pos <= pre_sorted.len(),
+        pre_sorted.to_multiset() == entries_prefix.to_multiset(),
+        entries_next =~= entries_prefix.push(e),
+    ensures
+        pre_sorted.insert(pos, e).to_multiset() == entries_next.to_multiset(),
+{
+    let sorted = pre_sorted.insert(pos, e);
+    pre_sorted.insert_ensures(pos, e);
+    vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos), seq![e]);
+    assert(pre_sorted =~= pre_sorted.subrange(0, pos) + pre_sorted.subrange(pos, pre_sorted.len() as int));
+    assert(sorted =~= (pre_sorted.subrange(0, pos) + seq![e]) + pre_sorted.subrange(pos, pre_sorted.len() as int));
+    vstd::seq_lib::lemma_multiset_commutative(
+        pre_sorted.subrange(0, pos) + seq![e],
+        pre_sorted.subrange(pos, pre_sorted.len() as int),
+    );
+    vstd::seq_lib::lemma_multiset_commutative(
+        pre_sorted.subrange(0, pos),
+        pre_sorted.subrange(pos, pre_sorted.len() as int),
+    );
+    assert(pre_sorted.push(e) =~= pre_sorted + seq![e]);
+    vstd::seq_lib::lemma_multiset_commutative(pre_sorted, seq![e]);
+    assert(entries_next =~= entries_prefix + seq![e]);
+    vstd::seq_lib::lemma_multiset_commutative(entries_prefix, seq![e]);
+    assert(sorted.to_multiset() =~= entries_next.to_multiset());
+}
+
+proof fn lemma_tail_order_insert_sorted(
+    pre_sorted: Seq<TailReclaimEntry>,
+    pos: int,
+    e: TailReclaimEntry,
+)
+    requires
+        0 <= pos <= pre_sorted.len(),
+        forall|i: int, j: int|
+            0 <= i < j < pre_sorted.len() ==> tail_entry_le(#[trigger] pre_sorted[i], #[trigger] pre_sorted[j]),
+        forall|j: int| pos <= j < pre_sorted.len() ==> tail_entry_le(e, #[trigger] pre_sorted[j]),
+        pos > 0 ==> tail_entry_le(pre_sorted[pos - 1], e),
+    ensures
+        forall|i: int, j: int|
+            0 <= i < j < pre_sorted.insert(pos, e).len()
+                ==> tail_entry_le(#[trigger] pre_sorted.insert(pos, e)[i], #[trigger] pre_sorted.insert(pos, e)[j]),
+{
+    let sorted = pre_sorted.insert(pos, e);
+    pre_sorted.insert_ensures(pos, e);
+    assert forall|i: int, j: int|
+        0 <= i < j < sorted.len() implies tail_entry_le(#[trigger] sorted[i], #[trigger] sorted[j])
+    by {
+        if i < pos && j < pos {
+            assert(sorted[i] == pre_sorted[i] && sorted[j] == pre_sorted[j]);
+        } else if i < pos && j == pos {
+            assert(sorted[i] == pre_sorted[i]);
+            assert(sorted[j] == e);
+            assert(tail_entry_le(pre_sorted[pos - 1], e));
+            if i < pos - 1 {
+                assert(tail_entry_le(pre_sorted[i], pre_sorted[pos - 1]));
+                lemma_tail_entry_le_transitive(pre_sorted[i], pre_sorted[pos - 1], e);
+            }
+        } else if i == pos && j > pos {
+            assert(sorted[i] == e);
+            assert(sorted[j] == pre_sorted[j - 1]);
+        } else if i < pos && j > pos {
+            assert(sorted[i] == pre_sorted[i] && sorted[j] == pre_sorted[j - 1]);
+        } else {
+            assert(sorted[i] == pre_sorted[i - 1] && sorted[j] == pre_sorted[j - 1]);
+        }
+    };
+}
+
 /// Authoritative dual-arena tail reclaim ordering: returns `entries` sorted by [`tail_entry_le`]
 /// so any retained read-only cache region with releasable bytes strictly precedes every writable
 /// workspace region (`NoReclaimRwBeforeRoReleasable`), and unpinned regions precede pinned ones
@@ -6341,41 +6424,16 @@ pub fn reclaimable_tail_order(entries: &Vec<TailReclaimEntry>) -> (sorted: Vec<T
         let ghost pre_sorted = sorted@;
         sorted.insert(pos, e);
         proof {
-            pre_sorted.insert_ensures(pos as int, e);
             assert(sorted@ == pre_sorted.insert(pos as int, e));
             assert(entries@.subrange(0, k as int + 1) =~= entries@.subrange(0, k as int).push(e));
-            vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos as int), seq![e]);
-            assert(pre_sorted =~= pre_sorted.subrange(0, pos as int) + pre_sorted.subrange(pos as int, pre_sorted.len() as int));
-            assert(sorted@ =~= (pre_sorted.subrange(0, pos as int) + seq![e]) + pre_sorted.subrange(pos as int, pre_sorted.len() as int));
-            vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos as int) + seq![e], pre_sorted.subrange(pos as int, pre_sorted.len() as int));
-            vstd::seq_lib::lemma_multiset_commutative(pre_sorted.subrange(0, pos as int), pre_sorted.subrange(pos as int, pre_sorted.len() as int));
-            assert(pre_sorted.push(e) =~= pre_sorted + seq![e]);
-            vstd::seq_lib::lemma_multiset_commutative(pre_sorted, seq![e]);
-            assert(entries@.subrange(0, k as int + 1) =~= entries@.subrange(0, k as int) + seq![e]);
-            vstd::seq_lib::lemma_multiset_commutative(entries@.subrange(0, k as int), seq![e]);
-            assert(sorted@.to_multiset() =~= entries@.subrange(0, k as int + 1).to_multiset());
-            assert forall|i: int, j: int|
-                0 <= i < j < sorted@.len() implies tail_entry_le(#[trigger] sorted@[i], #[trigger] sorted@[j])
-            by {
-                if i < pos as int && j < pos as int {
-                    assert(sorted@[i] == pre_sorted[i] && sorted@[j] == pre_sorted[j]);
-                } else if i < pos as int && j == pos as int {
-                    assert(sorted@[i] == pre_sorted[i]);
-                    assert(sorted@[j] == e);
-                    assert(tail_entry_le(pre_sorted[pos as int - 1], e));
-                    if i < pos as int - 1 {
-                        assert(tail_entry_le(pre_sorted[i], pre_sorted[pos as int - 1]));
-                        lemma_tail_entry_le_transitive(pre_sorted[i], pre_sorted[pos as int - 1], e);
-                    }
-                } else if i == pos as int && j > pos as int {
-                    assert(sorted@[i] == e);
-                    assert(sorted@[j] == pre_sorted[j - 1]);
-                } else if i < pos as int && j > pos as int {
-                    assert(sorted@[i] == pre_sorted[i] && sorted@[j] == pre_sorted[j - 1]);
-                } else {
-                    assert(sorted@[i] == pre_sorted[i - 1] && sorted@[j] == pre_sorted[j - 1]);
-                }
-            };
+            lemma_tail_order_insert_multiset(
+                pre_sorted,
+                entries@.subrange(0, k as int),
+                entries@.subrange(0, k as int + 1),
+                pos as int,
+                e,
+            );
+            lemma_tail_order_insert_sorted(pre_sorted, pos as int, e);
         }
         k = k + 1;
     }

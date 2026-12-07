@@ -8,9 +8,10 @@
 use crate::{Error, Result};
 
 pub use hlse_core::storage::{
-    Cause, Class, Completion, Context, Demand, FIXED_SINCE, GROUPS, Group, GroupId, Groups,
-    HostAttachment, Lender, Location, Medium, Open, Opened, OwnerId, Page, Region, Registers,
-    Request, RequestId, Segments, Stamps, TransportCode, VERSIONS, Versions, WireError, number,
+    ARENA_UPCALL_SINCE, Cause, Class, Completion, Context, Demand, FIXED_SINCE, GROUPS, Group,
+    GroupId, Groups, HostAttachment, Lender, Location, Medium, Open, Opened, OwnerId, Page, Region,
+    Registers, Request, RequestId, Segments, Stamps, TransportCode, VERSIONS, Versions, WireError,
+    number,
 };
 
 impl From<WireError> for Error {
@@ -356,6 +357,7 @@ mod tests {
             Completion::Upcall {
                 question: 9,
                 migrate: true,
+                arena: None,
                 demands: vec![Demand {
                     owner: OwnerId(3),
                     context: 1,
@@ -367,6 +369,13 @@ mod tests {
                     copy_of: Some(Location::Page(page(2, 1))),
                 }],
                 held: Some(vec![page(0, 1)]),
+            },
+            Completion::Upcall {
+                question: 10,
+                migrate: false,
+                arena: Some(7),
+                demands: Vec::new(),
+                held: None,
             },
             Completion::Place {
                 owner: OwnerId(3),

@@ -634,6 +634,7 @@ impl BufferPool {
                             && bytes32_eq(&held.0, &wanted.0)
                             && bytes32_eq(&held.1, &wanted.1)
                             && self.block_valid(bid).meets(memory)
+                            && !self.block_in_foreign_dual_mutable(client, bid)
                         {
                             proof {
                                 lemma_seq_sum_at(
@@ -745,6 +746,7 @@ impl BufferPool {
                     && bytes32_eq(&held.1, &wanted.1)
                     && self.block_valid(bid).meets(memory)
                     && self.visible(maker, client)
+                    && !self.block_in_foreign_dual_mutable(client, bid)
                 {
                     proof {
                         self.cache.lemma_wf_lens();
@@ -838,6 +840,7 @@ impl BufferPool {
             && bytes32_eq(&held.0, &wanted.0)
             && bytes32_eq(&held.1, &wanted.1)
             && self.block_valid(bid).meets(memory)
+            && !self.block_in_foreign_dual_mutable(client, bid)
     }
 
     /// See [`crate::storage::Request::Take`]: moves the lent owner's committed blocks of `class`

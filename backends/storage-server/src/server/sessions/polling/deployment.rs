@@ -15,8 +15,8 @@ use storage::protocol::{
     BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment,
 };
 use storage::runtime::{
-    Cause, Completion, FIXED_SINCE, GroupId, Open, Opened, OwnerId, Registers, Request, RequestId,
-    VERSIONS,
+    ARENA_UPCALL_SINCE, Cause, Completion, FIXED_SINCE, GroupId, Open, Opened, OwnerId, Registers,
+    Request, RequestId, VERSIONS,
 };
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
@@ -730,7 +730,28 @@ impl Carry<'_> {
                 served.version >= FIXED_SINCE || !matches!(completion, Completion::Fixed { .. });
             if spoken {
                 let mut record = Vec::new();
-                completion.encode(id, &mut record);
+                // Sessions before `ARENA_UPCALL_SINCE` cannot decode arena-tagged upcalls (tag 32);
+                // strip the arena tag so they receive wire tag 22.
+                if served.version < ARENA_UPCALL_SINCE
+                    && let Completion::Upcall {
+                        question,
+                        migrate,
+                        demands,
+                        held,
+                        arena: Some(_),
+                    } = &completion
+                {
+                    Completion::Upcall {
+                        question: *question,
+                        migrate: *migrate,
+                        demands: demands.clone(),
+                        held: held.clone(),
+                        arena: None,
+                    }
+                    .encode(id, &mut record);
+                } else {
+                    completion.encode(id, &mut record);
+                }
                 served.pending.push_back(record);
             }
         }

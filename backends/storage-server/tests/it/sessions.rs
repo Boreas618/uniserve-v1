@@ -270,6 +270,7 @@ impl Scheduler {
                     migrate,
                     demands,
                     held,
+                    ..
                 },
             ) => {
                 if let Some(held) = held {
