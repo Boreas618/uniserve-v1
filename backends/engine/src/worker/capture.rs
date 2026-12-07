@@ -119,11 +119,10 @@ pub(crate) struct Work {
     pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
-    /// When `true` (background cold startup captures), already-planned buckets run immediately
-    /// because recording a CUDA graph never acquires `driver_gate::enter_driver_op()`, while
-    /// unplanned buckets (which execute `ops::plan` under exclusive `enter_driver_op()`) wait
-    /// until serving is idle so live decode collectives never stall behind cold planning.
-    pub(crate) idle_only_unplanned: bool,
+    /// When `true` (background cold startup captures), every bucket waits until serving is
+    /// actively idle (`Lifecycle::Serving && serving_idle()`) before running so neither `ops::plan`
+    /// nor CUDA graph recording contends with live serving batches.
+    pub(crate) idle_only: bool,
 }
 
 /// Lock-free serving-idle notification shared between [`crate::worker::Worker`] and its capture
@@ -259,6 +258,7 @@ impl Capturer {
                 // device: the plans native modules build for a bucket's shapes on its first launch
                 // are built by its planning walk.
                 let (mut used, mut planned) = planned;
+                let mut trial_instances: BTreeMap<(u64, usize), Pair> = BTreeMap::new();
                 let mut pending_drains: Vec<(u64, std::sync::mpsc::SyncSender<()>)> = Vec::new();
                 let mut deferred_work: VecDeque<Work> = VecDeque::new();
 
@@ -267,7 +267,7 @@ impl Capturer {
                         handle_priority(
                             pjob,
                             device,
-                            &mut instances,
+                            (&mut instances, &mut trial_instances),
                             None,
                             (&work_rx, &mut deferred_work),
                             &readiness_thread,
@@ -278,6 +278,7 @@ impl Capturer {
                     flush_drains(
                         &work_rx,
                         &mut deferred_work,
+                        &mut trial_instances,
                         &readiness_thread,
                         &mut pending_drains,
                     );
@@ -289,7 +290,7 @@ impl Capturer {
                         {
                             capture(
                                 device,
-                                &mut instances,
+                                (&mut instances, &mut trial_instances),
                                 &queue,
                                 (&priority_rx, &work_rx, &mut deferred_work),
                                 &readiness_thread,
@@ -299,7 +300,8 @@ impl Capturer {
                                 (&idle_thread, &idle_rx),
                             );
                             // `work` has been moved into `capture()` and dropped before clearing
-                            // `active_work` so every `Work::instances` CUDA lease is already gone.
+                            // `active_work` so every cancelled `Work::instances` CUDA lease is
+                            // already gone.
                             readiness_thread.finish_active_work();
                             crate::heap::purge();
                         } else if readiness_thread.has_pending_renew()
@@ -322,7 +324,7 @@ impl Capturer {
                             handle_priority(
                                 pjob,
                                 device,
-                                &mut instances,
+                                (&mut instances, &mut trial_instances),
                                 None,
                                 (&work_rx, &mut deferred_work),
                                 &readiness_thread,
@@ -493,7 +495,7 @@ pub(super) fn deliver_captured(
 fn handle_priority(
     job: PriorityJob,
     device: Option<DeviceId>,
-    instances: &mut Instances,
+    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     current_work: Option<&Work>,
     (work_rx, deferred_work): (&Receiver<Work>, &mut VecDeque<Work>),
     readiness: &Readiness,
@@ -507,14 +509,22 @@ fn handle_priority(
             pair,
             done,
         } => {
+            trial_instances.retain(|&(g, r), _| !(r == runner && g <= generation));
             let previous = instances.insert(runner, pair);
             drop(previous);
             readiness.run_renew_for(runner, generation);
             let _ = done.send(());
         }
         PriorityJob::DrainGeneration { generation, done } => {
+            trial_instances.retain(|&(g, _), _| g != generation);
             pending_drains.push((generation, done));
-            flush_drains(work_rx, deferred_work, readiness, pending_drains);
+            flush_drains(
+                work_rx,
+                deferred_work,
+                trial_instances,
+                readiness,
+                pending_drains,
+            );
         }
         PriorityJob::CaptureNow {
             generation,
@@ -537,7 +547,8 @@ fn handle_priority(
             }
             let own_instances = current_work
                 .filter(|w| w.kernels.number() == generation)
-                .and_then(|w| w.instances.get(&key.0));
+                .and_then(|w| w.instances.get(&key.0))
+                .or_else(|| trial_instances.get(&(generation, key.0)));
             let pair = own_instances.or_else(|| instances.get(&key.0));
             let result = match pair {
                 Some((capture, planning)) => capture_on_demand(
@@ -561,17 +572,20 @@ fn handle_priority(
 }
 
 /// Drops any cancelled queued `Work` items from `work_rx` and `deferred_work` (releasing their
-/// `Work::instances` CUDA leases), then asks [`CaptureCoordinator::flush_drains`] which pending
-/// drains have reached zero leases and wakes their waiters.
+/// `Work::instances` CUDA leases) as well as any cancelled `trial_instances`, then asks
+/// [`CaptureCoordinator::flush_drains`] which pending drains have reached zero leases and wakes
+/// their waiters.
 fn flush_drains(
     work_rx: &Receiver<Work>,
     deferred_work: &mut VecDeque<Work>,
+    trial_instances: &mut BTreeMap<(u64, usize), Pair>,
     readiness: &Readiness,
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     if pending_drains.is_empty() {
         return;
     }
+    trial_instances.retain(|&(generation, _), _| !readiness.is_bg_cancelled(generation));
     while let Ok(work) = work_rx.try_recv() {
         let generation = work.kernels.number();
         if !work.cancelled.load(Ordering::Acquire) && !readiness.is_bg_cancelled(generation) {
@@ -648,7 +662,7 @@ fn capture_on_demand(
 #[expect(clippy::too_many_arguments)]
 fn capture(
     device: Option<DeviceId>,
-    instances: &mut Instances,
+    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     queue: &Queue,
     (priority_rx, work_rx, deferred_work): (
         &Receiver<PriorityJob>,
@@ -688,7 +702,7 @@ fn capture(
                 handle_priority(
                     pjob,
                     device,
-                    instances,
+                    (instances, trial_instances),
                     Some(&work),
                     (work_rx, deferred_work),
                     readiness,
@@ -772,11 +786,10 @@ fn capture(
     let parallel_warmup = work.serving.is_none() && !work.extra_capturers.is_empty();
 
     if !parallel_warmup {
-        // For background cold captures (`idle_only_unplanned`), run already-planned buckets first
-        // because recording a CUDA graph never acquires `driver_gate::enter_driver_op()`, and
-        // defer unplanned buckets (which run `ops::plan` under exclusive `enter_driver_op()`)
-        // behind them so they execute only when serving is idle.
-        let order: Vec<usize> = if work.idle_only_unplanned {
+        // For background cold captures (`idle_only`), run already-planned buckets ahead of
+        // unplanned ones once idle, and strictly gate EVERY cold bucket on `idle.is_idle()` so
+        // neither `ops::plan` nor CUDA graph recording contends with live serving traffic.
+        let order: Vec<usize> = if work.idle_only {
             let mut planned_first = Vec::with_capacity(work.buckets.len());
             let mut unplanned_after = Vec::new();
             for (idx, (key, _, _)) in work.buckets.iter().enumerate() {
@@ -797,7 +810,7 @@ fn capture(
                 handle_priority(
                     pjob,
                     device,
-                    instances,
+                    (instances, trial_instances),
                     Some(&work),
                     (work_rx, deferred_work),
                     readiness,
@@ -815,7 +828,7 @@ fn capture(
                 continue;
             }
 
-            if work.idle_only_unplanned && !planned.contains(&key) {
+            if work.idle_only {
                 let mut stop = false;
                 while !idle.is_idle() {
                     if work.cancelled.load(Ordering::Acquire)
@@ -832,7 +845,7 @@ fn capture(
                             handle_priority(
                                 pjob,
                                 device,
-                                instances,
+                                (instances, trial_instances),
                                 Some(&work),
                                 (work_rx, deferred_work),
                                 readiness,
@@ -895,7 +908,7 @@ fn capture(
                 handle_priority(
                     pjob,
                     device,
-                    instances,
+                    (instances, trial_instances),
                     Some(&work),
                     (work_rx, deferred_work),
                     readiness,
@@ -1047,6 +1060,19 @@ fn capture(
                     break;
                 }
             }
+        }
+    }
+
+    // Retain model/shape instances for an uncancelled trial generation so an on-demand
+    // `CaptureNow` hitting an uncaptured cold bucket during the trial captures over the trial
+    // model's own instances. Released on `Renew` (commit) or `DrainGeneration` (rollback).
+    if work.serving.is_some()
+        && !work.instances.is_empty()
+        && !work.cancelled.load(Ordering::Acquire)
+        && !readiness.is_bg_cancelled(generation)
+    {
+        for (runner, pair) in std::mem::take(&mut work.instances) {
+            trial_instances.insert((generation, runner), pair);
         }
     }
 }

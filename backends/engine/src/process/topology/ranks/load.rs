@@ -2053,7 +2053,10 @@ fn plan_load(
 
     let graphs = crate::runner::Forward::graphs(&runner);
     let all_buckets = crate::runner::Forward::buckets(&runner);
-    let selected = crate::runner::buckets::load_plan_buckets(&all_buckets);
+    let profile = crate::runner::buckets::WarmupProfile::from_predecessor(
+        model_runner.launch.predecessor.as_ref(),
+    );
+    let selected = crate::runner::buckets::load_plan_buckets(&all_buckets, profile);
     let (rank, ranks) = group.map_or((model_runner.rank() as usize, 1), |group| {
         let comm = group.communicator();
         (comm.rank().max(0) as usize, comm.size().max(1) as usize)

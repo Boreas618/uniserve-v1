@@ -1356,7 +1356,7 @@ impl Thread {
             force_replan: false,
             resident: BTreeMap::new(),
             cancelled,
-            idle_only_unplanned: true,
+            idle_only: true,
         })
     }
 
@@ -1831,7 +1831,7 @@ impl Thread {
             force_replan,
             resident,
             cancelled,
-            idle_only_unplanned: false,
+            idle_only: false,
         })
     }
 
