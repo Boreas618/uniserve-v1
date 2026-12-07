@@ -326,7 +326,8 @@ pub struct ModelRunner {
     /// function's block and the rank's groups along them, which every forward of the function
     /// binds first (`process::ranks::blocks::partitionings`); empty for a whole model, whose
     /// runner binds its worker group's one axis once.
-    partitionings: std::collections::BTreeMap<String, crate::process::ranks::Partitioning>,
+    partitionings:
+        std::collections::BTreeMap<String, crate::process::topology::ranks::Partitioning>,
     config: StepConfig,
     graphs: Graphs,
     /// Where each input tensor lies in the input block.
@@ -547,7 +548,10 @@ impl ModelRunner {
     /// before it computes.
     pub(crate) fn set_partitionings(
         &mut self,
-        partitionings: std::collections::BTreeMap<String, crate::process::ranks::Partitioning>,
+        partitionings: std::collections::BTreeMap<
+            String,
+            crate::process::topology::ranks::Partitioning,
+        >,
     ) {
         self.partitionings = partitionings;
     }

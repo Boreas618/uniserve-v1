@@ -20,7 +20,7 @@ use storage::runtime::{Completion, GroupId, OwnerId, Page, Request, RequestId};
 
 use crate::memory::pool::CacheLayout;
 use crate::memory::tables::BlockTables;
-use crate::process::ranks::ProbeBlock;
+use crate::process::topology::ranks::ProbeBlock;
 
 /// Canonical IEEE-754 quiet NaN 32-bit word (`0x7FC0_0000`) written to every unallocated and
 /// bystander block of `PoisonPool` before every replay. Never zero-fill.

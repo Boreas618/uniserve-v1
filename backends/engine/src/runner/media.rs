@@ -100,7 +100,7 @@ use crate::memory::pool::KvCacheMemory;
 use crate::memory::tables::{BlockTables, Change};
 use crate::package::processor::{Modules, Processors};
 use crate::package::{MediaCall, PackageModel};
-use crate::process::ranks::{Partitioning, Placement};
+use crate::process::topology::ranks::{Partitioning, Placement};
 
 /// The buffers holding a media request's video and soundtrack once its last call ran.
 const RGB: &str = "rgb";

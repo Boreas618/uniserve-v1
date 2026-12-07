@@ -44,8 +44,8 @@ pub mod runner;
 pub mod scheduler;
 pub mod worker;
 
-pub use process::handlers;
-pub use process::ranks::text_layout;
+pub use process::ingress::handlers;
+pub use process::topology::ranks::text_layout;
 pub use process::{Engine, Failed, Start, connect, describe, run, serve};
 pub(crate) use profiling::{probes, stats};
 pub use scheduler::Error;

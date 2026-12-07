@@ -1,0 +1,1656 @@
+//! KV-plane segment release, creation, sleep, and quota sizing for [`WeightBinding`].
+
+use super::*;
+use crate::memory::client::unit_runs;
+use crate::memory::division;
+use crate::memory::pool::info::{DualReclaimInfo, SegmentReach};
+use crate::process::topology::ranks::Place;
+
+impl WeightBinding {
+    /// The ranks' side of a release from segment `first` on (module documentation): every rank
+    /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
+    /// number of a KV region), unmaps the segments of its memory of the region
+    /// from `first` on and ends its retention of them. The head has withdrawn them, so no
+    /// region holds a unit of them and no job addresses them. Segments given back already are
+    /// not given back twice. Returns, for this process (`None`) and each peer that holds such
+    /// ranks (by its first rank), the CUDA ordinals of the devices of its ranks that gave
+    /// segments back; a rank that keeps no cache, whose planes are not split or that holds no
+    /// device names none.
+    ///
+    /// # Errors
+    ///
+    /// When the Storage Server refuses, here or on a peer's host.
+    pub(crate) fn release_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        first: u32,
+    ) -> Result<Released> {
+        self.release_segments_bounded(groups, region, first, first)
+    }
+
+    /// Releases tail segments of `region` from `first` on while asserting to [`hlse_core::DualPool`]
+    /// that the scheduler has already bounded `region` down to `bounded_mapped` mapped segments.
+    pub(crate) fn release_segments_bounded(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        first: u32,
+        bounded_mapped: u32,
+    ) -> Result<Released> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::ReleaseSegments {
+            groups: groups.to_vec(),
+            region,
+            from: first,
+            bounded_mapped: Some(bounded_mapped),
+        })?;
+        let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
+        let here = self
+            .release_of(Some(groups), Some(region), first, bounded_mapped)
+            .map(|tables| {
+                // A rank whose planes are split gave segments back.
+                tables
+                    .iter()
+                    .zip(self.devices_of(groups))
+                    .filter_map(|(table, device)| table.as_ref().and(device))
+                    .collect::<Vec<u32>>()
+            });
+        let peers_devices = collect_replies(responses, |reply| match reply {
+            OperatedReply::Devices(devices) => Ok(devices),
+            other => Err(other),
+        });
+        let (here, theirs) = both(here, peers_devices)?;
+
+        let mut released = vec![(None, here)];
+        released.extend(peers.into_iter().map(Some).zip(theirs));
+        Ok(released)
+    }
+
+    /// [`Self::release_segments_bounded`] of device region `region` on the ranks of `groups`, or on
+    /// every rank for `None`, and of every split region of each rank's cache for `None` (a
+    /// sleep): each such rank's segment table of the region (of its KV region for every region);
+    /// none for a rank that keeps no cache or whose memory of the region is not split, which has
+    /// nothing to release.
+    fn release_of(
+        &self,
+        groups: Option<&[GroupId]>,
+        region: Option<u8>,
+        first: u32,
+        bounded_mapped: u32,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        // Phase 1 (on each rank's worker): settle active work and mark the tail segments
+        // withdrawn under the cache lock (< 1 ms), releasing the worker immediately so serving
+        // batches do not stall behind CUDA VMM unmaps and Storage Server retention updates.
+        let detached = self.each_of(groups, "detaching the cache's segments", |index, rank| {
+            let cache = rank.cache.as_ref().map(Arc::clone);
+            let gauge = self.kv_gauge(index);
+
+            Box::new(move |_: &mut [Box<dyn Runner>]| {
+                let Some(cache) = cache else {
+                    return Ok((index, None, Vec::new()));
+                };
+                let mut cache = lock(&cache);
+                let split = cache.split_regions();
+                let Some(&reported) = split.first() else {
+                    return Ok((index, None, Vec::new()));
+                };
+                let mut released: Vec<u8> = match region {
+                    Some(region) if split.contains(&region) => vec![region],
+                    Some(_) => return Ok((index, None, Vec::new())),
+                    None => split,
+                };
+                // On full-arena sleep (`region.is_none()`), detach any dual subregion whose peer
+                // borrows none of its handles FIRST so borrowed handles park cleanly into
+                // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
+                if region.is_none() && released.len() > 1 {
+                    released.sort_by_key(|&r| {
+                        cache
+                            .dual_reclaim_info(r)
+                            .map_or(0, |info| info.peer_borrowed)
+                    });
+                }
+
+                let mut works = Vec::with_capacity(released.len());
+                for region in &released {
+                    if let Some(work) = cache.detach_release(*region, first, bounded_mapped)? {
+                        works.push(work);
+                    }
+                    publish(gauge.as_deref(), &cache);
+                }
+                // The graphs address the planes, whose tail is being unmapped.
+                crate::profiling::storage_remapped();
+                Ok((
+                    index,
+                    segment_table(&cache, region.unwrap_or(reported)),
+                    works,
+                ))
+            })
+        })?;
+
+        let mut tables = Vec::with_capacity(detached.len());
+        let mut pending = Vec::new();
+        for (index, table, works) in detached {
+            tables.push(table);
+            if !works.is_empty() {
+                let rank = lock(&self.ranks[index]);
+                let client = Arc::clone(&rank.client);
+                let cache = rank.cache.as_ref().map(Arc::clone);
+                let gauge = self.kv_gauge(index);
+                pending.push((client, cache, gauge, works));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(tables);
+        }
+
+        // Phase 2 (off worker threads and outside cache locks): unmap segments and drop keys at
+        // the Storage Server in parallel across ranks under relaxed capture mode so concurrent
+        // graph capture on worker threads is unaffected.
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|(client, cache, gauge, works)| {
+                    scope.spawn(move || {
+                        let result = platform::reclaim::relaxed(|| {
+                            for work in &works {
+                                work.run(&*client)?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = result {
+                            if let Some(cache) = &cache {
+                                let mut cache = lock(cache);
+                                let _ = cache.reconcile_released();
+                                publish(gauge.as_deref(), &cache);
+                            }
+                            // The runs placed stay those of the segments the arena maps.
+                            if let Some(cache) = &cache {
+                                let _ = place_units(&client, cache);
+                            }
+                            return Err(error);
+                        }
+                        // The segments given back hold no unit a handoff can read: their runs
+                        // leave the rank's statement at its Storage Server.
+                        match &cache {
+                            Some(cache) => place_units(&client, cache),
+                            None => Ok(()),
+                        }
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment release thread panicked".into()))
+                });
+                if let Err(error) = ended {
+                    failure.get_or_insert(error);
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(tables),
+        }
+    }
+
+    /// The scheduler node's side of a change of the segments of the peers' ranks of `groups`, or
+    /// of every peer's rank for `None` (a sleep): asks each peer where its ranks' units lie now
+    /// ([`DataOperation::Places`]) and states it for them at `head`'s host (`PlaceRemote`), which
+    /// replaces what was stated, so the run index that resolves a lend covers the segments the
+    /// peers' ranks hold. A creation's places are stated before the head grants the segments.
+    ///
+    /// # Errors
+    ///
+    /// A peer's failure, or the Storage Server's refusal.
+    pub(crate) fn place_peers(
+        &self,
+        head: &mut StorageClient,
+        groups: Option<&[GroupId]>,
+    ) -> Result<()> {
+        let responses = self.ask_peers(groups, || DataOperation::Places {
+            groups: groups.map(<[GroupId]>::to_vec),
+        })?;
+        let replies = collect_replies(responses, |reply| match reply {
+            OperatedReply::Places(places) => Ok(places),
+            other => Err(other),
+        })?;
+        for (endpoint, (region, memory, part, runs, layout)) in replies.into_iter().flatten() {
+            head.place_remote(&region, &memory, part, (&endpoint, layout), &runs)
+                .map_err(|error| {
+                    Error::Invariant(format!(
+                        "stating where a peer's rank keeps its units of region {region}: \
+                         {error:#}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// A peer's side of [`Self::place_peers`]: where each of this process's ranks of `groups` (of
+    /// every group for `None`) whose units the scheduler node states keeps its part of its
+    /// arena's units now, with its host's Storage Server endpoint: the runs of the segments its
+    /// arena holds.
+    pub(crate) fn places_here(&self, groups: Option<&[GroupId]>) -> Vec<(String, Place)> {
+        self.ranks
+            .iter()
+            .map(|rank| lock(rank))
+            .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
+            .flat_map(|rank| {
+                let Some(cache) = rank.cache.as_ref() else {
+                    return Vec::new();
+                };
+                let cache = lock(cache);
+                cache
+                    .placements()
+                    .iter()
+                    .filter_map(|&(subregion, ref placement)| {
+                        let endpoint = placement.remote.clone()?;
+                        let runs = unit_runs(cache.plane_runs_of(subregion));
+                        let place = (
+                            placement.region.clone(),
+                            placement.memory.clone(),
+                            placement.part,
+                            runs,
+                            cache.unit_layout_of(subregion),
+                        );
+                        Some((endpoint, place))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The CUDA ordinal of the device of each of this process's ranks of `groups`, in the order
+    /// [`Self::each_of`] runs them; none for a rank of no device.
+    fn devices_of(&self, groups: &[GroupId]) -> Vec<Option<u32>> {
+        self.ranks
+            .iter()
+            .map(|rank| lock(rank))
+            .filter(|rank| rank.of(groups))
+            .map(|rank| {
+                let worker = rank.worker.upgrade()?;
+                u32::try_from(worker.device()?.0).ok()
+            })
+            .collect()
+    }
+
+    /// The ranks' side of a grow (module documentation): every rank of the worker groups
+    /// `groups`, which state the device region `region`, ends holding the same segments of its
+    /// memory of the region, those before one count `to` from the arena's first. `to` is as many
+    /// as every rank has room for ([`Self::fitting_segments`]), and no more than `limit` past the
+    /// most any rank holds (every one that fits for `None`). A rank that holds fewer creates the
+    /// given-back segments before `to` ([`Self::create_segments`]); a rank that holds more first
+    /// gives back those from `to` on ([`Self::release_segments`]).
+    ///
+    /// Ranks hold different segments once a create succeeded on some of them and failed on the
+    /// others, as when one GPU's quota refuses a segment; the next grow brings them to one count
+    /// again. The head grants a segment only once every rank holds it (`epoch::grant_held`), so
+    /// it granted none past the fewest any rank holds; `to` is never below those (every rank has
+    /// room for what it holds), so what a rank gives back here holds no unit.
+    ///
+    /// Returns each such rank's segment table as `create_segments` does, or `None` when every rank
+    /// holds the segments before `to` already or none splits its memory of the region.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fitting_segments`], [`Self::release_segments`] and [`Self::create_segments`].
+    pub(crate) fn grow_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        limit: Option<u32>,
+    ) -> Result<Option<Vec<Option<CacheTable>>>> {
+        let Some(reach) = self.fitting_segments(groups, region)? else {
+            return Ok(None);
+        };
+        let to = limit.map_or(reach.reach, |limit| {
+            reach.reach.min(reach.most.saturating_add(limit))
+        });
+        if reach.fewest == to && reach.most == to {
+            return Ok(None);
+        }
+
+        // Only ranks that diverged hold more than every rank has room for.
+        if reach.most > to {
+            tracing::warn!(
+                region,
+                fewest = reach.fewest,
+                most = reach.most,
+                to,
+                "the ranks of a region hold different segments; those holding more give back \
+                 the segments the others have no room for"
+            );
+            self.release_segments(groups, region, to)?;
+        }
+        self.create_segments(groups, region, Some(to)).map(Some)
+    }
+
+    /// The ranks' side of creating given-back segments (module documentation): every rank of the
+    /// worker groups `groups`, which state the device region `region`, creates the segments of
+    /// its memory of the region it gave back that lie before segment `to`, counted from the
+    /// arena's first, or all of them, at their addresses, and resets the KV planes' units; a rank
+    /// that holds segment `to` already creates none. Returns each such rank's segment table of
+    /// the region, from which the head grants the segments held now; none for a rank that keeps
+    /// no cache or whose memory of the region is not split.
+    ///
+    /// # Errors
+    ///
+    /// When the Storage Server or the device refuses, here or on a peer's host, a rank's planes
+    /// then being as they were; or ranks whose tables disagree, of which the head grants nothing.
+    pub(crate) fn create_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        to: Option<u32>,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::CreateSegments {
+            groups: groups.to_vec(),
+            region,
+            to,
+        })?;
+        let here = self.create_of(Some(groups), region, to);
+        let tables = joined_tables(here, responses)?;
+        agreed(&tables)?;
+        Ok(tables)
+    }
+
+    /// [`Self::create_segments`] on the ranks of `groups`, or on every rank for `None`.
+    ///
+    /// Restored segments are not yet granted to the buffer pool, so allocation, publication, and
+    /// unit resets run on dedicated side threads off each rank's worker and outside the cache
+    /// mutex (using the rank's control stream under relaxed capture mode). Serving batches stay
+    /// unblocked and never trip the worker stall bound during large cache regrows.
+    fn create_of(
+        &self,
+        groups: Option<&[GroupId]>,
+        region: u8,
+        to: Option<u32>,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if let Some(groups) = groups
+                && !rank.of(groups)
+            {
+                continue;
+            }
+            // Refuse ranks whose worker already closed, matching `each_of`.
+            let _worker = rank.worker()?;
+            selected.push((
+                rank.cache.as_ref().map(Arc::clone),
+                Arc::clone(&rank.client),
+                rank.stream.clone(),
+                self.kv_gauge(index),
+            ));
+        }
+
+        let mut tables = Vec::with_capacity(selected.len());
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|(cache, client, stream, gauge)| {
+                    scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let Some(cache) = cache else {
+                            return Ok(None);
+                        };
+                        let restore = {
+                            let cache = lock(&cache);
+                            cache.prepare_wake(region, to)?
+                        };
+                        if let Some(restore) = restore {
+                            let held = restore.count();
+                            let parked = restore.parked();
+                            platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
+                            let table = {
+                                let mut cache = lock(&cache);
+                                cache.commit_wake(region, held, parked);
+                                publish(gauge.as_deref(), &cache);
+                                crate::profiling::storage_remapped();
+                                segment_table(&cache, region)
+                            };
+                            // The created segments' units are stated at the rank's Storage
+                            // Server before the head grants them, so a handoff that lends one
+                            // finds where it lies.
+                            place_units(&client, &cache)?;
+                            return Ok(table);
+                        }
+                        let cache = lock(&cache);
+                        publish(gauge.as_deref(), &cache);
+                        crate::profiling::storage_remapped();
+                        Ok(segment_table(&cache, region))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment create thread panicked".into()))
+                });
+                match ended {
+                    Ok(table) => tables.push(table),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(tables),
+        }
+    }
+
+    /// Zero-copy imports existing shared predecessor segments of device region `region` up to
+    /// segment `to` on every rank of `groups` (here and on peers) without allocating new physical
+    /// memory or zeroing live prefix-cache pages.
+    pub(crate) fn import_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        to: u32,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::ImportSegments {
+            groups: groups.to_vec(),
+            region,
+            to,
+        })?;
+        let here = self.import_of(Some(groups), region, to);
+        joined_tables(here, responses)
+    }
+
+    /// [`Self::import_segments`] on the ranks of `groups` in this process.
+    fn import_of(
+        &self,
+        groups: Option<&[GroupId]>,
+        region: u8,
+        to: u32,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if let Some(groups) = groups
+                && !rank.of(groups)
+            {
+                continue;
+            }
+            let _worker = rank.worker()?;
+            selected.push((
+                rank.cache.as_ref().map(Arc::clone),
+                Arc::clone(&rank.client),
+                self.kv_gauge(index),
+            ));
+        }
+
+        let mut tables = Vec::with_capacity(selected.len());
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|(cache, client, gauge)| {
+                    scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let Some(cache) = cache else {
+                            return Ok(None);
+                        };
+                        let restore = {
+                            let cache = lock(&cache);
+                            cache.prepare_wake(region, Some(to))?
+                        };
+                        if let Some(restore) = restore {
+                            let held = platform::reclaim::relaxed(|| restore.run_import(&*client))?;
+                            let table = {
+                                let mut cache = lock(&cache);
+                                let current = cache
+                                    .segment_table(region)
+                                    .map_or(0, |(table, _)| table.held);
+                                if held > current {
+                                    cache.commit_wake(region, held, None);
+                                }
+                                publish(gauge.as_deref(), &cache);
+                                crate::profiling::storage_remapped();
+                                segment_table(&cache, region)
+                            };
+                            place_units(&client, &cache)?;
+                            return Ok(table);
+                        }
+                        let cache = lock(&cache);
+                        Ok(segment_table(&cache, region))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment import thread panicked".into()))
+                });
+                match ended {
+                    Ok(table) => tables.push(table),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(tables),
+        }
+    }
+
+    /// The segment table of device region `region` of every rank of the worker groups `groups`,
+    /// the peers' included, as the rank holds it now, in rank order; none for a rank that keeps no
+    /// cache or whose memory of the region is not split. What the head grants after a wake, which
+    /// creates every rank's segments at once.
+    ///
+    /// # Errors
+    ///
+    /// A peer's failure.
+    pub(crate) fn segment_tables(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Vec<Option<CacheTable>>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::SegmentTables {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        joined_tables(Ok(self.segment_tables_here(groups, region)), responses)
+    }
+
+    /// [`Self::segment_tables`] of this process's ranks.
+    pub(super) fn segment_tables_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Vec<Option<CacheTable>> {
+        self.ranks
+            .iter()
+            .map(|rank| lock(rank))
+            .filter(|rank| rank.of(groups))
+            .map(|rank| {
+                let cache = rank.cache.as_ref()?;
+                segment_table(&lock(cache), region)
+            })
+            .collect()
+    }
+
+    /// What the ranks of the worker groups `groups`, the peers' included, hold of device region
+    /// `region` and how many segments, counted from the first, each has room to hold in its
+    /// GPU's quota and on its device, its given-back segments created again in order
+    /// ([`SegmentReach`]): what a grow brings every rank to ([`Self::grow_segments`]). None when
+    /// no rank of the groups splits its memory of the region.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota or device cannot be read, here or on a peer's host.
+    pub(crate) fn fitting_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<SegmentReach>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::FittingSegments {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.fitting_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Reach(reach) => Ok(reach),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        Ok(peers
+            .into_iter()
+            .chain([here])
+            .flatten()
+            .reduce(SegmentReach::join))
+    }
+
+    /// [`Self::fitting_segments`] over this process's ranks of `groups`; none when none of them
+    /// splits its planes.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota or device cannot be read.
+    pub(super) fn fitting_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<SegmentReach>> {
+        let mut fitting: Option<SegmentReach> = None;
+        for (gpu, room, table, unit_bytes) in self.segment_facts(groups, region)? {
+            // The bytes the next given-back segments take on this rank, the first of them first.
+            let given_back = table.segments.iter().skip(table.held as usize);
+            let mut bytes: u64 = 0;
+            let mut fits: u32 = 0;
+            for segment in given_back.clone() {
+                bytes = bytes.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes));
+                if !room.holds(bytes, 0) {
+                    break;
+                }
+                fits += 1;
+            }
+
+            // A rank that creates fewer than it gave back states what bounded it: its quota's
+            // room, or the device's free memory, which storage outside the quota takes.
+            let count = given_back.count();
+            if (fits as usize) < count {
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    region,
+                    given_back = count,
+                    fits,
+                    quota = room.quota,
+                    quota_deficit = room.quota_deficit,
+                    free = room.free,
+                    elsewhere = room.elsewhere,
+                    "the rank's room holds fewer of the segments it gave back"
+                );
+            }
+            let rank = SegmentReach::of(table.held, fits);
+            fitting = Some(fitting.map_or(rank, |fitting| fitting.join(rank)));
+        }
+        Ok(fitting)
+    }
+
+    /// Whether epoch `epoch` still takes part in any reservation of the quota of a GPU of this
+    /// process's ranks (`division::held_by`): until the claim that retires it, the KV segments it
+    /// shares with its successor count in the quota however few of them the successor maps. The
+    /// claim retires an epoch on every host at once, so a scheduler node reads its own GPUs.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota cannot be read.
+    pub(crate) fn holds_storage_of(&self, epoch: u64) -> Result<bool> {
+        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            devices
+                .entry(rank.device)
+                .or_insert_with(|| Arc::clone(&rank.client));
+        }
+        for (device, client) in devices {
+            let (quota, _) = client.usage(device)?;
+            if division::held_by(&quota, epoch) > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The room of the device of every rank of the worker groups `groups` whose memory of device
+    /// region `region` is split, the peers' after this process's: its GPU's identity, its room,
+    /// and the device bytes one unit of that memory takes, which a release of a unit gives back to
+    /// the quota and the device alike. What a release to make room for other storage decides from; a GPU's
+    /// identity names it on whichever host it is.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota, device or identity cannot be read, here or on a peer's host.
+    pub(crate) fn device_rooms(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Vec<([u8; 16], Room, u64)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DeviceRooms {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let peer_ranks: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
+        let here = self.device_rooms_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DeviceRooms(rooms) => Ok(rooms),
+            other => Err(other),
+        });
+        let (mut rooms, peers) = both(here, peers)?;
+        for (peer_rank, peer_rooms) in peer_ranks.into_iter().zip(peers) {
+            for &(gpu, _, _) in &peer_rooms {
+                self.record_peer_gpu(peer_rank, gpu);
+            }
+            rooms.extend(peer_rooms);
+        }
+        Ok(rooms)
+    }
+
+    /// Records that `gpu` belongs to the remote peer process whose first rank is `remote_rank`.
+    pub(crate) fn record_peer_gpu(&self, remote_rank: u32, gpu: [u8; 16]) {
+        if let Some(index) = self
+            .remotes
+            .iter()
+            .position(|(_, remote)| remote.rank() == remote_rank)
+        {
+            lock(&self.peer_gpus).insert(gpu, index);
+        }
+    }
+
+    /// Whether `gpu` belongs to this process's local host (always true on single-host epochs and
+    /// rankless CPU harnesses; on multi-host epochs, true iff a local rank owns `gpu`).
+    fn owns_gpu_locally(&self, gpu: [u8; 16]) -> bool {
+        if self.remotes.is_empty() {
+            return true;
+        }
+        self.ranks
+            .iter()
+            .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
+    }
+
+    /// Whether this engine's ranks (local or known peers) touch `gpu`, or `true` in rankless CPU
+    /// test harnesses that bind no ranks or remotes.
+    pub(crate) fn serves_gpu_or_rankless(&self, gpu: [u8; 16]) -> bool {
+        if self.ranks.is_empty() && self.remotes.is_empty() {
+            return true;
+        }
+        self.ranks
+            .iter()
+            .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
+            || lock(&self.peer_gpus).contains_key(&gpu)
+    }
+
+    /// Resolves the peer [`Remote`] owning `gpu`, if `gpu` is not local to this process.
+    fn remote_for_gpu(&self, gpu: [u8; 16]) -> Option<Arc<Remote>> {
+        if self.owns_gpu_locally(gpu) {
+            return None;
+        }
+        let cached = lock(&self.peer_gpus)
+            .get(&gpu)
+            .and_then(|&index| self.remotes.get(index))
+            .map(|(_, remote)| Arc::clone(remote));
+        if cached.is_some() {
+            return cached;
+        }
+        // On a host with local ranks (every real GPU scheduler node), `owns_gpu_locally` already
+        // filtered all local GPUs, so a single-peer epoch unambiguously routes any remaining GPU
+        // to the sole peer even before `device_rooms` runs.
+        (!self.ranks.is_empty() && self.remotes.len() == 1).then(|| Arc::clone(&self.remotes[0].1))
+    }
+
+    /// Queries reclaim context for `gpu` from its owning peer's local Storage Server; returns
+    /// `Ok(None)` when `gpu` belongs to this process's local Storage Server.
+    pub(crate) fn peer_reclaim_info(&self, gpu: [u8; 16]) -> Result<Option<ReclaimGpuInfo>> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(None);
+        };
+        let pending = remote.operate(DataOperation::ReclaimGpuInfo { gpu })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::ReclaimGpuInfo(info) => Ok(Some(info)),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to reclaim_gpu_info with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
+    }
+
+    /// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to its owning peer's local
+    /// Storage Server; returns `Ok(false)` when `gpu` belongs to this process's local Storage
+    /// Server.
+    pub(crate) fn report_peer_reclaimed(&self, gpu: [u8; 16], exhausted: bool) -> Result<bool> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(false);
+        };
+        let pending = remote.operate(DataOperation::ReportReclaimed { gpu, exhausted })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::Unit => Ok(true),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to report_reclaimed with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
+    }
+
+    /// [`Self::device_rooms`] of this process's ranks.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota, device or identity cannot be read.
+    pub(super) fn device_rooms_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Vec<([u8; 16], Room, u64)>> {
+        Ok(self
+            .segment_facts(groups, region)?
+            .into_iter()
+            .map(|(gpu, room, _, unit_bytes)| (gpu, room, unit_bytes))
+            .collect())
+    }
+
+    /// What a segment decision reads of each rank of the worker groups `groups` whose memory of
+    /// device region `region` is split, in rank order.
+    fn segment_facts(&self, groups: &[GroupId], region: u8) -> Result<Vec<SegmentFacts>> {
+        let mut facts = Vec::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let Some((table, unit_bytes)) = lock(cache).segment_table(region) else {
+                continue;
+            };
+
+            facts.push((rank.device.uuid()?.0, cache_room(&rank)?, table, unit_bytes));
+        }
+        Ok(facts)
+    }
+
+    /// The ranks' side of a sleep (module documentation): the graph pools are suspended and every
+    /// segment of every rank's KV planes is released. Returns each rank's segment
+    /// table of its KV region.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::suspend_graphs`] and [`Self::release_segments`]; a wake undoes what was done.
+    pub(crate) fn sleep(&self) -> Result<Vec<Option<CacheTable>>> {
+        let responses = self.ask_peers(None, || DataOperation::Sleep)?;
+        let here = self
+            .suspend_here()
+            .and_then(|()| self.release_of(None, None, 0, 0));
+        let tables = joined_tables(here, responses)?;
+
+        tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
+        Ok(tables)
+    }
+
+    /// The cache layout and total arena bytes of the first local rank that holds a KV cache;
+    /// `None` for an engine of no rank (such as CPU-only control tests).
+    pub(crate) fn cache_layout(&self) -> Option<(Arc<crate::memory::pool::CacheLayout>, u64)> {
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if let Some(cache) = rank.cache.as_ref() {
+                let cache = lock(cache);
+                let layout = Arc::clone(cache.layout());
+                let bytes = u64::from(cache.units()).saturating_mul(
+                    cache
+                        .segment_table(cache.split_regions().first().copied().unwrap_or(0))
+                        .map_or(0, |(_, unit_bytes)| unit_bytes),
+                );
+                return Some((layout, bytes));
+            }
+        }
+        None
+    }
+
+    /// Maps temporary switch-time host region parts (`(class, region_name, part_bytes,
+    /// region_number)`) on every local rank and relays `attachments` + `entries` to peers so
+    /// switch-time host offload works across single-host and multi-host deployments alike.
+    pub(crate) fn attach_temporary_host_parts(
+        &self,
+        attachments: &[storage::runtime::HostAttachment],
+        entries: &[(u8, String, u64, u8)],
+    ) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::AttachHost {
+            attachments: attachments.to_vec(),
+            entries: entries.to_vec(),
+        })?;
+        let here = self.attach_temporary_host_parts_here(attachments, entries);
+        both(here, expect_unit(responses)).map(drop)
+    }
+
+    /// Local ranks' side of [`Self::attach_temporary_host_parts`]. Maps and pins every rank's
+    /// host parts in parallel WITHOUT holding `KvCacheMemory`'s mutex so live decode steps never
+    /// stall on Storage Server `HostPart` creation or `cuMemHostRegister`, then registers the new
+    /// host region numbers and copy part bits on each rank's [`BlockTables`] before returning.
+    pub(crate) fn attach_temporary_host_parts_here(
+        &self,
+        attachments: &[storage::runtime::HostAttachment],
+        entries: &[(u8, String, u64, u8)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut targets = Vec::with_capacity(self.ranks.len());
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            let Some(cache) = rank.cache.as_ref().map(Arc::clone) else {
+                continue;
+            };
+            let worker = rank.worker.upgrade();
+            let client = Arc::clone(&rank.client);
+            drop(rank);
+            let (info, part, placement) = {
+                let cache = lock(&cache);
+                let info = cache.temporary_host_attach_info();
+                let placement = cache.placement().cloned();
+                let part = placement.as_ref().map_or(0, |placement| placement.part);
+                (info, part, placement)
+            };
+            if let Some((device, needs_stream)) = info {
+                targets.push((device, client, cache, worker, part, placement, needs_stream));
+            }
+        }
+
+        let map_entries: Vec<(u8, String, u64, u8, Option<u32>)> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (class, name, part_bytes, region_number))| {
+                let active_units = attachments
+                    .get(idx)
+                    .map(|attach| attach.region.units)
+                    .filter(|&units| units > 0);
+                (
+                    *class,
+                    name.clone(),
+                    *part_bytes,
+                    *region_number,
+                    active_units,
+                )
+            })
+            .collect();
+        let host_parts = &self.host_parts;
+        let map_entries = &map_entries;
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .into_iter()
+                .map(
+                    |(device, client, cache, worker, part, placement, needs_stream)| {
+                        scope.spawn(move || -> Result<()> {
+                            let mapped = crate::memory::pool::HostCache::map_temporary(
+                                (host_parts, &client),
+                                device,
+                                map_entries,
+                                part,
+                            )
+                            .map_err(|error| {
+                                Error::Invariant(format!("attaching temporary host parts: {error}"))
+                            })?;
+                            let stream = if needs_stream {
+                                Some(platform::Stream::new(device).map_err(|error| {
+                                    Error::Invariant(format!(
+                                        "creating host copy stream for temporary host parts: \
+                                         {error}"
+                                    ))
+                                })?)
+                            } else {
+                                None
+                            };
+                            {
+                                let mut cache = lock(&cache);
+                                cache.install_temporary_host_parts(mapped, stream).map_err(
+                                    |error| {
+                                        Error::Invariant(format!(
+                                            "installing temporary host parts: {error}"
+                                        ))
+                                    },
+                                )?;
+                            }
+                            if let Some(worker) = worker {
+                                let group = worker.group();
+                                let host_name = placement
+                                    .as_ref()
+                                    .map(|p| p.memory.split('/').next().unwrap_or(""))
+                                    .unwrap_or("");
+                                let mut table_regions = Vec::with_capacity(entries.len());
+                                let mut table_parts = Vec::with_capacity(entries.len());
+                                for (idx, &(class, _, part_bytes, region_number)) in
+                                    entries.iter().enumerate()
+                                {
+                                    table_regions.push((region_number, part_bytes));
+                                    if let Some(attach) = attachments.get(idx)
+                                        && let Some((_, class_parts)) =
+                                            attach.parts.iter().find(|(g, _)| *g == group)
+                                        && let Some((_, ranks)) =
+                                            class_parts.iter().find(|(c, _)| *c == class)
+                                        && !ranks.is_empty()
+                                    {
+                                        let eff_part = if attach.region.unit_bytes
+                                            > attach.region.part_bytes
+                                        {
+                                            part
+                                        } else {
+                                            0
+                                        };
+                                        let mut ordered: Vec<(&str, u32)> = ranks
+                                            .iter()
+                                            .map(|(on, at)| (on.as_str(), *at))
+                                            .collect();
+                                        ordered.sort_unstable();
+                                        ordered.dedup();
+                                        let bit = ordered
+                                            .iter()
+                                            .position(|stated| *stated == (host_name, eff_part))
+                                            .and_then(|pos| u32::try_from(pos).ok());
+                                        table_parts.push((region_number, bit));
+                                    }
+                                }
+                                let sub = worker.attach_host_regions(table_regions, table_parts)?;
+                                match sub.wait() {
+                                    Status::Success(_) => {}
+                                    Status::Failed(fault) => return Err(Error::Shared(fault)),
+                                    Status::Cancelled => {
+                                        return Err(Error::State(
+                                            "the rank's worker closed before registering \
+                                             temporary host regions",
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(placement) = placement
+                                && placement.remote.is_none()
+                            {
+                                let host =
+                                    placement.memory.split('/').next().unwrap_or("").to_owned();
+                                for (_, name, _, _) in entries {
+                                    let _ = client.place(name, &host, part, &[], None);
+                                }
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::Invariant(
+                            "temporary host-part attach worker thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Detaches temporary switch-time host region parts named in `names` (or all temporary parts
+    /// when empty) on every local rank and peer, releasing pinned host memfd mappings.
+    pub(crate) fn detach_temporary_host_parts(&self, names: &[String]) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::DetachHost {
+            names: names.to_vec(),
+        })?;
+        let here = self.detach_temporary_host_parts_here(names);
+        both(here, expect_unit(responses)).map(drop)
+    }
+
+    /// Local ranks' side of [`Self::detach_temporary_host_parts`]. Synchronizes detachment through
+    /// each rank's worker (`BlockTables::detach_host_regions`) before releasing `HostPart`
+    /// mappings (`cuMemHostUnregister`) so no queued host copy can race with unregistration.
+    pub(crate) fn detach_temporary_host_parts_here(&self, names: &[String]) -> Result<()> {
+        let mut to_release = Vec::new();
+        for rank in &self.ranks {
+            let (cache, worker) = {
+                let rank = lock(rank);
+                (rank.cache.as_ref().map(Arc::clone), rank.worker.upgrade())
+            };
+            let Some(cache) = cache else {
+                continue;
+            };
+            let (part, detached, removed_names, dropped_parts) = {
+                let mut cache = lock(&cache);
+                let part = cache.placement().map_or(0, |placement| placement.part);
+                let (detached, removed_names, dropped_parts) =
+                    cache.detach_temporary_host_parts(names);
+                (part, detached, removed_names, dropped_parts)
+            };
+            if !detached.is_empty()
+                && let Some(worker) = worker
+                && let Ok(sub) = worker.detach_host_regions(detached)
+            {
+                let _ = sub.wait();
+            }
+            to_release.push((part, removed_names, dropped_parts));
+        }
+        for (part, removed_names, dropped_parts) in to_release {
+            for name in removed_names {
+                self.host_parts.remove(&name, part);
+            }
+            drop(dropped_parts);
+        }
+        Ok(())
+    }
+
+    /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across every
+    /// rank of `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
+    pub(crate) fn dual_pool_units(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DualPoolUnits {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.dual_pool_units_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn dual_pool_units_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let mut expected: Option<(u32, u32, u32, u32)> = None;
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let cache = lock(cache);
+            if cache.arena_subregion(region).is_none() {
+                continue;
+            }
+            let Some(pool) = cache.dual_pool_units() else {
+                continue;
+            };
+            if let Some(prev) = expected
+                && prev != pool
+            {
+                return Err(Error::Invariant(format!(
+                    "ranks of dual-arena region {region} disagree on pool units: {prev:?} vs {pool:?}"
+                )));
+            }
+            expected = Some(pool);
+        }
+        Ok(expected)
+    }
+
+    /// Cold-start working-buffer pre-mapping for any parked free-pool handles across every rank of
+    /// `groups` (here and on peers).
+    pub(crate) fn premap_dual_buffers(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::PremapDualBuffers {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.premap_dual_buffers_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn premap_dual_buffers_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let (changed, pool) = {
+                let mut guard = lock(cache);
+                if guard.arena_subregion(region).is_none() {
+                    return Ok(None);
+                }
+                let before = guard.dual_pool_units();
+                if before.is_none_or(|(_, _, free, _)| free == 0) {
+                    return Ok(before);
+                }
+                platform::reclaim::relaxed(|| guard.premap_initial_buffers())?;
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                (true, guard.dual_pool_units())
+            };
+            if changed {
+                place_units(client, cache)?;
+            }
+            Ok(pool)
+        })
+    }
+
+    /// Maps `count` physical segments from the dual-arena free pool into `region`'s subregion
+    /// across every rank of `groups` (here and on peers) in one batched VMM call per rank,
+    /// returning the resulting `(ro_units, rw_units, free_units, seg_units)`.
+    pub(crate) fn map_free_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::MapFreeSegments {
+            groups: groups.to_vec(),
+            region,
+            count,
+        })?;
+        let here = self.map_free_segments_here(groups, region, count);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn map_free_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let pool = {
+                let mut guard = lock(cache);
+                let Some(subregion) = guard.arena_subregion(region) else {
+                    return Ok(None);
+                };
+                if guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                platform::reclaim::relaxed(|| guard.map_free(subregion, count))?;
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                guard.dual_pool_units()
+            };
+            place_units(client, cache)?;
+            Ok(pool)
+        })
+    }
+
+    /// Migrates `count` physical segments across the dual-arena frontier into `target_region`
+    /// across every rank of `groups` (here and on peers) completely off the worker step loop:
+    /// shrinks retiring extent -> polls non-blocking `poll_dual_retire_drained` outside the cache
+    /// lock -> executes one batched `move_segments_range` -> updates `Place`.
+    pub(crate) fn migrate_dual_segments(
+        &self,
+        groups: &[GroupId],
+        target_region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::MigrateDualSegments {
+            groups: groups.to_vec(),
+            target_region,
+            count,
+        })?;
+        let here = self.migrate_dual_segments_here(groups, target_region, count);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn migrate_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        target_region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        use crate::memory::pool::{ArenaSubregion, MigrationDirection};
+        const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
+        const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let direction = {
+                let mut guard = lock(cache);
+                let Some(target) = guard.arena_subregion(target_region) else {
+                    return Ok(None);
+                };
+                if guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                let direction = match target {
+                    ArenaSubregion::Immutable => MigrationDirection::RwToRo,
+                    ArenaSubregion::Mutable => MigrationDirection::RoToRw,
+                    ArenaSubregion::Main => return Ok(None),
+                };
+                guard.begin_migrate_segments(direction, count)?;
+                direction
+            };
+
+            // Non-blocking drain poll outside the cache lock so inference steps continue unblocked.
+            let deadline = std::time::Instant::now() + DRAIN_BOUND;
+            loop {
+                let drained = {
+                    let mut guard = lock(cache);
+                    match guard.poll_dual_retire_drained() {
+                        Ok(done) => done,
+                        Err(error) => {
+                            guard.cancel_dual_retire();
+                            return Err(error);
+                        }
+                    }
+                };
+                if drained {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    lock(cache).cancel_dual_retire();
+                    return Err(Error::Invalid(format!(
+                        "timed out waiting for in-flight launches to drain before {direction:?} \
+                         migration of {count} segments"
+                    )));
+                }
+                std::thread::sleep(DRAIN_POLL);
+            }
+
+            let pool = {
+                let mut guard = lock(cache);
+                if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
+                    guard.cancel_dual_retire();
+                    return Err(error);
+                }
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                guard.dual_pool_units()
+            };
+            place_units(client, cache)?;
+            Ok(pool)
+        })
+    }
+
+    /// Authoritative dual-arena ownership/mapping snapshot for `region` across every rank of
+    /// `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
+    pub(crate) fn dual_reclaim_info(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<DualReclaimInfo>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DualReclaimInfo {
+            groups: groups.to_vec(),
+            region,
+        })?;
+        let here = self.dual_reclaim_info_here(groups, region);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualReclaim(info) => Ok(info),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_reclaim(here, peers)
+    }
+
+    fn dual_reclaim_info_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<DualReclaimInfo>> {
+        let mut expected: Option<DualReclaimInfo> = None;
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let cache = lock(cache);
+            let Some(info) = cache.dual_reclaim_info(region) else {
+                continue;
+            };
+            if let Some(prev) = expected {
+                if prev != info {
+                    return Err(Error::Invariant(format!(
+                        "ranks disagree on dual-arena reclaim state for region {region}: \
+                         {prev:?} vs {info:?}"
+                    )));
+                }
+            } else {
+                expected = Some(info);
+            }
+        }
+        Ok(expected)
+    }
+
+    /// Parks `count` tail physical segments of `region` into the dual-arena free pool across every
+    /// rank of `groups` (here and on peers) completely off the worker step loop: shrinks retiring
+    /// extent -> polls non-blocking `poll_dual_retire_drained` outside the cache lock -> executes
+    /// one batched `park_range` -> updates `Place`.
+    pub(crate) fn park_dual_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        if count == 0 {
+            return self.dual_pool_units(groups, region);
+        }
+        let responses = self.ask_peers(Some(groups), || DataOperation::ParkDualSegments {
+            groups: groups.to_vec(),
+            region,
+            count,
+        })?;
+        let here = self.park_dual_segments_here(groups, region, count);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DualPool(pool) => Ok(pool),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        agree_dual_pool(here, peers)
+    }
+
+    fn park_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
+        const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            {
+                let mut guard = lock(cache);
+                if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                guard.begin_park_segments(region, count)?;
+            }
+
+            let deadline = std::time::Instant::now() + DRAIN_BOUND;
+            loop {
+                let drained = {
+                    let mut guard = lock(cache);
+                    match guard.poll_dual_retire_drained() {
+                        Ok(done) => done,
+                        Err(error) => {
+                            guard.cancel_dual_retire();
+                            return Err(error);
+                        }
+                    }
+                };
+                if drained {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    lock(cache).cancel_dual_retire();
+                    return Err(Error::Invalid(format!(
+                        "timed out waiting for in-flight launches to drain before parking \
+                         {count} segments of region {region}"
+                    )));
+                }
+                std::thread::sleep(DRAIN_POLL);
+            }
+
+            let pool = {
+                let mut guard = lock(cache);
+                if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
+                    guard.cancel_dual_retire();
+                    return Err(error);
+                }
+                publish(gauge, &guard);
+                crate::profiling::storage_remapped();
+                guard.dual_pool_units()
+            };
+            place_units(client, cache)?;
+            Ok(pool)
+        })
+    }
+
+    fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let rank = lock(rank);
+            if !rank.of(groups) {
+                continue;
+            }
+            let _worker = rank.worker()?;
+            if let Some(cache) = rank.cache.as_ref() {
+                selected.push((
+                    Arc::clone(cache),
+                    Arc::clone(&rank.client),
+                    self.kv_gauge(index),
+                ));
+            }
+        }
+        Ok(selected)
+    }
+
+    fn run_dual_pool_op<F>(
+        &self,
+        selected: Vec<DualRankTarget>,
+        op: F,
+    ) -> Result<Option<(u32, u32, u32, u32)>>
+    where
+        F: Fn(
+                &Mutex<KvCacheMemory>,
+                &StorageClient,
+                Option<&AtomicU64>,
+            ) -> Result<Option<(u32, u32, u32, u32)>>
+            + Sync,
+    {
+        let mut results = Vec::with_capacity(selected.len());
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|(cache, client, gauge)| {
+                    let op = &op;
+                    scope.spawn(move || op(&cache, &client, gauge.as_deref()))
+                })
+                .collect();
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant(
+                        "a dual-arena pool worker thread panicked".into(),
+                    ))
+                });
+                match ended {
+                    Ok(pool) => results.push(pool),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let first = results.iter().flatten().copied().next();
+        if let Some(expected) = first
+            && results.iter().flatten().any(|&got| got != expected)
+        {
+            return Err(Error::Invariant(format!(
+                "ranks disagree on dual-arena pool state: {results:?}"
+            )));
+        }
+        Ok(first)
+    }
+}
+
+type DualRankTarget = (
+    Arc<Mutex<KvCacheMemory>>,
+    Arc<StorageClient>,
+    Option<Arc<AtomicU64>>,
+);
+
+fn agree_dual_pool(
+    here: Option<(u32, u32, u32, u32)>,
+    peers: Vec<Option<(u32, u32, u32, u32)>>,
+) -> Result<Option<(u32, u32, u32, u32)>> {
+    let mut expected = here;
+    for peer in peers {
+        match (expected, peer) {
+            (None, Some(pool)) => expected = Some(pool),
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::Invariant(format!(
+                    "hosts disagree on dual-arena pool state: {a:?} vs {b:?}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(expected)
+}
+
+fn agree_dual_reclaim(
+    here: Option<DualReclaimInfo>,
+    peers: Vec<Option<DualReclaimInfo>>,
+) -> Result<Option<DualReclaimInfo>> {
+    let mut expected = here;
+    for peer in peers {
+        match (expected, peer) {
+            (None, Some(info)) => expected = Some(info),
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::Invariant(format!(
+                    "hosts disagree on dual-arena reclaim state: {a:?} vs {b:?}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(expected)
+}
+
+/// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
+/// lies: the runs of the segments the arena holds now, with its pages' layout
+/// (`KvCacheMemory::unit_layout`), under the placement the rank's open made
+/// (`KvCacheMemory::placement`). The server resolves a lent unit through the runs a rank placed,
+/// so they follow every release and creation of segments. A peer's rank, whose units the
+/// scheduler node states, or a rank whose arena is not retained at a Storage Server, places
+/// nothing here.
+///
+/// # Errors
+///
+/// The server's refusal or the connection's failure.
+fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
+    let entries: Vec<_> = {
+        let cache = lock(cache);
+        // A peer's rank's units are stated by the scheduler node ([`WeightBinding::place_peers`]).
+        cache
+            .placements()
+            .iter()
+            .filter(|(_, placement)| placement.remote.is_none())
+            .map(|&(subregion, ref placement)| {
+                (
+                    placement.clone(),
+                    unit_runs(cache.plane_runs_of(subregion)),
+                    cache.unit_layout_of(subregion),
+                )
+            })
+            .collect()
+    };
+    for (placement, runs, layout) in entries {
+        client
+            .place(
+                &placement.region,
+                &placement.memory,
+                placement.part,
+                &runs,
+                layout,
+            )
+            .map_err(|error| {
+                Error::Invariant(format!(
+                    "placing the units of region {} again: {error:#}",
+                    placement.region
+                ))
+            })?;
+    }
+    Ok(())
+}
