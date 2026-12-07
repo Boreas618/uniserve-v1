@@ -1638,18 +1638,24 @@ fn dual_pair_sessions(head: &Mutex<StorageClient>, rw_num: u8, ro_num: u8) -> Re
 
 /// Handles `Output::ExpandArena { target, donor, units }` on the operations thread (completely off
 /// the scheduler loop and worker step loop):
+/// - Always refreshes `RegionSessions` and live unmapped free-pool capacity (`Message::PoolFree`)
+///   so [`hlse_core::buffer_pool::DualExpandPolicy`] never observes phantom `free_units` when the
+///   buffer pool caps a shared region below `DualPool`'s mapped extent.
 /// - If the dual-arena free pool holds parked handles, batch-maps them into `target` in one
 ///   coalesced VMM call (`map_free_segments`, 0 `unmap`, 0 `fill_u8`, 0 stream wait), refreshes
-///   `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolCapacity` +
+///   `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolFree` +
 ///   `Message::Resize`.
-/// - Once the free pool is empty (and no other live session shares either side of the dual-arena
-///   pair), bounds `donor` via
-///   `Message::Bound` (`yields = false`, 150 ms deadline, zero request preemption), shifts whole
-///   freed tail segments across the frontier via non-blocking off-worker `migrate_dual_segments`
-///   (one coalesced `move_segments_range`, 0 `fill_u8`, 0 stream wait), refreshes `Place`, and
-///   updates both regions via `Message::Resize`. If another session shares the pair or pinned pages
-///   prevent freeing a whole segment, replies with `target`'s current units so the scheduler's
-///   verified [`hlse_core::buffer_pool::DualExpandPolicy`] marks the donor pinned cleanly.
+/// - Once the free pool is empty and another live session shares either side of the dual-arena
+///   pair, cancels the in-flight expansion locally via `Message::CancelExpand` (zero `BufferPool`
+///   round-trip and zero `Request::Lease`, so a peer epoch's concurrent `Promote` never loses its
+///   shared `kv_ro` ledger lease).
+/// - Otherwise, bounds `donor` via `Message::Bound` (`yields = false`, 150 ms deadline, zero
+///   request preemption), shifts whole freed tail segments across the frontier via non-blocking
+///   off-worker `migrate_dual_segments` (one coalesced `move_segments_range`, 0 `fill_u8`, 0
+///   stream wait), refreshes `Place`, and updates both regions via `Message::Resize`. If pinned
+///   pages or the 1-segment floor prevent freeing a whole segment, settles locally via
+///   `Message::CancelExpand { donor_pinned: true }` so [`hlse_core::buffer_pool::DualExpandPolicy`]
+///   marks the donor pinned cleanly without issuing a no-op `Request::Lease`.
 pub(crate) fn expand_arena(
     inbox: &Sender<Message>,
     head: &Mutex<StorageClient>,
@@ -1658,6 +1664,14 @@ pub(crate) fn expand_arena(
     donor: u8,
     units: u32,
 ) -> Result<()> {
+    let cancel_local = |free_units: u32, donor_pinned: bool| {
+        let _ = inbox.send(Message::CancelExpand {
+            target,
+            free_units,
+            donor_pinned,
+        });
+    };
+
     let pair = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
@@ -1666,19 +1680,21 @@ pub(crate) fn expand_arena(
             .find(|&(_, rw, ro, _)| (target == rw && donor == ro) || (target == ro && donor == rw))
     };
     let Some((_, rw_num, ro_num, groups)) = pair else {
+        cancel_local(0, false);
         return Ok(());
     };
     let Some((ro_units, rw_units, free_units, seg_units)) =
         binding.dual_pool_units(&groups, target)?
     else {
+        cancel_local(0, false);
         return Ok(());
     };
     if seg_units == 0 {
+        cancel_local(0, false);
         return Ok(());
     }
 
     let target_is_ro = target == ro_num;
-    let cur_target = if target_is_ro { ro_units } else { rw_units };
     let cur_donor = if target_is_ro { rw_units } else { ro_units };
     let free_segs = free_units / seg_units;
     let want_segs = units.div_ceil(seg_units).max(1);
@@ -1693,28 +1709,38 @@ pub(crate) fn expand_arena(
             .map_err(|_| anyhow!("scheduler dropped Resize reply during dual-arena expand"))
     };
 
-    let (rw_sessions, ro_sessions) = dual_pair_sessions(head, rw_num, ro_num)?;
+    let (rw_sessions, ro_sessions) = match dual_pair_sessions(head, rw_num, ro_num) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            cancel_local(free_units, false);
+            return Err(error);
+        }
+    };
     let _ = inbox.send(Message::RegionSessions(rw_num, rw_sessions));
     let _ = inbox.send(Message::RegionSessions(ro_num, ro_sessions));
+    let _ = inbox.send(Message::PoolFree(rw_num, free_units));
 
     if free_segs > 0 {
         let map_segs = want_segs.min(free_segs);
         let mapped = match binding.map_free_segments(&groups, target, map_segs) {
             Ok(mapped) => mapped,
             Err(error) => {
-                let _ = send_resize(target, cur_target);
+                cancel_local(free_units, false);
                 return Err(error.into());
             }
         };
         let Some((new_ro, new_rw, new_free, _)) = mapped else {
-            let _ = send_resize(target, cur_target);
+            cancel_local(free_units, false);
             return Ok(());
         };
         binding.place_peers(&mut lock(head), Some(&groups))?;
         let new_target = if target_is_ro { new_ro } else { new_rw };
-        let total_units = new_ro.saturating_add(new_rw).saturating_add(new_free);
-        let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+        // Sync actual remaining free-pool units before `Resize` (so `in_flight` clearing on a
+        // peer-capped `reached < new_target` never leaves phantom `free_units`) and again after
+        // `Resize` (so any grown extent plus remaining `new_free` stays exact).
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
         let reached = send_resize(target, new_target)?;
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
         tracing::info!(
             target,
             donor,
@@ -1731,7 +1757,10 @@ pub(crate) fn expand_arena(
     }
 
     if rw_sessions > 1 || ro_sessions > 1 {
-        let _ = send_resize(target, cur_target)?;
+        // Settle locally without issuing `Message::Resize` (`Request::Lease`), preventing any
+        // shared-ledger lease theft from a peer epoch's concurrent `Promote`, while zeroing any
+        // phantom `free_units` so `DualExpandPolicy` immediately enforces `SharedSession`.
+        cancel_local(0, false);
         tracing::info!(
             target,
             donor,
@@ -1753,11 +1782,10 @@ pub(crate) fn expand_arena(
     const MIN_DONOR_SEGS: u32 = 1;
     let cur_donor_segs = cur_donor / seg_units;
     if cur_donor_segs <= MIN_DONOR_SEGS {
-        let _ = send_resize(target, cur_target)?;
+        cancel_local(0, true);
         tracing::debug!(
             target,
             donor,
-            cur_target,
             cur_donor,
             "dual-arena donor is at minimum 1-segment floor; kept current bounds"
         );
@@ -1794,7 +1822,7 @@ pub(crate) fn expand_arena(
                 if new_donor_units != cur_donor {
                     let _ = send_resize(donor, cur_donor);
                 }
-                let _ = send_resize(target, cur_target);
+                cancel_local(0, false);
                 return Err(error.into());
             }
         };
@@ -1802,18 +1830,18 @@ pub(crate) fn expand_arena(
             if new_donor_units != cur_donor {
                 let _ = send_resize(donor, cur_donor);
             }
-            let _ = send_resize(target, cur_target);
+            cancel_local(0, false);
             return Ok(());
         };
         binding.place_peers(&mut lock(head), Some(&groups))?;
         let new_donor_exact = if target_is_ro { new_rw } else { new_ro };
         let new_target_exact = if target_is_ro { new_ro } else { new_rw };
-        let total_units = new_ro.saturating_add(new_rw).saturating_add(new_free);
-        let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
         if new_donor_units != new_donor_exact {
             let _ = send_resize(donor, new_donor_exact)?;
         }
         let reached = send_resize(target, new_target_exact)?;
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
         tracing::info!(
             target,
             donor,
@@ -1829,11 +1857,10 @@ pub(crate) fn expand_arena(
         if new_donor_units != cur_donor {
             let _ = send_resize(donor, cur_donor)?;
         }
-        let _ = send_resize(target, cur_target)?;
+        cancel_local(0, true);
         tracing::debug!(
             target,
             donor,
-            cur_target,
             cur_donor,
             new_donor_units,
             "dual-arena frontier shift yielded 0 whole segments; kept current bounds"

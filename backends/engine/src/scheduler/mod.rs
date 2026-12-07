@@ -169,6 +169,18 @@ pub enum Message {
     /// region is numbered `u8`, so admission, room accounting, and metrics see full physical
     /// capacity even while segments remain unmapped in the shared free pool.
     PoolCapacity(u8, u32),
+    /// Updates the unmapped free-pool units backing the dual-arena pool whose region is numbered
+    /// `u8`, computing `pool_units = rw_mapped + ro_mapped + free_units` from the buffer pool's
+    /// authoritative reached extents so peer-capped regions never create phantom `free_units`.
+    PoolFree(u8, u32),
+    /// Cancels an in-flight dual-arena expansion for `target` locally on the scheduler (zero
+    /// `BufferPool` round-trip and zero `Request::Lease`), syncing live unmapped `free_units` and
+    /// optionally marking the donor pinned (`NoPinnedDonorSpin`).
+    CancelExpand {
+        target: u8,
+        free_units: u32,
+        donor_pinned: bool,
+    },
     /// Reports the open session count naming device region `u8` (`sessions > 1` blocks
     /// cross-frontier dual-arena segment migration via [`DualExpandPolicy`]).
     RegionSessions(u8, u32),
@@ -293,6 +305,10 @@ pub(super) struct PendingImport {
     pub(super) needs: HashMap<u32, u64>,
 }
 
+/// Maximum number of `Request::Lease` + `Request::Resize` retries when the buffer pool refuses a
+/// `Resize` with `Cause::Class` (transient lease contention on a shared region during promotion).
+const MAX_RESIZE_LEASE_RETRIES: u8 = 4;
+
 /// What the `Resized` of a `Resize` the scheduler submitted is owed to.
 enum Owed {
     /// A `Message::Resize`'s reply: the units the arena reached; with the bytes the resize asked
@@ -305,6 +321,14 @@ enum Owed {
     /// A bound's shrink toward it ([`Scheduler::approach_bounds`]); `evicts` when cached blocks
     /// lay past the bound as it was asked, which the shrink evicts.
     Bound { evicts: bool },
+}
+
+/// An unanswered `Request::Resize` submitted to the buffer pool, tracked in submission FIFO order.
+struct PendingResize {
+    arena: u32,
+    bytes: u64,
+    retries: u8,
+    owed: Owed,
 }
 
 /// A `List` the scheduler submitted; the pool answers them in the order submitted.
@@ -647,9 +671,9 @@ pub struct Scheduler {
     /// physical pool capacity, single-session gating, drain suppression, event-driven pinned-donor
     /// backoff, and cross-frontier hysteresis with zero shadow maps or wall-clock timers.
     expand: DualExpandPolicy,
-    /// Each `Resize` the pool has not answered, in the order submitted, by arena, asked bytes, and
-    /// what its `Resized` is owed to: the pool answers an arena's resizes in that order.
-    resizing: Vec<(u32, u64, Owed)>,
+    /// Each `Resize` the pool has not answered, in the order submitted: the pool answers an
+    /// arena's resizes in that order.
+    resizing: Vec<PendingResize>,
     /// The bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
     bounds: Vec<Bound>,
 
@@ -1368,6 +1392,33 @@ impl Scheduler {
                     rw_arena: u32::from(region),
                     pool_units: units,
                 });
+            }
+            Message::PoolFree(region, free_units) => {
+                self.sync_free_pool(region, free_units);
+            }
+            Message::CancelExpand {
+                target,
+                free_units,
+                donor_pinned,
+            } => {
+                let arena = u32::from(target);
+                self.sync_free_pool(target, free_units);
+                let was_expanding = self.expand.is_expanding(arena);
+                if donor_pinned {
+                    let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                    let mapped =
+                        u32::try_from(self.allocator.bytes(arena) / part).unwrap_or(u32::MAX);
+                    self.expand_take(ExpandInput::Resized {
+                        arena,
+                        units: mapped,
+                        given_units: mapped,
+                    });
+                } else {
+                    self.expand_take(ExpandInput::CancelInFlight { arena });
+                }
+                if was_expanding && !self.expand.is_expanding(arena) {
+                    self.wake_short_imports();
+                }
             }
             Message::RegionSessions(region, sessions) => {
                 self.expand_take(ExpandInput::SetSessions {
@@ -2124,6 +2175,26 @@ impl Scheduler {
         while self.expand.next().is_some() {}
     }
 
+    /// Sets [`DualExpandPolicy`]'s physical pool capacity to `rw_mapped + ro_mapped + free_units`
+    /// using the scheduler's authoritative `BufferPool`-reached arena extents, eliminating phantom
+    /// `free_units` whenever `DualPool` holds mapped segments past a peer-capped region extent.
+    fn sync_free_pool(&mut self, region: u8, free_units: u32) {
+        let Some((rw, ro)) = self.dual_pair(u32::from(region)) else {
+            return;
+        };
+        let rw_part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let ro_part = self.part_bytes.get(&ro).copied().unwrap_or(0).max(1);
+        let rw_mapped = u32::try_from(self.allocator.bytes(rw) / rw_part).unwrap_or(u32::MAX);
+        let ro_mapped = u32::try_from(self.allocator.bytes(ro) / ro_part).unwrap_or(u32::MAX);
+        let pool_units = rw_mapped
+            .saturating_add(ro_mapped)
+            .saturating_add(free_units);
+        self.expand_take(ExpandInput::SetPoolCapacity {
+            rw_arena: rw,
+            pool_units,
+        });
+    }
+
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
     /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
     pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
@@ -2461,7 +2532,12 @@ impl Scheduler {
     /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
     fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
         self.pair.submit(runtime::Request::Resize { arena, bytes });
-        self.resizing.push((arena, bytes, owed));
+        self.resizing.push(PendingResize {
+            arena,
+            bytes,
+            retries: 0,
+            owed,
+        });
         self.expand_take(ExpandInput::SetResizing {
             arena,
             resizing: true,
@@ -2470,7 +2546,104 @@ impl Scheduler {
 
     /// Whether a `Resize` of `arena` is still unanswered.
     fn resizing(&self, arena: u32) -> bool {
-        self.resizing.iter().any(|(known, ..)| *known == arena)
+        self.resizing.iter().any(|entry| entry.arena == arena)
+    }
+
+    /// Handles `Completion::Refused { cause }` for an in-flight `Request::Resize { arena, bytes }`.
+    ///
+    /// On transient `Cause::Class` (e.g., another epoch briefly took the shared region's ledger
+    /// lease between our `Request::Lease` and `Request::Resize`), re-acquires the lease and
+    /// retries up to [`MAX_RESIZE_LEASE_RETRIES`] times. Otherwise (non-`Class` refusal, invalid
+    /// arena, cancelled drain/bound, or retries exhausted), pops the pending resize, clears
+    /// `DualExpandPolicy` resizing/in-flight state, and settles the waiter with the arena's
+    /// current units so callers such as `OpenAdmissionJob` never hang on `replied.recv()`.
+    pub(super) fn resize_refused(&mut self, arena: u32, bytes: u64, cause: runtime::Cause) {
+        let Some(position) = self.resizing.iter().position(|entry| entry.arena == arena) else {
+            tracing::warn!(
+                arena,
+                bytes,
+                ?cause,
+                "the buffer pool refused an untracked Resize request"
+            );
+            return;
+        };
+        let mut pending = self.resizing.remove(position);
+        let retry_relevant = match &pending.owed {
+            Owed::Reply(..) => true,
+            Owed::Drain { .. } => self.draining.as_ref().is_some_and(|drain| drain.shrink),
+            Owed::Bound { .. } => self.bounds.iter().any(|bound| bound.arena == arena),
+        };
+        if cause == runtime::Cause::Class
+            && retry_relevant
+            && self.context_arenas().contains(&arena)
+            && pending.retries < MAX_RESIZE_LEASE_RETRIES
+        {
+            pending.retries += 1;
+            tracing::warn!(
+                arena,
+                bytes,
+                retries = pending.retries,
+                ?cause,
+                "the buffer pool refused a Resize after a lost lease; re-acquiring lease and \
+                 retrying"
+            );
+            self.pair.submit(runtime::Request::Lease { arena });
+            self.pair.submit(runtime::Request::Resize {
+                arena,
+                bytes: pending.bytes,
+            });
+            self.resizing.push(pending);
+            self.expand_take(ExpandInput::SetResizing {
+                arena,
+                resizing: true,
+            });
+            return;
+        }
+
+        tracing::warn!(
+            arena,
+            bytes,
+            retries = pending.retries,
+            ?cause,
+            "the buffer pool refused a Resize request; settling waiter with current arena units"
+        );
+        let cur_bytes = self.allocator.bytes(arena);
+        let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+        let cur_units = u32::try_from(cur_bytes / part).unwrap_or(u32::MAX);
+        let still_resizing = self.resizing(arena);
+        let was_expanding = self.expand.is_expanding(arena);
+        self.expand_take(ExpandInput::SetResizing {
+            arena,
+            resizing: still_resizing,
+        });
+        self.expand_take(ExpandInput::CancelInFlight { arena });
+        if was_expanding && !self.expand.is_expanding(arena) {
+            self.wake_short_imports();
+        }
+        match pending.owed {
+            Owed::Reply(reply, _) => {
+                let _ = reply.send(cur_units);
+            }
+            Owed::Drain { .. } => {
+                if let Some(drain) = self.draining.as_mut().filter(|drain| drain.shrink) {
+                    if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
+                        drain.giving.remove(pos);
+                    } else if let Some(pending_shrink) = drain.shrinking.as_mut()
+                        && pending_shrink.contains(&arena)
+                    {
+                        if !drain.retry_shrink.contains(&arena) {
+                            drain.retry_shrink.push(arena);
+                        }
+                        drain.retry_shrink_at = Some(Instant::now() + DRAIN_TICK);
+                    }
+                    self.give_back();
+                    self.respond_to_drain();
+                }
+            }
+            Owed::Bound { .. } => {
+                self.bound_resized(arena, cur_bytes);
+            }
+        }
     }
 
     /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`: a
@@ -2485,8 +2658,8 @@ impl Scheduler {
         let owed = self
             .resizing
             .iter()
-            .position(|(known, ..)| *known == arena)
-            .map(|position| self.resizing.remove(position).2);
+            .position(|entry| entry.arena == arena)
+            .map(|position| self.resizing.remove(position).owed);
         let still_resizing = self.resizing(arena);
         let was_expanding = self.expand.is_expanding(arena);
         self.expand_take(ExpandInput::SetResizing {
@@ -3341,5 +3514,413 @@ mod drain_tests {
         push_completion(&mut pool, resize_id, Completion::Resized { bytes: 0 });
         sched.step();
         assert_eq!(reply_rx.try_recv(), Ok(()));
+    }
+
+    /// Builds a minimal CPU [`Scheduler`] with a dual-arena KV pair (`arena 0 = kv_rw`,
+    /// `arena 1 = kv_ro`) and returns `(scheduler, pool_end, outputs)`.
+    fn make_dual_scheduler(
+        rw_units: u32,
+        ro_units: u32,
+    ) -> (Scheduler, QueuePair, Receiver<Output>) {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: rw_units,
+                    limit: 8192,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: ro_units,
+                    limit: 8192,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots 1".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots 1".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, rw_units), (1, ro_units), (2, 4)],
+            segments: vec![
+                Segments::default(),
+                Segments::default(),
+                Segments::default(),
+            ],
+            limits: vec![8192, 8192, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![Shape {
+            function: Cow::Borrowed("prefill"),
+            mode: StepMode::default(),
+            rows: 16,
+            tokens: 64,
+            extent: BatchExtent::None,
+        }]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            2,
+            BTreeMap::new(),
+        )
+        .remove(0);
+
+        let (out_tx, out_rx) = crossbeam_channel::unbounded();
+        let scheduler = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits::default(),
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(RecordingExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("dual-arena scheduler builds on CPU");
+        (scheduler, pool, out_rx)
+    }
+
+    /// Regression for `#716`: when `DualExpandPolicy` holds phantom `free_units` (e.g., from a
+    /// peer-capped `kv_ro` extent) while `ro_sessions == 2`, `expand_arena`'s deferral path must
+    /// settle via `PoolFree` + `CancelExpand` so:
+    ///   1. Zero `Request::Lease` or `Request::Resize` is submitted to the buffer pool;
+    ///   2. Phantom `free_units` is zeroed to match the buffer pool's reached extents;
+    ///   3. `in_flight` clears and subsequent expansion requests are refused by `SharedSession`
+    ///      instead of spinning `Output::ExpandArena`.
+    #[test]
+    fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without_lease() {
+        let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        // Seed phantom `pool_units = 7194` (359 units above `rw_mapped + ro_mapped = 6835`) while
+        // `ro_sessions == 2`, reproducing the `#716` `from_free == true` bypass of `SharedSession`.
+        sched.apply(Message::RegionSessions(0, 1));
+        sched.apply(Message::RegionSessions(1, 2));
+        sched.apply(Message::PoolCapacity(0, 7194));
+        assert_eq!(sched.expand.free_units(0), 359);
+        assert!(
+            sched.request_arena_expansion(1, PAGE, false, 0),
+            "phantom free_units triggers one ExpandArena before operations thread observes free=0"
+        );
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                ..
+            })
+        ));
+        assert!(sched.expand.is_expanding(1));
+
+        // Operations thread discovers `free_segs == 0 && ro_sessions == 2` and settles locally.
+        sched.apply(Message::RegionSessions(0, 1));
+        sched.apply(Message::RegionSessions(1, 2));
+        sched.apply(Message::PoolFree(0, 0));
+        sched.apply(Message::CancelExpand {
+            target: 1,
+            free_units: 0,
+            donor_pinned: false,
+        });
+        sched.step();
+
+        let emitted_reqs = drain_requests(&mut pool);
+        assert!(
+            emitted_reqs
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::Resize { .. })),
+            "deferred expand settlement must never submit Request::Lease or Request::Resize: \
+             {emitted_reqs:?}"
+        );
+        assert_eq!(
+            sched.expand.pool_units(0),
+            Some(665 + 6170),
+            "phantom free_units must be collapsed to authoritative mapped_sum + 0"
+        );
+        assert_eq!(sched.expand.free_units(0), 0);
+        assert!(!sched.expand.is_expanding(1));
+        assert!(
+            !sched.request_arena_expansion(1, PAGE, false, 0),
+            "once phantom free_units == 0 and ro_sessions == 2, DualExpandPolicy must refuse via \
+             SharedSession without spinning ExpandArena"
+        );
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    /// Regression for `NoPinnedDonorSpin` on local `CancelExpand { donor_pinned: true }`: marks
+    /// the donor pinned without issuing a no-op `Request::Lease`/`Request::Resize`, then unlocks
+    /// cleanly once `DonorFreed` arrives.
+    #[test]
+    fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
+        let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        assert_eq!(sched.expand.free_units(0), 0);
+        assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            })
+        ));
+
+        sched.apply(Message::CancelExpand {
+            target: 0,
+            free_units: 0,
+            donor_pinned: true,
+        });
+        sched.step();
+
+        let emitted_reqs = drain_requests(&mut pool);
+        assert!(
+            emitted_reqs
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::Resize { .. })),
+            "pinned-donor local settlement must not submit Request::Lease or Request::Resize: \
+             {emitted_reqs:?}"
+        );
+        assert!(!sched.expand.is_expanding(0));
+        assert!(
+            !sched.request_arena_expansion(0, PAGE, false, 0),
+            "donor_pinned must suppress immediate re-expansion"
+        );
+
+        sched.expand_donor_freed(1);
+        assert!(
+            sched.request_arena_expansion(0, PAGE, false, 0),
+            "DonorFreed on donor arena must unlock subsequent expansion"
+        );
+    }
+
+    /// Regression for `#716`: when `Request::Resize` (e.g., during `Promote` -> `ask_resizes`)
+    /// is refused with `Completion::Refused { cause: Cause::Class }` due to transient lease
+    /// contention on a shared region, the scheduler must re-acquire the lease (`Request::Lease` +
+    /// `Request::Resize`) and deliver `Owed::Reply` once the retry succeeds.
+    #[test]
+    fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
+        let (mut sched, mut pool, _, _) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(0, 3, reply_tx));
+        sched.step();
+
+        let first_batch = drain_requests(&mut pool);
+        let lease_id = first_batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+            .expect("initial Message::Resize submits Request::Lease");
+        let resize_id = first_batch
+            .iter()
+            .find_map(|(id, req)| {
+                matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE)
+                    .then_some(*id)
+            })
+            .expect("initial Message::Resize submits Request::Resize");
+
+        // Simulate a peer epoch stealing the shared arena's lease between `Lease` and `Resize`.
+        push_completion(&mut pool, lease_id, Completion::Done);
+        push_completion(
+            &mut pool,
+            resize_id,
+            Completion::Refused {
+                cause: runtime::Cause::Class,
+            },
+        );
+        sched.step();
+
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "first Cause::Class refusal retries rather than settling prematurely"
+        );
+        assert!(
+            sched.resizing(0),
+            "pending resize stays tracked while retry is in flight"
+        );
+
+        let retry_batch = drain_requests(&mut pool);
+        let retry_lease = retry_batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+            .expect("Cause::Class refusal must re-submit Request::Lease");
+        let retry_resize = retry_batch
+            .iter()
+            .find_map(|(id, req)| {
+                matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE)
+                    .then_some(*id)
+            })
+            .expect("Cause::Class refusal must re-submit Request::Resize");
+
+        push_completion(&mut pool, retry_lease, Completion::Done);
+        push_completion(
+            &mut pool,
+            retry_resize,
+            Completion::Resized { bytes: 3 * PAGE },
+        );
+        sched.step();
+
+        assert_eq!(
+            reply_rx.try_recv(),
+            Ok(3),
+            "retried Resize must deliver the reached units to Owed::Reply"
+        );
+        assert!(!sched.resizing(0));
+        assert_eq!(sched.allocator.bytes(0), 3 * PAGE);
+    }
+
+    /// Regression for `#716`: if `Request::Resize` is refused past `MAX_RESIZE_LEASE_RETRIES` or
+    /// with a non-`Class` cause (such as `Cause::Size`), the scheduler must pop `self.resizing`
+    /// and reply with current arena units so `OpenAdmissionJob` can never hang on `replied.recv()`.
+    #[test]
+    fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_non_class() {
+        let (mut sched, mut pool, _, _) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        // (a) Exhaust all `MAX_RESIZE_LEASE_RETRIES` retries on persistent `Cause::Class`.
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(0, 3, reply_tx));
+        sched.step();
+        for attempt in 0..=MAX_RESIZE_LEASE_RETRIES {
+            let batch = drain_requests(&mut pool);
+            let lease_id = batch
+                .iter()
+                .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+                .expect("attempt submits Request::Lease");
+            let resize_id = batch
+                .iter()
+                .find_map(|(id, req)| {
+                    matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE)
+                        .then_some(*id)
+                })
+                .expect("attempt submits Request::Resize");
+            push_completion(&mut pool, lease_id, Completion::Done);
+            push_completion(
+                &mut pool,
+                resize_id,
+                Completion::Refused {
+                    cause: runtime::Cause::Class,
+                },
+            );
+            sched.step();
+            if attempt < MAX_RESIZE_LEASE_RETRIES {
+                assert!(reply_rx.try_recv().is_err());
+                assert!(sched.resizing(0));
+            }
+        }
+        assert!(
+            drain_requests(&mut pool).is_empty(),
+            "no further retry submitted once MAX_RESIZE_LEASE_RETRIES is exhausted"
+        );
+        assert!(!sched.resizing(0));
+        assert_eq!(
+            reply_rx.try_recv(),
+            Ok(2),
+            "exhausted retries must settle Owed::Reply with current arena units"
+        );
+
+        // (b) Non-`Class` refusal (`Cause::Size`) settles immediately without retrying.
+        let (reply_tx2, reply_rx2) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(0, 3, reply_tx2));
+        sched.step();
+        let batch = drain_requests(&mut pool);
+        let lease_id = batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+            .expect("Resize submits Request::Lease");
+        let resize_id = batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Resize { arena: 0, .. }).then_some(*id))
+            .expect("Resize submits Request::Resize");
+        push_completion(&mut pool, lease_id, Completion::Done);
+        push_completion(
+            &mut pool,
+            resize_id,
+            Completion::Refused {
+                cause: runtime::Cause::Size,
+            },
+        );
+        sched.step();
+        assert!(
+            drain_requests(&mut pool).is_empty(),
+            "non-Class refusal must not retry Lease+Resize"
+        );
+        assert!(!sched.resizing(0));
+        assert_eq!(
+            reply_rx2.try_recv(),
+            Ok(2),
+            "non-Class refusal must settle Owed::Reply immediately"
+        );
     }
 }

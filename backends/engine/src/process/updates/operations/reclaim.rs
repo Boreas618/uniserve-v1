@@ -419,15 +419,16 @@ pub(crate) fn bounded_mapped_segments(
     }
 }
 
-/// Refreshes the scheduler's dual-arena physical pool capacity (`ro + rw + free`) after parking or
-/// detaching segments so `DualExpandPolicy` always sees exact live capacity.
+/// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
+/// segments so `DualExpandPolicy` always sees exact live free capacity relative to the buffer
+/// pool's reached extents (never phantom `free_units` from a peer-capped region).
 fn sync_dual_pool_capacity(
     binding: &WeightBinding,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     peer_region: u8,
 ) -> Result<()> {
-    if let Some((ro_units, rw_units, free_units, _)) =
+    if let Some((_, _, free_units, _)) =
         binding.dual_pool_units(&candidate.groups, candidate.number)?
     {
         let rw_region = if candidate.unsegmented {
@@ -435,8 +436,7 @@ fn sync_dual_pool_capacity(
         } else {
             peer_region
         };
-        let total_units = ro_units.saturating_add(rw_units).saturating_add(free_units);
-        let _ = inbox.send(Message::PoolCapacity(rw_region, total_units));
+        let _ = inbox.send(Message::PoolFree(rw_region, free_units));
     }
     Ok(())
 }
