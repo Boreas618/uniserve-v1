@@ -884,7 +884,7 @@ def launch_compact(
     for cache, slots in contexts:
         as_words = cache.view(words)
         for layer_slots in slots:
-            slots_t = u32(layer_slots)
+            slots_t = torch.tensor(layer_slots, dtype=torch.int64).cuda()
             held.extend((as_words[:, half], slots_t) for half in (0, 1))
     assert len(held) <= VIEWS
     widest = max(view.shape[2] for view, _ in held)

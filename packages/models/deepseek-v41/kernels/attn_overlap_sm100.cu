@@ -99,6 +99,12 @@ __device__ __forceinline__ int32_t ovl_ld_i32(const void* p) {
   return v;
 }
 
+__device__ __forceinline__ int64_t ovl_ld_i64(const void* p) {
+  int64_t v;
+  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(p));
+  return v;
+}
+
 __device__ __forceinline__ uint32_t ovl_ld_u32(const void* p) {
   uint32_t v;
   asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -439,7 +445,7 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
     const __nv_bfloat16* __restrict__ pool_kv_plane_ptr,
     const __nv_bfloat16* __restrict__ pool_sc_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     int64_t requests,
@@ -498,7 +504,7 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
 
-  const int32_t slot = ovl_ld_i32(slots_ptr + tok_i32);
+  const int64_t slot = ovl_ld_i64(slots_ptr + tok_i32);
   const bool writes = (slot >= 0);
   const int32_t position = max(ovl_ld_i32(positions_ptr + tok_i32), 0);
   const bool active = writes && (((position + 1) % RATIO) == 0);
@@ -521,8 +527,7 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
       // The group's entry is written at its last position's cache slot (`page · page_size +
       // offset`), the base's slot of that position where its block is writable; only the group's
       // earlier member is read through the table.
-      s_own_idx = static_cast<int64_t>(slot / pg_sz) * page_stride +
-                  static_cast<int64_t>(slot % pg_sz) * width;
+      s_own_idx = (slot / page_size) * page_stride + (slot % page_size) * width;
       if constexpr (RATIO == 2) {
         const int32_t pos0 = position - 1;
         const int32_t pg0_idx = (pg_sz == 64) ? (pos0 >> 6) : (pos0 / pg_sz);
@@ -1215,7 +1220,7 @@ template <int kRatio, int kTopK>
 __global__ void __launch_bounds__(512, 2) select_topk_full_blkmax_aux_sm100(
     const uint32_t* __restrict__ scores,
     const uint32_t* __restrict__ blk_max,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out,
     int64_t q_offset,
@@ -1247,7 +1252,7 @@ __global__ void __launch_bounds__(512, 2) select_topk_full_blkmax_aux_sm100(
 
   int32_t pos = ovl_ld_i32(positions + token);
   if (pos < 0) pos = 0;
-  const bool writes = ovl_ld_i32(slots + token) >= 0;
+  const bool writes = ovl_ld_i64(slots + token) >= 0;
   const int32_t visible = writes ? min((pos + 1) / kRatio, static_cast<int32_t>(capacity)) : 0;
   int32_t* __restrict__ out_row = out + (out_offset + local_q) * kTopK;
   if (visible <= kTopK) {
@@ -1603,7 +1608,7 @@ template <int kRatio, int kTopK, int kCblock, int kTopkBlocks>
 __global__ void __launch_bounds__(512, 2) select_topk_candidates_reg512_aux_sm100(
     const uint32_t* __restrict__ scores,
     const int32_t* __restrict__ candidates,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out,
     int64_t q_offset,
@@ -1631,7 +1636,7 @@ __global__ void __launch_bounds__(512, 2) select_topk_candidates_reg512_aux_sm10
 
   const int32_t pos = max(ovl_ld_i32(positions + token), 0);
   const int32_t visible =
-      (ovl_ld_i32(slots + token) >= 0) ? min((pos + 1) / kRatio, static_cast<int32_t>(capacity)) : 0;
+      (ovl_ld_i64(slots + token) >= 0) ? min((pos + 1) / kRatio, static_cast<int32_t>(capacity)) : 0;
   int32_t* __restrict__ out_row = out + local_q * kTopK;
 
   if (visible <= kTopK) {
@@ -1714,7 +1719,7 @@ __global__ void __launch_bounds__(512, 2) select_topk_candidates_reg512_aux_sm10
 template <int kRatio, int kCblock, int kTopkBlocks>
 __global__ void __launch_bounds__(512, 2) select_candidate_blocks_blkmax_aux_sm100(
     const uint32_t* __restrict__ blk_max,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out,
     int64_t q_offset,
@@ -1742,7 +1747,7 @@ __global__ void __launch_bounds__(512, 2) select_candidate_blocks_blkmax_aux_sm1
 
   int32_t pos = ovl_ld_i32(positions + token);
   if (pos < 0) pos = 0;
-  const bool writes = ovl_ld_i32(slots + token) >= 0;
+  const bool writes = ovl_ld_i64(slots + token) >= 0;
   const int32_t visible = writes ? min((pos + 1) / kRatio, static_cast<int32_t>(capacity)) : 0;
   const int32_t num_blks = (visible + kCblock - 1) / kCblock;
   if (num_blks <= kTopkBlocks) {
@@ -2038,7 +2043,7 @@ __device__ __forceinline__ void ft_for_columns(const uint32_t* __restrict__ row,
 
 __global__ void __launch_bounds__(kFtThreads, 1) select_topk_full_cluster_sm100(
     const uint32_t* __restrict__ scores,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out,
     int64_t q_offset,
@@ -2072,7 +2077,7 @@ __global__ void __launch_bounds__(kFtThreads, 1) select_topk_full_cluster_sm100(
 
   int32_t pos = ovl_ld_i32(positions + token);
   if (pos < 0) pos = 0;
-  const bool writes = ovl_ld_i32(slots + token) >= 0;
+  const bool writes = ovl_ld_i64(slots + token) >= 0;
   const int32_t visible = writes ? min((pos + 1) / ratio, static_cast<int32_t>(capacity)) : 0;
   int32_t* __restrict__ row_out = out + (out_offset + local_q) * k;
   if (visible <= static_cast<int32_t>(k)) {
@@ -2197,7 +2202,7 @@ cudaError_t raise_select_cluster_attributes() {
 
 /// Launches `select_topk_full_cluster_sm100`: grid (16, rows) of 16-CTA clusters with
 /// programmatic dependent launch.
-cudaError_t launch_select_topk_full_cluster(cudaStream_t stream, const uint32_t* scores, const int32_t* slots,
+cudaError_t launch_select_topk_full_cluster(cudaStream_t stream, const uint32_t* scores, const int64_t* slots,
                                             const int32_t* positions, int32_t* out, int64_t rows,
                                             int64_t q_offset, int64_t out_offset, int64_t capacity,
                                             int32_t ratio) {
@@ -2299,7 +2304,7 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
           static_cast<const __nv_bfloat16*>(call->p5),
           static_cast<const __nv_bfloat16*>(call->p6),
           static_cast<const int32_t*>(call->p7),
-          static_cast<const int32_t*>(call->p8),
+          static_cast<const int64_t*>(call->p8),
           static_cast<const int32_t*>(call->p9),
           static_cast<const int32_t*>(call->p10),
           requests, tokens, width, pitch, page_size, page_stride, entry_off, key_off,
@@ -2328,7 +2333,7 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
       // one-CTA block-maximum select.
       if (q_count <= static_cast<int64_t>(kFtMaxRows)) {
         status = launch_select_topk_full_cluster(
-            target_stream, static_cast<const uint32_t*>(call->p0), static_cast<const int32_t*>(call->p2),
+            target_stream, static_cast<const uint32_t*>(call->p0), static_cast<const int64_t*>(call->p2),
             static_cast<const int32_t*>(call->p3), static_cast<int32_t*>(call->out0), q_count, q_offset,
             out_offset, capacity, static_cast<int32_t>(ratio));
         if (status != cudaSuccess) {
@@ -2342,7 +2347,7 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
           kernel, dim3(static_cast<unsigned>(q_count), 1, 1), 512, 0, target_stream,
           static_cast<const uint32_t*>(call->p0),
           static_cast<const uint32_t*>(call->p1),
-          static_cast<const int32_t*>(call->p2),
+          static_cast<const int64_t*>(call->p2),
           static_cast<const int32_t*>(call->p3),
           static_cast<int32_t*>(call->out0),
           q_offset, out_offset, capacity, max_blocks);
@@ -2372,7 +2377,7 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
           kernel, dim3(static_cast<unsigned>(q_count), 1, 1), 512, 0, target_stream,
           static_cast<const uint32_t*>(call->p0),
           static_cast<const int32_t*>(call->p1),
-          static_cast<const int32_t*>(call->p2),
+          static_cast<const int64_t*>(call->p2),
           static_cast<const int32_t*>(call->p3),
           static_cast<int32_t*>(call->out0),
           q_offset, capacity);
@@ -2402,7 +2407,7 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
       status = hlse_overlap::launch_pdl(
           kernel, dim3(static_cast<unsigned>(q_count), 1, 1), 512, 0, target_stream,
           static_cast<const uint32_t*>(call->p0),
-          static_cast<const int32_t*>(call->p1),
+          static_cast<const int64_t*>(call->p1),
           static_cast<const int32_t*>(call->p2),
           static_cast<int32_t*>(call->out0),
           q_offset, out_offset, capacity, max_blocks);

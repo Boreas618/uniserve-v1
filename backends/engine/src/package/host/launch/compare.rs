@@ -136,9 +136,9 @@ impl TensorHost {
     }
 
     /// The rows of an index-key plane of `total_rows` rows the step's tokens write: each token's
-    /// cache slot of `slots` (`[tokens]` u32, read to the host on `stream`) over the plane's
-    /// `ratio` positions a row, each row once, a slot that names none or no row of the plane
-    /// left out.
+    /// cache slot of `slots` (`[tokens]` i64, read to the host on `stream`) over the plane's
+    /// `ratio` positions a row, each row once, a slot that names none (`< 0`) or no row of the
+    /// plane left out.
     fn active_plane_slots(
         slots: &Tensor,
         ratio: usize,
@@ -149,22 +149,22 @@ impl TensorHost {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let raw: Vec<u32> = if !matches!(slots.device(), Device::Cpu) {
-            let mut host = vec![0_u32; count];
-            let from = tensor_span(slots, 0, (count * std::mem::size_of::<u32>()) as u64)?;
+        let raw: Vec<i64> = if !matches!(slots.device(), Device::Cpu) {
+            let mut host = vec![0_i64; count];
+            let from = tensor_span(slots, 0, (count * std::mem::size_of::<i64>()) as u64)?;
             platform::copy_to_host(bytemuck::cast_slice_mut(&mut host), &from, stream)
                 .map_err(|error| error.to_string())?;
             host
         } else {
             slots
-                .to_vec1::<u32>()
+                .to_vec1::<i64>()
                 .map_err(|error| format!("reading index_keys slots: {error}"))?
         };
 
         let step = ratio.max(1);
         let mut unique: Vec<usize> = raw
             .into_iter()
-            .filter(|&slot| slot != ops::NO_SLOT && (slot as i32) >= 0)
+            .filter(|&slot| slot >= 0)
             .map(|slot| (slot as usize) / step)
             .filter(|&row| row < total_rows)
             .collect();

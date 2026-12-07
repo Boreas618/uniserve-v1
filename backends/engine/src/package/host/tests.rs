@@ -579,7 +579,7 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     // The step's rows are the tables' first `rows`: a view, which a meta tensor takes without
     // an execution context.
     let mut blocks = arena.blocks(0).unwrap().part(0..rows, 0..0).unwrap();
-    blocks.slots = Some(meta(&[1, rows], DType::U32));
+    blocks.slots = Some(meta(&[1, rows], DType::I64));
 
     let (mut objects, host) = rank_objects();
     let present = {

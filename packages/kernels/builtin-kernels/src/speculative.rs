@@ -142,6 +142,7 @@ fn pointer(dtype: DType) -> Value {
         DType::Bf16 => "*bf16",
         DType::F32 => "*fp32",
         DType::I32 => "*i32",
+        DType::I64 => "*i64",
         _ => "*u32",
     };
     Value::Type {
@@ -715,7 +716,7 @@ impl Kernel<BlockSlots> for Slots {
                 ("writable", pointer(DType::U32)),
                 ("block_positions", pointer(DType::I32)),
                 ("queries", pointer(DType::U32)),
-                ("slots", pointer(DType::U32)),
+                ("slots", pointer(DType::I64)),
                 ("pages", INTEGER),
                 ("page", INTEGER),
                 ("width", INTEGER),

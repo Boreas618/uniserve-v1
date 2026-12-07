@@ -233,9 +233,15 @@ impl Extents for PutArgs {
         else {
             return Err(refused("rows of no whole-byte elements".to_owned()));
         };
+        if self.at.dtype != tensor::DType::I64 {
+            return Err(refused(format!(
+                "expected I64 row indices, got {:?}",
+                self.at.dtype
+            )));
+        }
         let count = self.source.dims().first().copied().unwrap_or(0);
-        let at: Vec<i32> = elements::<4>(&read(&self.at)?)
-            .map(i32::from_ne_bytes)
+        let at: Vec<i64> = elements::<8>(&read(&self.at)?)
+            .map(i64::from_ne_bytes)
             .collect();
         let Some(at) = at.get(..count) else {
             return Err(refused(format!(
@@ -351,7 +357,7 @@ mod tests {
         // Three blocks of four rows of two BF16 columns, the blocks 32 elements apart.
         let into = Operand::meta_strided(0x10_000, DType::BF16, &[3, 4, 2], &[32, 2, 1]);
         let (rows, source) = (
-            at(0x1000, DType::I32, &[4]),
+            at(0x1000, DType::I64, &[4]),
             at(0x2000, DType::BF16, &[3, 2]),
         );
         let call = PutArgs::listed(&[
@@ -360,7 +366,7 @@ mod tests {
             Argument::Read(&source),
         ])
         .unwrap();
-        let named = |targets: [i32; 4]| {
+        let named = |targets: [i64; 4]| {
             move |operand: &Operand| -> crate::Result<Vec<u8>> {
                 assert_eq!(operand.address(), 0x1000);
                 Ok(targets.iter().flat_map(|row| row.to_ne_bytes()).collect())
@@ -380,5 +386,33 @@ mod tests {
             ]]
         );
         assert!(call.spans(&mut named([12, 0, 0, 0])).is_err());
+
+        // Dual-arena ring views on GB200 exceed `i32::MAX` rows (e.g. 167 GiB / 16 B > 10B rows).
+        let huge_into = Operand::meta(0x20_000, DType::I32, &[12_000_000_000, 4]);
+        let huge_rows = at(0x1000, DType::I64, &[2]);
+        let huge_src = at(0x2000, DType::I32, &[2, 4]);
+        let huge_call = PutArgs::listed(&[
+            Argument::Write(&huge_into),
+            Argument::Read(&huge_rows),
+            Argument::Read(&huge_src),
+        ])
+        .unwrap();
+        let high_row: i64 = 10_448_142_336;
+        let huge_named = [high_row, -1];
+        assert_eq!(
+            huge_call
+                .spans(&mut |operand: &Operand| {
+                    assert_eq!(operand.address(), 0x1000);
+                    Ok(huge_named
+                        .iter()
+                        .flat_map(|row| row.to_ne_bytes())
+                        .collect())
+                })
+                .unwrap(),
+            [vec![Span {
+                at: (high_row as u64) * 16,
+                bytes: 16,
+            }]]
+        );
     }
 }

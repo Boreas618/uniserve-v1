@@ -982,7 +982,7 @@ pub struct Placement<'a> {
     pub offsets: &'a Tensor,
     /// `[rows]` U32: the queries each row holds.
     pub queries: &'a Tensor,
-    /// `[tokens]` U32: each query token's cache slot in the layer, `u32::MAX` for none.
+    /// `[tokens]` I64: each query token's cache slot in the layer, `-1` for none.
     pub slots: &'a Tensor,
     /// The tokens of a row in a strided layout, 0 for a packed one.
     pub span: usize,

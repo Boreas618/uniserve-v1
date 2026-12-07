@@ -35,6 +35,7 @@ constexpr int kThreads = 128;
 constexpr int kFastMaxExtent = 16;
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr int64_t kNoPage = -1;
+constexpr int64_t kNoSlot = -1;
 constexpr int64_t kRowFields = 6;
 constexpr uint32_t kDenied = 1u;
 constexpr uint32_t kBeyond = 2u;
@@ -271,7 +272,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
     uint32_t* ids,
     int32_t* parents,
     int32_t* positions,
-    uint32_t* slots,
+    int64_t* slots,
     float* draws,
     uint32_t* seq_lens,
     uint32_t* checkpoints,
@@ -490,9 +491,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
         const int64_t entry = index * page_tokens + within;
         const bool beyond =
             real && (index_u32 != kNone) && (index * align + page_bytes > held_bytes);
-        const bool writes = (index_u32 != kNone) && !beyond && (allowed != 0u) &&
-                            (entry < static_cast<int64_t>(kNone));
-        slots[layer * tokens + at] = writes ? static_cast<uint32_t>(entry) : kNone;
+        const bool writes = (index_u32 != kNone) && !beyond && (allowed != 0u);
+        slots[layer * tokens + at] = writes ? entry : kNoSlot;
         if (real && (s_is_staged[t] == 0u) && !writes) {
           local_refused |= kDenied;
         }
@@ -545,9 +545,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
         const int64_t entry = index * page_tokens + within;
         const bool beyond =
             real && (index_u32 != kNone) && (index * align + page_bytes > held_bytes);
-        const bool writes = (index_u32 != kNone) && !beyond && (allowed != 0u) &&
-                            (entry < static_cast<int64_t>(kNone));
-        slots[layer * tokens + at] = writes ? static_cast<uint32_t>(entry) : kNone;
+        const bool writes = (index_u32 != kNone) && !beyond && (allowed != 0u);
+        slots[layer * tokens + at] = writes ? entry : kNoSlot;
         if (real && !is_staged && !writes) {
           local_refused |= kDenied;
         }

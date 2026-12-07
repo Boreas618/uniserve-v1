@@ -18,7 +18,7 @@ def _write(src_ptr: str) -> dict[str, str]:
         "value_src": src_ptr,
         "key_entries": "*fp32",
         "value_entries": "*fp32",
-        "slots": "*u32",
+        "slots": "*i64",
         "key_scales": "*fp32",
         "value_scales": "*fp32",
         "key_cache": "*u8",
@@ -50,7 +50,7 @@ def _commit() -> dict[str, str]:
         {
             "written": "*u8",
             "rows": "*u32",
-            "slots": "*u32",
+            "slots": "*i64",
             "committed": "*u32",
             "cache_from": "*i32",
             "tokens": "i64",

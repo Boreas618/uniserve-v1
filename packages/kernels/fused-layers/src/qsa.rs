@@ -671,7 +671,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         expect(name, col_name, column, &[tokens], dtype)?;
     }
     if a.slots.is_bound() {
-        expect(name, "slots", a.slots, &[tokens], DType::U32)?;
+        expect(name, "slots", a.slots, &[tokens], DType::I64)?;
     }
     if a.ring_override.is_bound() {
         expect(

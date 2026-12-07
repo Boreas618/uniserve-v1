@@ -46,6 +46,8 @@ NONE = 0xFFFFFFFF
 MASK = 0xFFFFFFFF
 #: A page column's value that names no page, as an int64.
 NO_PAGE = -1
+#: A cache slot that names no entry, as an int64.
+NO_SLOT = -1
 #: The bits of a row's ``refused`` word: a token names an entry it may not
 #: write; an entry names a page past the arena's bound.
 DENIED = 1
@@ -227,7 +229,7 @@ def launch(
         "ids": u32([9] * tokens),
         "parents": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
         "positions": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
-        "slots": u32([9] * (layers * tokens)).reshape(layers, tokens),
+        "slots": torch.full((layers, tokens), 9, dtype=torch.int64).cuda(),
         "draws": torch.full(
             (2 + draft_draws, tokens), 9.0, dtype=torch.float32
         ).cuda(),
@@ -387,10 +389,10 @@ def test_rows_take_their_staged_tokens_or_their_progress(
     # layer 0, 11·4 + 1 and on in layer 1. The prompt's positions 0..2 lie in
     # row 1's page 0: index 3 in layer 0, 2 in layer 1.
     assert as_int(out["slots"][0]) == [
-        29, 30, 31, NONE, 12, 13, 14, NONE, NONE, NONE
+        29, 30, 31, NO_SLOT, 12, 13, 14, NO_SLOT, NO_SLOT, NO_SLOT
     ]  # fmt: skip
     assert as_int(out["slots"][1]) == [
-        45, 46, 47, NONE, 8, 9, 10, NONE, NONE, NONE
+        45, 46, 47, NO_SLOT, 8, 9, 10, NO_SLOT, NO_SLOT, NO_SLOT
     ]  # fmt: skip
     assert as_int(out["seq_lens"]) == [13, 3, 0]
     # The verification's tokens precede the tokens it chooses; the prompt
@@ -518,7 +520,7 @@ def test_a_page_whose_writable_bit_is_clear_refuses_a_device_row_alone(
         writable=u32([1, 1, 1, 0, 0, 0]).reshape(3, 2),
     )
 
-    assert as_int(out["slots"][0]) == [7 * 4 + 1, NONE, NONE]
+    assert as_int(out["slots"][0]) == [7 * 4 + 1, NO_SLOT, NO_SLOT]
     assert as_int(out["refused"]) == [0, 1, 0]
 
 
@@ -716,7 +718,7 @@ def test_a_kv_page_past_the_arenas_bound_takes_no_slot_and_refuses_its_row(
         page_bytes=page_bytes,
     )
 
-    assert as_int(out["slots"][0]) == [7 * 4 + 1, NONE, NONE]
+    assert as_int(out["slots"][0]) == [7 * 4 + 1, NO_SLOT, NO_SLOT]
     assert as_int(out["refused"]) == [0, DENIED | BEYOND, BEYOND]
 
 
@@ -972,7 +974,7 @@ def test_wide_prefill_and_many_field_decode_match_contract(
         tables[9, 0, 2].item() * page + 1,
         tables[9, 0, 2].item() * page + 2,
     ]
-    assert as_int(out["slots"][9, 48:]) == [NONE] * 4
+    assert as_int(out["slots"][9, 48:]) == [NO_SLOT] * 4
     live = [[10 + r * 1000 + f for f in range(fields)] for r in range(2)]
     assert out["step_pages"].cpu().tolist() == ring_pages(
         rows.cpu().tolist(), live, [512] * fields, spares, rotation, tokens

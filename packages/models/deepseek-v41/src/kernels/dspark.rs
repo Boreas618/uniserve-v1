@@ -28,6 +28,10 @@ const U32_PTR: Value = Value::Type {
     name: "*u32",
     aligned: false,
 };
+const I64_PTR: Value = Value::Type {
+    name: "*i64",
+    aligned: false,
+};
 
 const I32_PTR: Value = Value::Type {
     name: "*i32",
@@ -158,19 +162,12 @@ impl Kernel<DsparkWriteContext> for DsparkWriteContextKernel {
             && a.kv_norm.dtype() == DType::Bf16
             && a.positions.dtype() == DType::I32
             && a.freq.dtype() == DType::F32
-            && matches!(a.slots.dtype(), DType::I32 | DType::U32)
+            && a.slots.dtype() == DType::I64
             && a.plane.dtype() == DType::Bf16
         {
-            let slot_type = match a.slots.dtype() {
-                DType::U32 => "*u32",
-                _ => "*i32",
-            };
             let module = compute::module(
                 DSPARK_CUDA,
-                &[
-                    ("KERNEL", Value::Text("dsv41_dspark_write_context_sm100")),
-                    ("SLOT_TYPE", Value::Text(slot_type)),
-                ],
+                &[("KERNEL", Value::Text("dsv41_dspark_write_context_sm100"))],
             )?;
             let mut args = vec![
                 Arg::Read(a.kv),
@@ -768,22 +765,15 @@ impl Kernel<DsparkWriteContextAll> for DsparkWriteContextAllKernel {
             && a.kv_norm2.dtype() == DType::Bf16
             && a.positions.dtype() == DType::I32
             && a.freq.dtype() == DType::F32
-            && matches!(a.slots.dtype(), DType::I32 | DType::U32)
+            && a.slots.dtype() == DType::I64
             && a.plane.dtype() == DType::Bf16
         {
-            let slot_type = match a.slots.dtype() {
-                DType::U32 => "*u32",
-                _ => "*i32",
-            };
             let module = compute::module(
                 DSPARK_CUDA,
-                &[
-                    (
-                        "KERNEL",
-                        Value::Text("dsv41_dspark_write_context_all_sm100"),
-                    ),
-                    ("SLOT_TYPE", Value::Text(slot_type)),
-                ],
+                &[(
+                    "KERNEL",
+                    Value::Text("dsv41_dspark_write_context_all_sm100"),
+                )],
             )?;
             let mut args = vec![
                 Arg::Read(a.kv0),
@@ -870,7 +860,7 @@ impl Kernel<DsparkPrepareEntries> for DsparkPrepareEntriesKernel {
             && a.commit.dtype() == DType::U32
             && a.next_ids.dtype() == DType::U32
             && a.last_idx.dtype() == DType::U32
-            && a.draft_slots.dtype() == DType::U32
+            && a.draft_slots.dtype() == DType::I64
         {
             let module = compute::module(
                 DSPARK_CUDA,
@@ -910,7 +900,7 @@ impl Kernel<DsparkPrepareEntries> for DsparkPrepareEntriesKernel {
             ("commit_ptr", U32_PTR),
             ("next_ids_ptr", U32_PTR),
             ("last_idx_ptr", U32_PTR),
-            ("draft_slots_ptr", U32_PTR),
+            ("draft_slots_ptr", I64_PTR),
             ("rows", I64_ARG),
             ("tokens", I64_ARG),
             ("vocab_cap", I64_ARG),

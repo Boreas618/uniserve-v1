@@ -41,7 +41,7 @@ pub struct KvWriteArgs<'a> {
     pub offsets: &'a Tensor,
     /// `[rows]` U32: the tokens each row writes, or unbound.
     pub queries: &'a Tensor,
-    /// `[tokens]` U32: the slot each token writes, `u32::MAX` for none, or unbound.
+    /// `[tokens]` I64: the slot each token writes, `-1` for none, or unbound.
     pub slots: &'a Tensor,
 }
 
@@ -234,9 +234,9 @@ impl Op for TopK {
     }
 }
 
-/// Writes `source[i]` into row `at[i]` of `into` for non-negative `at[i]`, in place.
+/// Writes `source[i]` into row `at[i]` (`I64`) of `into` for non-negative `at[i]`, in place.
 ///
-/// `source` is `[count, columns]`. `into` is `[rows, columns]` or `[outer, inner, columns]`, its
+/// `source` is `[count, columns]`, `at` is `[count]` I64. `into` is `[rows, columns]` or `[outer, inner, columns]`, its
 /// last axis contiguous and its leading axes at any strides: row `r` of a three-axis `into` is
 /// `into[r / inner, r % inner]`. A field of an appended context is such a view of the device
 /// arena (`hlse::context::Pages::blocks`): its blocks lie at the stride of their alignment

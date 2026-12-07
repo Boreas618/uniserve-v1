@@ -800,7 +800,7 @@ impl Dspark {
         // the draft tables; the writes take the base's slots of the drafter context instead.
         let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
         let mut last = Tensor::temporary(&[rows], DType::U32);
-        let mut resolved_slots = Tensor::temporary(&[tokens], DType::U32);
+        let mut resolved_slots = Tensor::temporary(&[tokens], DType::I64);
         call::<DsparkPrepareEntries>(DsparkPrepareEntriesArgs {
             ids,
             positions,

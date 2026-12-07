@@ -52,6 +52,8 @@ KERNELS = (
 NONE = 0xFFFFFFFF
 #: A page column's value that names no page, as an int64.
 NO_PAGE = -1
+#: A cache slot that names no entry, as an int64.
+NO_SLOT = -1
 #: The bits of a row's refusals: a token of the row writes no entry it holds;
 #: a page past the step's bounds.
 DENIED, BEYOND = 1, 2
@@ -236,7 +238,7 @@ def prepare(
         "ids": u32([0] * tokens),
         "parents": torch.zeros(tokens, dtype=torch.int32).cuda(),
         "positions": torch.zeros(tokens, dtype=torch.int32).cuda(),
-        "slots": u32([0] * tokens).reshape(1, tokens),
+        "slots": torch.zeros((1, tokens), dtype=torch.int64).cuda(),
         "draws": torch.zeros((2, tokens), dtype=torch.float32).cuda(),
         "seq_lens": u32([0]),
         "checkpoints": u32([0]),
@@ -326,7 +328,7 @@ def write_keys(write: ModuleType, arena: Arena, slots: torch.Tensor) -> None:
         key,
         keys,
         values,
-        slots.view(torch.int32),
+        slots,
         flags,
         flags,
         tokens,
@@ -361,7 +363,7 @@ def test_a_kv_entry_of_a_given_back_unit_writes_nothing_and_refuses_its_row(
     write_keys(kernels["write"], arena, out["slots"][0])
     torch.cuda.synchronize()
 
-    assert as_int(out["slots"]) == [NONE, NONE]
+    assert as_int(out["slots"]) == [NO_SLOT, NO_SLOT]
     # The row's tokens write no entry they hold (a denial) because the entry
     # lies past the extent.
     assert as_int(out["refused"]) == [DENIED | BEYOND]

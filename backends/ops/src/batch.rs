@@ -29,11 +29,12 @@
 //!
 //! ## Index tensors
 //!
-//! Index tensors are `U32`: token ids, cache slots, sequence lengths and offsets, logits rows,
-//! page tables, expert ids. Where a column has a row that addresses nothing (a padding token's
-//! cache slot, a padding row's request slot), that row holds [`NO_SLOT`]. Rotary positions are
-//! coordinates, not indices, and are `I32`. The recurrent state's page columns are byte offsets
-//! into the device arena, `I64`, [`NO_PAGE`] where a row names no page.
+//! Index tensors are `U32`: token ids, sequence lengths and offsets, logits rows, page tables,
+//! expert ids. Where a `U32` column has a row that addresses nothing (a padding row's request
+//! slot, an absent following token), that row holds [`NO_SLOT`]. Rotary positions are
+//! coordinates, not indices, and are `I32`. Appended KV cache slots are flattened 64-bit indices
+//! (`I64`, `-1` where a padding token writes no cache row). The recurrent state's page columns are
+//! byte offsets into the device arena, `I64`, [`NO_PAGE`] where a row names no page.
 
 use tensor::{DType, Tensor};
 

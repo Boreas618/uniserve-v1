@@ -392,7 +392,7 @@ Prepare prepare_of(const Call* call) {
     p.index_tables = as<uint32_t>(call->index_tables);
     p.index_width = int(call->index_width);
     p.index_written = as<uint8_t>(call->index_written);
-    p.slots = as<uint32_t>(call->slots);
+    p.slots = as<int64_t>(call->slots);
     p.ring_keys = as<bf16>(call->ring_keys);
     p.ring_positions = as<int>(call->ring_positions);
     p.ring_key_pages = as<int64_t>(call->ring_key_pages);

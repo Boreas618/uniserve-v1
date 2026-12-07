@@ -1307,7 +1307,7 @@ def _place(
         ).to(tl.int32)
     position = tl.maximum(tl.load(positions_ptr + tok_i32).to(tl.int32), 0)
     first = tl.load(positions_ptr + start).to(tl.int32)
-    writes = tl.load(slots_ptr + tok_i32).to(tl.int32) >= 0
+    writes = tl.load(slots_ptr + tok_i32).to(tl.int64) >= 0
     return request, position, first, writes
 
 
@@ -1422,7 +1422,7 @@ def commit(
     base did not give the token.
     """
     token = tl.program_id(0)
-    slot = tl.load(slots_ptr + token).to(tl.int32)
+    slot = tl.load(slots_ptr + token).to(tl.int64)
     if slot < 0:
         return
     row_idx = _offset(slot, page_stride, width, PAGE)
@@ -1507,7 +1507,7 @@ def compress(
         return
     group = position // RATIO
     own_idx = _offset(
-        tl.load(slots_ptr + token).to(tl.int32), page_stride, width, PAGE
+        tl.load(slots_ptr + token).to(tl.int64), page_stride, width, PAGE
     )
     own = src_plane_ptr + own_idx
     channels = tl.arange(0, DIM)
@@ -2658,7 +2658,7 @@ def dspark_write_context(
     A token's slot is its row handle in the draft plane (``_offset``).
     """
     token = tl.program_id(0).to(tl.int64)
-    slot = tl.load(slots_ptr + token).to(tl.int32)
+    slot = tl.load(slots_ptr + token).to(tl.int64)
     if slot < 0:
         return
     channels = tl.arange(0, DIM)

@@ -82,6 +82,12 @@ __device__ __forceinline__ int32_t ld_global_i32(const int32_t* ptr) {
   return v;
 }
 
+__device__ __forceinline__ int64_t ld_global_i64(const int64_t* ptr) {
+  int64_t v;
+  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
+  return v;
+}
+
 __device__ __forceinline__ __nv_bfloat16 ld_global_bf16(const __nv_bfloat16* ptr) {
   uint16_t raw;
   asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(ptr));
@@ -541,7 +547,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_blkm
     const __nv_bfloat16* __restrict__ w_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     uint32_t* __restrict__ scores_ptr,
@@ -567,7 +573,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
     const __nv_bfloat16* __restrict__ w_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     uint32_t* __restrict__ scores_ptr,
@@ -681,7 +687,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
         int32_t rem = min(4, req_r_hi - t0);
         int32_t g_cnt = 1;
         int32_t req_id = per_token_rows ? t0 : grp;
-        int32_t slot0 = ld_global_i32(slots_ptr + t0);
+        int64_t slot0 = ld_global_i64(slots_ptr + t0);
         int32_t pos0 = ld_global_i32(positions_ptr + t0);
         if (chunked_groups && !per_token_rows) {
           req_id = find_request(offsets_ptr, static_cast<int32_t>(requests), t0);
@@ -696,7 +702,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
           int32_t max_tok = static_cast<int32_t>(capacity * DSV41_RATIO) - 1;
           for (int g = 1; g < rem; ++g) {
             int32_t tg = t0 + g;
-            int32_t slotg = ld_global_i32(slots_ptr + tg);
+            int64_t slotg = ld_global_i64(slots_ptr + tg);
             int32_t posg = ld_global_i32(positions_ptr + tg);
             if (slotg < 0 || posg < 0) {
               g_cnt = g + 1;
@@ -715,7 +721,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
           int32_t v = 0;
           if (g < g_cnt) {
             int32_t tok = t0 + g;
-            int32_t sl = ld_global_i32(slots_ptr + tok);
+            int64_t sl = ld_global_i64(slots_ptr + tok);
             int32_t ps = ld_global_i32(positions_ptr + tok);
             if (sl >= 0 && ps >= 0) {
               v = min((ps + 1) / DSV41_RATIO, static_cast<int32_t>(capacity));
@@ -1105,7 +1111,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
     const int32_t* __restrict__ candidates_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     uint32_t* __restrict__ scores_ptr,
@@ -1168,7 +1174,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
 
     if (tid == 0) {
       int32_t req = find_request(offsets_ptr, static_cast<int32_t>(requests), token);
-      int32_t slot = ld_global_i32(slots_ptr + token);
+      int64_t slot = ld_global_i64(slots_ptr + token);
       int32_t pos = ld_global_i32(positions_ptr + token);
       int32_t visible =
           (slot >= 0 && pos >= 0) ? min((pos + 1) / DSV41_RATIO, static_cast<int32_t>(capacity)) : 0;
@@ -1433,7 +1439,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
     const int32_t* __restrict__ candidates_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     uint32_t* __restrict__ scores_ptr,
@@ -1584,7 +1590,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
       if (tid == 0) {
         int32_t rem = min(4, req_hi - t0);
         int32_t g_cnt = 1;
-        int32_t slot0 = ld_global_i32(slots_ptr + t0);
+        int64_t slot0 = ld_global_i64(slots_ptr + t0);
         int32_t pos0 = ld_global_i32(positions_ptr + t0);
         if (!per_token_rows) {
           g_cnt = rem;
@@ -1593,7 +1599,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
           int32_t max_tok = static_cast<int32_t>(capacity * DSV41_RATIO) - 1;
           for (int g = 1; g < rem; ++g) {
             int32_t tg = t0 + g;
-            int32_t slotg = ld_global_i32(slots_ptr + tg);
+            int64_t slotg = ld_global_i64(slots_ptr + tg);
             int32_t posg = ld_global_i32(positions_ptr + tg);
             if (slotg < 0 || posg < 0) {
               g_cnt = g + 1;
@@ -1612,7 +1618,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
           int32_t v = 0;
           if (g < g_cnt) {
             int32_t tok = t0 + g;
-            int32_t sl = ld_global_i32(slots_ptr + tok);
+            int64_t sl = ld_global_i64(slots_ptr + tok);
             int32_t ps = ld_global_i32(positions_ptr + tok);
             if (sl >= 0 && ps >= 0) {
               v = min((ps + 1) / DSV41_RATIO, static_cast<int32_t>(capacity));
@@ -2116,7 +2122,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
     const __nv_bfloat16* __restrict__ w_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     uint32_t* __restrict__ scores_ptr,
@@ -2266,7 +2272,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
       if (tid == 0) {
         int32_t rem = min(4, req_r_hi - t0);
         int32_t g_cnt = 1;
-        int32_t slot0 = ld_global_i32(slots_ptr + t0);
+        int64_t slot0 = ld_global_i64(slots_ptr + t0);
         int32_t pos0 = ld_global_i32(positions_ptr + t0);
         if (!per_token_rows) {
           g_cnt = rem;
@@ -2275,7 +2281,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
           int32_t max_tok = static_cast<int32_t>(capacity * DSV41_RATIO) - 1;
           for (int g = 1; g < rem; ++g) {
             int32_t tg = t0 + g;
-            int32_t slotg = ld_global_i32(slots_ptr + tg);
+            int64_t slotg = ld_global_i64(slots_ptr + tg);
             int32_t posg = ld_global_i32(positions_ptr + tg);
             if (slotg < 0 || posg < 0) {
               g_cnt = g + 1;
@@ -2294,7 +2300,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
           int32_t v = 0;
           if (g < g_cnt) {
             int32_t tok = t0 + g;
-            int32_t sl = ld_global_i32(slots_ptr + tok);
+            int64_t sl = ld_global_i64(slots_ptr + tok);
             int32_t ps = ld_global_i32(positions_ptr + tok);
             if (sl >= 0 && ps >= 0) {
               v = min((ps + 1) / DSV41_RATIO, static_cast<int32_t>(capacity));

@@ -49,8 +49,8 @@ use layers::ops::{
 };
 
 use crate::triton::{
-    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
-    contiguous_strides, copy, native_dtype_code, ptr, ptr_unaligned,
+    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, I64_PTR_UNALIGNED,
+    abi_dtype_name, contiguous_strides, copy, native_dtype_code, ptr, ptr_unaligned,
 };
 
 /// The paged programs' source: a decode program and a prefill program of one module.
@@ -322,6 +322,18 @@ fn column(operator: &str, name: &str, tensor: &Tensor, length: usize) -> Result<
     Ok(())
 }
 
+/// Refuses a flattened cache-slot column that is not `[length]` I64, by name.
+fn slot_column(operator: &str, name: &str, tensor: &Tensor, length: usize) -> Result<()> {
+    if tensor.shape() != [length] || tensor.dtype() != DType::I64 {
+        return Err(Error::new(format!(
+            "{operator}: the {name} is {:?} {:?}, [{length}] i64 expected",
+            tensor.shape(),
+            tensor.dtype()
+        )));
+    }
+    Ok(())
+}
+
 /// Effective per-step attention coordinates, either borrowed from the lent [`Pages`] or
 /// overridden per call by [`PagedAttentionArgs`].
 #[derive(Clone, Copy)]
@@ -362,7 +374,7 @@ fn rows_of(
     column(operator, "lengths", coords.lengths, rows)?;
     column(operator, "offsets", coords.offsets, rows + 1)?;
     column(operator, "queries", coords.queries, rows)?;
-    column(operator, "slots", coords.slots, tokens)?;
+    slot_column(operator, "slots", coords.slots, tokens)?;
     if rows == 0 || max_pages == 0 || pages.page == 0 {
         return Err(Error::new(format!(
             "{operator}: {rows} rows of {max_pages} blocks of {} positions hold no keys",
@@ -517,7 +529,7 @@ fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
 
 /// Writes the step's `key` and `value`, `[tokens, kv_heads, head_dim]` each, into the layer's
 /// `keys` and `values`, in place: token `t` into slot `slots[t]` of both planes, raising the
-/// written flag of every block that receives a row. A slot of `u32::MAX` writes nothing, and
+/// written flag of every block that receives a row. A negative slot writes nothing, and
 /// neither does a slot past the planes' blocks: the programs bound every slot by the plane's
 /// `blocks · block_size`, the pages of the device arena the plane is a view of. Both planes are
 /// views of the arena at one page stride, a page holding the layer's keys and then its values.
@@ -563,7 +575,7 @@ fn write(
         )));
     }
     heads_of(operator, "values", value)?;
-    column(operator, "slots", slots, tokens)?;
+    slot_column(operator, "slots", slots, tokens)?;
     let (page, kv_heads, kv_dim) = plane_of(operator, "keys", keys)?;
     if plane_of(operator, "values", values)? != (page, kv_heads, kv_dim)
         || (kv_heads, kv_dim) != (heads, head_dim)
@@ -648,7 +660,7 @@ fn write_direct(
             ("value_ptr", ptr_unaligned(dtype)),
             ("key_cache_ptr", ptr_unaligned(cache)),
             ("value_cache_ptr", ptr_unaligned(cache)),
-            ("slots_ptr", I32_PTR_UNALIGNED),
+            ("slots_ptr", I64_PTR_UNALIGNED),
             ("key_initialized_ptr", ptr_unaligned(DType::U8)),
             ("value_initialized_ptr", ptr_unaligned(DType::U8)),
             ("key_scale_ptr", F32_PTR_UNALIGNED),
@@ -717,7 +729,7 @@ fn validate_owned_tables(
     (lengths, offsets, queries): (&Tensor, &Tensor, &Tensor),
     tokens: usize,
 ) -> Result<(usize, usize)> {
-    column(operator, "slots", given, tokens)?;
+    slot_column(operator, "slots", given, tokens)?;
     let [rows, width] = keys.tables.shape()[..] else {
         return Err(Error::new(format!(
             "{operator}: the block tables are {:?}, [rows, width] expected",
@@ -749,22 +761,23 @@ fn owned(
     if !given.is_bound() {
         return keys.slots.narrow(0, 0, keys.slots.len());
     }
-    let (rows, width) = validate_owned_tables(operator, given, keys, (lengths, offsets, queries), tokens)?;
+    let (rows, width) =
+        validate_owned_tables(operator, given, keys, (lengths, offsets, queries), tokens)?;
 
-    let mut slots = Tensor::temporary(&[tokens], DType::U32);
+    let mut slots = Tensor::temporary(&[tokens], DType::I64);
     if tokens == 0 || rows == 0 {
         return Ok(slots);
     }
     let module = compute::module(
         OWN_SLOTS,
         &[
-            ("slots_ptr", ptr(DType::U32)),
+            ("slots_ptr", ptr(DType::I64)),
             ("tables_ptr", ptr(DType::U32)),
             ("writable_ptr", ptr(DType::U32)),
             ("offsets_ptr", ptr(DType::U32)),
             ("lengths_ptr", ptr(DType::U32)),
             ("queries_ptr", ptr(DType::U32)),
-            ("owned_ptr", ptr(DType::U32)),
+            ("owned_ptr", ptr(DType::I64)),
             ("tokens", I64_ARG),
             ("rows", I64_ARG),
             ("width", I64_ARG),
@@ -1960,14 +1973,16 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && cache_strides[0].is_multiple_of(4)
             && cache_strides[1].is_multiple_of(4)
             && cache_strides[2].is_multiple_of(4)
-            && num_pages.saturating_mul(page) <= i32::MAX as usize
+            && num_pages
+                .checked_mul(page)
+                .is_some_and(|s| s <= i64::MAX as usize)
             && out_contig;
 
         if fast_128 {
             let owned_dims = if check_slots {
                 Some(validate_owned_tables(NAME, a.slots, &keys, placed, tokens)?)
             } else {
-                column(NAME, "slots", &keys.slots, tokens)?;
+                slot_column(NAME, "slots", &keys.slots, tokens)?;
                 None
             };
             let mut allocated = if has_query && !out_opt.as_deref().is_some_and(Tensor::is_bound) {
@@ -2261,7 +2276,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 value_queries
             };
-            column(NAME, "slots", &slots, tokens)?;
+            slot_column(NAME, "slots", &slots, tokens)?;
             compute::launch(
                 &module,
                 grid,
@@ -2510,14 +2525,16 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
                 && cache_strides[0].is_multiple_of(4)
                 && cache_strides[1].is_multiple_of(4)
                 && cache_strides[2].is_multiple_of(4)
-                && num_pages.saturating_mul(page) <= i32::MAX as usize;
+                && num_pages
+                    .checked_mul(page)
+                    .is_some_and(|s| s <= i64::MAX as usize);
 
             for (kp, vp) in key_pages.iter().zip(val_pages.iter()) {
                 flags(NAME, "keys", kp)?;
                 flags(NAME, "values", vp)?;
                 scale_of(NAME, "keys", kp)?;
                 scale_of(NAME, "values", vp)?;
-                column(NAME, "slots", &kp.slots, tokens)?;
+                slot_column(NAME, "slots", &kp.slots, tokens)?;
                 let k_plane = plane_of(NAME, "keys", kp)?;
                 let v_plane = plane_of(NAME, "values", vp)?;
                 if k_plane != (page, a.kv_heads, 128)

@@ -18,7 +18,7 @@ def _attend_signature(
             "win_plane_ptr": "*bf16",
             "src_plane_ptr": "*bf16",
             "tables_ptr": "*i32",
-            "slots_ptr": "*i32",
+            "slots_ptr": "*i64",
             "sink_ptr": "*fp32",
             "positions_ptr": "*i32",
             "offsets_ptr": "*i32",
@@ -229,7 +229,7 @@ def compile(request):
         signature = {
             "list_ptr": "*i32",
             "tables_ptr": "*i32",
-            "slots_ptr": "*i32",
+            "slots_ptr": "*i64",
             "positions_ptr": "*i32",
             "offsets_ptr": "*i32",
             "dedup_meta_ptr": "*i32",

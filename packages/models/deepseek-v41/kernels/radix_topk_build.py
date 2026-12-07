@@ -5,7 +5,7 @@ from hlse_compile import cuda
 SIGNATURES = {
     "dsv41_select_topk_full": {
         "scores": "*u32",
-        "slots": "*i32",
+        "slots": "*i64",
         "positions": "*i32",
         "offsets": "*i32",
         "out": "*i32",
@@ -17,7 +17,7 @@ SIGNATURES = {
     "dsv41_select_candidate_blocks": {
         "scores": "*u32",
         "block_scores": "*u32",
-        "slots": "*i32",
+        "slots": "*i64",
         "positions": "*i32",
         "offsets": "*i32",
         "out": "*i32",
@@ -30,7 +30,7 @@ SIGNATURES = {
     "dsv41_select_topk_and_blocks": {
         "scores": "*u32",
         "block_scores": "*u32",
-        "slots": "*i32",
+        "slots": "*i64",
         "positions": "*i32",
         "offsets": "*i32",
         "out_topk": "*i32",
@@ -44,7 +44,7 @@ SIGNATURES = {
     "dsv41_select_topk_candidates": {
         "scores": "*u32",
         "candidates": "*i32",
-        "slots": "*i32",
+        "slots": "*i64",
         "positions": "*i32",
         "offsets": "*i32",
         "out": "*i32",
@@ -56,7 +56,7 @@ SIGNATURES = {
     "dsv41_select_topk_full_blkmax": {
         "scores": "*u32",
         "blk_max": "*u32",
-        "slots": "*i32",
+        "slots": "*i64",
         "positions": "*i32",
         "out": "*i32",
         "q_offset": "i64",
@@ -66,7 +66,7 @@ SIGNATURES = {
     },
     "dsv41_select_candidate_blocks_blkmax": {
         "blk_max": "*u32",
-        "slots": "*i32",
+        "slots": "*i64",
         "positions": "*i32",
         "out": "*i32",
         "q_offset": "i64",

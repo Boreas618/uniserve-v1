@@ -6,7 +6,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, compute, register};
 use layers::ops::{IndexPut, IndexPutArgs, TopK, TopKArgs};
 
-use crate::triton::{I32_ARG, I32_PTR_UNALIGNED, I64_ARG, U32_ARG, ptr_unaligned};
+use crate::triton::{I32_ARG, I64_ARG, I64_PTR_UNALIGNED, U32_ARG, ptr_unaligned};
 
 const TOP_K_SOURCE: Source = Source::Triton {
     files: &[hlse::kernel_file!("top_k.py", "linear/sampler/top_k.py")],
@@ -119,6 +119,12 @@ impl Kernel<IndexPut> for BuiltinIndexPut {
                 a.source.strides()
             )));
         }
+        if a.at.dtype() != DType::I64 {
+            return Err(Error::new(format!(
+                "index_put expects I64 row indices, not {:?}",
+                a.at.dtype()
+            )));
+        }
         if *count == 0 || *columns == 0 {
             return Ok(());
         }
@@ -127,7 +133,7 @@ impl Kernel<IndexPut> for BuiltinIndexPut {
         let constants: [Constant; 15] = [
             ("source_ptr", ptr_unaligned(dtype)),
             ("destination_ptr", ptr_unaligned(dtype)),
-            ("indices_ptr", I32_PTR_UNALIGNED),
+            ("indices_ptr", I64_PTR_UNALIGNED),
             ("count", U32_ARG),
             ("columns", U32_ARG),
             ("block", U32_ARG),

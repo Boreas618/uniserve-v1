@@ -39,7 +39,7 @@ use crate::parallel::HostGroup;
 use crate::runner::step::{self, StepConfig};
 use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
-use proto::config::WorkerGroupConfig;
+use proto::config::{WorkerGroupConfig, WriteProtection};
 use storage::runtime::Segments;
 
 use super::model::ModelRunner;
@@ -376,7 +376,11 @@ impl ModelRunner {
         // start `now == alone`; on a same-GPU epoch switch where a predecessor fills the quota,
         // sizing from `alone` lets startup reach `Allocate`, where the Storage Server's reclaim
         // queue coordinates temporary host offload and tail withdrawal from the predecessor.
-        let (unit, cost) = arena_unit(layout, granularity);
+        let (unit, cost) = arena_unit(
+            layout,
+            granularity,
+            self.engine_config().kv_cache.write_protection,
+        );
         let least = fewest_units(layout, unit);
         let state_bytes = layout.state_bytes();
         let left_alone = division::remainder(
@@ -493,10 +497,21 @@ fn slot_states(layout: &CacheLayout, least: u32, states: u32) -> Option<u32> {
 }
 
 /// The bytes of one unit of an arena of `layout` on a device of `granularity`-byte segments, and
-/// what a unit costs: its bytes and the per-page state of its pages.
-pub(crate) fn arena_unit(layout: &CacheLayout, granularity: u64) -> (u64, u64) {
+/// what a unit costs: its bytes and the per-page state of its pages. Under
+/// [`WriteProtection::Always`], the dual arena reserves both an immutable and a mutable virtual
+/// region of `units * unit` bytes (plus the guard page accounted in [`KvCacheConfig::fixed_bytes`]),
+/// so each unit adds two regions' worth of per-page metadata.
+pub(crate) fn arena_unit(
+    layout: &CacheLayout,
+    granularity: u64,
+    write_protection: WriteProtection,
+) -> (u64, u64) {
     let unit = granularity.max(1);
-    (unit, unit + layout.per_page_bytes(unit))
+    let per_page_regions = match write_protection {
+        WriteProtection::Always => 2,
+        WriteProtection::Off => 1,
+    };
+    (unit, unit + per_page_regions * layout.per_page_bytes(unit))
 }
 
 /// The bytes of the initial segments needed at startup for an arena of `units` units of `unit`
@@ -825,9 +840,12 @@ mod tests {
     #[test]
     fn the_start_creates_the_whole_segments_the_quota_holds_beside_the_per_page_state() {
         let layout = layout(None);
-        let (unit, cost) = arena_unit(&layout, GRANULARITY);
-        // A 2 MiB unit holds 32 pages of 64 KiB, a written flag each.
+        let (unit, cost) = arena_unit(&layout, GRANULARITY, WriteProtection::Off);
+        // A 2 MiB unit holds 32 pages of 64 KiB, a written flag each in single-arena mode.
         assert_eq!((unit, cost), (GRANULARITY, GRANULARITY + 32));
+        // In dual-arena write-protected mode, each unit spans both immutable and mutable regions.
+        let (dual_unit, dual_cost) = arena_unit(&layout, GRANULARITY, WriteProtection::Always);
+        assert_eq!((dual_unit, dual_cost), (GRANULARITY, GRANULARITY + 64));
         let unsplit = 16 * (cost - unit);
 
         assert_eq!(

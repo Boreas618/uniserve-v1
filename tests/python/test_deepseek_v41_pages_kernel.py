@@ -161,7 +161,7 @@ def step(
         return torch.tensor(values, dtype=torch.int32, device="cuda")
 
     lanes = max(2, 1 << (len(offsets) - 1).bit_length())
-    slots = ints([0] * len(positions))
+    slots = torch.zeros(len(positions), dtype=torch.int64, device="cuda")
     return ints(positions), slots, ints(offsets), lanes
 
 
@@ -178,7 +178,7 @@ def slots_for(
         for request in range(len(spans) - 1)
         for token in range(spans[request], spans[request + 1])
     ]
-    return torch.tensor(slots, dtype=torch.int32, device="cuda")
+    return torch.tensor(slots, dtype=torch.int64, device="cuda")
 
 
 def past_its_row() -> tuple[torch.Tensor, ...]:
@@ -198,7 +198,9 @@ def past_its_row() -> tuple[torch.Tensor, ...]:
         ints([PAGE + 5, 3]),
         ints([0, 1, 2]),
         ints([[0], [1]]),
-        ints([0 * PAGE + 5, 1 * PAGE + 3]),
+        torch.tensor(
+            [0 * PAGE + 5, 1 * PAGE + 3], dtype=torch.int64, device="cuda"
+        ),
     )
 
 
@@ -525,7 +527,7 @@ def test_a_draft_context_row_lands_at_its_slots_page_offset(
     def slots_of(index_of: list[int]) -> torch.Tensor:
         return torch.tensor(
             [-1 if r is None else index_of[r[0]] * PAGE + r[1] for r in rows],
-            dtype=torch.int32,
+            dtype=torch.int64,
             device="cuda",
         )
 

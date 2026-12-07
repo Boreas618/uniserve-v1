@@ -1004,7 +1004,7 @@ def test_a_block_takes_the_slots_its_layer_s_table_gives_its_positions(
         [6, 7, 8, 0, 1, 2, 0, 1, 2], dtype=torch.int32
     ).cuda()
     queries = u32([3, 3, 0])
-    slots = u32([7] * 9)
+    slots = torch.full((9,), 7, dtype=torch.int64, device="cuda")
     dspark.block_slots[(3,)](
         tables,
         writable,
@@ -1017,14 +1017,14 @@ def test_a_block_takes_the_slots_its_layer_s_table_gives_its_positions(
         WIDTH=4,
         num_warps=1,
     )
-    assert ints(slots) == [
+    assert slots.cpu().tolist() == [
         9 * 4 + 2,
         9 * 4 + 3,
-        NONE,
-        NONE,
-        NONE,
-        NONE,
-        NONE,
-        NONE,
-        NONE,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
     ]

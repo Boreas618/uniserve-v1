@@ -75,6 +75,12 @@ __device__ __forceinline__ int32_t ld_global_coh(const int32_t* ptr) {
   return v;
 }
 
+__device__ __forceinline__ int64_t ld_global_coh(const int64_t* ptr) {
+  int64_t v;
+  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
+  return v;
+}
+
 __device__ __forceinline__ void hist_add_warp(uint32_t* s_hist, uint32_t bin, bool valid) {
   uint32_t mask = __ballot_sync(0xFFFFFFFFu, valid);
   if (!valid) return;
@@ -787,7 +793,7 @@ __device__ __forceinline__ void radix_topk_row(
 // fitting up to 148 queries in a single GB200 wave.
 extern "C" __global__ void __launch_bounds__(1024, 1) dsv41_select_topk_full(
     const uint32_t* __restrict__ scores,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ offsets,
     int32_t* __restrict__ out,
@@ -823,7 +829,7 @@ extern "C" __global__ void __launch_bounds__(1024, 1) dsv41_select_topk_full(
 extern "C" __global__ void __launch_bounds__(1024, 1) dsv41_select_candidate_blocks(
     const uint32_t* __restrict__ scores,
     uint32_t* __restrict__ block_scores,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ offsets,
     int32_t* __restrict__ out,
@@ -977,7 +983,7 @@ extern "C" __global__ void __launch_bounds__(1024, 1) dsv41_select_candidate_blo
 extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_and_blocks(
     const uint32_t* __restrict__ scores,
     uint32_t* __restrict__ block_scores,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ offsets,
     int32_t* __restrict__ out_topk,
@@ -1240,7 +1246,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_and_bloc
 extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_candidates(
     const uint32_t* __restrict__ scores,
     const int32_t* __restrict__ candidates,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ offsets,
     int32_t* __restrict__ out,
@@ -1730,7 +1736,7 @@ __device__ __forceinline__ uint32_t load_vec_row_512(
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_candidates(
     const uint32_t* __restrict__ scores,
     const int32_t* __restrict__ candidates,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ offsets,
     int32_t* __restrict__ out,
@@ -1853,7 +1859,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_candidate
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_full_blkmax(
     const uint32_t* __restrict__ scores,
     const uint32_t* __restrict__ blk_max,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out,
     int64_t q_offset,
@@ -2250,7 +2256,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_full_blkm
 #if defined(HLSE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX)
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_candidate_blocks_blkmax(
     const uint32_t* __restrict__ blk_max,
-    const int32_t* __restrict__ slots,
+    const int64_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out,
     int64_t q_offset,

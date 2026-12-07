@@ -3,7 +3,8 @@
 import triton
 import triton.language as tl
 
-NO_SLOT = tl.constexpr(0xFFFFFFFF)
+NO_PAGE = tl.constexpr(0xFFFFFFFF)
+NO_SLOT = tl.constexpr(-1)
 
 
 @triton.jit(
@@ -18,7 +19,7 @@ def dspark_prepare_entries(
     commit_ptr,  # *u32 [tokens] (verify only)
     next_ids_ptr,  # *u32 [tokens]
     last_idx_ptr,  # *u32 [rows]
-    draft_slots_ptr,  # *u32 [tokens] (drafter KV slots; NO_SLOT if unused)
+    draft_slots_ptr,  # *i64 [tokens] (drafter KV slots; NO_SLOT if unused)
     rows,
     tokens,
     vocab_cap,
@@ -37,7 +38,7 @@ def dspark_prepare_entries(
     table_base = tables_ptr + row.to(tl.int64) * max_pages.to(tl.int64)
     page_i32 = page_size.to(tl.int32)
     max_pg_i32 = max_pages.to(tl.int32)
-    no_slot = tl.full([BLOCK], NO_SLOT, dtype=tl.uint32)
+    no_slot = tl.full([BLOCK], NO_SLOT, dtype=tl.int64)
 
     if IS_VERIFY:
         j = tl.arange(0, BLOCK)
@@ -58,12 +59,10 @@ def dspark_prepare_entries(
         unit = tl.load(
             table_base + tl.where(valid_pg, pg, 0).to(tl.int64),
             mask=valid_pg,
-            other=NO_SLOT,
+            other=NO_PAGE,
         ).to(tl.uint32)
-        valid_slot = valid_pg & (unit != NO_SLOT)
-        slot_val = (unit.to(tl.int64) * page_size + page_off.to(tl.int64)).to(
-            tl.uint32
-        )
+        valid_slot = valid_pg & (unit != NO_PAGE)
+        slot_val = unit.to(tl.int64) * page_size + page_off.to(tl.int64)
         tl.store(
             draft_slots_ptr + pos,
             tl.where(valid_slot, slot_val, no_slot),
@@ -95,12 +94,10 @@ def dspark_prepare_entries(
             unit = tl.load(
                 table_base + tl.where(valid_pg, pg, 0).to(tl.int64),
                 mask=valid_pg,
-                other=NO_SLOT,
+                other=NO_PAGE,
             ).to(tl.uint32)
-            valid_slot = valid_pg & (unit != NO_SLOT)
-            slot_val = (
-                unit.to(tl.int64) * page_size + page_off.to(tl.int64)
-            ).to(tl.uint32)
+            valid_slot = valid_pg & (unit != NO_PAGE)
+            slot_val = unit.to(tl.int64) * page_size + page_off.to(tl.int64)
             tl.store(
                 draft_slots_ptr + pos,
                 tl.where(valid_slot, slot_val, no_slot),

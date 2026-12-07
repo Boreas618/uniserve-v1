@@ -853,7 +853,7 @@ def test_cuda_draft_context_rows_land_at_their_slots_through_the_page_stride(
         if stages == 1
         else "dsv41_dspark_write_context_all_sm100"
     )
-    kernel = program("dspark_cuda_build", KERNEL=name, SLOT_TYPE="*i32")
+    kernel = program("dspark_cuda_build", KERNEL=name)
     planes = Planes.build(count=1, pages=4, seed=111 + stages)
     pitch = 3
     contiguous_tables, strided_tables = planes.tables([[2, 0, 3], [1]], pitch)

@@ -138,7 +138,7 @@ fn recorded_step(
                 .blocks(class)
                 .map_err(|error| weights::Error::Unsupported(error.to_string()))?
                 .gathered(&rows_of)?;
-            lent.slots = Some(meta((appended.layers as usize, tokens), DType::U32));
+            lent.slots = Some(meta((appended.layers as usize, tokens), DType::I64));
             blocks.push(lent);
         }
 
