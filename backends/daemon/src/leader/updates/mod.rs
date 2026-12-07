@@ -1415,7 +1415,10 @@ impl Leader {
     ) -> Result<Vec<u8>, UpdateError> {
         let filter = proto::replay::ReplayFilter {
             max_total_tokens: engine.sanitizer.replay_tokens.get(),
-            max_row_tokens: Some(engine.model.max_model_len as usize),
+            max_row_tokens: Some(
+                (engine.model.max_model_len as usize)
+                    .saturating_add(crate::leader::replay_buffer::MAX_FOLLOWUP_TOKENS),
+            ),
             max_batches: 4,
             exclude_multimodal: true,
         };
@@ -1424,12 +1427,12 @@ impl Leader {
         if batches.is_empty() && wait_if_empty {
             let timeout = engine.sanitizer.timeout;
             let wait_buf = Arc::clone(&buffer);
-            let arrived = tokio::task::spawn_blocking(move || wait_buf.wait_non_empty(timeout))
-                .await
-                .unwrap_or(false);
-            if arrived {
-                batches = buffer.snapshot(&filter);
-            }
+            let wait_filter = filter.clone();
+            batches = tokio::task::spawn_blocking(move || {
+                wait_buf.wait_for_matching(&wait_filter, timeout)
+            })
+            .await
+            .unwrap_or_default();
             if batches.is_empty() {
                 return Err(UpdateError::Failed(anyhow::anyhow!(
                     "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \
