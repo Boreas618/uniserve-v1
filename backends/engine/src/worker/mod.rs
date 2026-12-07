@@ -197,10 +197,10 @@ use self::completion::{Status, Submission, Waker};
 pub(super) type Fault = self::completion::Completion<Waker, (), platform::Error>;
 pub use self::completion::Watermark;
 pub(crate) use self::queue::Queue;
-use crate::memory::pool::PageTable;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Launches;
 use crate::runner::{GraphOptions, Runner};
+use crate::storage::pool::PageTable;
 
 use self::capture::{Capturer, Key, Readiness};
 

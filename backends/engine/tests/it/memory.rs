@@ -12,11 +12,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use engine::memory::client::StorageClient;
-use engine::memory::offload::Scope as Offloaded;
-use engine::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory, PendingEntry, segments};
-use engine::memory::reload::{MetaWeights, Reload, paired};
-use engine::memory::weights::WeightStore;
+use engine::storage::client::StorageClient;
+use engine::storage::offload::Scope as Offloaded;
+use engine::storage::pool::{CacheLayout, KvCacheConfig, KvStorage, PendingEntry, segments};
+use engine::storage::reload::{MetaWeights, Reload, paired};
+use engine::storage::weights::WeightStore;
 use platform::DeviceId;
 use storage::{Claim, Claimant, Client, Role, Scope};
 use tensor::DeviceLocation;
@@ -166,8 +166,8 @@ fn launch(
     claim: Claim,
     epoch: u64,
     standby: bool,
-) -> engine::memory::client::StorageLaunch {
-    engine::memory::client::StorageLaunch {
+) -> engine::storage::client::StorageLaunch {
+    engine::storage::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: DEPLOYMENT.into(),
         claim: claim.0,
@@ -653,7 +653,7 @@ fn write_device(lease: &platform::Lease, bytes: &[u8], stream: &platform::Stream
 #[test]
 #[ignore = "requires a GPU"]
 fn two_epochs_of_one_region_address_the_same_pages() {
-    use engine::memory::context::{ContextLayout, StateField};
+    use engine::storage::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
@@ -701,8 +701,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     // segment table the buffer pool keeps of it.
     let made = segments::own(EPOCH, units, granularity, granularity);
     assert!(made.is_some(), "the arena splits");
-    let first =
-        KvCacheMemory::open(config(made), (device, &[], EPOCH), &*serving, &stream).unwrap();
+    let first = KvStorage::open(config(made), (device, &[], EPOCH), &*serving, &stream).unwrap();
     let mut unit = 0;
     let table: storage::runtime::Segments = first
         .segments()
@@ -723,13 +722,13 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         .collect();
     let mapped = segments::of_table(&table).unwrap();
     let mut second =
-        KvCacheMemory::open(config(Some(mapped)), (device, &[], next), &*target, &stream).unwrap();
+        KvStorage::open(config(Some(mapped)), (device, &[], next), &*target, &stream).unwrap();
 
     // The values of page 5 (a page index at the alignment), written through the serving
     // epoch's view of the field, are what the target's view reads.
     const PAGE: u64 = 5;
     let align = layout.appended().next().unwrap().1.align;
-    let at = |cache: &KvCacheMemory| {
+    let at = |cache: &KvStorage| {
         let blocks = cache.blocks(0).unwrap();
         let (values, written, _) = blocks.field(0, "values").unwrap();
         (
@@ -770,7 +769,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
 #[test]
 #[ignore = "requires a GPU"]
 fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
-    use engine::memory::context::{ContextLayout, StateField};
+    use engine::storage::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
@@ -801,7 +800,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
         queue_depth: 2,
         write_protection: proto::config::WriteProtection::Off,
     };
-    let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
+    let mut cache = KvStorage::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
     // Every one of the first eight pages' flags is set, as pages a batch wrote.
     const PAGES: usize = 8;
@@ -852,7 +851,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
 #[test]
 #[ignore = "requires a GPU"]
 fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
-    use engine::memory::context::{ContextLayout, StateField};
+    use engine::storage::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
@@ -894,7 +893,7 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         queue_depth: 2,
         write_protection: proto::config::WriteProtection::Off,
     };
-    let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
+    let mut cache = KvStorage::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
     // Pages 1 to 3 of the keys' class hold all-ones bytes, a NaN as BF16 and as F32, as bytes a
     // state left there.
@@ -948,8 +947,8 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
 #[test]
 #[ignore = "requires a GPU"]
 fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
-    use engine::memory::context::{ContextLayout, StateField};
-    use engine::memory::pool::{CacheRegions, PublishOp};
+    use engine::storage::context::{ContextLayout, StateField};
+    use engine::storage::pool::{CacheRegions, PublishOp};
     use proto::config::WriteProtection;
     use storage::runtime::Page;
 
@@ -1001,7 +1000,7 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     let client1 =
         StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 1).unwrap();
     let mut worker1 =
-        KvCacheMemory::open(make_config(), (device, &[], EPOCH), &*client1, &stream).unwrap();
+        KvStorage::open(make_config(), (device, &[], EPOCH), &*client1, &stream).unwrap();
     worker1
         .set_regions(CacheRegions {
             arena: 0,
@@ -1082,8 +1081,7 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     // published data intact; MutableArena allocates 2 fresh zeroed local segments.
     let client2 =
         StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 2).unwrap();
-    let worker2 =
-        KvCacheMemory::open(make_config(), (device, &[], EPOCH), &*client2, &stream).unwrap();
+    let worker2 = KvStorage::open(make_config(), (device, &[], EPOCH), &*client2, &stream).unwrap();
     assert_eq!(worker2.dual_held_segments(), Some((6, 2)));
     let keys2 = worker2.blocks(0).unwrap().field(0, "keys").unwrap().0;
     assert_eq!(

@@ -14,17 +14,17 @@
 
 use super::device;
 
-use engine::memory::pool::Blocks;
-use engine::memory::pool::View;
+use engine::storage::pool::Blocks;
+use engine::storage::pool::View;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
 use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
-use engine::memory::pool::PageTable;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{FirstUses, Graph, Graphs, Launches};
 use engine::runner::{Forward, Runner};
+use engine::storage::pool::PageTable;
 use engine::worker::{Error, Result};
 use ops::Generation;
 use ops::gemm::WeightOrder;
@@ -119,7 +119,7 @@ impl Tiny {
 /// An appended context the test model attends over none of: one layer of one head of 8 F32
 /// elements, over an arena of no device.
 fn unread() -> Blocks {
-    use engine::memory::context::{ContextLayout, StateField};
+    use engine::storage::context::{ContextLayout, StateField};
 
     let field = |name: &str| StateField {
         name: name.to_owned(),
@@ -129,7 +129,7 @@ fn unread() -> Blocks {
     let keys =
         ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
     let arena =
-        engine::memory::pool::meta_arena(&[keys], (16, DType::F32), (1, 1), Default::default())
+        engine::storage::pool::meta_arena(&[keys], (16, DType::F32), (1, 1), Default::default())
             .expect("an arena of no device");
     arena.blocks(0).expect("its context")
 }

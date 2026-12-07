@@ -49,7 +49,7 @@ use storage::Key;
 use storage::manifest::{Gpu, Request, Storage};
 
 use crate::error::{Error, Result};
-use crate::memory::client::StorageClient;
+use crate::storage::client::StorageClient;
 
 /// What one rank states for the host's derivation: its place among the process's ranks, its
 /// GPU, the weights it needs there as the manifest's storages with the record each is retained
@@ -672,7 +672,7 @@ mod tests {
     use testkit::StorageServer;
 
     use super::*;
-    use crate::memory::client::{StorageLaunch, byte_tensor};
+    use crate::storage::client::{StorageLaunch, byte_tensor};
 
     const DEPLOYMENT: &str = "model";
     const GROUP: &str = "text";

@@ -36,8 +36,8 @@ use engine::batch::cache::ContextPolicy;
 use engine::batch::{
     BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput, Shape, StepMode,
 };
-use engine::memory::pool::layout::align_of;
 use engine::scheduler::{Clock, GraphLimits, Message, ModelCheckpoint, Output, Scheduler};
+use engine::storage::pool::layout::align_of;
 use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
@@ -886,7 +886,7 @@ impl Deployment {
 
     /// The page seed of each cache class: `storage::key::page_seed` of the class's page
     /// identity, the digest of the deployment's weights and the class, as an engine's ranks
-    /// state them (`KvCacheMemory::page_identities`).
+    /// state them (`KvStorage::page_identities`).
     fn seeds(&self) -> Vec<storage::Key> {
         (0..self.cache.len())
             .map(|class| {

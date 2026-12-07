@@ -71,8 +71,8 @@ use tensor::{DType, Tensor};
 use super::layout::MAX_ALIGN;
 use super::segments::{self, PlaneSegment};
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::exclusive::{
+use crate::storage::allocation::Storage;
+use crate::storage::exclusive::{
     CachePlaneRun, CacheSegment, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
 

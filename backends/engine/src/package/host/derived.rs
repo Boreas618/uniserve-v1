@@ -27,7 +27,7 @@ use tensor::{DType, Device, Layout, Shape, Tensor};
 use weights::Provenance;
 use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
 
-use crate::memory::allocation::Storage;
+use crate::storage::allocation::Storage;
 
 use super::is_meta_device;
 

@@ -8,9 +8,9 @@ use storage::runtime::{Class, Group, GroupId, HostAttachment, Medium, Open, Regi
 
 use super::load::{Loaded, LoadedRank};
 use super::model::member_order;
-use crate::memory::pool::CacheLayout;
-use crate::memory::pool::layout::{Class as ArenaClass, Part};
 use crate::runner::step;
+use crate::storage::pool::CacheLayout;
+use crate::storage::pool::layout::{Class as ArenaClass, Part};
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
 /// for `data_parallel` schedulers: the groups that serve requests in the order the schedulers
@@ -552,7 +552,7 @@ pub(crate) struct SwitchHostAttachment {
 ///
 /// Newly attached classes set their sparse `limit` from observed `resident_by_class` (clamped
 /// proportionally within `host_budget`) while setting active `units` strictly from
-/// `needed_by_class` aligned via [`crate::memory::pool::host_pages::page_aligned_units`], so
+/// `needed_by_class` aligned via [`crate::storage::pool::host_pages::page_aligned_units`], so
 /// `cuMemHostRegister_v2` pins only the exact reclaim tail rather than the entire arena. Already
 /// attached classes (`attached_units`: `class -> (current_active, limit_units)`) emit an in-place
 /// growth plan only when `needed_by_class` exceeds `current_active`. Zero estimation formulas or
@@ -610,7 +610,7 @@ pub(crate) fn switch_host_attachments(
         }
         let part_bytes = block_bytes(arena_class).max(1);
         if let Some(&(cur_active, limit_cap)) = attached_units.get(&class_u8) {
-            let target = crate::memory::pool::host_pages::page_aligned_units(
+            let target = crate::storage::pool::host_pages::page_aligned_units(
                 needed, limit_cap, part_bytes, page_size,
             );
             if target <= cur_active {
@@ -668,7 +668,7 @@ pub(crate) fn switch_host_attachments(
             limit_cap.min(max_by_budget)
         };
         let limit_units = u32::try_from(sized.max(1)).unwrap_or(u32::MAX);
-        let active_units = crate::memory::pool::host_pages::page_aligned_units(
+        let active_units = crate::storage::pool::host_pages::page_aligned_units(
             needed,
             limit_units,
             part_bytes,

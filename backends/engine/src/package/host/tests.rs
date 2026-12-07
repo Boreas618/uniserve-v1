@@ -558,18 +558,18 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     };
     // One layer of one head of 8 BF16 elements in blocks of 4 positions, the rows on their
     // slots, each token's slot stated.
-    let field = |name: &str| crate::memory::context::StateField {
+    let field = |name: &str| crate::storage::context::StateField {
         name: name.to_owned(),
         dtype: DType::BF16,
         dims: vec![1, 8],
     };
-    let keys = crate::memory::context::ContextLayout::appended_planes(
+    let keys = crate::storage::context::ContextLayout::appended_planes(
         "kv",
         (0, 0),
         1,
         vec![field("keys"), field("values")],
     );
-    let arena = crate::memory::pool::meta_arena(
+    let arena = crate::storage::pool::meta_arena(
         &[keys],
         (4, DType::BF16),
         (rows as u32, 1),
@@ -942,7 +942,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     }
 
     // 3. `MetaWeights` produces identical keys with `writable = false` for every derived output.
-    let meta = crate::memory::reload::MetaWeights::new();
+    let meta = crate::storage::reload::MetaWeights::new();
     let _ = run_open(&meta, "tc-sysroot-2", "void pack_v1() {}");
     let meta_loads = meta.into_loads();
     let meta_derived: Vec<WeightKey> = meta_loads

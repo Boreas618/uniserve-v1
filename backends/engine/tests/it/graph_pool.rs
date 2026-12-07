@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
-use engine::memory::client::{StorageClient, quota_limit};
-use engine::memory::graph_pool::GraphPool;
 use engine::runner::RunnerId;
+use engine::storage::client::{StorageClient, quota_limit};
+use engine::storage::graph_pool::GraphPool;
 use platform::{DeviceId, DeviceRange, Stream};
 use storage::{Claimant, Client, Role, Scope, StorageTag};
 use testkit::StorageServer;
@@ -44,7 +44,7 @@ fn rank(server: &StorageServer) -> (Client, Arc<StorageClient>) {
         .claim(Claimant::Head, EPOCH, vec![scope], Vec::new())
         .unwrap();
 
-    let launch = engine::memory::client::StorageLaunch {
+    let launch = engine::storage::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: DEPLOYMENT.into(),
         claim: claim.0,

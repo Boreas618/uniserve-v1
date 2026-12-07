@@ -5,7 +5,7 @@
 //! arena of its group's memory, a byte range at a multiple of the page's alignment its allocator
 //! chose (`hlse::allocator`); its completions reach the rank's host [`PageTable`], whose pending
 //! entries this module synchronizes directly into the device [`PageTable<DeviceTableStorage>`].
-//! [`KvCacheMemory`] owns:
+//! [`KvStorage`] owns:
 //!
 //! - the **arena** ([`arena`]): the region's memory at the host's Storage Server, and the rank's
 //!   step pages after it ([`step`]): the spare pages of the request slots' state rings, which no
@@ -28,7 +28,7 @@
 //!
 //! ## Two forms
 //!
-//! [`KvCacheMemory::open`] takes the arena's storage on a device. [`KvCacheMemory::meta`] makes
+//! [`KvStorage::open`] takes the arena's storage on a device. [`KvStorage::meta`] makes
 //! one that holds none: every tensor it lends is a meta tensor of the same shape and element
 //! type, the tables are kept on the host alone, and what needs a device is a refusal. A profile
 //! run and the host tests compute over the second form.
@@ -38,14 +38,14 @@
 //! The runner that holds the arena issues a batch's page work on the worker thread, before the
 //! batch's forward, in this order:
 //!
-//! 1. [`KvCacheMemory::move_pages`]: the moves the buffer pool asked for, each page copied to its
+//! 1. [`KvStorage::move_pages`]: the moves the buffer pool asked for, each page copied to its
 //!    new place on the batch's stream, behind every batch that read it;
-//! 2. [`KvCacheMemory::sync_tables`]: the host [`PageTable`]'s pending entries since the last
+//! 2. [`KvStorage::sync_tables`]: the host [`PageTable`]'s pending entries since the last
 //!    batch, on the batch's stream: the per-page state of the pages placed since is reset, and the
 //!    table rows that changed are written;
-//! 3. [`KvCacheMemory::copy`]: the copies the batch takes, between the arena and the host tier,
+//! 3. [`KvStorage::copy`]: the copies the batch takes, between the arena and the host tier,
 //!    whose event the batch's end waits for;
-//! 4. the batch's state restores ([`KvCacheMemory::copy_states`]): a checkpoint's pages copied
+//! 4. the batch's state restores ([`KvStorage::copy_states`]): a checkpoint's pages copied
 //!    into the live pages of the request that continues from it, then the forward.
 //!
 //! ## Two epochs of one region
@@ -102,9 +102,9 @@ pub use self::tables::{
 };
 use crate::batch::ScheduleOutput;
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::client::StorageClient;
-use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
+use crate::storage::allocation::Storage;
+use crate::storage::client::StorageClient;
+use crate::storage::exclusive::{CachePlaneRun, ExclusiveStorage};
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
@@ -221,7 +221,7 @@ pub struct CacheRegions {
 
 /// Where a rank's part of the arena's units is stated at a Storage Server (`Place`): the arena's
 /// region by name, the device memory its worker group addresses, and its part (its index in the
-/// group). The runs stated there are the arena's at the time ([`KvCacheMemory::plane_runs`]), so
+/// group). The runs stated there are the arena's at the time ([`KvStorage::plane_runs`]), so
 /// a change of the segments the arena holds is stated again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
@@ -234,7 +234,7 @@ pub(crate) struct Placement {
     pub remote: Option<String>,
 }
 
-/// Step pages a shape of a runner holds of its own ([`KvCacheMemory::shape_pages`]): its token
+/// Step pages a shape of a runner holds of its own ([`KvStorage::shape_pages`]): its token
 /// pages in a spare segment of the arena, every offset a byte of the arena. Clones share the storage, which is freed when the last of them drops: every forward
 /// of the shape, and so every graph captured over the pages, holds one.
 #[derive(Clone, Debug)]
@@ -271,7 +271,7 @@ impl ShapePages {
     }
 }
 
-/// Reusable per-step scratch buffers for [`KvCacheMemory::sync_entries`] so steady-state
+/// Reusable per-step scratch buffers for [`KvStorage::sync_entries`] so steady-state
 /// table/reset synchronization performs zero per-step heap allocations.
 #[derive(Default)]
 struct ApplyScratch {
@@ -300,7 +300,7 @@ impl ApplyScratch {
 }
 
 /// The arena of one rank: its storage, tables, per-page state, publisher, workspace and host tier.
-pub struct KvCacheMemory {
+pub struct KvStorage {
     config: KvCacheConfig,
     arena: Arena,
     step: StepPages,
@@ -330,7 +330,7 @@ pub struct KvCacheMemory {
     apply_scratch: ApplyScratch,
 }
 
-impl KvCacheMemory {
+impl KvStorage {
     /// Request slots configured for this arena.
     pub fn slots(&self) -> u32 {
         self.config.slots
@@ -921,7 +921,7 @@ impl KvCacheMemory {
 
     /// The segments the region's memory is made of, in unit order; `None` for an arena that does
     /// not split.
-    pub fn segments(&self) -> Option<&[crate::memory::pool::info::CacheSegment]> {
+    pub fn segments(&self) -> Option<&[crate::storage::pool::info::CacheSegment]> {
         self.arena.segments()
     }
 
@@ -972,10 +972,10 @@ impl KvCacheMemory {
     pub(crate) fn segment_table(
         &self,
         region: u8,
-    ) -> Option<(crate::memory::pool::info::CacheTable, u64)> {
+    ) -> Option<(crate::storage::pool::info::CacheTable, u64)> {
         let subregion = self.arena_subregion(region)?;
         let (segments, held) = self.arena.subregion_segments(subregion)?;
-        let table = crate::memory::pool::info::CacheTable {
+        let table = crate::storage::pool::info::CacheTable {
             segments: segments.to_vec(),
             held,
         };
@@ -1394,7 +1394,7 @@ impl KvCacheMemory {
                 )?)?;
             }
             // Only active batch slots' own allocated blocks are zero-initialized (matching serving
-            // `KvCacheMemory::apply` semantics for masked attention tails and initial recurrent
+            // `KvStorage::apply` semantics for masked attention tails and initial recurrent
             // states); every bystander guard block and unallocated byte stays poisoned.
             for &(offset, len) in active_zero_runs {
                 if len == 0 {
@@ -1433,7 +1433,7 @@ impl KvCacheMemory {
                 )?)?;
             }
             // Only active batch slots' own allocated blocks are zero-initialized (matching serving
-            // `KvCacheMemory::apply` semantics for masked attention tails and initial recurrent
+            // `KvStorage::apply` semantics for masked attention tails and initial recurrent
             // states); every bystander guard block and unallocated byte stays poisoned.
             for &(offset, len) in active_zero_runs {
                 if len == 0 {
@@ -1753,7 +1753,7 @@ impl KvCacheMemory {
     }
 
     /// Returns `(device, needs_host_stream)` so the caller can map temporary switch-time host
-    /// parts and construct a host copy stream outside `KvCacheMemory`'s mutex.
+    /// parts and construct a host copy stream outside `KvStorage`'s mutex.
     pub(crate) fn temporary_host_attach_info(&self) -> Option<(DeviceId, bool)> {
         self.arena
             .device_id()
@@ -2197,17 +2197,17 @@ impl KvCacheMemory {
 ///
 /// Declarations the layout cannot state.
 pub fn meta_arena(
-    contexts: &[crate::memory::context::ContextLayout],
+    contexts: &[crate::storage::context::ContextLayout],
     (positions, stored): (u32, DType),
     (slots, width): (u32, u32),
     step: StepCounts,
-) -> Result<KvCacheMemory> {
+) -> Result<KvStorage> {
     let layout = CacheLayout::new(contexts, positions, stored)?;
     let unit = layout::MAX_ALIGN;
     let units = u32::try_from(layout.fewest_bytes().div_ceil(unit).max(1))
         .map_err(|_| Error::Invalid("an arena of more units than u32".into()))?;
 
-    KvCacheMemory::meta(KvCacheConfig {
+    KvStorage::meta(KvCacheConfig {
         layout: Arc::new(layout),
         units,
         unit_bytes: unit,
@@ -2280,12 +2280,12 @@ mod tests {
 
     use storage::runtime::Page;
 
-    use super::{KvCacheMemory, PendingEntry, StepCounts, meta_arena};
-    use crate::memory::context::{ContextLayout, StateField};
+    use super::{KvStorage, PendingEntry, StepCounts, meta_arena};
+    use crate::storage::context::{ContextLayout, StateField};
 
     /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
     /// out for strided steps of `tokens` tokens.
-    fn arena(tokens: u32) -> KvCacheMemory {
+    fn arena(tokens: u32) -> KvStorage {
         let field = StateField {
             name: "conv".to_owned(),
             dtype: DType::BF16,
@@ -2304,7 +2304,7 @@ mod tests {
     /// The arena of Ergo's two appended attention contexts, a full one and a sliding-window
     /// one, stored in E4M3, beside a recurrent state of one layer, laid out for strided steps of
     /// `tokens` tokens: the state's step pages follow the region, sized by `tokens`.
-    fn windowed_arena(tokens: u32) -> KvCacheMemory {
+    fn windowed_arena(tokens: u32) -> KvStorage {
         let planes = || {
             ["keys", "values"]
                 .map(|name| StateField {
@@ -2476,7 +2476,7 @@ mod tests {
         assert_eq!(cache.tables.live(1, 0).unwrap(), Some(0));
     }
 
-    /// End-to-end GPU test of `KvCacheMemory::open` backed by `TableRing` (`DualMapping`) and
+    /// End-to-end GPU test of `KvStorage::open` backed by `TableRing` (`DualMapping`) and
     /// auto-selected `PerPage`: verifies exact mapped bytes, `apply` flag resets, `move_pages`
     /// metadata copy, `reset_arena`, and multi-slot `TableRing` rotation.
     #[test]
@@ -2507,10 +2507,10 @@ mod tests {
             queue_depth: 2,
             write_protection: proto::config::WriteProtection::Always,
         };
-        let mut cache = KvCacheMemory::open(
+        let mut cache = KvStorage::open(
             config,
             (device, &[], 1),
-            &crate::memory::exclusive::LocalStorage,
+            &crate::storage::exclusive::LocalStorage,
             &stream,
         )
         .unwrap();
@@ -2649,7 +2649,7 @@ mod tests {
             queue_depth: 2,
             write_protection: WriteProtection::Always,
         };
-        let mut cache = KvCacheMemory::meta(config).unwrap();
+        let mut cache = KvStorage::meta(config).unwrap();
         cache
             .set_regions(super::CacheRegions {
                 arena: 0,
@@ -2758,7 +2758,7 @@ mod tests {
     }
 
     fn read_arena_bytes(
-        cache: &KvCacheMemory,
+        cache: &KvStorage,
         unified_offset: u64,
         len: usize,
         stream: &platform::Stream,
@@ -2770,7 +2770,7 @@ mod tests {
     }
 
     fn write_arena_bytes(
-        cache: &KvCacheMemory,
+        cache: &KvStorage,
         unified_offset: u64,
         bytes: &[u8],
         stream: &platform::Stream,
@@ -2818,8 +2818,8 @@ mod tests {
             queue_depth: 2,
             write_protection: WriteProtection::Always,
         };
-        let storage = crate::memory::exclusive::LocalStorage;
-        let mut cache = KvCacheMemory::open(config, (device, &[], 1), &storage, &stream).unwrap();
+        let storage = crate::storage::exclusive::LocalStorage;
+        let mut cache = KvStorage::open(config, (device, &[], 1), &storage, &stream).unwrap();
         cache
             .set_regions(super::CacheRegions {
                 arena: 0,
@@ -3015,7 +3015,7 @@ mod tests {
         use std::ffi::c_void;
 
         const ENV: &str = "HLSE_DUAL_ARENA_FAULT_MODE";
-        const TEST_NAME: &str = "memory::pool::tests::dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu";
+        const TEST_NAME: &str = "storage::pool::tests::dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu";
         const WRITE_PTX: &str = "\
 .version 7.0
 .target sm_80
@@ -3039,7 +3039,7 @@ mod tests {
             let stream = platform::Stream::new(device).unwrap();
             let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
             let layout = hybrid_gpu_layout();
-            let cache = KvCacheMemory::open(
+            let cache = KvStorage::open(
                 super::KvCacheConfig {
                     layout,
                     units: 4,
@@ -3053,7 +3053,7 @@ mod tests {
                     write_protection: WriteProtection::Always,
                 },
                 (device, &[], 1),
-                &crate::memory::exclusive::LocalStorage,
+                &crate::storage::exclusive::LocalStorage,
                 &stream,
             )
             .unwrap();
@@ -3119,7 +3119,7 @@ mod tests {
         let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
         let layout = hybrid_gpu_layout();
 
-        let mut cache = KvCacheMemory::open(
+        let mut cache = KvStorage::open(
             super::KvCacheConfig {
                 layout: std::sync::Arc::clone(&layout),
                 units: 4,
@@ -3133,7 +3133,7 @@ mod tests {
                 write_protection: WriteProtection::Off,
             },
             (device, &[], 1),
-            &crate::memory::exclusive::LocalStorage,
+            &crate::storage::exclusive::LocalStorage,
             &stream,
         )
         .unwrap();

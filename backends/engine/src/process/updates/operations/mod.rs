@@ -39,10 +39,10 @@ use proto::config::Tuning;
 use service::lock;
 
 use super::epoch::{self, PeerModules, ask, at_boundary, resume, stopped};
-use crate::memory::client::StorageClient;
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{Bounded, Message};
+use crate::storage::client::StorageClient;
 use crate::worker::Worker;
 
 /// Puts the engine to sleep (`asleep = true`, `docs/admin.md`, Operations): every scheduler drains

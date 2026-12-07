@@ -64,7 +64,7 @@ use tensor::DType;
 
 use crate::batch::cache::ContextPolicy;
 use crate::error::{Error, Result};
-use crate::memory::context::{ContextLayout, StateField};
+use crate::storage::context::{ContextLayout, StateField};
 
 /// The byte alignment of every field's part in a page, and of every page: a multiple of every
 /// element size and of the widest vector access a kernel makes (`hlse::context::PAGE_ALIGN`).
@@ -678,7 +678,7 @@ impl CacheLayout {
 
     /// The device bytes the per-page state takes for `bytes` of arena: per appended context, a
     /// written flag per page index at its alignment and an F32 scale per page index of each field
-    /// stored in E4M3 (`crate::memory::pool`), rounded up.
+    /// stored in E4M3 (`crate::storage::pool`), rounded up.
     pub fn per_page_bytes(&self, bytes: u64) -> u64 {
         self.appended()
             .map(|(_, appended)| {

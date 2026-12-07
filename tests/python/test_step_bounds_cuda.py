@@ -1,7 +1,7 @@
 """A step's kernels over an arena whose tail was given back.
 
 The arena is one reservation of device addresses, as the base lays it out
-(``backends/engine/src/memory/pool/arena.rs``): the region's units, then the
+(``backends/engine/src/storage/pool/arena.rs``): the region's units, then the
 step pages, then a spare segment that is reserved and never mapped. A give-back
 unmaps the region's last unit. A step then runs the kernels that turn a table
 entry or a ring page into an address: ``prepare_inputs`` states each token's

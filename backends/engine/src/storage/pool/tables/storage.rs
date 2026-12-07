@@ -28,8 +28,8 @@ use tensor::{DType, Tensor};
 
 use super::TableEntry;
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::pool::layout::CacheLayout;
+use crate::storage::allocation::Storage;
+use crate::storage::pool::layout::CacheLayout;
 
 /// A table entry that names no page (`hlse` kernels read `u32::MAX` as none).
 pub(crate) const NO_PAGE: u32 = u32::MAX;
@@ -1962,7 +1962,7 @@ impl PageTableStorage for LinearTableStorage {
 }
 
 /// Static enum dispatch over [`TableRingStorage`], [`LinearTableStorage`], and
-/// [`MetaTableStorage`] for runtime-configured cache owners (`KvCacheMemory`).
+/// [`MetaTableStorage`] for runtime-configured cache owners (`KvStorage`).
 pub enum DeviceTableStorage {
     Ring(Box<TableRingStorage>),
     Linear(LinearTableStorage),

@@ -46,11 +46,11 @@ PROMPTS = (
 
 #: The device's allocation granularity, which a weight of its own
 #: allocation takes its length rounded up to
-#: (``backends/engine/src/memory/weights/``).
+#: (``backends/engine/src/storage/weights/``).
 GRANULARITY = 2 << 20
 
 #: The line the rank logs once its layer stack lies in host storage
-#: (``backends/engine/src/memory/offload.rs``).
+#: (``backends/engine/src/storage/offload.rs``).
 OFFLOADED = "the rank keeps its layer stack's weights in host storage"
 
 

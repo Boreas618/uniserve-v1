@@ -88,7 +88,7 @@ mod tests {
     use tensor::DType;
 
     use super::*;
-    use crate::memory::context::{ContextLayout, StateField};
+    use crate::storage::context::{ContextLayout, StateField};
 
     fn layout() -> CacheLayout {
         let field = |name: &str, dims: &[usize]| StateField {

@@ -24,7 +24,7 @@
 //! | [`executor`] | A scheduler's executor: the [`Executor`](executor::Executor) trait the scheduler calls and [`WorkerExecutor`](executor::WorkerExecutor), which numbers a group's jobs and hands them to the workers of the group on this node and to peers on other nodes; the peer link | one waiter per worker group |
 //! | [`worker`] | One [`Worker`](worker::Worker) per device, the only thread that issues on its streams: its job queue, sequences, watchdog, the completion of its jobs | one per device |
 //! | [`runner`] | The runners (causal language model, encoder, vision, denoiser, decoder, media host), graphs, buckets, the sampler | worker |
-//! | [`memory`] | A rank's memory: block tables, product buffers, the KV cache's planes, recurrent state, weights, the division of the quota, the client of the Storage Server (head and rank) | worker, start |
+//! | [`storage`] | A rank's storage: [`PageTable`](storage::pool::PageTable), [`KvStorage`](storage::pool::KvStorage) KV cache planes and recurrent state, weights, [`CapacityPlanner`](storage::capacity::CapacityPlanner), and the Storage Server client (head and rank) | worker, start |
 //! | `profiling`, `parallel` | The probes' device stamps, range markers and CUPTI's always-on counters; the host groups ranks agree over | worker, start |
 //! | [`modules`] | The built-in kernel package as the base registry and the compile jobs of the modules the profile runs name | start, jobs |
 
@@ -33,7 +33,6 @@ pub mod command;
 mod error;
 pub mod executor;
 mod heap;
-pub mod memory;
 pub mod modules;
 mod package;
 mod parallel;
@@ -42,6 +41,7 @@ mod profiling;
 mod reaper;
 pub mod runner;
 pub mod scheduler;
+pub mod storage;
 pub mod worker;
 
 pub use process::ingress::handlers;

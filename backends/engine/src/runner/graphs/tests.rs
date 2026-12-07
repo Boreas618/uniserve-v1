@@ -11,8 +11,8 @@ use crate::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as Batch
 use ops::gemm::WeightOrder;
 use ops::{ExpertExchange, ForwardBatch};
 
-use crate::memory::pool::Blocks;
-use crate::memory::pool::View;
+use crate::storage::pool::Blocks;
+use crate::storage::pool::View;
 use ops::fill;
 use ops::{Generation, Image};
 use tensor::{DType, Device, Tensor};
@@ -21,9 +21,9 @@ use storage::runtime::GroupId;
 
 use super::{FirstUses, Graphs, Prepared};
 use crate::error::{Error, Result};
-use crate::memory::pool::PageTable;
 use crate::runner::buckets::Bucket;
 use crate::runner::{Forward, Runner};
+use crate::storage::pool::PageTable;
 use testkit::serving::unlaunched_kernel;
 
 const VOCABULARY: usize = 32;
@@ -116,7 +116,7 @@ impl Tiny {
 /// An appended context the test model attends over none of: one layer of one head of 8 BF16
 /// elements, over an arena of no device.
 fn unread() -> Blocks {
-    use crate::memory::context::{ContextLayout, StateField};
+    use crate::storage::context::{ContextLayout, StateField};
 
     let field = |name: &str| StateField {
         name: name.to_owned(),
@@ -126,7 +126,7 @@ fn unread() -> Blocks {
     let keys =
         ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
     let arena =
-        crate::memory::pool::meta_arena(&[keys], (16, DType::BF16), (1, 1), Default::default())
+        crate::storage::pool::meta_arena(&[keys], (16, DType::BF16), (1, 1), Default::default())
             .unwrap();
     arena.blocks(0).unwrap()
 }

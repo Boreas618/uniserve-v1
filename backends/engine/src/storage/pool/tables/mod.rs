@@ -37,12 +37,12 @@ pub use self::storage::{
 };
 pub(crate) use self::storage::{NO_PAGE, STAGING_BYTES, StepDescLayout, TableRing};
 use crate::error::{Error, Result};
-use crate::memory::pool::layout::CacheLayout;
+use crate::storage::pool::layout::CacheLayout;
 
 /// Borrowed view of one pending host position update in [`PageTable::pending`].
 ///
 /// Replaces the old heap-allocated `Vec<Change>` / `Origin` intermediate queue: runners and
-/// [`KvCacheMemory`](super::KvCacheMemory) inspect pending updates directly without cloning page
+/// [`KvStorage`](super::KvStorage) inspect pending updates directly without cloning page
 /// vectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingEntry<'a> {
@@ -408,7 +408,7 @@ impl PageTable<LinearTableStorage> {
 }
 
 impl PageTable<DeviceTableStorage> {
-    /// Creates a runtime-dispatched meta page table for `KvCacheMemory::meta`.
+    /// Creates a runtime-dispatched meta page table for `KvStorage::meta`.
     pub(crate) fn meta_device(layout: &CacheLayout, slots: u32, width: u32) -> Result<Self> {
         let mirror = DenseTableMirror::new(layout, slots, width)?;
         Ok(Self {

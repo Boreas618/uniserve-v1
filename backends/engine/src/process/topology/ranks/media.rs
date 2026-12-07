@@ -3,7 +3,7 @@
 //! requests: its prompt's features and conditioning keyed by content, its latents overwritten).
 //!
 //! Such a rank holds the same owners as a text rank, laid out from the contexts the model
-//! declares and nothing else (`crate::memory::pool::layout`):
+//! declares and nothing else (`crate::storage::pool::layout`):
 //!
 //! - its arena holds the classes of the model's overwritten contexts alone, a checkpoint after
 //!   every position since no appended class sets a block size (`super::memory::block_positions`),
@@ -317,8 +317,8 @@ mod tests {
     use hlse::request::Media;
 
     use super::{Placement, capacity_records, media_peaks, media_region, planned_peaks};
-    use crate::memory::capacity::CapacityPlanner;
     use crate::runner::media::Measured;
+    use crate::storage::capacity::CapacityPlanner;
 
     const GB: u64 = 1 << 30;
 

@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 use platform::{DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::client::StorageClient;
+use crate::storage::allocation::Storage;
+use crate::storage::client::StorageClient;
 
 /// The host NUMA node closest to `device`, on which a part the device copies to and from lies,
 /// so the copies cross no link between nodes; `None` when the device does not state one.

@@ -9,8 +9,8 @@ use super::storage::{
     coalesce_writes,
 };
 use super::*;
-use crate::memory::context::{ContextLayout, StateField};
-use crate::memory::pool::layout::Class;
+use crate::storage::context::{ContextLayout, StateField};
+use crate::storage::pool::layout::Class;
 
 const GROUP: GroupId = GroupId(0);
 const ARENA: u8 = 0;
@@ -1510,7 +1510,7 @@ fn table_ring_rotates_with_behind_leases_catches_up_deltas_and_stages_step_desc(
 #[ignore = "requires a CUDA device"]
 fn table_ring_hardware_fault_isolation() {
     const MODE_ENV: &str = "HLSE_TABLE_RING_FAULT_MODE";
-    const TEST_NAME: &str = "memory::pool::tables::tests::table_ring_hardware_fault_isolation";
+    const TEST_NAME: &str = "storage::pool::tables::tests::table_ring_hardware_fault_isolation";
     if let Ok(mode) = std::env::var(MODE_ENV) {
         let layout = layout();
         let device = DeviceId(0);

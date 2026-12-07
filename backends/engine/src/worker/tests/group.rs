@@ -961,7 +961,7 @@ struct HeldArena {
     /// What the stream waits for: it runs on once the flag holds 1.
     flag: Arc<platform::DeviceAllocation>,
     /// The arena's memory, which the hooks it hands out share.
-    cache: Arc<Mutex<crate::memory::pool::KvCacheMemory>>,
+    cache: Arc<Mutex<crate::storage::pool::KvStorage>>,
     /// The lease of the arena's view, from its first byte.
     base: platform::Lease,
 }
@@ -970,8 +970,8 @@ impl HeldArena {
     /// An arena of eight units of the device's allocation granularity on GPU 0, laid out for
     /// one appended context of one layer, in storage the process allocates for itself.
     fn open() -> Self {
-        use crate::memory::context::{ContextLayout, StateField};
-        use crate::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory};
+        use crate::storage::context::{ContextLayout, StateField};
+        use crate::storage::pool::{CacheLayout, KvCacheConfig, KvStorage};
 
         let device = platform::DeviceId(0);
         let stream = platform::Stream::new(device).unwrap();
@@ -997,10 +997,10 @@ impl HeldArena {
             queue_depth: 2,
             write_protection: proto::config::WriteProtection::Off,
         };
-        let cache = KvCacheMemory::open(
+        let cache = KvStorage::open(
             config,
             (device, &[], 1),
-            &crate::memory::exclusive::LocalStorage,
+            &crate::storage::exclusive::LocalStorage,
             &stream,
         )
         .unwrap();

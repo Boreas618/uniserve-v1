@@ -1451,7 +1451,7 @@ impl Scheduler {
             if group.capacity.buckets != *buckets {
                 group.capacity.buckets = buckets.clone().into();
                 let calls = buckets.iter().map(|shape| shape.rows).max();
-                let window = crate::memory::capacity::CapacityPlanner::call_window(
+                let window = crate::storage::capacity::CapacityPlanner::call_window(
                     group.config.queue_depth,
                     calls.unwrap_or(1).max(1) as usize,
                 );

@@ -678,7 +678,7 @@ pub struct FabricExport {
 /// field of a unit: for each unit `u` in `first..first + count`, `bytes`
 /// bytes at `offset + (u - first) * bytes` of the retained exclusive tensor
 /// `key` at `location`. This is the content of a rank's cache plane run
-/// (`engine::memory::pool::info::CachePlaneRun`), with the GPU stated as the location.
+/// (`engine::storage::pool::info::CachePlaneRun`), with the GPU stated as the location.
 ///
 /// A unit is not one byte range: its value planes, flags, scales and state
 /// planes are fields of their own. The runs of one field hold that field's

@@ -841,7 +841,7 @@ pub(crate) mod output {
     pub(crate) const DENIED: u32 = 1;
 
     /// The bit of a `prepare_inputs` row's refusals for an entry that names a page past the arena's
-    /// held extent (`crate::memory::pool::Extent`).
+    /// held extent (`crate::storage::pool::Extent`).
     pub(crate) const BEYOND: u32 = 2;
 
     /// What a call one of whose entries names a page past the arena's held extent is failed with.

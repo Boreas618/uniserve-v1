@@ -95,11 +95,11 @@ use super::graphs::{FirstUses, Graphs};
 use super::{Forward, HostForward, Runner, performed};
 use crate::batch::{BatchOutput, MediaOutput, MediaRow, ScheduleOutput};
 use crate::error::{Error, Result};
-use crate::memory::context::ContextLayout;
-use crate::memory::pool::{KvCacheMemory, PageTable};
 use crate::package::processor::{Modules, Processors};
 use crate::package::{MediaCall, PackageModel};
 use crate::process::topology::ranks::{Partitioning, Placement};
+use crate::storage::context::ContextLayout;
+use crate::storage::pool::{KvStorage, PageTable};
 
 /// The buffers holding a media request's video and soundtrack once its last call ran.
 const RGB: &str = "rgb";
@@ -251,7 +251,7 @@ pub(crate) struct MediaRunner {
     /// The bytes of host values one call copies to the device ([`Measured::inputs`]), staged
     /// through a page-locked buffer of the call's.
     staging: usize,
-    cache: Arc<Mutex<KvCacheMemory>>,
+    cache: Arc<Mutex<KvStorage>>,
     contexts: Vec<ContextLayout>,
     partitionings: BTreeMap<String, Partitioning>,
     /// The request each slot holds buffers of, by slot.
@@ -377,7 +377,7 @@ impl MediaRunner {
         (functions, captures): (Vec<String>, Captures),
         (graphs, buffers, staging): (Graphs, Option<ops::Context>, u64),
         stream: Option<Stream>,
-        cache: Arc<Mutex<KvCacheMemory>>,
+        cache: Arc<Mutex<KvStorage>>,
         partitionings: BTreeMap<String, Partitioning>,
         (processors, modules): (Arc<Processors>, Modules),
         (group, position, placements): (

@@ -20,11 +20,11 @@ use super::{
     Result, Started, Watermark, admitted, alone, empty, forwards,
 };
 use crate::batch::{BatchOutput, ScheduleOutput};
-use crate::memory::pool::{BlockCopy, PageTable};
 use crate::profiling;
 use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Retargeted;
+use crate::storage::pool::{BlockCopy, PageTable};
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;

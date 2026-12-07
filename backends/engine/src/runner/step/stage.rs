@@ -67,7 +67,7 @@ pub(crate) mod columns {
     //! ## Recurrent state
     //!
     //! A model that keeps a recurrent state keeps each request's state in pages of the arena, which
-    //! its row of the state table names (`crate::memory::pool`): `prepare_inputs` reads the row's
+    //! its row of the state table names (`crate::storage::pool`): `prepare_inputs` reads the row's
     //! live pages and the pages of the checkpoint it keeps from the table of the row's slot, so no
     //! column states them. Each request slot's state ring is its live pages and the runner's spares
     //! for the slot, with the ring page that holds the state now in the slots' rotation table: a row
@@ -98,7 +98,7 @@ pub(crate) mod columns {
     //!
     //! Every page `prepare_inputs` turns into an address is checked on the device against
     //! [`Column::Bound`]: a KV page or a state page against the extent of the arena's region it held
-    //! when the step was staged (`crate::memory::pool::Extent`), a spare ring page against the
+    //! when the step was staged (`crate::storage::pool::Extent`), a spare ring page against the
     //! mapped step pages the runner's state lies in, the arena's own or a spare segment's. A
     //! column, not a word the arena writes, so every replay reads the bounds of its own step, in the
     //! order the worker issued the steps and the arena's changes of segments: a give-back shrinks the
@@ -133,8 +133,8 @@ pub(crate) mod columns {
 
     use crate::batch::columns;
     use crate::error::{Error, Result};
-    use crate::memory::pool::PageTable;
     use crate::runner::buckets::Bucket;
+    use crate::storage::pool::PageTable;
     use ops::allocator::ALIGNMENT;
     use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
@@ -1269,10 +1269,10 @@ pub(crate) mod content {
 
     use crate::batch::{ScheduleOutput, VisionRows};
     use crate::error::{Error, Result};
-    use crate::memory::allocation::Storage;
-    use crate::memory::context::StateField;
     use crate::package::PackageModel;
     use crate::package::media::HostMedia;
+    use crate::storage::allocation::Storage;
+    use crate::storage::context::StateField;
 
     /// The `(operator, key)` of each kernel a profile run launched.
     type LaunchKeys = Vec<(Cow<'static, str>, String)>;
@@ -1679,7 +1679,7 @@ pub(crate) mod slots {
 
     use super::columns::slot_row;
     use crate::error::{Error, Result};
-    use crate::memory::allocation::Storage;
+    use crate::storage::allocation::Storage;
 
     /// A future column that holds no proposal (`hlse::progress`): no step computes it, and
     /// `prepare_inputs` embeds id 0 for it.

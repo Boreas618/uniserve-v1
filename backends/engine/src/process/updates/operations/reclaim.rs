@@ -36,12 +36,12 @@ use proto::config::EngineConfig;
 use service::lock;
 use storage::protocol::Event;
 
-use crate::memory::client::{ReclaimGpuInfo, StorageClient};
-use crate::memory::pool::info::DualReclaimInfo;
 use crate::process::topology::binding::WeightBinding;
 use crate::process::topology::ranks::switch_host_attachments;
 use crate::process::updates::epoch::{self, ask, stopped};
 use crate::scheduler::{Bounded, Message};
+use crate::storage::client::{ReclaimGpuInfo, StorageClient};
+use crate::storage::pool::info::DualReclaimInfo;
 
 /// Unsolicited reclaim signals delivered from the Storage Server head connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1933,7 +1933,7 @@ fn ensure_switch_host_attached(
     let host_budget = (host_available / 2)
         .min(host_available.saturating_sub(reserve))
         .saturating_sub(already_bytes);
-    let page_size = crate::memory::pool::host_pages::os_page_size();
+    let page_size = crate::storage::pool::host_pages::os_page_size();
     let plans = {
         let head = lock(head);
         let (open, _) = epoch::session(&head)?;

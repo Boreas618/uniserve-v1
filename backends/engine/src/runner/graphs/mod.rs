@@ -407,14 +407,14 @@ pub struct Graphs {
     eager_staging: RefCell<Option<Arc<platform::PinnedBuffer>>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
     /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
-    arena: RefCell<Option<crate::memory::pool::Extent>>,
+    arena: RefCell<Option<crate::storage::pool::Extent>>,
     state: RefCell<State>,
 }
 
 impl Graphs {
     /// Lends these graphs the device arena their forwards address by index: every replay and
     /// eager forward leases its held extent as it is issued ([`Graphs::launch_leases`]).
-    pub(crate) fn lend_arena(&self, extent: crate::memory::pool::Extent) {
+    pub(crate) fn lend_arena(&self, extent: crate::storage::pool::Extent) {
         *self.arena.borrow_mut() = Some(extent);
     }
 
@@ -427,7 +427,7 @@ impl Graphs {
     ///
     /// The arena's held extent reaches past its storage ([`Extent::lease`]).
     ///
-    /// [`Extent::lease`]: crate::memory::pool::Extent::lease
+    /// [`Extent::lease`]: crate::storage::pool::Extent::lease
     fn launch_leases(&self, cuda: &Cuda) -> Result<Event<Recording>> {
         let mut issued = Event::recording(&cuda.stream);
         issued.hold(cuda.region.clone());

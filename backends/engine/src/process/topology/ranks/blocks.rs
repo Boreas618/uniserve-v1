@@ -23,7 +23,7 @@ use proto::config::{
     BlockConfig, BlockWeights, DEFAULT_BLOCK, HeadProjection, SequenceParallel, WorkerGroupConfig,
 };
 
-use crate::memory::offload::Scope;
+use crate::storage::offload::Scope;
 
 /// The axes of a model-parallel block in the order its places run over them, fastest first.
 const AXES: [Axis; 4] = [Axis::Sequence, Axis::Tensor, Axis::Gather, Axis::Pipeline];

@@ -60,7 +60,7 @@
 //! and the captured graphs of a rank hold that lease, so the mapping outlives a store that forgot
 //! it for as long as any of them reads it. An expert redistribution
 //! (`docs/admin.md`, "Expert redistribution") keeps it: the model is loaded again in the new
-//! expert order beside the weights that serve ([`Reload`](crate::memory::reload::Reload)), each
+//! expert order beside the weights that serve ([`Reload`](crate::storage::reload::Reload)), each
 //! weight whose key changed is published where the one it replaces lies (in an allocation of the
 //! same length, or at the same offset of a shared allocation of its own), and
 //! [`WeightStore::rebind`] then maps each replacement's allocation at the address of the weight
@@ -93,11 +93,11 @@ use self::convert::Converter;
 pub(crate) use self::layout::refusal;
 use self::layout::{allocation_bytes, byte_length, packed_offset, weight_name};
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::client::{StorageClient, byte_tensor};
-use crate::memory::manifest;
-use crate::memory::offload::{HostLayers, Plan, Scope};
-pub(crate) use crate::memory::storage_key;
+use crate::storage::allocation::Storage;
+use crate::storage::client::{StorageClient, byte_tensor};
+use crate::storage::manifest;
+use crate::storage::offload::{HostLayers, Plan, Scope};
+pub(crate) use crate::storage::storage_key;
 use service::lock;
 
 /// One granted storage in a batch allocation: `(storage_id, record, descriptor)`.
@@ -234,7 +234,7 @@ struct State {
 /// which the store records: [`WeightStore::finish`] or [`WeightStore::abandon`] ends the load
 /// and returns its order. A position in that order identifies a weight across two loads, which
 /// is what pairs each serving weight with its replacement although their keys differ
-/// ([`paired`](crate::memory::reload::paired)).
+/// ([`paired`](crate::storage::reload::paired)).
 pub struct WeightStore {
     client: Arc<StorageClient>,
     /// The device this store's weights are mapped on.
@@ -444,7 +444,7 @@ impl WeightStore {
     /// The device bytes the GPU's quota counts for a storage of `length` bytes of its own: its
     /// length rounded up to the granularity the server creates storage in.
     pub(crate) fn storage_bytes(&self, length: u64) -> u64 {
-        crate::memory::capacity::CapacityPlanner::allocation_bytes(length, self.granularity as u64)
+        crate::storage::capacity::CapacityPlanner::allocation_bytes(length, self.granularity as u64)
     }
     /// Runs `read` over the lease of the record `key` the Storage Server retains on the store's
     /// GPU, mapped read-only for the call alone, then ends this rank's retention of it; `None`,
@@ -961,7 +961,7 @@ impl WeightStore {
 
     /// Puts each pair's replacement at the address of the weight that serves, and ends the
     /// rank's retention of the weights replaced. Each pair is the key that serves and the key
-    /// that takes its place ([`paired`](crate::memory::reload::paired)).
+    /// that takes its place ([`paired`](crate::storage::reload::paired)).
     ///
     /// The address is what the rank's captured graphs and its modules' tensors hold, so it
     /// stays; the allocation behind it becomes the replacement's, which the Storage Server

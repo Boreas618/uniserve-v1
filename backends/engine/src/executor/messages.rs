@@ -37,10 +37,10 @@ use storage::runtime::{
 };
 
 use crate::batch::{BatchOutput, Capacity, ErrorCode, ScheduleOutput};
-use crate::memory::capacity::Room;
-use crate::memory::client::ReclaimGpuInfo;
-use crate::memory::pool::info::{CacheTable, SegmentReach};
-use crate::memory::weights::WeightsUpdated;
+use crate::storage::capacity::Room;
+use crate::storage::client::ReclaimGpuInfo;
+use crate::storage::pool::info::{CacheTable, SegmentReach};
+use crate::storage::weights::WeightsUpdated;
 use crate::worker::capture::Key;
 
 /// Unsolicited Storage Server reclaim signal relayed from a peer host's local head connection to
@@ -281,7 +281,7 @@ pub enum DataOperation {
         target_region: u8,
         count: u32,
     },
-    /// Responds with authoritative [`crate::memory::pool::info::DualReclaimInfo`] for `region`
+    /// Responds with authoritative [`crate::storage::pool::info::DualReclaimInfo`] for `region`
     /// across `groups`, or `None` outside `"always"` dual-arena mode.
     DualReclaimInfo { groups: Vec<GroupId>, region: u8 },
     /// Parks `count` tail physical segments of `region` into the dual-arena free pool across every
@@ -475,7 +475,7 @@ pub(crate) enum OperatedReply {
     /// Per-GPU reclaim context from a peer host's Storage Server (`DataOperation::ReclaimGpuInfo`).
     ReclaimGpuInfo(ReclaimGpuInfo),
     /// Authoritative dual-arena ownership/mapping snapshot for reclaim (`DualReclaimInfo`).
-    DualReclaim(Option<crate::memory::pool::info::DualReclaimInfo>),
+    DualReclaim(Option<crate::storage::pool::info::DualReclaimInfo>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -787,7 +787,7 @@ mod link_tests {
     };
     use crate::batch::cache::ContextPolicy;
     use crate::batch::{self, Capacity, ErrorCode, TimingCounters};
-    use crate::memory::client::ReclaimGpuInfo;
+    use crate::storage::client::ReclaimGpuInfo;
 
     /// Returns `message` as a receiver decodes it from the payload a sender encoded.
     fn round_trip<M: Message>(message: &M) -> M {
@@ -1117,7 +1117,7 @@ mod link_tests {
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::DualReclaim(Some(
-                    crate::memory::pool::info::DualReclaimInfo {
+                    crate::storage::pool::info::DualReclaimInfo {
                         peer_region: 0,
                         mapped: 4,
                         peer_mapped: 2,

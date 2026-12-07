@@ -1,10 +1,10 @@
 //! KV-plane segment release, creation, sleep, and quota sizing for [`WeightBinding`].
 
 use super::*;
-use crate::memory::capacity::CapacityPlanner;
-use crate::memory::client::unit_runs;
-use crate::memory::pool::info::{DualReclaimInfo, SegmentReach};
 use crate::process::topology::ranks::Place;
+use crate::storage::capacity::CapacityPlanner;
+use crate::storage::client::unit_runs;
+use crate::storage::pool::info::{DualReclaimInfo, SegmentReach};
 
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
@@ -861,7 +861,7 @@ impl WeightBinding {
 
     /// The cache layout and total arena bytes of the first local rank that holds a KV cache;
     /// `None` for an engine of no rank (such as CPU-only control tests).
-    pub(crate) fn cache_layout(&self) -> Option<(Arc<crate::memory::pool::CacheLayout>, u64)> {
+    pub(crate) fn cache_layout(&self) -> Option<(Arc<crate::storage::pool::CacheLayout>, u64)> {
         for rank in &self.ranks {
             let rank = lock(rank);
             if let Some(cache) = rank.cache.as_ref() {
@@ -895,7 +895,7 @@ impl WeightBinding {
     }
 
     /// Local ranks' side of [`Self::attach_temporary_host_parts`]. Maps and pins every rank's
-    /// host parts in parallel WITHOUT holding `KvCacheMemory`'s mutex so live decode steps never
+    /// host parts in parallel WITHOUT holding `KvStorage`'s mutex so live decode steps never
     /// stall on Storage Server `HostPart` creation or `cuMemHostRegister`, then registers the new
     /// host region numbers and copy part bits on each rank's [`PageTable`] before returning.
     pub(crate) fn attach_temporary_host_parts_here(
@@ -952,7 +952,7 @@ impl WeightBinding {
                 .map(
                     |(device, client, cache, worker, part, placement, needs_stream)| {
                         scope.spawn(move || -> Result<()> {
-                            let mapped = crate::memory::pool::HostCache::map_temporary(
+                            let mapped = crate::storage::pool::HostCache::map_temporary(
                                 (host_parts, &client),
                                 device,
                                 map_entries,
@@ -1291,7 +1291,7 @@ impl WeightBinding {
         target_region: u8,
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        use crate::memory::pool::{ArenaSubregion, MigrationDirection};
+        use crate::storage::pool::{ArenaSubregion, MigrationDirection};
         const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
         const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1519,7 +1519,7 @@ impl WeightBinding {
     ) -> Result<Option<(u32, u32, u32, u32)>>
     where
         F: Fn(
-                &Mutex<KvCacheMemory>,
+                &Mutex<KvStorage>,
                 &StorageClient,
                 Option<&AtomicU64>,
             ) -> Result<Option<(u32, u32, u32, u32)>>
@@ -1565,7 +1565,7 @@ impl WeightBinding {
 }
 
 type DualRankTarget = (
-    Arc<Mutex<KvCacheMemory>>,
+    Arc<Mutex<KvStorage>>,
     Arc<StorageClient>,
     Option<Arc<AtomicU64>>,
 );
@@ -1610,8 +1610,8 @@ fn agree_dual_reclaim(
 
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
 /// lies: the runs of the segments the arena holds now, with its pages' layout
-/// (`KvCacheMemory::unit_layout`), under the placement the rank's open made
-/// (`KvCacheMemory::placement`). The server resolves a lent unit through the runs a rank placed,
+/// (`KvStorage::unit_layout`), under the placement the rank's open made
+/// (`KvStorage::placement`). The server resolves a lent unit through the runs a rank placed,
 /// so they follow every release and creation of segments. A peer's rank, whose units the
 /// scheduler node states, or a rank whose arena is not retained at a Storage Server, places
 /// nothing here.
@@ -1619,7 +1619,7 @@ fn agree_dual_reclaim(
 /// # Errors
 ///
 /// The server's refusal or the connection's failure.
-fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
+fn place_units(client: &StorageClient, cache: &Mutex<KvStorage>) -> Result<()> {
     let entries: Vec<_> = {
         let cache = lock(cache);
         // A peer's rank's units are stated by the scheduler node ([`WeightBinding::place_peers`]).

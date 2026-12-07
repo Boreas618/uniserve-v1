@@ -27,8 +27,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::batch::philox::DrawAddress;
 use crate::batch::{Columns, Row, Rows, StepMode};
-use crate::memory::pool::CacheLayout;
 use crate::runner::buckets::Bucket;
+use crate::storage::pool::CacheLayout;
 
 use super::poison;
 
@@ -1141,7 +1141,7 @@ where
         let non_arena = non_arena_bytes_for_plan(slots, &plan.all_buckets);
         let arena_budget = avail_bytes.checked_sub(non_arena)?;
         let placed = poison::build_poison_layout(layout, &plan.full.pages, Some(arena_budget));
-        let unit = crate::memory::pool::layout::MAX_ALIGN;
+        let unit = crate::storage::pool::layout::MAX_ALIGN;
         let units = placed.total_bytes.div_ceil(unit);
         let arena_bytes = units.saturating_mul(unit);
         (arena_bytes <= arena_budget).then(|| non_arena.saturating_add(arena_bytes))

@@ -8,7 +8,7 @@
 //! | Module | Holds |
 //! | --- | --- |
 //! | [`allocation`] | [`Storage`](allocation::Storage): one allocation the rank owns or maps, and the tensor over a window of it that execution lends to a forward |
-//! | [`pool`] | [`KvCacheMemory`](pool::KvCacheMemory): the rank's device arena of request pages, its unified [`PageTable`](pool::PageTable) and host tier, lent to a forward as the blocks of the model's appended contexts ([`Blocks`](pool::Blocks)) |
+//! | [`pool`] | [`KvStorage`](pool::KvStorage): the rank's device arena of request pages, its unified [`PageTable`](pool::PageTable) and host tier, lent to a forward as the blocks of the model's appended contexts ([`Blocks`](pool::Blocks)) |
 //! | [`context`] | The layout of the contexts a model declares, as the base derives it: each one's declaration ([`ContextLayout`](context::ContextLayout)) and the fields of an overwritten context's layers |
 //! | [`client`] | [`StorageClient`](client::StorageClient): the rank's connection to the Storage Server, the exclusive storages it takes there and its share of each GPU's quota |
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |

@@ -62,7 +62,7 @@
 //!    process, which its start reserved, and the head grants them; the schedulers grow their
 //!    regions.
 //!
-//! Each returns its ranks' segment tables ([`crate::memory::pool::info::CacheTable`]), whose
+//! Each returns its ranks' segment tables ([`crate::storage::pool::info::CacheTable`]), whose
 //! segment `i` holds the units from the sum of the units of the segments before it. An epoch switch
 //! changes no plane: two epochs of one layout name the same regions and map the same segments, and
 //! nothing of the cache is passed on or adopted.
@@ -97,14 +97,14 @@ use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, OperatedReply, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
-use crate::memory::capacity::CapacityPlanner;
-use crate::memory::client::{ReclaimGpuInfo, StorageClient, quota_limit};
-use crate::memory::graph_pool::{GraphPool, Usage};
-use crate::memory::pool::KvCacheMemory;
-use crate::memory::pool::host_pages::HostParts;
-use crate::memory::pool::info::CacheTable;
-use crate::memory::reload::{MetaWeights, Reload, paired};
-use crate::memory::weights::WeightStore;
+use crate::storage::capacity::CapacityPlanner;
+use crate::storage::client::{ReclaimGpuInfo, StorageClient, quota_limit};
+use crate::storage::graph_pool::{GraphPool, Usage};
+use crate::storage::pool::KvStorage;
+use crate::storage::pool::host_pages::HostParts;
+use crate::storage::pool::info::CacheTable;
+use crate::storage::reload::{MetaWeights, Reload, paired};
+use crate::storage::weights::WeightStore;
 use crate::worker::completion::Status;
 use platform::{DeviceId, Nvml, Stream};
 use proto::request::wire::{DeviceMemory, PoolMemory, WeightLoad};
@@ -243,7 +243,7 @@ pub(crate) struct Rank {
     /// The weights the rank serves from, which a second load publishes beside.
     pub weights: Arc<WeightStore>,
     /// The rank's KV cache, on a rank that keeps one.
-    pub cache: Option<Arc<Mutex<KvCacheMemory>>>,
+    pub cache: Option<Arc<Mutex<KvStorage>>>,
     /// The device's graph and resident pools.
     pub graphs: Arc<Mutex<GraphPool>>,
     /// A stream of the device that only the weight binding's control operations issue on: the
@@ -307,7 +307,7 @@ pub(crate) struct Replacement {
     loaded: bool,
 }
 
-pub(crate) use crate::memory::capacity::Room;
+pub(crate) use crate::storage::capacity::Room;
 
 /// What one rank's process holds in its GPU's quota beside its pools, private allocations, and the
 /// Storage Server's storages, as `Item::Process`. The process's first rank on a device holds the
@@ -580,15 +580,15 @@ pub(crate) fn measure(
 }
 
 /// What `cache`'s memory of the device region `region` is made of and how many of its segments
-/// exist: its KV planes (`KvCacheMemory::segment_table`); none for memory that
+/// exist: its KV planes (`KvStorage::segment_table`); none for memory that
 /// is not split or a region that is none of the cache's.
-fn segment_table(cache: &KvCacheMemory, region: u8) -> Option<CacheTable> {
+fn segment_table(cache: &KvStorage, region: u8) -> Option<CacheTable> {
     cache.segment_table(region).map(|(table, _)| table)
 }
 
 /// Publishes the bytes `cache` maps on the device to the rank's KV gauge `gauge` ([`Gauge`]),
 /// after a change of the cache's segments.
-fn publish(gauge: Option<&AtomicU64>, cache: &KvCacheMemory) {
+fn publish(gauge: Option<&AtomicU64>, cache: &KvStorage) {
     if let Some(gauge) = gauge {
         // A gauge: the value is read alone, and orders no other memory.
         gauge.store(cache.mapped_bytes(), Ordering::Relaxed);
@@ -605,14 +605,14 @@ fn reload(
     weights: &WeightStore,
     serving: &[(WeightKey, bool)],
     target: &Target,
-    host: (usize, crate::memory::derive::host::HostShare),
+    host: (usize, crate::storage::derive::host::HostShare),
 ) -> Result<Vec<(WeightKey, bool)>> {
     // The weights of the target that copies of what the host's GPUs retain give whole (an
     // expert this rank does not hold, from the peer GPU that does) are derived on this rank's
     // GPU before the load, which then maps them; the rest it rearranges or reads.
     let meta = MetaWeights::new();
     model.load(target, &meta).map_err(Error::Invalid)?;
-    let derived = crate::memory::derive::derive(weights, &meta.into_loads(), &[], host)?;
+    let derived = crate::storage::derive::derive(weights, &meta.into_loads(), &[], host)?;
     if derived.derived > 0 {
         tracing::info!(
             device = %weights.device(),

@@ -43,9 +43,9 @@ use storage::{Key, Location, Mode, TensorRecord};
 use weights::{Shape, Tensor, WeightKey};
 
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
-use crate::memory::client::{StorageClient, byte_tensor};
-use crate::memory::storage_key;
+use crate::storage::allocation::Storage;
+use crate::storage::client::{StorageClient, byte_tensor};
+use crate::storage::storage_key;
 use service::lock;
 
 /// The alignment of each weight in a layer's range: a device allocation's
@@ -678,7 +678,7 @@ mod tests {
     use weights::DType;
 
     use super::*;
-    use crate::memory::fixtures::identity;
+    use crate::storage::fixtures::identity;
 
     const MIB: u64 = 1 << 20;
 

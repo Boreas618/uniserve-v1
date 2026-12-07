@@ -199,7 +199,7 @@ pub enum RecoveryAction {
     },
     /// Keep the stream alive cleanly: discard `MutableState`, O(1) `table_rw` remap to
     /// `ImmutableArena` (`committed_blocks`), restore `latest_checkpoint` via
-    /// `KvCacheMemory::copy_states`, and recompute only `recompute_tail_tokens`.
+    /// `KvStorage::copy_states`, and recompute only `recompute_tail_tokens`.
     RestoreAndRecomputeTail {
         request_id: RequestId,
         committed_len: u32,
@@ -559,7 +559,7 @@ impl Wal {
     ///   clean stream termination with an explicit error (never stitching contradictory text).
     /// - Untainted requests (or requests whose trial tokens never crossed `emitted_cursor`) roll
     ///   back their uncommitted trial tokens cleanly to `committed_blocks`, `latest_checkpoint`,
-    ///   and `recompute_tail_tokens` for checkpoint restore (`KvCacheMemory::copy_states`) and
+    ///   and `recompute_tail_tokens` for checkpoint restore (`KvStorage::copy_states`) and
     ///   tail recomputation on the promoted `kept` predecessor.
     pub fn plan_soft_fault_recovery(&self, reason: impl Into<String>) -> SoftFaultRecovery {
         let reason = reason.into();

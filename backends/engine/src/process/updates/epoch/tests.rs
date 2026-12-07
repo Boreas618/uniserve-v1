@@ -291,8 +291,8 @@ fn unshared_kv_units_selects_only_regions_owned_solely_by_this_epoch() {
 /// the true tail with zero gap, while capping the local table to what this engine's ranks map.
 #[test]
 fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
-    use crate::memory::exclusive::CacheSegment;
-    use crate::memory::pool::info::CacheTable;
+    use crate::storage::exclusive::CacheSegment;
+    use crate::storage::pool::info::CacheTable;
 
     let node = Node::start();
     let kv = node.kv();

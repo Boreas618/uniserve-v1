@@ -18,7 +18,7 @@ use registry::{
 use service::lock;
 use tensor::DType;
 
-use crate::memory::context::StateField;
+use crate::storage::context::StateField;
 
 use super::backends::{
     CheckpointBackend, CheckpointHost, GraphBackend, RequestRecords, RequestStoreBackend,

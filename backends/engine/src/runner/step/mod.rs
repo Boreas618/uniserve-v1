@@ -150,7 +150,7 @@
 //! shape that served first, so the next one starts every slot's ring at its live block.
 //! Each shape holds what its forwards address them through ([`State`]). A shape that steps
 //! through more of them (a generation that starts speculating, or speculates over more drafts)
-//! holds step pages of its own past the arena's (`KvCacheMemory::shape_pages`): mapped when the
+//! holds step pages of its own past the arena's (`KvStorage::shape_pages`): mapped when the
 //! shape is prepared and counted in its room, and freed once the last forward of the shape is
 //! dropped, after its graphs, whether a commit replaces the shape or a rollback discards it. They
 //! live in this process alone: an epoch that starts with such a shape lays its step pages out for
@@ -191,13 +191,13 @@ use self::plan::{Agreed, Member, Regions, Step};
 use self::stage::{Column, ContentState, Layout, Refusal, Slots};
 use crate::error::Waker;
 use crate::error::{Error, Result};
-use crate::memory::context;
-use crate::memory::pool::{BlockCopy, Blocks, PageTable, View};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::{Sampling, Scores};
 use crate::runner::policy::{self, Decision, Policy};
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
+use crate::storage::context;
+use crate::storage::pool::{BlockCopy, Blocks, PageTable, View};
 use service::lock;
 
 /// The tokens one chunk of a scoring bucket's prompt projection holds: a chunk's logits and
@@ -254,7 +254,7 @@ pub enum PageWork<'a> {
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is
     /// copied into the live pages.
     BeforeReplay(&'a ScheduleOutput, &'a PageTable),
-    /// Whether the cache's memory holds the region of this number (`KvCacheMemory::holds`): the
+    /// Whether the cache's memory holds the region of this number (`KvStorage::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
 }
@@ -277,7 +277,7 @@ pub enum PageWork<'a> {
 pub(crate) type PageWorkHook = Box<dyn FnMut(PageWork<'_>) -> Result<()> + Send>;
 
 /// What the arena lends a runner of a model that keeps a recurrent state
-/// (`crate::memory::pool::KvCacheMemory`): the view its overwritten contexts' kernels address
+/// (`crate::storage::pool::KvStorage`): the view its overwritten contexts' kernels address
 /// pages in, the table `prepare_inputs` states each row's pages from, and the spare pages of the
 /// request slots' state rings.
 #[derive(Clone)]
@@ -302,11 +302,11 @@ pub(crate) struct State {
     /// ([`Column::Bound`]).
     pub(crate) steps: (u64, u64),
     /// The device storage `bytes` and `spares` lie in; `None` for a runner that holds no device.
-    pub(crate) constants: Option<Arc<crate::memory::allocation::Storage>>,
+    pub(crate) constants: Option<Arc<crate::storage::allocation::Storage>>,
     /// The step pages `spares` lie in when the shape holds its own, past the arena's
-    /// (`KvCacheMemory::shape_pages`); `None` for the arena's. Every clone holds them, so they
+    /// (`KvStorage::shape_pages`); `None` for the arena's. Every clone holds them, so they
     /// are freed once no forward of the shape is left.
-    pub(crate) pages: Option<crate::memory::pool::ShapePages>,
+    pub(crate) pages: Option<crate::storage::pool::ShapePages>,
 }
 
 impl State {
@@ -346,11 +346,11 @@ pub struct ModelRunner {
     state: Option<State>,
     /// The bytes of the arena's region it holds now, which every step is staged with
     /// ([`Column::Bound`]): what its tables' entries may name.
-    extent: crate::memory::pool::Extent,
+    extent: crate::storage::pool::Extent,
     /// The rank's arena, which a shape that steps through more step pages than it laid out takes
     /// its own from (`ModelRunner::shape_state`); `None` for a runner built over an arena it does
     /// not share ([`ModelRunner::over`]).
-    arena: Option<Arc<Mutex<crate::memory::pool::KvCacheMemory>>>,
+    arena: Option<Arc<Mutex<crate::storage::pool::KvStorage>>>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
     /// The buckets the runner states: the config's, or their capacity classes and the join
@@ -621,16 +621,16 @@ impl ModelRunner {
             .unwrap_or(1)
     }
 
-    /// The step pages a runner of `config` needs of the arena (`crate::memory::pool::step`): the
+    /// The step pages a runner of `config` needs of the arena (`crate::storage::pool::step`): the
     /// spare pages of every request slot's state ring ([`Self::ring`]), for a model that keeps a
     /// recurrent state (`stateful`).
     pub(crate) fn step_counts(
         config: &StepConfig,
         stateful: bool,
-    ) -> crate::memory::pool::StepCounts {
+    ) -> crate::storage::pool::StepCounts {
         let spares = Self::ring(config) - 1;
 
-        crate::memory::pool::StepCounts {
+        crate::storage::pool::StepCounts {
             pages: if stateful { config.slots * spares } else { 0 },
         }
     }
@@ -694,7 +694,7 @@ impl ModelRunner {
         config: StepConfig,
         graphs: Graphs,
         stream: Option<Stream>,
-        (cache, state, extent): (Vec<Blocks>, Option<State>, crate::memory::pool::Extent),
+        (cache, state, extent): (Vec<Blocks>, Option<State>, crate::storage::pool::Extent),
     ) -> Result<Self> {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;

@@ -110,7 +110,7 @@ use self::graphs::Graphs;
 use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
 use crate::error::Result;
 use crate::error::Waker;
-use crate::memory::pool::{BlockCopy, PageTable};
+use crate::storage::pool::{BlockCopy, PageTable};
 
 pub use crate::error::RunnerId;
 

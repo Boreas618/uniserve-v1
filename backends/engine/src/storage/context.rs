@@ -67,7 +67,7 @@ pub struct ContextLayout {
     /// The fields each layer keeps, as the model declared them: a position's entries of an
     /// appended context's pages, or a request's state of an overwritten context. An entry a
     /// layer, whatever the number and the shapes of its fields: the arena lays every field out
-    /// by its declaration alone (`crate::memory::pool::layout`).
+    /// by its declaration alone (`crate::storage::pool::layout`).
     pub fields: Vec<Vec<StateField>>,
     /// The positions one entry of each field stands for, in the fields' order
     /// (`hlse::context::Context::every`): one for a field kept at every position, and for
@@ -88,7 +88,7 @@ pub struct ContextLayout {
     pub after: u32,
     /// Whether the fields hold the model's own encoding in their declared element types
     /// (`hlse::context::Context::encoded`): the arena stores them in those types, not in the
-    /// deployment's cache element type (`crate::memory::pool::layout`).
+    /// deployment's cache element type (`crate::storage::pool::layout`).
     pub encoded: bool,
     /// Whether this appended context is the model's draft cache
     /// (`hlse::context::Context::draft`), which only its drafter writes.

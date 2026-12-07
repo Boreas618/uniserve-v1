@@ -29,7 +29,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::memory::pool::info::CacheTable;
+use crate::storage::pool::info::CacheTable;
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::ParallelConfig;
@@ -38,9 +38,9 @@ use service::lock;
 use storage::Segment;
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
-use crate::memory::client::StorageClient;
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::{self, Message};
+use crate::storage::client::StorageClient;
 
 /// Starts the drain of every scheduler: each admits nothing
 /// new from here on, ends its waiting requests as migratable at once and its running ones by
@@ -441,7 +441,7 @@ pub(crate) fn create_fitting(
                              name: &str,
                              batch_limit: Option<u32>|
      -> Result<
-        Option<Vec<Option<crate::memory::pool::info::CacheTable>>>,
+        Option<Vec<Option<crate::storage::pool::info::CacheTable>>>,
     > {
         let mut quota_attempt = 0;
         let mut transient_attempt = 0;

@@ -25,10 +25,10 @@ use proto::request::GenerationLimits;
 use storage::runtime::{GroupId, Open};
 
 use super::{Engine, FIRST_GENERATION, lowered, start};
-use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::process::topology::ranks::layout;
 use crate::process::topology::ranks::tests::loaded;
 use crate::process::updates::epoch::{drain, kv_regions, promote};
+use crate::storage::client::{StorageClient, StorageLaunch};
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, StorageServer, launch};
 
@@ -329,7 +329,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let server = StorageServer::start();
     let mut launch = launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let storage = crate::memory::client::StorageLaunch {
+    let storage = crate::storage::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
         claim: server.claim(launch.epoch),
@@ -398,7 +398,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         .iter()
         .map(|(_, _, units)| units)
         .sum();
-    let (expected_ro, _) = crate::memory::pool::initial_dual_seed(limit, (0, 0), limit);
+    let (expected_ro, _) = crate::storage::pool::initial_dual_seed(limit, (0, 0), limit);
     assert_eq!(ro_units, expected_ro);
     assert!(
         next_opened.segments[kv_ro]
@@ -438,7 +438,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let server = StorageServer::start();
     let mut launch = launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let storage = crate::memory::client::StorageLaunch {
+    let storage = crate::storage::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
         claim: server.claim(launch.epoch),
@@ -580,7 +580,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
     launch.engine_config.model.model = qwen_vision().to_string_lossy().into_owned();
     launch.engine_config.model.generation_limits = unbounded();
-    let storage = crate::memory::client::StorageLaunch {
+    let storage = crate::storage::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
         claim: server.claim(launch.epoch),

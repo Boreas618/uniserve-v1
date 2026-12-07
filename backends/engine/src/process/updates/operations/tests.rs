@@ -23,10 +23,10 @@ use storage::runtime::{self, Class, Medium, Open, Opened, Region, Segments};
 use super::at_boundary;
 use crate::executor::WorkerExecutor;
 use crate::executor::tests::{GROUP, node};
-use crate::memory::client::StorageClient;
 use crate::process::topology::binding::{Target, WeightBinding};
 use crate::scheduler::tests::capacity;
 use crate::scheduler::{Message, Output, Scheduler};
+use crate::storage::client::StorageClient;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, StorageServer};
 
@@ -946,7 +946,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     ));
     let peer_hosts_for_op = Arc::clone(&peer_hosts);
     let peer_modules = Arc::new(crate::process::updates::epoch::PeerModules::default());
-    let peer_storage = crate::memory::client::StorageLaunch {
+    let peer_storage = crate::storage::client::StorageLaunch {
         socket: peer_server.socket.to_string_lossy().into_owned(),
         deployment: DEPLOYMENT.to_owned(),
         claim: peer_server.claim(1),
@@ -1125,7 +1125,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::memory::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualReclaimInfo;
 
     let server = StorageServer::start();
     let mut client = head(&server, 1);
@@ -1214,14 +1214,14 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                                 };
                                 let owned = p.owned_count(sub) as u32;
                                 let segments = (0..owned)
-                                    .map(|ord| crate::memory::pool::info::CacheSegment {
+                                    .map(|ord| crate::storage::pool::info::CacheSegment {
                                         epoch: 1,
                                         ordinal: ord,
                                         units: SEGMENT_UNITS,
                                     })
                                     .collect();
                                 OperatedReply::Tables(vec![Some(
-                                    crate::memory::pool::info::CacheTable {
+                                    crate::storage::pool::info::CacheTable {
                                         segments,
                                         held: owned,
                                     },
@@ -1317,7 +1317,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                             }
                             DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
                             DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
-                                crate::memory::client::ReclaimGpuInfo::default(),
+                                crate::storage::client::ReclaimGpuInfo::default(),
                             ),
                             DataOperation::ReportReclaimed { .. } => OperatedReply::Unit,
                             other => panic!("unexpected peer operation: {other:?}"),
@@ -1670,8 +1670,8 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
                             256,
                         )]),
                         DataOperation::SegmentTables { .. } => OperatedReply::Tables(vec![Some(
-                            crate::memory::pool::info::CacheTable {
-                                segments: vec![crate::memory::pool::info::CacheSegment {
+                            crate::storage::pool::info::CacheTable {
+                                segments: vec![crate::storage::pool::info::CacheSegment {
                                     epoch: 1,
                                     ordinal: 0,
                                     units: 4,
@@ -1682,7 +1682,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
                         DataOperation::ReclaimGpuInfo { gpu } => {
                             queried_info.push(*gpu);
                             OperatedReply::ReclaimGpuInfo(
-                                crate::memory::client::ReclaimGpuInfo::default(),
+                                crate::storage::client::ReclaimGpuInfo::default(),
                             )
                         }
                         DataOperation::ReportReclaimed { gpu, exhausted } => {

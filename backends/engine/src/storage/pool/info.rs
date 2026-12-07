@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use crate::memory::exclusive::CacheSegment;
+pub(crate) use crate::storage::exclusive::CacheSegment;
 
 /// The exact segments a rank's arena is made of, and how many of the leading ones exist: a
 /// relaunched rank of the same epoch, or a standby rank group's, lays its arena out alike and

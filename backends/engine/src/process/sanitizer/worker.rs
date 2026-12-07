@@ -40,10 +40,6 @@ use proto::config::GraphOptions;
 use serde::{Deserialize, Serialize};
 use tensor::{DType, Tensor};
 
-use crate::memory::allocation::Storage;
-use crate::memory::client::StorageClient;
-use crate::memory::pool::{KvCacheMemory, PageTable};
-use crate::memory::weights::WeightStore;
 use crate::package::PackageModel;
 use crate::parallel::Rendezvous;
 use crate::process::topology::binding::Target;
@@ -56,6 +52,10 @@ use crate::process::updates::generation::same_modules;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step;
 use crate::runner::{Forward, Runner as _};
+use crate::storage::allocation::Storage;
+use crate::storage::client::StorageClient;
+use crate::storage::pool::{KvStorage, PageTable};
+use crate::storage::weights::WeightStore;
 
 use super::group::{Leader, Lost, Member, Peers};
 use super::numeric_gate::{
@@ -299,7 +299,7 @@ struct GoldenRank {
     stream: Stream,
     client: Option<Arc<StorageClient>>,
     store: Arc<WeightStore>,
-    cache: Arc<Mutex<KvCacheMemory>>,
+    cache: Arc<Mutex<KvStorage>>,
     tables: PageTable,
     poison_layout: PoisonLayout,
     /// Exact-sized activation region for `GoldenRef`'s runner (zero headroom).
@@ -1247,7 +1247,7 @@ impl Session {
             vocabulary,
             ..shape_draft
         };
-        let meta_caches: Vec<Arc<Mutex<crate::memory::pool::KvCacheMemory>>> = loaded
+        let meta_caches: Vec<Arc<Mutex<crate::storage::pool::KvStorage>>> = loaded
             .iter()
             .map(|rank| Ok(Arc::clone(&rank.text()?.cache)))
             .collect::<Result<Vec<_>>>()?;
@@ -1554,7 +1554,7 @@ impl Session {
                             .is_some_and(|budget| {
                                 let compact =
                                     build_poison_layout(&layout, &plan.full.pages, Some(budget));
-                                let unit = crate::memory::pool::layout::MAX_ALIGN;
+                                let unit = crate::storage::pool::layout::MAX_ALIGN;
                                 let aligned =
                                     compact.total_bytes.div_ceil(unit).saturating_mul(unit);
                                 compact.total_bytes < prev_arena && aligned <= budget
@@ -3414,7 +3414,7 @@ fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
 fn run_replay_suite(
     runner: &mut step::ModelRunner,
     (cache, poison_layout, region, tables, stream, readback): (
-        &Mutex<KvCacheMemory>,
+        &Mutex<KvStorage>,
         &PoisonLayout,
         &Arc<Storage>,
         &PageTable,
@@ -3498,7 +3498,7 @@ impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
 
 struct RankSide<'a> {
     runner: &'a mut step::ModelRunner,
-    cache: &'a Mutex<KvCacheMemory>,
+    cache: &'a Mutex<KvStorage>,
     poison_layout: &'a PoisonLayout,
     region: &'a Arc<Storage>,
     tables: &'a PageTable,

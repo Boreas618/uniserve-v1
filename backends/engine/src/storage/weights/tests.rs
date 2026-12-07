@@ -1,7 +1,7 @@
 use weights::{DType, Layout, Rows, Tiles};
 
 use super::*;
-use crate::memory::fixtures::identity;
+use crate::storage::fixtures::identity;
 
 fn key(directory: &std::path::Path, file: &str, dtype: DType, tensor: &str) -> WeightKey {
     WeightKey {

@@ -35,8 +35,8 @@ use testkit::assets::{
 };
 use weights::{DType, MetaWeights, Tensor};
 
-use crate::memory::context::{self, ContextLayout};
-use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
+use crate::storage::context::{self, ContextLayout};
+use crate::storage::pool::{Blocks, StepCounts, View, meta_arena};
 
 /// Multiprocessor count of the meta profile fixture's virtual device.
 const PROFILE_MULTIPROCESSORS: u32 = 148;
@@ -1022,13 +1022,13 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     // device region, which an epoch's generations keep.
     let laid = |model: &Model| {
         let contexts = model.contexts();
-        let stored = crate::memory::pool::layout::stored_types(
+        let stored = crate::storage::pool::layout::stored_types(
             &contexts,
             model.dtype(),
             &proto::config::KvCacheConfig::default(),
         )
         .expect("the cache's element types");
-        let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
+        let layout = crate::storage::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
             .expect("the arena's layout");
         let mut digest = storage::key::Digest::new(b"layout");
         layout.digest(&mut digest);
@@ -1045,7 +1045,7 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     assert_eq!(serving, drafting);
     assert_eq!(serving_digest, drafting_digest);
 
-    let refusal = crate::memory::pool::layout::stored_types(
+    let refusal = crate::storage::pool::layout::stored_types(
         &serving,
         DType::BF16,
         &proto::config::KvCacheConfig {
@@ -1222,13 +1222,13 @@ fn the_ergo_package_lays_out_its_draft_cache_whatever_the_drafts() {
         let model = ergo_drafting(&tensor_experts_rank(8, 0), drafts, &acceptance)
             .unwrap_or_else(|error| panic!("Ergo of {drafts} drafts: {error}"));
         let contexts = model.contexts();
-        let stored = crate::memory::pool::layout::stored_types(
+        let stored = crate::storage::pool::layout::stored_types(
             &contexts,
             model.dtype(),
             &proto::config::KvCacheConfig::default(),
         )
         .expect("the cache's element types");
-        let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
+        let layout = crate::storage::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
             .expect("the arena's layout");
         let mut digest = storage::key::Digest::new(b"layout");
         layout.digest(&mut digest);
