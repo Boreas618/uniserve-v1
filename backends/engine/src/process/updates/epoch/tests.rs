@@ -459,3 +459,237 @@ fn withdraw_from_reclaim_preserves_contiguous_server_table_below_peer_tail() {
         [segment(0), segment(1), segment(2), segment(3)]
     );
 }
+
+fn dual_open(
+    epoch: u64,
+    rw_name: &str,
+    ro_name: &str,
+    declare_ro_segments: bool,
+) -> storage::runtime::Open {
+    use storage::runtime::{Class, Group, Medium, Open, Region};
+
+    let ro_segments = if declare_ro_segments {
+        (0..KV_UNITS / SEGMENT_UNITS)
+            .map(|ordinal| {
+                (
+                    storage::Segment { epoch, ordinal },
+                    ordinal * SEGMENT_UNITS,
+                    SEGMENT_UNITS,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let slots = format!("slots {epoch}");
+    Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: vec![
+            // Epoch-private `kv_rw` is unsegmented (`segments: Vec::new()`), matching production
+            // `WriteProtection::Always` dual-arena sessions.
+            Region {
+                name: rw_name.to_owned(),
+                tier: Medium::Device,
+                space: rw_name.to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: KV_UNITS - 1,
+                limit: KV_UNITS,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: ro_name.to_owned(),
+                tier: Medium::Device,
+                space: ro_name.to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: KV_UNITS - 1,
+                limit: KV_UNITS,
+                segments: ro_segments,
+                memory: String::new(),
+            },
+            Region {
+                name: slots.clone(),
+                tier: Medium::Device,
+                space: slots,
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: crate::executor::tests::GROUP,
+            memory: "memory".to_owned(),
+            slots: 2,
+            regions: vec![vec![0, 1]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![crate::executor::tests::GROUP]],
+    }
+}
+
+/// Cross-layout epochs (for example TP4 epoch 1 beside TP2 epoch 2 on the same GPU) open distinct
+/// `kv_rw` and `kv_ro` regions; `dual_pair_sessions` must report `(1, 1)` for both so neither
+/// epoch defers cross-frontier migration merely because another epoch occupies the GPU.
+#[test]
+fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_epoch() {
+    use std::sync::Mutex;
+
+    use crate::storage::client::StorageClient;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let gpu = [0xAA_u8; 16];
+
+    // Reserve GPU quota on epoch 1 so another epoch holds device bytes on the same GPU
+    // (`Room::elsewhere > 0` for epoch 2).
+    let claim1 = server.claim(1);
+    let mut worker_e1 = storage::Client::connect(
+        &server.socket,
+        storage::Role::Worker {
+            scope: storage::Scope {
+                deployment: DEPLOYMENT.to_owned(),
+                group: "model-0".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim: storage::Claim(claim1),
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    worker_e1
+        .reserve(
+            gpu,
+            10_000,
+            Some(100_000),
+            vec![(storage::StorageTag::Private, 4096)],
+        )
+        .unwrap();
+
+    let mut head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
+    let _ = head1
+        .open(dual_open(1, "kv-rw-e1-tp4", "kv-ro-tp4", true))
+        .unwrap();
+    let (rw1, ro1) = {
+        let (_, opened) = super::session(&head1).unwrap();
+        (opened.regions[0].0, opened.regions[1].0)
+    };
+    let head1 = Mutex::new(head1);
+
+    let mut head2 =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let _ = head2
+        .open(dual_open(2, "kv-rw-e2-tp2", "kv-ro-tp2", true))
+        .unwrap();
+    let (rw2, ro2) = {
+        let (_, opened) = super::session(&head2).unwrap();
+        (opened.regions[0].0, opened.regions[1].0)
+    };
+    let head2 = Mutex::new(head2);
+
+    assert_eq!(
+        super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
+        (1, 1),
+        "cross-layout successor owns its kv_rw/kv_ro privately even while predecessor holds GPU"
+    );
+    assert_eq!(
+        super::dual_pair_sessions(&head1, rw1, ro1).unwrap(),
+        (1, 1),
+        "predecessor owns its own TP4 kv_rw/kv_ro privately while cross-layout target warms up"
+    );
+    drop(worker_e1);
+}
+
+/// Same-layout epochs share `kv_ro` while keeping `kv_rw` epoch-private: `dual_pair_sessions` must
+/// report `(1, 2)` while the predecessor session is open (upholding `ExpandSingleSession`) and
+/// drop to `(1, 1)` as soon as the predecessor closes its buffer-pool session, even if unrelated
+/// GPU reservations (such as retained weights) remain on the GPU.
+#[test]
+fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_closes() {
+    use std::sync::Mutex;
+
+    use crate::storage::client::StorageClient;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let gpu = [0xBB_u8; 16];
+
+    // Hold unrelated retained weights on epoch 1's GPU across session close (`Room::elsewhere > 0`).
+    let claim1 = server.claim(1);
+    let mut retained_weights = storage::Client::connect(
+        &server.socket,
+        storage::Role::Worker {
+            scope: storage::Scope {
+                deployment: DEPLOYMENT.to_owned(),
+                group: "model-0".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim: storage::Claim(claim1),
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    retained_weights
+        .reserve(
+            gpu,
+            10_000,
+            Some(100_000),
+            vec![(storage::StorageTag::Private, 4096)],
+        )
+        .unwrap();
+
+    let mut head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
+    let _ = head1
+        .open(dual_open(1, "kv-rw-e1", "kv-ro-shared", true))
+        .unwrap();
+    let head1 = Mutex::new(head1);
+
+    let mut head2 =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let _ = head2
+        .open(dual_open(2, "kv-rw-e2", "kv-ro-shared", false))
+        .unwrap();
+    let (rw2, ro2) = {
+        let (_, opened) = super::session(&head2).unwrap();
+        (opened.regions[0].0, opened.regions[1].0)
+    };
+    let head2 = Mutex::new(head2);
+
+    assert_eq!(
+        super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
+        (1, 2),
+        "shared kv_ro must report 2 open sessions while same-layout predecessor is open"
+    );
+
+    // Once epoch 1 ends its buffer-pool session, epoch 2 is the sole session on `kv_ro` even
+    // though epoch 1's weight reservation stays on the GPU.
+    lock(&head1).close().unwrap();
+    assert_eq!(
+        super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
+        (1, 1),
+        "closing the predecessor session must immediately report (1, 1) despite retained GPU weights"
+    );
+    drop(retained_weights);
+}

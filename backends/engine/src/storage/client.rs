@@ -1412,12 +1412,25 @@ impl StorageClient {
     }
 
     /// Reads the authoritative segment table currently held by the Storage Server buffer pool for
-    /// the memory space of device region `region` (Protocol v53 `Request::Segments`).
+    /// the memory space of device region `region` (Protocol v54 `Request::Segments`).
     pub(crate) fn server_segments(&self, region: &str) -> anyhow::Result<Segments> {
         lock(&self.state)
             .client
             .segments(region.to_owned())
             .with_context(|| format!("reading the authoritative segment table of region {region}"))
+    }
+
+    /// Reads the authoritative segment table, minimum mapped units of any other open session
+    /// sharing `region`, and open session count currently held by the Storage Server buffer pool
+    /// for device region `region` (Protocol v54 `Request::Segments`).
+    pub(crate) fn server_region_state(
+        &self,
+        region: &str,
+    ) -> anyhow::Result<(Segments, Option<u32>, Option<u32>)> {
+        lock(&self.state)
+            .client
+            .region_state(region.to_owned())
+            .with_context(|| format!("reading the authoritative state of region {region}"))
     }
 
     /// Reads the authoritative arena reach, pinned running reach, and unheld cached keys strictly

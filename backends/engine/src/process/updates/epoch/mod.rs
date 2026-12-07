@@ -1606,27 +1606,34 @@ fn dual_pairs(open: &Open, opened: &Opened) -> Vec<DualPair> {
     pairs
 }
 
-/// Whether another live epoch of this deployment still holds storage on any GPU of `groups`
-/// (`Room::elsewhere > 0`). While true, cross-frontier dual-arena segment migration is deferred so
-/// peer sessions never observe unmapped virtual addresses (`ExpandSingleSession`).
-fn dual_pair_shared(
-    binding: &WeightBinding,
-    groups: &[GroupId],
-    rw_num: u8,
-    ro_num: u8,
-) -> Result<bool> {
-    let rw_shared = binding
-        .device_rooms(groups, rw_num)?
-        .iter()
-        .any(|(_, room, _)| room.elsewhere > 0);
-    if rw_shared {
-        return Ok(true);
-    }
-    let ro_shared = binding
-        .device_rooms(groups, ro_num)?
-        .iter()
-        .any(|(_, room, _)| room.elsewhere > 0);
-    Ok(ro_shared)
+/// Returns the authoritative open-session counts `(rw_sessions, ro_sessions)` naming the two
+/// device regions of a dual-arena pair from the Storage Server buffer pool (`Request::Segments`,
+/// protocol v54).
+///
+/// Unlike GPU-wide `Room::elsewhere > 0` (which stays non-zero whenever any unrelated epoch,
+/// cross-layout predecessor/successor, standby, or retained weight occupies the same GPU),
+/// per-region `sessions` checks strictly whether another open session shares THIS dual-arena pair
+/// (`ExpandSingleSession`).
+fn dual_pair_sessions(head: &Mutex<StorageClient>, rw_num: u8, ro_num: u8) -> Result<(u32, u32)> {
+    let head = lock(head);
+    let (open, opened) = session(&head)?;
+    let rw_name = open
+        .regions
+        .get(index_of(opened, rw_num)?)
+        .context("the session states no dual mutable region")?
+        .name
+        .clone();
+    let ro_name = open
+        .regions
+        .get(index_of(opened, ro_num)?)
+        .context("the session states no dual immutable region")?
+        .name
+        .clone();
+    // Conservatively treat a missing `sessions` count (pre-v54 server) as shared (2) so
+    // cross-frontier migration never violates `ExpandSingleSession`.
+    let rw_sessions = head.server_region_state(&rw_name)?.2.unwrap_or(2);
+    let ro_sessions = head.server_region_state(&ro_name)?.2.unwrap_or(2);
+    Ok((rw_sessions, ro_sessions))
 }
 
 /// Handles `Output::ExpandArena { target, donor, units }` on the operations thread (completely off
@@ -1635,11 +1642,12 @@ fn dual_pair_shared(
 ///   coalesced VMM call (`map_free_segments`, 0 `unmap`, 0 `fill_u8`, 0 stream wait), refreshes
 ///   `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolCapacity` +
 ///   `Message::Resize`.
-/// - Once the free pool is empty (and no other live epoch shares the GPU), bounds `donor` via
+/// - Once the free pool is empty (and no other live session shares either side of the dual-arena
+///   pair), bounds `donor` via
 ///   `Message::Bound` (`yields = false`, 150 ms deadline, zero request preemption), shifts whole
 ///   freed tail segments across the frontier via non-blocking off-worker `migrate_dual_segments`
 ///   (one coalesced `move_segments_range`, 0 `fill_u8`, 0 stream wait), refreshes `Place`, and
-///   updates both regions via `Message::Resize`. If another epoch shares the pair or pinned pages
+///   updates both regions via `Message::Resize`. If another session shares the pair or pinned pages
 ///   prevent freeing a whole segment, replies with `target`'s current units so the scheduler's
 ///   verified [`hlse_core::buffer_pool::DualExpandPolicy`] marks the donor pinned cleanly.
 pub(crate) fn expand_arena(
@@ -1685,10 +1693,9 @@ pub(crate) fn expand_arena(
             .map_err(|_| anyhow!("scheduler dropped Resize reply during dual-arena expand"))
     };
 
-    let shared = dual_pair_shared(binding, &groups, rw_num, ro_num)?;
-    let sessions = if shared { 2 } else { 1 };
-    let _ = inbox.send(Message::RegionSessions(rw_num, sessions));
-    let _ = inbox.send(Message::RegionSessions(ro_num, sessions));
+    let (rw_sessions, ro_sessions) = dual_pair_sessions(head, rw_num, ro_num)?;
+    let _ = inbox.send(Message::RegionSessions(rw_num, rw_sessions));
+    let _ = inbox.send(Message::RegionSessions(ro_num, ro_sessions));
 
     if free_segs > 0 {
         let map_segs = want_segs.min(free_segs);
@@ -1723,12 +1730,15 @@ pub(crate) fn expand_arena(
         return Ok(());
     }
 
-    if shared {
+    if rw_sessions > 1 || ro_sessions > 1 {
         let _ = send_resize(target, cur_target)?;
         tracing::info!(
             target,
             donor,
-            "deferred dual-arena frontier migration while another live epoch shares the GPU"
+            rw_sessions,
+            ro_sessions,
+            "deferred dual-arena frontier migration while another live session shares the \
+             dual-arena pair"
         );
         return Ok(());
     }
@@ -1939,8 +1949,7 @@ pub(super) fn ask_resizes(
         if let Some((ro_units, rw_units, free_units, seg_units)) =
             binding.dual_pool_units(&groups, rw_num)?
         {
-            let shared = dual_pair_shared(binding, &groups, rw_num, ro_num)?;
-            let sessions = if shared { 2 } else { 1 };
+            let (rw_sessions, ro_sessions) = dual_pair_sessions(head, rw_num, ro_num)?;
             let max_dual = targets
                 .iter()
                 .filter(|&&(sched, number, _, _)| {
@@ -1957,10 +1966,10 @@ pub(super) fn ask_resizes(
                 .get(scheduler)
                 .ok_or_else(|| stopped(scheduler))?;
             inbox
-                .send(Message::RegionSessions(rw_num, sessions))
+                .send(Message::RegionSessions(rw_num, rw_sessions))
                 .map_err(|_| stopped(scheduler))?;
             inbox
-                .send(Message::RegionSessions(ro_num, sessions))
+                .send(Message::RegionSessions(ro_num, ro_sessions))
                 .map_err(|_| stopped(scheduler))?;
             inbox
                 .send(Message::PoolCapacity(rw_num, total_units))
