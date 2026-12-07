@@ -1078,3 +1078,243 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
     assert_eq!(synthetic.safe_keep_owned(8, 8), 8);
     assert_eq!(synthetic.safe_keep_owned(4, 8), 5);
 }
+
+/// Regression test for `#830` #3: `release_parked_dual_segments` releases completely unmapped
+/// `free_slots` handles immediately at `Drain { shrink: true }` start (`bounded_mapped == mapped`)
+/// without unmapping or disturbing live mapped `rw_slots` or `ro_slots`.
+#[test]
+fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mapped() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, RetireKind, SlotHandle, Subregion,
+    };
+    use hlse_core::machine::Machine;
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::tests::GROUP;
+    use crate::process::updates::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::DualReclaimInfo;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let mut client =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let mut pairs = client
+        .open(dual_open(1, "kv-rw-park-drain", "kv-ro-park-drain", true))
+        .unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = super::session(&client).unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    // Shrink `kv_ro` in BufferPool to its 2 mapped segments (`ro_held == 2`), leaving the 2 parked
+    // tail segments free for immediate `withdraw_from` at drain start.
+    {
+        let mut record = Vec::new();
+        storage::runtime::Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
+        }
+        .encode(storage::runtime::RequestId(1), &mut record);
+        assert!(pair.submit(&record).unwrap());
+        loop {
+            let seen = pair.signals();
+            record.clear();
+            if pair.next_completion(&mut record).unwrap() {
+                let (_, completion) = storage::runtime::Completion::decode(&record).unwrap();
+                assert!(matches!(
+                    completion,
+                    storage::runtime::Completion::Resized { .. }
+                ));
+                break;
+            }
+            assert!(
+                pair.wait(storage::Interest::RECORDS, seen, Some(LONG))
+                    .unwrap()
+            );
+        }
+    }
+    let head = Mutex::new(client);
+    let config = testkit::serving::launch().engine_config;
+
+    // Seed 4 RO segments + 4 RW segments, then park 2 RO segments and 1 RW segment into
+    // `free_slots` (`ro_held == 2`, `rw_held == 3`, `parked_owned(RO) == 2`,
+    // `parked_owned(RW) == 1`).
+    let mut pool = DualPool::new(12);
+    for id in 0..4u64 {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Immutable,
+                column: 0,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    for id in 100..104u64 {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Mutable,
+                column: 3,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Immutable),
+        count: 2,
+    });
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    pool.take(DualPoolInput::CompleteRetire);
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Mutable),
+        count: 1,
+    });
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    pool.take(DualPoolInput::CompleteRetire);
+    while pool.next().is_some() {}
+    assert_eq!(pool.ro_held(), 2);
+    assert_eq!(pool.rw_held(), 3);
+    assert_eq!(pool.parked_owned(Subregion::Immutable), 2);
+    assert_eq!(pool.parked_owned(Subregion::Mutable), 1);
+
+    let peer_pool = Arc::new(Mutex::new(pool));
+    let peer_pool_bg = Arc::clone(&peer_pool);
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = {
+                        let mut p = peer_pool_bg.lock().unwrap();
+                        match &operation {
+                            DataOperation::DualReclaimInfo { region, .. } => {
+                                let (sub, peer_sub, peer_region, mapped, peer_mapped) =
+                                    if *region == ro_num {
+                                        (
+                                            Subregion::Immutable,
+                                            Subregion::Mutable,
+                                            rw_num,
+                                            p.ro_held() as u32,
+                                            p.rw_held() as u32,
+                                        )
+                                    } else {
+                                        (
+                                            Subregion::Mutable,
+                                            Subregion::Immutable,
+                                            ro_num,
+                                            p.rw_held() as u32,
+                                            p.ro_held() as u32,
+                                        )
+                                    };
+                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                    peer_region,
+                                    mapped,
+                                    peer_mapped,
+                                    peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                                    peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    parked_owned: p.parked_owned(sub) as u32,
+                                    peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                                    borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                                    owned: p.owned_count(sub) as u32,
+                                    seg_units: SEGMENT_UNITS,
+                                }))
+                            }
+                            DataOperation::ReleaseSegments {
+                                region,
+                                from,
+                                bounded_mapped,
+                                ..
+                            } => {
+                                let sub = if *region == ro_num {
+                                    Subregion::Immutable
+                                } else {
+                                    Subregion::Mutable
+                                };
+                                let bounded = bounded_mapped.unwrap_or(*from) as usize;
+                                p.take(DualPoolInput::Detach {
+                                    subregion: sub,
+                                    keep_owned: *from as usize,
+                                    bounded_mapped: bounded,
+                                    lease_drained: true,
+                                    publish_drained: true,
+                                });
+                                while let Some(out) = p.next() {
+                                    assert!(
+                                        !matches!(out, DualPoolOutput::Refused { .. }),
+                                        "must not refuse parked drain release: {out:?}"
+                                    );
+                                }
+                                OperatedReply::Devices(vec![0])
+                            }
+                            DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        }
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    );
+
+    let freed = super::release_parked_dual_segments(&head, &binding).unwrap();
+    assert_eq!(
+        freed.len(),
+        2,
+        "both kv_rw and kv_ro must release their completely unmapped parked handles at drain start"
+    );
+    {
+        let p = peer_pool.lock().unwrap();
+        assert_eq!(p.rw_held(), 3, "mapped kv_rw must remain untouched");
+        assert_eq!(
+            p.parked_owned(Subregion::Mutable),
+            0,
+            "all parked Mutable handles must be freed at drain start"
+        );
+        assert_eq!(p.ro_held(), 2, "mapped kv_ro must remain untouched");
+        assert_eq!(
+            p.parked_owned(Subregion::Immutable),
+            0,
+            "all parked Immutable handles must be freed at drain start"
+        );
+    }
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}

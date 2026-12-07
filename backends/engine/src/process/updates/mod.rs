@@ -1646,10 +1646,14 @@ impl MainProcess {
             "the engine drains at its next step boundary"
         );
         let schedulers = engine.inboxes();
+        let head = engine.head.clone();
+        let binding = Arc::clone(&engine.binding);
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(DrainStartJob {
             epoch,
             schedulers,
+            head,
+            binding,
             deadline,
             shrink,
             lend,
@@ -2384,13 +2388,19 @@ impl Job for RollbackJob {
 struct DrainStartJob {
     epoch: u64,
     schedulers: Vec<Sender<crate::scheduler::Message>>,
+    head: Option<Arc<std::sync::Mutex<crate::storage::client::StorageClient>>>,
+    binding: Arc<binding::WeightBinding>,
     deadline: Option<Instant>,
     shrink: bool,
     lend: bool,
 }
 
 impl Job for DrainStartJob {
-    type Output = (u64, Result<Vec<Receiver<()>>>);
+    type Output = (
+        u64,
+        Result<Vec<Receiver<()>>>,
+        Vec<(binding::Released, u64)>,
+    );
 
     fn lane(&self) -> Lane {
         Lane::Serial
@@ -2398,10 +2408,40 @@ impl Job for DrainStartJob {
 
     fn run(self) -> Self::Output {
         let replies = epoch::drain(&self.schedulers, self.deadline, self.shrink, self.lend);
-        (self.epoch, replies)
+        let parked_freed = if self.shrink
+            && let Some(head) = self.head.as_ref()
+        {
+            match epoch::release_parked_dual_segments(head, &self.binding) {
+                Ok(freed) => freed,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "releasing parked dual-arena segments at drain start failed"
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        (self.epoch, replies, parked_freed)
     }
 
-    fn finish((epoch, replies): Self::Output, proc: &mut MainProcess) {
+    fn finish((epoch, replies, parked_freed): Self::Output, proc: &mut MainProcess) {
+        for (devices, bytes) in parked_freed {
+            let launch = &proc.launch;
+            let hosts = epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
+            for (host, devices) in hosts {
+                let shrunk = proto::process::Shrunk {
+                    devices,
+                    bytes,
+                    host,
+                };
+                proc.report(lifecycle::report(proto::process::report::Kind::Shrunk(
+                    shrunk,
+                )));
+            }
+        }
         proc.draining(epoch, replies);
     }
 }
