@@ -604,35 +604,54 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
         let chosen = prefill_greedy.remove(&family).unwrap_or(fallback);
         selected.insert(chosen.clone());
     }
+    // Pre-warm chunked-prefill large-token buckets (`max_tokens` and largest `<= max_tokens / 2`)
+    // at the smallest prefill row tier for both `PREFILL_GREEDY` and `PREFILL_WRITE` on cold
+    // starts and busy replacements so the first chunked prefill step does not trigger synchronous
+    // on-demand cold capture (`prefill_write/8/4096` etc.) during steady serving.
+    if !is_replace || active_rows > 0 {
+        let add_chunked_prefill = |group: &[&Bucket], selected: &mut BTreeSet<Bucket>| {
+            let Some(min_rows) = group.iter().map(|b| b.rows).min() else {
+                return;
+            };
+            let mut at_min: Vec<&Bucket> = group
+                .iter()
+                .copied()
+                .filter(|b| b.rows == min_rows)
+                .collect();
+            at_min.sort_by_key(|b| b.tokens);
+            if let Some(&largest) = at_min.last() {
+                selected.insert(largest.clone());
+                let half = largest.tokens / 2;
+                if let Some(&mid) = at_min.iter().rev().find(|b| b.tokens <= half) {
+                    selected.insert(mid.clone());
+                }
+            }
+        };
+        for group in prefill_greedy_all.values() {
+            add_chunked_prefill(group, &mut selected);
+        }
+        for group in prefill_write_all.values() {
+            add_chunked_prefill(group, &mut selected);
+        }
+    }
     if is_replace {
         for bucket in prefill_greedy_smallest.into_values() {
             selected.insert(bucket.clone());
         }
-        // When replacing a busy predecessor (`active_rows > 0`), pre-warm the chunked-prefill
-        // large-token buckets (`max_tokens` and largest `<= max_tokens / 2`) at the smallest
-        // prefill row tier for both `PREFILL_GREEDY` and `PREFILL_WRITE` so post-switch chunked
-        // prefills do not trigger synchronous on-demand cold captures right across handoff.
+        // Also cover short continuation prefills (`<= 64` tokens) at the smallest prefill row
+        // tier when replacing a busy predecessor so post-switch suffix prefills do not miss.
         if active_rows > 0 {
-            let add_chunked_prefill = |group: Vec<&Bucket>, selected: &mut BTreeSet<Bucket>| {
-                let Some(min_rows) = group.iter().map(|b| b.rows).min() else {
-                    return;
-                };
-                let mut at_min: Vec<&Bucket> =
-                    group.into_iter().filter(|b| b.rows == min_rows).collect();
-                at_min.sort_by_key(|b| b.tokens);
-                if let Some(&largest) = at_min.last() {
-                    selected.insert(largest.clone());
-                    let half = largest.tokens / 2;
-                    if let Some(&mid) = at_min.iter().rev().find(|b| b.tokens <= half) {
-                        selected.insert(mid.clone());
-                    }
-                }
-            };
             for group in prefill_greedy_all.into_values() {
-                add_chunked_prefill(group, &mut selected);
-            }
-            for group in prefill_write_all.into_values() {
-                add_chunked_prefill(group, &mut selected);
+                let Some(min_rows) = group.iter().map(|b| b.rows).min() else {
+                    continue;
+                };
+                if let Some(&short) = group
+                    .iter()
+                    .filter(|b| b.rows == min_rows && b.tokens >= 64)
+                    .min_by_key(|b| b.tokens)
+                {
+                    selected.insert(short.clone());
+                }
             }
         }
     }
@@ -675,6 +694,7 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> V
                 },
             )
             .into_iter()
+            .chain(hot_startup_buckets(buckets, WarmupProfile::Cold))
             .collect();
 
             type ModeFamily<'a> = (&'a str, StepMode, u32, u32, BatchExtent);
@@ -1281,18 +1301,25 @@ mod tests {
         assert!(all.len() > 200);
 
         let cold_hot = hot_startup_buckets(&all, WarmupProfile::Cold);
-        // Cold start: 5 greedy decode buckets + 1 largest greedy prefill bucket (no sampled/output
-        // graphs instantiated before KV quota settlement).
-        assert_eq!(cold_hot.len(), 6);
+        // Cold start: 5 greedy decode buckets + largest greedy prefill + min-row chunked
+        // greedy/write prefills (1/4096, 1/8192) = 10 buckets (zero sampled/output graphs
+        // instantiated before KV quota settlement).
+        assert_eq!(cold_hot.len(), 10);
         assert!(cold_hot.contains(&Bucket::decode(64, true)));
         assert!(cold_hot.contains(&Bucket::decode(1, true)));
         assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
-        assert!(!cold_hot.iter().any(|b| !b.mode.greedy));
+        assert!(cold_hot.contains(&Bucket::prefill(1, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(cold_hot.contains(&Bucket::prefill(1, 4096, StepMode::PREFILL_GREEDY)));
+        assert!(cold_hot.contains(&Bucket::prefill(1, 8192, StepMode::PREFILL_WRITE)));
+        assert!(cold_hot.contains(&Bucket::prefill(1, 4096, StepMode::PREFILL_WRITE)));
+        assert!(!cold_hot.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert!(!cold_hot.iter().any(|b| b.mode == StepMode::PREFILL_OUTPUT));
+        assert!(!cold_hot.iter().any(|b| b.mode == StepMode::PREFILL_SCORED));
         assert!(!cold_hot.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
 
         // Co-resident greedy replacement at concurrency 16: decode tiers <= 16 (1, 8, 16) +
-        // largest/smallest greedy prefill + min-row chunked greedy/write prefills (4096, 8192) = 9
-        // buckets, zero sampled/output graphs.
+        // largest/smallest greedy prefill + short continuation greedy prefill (1/64) + min-row
+        // chunked greedy/write prefills (4096, 8192) = 10 buckets, zero sampled/output graphs.
         let greedy_replace = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1300,7 +1327,7 @@ mod tests {
                 active_rows: 16,
             },
         );
-        assert_eq!(greedy_replace.len(), 9);
+        assert_eq!(greedy_replace.len(), 10);
         assert!(greedy_replace.contains(&Bucket::decode(1, true)));
         assert!(greedy_replace.contains(&Bucket::decode(8, true)));
         assert!(greedy_replace.contains(&Bucket::decode(16, true)));
@@ -1313,6 +1340,7 @@ mod tests {
         );
         assert!(greedy_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(greedy_replace.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
+        assert!(greedy_replace.contains(&Bucket::prefill(1, 64, StepMode::PREFILL_GREEDY)));
         assert!(greedy_replace.contains(&Bucket::prefill(1, 8192, StepMode::PREFILL_GREEDY)));
         assert!(greedy_replace.contains(&Bucket::prefill(1, 4096, StepMode::PREFILL_GREEDY)));
         assert!(greedy_replace.contains(&Bucket::prefill(1, 8192, StepMode::PREFILL_WRITE)));
@@ -1348,15 +1376,15 @@ mod tests {
         assert!(hot.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_OUTPUT)));
 
         let planned = load_plan_buckets(&all, WarmupProfile::Cold);
-        // Cold start: 11 hot buckets + largest of decode_sampled, prefill_scored, prefill_output,
-        // prefill_write.
-        assert_eq!(planned.len(), 15);
+        // Cold start: 11 sampled-idle hot buckets + 4 min-row chunked greedy/write prefills +
+        // largest of decode_sampled, prefill_scored, prefill_output, prefill_write = 19.
+        assert_eq!(planned.len(), 19);
         assert!(planned.contains(&Bucket::decode(64, false)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
 
-        // Co-resident greedy replacement at c16: plans only the 9 hot buckets + widest sampled
+        // Co-resident greedy replacement at c16: plans only the 10 hot buckets + widest sampled
         // decode (`decode_sampled/64`) to size `PlanningRegion`, skipping `prefill_scored` /
         // `prefill_output` and unused higher decode tiers beside the live predecessor.
         let replace_planned = load_plan_buckets(
@@ -1366,7 +1394,7 @@ mod tests {
                 active_rows: 16,
             },
         );
-        assert_eq!(replace_planned.len(), 10);
+        assert_eq!(replace_planned.len(), 11);
         assert!(replace_planned.contains(&Bucket::decode(64, false)));
         assert!(!replace_planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
         assert!(!replace_planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
@@ -1434,10 +1462,11 @@ mod tests {
             microbatches: 1,
         };
 
-        // Cold start: all 9 verify_greedy tiers + largest prefill_greedy (10 buckets), with zero
-        // verify_sampled or prefill_output buckets.
+        // Cold start: all 9 verify_greedy tiers + largest prefill_greedy + min-row chunked
+        // greedy/write prefills (8/4096, 8/8192) = 14 buckets, with zero verify_sampled,
+        // prefill_output, or prefill_scored buckets.
         let cold_hot = hot_startup_buckets(&all, WarmupProfile::Cold);
-        assert_eq!(cold_hot.len(), 10);
+        assert_eq!(cold_hot.len(), 14);
         for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
             assert!(
                 cold_hot.contains(&verify(rows, true)),
@@ -1445,13 +1474,18 @@ mod tests {
             );
         }
         assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
-        assert!(!cold_hot.iter().any(|b| !b.mode.greedy));
+        assert!(cold_hot.contains(&Bucket::prefill(8, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(cold_hot.contains(&Bucket::prefill(8, 4096, StepMode::PREFILL_GREEDY)));
+        assert!(cold_hot.contains(&Bucket::prefill(8, 8192, StepMode::PREFILL_WRITE)));
+        assert!(cold_hot.contains(&Bucket::prefill(8, 4096, StepMode::PREFILL_WRITE)));
+        assert!(!cold_hot.iter().any(|b| b.is_decode() && !b.mode.greedy));
         assert!(!cold_hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_GREEDY)));
         assert!(!cold_hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_OUTPUT)));
 
         // Co-resident greedy replacement at c16: 5 verify_greedy tiers ([1,2,4,8,16]) +
-        // largest/smallest prefill_greedy + min-row chunked greedy/write prefills (8/4096, 8/8192)
-        // = 11 buckets, zero verify_sampled, prefill_output, or prefill_scored.
+        // largest/smallest prefill_greedy + short continuation prefill (8/64) + min-row chunked
+        // greedy/write prefills (8/4096, 8/8192) = 12 buckets, zero verify_sampled,
+        // prefill_output, or prefill_scored.
         let greedy_c16 = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1459,7 +1493,7 @@ mod tests {
                 active_rows: 16,
             },
         );
-        assert_eq!(greedy_c16.len(), 11);
+        assert_eq!(greedy_c16.len(), 12);
         for rows in [1, 2, 4, 8, 16] {
             assert!(greedy_c16.contains(&verify(rows, true)));
         }
@@ -1469,6 +1503,7 @@ mod tests {
         assert!(!greedy_c16.iter().any(|b| b.is_decode() && !b.mode.greedy));
         assert!(greedy_c16.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(greedy_c16.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_GREEDY)));
+        assert!(greedy_c16.contains(&Bucket::prefill(8, 64, StepMode::PREFILL_GREEDY)));
         assert!(greedy_c16.contains(&Bucket::prefill(8, 8192, StepMode::PREFILL_GREEDY)));
         assert!(greedy_c16.contains(&Bucket::prefill(8, 4096, StepMode::PREFILL_GREEDY)));
         assert!(greedy_c16.contains(&Bucket::prefill(8, 8192, StepMode::PREFILL_WRITE)));
@@ -1480,8 +1515,8 @@ mod tests {
         );
 
         // Co-resident sampled/logprobs replacement at c8: 4 verify_greedy ([1,2,4,8]) +
-        // 3 verify_sampled ([1,4,8]) + largest/smallest prefill_greedy + min-row chunked
-        // greedy/write prefills (8/4096, 8/8192) + smallest prefill_output = 14.
+        // 3 verify_sampled ([1,4,8]) + largest/smallest/64 prefill_greedy + min-row chunked
+        // greedy/write prefills (8/4096, 8/8192) + smallest prefill_output = 15.
         let sampled_c8 = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1489,7 +1524,7 @@ mod tests {
                 active_rows: 8,
             },
         );
-        assert_eq!(sampled_c8.len(), 14);
+        assert_eq!(sampled_c8.len(), 15);
         for rows in [1, 2, 4, 8] {
             assert!(sampled_c8.contains(&verify(rows, true)));
         }
