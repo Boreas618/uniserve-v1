@@ -37,9 +37,10 @@ use storage::runtime::{
 };
 
 use crate::batch::{BatchOutput, Capacity, ErrorCode, ScheduleOutput};
+use crate::memory::capacity::Room;
 use crate::memory::client::ReclaimGpuInfo;
 use crate::memory::pool::info::{CacheTable, SegmentReach};
-use crate::memory::room::{Room, WeightsUpdated};
+use crate::memory::weights::WeightsUpdated;
 use crate::worker::capture::Key;
 
 /// Unsolicited Storage Server reclaim signal relayed from a peer host's local head connection to

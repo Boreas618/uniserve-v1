@@ -97,8 +97,8 @@ use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, OperatedReply, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
+use crate::memory::capacity::CapacityPlanner;
 use crate::memory::client::{ReclaimGpuInfo, StorageClient, quota_limit};
-use crate::memory::division::process_bytes;
 use crate::memory::graph_pool::{GraphPool, Usage};
 use crate::memory::pool::KvCacheMemory;
 use crate::memory::pool::host_pages::HostParts;
@@ -307,7 +307,7 @@ pub(crate) struct Replacement {
     loaded: bool,
 }
 
-pub(crate) use crate::memory::room::Room;
+pub(crate) use crate::memory::capacity::Room;
 
 /// What one rank's process holds in its GPU's quota beside its pools, private allocations, and the
 /// Storage Server's storages, as `Item::Process`. The process's first rank on a device holds the
@@ -576,7 +576,7 @@ pub(crate) fn measure(
     pools: &[Arc<Mutex<GraphPool>>],
 ) -> Result<u64> {
     let mapped = pools.iter().map(|pool| lock(pool).mapped()).sum();
-    process_bytes(nvml, device, mapped)
+    CapacityPlanner::process_bytes(nvml, device, mapped)
 }
 
 /// What `cache`'s memory of the device region `region` is made of and how many of its segments

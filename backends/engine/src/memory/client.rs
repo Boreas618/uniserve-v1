@@ -63,7 +63,7 @@ use storage::{
 
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
-use crate::memory::division;
+use crate::memory::capacity::CapacityPlanner;
 use crate::memory::exclusive::{
     CachePlaneRun, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
@@ -472,16 +472,16 @@ impl StorageClient {
         self.scope.as_ref() == Some(expected)
     }
 
-    /// Bytes unreserved for this rank's epoch under `quota` (`division::unreserved`).
-    pub(crate) fn unreserved(
+    /// Builds a [`CapacityPlanner`] for this rank's scope and epoch under `quota`.
+    pub(crate) fn capacity_planner(
         &self,
         quota: &Quota,
         kept: u64,
         process: u64,
         free: u64,
-    ) -> Result<u64> {
+    ) -> Result<CapacityPlanner> {
         let scope = self.rank_scope()?;
-        division::unreserved(quota, scope, self.epoch, kept, process, free)
+        CapacityPlanner::from_quota(quota, scope, self.epoch, kept, process, free)
     }
 
     /// The scope of the rank whose connection this is, which keys what it retains.
@@ -786,7 +786,7 @@ impl StorageClient {
         let replaces = self
             .scope
             .as_ref()
-            .is_some_and(|scope| division::reserved_by(&quota, scope, self.epoch) > 0);
+            .is_some_and(|scope| CapacityPlanner::reserved_by(&quota, scope, self.epoch) > 0);
         // A fresh `(scope, epoch)` with zero existing quota reservations has no pre-existing
         // tensors at the Storage Server, so local retention tracking starts synchronized.
         if !replaces && self.scope.is_some() {

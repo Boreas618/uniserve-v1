@@ -317,7 +317,7 @@ mod tests {
     use hlse::request::Media;
 
     use super::{Placement, capacity_records, media_peaks, media_region, planned_peaks};
-    use crate::memory::division;
+    use crate::memory::capacity::CapacityPlanner;
     use crate::runner::media::Measured;
 
     const GB: u64 = 1 << 30;
@@ -342,8 +342,8 @@ mod tests {
         let stated = 128;
 
         let slots = |left: u64| {
-            let free = division::remainder(left, &[("graph pool", peaks.graph)], 0, &[])?;
-            division::request_slots::<crate::error::Error>(stated, free, |slots| {
+            let free = CapacityPlanner::remainder(left, &[("graph pool", peaks.graph)], 0, &[])?;
+            CapacityPlanner::request_slots::<crate::error::Error>(stated, free, |slots| {
                 Ok(u64::from(slots) * peaks.buffers)
             })
         };

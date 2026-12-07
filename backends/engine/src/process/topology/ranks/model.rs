@@ -256,7 +256,7 @@ impl ModelRunner {
     }
 
     /// This rank holding `slots` request slots, as the division of its GPU's share decides
-    /// (`crate::memory::division::request_slots`): the storages its slots take are sized by them,
+    /// (`crate::memory::capacity::CapacityPlanner::request_slots`): the storages its slots take are sized by them,
     /// and its buckets are the deployment's.
     pub(crate) fn with_slots(&self, slots: u32) -> Self {
         Self {

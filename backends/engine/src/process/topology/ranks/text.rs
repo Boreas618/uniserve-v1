@@ -35,7 +35,7 @@ use proto::config::WorkerGroupRole;
 
 use super::model::{ModelRunner, member};
 use crate::batch::Capacity;
-use crate::memory::division::call_window;
+use crate::memory::capacity::CapacityPlanner;
 
 /// The kernels a rank's runner and owners launch, as `(operator, key)`: what the engine resolves
 /// the rank's serving generation for.
@@ -322,7 +322,7 @@ impl ModelRunner {
                 .unwrap_or(0),
             (calls, _) => calls,
         };
-        let window = call_window(self.queue_depth()?, calls as usize)
+        let window = CapacityPlanner::call_window(self.queue_depth()?, calls as usize)
             .context("bounding the calls of a request the group holds unresolved")?;
         let model = &self.engine_config().model;
 

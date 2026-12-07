@@ -1,8 +1,8 @@
 //! KV-plane segment release, creation, sleep, and quota sizing for [`WeightBinding`].
 
 use super::*;
+use crate::memory::capacity::CapacityPlanner;
 use crate::memory::client::unit_runs;
-use crate::memory::division;
 use crate::memory::pool::info::{DualReclaimInfo, SegmentReach};
 use crate::process::topology::ranks::Place;
 
@@ -658,7 +658,7 @@ impl WeightBinding {
     }
 
     /// Whether epoch `epoch` still takes part in any reservation of the quota of a GPU of this
-    /// process's ranks (`division::held_by`): until the claim that retires it, the KV segments it
+    /// process's ranks (`CapacityPlanner::held_by`): until the claim that retires it, the KV segments it
     /// shares with its successor count in the quota however few of them the successor maps. The
     /// claim retires an epoch on every host at once, so a scheduler node reads its own GPUs.
     ///
@@ -675,7 +675,7 @@ impl WeightBinding {
         }
         for (device, client) in devices {
             let (quota, _) = client.usage(device)?;
-            if division::held_by(&quota, epoch) > 0 {
+            if CapacityPlanner::held_by(&quota, epoch) > 0 {
                 return Ok(true);
             }
         }

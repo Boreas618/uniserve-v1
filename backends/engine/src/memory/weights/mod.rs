@@ -84,6 +84,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use platform::{DeviceId, HandleType, Protection, Quiet, Stream};
+use serde::{Deserialize, Serialize};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
 use weights::{RetainedWeights, Shape, Tensor, WeightKey};
@@ -101,6 +102,20 @@ use service::lock;
 
 /// One granted storage in a batch allocation: `(storage_id, record, descriptor)`.
 pub(crate) type BatchEntry = (u64, StorageRecord, OwnedFd);
+
+/// What a rank responds of an expert commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WeightsUpdated {
+    /// The rank's worker group and rank; `None` from a worker of no
+    /// storage scope.
+    #[serde(default)]
+    pub(crate) group: Option<String>,
+    #[serde(default)]
+    pub(crate) rank: Option<u32>,
+    /// The weights the commit mapped at the addresses of the ones they replace.
+    #[serde(default)]
+    pub(crate) moved: usize,
+}
 
 /// A rank's read-only mapping of one retained weight.
 ///
@@ -429,7 +444,7 @@ impl WeightStore {
     /// The device bytes the GPU's quota counts for a storage of `length` bytes of its own: its
     /// length rounded up to the granularity the server creates storage in.
     pub(crate) fn storage_bytes(&self, length: u64) -> u64 {
-        crate::memory::division::allocation_bytes(length, self.granularity as u64)
+        crate::memory::capacity::CapacityPlanner::allocation_bytes(length, self.granularity as u64)
     }
     /// Runs `read` over the lease of the record `key` the Storage Server retains on the store's
     /// GPU, mapped read-only for the call alone, then ends this rank's retention of it; `None`,
