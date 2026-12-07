@@ -948,8 +948,8 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
     # module, which the update replaces.
     dependencies = {
         "hlse": {"path": str(repository / "sdk" / "hlse")},
-        "arrival": {
-            "path": str(repository / "packages" / "schedules" / "arrival")
+        "schedules": {
+            "path": str(packages.package_dir(repository, "schedules"))
         },
     }
     responses: dict[int, str] = {}
@@ -959,7 +959,7 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
         deployment(),
         name="refused",
         dependencies=dependencies,
-        main="fn main() {\n    arrival::register();\n}\n",
+        main="fn main() {\n    schedules::arrival::register();\n}\n",
     ) as server:
         assert server.package is not None
         (server.package / "src" / "main.rs").write_text(EXCESS_MAIN)
@@ -1029,7 +1029,7 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
 #: The fresh instance the scheduler serves next computes that step: its
 #: count of steps starts over.
 TRAP_MAIN = """
-use arrival::Arrival;
+use schedules::arrival::Arrival;
 use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::Request;
@@ -1116,8 +1116,8 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
     """  # noqa: D205
     dependencies = {
         "hlse": {"path": str(repository / "sdk" / "hlse")},
-        "arrival": {
-            "path": str(repository / "packages" / "schedules" / "arrival")
+        "schedules": {
+            "path": str(packages.package_dir(repository, "schedules"))
         },
     }
     with deployments.serve(
