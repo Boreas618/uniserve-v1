@@ -565,8 +565,10 @@ Receive(l) ==
                \* A prepare of a newer update that finds a generation on trial finds its update
                \* committed (an update ends rolled back only once each node rolled back, exited,
                \* or failed, and a node on trial its rollback did not reach is stopped first): the
-               \* trial is committed, as a commit commits it, and the newer update prepares.
+               \* trial is committed once every remaining cold bucket has switched (`switching[l]
+               \* = Buckets`), releasing the kept generation, and the newer update prepares.
                [] m.k = "prepare" /\ e.life = "serving" /\ e.gst = "trial" /\ m.n > e.update ->
+                    /\ (IsHead(l) => switching[l] = Buckets)
                     /\ IF m.g \in Nat /\ m.g > e.numbered
                        THEN /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].gen = e.next,
                                                   ![l].next = m.g, ![l].numbered = m.g, ![l].update = m.n]
@@ -576,7 +578,9 @@ Receive(l) ==
                     /\ IF IsHead(l) /\ "ReleaseAtSwitch" \notin Hazards
                        THEN Job(l, [k |-> "release", g |-> e.gen]) ELSE UNCHANGED stream
                     /\ UNCHANGED <<graph, released, switching, pages>>
+               \* Commit waits for every remaining cold bucket to switch before releasing `e.gen`.
                [] m.k = "commit" /\ e.gst = "trial" ->
+                    /\ (IsHead(l) => switching[l] = Buckets)
                     /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].gen = e.next, ![l].next = 0]
                     /\ IF IsHead(l) /\ "ReleaseAtSwitch" \notin Hazards
                        THEN Job(l, [k |-> "release", g |-> e.gen]) ELSE UNCHANGED stream
@@ -636,10 +640,12 @@ Install(l, b) ==
     /\ UNCHANGED <<daemonVars, engineVars, effectVars, stream, pos, graph, released, switching, ran,
                    misrun, rolledAt, rolledGens, blockVars>>
 
-\* The scheduler node switches bucket `b` once every rank of its world installed it.
+\* The scheduler node switches bucket `b` once every rank of its world installed it:
+\* leading hot buckets switch ahead of `SwitchWhole`, and remaining cold buckets continue
+\* installing (background or on-demand) and switching during `trial` before `commit`.
 SwitchBucket(w, b) ==
     LET g == eng[w].next
-    IN /\ eng[w].gst = "switching" /\ b \notin switching[w] /\ Alive(w)
+    IN /\ eng[w].gst \in {"switching", "trial"} /\ b \notin switching[w] /\ Alive(w)
        /\ IF "UninstalledSwitch" \in Hazards THEN <<b, g>> \in installed[w]
           ELSE \A r \in RanksOf(w) : <<b, g>> \in installed[r]
        /\ switching' = [switching EXCEPT ![w] = @ \cup {b}]
@@ -651,9 +657,10 @@ SwitchBucket(w, b) ==
        /\ UNCHANGED <<daemonVars, engineVars, effectVars, pos, installed, released, ran, misrun,
                       rolledAt, rolledGens, blockVars>>
 
-\* Every bucket switched: the workers switch to the generation whole at one boundary.
+\* Hot bucket subset switched: the workers switch to the generation whole at one boundary while
+\* unswitched cold buckets remain held on the kept generation during `trial`.
 SwitchWhole(w) ==
-    /\ eng[w].gst = "switching" /\ switching[w] = Buckets /\ ~eng[w].whole /\ Alive(w)
+    /\ eng[w].gst = "switching" /\ (Buckets # {} => switching[w] # {}) /\ ~eng[w].whole /\ Alive(w)
     /\ eng' = [eng EXCEPT ![w].whole = TRUE]
     /\ Job(w, [k |-> "whole", g |-> eng[w].next])
     /\ UNCHANGED <<daemonVars, cmds, hellos, reports, exits, faults, effectVars, pos, graph, installed,

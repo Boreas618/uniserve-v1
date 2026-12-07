@@ -18,20 +18,23 @@ Covers all 17 hazards (18 rows) listed in `tools/verification/convergence/script
     - `MC_Revisions  UncheckedConverge` -> `CurrentCommitted`
     - `MC_Revisions  StartNewest`       -> `ServesCurrent`
 
+  Graph-lease core hazard (directly mutating shipped `core/src/graph_lease/`):
+    - `MC_Generation ReleaseAtSwitch`   -> `ReleasedAfterCommit|HeldGraphs`
+
   Convergence engine/storage/daemon environment hazards (coupled with the real
-  compiled `hlse_core::updater::Updater` + verbatim shipped guard verification
-  in `backends/engine/src/`, `backends/daemon/src/`, `core/src/buffer_pool/`):
+  compiled `hlse_core::updater::Updater` & `hlse_core::graph_lease` + verbatim
+  shipped guard verification in `backends/engine/src/`, `backends/daemon/src/`,
+  `core/src/buffer_pool/`):
     - `MC_Generation PerRankSwitch`     -> `OneGeneration`
     - `MC_Generation RollbackPerRank`   -> `NoNewAfterRollback|OneGeneration`
     - `MC_Generation UninstalledSwitch` -> `HeldGraphs`
-    - `MC_Generation ReleaseAtSwitch`   -> `ReleasedAfterCommit|HeldGraphs`
     - `MC_Epoch      ShrinkHeld`        -> `Holding|Faithful`
     - `MC_Epoch      KeepPublishes`     -> `Faithful`
     - `MC_Epoch      Rebind`            -> `Holding|Faithful|KeptEpoch`
     - `MC_Replicas   RoleFlush`         -> `Holding|Faithful|RoleOnly`
 
-Compiles ONLY `collections`, `machine`, and `updater` from shipped `core/src/`
-via `rustc --edition=2024 -C panic=abort` against cached Verus rlibs.
+Compiles ONLY `collections`, `machine`, `updater`, and `graph_lease` from shipped
+`core/src/` via `rustc --edition=2024 -C panic=abort` against cached Verus rlibs.
 The harness (`harness.rs`) ends each effect the machine asks for as the input its consumption
 makes (`stop.exited(now)`, `stop.unknown(reason, now)`, `command.undelivered(reason, now)`, ...).
 The unmutated baseline must pass (exit 0); every hazard must fail reporting
@@ -200,9 +203,9 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         ),
         mutations=(
             SourceMutation(
-                target="harness",
-                old="        let release_at_switch = false;",
-                new="        let release_at_switch = true;",
+                target="core:graph_lease/lifecycle.rs",
+                old="        self.kept_gen = Some(kept);",
+                new="        let _ = kept;\n        self.kept_gen = None;",
             ),
         ),
     ),
@@ -909,7 +912,9 @@ def run_case(
 
                 if core_muts:
                     src_dir = tmp_path / "src"
-                    shared_hazards.copy_core_subset(("updater",), src_dir, harness_code)
+                    shared_hazards.copy_core_subset(
+                        ("updater", "graph_lease"), src_dir, harness_code
+                    )
                     for mut in core_muts:
                         rel = mut.target[len("core:") :]
                         target_file = src_dir / rel
@@ -995,7 +1000,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rust-haz-conv-base-") as base_tmp:
         base_path = Path(base_tmp)
         base_src = base_path / "src"
-        shared_hazards.copy_core_subset(("updater",), base_src, CONVERGENCE_HARNESS_RS)
+        shared_hazards.copy_core_subset(
+            ("updater", "graph_lease"), base_src, CONVERGENCE_HARNESS_RS
+        )
         base_rlib = base_path / "libhlse_core.rlib"
         res_base_lib = shared_hazards.compile_core_rlib(
             base_src, base_rlib, deps_tuple, verification=True

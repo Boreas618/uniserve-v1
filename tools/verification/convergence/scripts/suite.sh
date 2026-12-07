@@ -87,7 +87,7 @@ MC_Handover ReclaimRunning Holding
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Generation NoCommit NoRollback NoNewBatch NoRunAfterRollback
+MC_Generation NoCommit NoRollback NoNewBatch NoRunAfterRollback NoHotSubsetTrial
 MC_Epoch NoCommit NoRollback NoGrow NoKeepRead NoLend NoTargetRequest
 MC_Shared NoCommit NoRollback NoSharedPage NoRelaunch
 MC_Borrow NoCommit NoRollback NoCopyHeld NoBorrowAlone

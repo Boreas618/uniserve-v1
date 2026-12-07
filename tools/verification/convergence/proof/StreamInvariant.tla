@@ -66,13 +66,10 @@ WorldStreamInv(w) ==
              /\ s[i].k = "batch" => s[i].b \in Buckets
        /\ \A r \in RanksOf(w), b \in Buckets : <<b, e.gen>> \in installed[r]
        /\ e.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s, L)[b] = e.gen
-       /\ e.gst = "switching" =>
+       /\ e.gst \in {"switching", "trial"} =>
              /\ \A b \in Buckets : GraphAt(s, L)[b] = IF b \in switching[w] THEN e.next ELSE e.gen
              /\ \A b \in switching[w], r \in RanksOf(w) : <<b, e.next>> \in installed[r]
-             /\ e.whole => switching[w] = Buckets
-       /\ e.gst = "trial" =>
-             /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
-             /\ \A b \in Buckets, r \in RanksOf(w) : <<b, e.next>> \in installed[r]
+             /\ (e.whole \/ e.gst = "trial") => (Buckets # {} => switching[w] # {})
        /\ e.gen \notin ReleasedAt(s, L)
        /\ e.gst # "steady" => \A x \in ReleasedAt(s, L) : x < e.next
        /\ \A x \in ReleasedAt(s, L) : x \in Nat /\ x <= e.numbered
@@ -703,7 +700,7 @@ LEMMA StepSwitchBucket ==
              s == stream[w]
              L == Len(s)
              sw == switching[w] \cup {b}
-  <1>2. /\ eng[w].gst = "switching" /\ b \notin switching[w]
+  <1>2. /\ eng[w].gst \in {"switching", "trial"} /\ b \notin switching[w]
         /\ \A r \in RanksOf(w) : <<b, g>> \in installed[r]
         /\ switching' = [switching EXCEPT ![w] = sw]
         /\ stream' = [stream EXCEPT ![w] = Append(@, j)]
@@ -721,10 +718,8 @@ LEMMA StepSwitchBucket ==
   <1>5. WorldStreamInv(w)'
     <2>1. stream'[w] = Append(s, j) /\ eng'[w] = eng[w] /\ switching'[w] = sw
       BY <1>1, <1>2 DEF StreamInv, StreamTypeOK
-    <2>2. eng[w].whole => switching[w] = Buckets
-      BY <1>1, <1>2 DEF WorldStreamInv
-    <2>3. ~eng[w].whole
-      BY <2>2, <1>2
+    <2>2. sw # {}
+      OBVIOUS
     <2>4. DOMAIN GraphAt(s, L) = Buckets
       BY <1>1, GraphAtDomain
     <2>5. \A x \in ReleasedAt(s, L) : x < g
@@ -732,7 +727,7 @@ LEMMA StepSwitchBucket ==
     <2>6. g \notin ReleasedAt(s, L) /\ eng[w].gen \notin ReleasedAt(s, L)
       BY <1>1, <2>5 DEF WorldStreamInv
     <2> QED
-      BY <1>1, <1>2, <1>4, <2>1, <2>3, <2>4, <2>5, <2>6 DEF WorldStreamInv
+      BY <1>1, <1>2, <1>4, <2>1, <2>2, <2>4, <2>5, <2>6 DEF WorldStreamInv
   <1>6. /\ sw \subseteq Buckets /\ LaunchInv(w)'
         /\ UNCHANGED <<pos, graph, installed, released, ran, misrun>>
     BY <1>1, <1>2, <1>3 DEF StreamInv, StreamTypeOK, LaunchInv
@@ -749,7 +744,7 @@ LEMMA StepSwitchWhole ==
              s == stream[w]
              L == Len(s)
              e2 == [eng[w] EXCEPT !.whole = TRUE]
-  <1>2. /\ eng[w].gst = "switching" /\ switching[w] = Buckets
+  <1>2. /\ eng[w].gst = "switching" /\ (Buckets # {} => switching[w] # {})
         /\ eng' = [eng EXCEPT ![w] = e2]
         /\ stream' = [stream EXCEPT ![w] = Append(@, j)]
         /\ UNCHANGED <<switching, pos, graph, installed, released, ran, misrun>>
@@ -784,7 +779,7 @@ LEMMA StepSwitchEnds ==
         /\ eng' = [eng EXCEPT ![w] = e2]
         /\ UNCHANGED <<stream, pos, graph, installed, released, switching, ran, misrun>>
     BY <1>0, <1>1 DEF SwitchEnds, StreamInv, StreamTypeOK
-  <1>3. switching[w] = Buckets
+  <1>3. Buckets # {} => switching[w] # {}
     BY <1>1, <1>2 DEF WorldStreamInv
   <1>4. WorldStreamInv(w)'
     <2>1. eng'[w] = e2
@@ -1091,13 +1086,10 @@ LEMMA StepReceive ==
             BY <5>3, <5>4
           <5>7. e2.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s, L)[b] = e2.gen
             BY <5>3, <5>5
-          <5>8. /\ e2.gst = "switching" =>
+          <5>8. e2.gst \in {"switching", "trial"} =>
                       /\ \A b \in Buckets : GraphAt(s, L)[b] = IF b \in switching[l] THEN e2.next ELSE e2.gen
                       /\ \A b \in switching[l], r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
-                      /\ e2.whole => switching[l] = Buckets
-                /\ e2.gst = "trial" =>
-                      /\ \A b \in Buckets : GraphAt(s, L)[b] = e2.next
-                      /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+                      /\ (e2.whole \/ e2.gst = "trial") => (Buckets # {} => switching[l] # {})
             BY <5>3
           <5>9. e2.gen \notin ReleasedAt(s, L)
             BY <5>3, <5>4
@@ -1225,7 +1217,8 @@ LEMMA StepReceive ==
                      L == Len(s)
           <5>1. WF(l)
             BY <4>1, StreamWorldFacts
-          <5>2. /\ eng' = [eng EXCEPT ![l] = e2]
+          <5>2. /\ switching[l] = Buckets
+                /\ eng' = [eng EXCEPT ![l] = e2]
                 /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
                 /\ UNCHANGED <<switching, graph, released>>
             BY <1>0, <1>4, <2>2a, <3>a, <2>0, <4>1, <5>1 DEF Receive, Job, WF
@@ -1259,7 +1252,7 @@ LEMMA StepReceive ==
               BY <5>1 DEF WF, WorldStreamInv
             <6>6. /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
                   /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
-              BY <2>2a, <5>1 DEF WF, WorldStreamInv
+              BY <2>2a, <5>1, <5>2 DEF WF, WorldStreamInv
             <6>7. /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
                   /\ GraphAt(s2, L + 1) = GraphAt(s, L)
                   /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
@@ -1289,13 +1282,10 @@ LEMMA StepReceive ==
               BY <6>4, <6>6
             <6>10. e2.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.gen
               BY <6>4, <6>6, <6>7
-            <6>11. /\ e2.gst = "switching" =>
+            <6>11. e2.gst \in {"switching", "trial"} =>
                          /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = IF b \in switching[l] THEN e2.next ELSE e2.gen
                          /\ \A b \in switching[l], r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
-                         /\ e2.whole => switching[l] = Buckets
-                   /\ e2.gst = "trial" =>
-                         /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.next
-                         /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+                         /\ (e2.whole \/ e2.gst = "trial") => (Buckets # {} => switching[l] # {})
               BY <6>4
             <6>12. e2.gen \notin ReleasedAt(s2, Len(s2))
               BY <6>3, <6>4, <6>7
@@ -1346,7 +1336,8 @@ LEMMA StepReceive ==
                      L == Len(s)
           <5>1. WF(l)
             BY <4>1, StreamWorldFacts
-          <5>2. /\ eng' = [eng EXCEPT ![l] = e2]
+          <5>2. /\ switching[l] = Buckets
+                /\ eng' = [eng EXCEPT ![l] = e2]
                 /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
                 /\ UNCHANGED <<switching, graph, released>>
             BY <1>0, <1>4, <2>2a, <3>b, <2>0, <4>1, <5>1 DEF Receive, Job, WF, Report
@@ -1380,7 +1371,7 @@ LEMMA StepReceive ==
               BY <5>1 DEF WF, WorldStreamInv
             <6>6. /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
                   /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
-              BY <2>2a, <5>1 DEF WF, WorldStreamInv
+              BY <2>2a, <5>1, <5>2 DEF WF, WorldStreamInv
             <6>7. /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
                   /\ GraphAt(s2, L + 1) = GraphAt(s, L)
                   /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
@@ -1410,13 +1401,10 @@ LEMMA StepReceive ==
               BY <6>4, <6>6
             <6>10. e2.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.gen
               BY <6>4, <6>6, <6>7
-            <6>11. /\ e2.gst = "switching" =>
+            <6>11. e2.gst \in {"switching", "trial"} =>
                          /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = IF b \in switching[l] THEN e2.next ELSE e2.gen
                          /\ \A b \in switching[l], r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
-                         /\ e2.whole => switching[l] = Buckets
-                   /\ e2.gst = "trial" =>
-                         /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.next
-                         /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+                         /\ (e2.whole \/ e2.gst = "trial") => (Buckets # {} => switching[l] # {})
               BY <6>4
             <6>12. e2.gen \notin ReleasedAt(s2, Len(s2))
               BY <6>3, <6>4, <6>7
@@ -1469,7 +1457,8 @@ LEMMA StepReceive ==
                    L == Len(s)
         <4>1. WF(l)
           BY <3>1, StreamWorldFacts
-        <4>2. /\ eng' = [eng EXCEPT ![l] = e2]
+        <4>2. /\ switching[l] = Buckets
+              /\ eng' = [eng EXCEPT ![l] = e2]
               /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
               /\ UNCHANGED <<switching, graph, released>>
           BY <1>0, <1>4, <2>3, <2>0, <3>1, <4>1 DEF Receive, Job, WF
@@ -1503,7 +1492,7 @@ LEMMA StepReceive ==
             BY <4>1 DEF WF, WorldStreamInv
           <5>6. /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
                 /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
-            BY <2>3, <4>1 DEF WF, WorldStreamInv
+            BY <2>3, <4>1, <4>2 DEF WF, WorldStreamInv
           <5>7. /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
                 /\ GraphAt(s2, L + 1) = GraphAt(s, L)
                 /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
@@ -1533,13 +1522,10 @@ LEMMA StepReceive ==
             BY <5>4, <5>6
           <5>10. e2.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.gen
             BY <5>4, <5>6, <5>7
-          <5>11. /\ e2.gst = "switching" =>
+          <5>11. e2.gst \in {"switching", "trial"} =>
                        /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = IF b \in switching[l] THEN e2.next ELSE e2.gen
                        /\ \A b \in switching[l], r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
-                       /\ e2.whole => switching[l] = Buckets
-                 /\ e2.gst = "trial" =>
-                       /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.next
-                       /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+                       /\ (e2.whole \/ e2.gst = "trial") => (Buckets # {} => switching[l] # {})
             BY <5>4
           <5>12. e2.gen \notin ReleasedAt(s2, Len(s2))
             BY <5>3, <5>4, <5>7
