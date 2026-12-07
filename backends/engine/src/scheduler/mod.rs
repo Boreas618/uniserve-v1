@@ -202,6 +202,10 @@ pub enum Message {
     /// demoted, once every store issued ended. A region of a class without a host tier, or a
     /// step whose values switch the tier off, demotes nothing.
     Demote(u8, u32, Sender<u32>),
+    /// Queries the Storage Server's `Owners` listing and returns exact per-region KV byte
+    /// deficits (`(region_number, deficit_bytes)`) needed above current allocator capacity to hold
+    /// all predecessor running requests during `precopy_beside` (zero estimation).
+    PrecopyDemand(Sender<Vec<(u8, u64)>>),
     /// Copy the committed blocks of the predecessor's running requests into holder owners of this
     /// scheduler in bounded rounds (`serving::precopy`), replying once the rounds end. Sent to an
     /// epoch update's target after its shadow sandbox passes and immediately before it reports
@@ -1469,6 +1473,7 @@ impl Scheduler {
             // Before a region gives memory back, every cached block the write policy has not
             // stored yet goes to the host tier; the reply waits for those stores.
             Message::Demote(_, _, reply) => self.demote(reply),
+            Message::PrecopyDemand(reply) => self.start_precopy_demand(reply),
             Message::Precopy(reply) => self.start_precopy(reply),
             Message::InspectTail(region, units, unheld_keys, reply) => {
                 self.inspect_tail(region, units, &unheld_keys, reply);

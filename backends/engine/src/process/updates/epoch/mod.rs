@@ -400,11 +400,16 @@ pub(crate) fn by_host(
 /// A rank's failure or refusal, the Storage Server's refusal of a grant, or a scheduler that
 /// stopped.
 ///
-/// Maximum segments per region created in one grow round: `WeightBinding::create_segments`
-/// allocates and resets segments off worker threads and outside cache locks, so 256-segment
-/// rounds finish large regrows in a handful of rounds while the exponential ramp from 1 still
-/// returns the first units immediately.
-pub(crate) const MAX_GROW_ROUND: u32 = 256;
+/// Maximum segments per region created in one grow round: [`SplitRestore::run`] creates segments
+/// off worker threads in 8-segment `driver_gate` slices (~6-8 ms on GB200), so 32-segment rounds
+/// yield back to both `BipartiteGate` Side A (live decode) every 8 segments and the serial
+/// operations queue every 32 segments, eliminating multi-second grow stalls while regrowing tens
+/// of GiB in a few seconds.
+pub(crate) const MAX_GROW_ROUND: u32 = 32;
+
+/// Target byte batch per rank when [`precopy_beside`] grows an unshared cross-layout target arena
+/// to cover exact `Completion::Owners` demand before pre-copy begins.
+const PRECOPY_GROW_BATCH_BYTES: u64 = 512 << 20;
 
 /// Queries each scheduler for exact live `kv_rw` occupancy plus queued import/shortage demand
 /// (`TailState::running_reach` + `TailState::pending_demand`) and updates every rank's
@@ -464,8 +469,10 @@ fn sync_dual_rw_demand(
 }
 
 /// Executes one incremental grow round of at most `round` segments per region: updates exact live
-/// `kv_rw` demand first, creates fitting segments (`kv_rw` prioritized before `kv_ro`), grants
-/// segmented regions, and resizes schedulers. Returns `(created, reached)`.
+/// `kv_rw` demand first, creates fitting segments (`kv_rw` prioritized before `kv_ro`), maps any
+/// newly parked `free_slots` handles back into their owning subregion (so `Grow` never hoards
+/// thousands of unmapped zombie segments in `free_slots`), grants segmented regions, and resizes
+/// schedulers. Returns `(created, reached)`.
 pub(crate) fn grow_round(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
@@ -476,8 +483,159 @@ pub(crate) fn grow_round(
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created =
         create_fitting_with_blocked(&mut lock(head), binding, None, Some(round), blocked_grants)?;
+    if created > 0 {
+        map_parked_owned_after_grow(head, binding)?;
+    }
     let reached = grow_regions(schedulers, head, binding)?;
     Ok((created, reached))
+}
+
+/// Maps any owner-matched handles parked in `DualPool::free_slots` back into their owning
+/// subregion after a grow round (`kv_rw` unconditionally; `kv_ro` only under single-session
+/// ownership per `ExpandSingleSession`), preventing `GrowRoundJob` from accumulating unmapped
+/// parked handles across rounds when `mapped != owned`.
+fn map_parked_owned_after_grow(head: &Mutex<StorageClient>, binding: &WeightBinding) -> Result<()> {
+    let pairs: Vec<(u8, u8, String, Vec<GroupId>)> = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        dual_pairs(open, opened)
+            .into_iter()
+            .filter_map(|(_, rw_num, ro_num, groups)| {
+                let ro_idx = index_of(opened, ro_num).ok()?;
+                let ro_name = open.regions.get(ro_idx)?.name.clone();
+                Some((rw_num, ro_num, ro_name, groups))
+            })
+            .collect()
+    };
+    for (rw_num, ro_num, ro_name, groups) in pairs {
+        let mut mapped_any = false;
+        if let Some(rw_info) = binding.dual_reclaim_info(&groups, rw_num)?
+            && rw_info.parked_owned > 0
+        {
+            let _ = binding.map_free_segments(&groups, rw_num, rw_info.parked_owned)?;
+            mapped_any = true;
+        }
+        if let Some(ro_info) = binding.dual_reclaim_info(&groups, ro_num)?
+            && ro_info.parked_owned > 0
+        {
+            let single_session = {
+                let head = lock(head);
+                head.server_region_state(&ro_name)
+                    .ok()
+                    .and_then(|(_, _, sessions)| sessions)
+                    .is_some_and(|sessions| sessions <= 1)
+            };
+            if single_session {
+                let _ = binding.map_free_segments(&groups, ro_num, ro_info.parked_owned)?;
+                mapped_any = true;
+            }
+        }
+        if mapped_any {
+            binding.place_peers(&mut lock(head), Some(&groups))?;
+        }
+    }
+    Ok(())
+}
+
+/// Immediately releases all completely unmapped `DualPool::free_slots` handles owned by this
+/// engine's dual-arena subregions when `Drain { shrink: true }` begins (`unmap_ms = 0`, zero
+/// effect on running requests), returning freed `(devices, bytes)` entries so the daemon can grow
+/// the incoming engine immediately instead of waiting until the last draining request finishes.
+pub(crate) fn release_parked_dual_segments(
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+) -> Result<Vec<(Released, u64)>> {
+    let regions: Vec<(usize, u8, bool, String, u64, Vec<GroupId>)> = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        let dual_mut = dual_mutable_regions(open);
+        dual_pairs(open, opened)
+            .into_iter()
+            .flat_map(|(_, rw_num, ro_num, groups)| {
+                let mut entries = Vec::with_capacity(2);
+                for region in [rw_num, ro_num] {
+                    if let Ok(idx) = index_of(opened, region)
+                        && let Some(stated) = open.regions.get(idx)
+                    {
+                        entries.push((
+                            idx,
+                            region,
+                            dual_mut.contains(&idx),
+                            stated.name.clone(),
+                            stated.part_bytes,
+                            groups.clone(),
+                        ));
+                    }
+                }
+                entries
+            })
+            .collect()
+    };
+
+    let mut freed = Vec::new();
+    for (index, region, unsegmented, name, part_bytes, groups) in regions {
+        let Some(info) = binding.dual_reclaim_info(&groups, region)? else {
+            continue;
+        };
+        if info.parked_owned == 0 || info.seg_units == 0 {
+            continue;
+        }
+        if !unsegmented {
+            if info.peer_borrowed > 0 {
+                continue;
+            }
+            let single_session = {
+                let head = lock(head);
+                head.server_region_state(&name)
+                    .ok()
+                    .and_then(|(_, _, sessions)| sessions)
+                    .is_some_and(|sessions| sessions <= 1)
+            };
+            if !single_session {
+                continue;
+            }
+        }
+        let target_keep = info
+            .owned
+            .saturating_sub(info.parked_owned)
+            .max(info.peer_borrowed);
+        let keep_owned = info.safe_keep_owned(target_keep, info.mapped);
+        if keep_owned >= info.owned {
+            continue;
+        }
+        let actual_keep = if unsegmented {
+            keep_owned
+        } else {
+            let (from, withdrawn) = withdraw_from(&mut lock(head), index, keep_owned as usize);
+            if withdrawn.is_err() {
+                continue;
+            }
+            let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+            info.safe_keep_owned(from_u32, info.mapped)
+        };
+        if actual_keep >= info.owned {
+            continue;
+        }
+        let devices =
+            binding.release_segments_bounded(&groups, region, actual_keep, info.mapped)?;
+        let released_segs = binding
+            .dual_reclaim_info(&groups, region)?
+            .map_or(0, |after| info.owned.saturating_sub(after.owned));
+        binding.place_peers(&mut lock(head), Some(&groups))?;
+        let released_bytes = u64::from(released_segs)
+            .saturating_mul(u64::from(info.seg_units))
+            .saturating_mul(part_bytes);
+        if released_bytes > 0 {
+            tracing::info!(
+                region,
+                parked_released = released_segs,
+                released_bytes,
+                "released parked dual-arena segments immediately at drain start"
+            );
+            freed.push((devices, released_bytes));
+        }
+    }
+    Ok(freed)
 }
 
 pub(crate) fn grow(
@@ -1301,13 +1459,13 @@ fn precopy_beside(
                     .iter()
                     .any(|&(s, r, _)| s == scheduler && r == rw_num)
             {
-                unshared_dual_rw.push((scheduler, rw_num, max_served, groups));
+                unshared_dual_rw.push((scheduler, rw_num, max_served, stated.part_bytes, groups));
             }
         }
         (targets, unshared_dual_rw)
     };
-    for (scheduler, rw_num, max_served, groups) in unshared_dual_rw {
-        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&groups, rw_num)? {
+    for &(scheduler, rw_num, max_served, _, ref groups) in &unshared_dual_rw {
+        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(groups, rw_num)? {
             let units = rw_units.min(max_served);
             if units > 0 {
                 targets.push((scheduler, rw_num, units));
@@ -1327,6 +1485,123 @@ fn precopy_beside(
         resizes.push((scheduler, region, replied));
     }
     reached(resizes)?;
+
+    // For cross-layout targets whose `kv_rw` is private to this epoch, query the Storage Server's
+    // exact `Owners` listing (`Message::PrecopyDemand`) and grow `kv_rw` to cover the predecessor's
+    // running KV footprint before pre-copy begins. Calling `binding.create_segments` directly lets
+    // Storage Server's `AllocateWaiter` trigger `Event::Reclaim` on the predecessor's unpinned
+    // `kv_ro` cache instead of aborting pre-copy on Round 0 with only the minimal initial arena.
+    if !unshared_dual_rw.is_empty() {
+        let mut demand_replies = Vec::new();
+        let mut queried = BTreeSet::new();
+        for &(scheduler, ..) in &unshared_dual_rw {
+            if queried.insert(scheduler) {
+                let inbox = schedulers
+                    .get(scheduler)
+                    .ok_or_else(|| stopped(scheduler))?;
+                let (reply, replied) = crossbeam_channel::bounded(1);
+                inbox
+                    .send(Message::PrecopyDemand(reply))
+                    .map_err(|_| stopped(scheduler))?;
+                demand_replies.push((scheduler, replied));
+            }
+        }
+        let mut deficits: std::collections::BTreeMap<(usize, u8), u64> =
+            std::collections::BTreeMap::new();
+        for (scheduler, replied) in demand_replies {
+            for (region, bytes) in replied.recv().map_err(|_| stopped(scheduler))? {
+                if bytes > 0 {
+                    *deficits.entry((scheduler, region)).or_insert(0) += bytes;
+                }
+            }
+        }
+
+        let mut grow_resizes = Vec::new();
+        for (scheduler, rw_num, max_served, part_bytes, groups) in unshared_dual_rw {
+            let Some(&deficit_bytes) = deficits.get(&(scheduler, rw_num)) else {
+                continue;
+            };
+            let Some(info) = binding.dual_reclaim_info(&groups, rw_num)? else {
+                continue;
+            };
+            let seg_bytes = u64::from(info.seg_units).saturating_mul(part_bytes);
+            if info.seg_units == 0 || seg_bytes == 0 {
+                continue;
+            }
+            let max_segs = max_served / info.seg_units;
+            let needed_add = u32::try_from(deficit_bytes.div_ceil(seg_bytes)).unwrap_or(u32::MAX);
+            let target_owned = info.owned.saturating_add(needed_add).min(max_segs);
+            if target_owned <= info.owned {
+                continue;
+            }
+            binding.set_dual_rw_demand(&groups, rw_num, target_owned)?;
+            let batch_segs = u32::try_from(PRECOPY_GROW_BATCH_BYTES.div_ceil(seg_bytes))
+                .unwrap_or(16)
+                .clamp(8, 128);
+            let initial_owned = info.owned;
+            let mut cur_owned = info.owned;
+            let mut cur_mapped = info.mapped;
+            tracing::info!(
+                region = rw_num,
+                deficit_bytes,
+                initial_owned,
+                target_owned,
+                batch_segs,
+                "growing unshared cross-layout kv_rw for pre-copy demand"
+            );
+            while cur_owned < target_owned {
+                let next_to = cur_owned.saturating_add(batch_segs).min(target_owned);
+                match binding.create_segments(&groups, rw_num, Some(next_to)) {
+                    Ok(_) => {
+                        if let Some(updated) = binding.dual_reclaim_info(&groups, rw_num)? {
+                            if updated.owned <= cur_owned {
+                                break;
+                            }
+                            cur_owned = updated.owned;
+                            cur_mapped = updated.mapped;
+                        } else {
+                            cur_owned = next_to;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::info!(
+                            region = rw_num,
+                            cur_owned,
+                            next_to,
+                            target_owned,
+                            error = %format!("{error:#}"),
+                            "stopping pre-copy kv_rw grow after capacity refusal"
+                        );
+                        // Keep every rank symmetric at `cur_owned` if a subset of ranks created
+                        // segments before another GPU's Storage Server returned `Resource`.
+                        let _ = binding
+                            .release_segments_bounded(&groups, rw_num, cur_owned, cur_mapped);
+                        break;
+                    }
+                }
+            }
+            if cur_owned > initial_owned {
+                if let Some(updated) = binding.dual_reclaim_info(&groups, rw_num)?
+                    && updated.parked_owned > 0
+                {
+                    let _ = binding.map_free_segments(&groups, rw_num, updated.parked_owned)?;
+                }
+                binding.place_peers(&mut lock(head), Some(&groups))?;
+                if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&groups, rw_num)? {
+                    let units = rw_units.min(max_served);
+                    let inbox = schedulers
+                        .get(scheduler)
+                        .ok_or_else(|| stopped(scheduler))?;
+                    let (reply, replied) = crossbeam_channel::bounded(1);
+                    inbox
+                        .send(Message::Resize(rw_num, units, reply))
+                        .map_err(|_| stopped(scheduler))?;
+                    grow_resizes.push((scheduler, rw_num, replied));
+                }
+            }
+        }
+        reached(grow_resizes)?;
+    }
 
     let mut replies = Vec::with_capacity(schedulers.len());
     for (index, inbox) in schedulers.iter().enumerate() {

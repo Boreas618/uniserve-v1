@@ -2436,6 +2436,12 @@ pub(crate) struct SplitRestore {
     range: (u64, u64),
 }
 
+/// Maximum segments restored and mapped/parked in one `driver_gate` slice inside
+/// [`SplitRestore::run`]: keeps each CUDA VMM `cuMemImport` + `cuMemMap` + `cuMemSetAccess` +
+/// `park_range` burst to ~6-8 ms on GB200 so `BipartiteGate` Side A (`cuGraphLaunch` decode)
+/// interleaves smoothly between slices instead of stalling for 1-2 s on 256-segment grows.
+const GROW_CHUNK_SEGMENTS: usize = 8;
+
 impl SplitRestore {
     /// The held-segment count to commit once [`Self::run`] succeeds.
     pub(crate) fn count(&self) -> u32 {
@@ -2453,10 +2459,11 @@ impl SplitRestore {
         &self.indices
     }
 
-    /// Creates the segments again at their addresses, then either parks them into the free pool
-    /// (`park_into_free.is_some()`) or zeroes them on `stream` and synchronizes it (via
-    /// `Lease<ReadWrite>` for hardware-RO `DualReadOnly` segments). A failed zeroing gives the
-    /// segments back.
+    /// Creates the segments again at their addresses in small [`GROW_CHUNK_SEGMENTS`]-segment
+    /// slices (yielding between slices so concurrent live decode never stalls behind a large VMM
+    /// batch), then either parks them into the free pool (`park_into_free.is_some()`) or zeroes
+    /// them on `stream` and synchronizes it (via `Lease<ReadWrite>` for hardware-RO `DualReadOnly`
+    /// segments). Any mid-batch failure atomically rolls back every slice created so far.
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
         let began = std::time::Instant::now();
         let config = SegmentedConfig {
@@ -2468,26 +2475,55 @@ impl SplitRestore {
             spares: &[],
             dual: self.dual_storage,
         };
-        owner.restore_segments(&config, &self.storage, &self.indices)?;
 
         if let Some(park_front) = self.park_into_free {
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            for &index in &self.indices {
-                match runs.last_mut() {
-                    Some((start, len)) if *start + *len == index => *len += 1,
-                    _ => runs.push((index, 1)),
-                }
-            }
+            let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
             let mut parked = 0usize;
-            for (start, len) in runs {
-                if let Err(error) = self.storage.park_range(start, len, park_front, false) {
+            // When parking at the front (`Immutable`), process chunks in reverse and pass
+            // `reverse = true` to `park_range` so `DualMapping::parked` preserves exact ascending
+            // `handle_id` order matching `DualPool::free_slots`.
+            let chunks: Vec<&[usize]> = if park_front {
+                self.indices.chunks(GROW_CHUNK_SEGMENTS).rev().collect()
+            } else {
+                self.indices.chunks(GROW_CHUNK_SEGMENTS).collect()
+            };
+            let chunk_count = chunks.len();
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                if let Err(error) = owner.restore_segments(&config, &self.storage, chunk) {
                     if parked > 0 {
                         let _ = self.storage.release_parked(parked, park_front);
                     }
-                    let _ = owner.release_segments(&config, &self.storage, &self.indices);
+                    if !created.is_empty() {
+                        let _ = owner.release_segments(&config, &self.storage, &created);
+                    }
                     return Err(error);
                 }
-                parked += len;
+                created.extend_from_slice(chunk);
+
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for &index in chunk {
+                    match runs.last_mut() {
+                        Some((start, len)) if *start + *len == index => *len += 1,
+                        _ => runs.push((index, 1)),
+                    }
+                }
+                if park_front {
+                    runs.reverse();
+                }
+                for (start, len) in runs {
+                    if let Err(error) = self.storage.park_range(start, len, park_front, park_front)
+                    {
+                        if parked > 0 {
+                            let _ = self.storage.release_parked(parked, park_front);
+                        }
+                        let _ = owner.release_segments(&config, &self.storage, &created);
+                        return Err(error);
+                    }
+                    parked += len;
+                }
+                if ci + 1 < chunk_count {
+                    std::thread::yield_now();
+                }
             }
             tracing::info!(
                 first = self.from,
@@ -2499,35 +2535,54 @@ impl SplitRestore {
         }
 
         let (first, _bytes) = self.range;
-        // Zero each restored segment at its own mapped base address inside one `Issued` so every
-        // restored segment receives a direct filling write before waiting on a single point.
-        let zeroed: Result<()> = (|| {
-            let mut filled = platform::Event::recording(stream);
-            let mut offset = first;
-            for &index in &self.indices {
-                let length = self.parts[index].length as u64;
-                if self.dual_ro {
-                    let write = self.storage.write_lease_at(offset, length)?;
-                    filled.join(platform::fill_u8(&write, 0, stream)?)?;
-                } else {
-                    let range = self.storage.lease().slice(offset, length)?;
-                    filled.join(platform::fill_u8(&range, 0, stream)?)?;
+        let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
+        let mut offset = first;
+        let chunk_count = self.indices.len().div_ceil(GROW_CHUNK_SEGMENTS);
+        for (ci, chunk) in self.indices.chunks(GROW_CHUNK_SEGMENTS).enumerate() {
+            if let Err(error) = owner.restore_segments(&config, &self.storage, chunk) {
+                if !created.is_empty() {
+                    let _ = owner.release_segments(&config, &self.storage, &created);
                 }
-                offset += length;
+                return Err(error);
             }
-            filled.wait()?;
-            Ok(())
-        })();
-        if let Err(error) = zeroed {
-            owner
-                .release_segments(&config, &self.storage, &self.indices)
-                .map_err(|undo| {
-                    Error::Invariant(format!(
-                        "a wake failed ({error}), and giving the segments it restored back \
-                         failed too ({undo})"
-                    ))
-                })?;
-            return Err(error);
+            created.extend_from_slice(chunk);
+
+            // Zero each restored segment in this slice at its mapped base address before yielding.
+            let chunk_start = offset;
+            let zeroed: Result<u64> = (|| {
+                let mut filled = platform::Event::recording(stream);
+                let mut pos = chunk_start;
+                for &index in chunk {
+                    let length = self.parts[index].length as u64;
+                    if self.dual_ro {
+                        let write = self.storage.write_lease_at(pos, length)?;
+                        filled.join(platform::fill_u8(&write, 0, stream)?)?;
+                    } else {
+                        let range = self.storage.lease().slice(pos, length)?;
+                        filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                    }
+                    pos += length;
+                }
+                filled.wait()?;
+                Ok(pos)
+            })();
+            match zeroed {
+                Ok(next_offset) => offset = next_offset,
+                Err(error) => {
+                    owner
+                        .release_segments(&config, &self.storage, &created)
+                        .map_err(|undo| {
+                            Error::Invariant(format!(
+                                "a wake failed ({error}), and giving the segments it restored \
+                                 back failed too ({undo})"
+                            ))
+                        })?;
+                    return Err(error);
+                }
+            }
+            if ci + 1 < chunk_count {
+                std::thread::yield_now();
+            }
         }
 
         tracing::info!(
