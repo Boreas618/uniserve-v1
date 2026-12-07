@@ -61,7 +61,7 @@ trial = "2s"
 Keep sibling packages with the **exact same `package.name`** so `hlse serve <dir>` routes to the same running `daemon.sock` and hot-switches cleanly:
 
 - **`<package-dir>`**: Primary production/benchmark package (no device probes).
-- **`<probe-package-dir>`**: Identical manifest plus `latency` probe dependency and `latency::register();` in `src/main.rs` to attach `%globaltimer` per-kernel timing (`kernel_seconds`).
+- **`<probe-package-dir>`**: Identical manifest plus `probes` (`packages/probes`) dependency and `probes::latency::register();` in `src/main.rs` to attach `%globaltimer` per-kernel timing (`kernel_seconds`).
 - **`<nospec-package-dir>`**: `num_draft_tokens = 0` for capturing greedy non-speculative reference completions.
 - **`<spec-package-dir>`**: Speculative decoding with real rejection sampling (no synthetic acceptance) for greedy losslessness verification against `<nospec-package-dir>`.
 - **`<qd2-package-dir>`**: Adds `[package.metadata.hlse.device_config] queue_depth = 2` for evaluating overlapped multi-in-flight scheduling.
@@ -71,7 +71,7 @@ Keep sibling packages with the **exact same `package.name`** so `hlse serve <dir
 - Files inside any path package's `kernels/` directory (`.cu`, `.h`, `.py`) are tracked as **kernel source data** via `hlse::kernel_file!(workspace_name, rel_path)` and cached by content digest under `$XDG_CACHE_HOME/hlse/kernels/<digest>`. They are excluded from the Wasm module digest.
 - **Fast kernel-source patch path**: When only `kernels/` files change and kernel argument signatures, compile-time launch geometry, and cluster/launch modes stay unchanged, the engine runs `ops::Generation::replaced` + `platform::Graph::with_functions`—recompiling only the modified cubins/modules and cloning affected CUDA Graphs with patched kernel nodes (zero model reload, zero full bucket profiling, zero full recapture).
 - **Device-slice `generation` path**: Changing Rust dispatch logic, kernel registration, or model forward code inside `packages/` changes the device slice and triggers an in-process `generation` update that **reuses retained GPU weights zero-copy** and recaptures only buckets whose launch table changed.
-- **Host-only `program` path**: Editing `Schedule`, `Handler`, `Processor`, `Controller`, `KvPolicy`, or host-only `Probe` code keeps the device slice byte-identical; replica 0 builds once, distributes `.wasm` bytes to peers, and swaps at the next step boundary with zero capture or shadow work.
+- **Host-only `program` path**: Editing `Schedule`, `Handler`, `Processor`, `Controller`, `KvConnector`, `Allocator`, or host-only `Probe` code keeps the device slice byte-identical; replica 0 builds once, distributes `.wasm` bytes to peers, and swaps at the next step boundary with zero graph capture or `Sanitizer` work.
 
 ---
 
@@ -124,32 +124,31 @@ done
 ### Selecting `generation` vs. `epoch`
 
 - **Kernel / model / schedule / probe edits (`packages/`)**: Do **not** rebuild `hlse-cli`. Invoke the existing `target/release/hlse serve <package-dir>` directly so the daemon sees an identical binary digest and executes an in-process `effect generation` (or `program`) over retained weights and existing KV prefix cache.
-- **Native runtime edits (`backends/`, `core/`, `sdk/`, `cli/`)**: Run `cargo build --release -p hlse-cli`, then run `target/release/hlse serve <package-dir>`. The daemon detects the new executable digest, `exec`s into the new binary in place, spawns a target `epoch` alongside the serving engine, migrates/drains active requests, and retires the old epoch.
+- **Native runtime edits (`backends/`, `core/`, `sdk/`, `cli/`)**: Run `cargo build --release -p hlse-cli`, then run `target/release/hlse serve <package-dir>`. The daemon detects the new executable digest, executes a live dual-process `Switchover` (`Checkpointable` + `FdTable` + `serve --succeed FD`, pre-copying `StorageServer` snapshots while serving), spawns a target `epoch` alongside the serving engine, migrates/drains active requests, and retires the old epoch.
 - **Fast tuning trial window**: Set `update_config.trial = "2s"` in development/tuning packages (default is `30s`) so converged updates commit promptly without idle waiting.
 
 ---
 
-## 4. Shadow Sandbox Verification
+## 4. On-Demand Colocated `Sanitizer` Verification
 
-Before a `generation` loads anything, the engine's resident shadow sandbox, a process of its own holding every rank of the engine over the serving weights mapped read-only, runs a fixed probe suite with the candidate and judges it against the serving generation's baseline. A refusal aborts the update (`PrepareFailed`) while serving traffic continues undisturbed; no live traffic is needed.
+Before a `generation` loads anything (or a target `epoch` promotes), the engine spawns an on-demand colocated `Sanitizer` (`hlse engine --sanitizer`, `0` idle workers at cold start) in an independent non-MPS child process over the serving `WeightStore` mapped read-only, bounded outside the serving quota by `sanitizer_config.memory_limit` (default `2GiB`, `QuotaClass::DeviceRoomOnly` / `StorageTag::Sanitizer`). A refusal aborts the update (`PrepareFailed`) while serving traffic continues undisturbed, and the `Sanitizer` exits cleanly immediately after delivering its verdict.
 
-- **Probe suite**: prompts of 128 + 61 tokens and 55 tokens (partial tiles), 16 decodes across a page boundary, decodes of two rows, from `max_model_len >= 2048` a 512 + 255 token prompt past a sparse indexer's top-k and window, and with speculation one- and four-row verifications (drafts read back). Prompts read fixed reasoning and code passages through the checkpoint's `tokenizer.json`, so a 384-expert MoE routes them as real text; random token ids put the router in a flat regime where a 1-ULP reordering swaps an expert.
-- **Graded judgement (`worker_config.shadow`, all `step` effect)**: hard floor — NaN/Inf or a suite mismatch refuses at once; `l_inf <= strict_tolerance` (0.016) passes; between it and `logit_ceiling` (0.25) a candidate passes only with `js_max <= 0.008` nats, `l1_mean <= 0.08`, `top1_dlogp_p95 <= 0.25`, every differing choice a near tie (`near_tie` 0.5 nats, vLLM's `check_logprobs_close` rule), and, for a kernel-source change, every changed call within `operator_tolerance` (0.02) in a same-input per-operator comparison on the worst step. A refusal only up to 1.25x past the ceiling or the operator bound, with clean distributions, gets one clean re-run (atomic accumulation order varies). A call's consumed scratch input (`Arg::Clobber`, e.g. the partial sum of `all_reduce_add_rms_norm`) is not compared.
-- **Reading a verdict**: the server log line `the shadow sandbox computed the generation's probe steps` carries `verdict`, `l_inf`, `js_mean`/`js_max`, `l1_mean`, `top1_dlogp_p50/p95/max`, `near_tie_pass`, `flips`, `draft_mismatches`, the worst step and the worst operator with its difference; a refusal's reason names the failed bounds, the step and the operator.
-- **Commit and memory**: a commit whose candidate flipped a token recomputes the baseline free-running; after every commit or discard the sandbox unloads the modules no generation references any more.
-- **Using the sandbox as an immediate numerical detector**: identity rewrites show `l_inf = 0.0` exactly, accumulation reorderings a small `l_inf` with clean distributions, and defects (non-coherent reads, sign errors, tails out of bounds) a refusal at their operator.
+- **Real `ReplayBuffer` traffic (no synthetic fallback)**: `Sanitizer` replays real captured prefill and decode batches from the leader's pure-host-RAM `ReplayBuffer` (bounded by `sanitizer_config.replay_tokens = 8192` and `sanitizer_config.memory_limit`). On a freshly started or idle server whose `ReplayBuffer` is empty, send at least one real inference request before triggering an update.
+- **Pinned Gen 0 `GoldenRef`, `PoisonPool`, and `D = 4` rollout**: Each epoch pins its initial Gen 0 `GoldenRef` so multi-generation tuning never accumulates drift. Every unallocated and bystander KV page of the sanitizer's `PoisonPool` is filled with `0x7FC0_0000` (quiet NaN), followed by prefix reconstruction, captured-batch replay, and `D = 4` teacher-forced decode steps. Hard floor: `0` crashes, `0` timeouts, `0` hardware GPU faults, `0` non-finite logits, and `poison_tampered_bytes = 0`.
+- **Matched-sample `B/2` self-calibrated `NumericGate` (`sanitizer_config`, `step` effect)**: `GoldenRef` runs the `B`-row batch split in half (`B/2 + B/2`) to measure natural floating-point and MoE-routing Jensen–Shannon divergence (`eps_nat_max`, `eps_nat_mean`, in nats). A candidate passes iff `d_max <= tolerance * max(eps_nat_max, 1e-4)` and `d_mean <= tolerance * max(eps_nat_mean, 1e-4)` and both remain below the internal catastrophic ceiling `0.25`, where `tolerance` is `sanitizer_config.tolerance` (default `2.0`, fixed and never relaxed). Per-operator `OperatorCheck` runs only offline after a `Verdict::Refused` as diagnostic localization, so cross-operator fusions pass naturally. A call's consumed scratch input (`Arg::Clobber`, e.g. the partial sum of `all_reduce_add_rms_norm`) is preserved and excluded from input comparison during offline diagnostics.
+- **Reading a verdict**: the server log line `the sanitizer evaluated the candidate generation on real ReplayBuffer traffic` (or `the sanitizer judged the epoch update's target against its predecessor` for epochs) carries `verdict` (`Admitted` or `Refused`), `d_max`, `d_mean`, `eps_nat_max`, `eps_nat_mean`, `max_bound`, `mean_bound`, `poison_tampered_bytes`, `non_finite_rows`, and (on refusal) the worst step and offline `worst_operator`. Module compilation is bounded by `builder_config.timeout` (`5m`) and replay judgement by `sanitizer_config.timeout` (`5m`).
+- **Using `Sanitizer` as an immediate numerical detector**: identity rewrites achieve near-zero JSD (`d_max ≈ 0`), legal accumulation reorderings stay within the calibrated `B/2` noise envelope, and kernel defects (non-coherent reads, sign errors, out-of-bounds writes into `PoisonPool`) trigger an immediate refusal with `worst_operator` or `poison_tampered_bytes > 0`.
 
 ---
 
 ## 5. Post-Convergence Background Capture Quiet Period (`>= 28 s`)
 
-When `hlse serve` prints `revision N converged`, the hot buckets have switched, while background worker threads continue recapturing cold CUDA Graph buckets and recreating KV cache VMM segments. Benchmarking during this window mixes capture/VMM overhead directly into step latency.
+When `hlse serve` prints `revision N converged`, the hot buckets have switched, while background worker threads (`CaptureCoordinator` / `TwoTierGate`) may continue recapturing cold CUDA Graph buckets or finishing post-switch `Arena` segment adjustments. Benchmarking during this window mixes background capture overhead directly into step latency.
 
-Watch `<server.log>` for these two engine log emitters:
+Watch `<server.log>` for background capture or VMM segment emitters:
 
 ```text
 INFO 11-30 08:50:18 [capture.rs:581] a bucket was captured beside the serving graphs ...
-INFO 11-30 08:50:19 [planes.rs:1392] created the segments again ...
 ```
 
 ### Quiet-Period Waiter (Prepending the Missing Year)
@@ -158,10 +157,10 @@ Engine log lines use `MM-DD HH:MM:SS` **without a year**. Prepend the current UT
 
 ```bash
 python3 - <<'PY'
-import datetime, re, sys, time
+import datetime, re, time
 
 LOG = "<server.log>"
-PAT = re.compile(r"INFO (\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(?:capture\.rs|planes\.rs):")
+PAT = re.compile(r"INFO (\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(?:capture\.rs|arena\.rs|segments\.rs):")
 QUIET_S = 28.0
 
 while True:
@@ -194,7 +193,7 @@ PY
 
 ### Hot-Switching the Device Kernel Probe
 
-1. Hot-switch to `<probe-package-dir>` (registers `packages/probes/latency`, bracketing every kernel launch with single-thread `range_marker` `%globaltimer` stamps into pinned double buffers without host sync):
+1. Hot-switch to `<probe-package-dir>` (registers `packages/probes` `probes::latency`, bracketing every kernel launch with single-thread `range_marker` `%globaltimer` stamps into pinned double buffers without host sync):
    ```bash
    target/release/hlse serve <probe-package-dir>
    ```
@@ -213,7 +212,7 @@ PY
 Query the daemon's read-only SQL endpoint on `<admin.sock>` at any time without attaching device probes:
 
 ```bash
-ADMIN=$(find "$XDG_RUNTIME_DIR/hlse" -name admin.sock 2>/dev/null | head -1)
+ADMIN="$XDG_RUNTIME_DIR/hlse/deployments/<deployment-name>/admin.sock"
 q() { curl -s --unix-socket "$ADMIN" -G http://admin/admin/query --data-urlencode "q=$1"; }
 
 # Recent revision outcomes, effects, and convergence durations
@@ -255,7 +254,7 @@ For 128K decode Pareto sweeps, warm a shared cached prefix (e.g., `124,940` toke
    - Client-observed `client_overlap_s` (interval where all `BS` requests are simultaneously streaming tokens);
    - Server-side `inter_token_latency_seconds` (`p50`/`p99`) and `generation_tokens_total` logged once per second in `<server.log>`.
 3. **Background Capture or VMM Noise**:
-   - Unexplained spikes in `tpot_p99_ms` or single-point regressions usually correlate with concurrent `capture.rs` or `planes.rs` lines in `<server.log>` from an insufficient quiet period.
+   - Unexplained spikes in `tpot_p99_ms` or single-point regressions usually correlate with concurrent `capture.rs` or background VMM range-map lines in `<server.log>` from an insufficient quiet period.
 4. **Residual Probe Attachment**:
    - If mid-batch step latency jumps by ~2–3 ms across the board, confirm `<package-dir>` (not `<probe-package-dir>`) is the active revision.
 
@@ -275,19 +274,19 @@ After modifying any numerical kernel, state storage dtype, routing kernel, or sp
 
 - Targeted Rust unit tests: `cargo test --release -p <crate> --lib`
 - Python build/compile scripts: `.venv/bin/python -m ruff check <paths>` and `.venv/bin/python -m ruff format --check <paths>`
-- Compile-environment tests (when touching compile infrastructure): `uv run --frozen --offline pytest -q backends/compile/python/tests`
+- Kernel builder tests (when touching build infrastructure): `uv run --frozen --offline pytest -q backends/builder/python/tests`
 - Working tree hygiene: `git diff --check` and `git status --short`.
 
 ---
 
 ## 9. Deep Runtime & Hot-Update Pitfalls
 
-1. **Missing `written_layouts` / `profile_difference` in the shadow sandbox**:
-   - Bucket profiling (`Graphs::profile_bucket`) must accumulate `context.take_written_layouts()` into graph state, and the sandbox loads `ops::comparison::profile_difference(...)` for those layouts before its first per-operator comparison. Without both, adding a kernel with a previously unseen output `(dtype, rank)` fails the comparison because the difference kernel was never compiled.
+1. **Missing `written_layouts` / `profile_difference` in offline `Sanitizer` `OperatorCheck`**:
+   - Bucket profiling (`Graphs::profile_bucket`) must accumulate `context.take_written_layouts()` into graph state, and the `Sanitizer` loads `ops::comparison::profile_difference(...)` for those layouts before running offline per-operator diagnostics on a refusal. Without both, adding a kernel with a previously unseen output `(dtype, rank)` cannot diagnose its operator diff.
 2. **Adding Replicated Weights Under a Full KV Cache**:
-   - At `mem_fraction_static = 0.88`, remaining HBM is allocated to the KV pool. Replicating a weight tensor across TP ranks (or triggering an unintended `epoch` with dual-process coexistence) reduces available quota, forcing `ResizeCache(MakeRoom)` (`planes.rs` releasing segments for ~1.3 s) followed by incremental segment recreation and graph renewals. The shadow sandbox's own device memory (its probe cache, one region per rank, the candidate's modules) also comes out of what the engine leaves free.
+   - At `mem_fraction_static = 0.85–0.88`, remaining HBM is allocated to the single-pool dynamic KV `Arena` under exact `DeviceStorage` accounting (`ReclaimQueue`). Replicating a weight tensor across TP ranks (or triggering an unintended `epoch` with dual-process coexistence) reduces available quota, forcing `ReclaimQueue` to reclaim unheld cached KV (offloading to temporary host storage on shortfall) or cleanly refusing the update. The on-demand `Sanitizer` books its own device allocations outside the serving quota (`QuotaClass::DeviceRoomOnly`, `StorageTag::Sanitizer`, up to `sanitizer_config.memory_limit = "2GiB"`).
 3. **A Kernel That Consumes Its Input**:
-   - When an operator's input is scratch the call may overwrite (the partial sum `x` of `all_reduce_add_rms_norm`, which one kernel reduces in place and another leaves as it was), declare it `Arg::Clobber` in the op's `arguments`: the shadow comparison then shadows and restores it but compares only the call's result.
+   - When an operator's input is scratch the call may overwrite (the partial sum `x` of `all_reduce_add_rms_norm`, which one kernel reduces in place and another leaves as it was), declare it `Arg::Clobber` in the op's `arguments`: offline `Sanitizer` `OperatorCheck` then saves and restores it while comparing only the call's output.
 4. **Auxiliary Streams Under `CaptureMode::Relaxed`**:
    - Background CUDA Graph capture threads run concurrently with the serving stream. Any custom operator that forks an auxiliary CUDA stream (such as two-stream MoE shared-expert overlap) must maintain a 1-to-1 `(device, main_stream) -> (aux_stream, fork_ev, join_ev)` `StreamRegistry`—never share one auxiliary stream across distinct main streams.
 5. **Pinned Buffer Deallocation vs. NCCL Deadlock**:

@@ -77,7 +77,7 @@ compute_and_store_primary_output();
 asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
-// 3. Epilogue shadow (AFTER launch_dependents):
+// 3. Epilogue tail (AFTER launch_dependents):
 //    Deferred writebacks not consumed by the immediately following kernel (checkpoints, state history).
 write_deferred_state();
 ```

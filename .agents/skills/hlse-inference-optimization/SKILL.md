@@ -1,5 +1,5 @@
 ---
-name: hlse-live-tuning
+name: hlse-inference-optimization
 description: >-
   Operational playbook, full-spectrum GPU/runtime optimization catalog, and first-principles
   performance intuitions for deploying, profiling, and tuning models and kernels on a live
@@ -10,7 +10,7 @@ description: >-
   decoding and long-context Pareto benchmarks.
 ---
 
-# HLSE Live Server Operations & Full-Stack Performance Tuning
+# HLSE Inference Optimization & Live Server Operations
 
 This skill distills production GPU systems engineering patterns for operating and tuning HLSE deployments on modern GPUs (including NVIDIA Blackwell `sm_100a` / NVSwitch systems). It covers **live-server hot-update operations**, a **full-spectrum optimization catalog from millisecond-class architectural wins down to 5–30 µs compounding micro-optimizations**, and **first-principles hardware/SASS diagnostic methods**.
 
@@ -45,19 +45,19 @@ Running `hlse serve <package-dir>` against an active `<deployment-name>` compute
 
 | Effect | Trigger | Engine Behavior | Typical Duration |
 | :--- | :--- | :--- | :--- |
-| `step` | Step/scheduling tuning (`chunked_prefill_size`, `max_batch`, `paused`, `flush`, `rejection_sample_method`, every `worker_config.shadow` bound, etc.) | Applies on next step boundary, zero trial wait | `< 0.2 s` |
-| `program` | Host-side Wasm code only (`Schedule`, `Handler`, `Processor`, `Controller`, `Probe`; identical device slice) | Built once on replica 0, broadcast as `.wasm`, swapped at next step boundary | `~1–3 s` |
+| `step` | Step/scheduling tuning (`chunked_prefill_size`, `max_batch`, `paused`, `flush`, `rejection_sample_method`, `sanitizer_config.*`, `kv_cache_config.checkpoint_interval`, etc.) | Applies on next step boundary, zero trial wait | `< 0.2 s` |
+| `program` | Host-side Wasm code only (`Schedule`, `Handler`, `Processor`, `Controller`, `KvConnector`, `Allocator`, `Probe`; identical device slice) | Built once on replica 0, broadcast as `.wasm`, swapped at next step boundary | `~1–3 s` |
 | `order` | `[moe_config.expert_order]` permutation | Prepared concurrently, committed at one step boundary | Seconds |
-| `generation` | Kernel sources (`kernels/`), device-side Wasm package code, device probes, or graph-shaping options | **Zero-copy reuse of retained GPU weights**; kernel-source-only edits with unchanged ABI patch graphs in place (`Graph::with_functions`), otherwise recapture affected buckets in background; verified first in the resident shadow sandbox (graded `worker_config.shadow` bounds), then a trial | `~10–60 s` (cache warm) |
-| `epoch` | Different `hlse` binary digest, parallel topology, KV layout, checkpoint, or quantization | Spawns target engine epoch alongside serving epoch, migrates/drains traffic, brief dual-epoch memory peak | `~100–150 s` |
-| `daemon` | Startup-only daemon options or a new `hlse` executable | Daemon `exec`s in place (preserving PID, sockets, and storage), then converges the `epoch` update | Included in `epoch` |
+| `generation` | Kernel sources (`kernels/`), device-side Wasm package code, device probes, or graph-shaping options | **Zero-copy reuse of retained GPU weights** (`WeightStore`); kernel-source-only edits with unchanged ABI patch graphs in place (`Graph::with_functions`), otherwise hot buckets switch first while cold buckets recapture in background (`CaptureCoordinator` / `TwoTierGate`); verified first by the on-demand colocated `Sanitizer` (`sanitizer_config`), then a trial | `~10–60 s` (cache warm) |
+| `epoch` | Different `hlse` binary digest, `builder_config`, parallel topology, KV layout, checkpoint, or quantization | Spawns target engine epoch alongside serving epoch under exact `DeviceStorage` accounting (`ReclaimQueue` + switch-time host offload), verifies via `Sanitizer` against Gen 0 `GoldenRef`, migrates/drains traffic | `~100–150 s` |
+| `daemon` | Startup-only daemon options or a new `hlse` executable | Dual-process `Switchover` (`Checkpointable` + `FdTable` + `serve --succeed FD`, pre-copying `StorageServer` while serving, brief boundary), then converges the `epoch` update | Included in `epoch` |
 
 ### Standard Iteration Cadence
 
 1. **Compile Gate**: Run `cargo check --release --workspace --all-targets` and offline `wasm32-unknown-unknown` package checks before pushing to the live server.
 2. **Hot Update**: When editing only package code or `kernels/`, push `hlse serve <package-dir>` directly without rebuilding the native `hlse` CLI so the update stays on `effect generation` (retaining GPU weights and prefix cache). Rebuild `hlse-cli` in `--release` only when native host crates change.
-3. **Shadow Verification**: Before a `generation` loads, the engine's resident shadow sandbox (a process of its own with every rank of the engine) runs a fixed probe suite on real text (the checkpoint's tokenizer) with the candidate and judges it under `worker_config.shadow`, all `step`-effect bounds: `l_inf <= strict_tolerance` (0.016) passes; up to `logit_ceiling` (0.25) passes only with `js_max <= 0.008`, `l1_mean <= 0.08`, `top1_dlogp_p95 <= 0.25`, `near_tie_pass = 100%` and, for a kernel-source change, the per-operator comparison within `operator_tolerance` (0.02); anything else (or a NaN) is refused, naming the step and the operator. Read `the shadow sandbox computed the generation's probe steps` in the server log for every metric; no live traffic is needed.
-4. **Wait for Background Cold-Bucket Quiet Period (`>= 28 s`)**: Convergence switches hot buckets first; background worker threads continue capturing cold CUDA Graph buckets and recreating KV VMM segments (`capture.rs` `a bucket was captured beside the serving graphs`, `planes.rs` `created the segments again`). Wait until both log classes are silent for at least `28 s` before starting any benchmark. Note that `<server.log>` timestamps omit the year (`MM-DD HH:MM:SS`), so prepend the current year when computing elapsed silence.
+3. **On-Demand `Sanitizer` Verification**: Before a `generation` loads (or a target `epoch` promotes), the engine spawns the colocated `Sanitizer` (`hlse engine --sanitizer`, `0` idle workers at cold start, outside-quota `QuotaClass::DeviceRoomOnly` / `StorageTag::Sanitizer` up to `sanitizer_config.memory_limit = "2GiB"`). It replays real captured batches from the leader's in-memory `ReplayBuffer` (no synthetic fallback — on a cold or idle deployment, send at least one real inference request first) against pinned Gen 0 `GoldenRef` inside a `0x7FC0_0000` NaN-poisoned `PoisonPool` with `D = 4` teacher-forced steps. Admission requires `0` crashes/timeouts/faults, `0` non-finite logits, `0` tampered bystander poison bytes, and matched-sample `B/2 + B/2` self-calibrated JSD gating (`d_max <= tolerance * max(eps_nat_max, 1e-4)` and `d_mean <= tolerance * max(eps_nat_mean, 1e-4)` below `0.25`, with `sanitizer_config.tolerance = 2.0`, fixed and never relaxed). Per-operator `OperatorCheck` runs only offline on refusal as a diagnostic aid, naturally admitting cross-operator fusions. Read `the sanitizer evaluated the candidate generation on real ReplayBuffer traffic` in the server log for every metric.
+4. **Wait for Background Cold-Bucket Quiet Period (`>= 28 s`)**: Convergence switches hot buckets first; background worker threads continue capturing cold CUDA Graph buckets (`capture.rs` `a bucket was captured beside the serving graphs`) and completing any post-switch KV `Arena` segment expansions. Wait until background capture/segment logs are silent for at least `28 s` before starting any benchmark. Note that `<server.log>` timestamps omit the year (`MM-DD HH:MM:SS`), so prepend the current year when computing elapsed silence.
 5. **Live `%globaltimer` Kernel Profiling**: Hot-switch to a sibling probe package (`<probe-package-dir>` with the same `package.name` and `latency::register()`), drive steady traffic at the target batch size, collect per-kernel timings, and **immediately hot-switch back to `<package-dir>`**:
    ```bash
    hlse stats --last 30 --every 10 <probe-package-dir> kernel_seconds
@@ -71,8 +71,8 @@ Running `hlse serve <package-dir>` against an active `<deployment-name>` compute
 
 | Symptom | Root Cause | Resolution |
 | :--- | :--- | :--- |
-| `effect generation` refused by the shadow sandbox for a legal reordering | The candidate's `l_inf` sits past `strict_tolerance` and a distribution or operator bound fails | Read the refusal's `js_max`, `l1_mean`, `top1_dlogp_p95`, `near_tie_pass` and worst operator; a MoE expert flip shows a large `l_inf` with clean distributions. Tune a `worker_config.shadow` bound (a `step` update) only from a measured margin, never to pass one candidate |
-| KV cache shrink/grow churn after adding replicated weights | Full KV allocation (`mem_fraction_static = 0.88`) leaves tight quota headroom; extra weight bytes trigger `ResizeCache(MakeRoom)` and VMM segment rebuilds | Account for per-rank weight delta in `mem_fraction_static` and confirm the update remained `generation` rather than escalating to `epoch` |
+| `effect generation` refused by `Sanitizer` (`Verdict::Refused`) | Candidate exceeded the `B/2` self-calibrated JSD gate (`d_max > max_bound` or `d_mean > mean_bound`), triggered a poison-pool tamper, or timed out waiting for an empty `ReplayBuffer` | On a cold/idle deployment, send one real request first to populate `ReplayBuffer`. On a numerical refusal, inspect `d_max`, `eps_nat_max`, `d_mean`, `eps_nat_mean`, `poison_tampered_bytes`, and offline `worst_operator`; fix the defect or verify order-only equivalence against a fresh greedy baseline — **never relax `sanitizer_config.tolerance`** to pass a candidate |
+| GPU memory shortfall during an update after adding replicated weights | Exact `DeviceStorage` accounting (`mem_fraction_static = 0.85–0.88`) reclaims unheld cached KV via `ReclaimQueue` (offloading to temporary host storage) or refuses cleanly if active reservations exceed quota | Account for per-rank weight delta in `mem_fraction_static` and confirm the update remained `generation` rather than escalating to `epoch` |
 | Kernel edit escalates to 120 s+ `effect daemon` | Rebuilt `hlse` binary (new executable digest) or hardcoded kernel tactic inside native host code | Keep kernel sources and tactic dispatch in Wasm packages; skip rebuilding `hlse-cli` for kernel-only iterations |
 | Sudden host scheduling bubbles | Invoked a debug build (`target/debug/hlse`) or stale binary | Always run `target/release/hlse` and rebuild `--release` after native edits |
 | `trtllm-gen` fails inside CUDA Graph capture (`runner is built on first use`) | First-use runner initialization performs host cubin loading disallowed during capture | Warm up target dtypes once outside graph capture |
@@ -116,6 +116,6 @@ See [references/first-principles-intuition.md](./references/first-principles-int
 
 ## Reference Documentation
 
-- **[Live Server Playbook](./references/live-server-playbook.md)**: Deployment packages, effect hierarchy, XDG isolation, `flock` serialization, compile gates, shadow comparison, cold-bucket quiet-period scripts, `%globaltimer` probing, `/admin/query` SQL, measurement hygiene, lossless verification, and runtime pitfalls.
+- **[Live Server Playbook](./references/live-server-playbook.md)**: Deployment packages, effect hierarchy, XDG isolation, `flock` serialization, compile gates, on-demand `Sanitizer` verification, cold-bucket quiet-period scripts, `%globaltimer` probing, `/admin/query` SQL, measurement hygiene, lossless verification, and runtime pitfalls.
 - **[Full-Spectrum Optimization Catalog](./references/optimization-catalog.md)**: Detailed 7-layer optimization reference covering collectives/Lamport SASS, Blackwell PDL, MoE two-stream overlap & routing, fused linear attention/GDN & DSMEM clusters, small-M GEMV/GEMM & fused projections, attention/M-RoPE, and the 5–30 µs micro-optimization library.
 - **[First-Principles Tuning Intuitions](./references/first-principles-intuition.md)**: Worked PDL overlap accounting, SM100a SASS myth-busters, three hardware rulers, BS regime crossover matrix, and compounding optimization case studies.
