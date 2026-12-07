@@ -266,6 +266,50 @@ class NativeModule:
             loaded = LoadCall(str(output).encode())
             status = self.library.hlse_load(ctypes.byref(loaded), None)
             assert status == 0, loaded.error.decode()
+        if hasattr(self.library, "hlse_selections"):
+            # In-memory selection table kept alive for the loaded module's
+            # lifetime (`hlse_selections.h`), as `backends/ops/src/selection.rs`
+            # binds one before any launch.
+            recorded: dict[bytes, bytes] = {}
+
+            def _find(
+                _handle, problem, problem_bytes, choice, choice_bytes, _error
+            ):
+                key = ctypes.string_at(problem, problem_bytes)
+                stored = recorded.get(key)
+                if stored is None:
+                    return 0
+                if len(stored) != choice_bytes:
+                    return -1
+                ctypes.memmove(choice, stored, choice_bytes)
+                return 1
+
+            def _agree(
+                _handle, problem, problem_bytes, choice, choice_bytes, _error
+            ):
+                key = ctypes.string_at(problem, problem_bytes)
+                stored = recorded.setdefault(
+                    key, ctypes.string_at(choice, choice_bytes)
+                )
+                if len(stored) != choice_bytes:
+                    return -1
+                ctypes.memmove(choice, stored, choice_bytes)
+                return 0
+
+            self._selection_find = _SELECTION_FN(_find)
+            self._selection_agree = _SELECTION_FN(_agree)
+            self._selection_table = SelectionTable(
+                None, self._selection_find, self._selection_agree
+            )
+            self.library.hlse_selections.restype = ctypes.c_int32
+            self.library.hlse_selections.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            status = self.library.hlse_selections(
+                ctypes.byref(self._selection_table), None
+            )
+            assert status == 0, "hlse_selections refused the selection table"
         self.library.hlse_launch.restype = ctypes.c_int32
         self.library.hlse_launch.argtypes = [
             ctypes.c_void_p,
@@ -307,6 +351,27 @@ class LoadCall(ctypes.Structure):
     """A native module's load entry's call (``hlse_load.h``)."""
 
     _fields_ = (("directory", ctypes.c_char_p), ("error", ctypes.c_char * 512))
+
+
+_SELECTION_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_int64,
+    ctypes.c_void_p,
+    ctypes.c_int64,
+    ctypes.c_void_p,
+)
+
+
+class SelectionTable(ctypes.Structure):
+    """A native module's kernel-selection table (``hlse_selections.h``)."""
+
+    _fields_ = (
+        ("handle", ctypes.c_void_p),
+        ("find", _SELECTION_FN),
+        ("agree", _SELECTION_FN),
+    )
 
 
 def field_type(kind: str):
@@ -2119,6 +2184,7 @@ def mxfp8_rows(root, x: torch.Tensor):
             "columns": I32,
             "x_stride": I32,
             "BLOCKS": MXFP8_BLOCKS,
+            "PDL": False,
             "num_warps": 4,
         },
     ).launch(
@@ -2159,6 +2225,7 @@ def moe_combine_normed(root, products, maps, norm, eps, tile, out):
             "HIDDEN": hidden,
             "TILE": tile,
             "BLOCK": block,
+            "PDL": False,
             "num_warps": 16 if block >= 4096 else 8,
         },
     ).launch(
