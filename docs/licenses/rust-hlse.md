@@ -4,7 +4,7 @@
 
 The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an installation builds it: without its default `live-source` feature.
 
-330 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 248 linked, 82 used only by the build.
+326 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 246 linked, 80 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -86,11 +86,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | crates.io | linked |  |
 | errno | 0.3.14 | MIT OR Apache-2.0 | crates.io | linked |  |
 | esaxx-rs | 0.1.10 | Apache-2.0 | crates.io | linked |  |
-| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
-| hlse-cli | 2.0.0 | Apache-2.0 | workspace: cli | linked |  |
-| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
-| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
-| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | fastrand | 2.4.1 | Apache-2.0 OR MIT | crates.io | linked |  |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | crates.io | linked |  |
 | find-msvc-tools | 0.1.9 | MIT OR Apache-2.0 | crates.io | build |  |
@@ -127,6 +122,11 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | heck | 0.5.0 | MIT OR Apache-2.0 | crates.io | build |  |
+| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
+| hlse-cli | 2.0.0 | Apache-2.0 | workspace: cli | linked |  |
+| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
+| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | humantime | 2.4.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | ident_case | 1.0.1 | MIT/Apache-2.0 | crates.io | build |  |
 | ignore | 0.4.35 | Unlicense OR MIT | crates.io | linked |  |
@@ -191,8 +191,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | paste | 1.0.15 | MIT OR Apache-2.0 | crates.io | build |  |
 | pastey | 0.2.3 | MIT OR Apache-2.0 | crates.io | build |  |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | crates.io | build |  |
-| pin-project | 1.1.13 | Apache-2.0 OR MIT | crates.io | linked |  |
-| pin-project-internal | 1.1.13 | Apache-2.0 OR MIT | crates.io | build |  |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | linked |  |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 | crates.io | build |  |
 | platform | 2.0.0 | Apache-2.0 | workspace: backends/platform | linked |  |
@@ -278,8 +276,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | tensor | 2.0.0 | MIT OR Apache-2.0 | workspace: backends/tensor | linked |  |
 | termcolor | 1.4.1 | Unlicense OR MIT | crates.io | linked |  |
 | thiserror | 2.0.18 | MIT OR Apache-2.0 | crates.io | linked |  |
-| thiserror-ext | 0.3.0 | Apache-2.0 | crates.io | linked |  |
-| thiserror-ext-derive | 0.3.0 | Apache-2.0 | crates.io | build |  |
 | thiserror-impl | 2.0.18 | MIT OR Apache-2.0 | crates.io | build |  |
 | thread_local | 1.1.9 | MIT OR Apache-2.0 | crates.io | linked |  |
 | tikv-jemalloc-sys | 0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7 | (MIT OR Apache-2.0) AND BSD-2-Clause (deny.toml) | crates.io | linked | jemalloc |
@@ -297,7 +293,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | tracing | 0.1.44 | MIT | crates.io | linked |  |
 | tracing-attributes | 0.1.31 | MIT | crates.io | build |  |
 | tracing-core | 0.1.36 | MIT | crates.io | linked |  |
-| tracing-futures | 0.2.5 | MIT | crates.io | linked |  |
 | tracing-log | 0.2.0 | MIT | crates.io | linked |  |
 | tracing-subscriber | 0.3.23 | MIT | crates.io | linked |  |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -333,6 +328,7 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | weights | 2.0.0 | Apache-2.0 | workspace: backends/weights | linked |  |
 | widestring | 1.2.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | winnow | 1.0.3 | MIT | crates.io | linked |  |
+| xxhash-rust | 0.8.21 | BSL-1.0 | crates.io | linked |  |
 | zerocopy | 0.8.50 | BSD-2-Clause OR Apache-2.0 OR MIT | crates.io | linked |  |
 | zerocopy-derive | 0.8.50 | BSD-2-Clause OR Apache-2.0 OR MIT | crates.io | build |  |
 | zmij | 1.0.23 | MIT | crates.io | linked |  |

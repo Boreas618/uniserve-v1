@@ -4,7 +4,7 @@
 
 The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 
-319 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 247 linked, 72 used only by the build.
+320 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 248 linked, 72 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -67,10 +67,6 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | errno | 0.3.14 | MIT OR Apache-2.0 | crates.io | linked |  |
 | esaxx-rs | 0.1.10 | Apache-2.0 | crates.io | linked |  |
 | eval | 2.0.0 | Apache-2.0 | workspace: tools/eval | linked |  |
-| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
-| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
-| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
-| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | fastrand | 2.4.1 | Apache-2.0 OR MIT | crates.io | linked |  |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | crates.io | linked |  |
 | find-msvc-tools | 0.1.9 | MIT OR Apache-2.0 | crates.io | build |  |
@@ -79,6 +75,7 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | float8 | 0.7.0 | MIT | crates.io | linked |  |
 | fnv | 1.0.7 | Apache-2.0 / MIT | crates.io | linked |  |
 | foldhash | 0.1.5 | Zlib | crates.io | build |  |
+| foldhash | 0.2.0 | Zlib | crates.io | linked |  |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | crates.io | linked |  |
 | futures | 0.3.32 | MIT OR Apache-2.0 | crates.io | linked |  |
 | futures-channel | 0.3.32 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -101,6 +98,10 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | heck | 0.5.0 | MIT OR Apache-2.0 | crates.io | build |  |
 | hf-hub | 0.5.0 | Apache-2.0 | crates.io | linked |  |
+| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
+| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
+| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | http | 1.4.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | http-body | 1.0.1 | MIT | crates.io | linked |  |
 | http-body-util | 0.1.3 | MIT | crates.io | linked |  |
