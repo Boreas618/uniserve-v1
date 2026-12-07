@@ -365,6 +365,16 @@ pub struct PlanCost {
     pub reached: u64,
 }
 
+/// What step key a runner's collective [`LaunchBarrier`] matches peers on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlignKey {
+    /// Local TP group: every rank receives the same scheduler `batch.id`.
+    Batch,
+    /// Expert union across local groups: every entering and joining rank agrees on the union's
+    /// monotonic `round`, independent of each scheduler's `batch.id`.
+    Union,
+}
+
 /// The captured graphs of one runner, the context its forwards compute under, and the
 /// generations of kernels they launch.
 pub struct Graphs {
@@ -384,8 +394,9 @@ pub struct Graphs {
     /// and for a planning walk's graphs the start of the planning walk's memory while it plans;
     /// `None` for graphs that hold no device, and for a planning walk's before it plans.
     input_block: RefCell<Option<Lease>>,
-    /// Optional local-group spin barrier aligning TP ranks immediately before `cuGraphLaunch`.
-    launch_barrier: RefCell<Option<Arc<LaunchBarrier>>>,
+    /// Optional local collective launch barrier aligning peer ranks immediately before
+    /// `cuGraphLaunch` under `platform::driver_gate`.
+    launch_barrier: RefCell<Option<(Arc<LaunchBarrier>, AlignKey)>>,
     /// The page-locked buffer eager forwards stage their host values through
     /// ([`Graphs::run_eager`]): allocated by the first eager run and kept for the
     /// later ones, so serving allocates no page-locked memory a call.
@@ -877,15 +888,27 @@ impl Graphs {
         Ok(graphs)
     }
 
-    /// Attaches a local-group launch barrier so every local rank of a TP group enters
-    /// `cuGraphLaunch` together under the process-wide collective submission gate.
+    /// Attaches a local-group launch barrier keyed by scheduler `batch.id` so every local rank of
+    /// a TP group enters `cuGraphLaunch` together under the process-wide collective submission
+    /// gate.
     pub(crate) fn set_launch_barrier(&self, barrier: Arc<LaunchBarrier>) {
-        *self.launch_barrier.borrow_mut() = Some(barrier);
+        *self.launch_barrier.borrow_mut() = Some((barrier, AlignKey::Batch));
     }
 
-    /// Returns the local-group launch barrier attached to these graphs, if any.
+    /// Attaches an expert-union launch barrier keyed by the union's agreed `round`
+    /// ([`Graphs::set_align_step`]) so every local rank of the union (including dedicated expert
+    /// ranks in separate worker groups) finishes lazy graph instantiation and enters
+    /// `cuGraphLaunch` together under `platform::driver_gate`.
+    pub(crate) fn set_union_launch_barrier(&self, barrier: Arc<LaunchBarrier>) {
+        *self.launch_barrier.borrow_mut() = Some((barrier, AlignKey::Union));
+    }
+
+    /// Returns the local collective launch barrier attached to these graphs, if any.
     pub(crate) fn launch_barrier(&self) -> Option<Arc<LaunchBarrier>> {
-        self.launch_barrier.borrow().clone()
+        self.launch_barrier
+            .borrow()
+            .as_ref()
+            .map(|(barrier, _)| Arc::clone(barrier))
     }
 
     /// Graphs that hold no device, serving `kernels`, for a forward instance of another shape of
@@ -1031,7 +1054,38 @@ impl Graphs {
     pub(crate) fn mark_step(&self, step: u64) {
         let mut state = self.state.borrow_mut();
         state.step = Some(step);
-        state.align_step = Some(step);
+        if !matches!(
+            self.launch_barrier.borrow().as_ref(),
+            Some((_, AlignKey::Union))
+        ) {
+            state.align_step = Some(step);
+        }
+    }
+
+    /// Arms the collective launch barrier's step key for the next [`Graphs::replay`] without
+    /// altering profiling step markers ([`Graphs::mark_step`]). Used by expert-union members so
+    /// every entering and joining rank aligns on the union's agreed `round`.
+    pub(crate) fn set_align_step(&self, step: u64) {
+        self.state.borrow_mut().align_step = Some(step);
+    }
+
+    /// Aborts any unconsumed launch-barrier step after a failure before `cuGraphLaunch`.
+    ///
+    /// For a union-keyed barrier this aborts only an already-agreed union round armed via
+    /// [`Graphs::set_align_step`], never a batch id from before union agreement; for a
+    /// batch-keyed TP barrier it falls back to `batch_step` so failures before `mark_step` still
+    /// wake peers.
+    pub(crate) fn abort_pending_launch(&self, batch_step: Option<u64>) {
+        let pending = self.state.borrow_mut().align_step.take();
+        if let Some((barrier, scope)) = self.launch_barrier.borrow().as_ref() {
+            let step = match scope {
+                AlignKey::Batch => pending.or(batch_step),
+                AlignKey::Union => pending,
+            };
+            if let Some(step) = step {
+                barrier.abort_step(step);
+            }
+        }
     }
 
     /// Brackets a multi-graph step (such as a forward followed by another graph on its stream)

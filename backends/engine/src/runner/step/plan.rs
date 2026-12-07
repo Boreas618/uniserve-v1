@@ -436,8 +436,10 @@ pub(crate) mod experts {
                 )));
             }
 
+            let round = self.round;
             self.round += 1;
             Ok(Agreed {
+                round,
                 capacity,
                 parts: step_parts(&entered),
             })
@@ -508,6 +510,9 @@ pub(crate) mod experts {
     /// What the members of a union agreed of one step.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Agreed {
+        /// The union's monotonic step number (`0, 1, 2, ...`), identical on every entering and
+        /// joining member of this step: keys the union's [`LaunchBarrier`] rendezvous.
+        pub(crate) round: u64,
         /// The most rows any member sends: the capacity the step's class holds.
         pub(crate) capacity: u32,
         /// The parts every member cuts the step into.
@@ -622,6 +627,83 @@ pub(crate) mod experts {
             ]);
 
             assert!(union_buckets(&planned).is_err());
+        }
+
+        #[test]
+        fn union_agreement_assigns_identical_monotonic_rounds_across_entering_and_joining_members()
+        {
+            let mut groups = HostGroup::local(2).unwrap().into_iter();
+            let g0 = Arc::new(groups.next().unwrap());
+            let g1 = Arc::new(groups.next().unwrap());
+            let shape = |rank| TransportShape {
+                ranks: 2,
+                rank,
+                experts: 4,
+                hidden: 16,
+                max_tokens: 32,
+                top: 2,
+                dtype: tensor::DType::BF16,
+                device: rank as i32,
+                multiprocessors: 8,
+                attention_ranks: 1,
+            };
+
+            let (tx, rx) = crossbeam_channel::unbounded::<ScheduleOutput>();
+            let join_hook: JoinHook = Arc::new(move |batch| {
+                tx.send(batch)
+                    .map_err(|_| Error::State("expert join receiver closed"))
+            });
+            let noop_hook: JoinHook = Arc::new(|_| Ok(()));
+
+            let mut attention = Member::new(g0, shape(0), join_hook, 2).unwrap();
+            let mut experts = Member::new(g1, shape(1), noop_hook, 2).unwrap();
+
+            let (attn_rounds, expert_rounds) = std::thread::scope(|scope| {
+                let expert_thread = scope.spawn(move || {
+                    let mut rounds = Vec::new();
+                    for step in 0..3_u64 {
+                        let join = rx.recv().unwrap();
+                        assert_eq!(join.id, BatchId(step));
+                        let agreed = experts.join(&join).unwrap().expect("fresh join must agree");
+                        rounds.push(agreed);
+                        // Duplicate/stale join for an already-completed round returns None and
+                        // leaves `round` untouched for the next step.
+                        assert_eq!(experts.join(&join).unwrap(), None);
+                    }
+                    rounds
+                });
+
+                let mut rounds = Vec::new();
+                for batch_id in [10_u64, 25, 99] {
+                    let step = ScheduleOutput {
+                        id: BatchId(batch_id),
+                        group: storage::runtime::GroupId(0),
+                        function: std::borrow::Cow::Borrowed("prefill_greedy"),
+                        kernels: 1,
+                        schedule: 1,
+                        revision: 1,
+                        copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+                        shape: BatchShape::step(
+                            "prefill_greedy",
+                            crate::batch::StepMode::PREFILL_GREEDY,
+                            1,
+                            1,
+                        ),
+                        requests: Vec::new(),
+                        columns: Columns::default(),
+                        media: Vec::new(),
+                        new_slots: Vec::new(),
+                    };
+                    rounds.push(attention.enter(1, 1, &step).unwrap());
+                }
+                (rounds, expert_thread.join().unwrap())
+            });
+
+            assert_eq!(attn_rounds, expert_rounds);
+            assert_eq!(
+                attn_rounds.iter().map(|a| a.round).collect::<Vec<_>>(),
+                vec![0, 1, 2]
+            );
         }
     }
 }

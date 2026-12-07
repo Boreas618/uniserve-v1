@@ -316,6 +316,7 @@ impl Thread {
             mut runners,
             groups,
             capturer,
+            readiness,
             mut sticky,
             ..
         } = self;
@@ -340,14 +341,30 @@ impl Thread {
                 "the device's work cannot be observed ended: the runners, transports and \
                  communicators are kept for the process's life"
             );
-            platform::reclaim::quarantine((runners, capturer, members, groups));
+            platform::reclaim::quarantine((runners, capturer, members, groups, readiness));
             return;
         }
 
-        // The capture thread's instances hold groups beside the runners' and the graphs they
-        // captured; the runners hold the graphs that serve.
+        // Cancel and join the capture thread and clear every stashed graph from `readiness`
+        // before dropping the runners' serving graphs: `Worker` on the main thread also holds
+        // `Arc<Readiness>`, so any stashed `CUgraph` left in it would outlive `retire()` and
+        // block `ncclCommDestroy` waiting for its NCCL graph user-object callback.
+        readiness.shutdown();
         drop(capturer);
         drop(runners);
+
+        // Dropping `Graph` and `GraphExec` queues `cuGraphExecDestroy` / `cuGraphDestroy` and
+        // lease returns onto `cuda-reclaim` asynchronously; flush the reclaimer before releasing
+        // expert transports or destroying NCCL communicators so every graph callback has executed.
+        if device.is_some()
+            && let Err(error) = platform::reclaim::flush()
+        {
+            tracing::warn!(
+                ?device,
+                %error,
+                "deferred CUDA releases reported an error before communicator teardown"
+            );
+        }
 
         for member in members {
             if let Err(error) = member.release() {
@@ -415,11 +432,10 @@ impl Thread {
             self.perform(job, queued)
         };
         if turn.is_err() {
-            // Wake peer TP ranks waiting at the collective launch barrier for this step before
-            // quiescing or inspecting sticky state, so a failed rank never strands its group.
-            if let Some(step) = forward_step {
-                self.abort_launch_step(step);
-            }
+            // Wake peer TP or expert-union ranks waiting at the collective launch barrier for this
+            // step before quiescing or inspecting sticky state, so a failed rank never strands its
+            // peers.
+            self.abort_launch_step(forward_step);
             // A failure may be the first symptom of a sticky error.
             self.check_sticky();
         }
@@ -2097,12 +2113,10 @@ impl Thread {
         }
     }
 
-    /// Aborts a single forward `step` on every runner's collective launch barrier.
-    fn abort_launch_step(&self, step: u64) {
+    /// Aborts any pending collective launch barrier entry on every runner after a failed turn.
+    fn abort_launch_step(&self, batch_step: Option<u64>) {
         for runner in &self.runners {
-            if let Some(barrier) = runner.graphs().launch_barrier() {
-                barrier.abort_step(step);
-            }
+            runner.graphs().abort_pending_launch(batch_step);
         }
     }
 

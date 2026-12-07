@@ -1361,11 +1361,11 @@ impl Graphs {
         let step = step.take();
         let backend = backend(&cuda.stream)?;
 
-        // Align all local ranks of a TP group right before `cuGraphLaunch` and exclude
-        // driver-syncing CUDA calls (`cuGraphInstantiateWithFlags`, `cuMemUnmap`, deferred frees)
-        // across the collective submission window.
+        // Align all local ranks of a TP group or expert union right before `cuGraphLaunch` and
+        // exclude driver-syncing CUDA calls (`cuGraphInstantiateWithFlags`, `cuMemUnmap`, deferred
+        // frees) across the collective submission window.
         let _launch_permit = match (align_step.take(), self.launch_barrier.borrow().as_ref()) {
-            (Some(align), Some(barrier)) => Some(barrier.enter(align)?),
+            (Some(align), Some((barrier, _))) => Some(barrier.enter(align)?),
             _ => None,
         };
 

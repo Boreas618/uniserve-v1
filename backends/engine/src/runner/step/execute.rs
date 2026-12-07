@@ -140,32 +140,56 @@ impl ModelRunner {
 
         // A member of an expert union agrees the step with the other members, which blocks
         // until each has entered it, and runs the capacity class that holds it, cut into the
-        // parts the members agreed.
+        // parts the members agreed. Align all local union members on `agreed.round` inside
+        // `Graphs::replay` so lazy `cuGraphInstantiateWithFlags` completes on every rank before
+        // any rank enters `cuGraphLaunch`.
+        let mut union_agreed = false;
         let bucket = match self.union.as_mut() {
             Some(member) => {
                 let tokens = batch.columns.tokens() as u32;
                 let asked = plan::asked_parts(&self.buckets, &base);
                 let agreed = member.enter(tokens, asked, batch)?;
+                self.graphs.set_align_step(agreed.round);
+                union_agreed = true;
 
-                let bucket = at_capacity(&self.graphs, &base, agreed)?;
-                if let Some(stream) = &self.stream {
-                    member.write(agreed.capacity, stream)?;
+                let prepared = (|| -> Result<Bucket> {
+                    let bucket = at_capacity(&self.graphs, &base, agreed)?;
+                    if let Some(stream) = &self.stream {
+                        member.write(agreed.capacity, stream)?;
+                    }
+                    Ok(bucket)
+                })();
+                match prepared {
+                    Ok(bucket) => bucket,
+                    Err(error) => {
+                        self.graphs.abort_pending_launch(None);
+                        return Err(error);
+                    }
                 }
-                bucket
             }
             None => base,
         };
-        if !direct {
-            self.write_inputs(&bucket)?;
+        if !direct && let Err(error) = self.write_inputs(&bucket) {
+            if union_agreed {
+                self.graphs.abort_pending_launch(None);
+            }
+            return Err(error);
         }
         span::end(Stage::CopyIn, id);
 
         let launched = Instant::now();
         span::begin(Stage::Launch, id);
-        let outputs = self.graphs.bracket_step(|| match self.eager.get() {
-            true => self.graphs.eager(&*self, &bucket),
-            false => self.graphs.replay(&bucket),
-        })?;
+        let outputs = self
+            .graphs
+            .bracket_step(|| match self.eager.get() {
+                true => self.graphs.eager(&*self, &bucket),
+                false => self.graphs.replay(&bucket),
+            })
+            .inspect_err(|_| {
+                if union_agreed {
+                    self.graphs.abort_pending_launch(None);
+                }
+            })?;
         span::end(Stage::Launch, id);
 
         let (Some(readback), Some(stream)) = (self.readback.as_ref(), self.stream.as_ref()) else {
