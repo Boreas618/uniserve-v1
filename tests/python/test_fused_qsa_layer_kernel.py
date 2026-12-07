@@ -1228,7 +1228,7 @@ def bind(step: Step, rank: int) -> Bound:
         "live": torch.ones(tokens, dtype=torch.uint8, device=device),
         "leading": (token % span).to(torch.int32),
         "trailing": (span - 1 - token % span).to(torch.int32),
-        "slots": slots_of(step).to(device=device, dtype=torch.int32),
+        "slots": slots_of(step).to(device=device, dtype=torch.int64),
     }
     written = torch.zeros(blocks, dtype=torch.uint8, device=device)
     return Bound(

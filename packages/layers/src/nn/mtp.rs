@@ -35,7 +35,7 @@ const MTP_STEP_CUDA: Source = Source::Cuda {
 /// Where one pass of the drafter writes and reads its draft cache.
 ///
 /// The entry pass leaves `lengths`, `offsets` and `queries` unbound (the base's columns of the
-/// step) and states each token's write `slots`, `u32::MAX` for a position that does not stand. A
+/// step) and states each token's write `slots`, `-1` for a position that does not stand. A
 /// chained pass states all of them: one query a live row (`queries`, `offsets` over the rows), the
 /// positions each row sees once its draft is written (`lengths`), and its draft's slot.
 #[derive(Clone, Copy)]
@@ -51,7 +51,7 @@ pub struct Pass<'a> {
     pub offsets: &'a Tensor,
     /// `[rows]` U32 override of each row's queries, or unbound.
     pub queries: &'a Tensor,
-    /// `[tokens]` U32: the slot each token writes its entry at, `u32::MAX` for none.
+    /// `[tokens]` I64: the slot each token writes its entry at, `-1` for none.
     pub slots: &'a Tensor,
     /// `[rows]` U32 in a chained pass, unbound in the entry pass: the step's token each row's
     /// draft follows (its last standing one), whose state a drafter that keeps an overwritten
@@ -256,7 +256,7 @@ impl MtpChain {
         // 1. The entry pass's inputs, each row's last standing token, and every chained pass's
         //    coordinates, in one PDL launch.
         let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
-        let mut entry_slots = Tensor::temporary(&[tokens], DType::U32);
+        let mut entry_slots = Tensor::temporary(&[tokens], DType::I64);
         let mut last_idx = Tensor::temporary(&[rows], DType::U32);
         let mut chain_offsets = Tensor::temporary(&[rows + 1], DType::U32);
         let mut chain_queries = Tensor::temporary(&[rows], DType::U32);
@@ -268,7 +268,7 @@ impl MtpChain {
         };
         let mut chain_pos = Tensor::temporary(&chain_pos_shape, DType::I32);
         let mut chain_lens = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
-        let mut chain_slots = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
+        let mut chain_slots = Tensor::temporary(&[chain_steps.max(1), rows], DType::I64);
 
         // A forward reads no commit flags: the kernel reads the operand only in a verification.
         let is_verify = commit.is_some();

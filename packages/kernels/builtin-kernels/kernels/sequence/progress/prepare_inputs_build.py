@@ -20,7 +20,7 @@ SIGNATURE = {
     "ids": "*u32",
     "parents": "*i32",
     "positions": "*i32",
-    "slots": "*u32",
+    "slots": "*i64",
     "draws": "*fp32",
     "seq_lens": "*u32",
     "checkpoints": "*u32",

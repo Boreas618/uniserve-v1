@@ -77,7 +77,7 @@ pub struct PrepareArgs {
     /// `[tokens]` i32: receives each token's rotary position.
     #[written]
     pub positions: Operand,
-    /// `[layers, tokens]` u32: receives each token's cache slot in each layer.
+    /// `[layers, tokens]` i64: receives each token's cache slot in each layer (−1 for none).
     #[written]
     pub slots: Operand,
     /// `[2 + drafts, tokens]` f32: receives each token's sampling and acceptance draws, then the
@@ -256,7 +256,7 @@ pub struct CompactEntriesArgs {
     /// whose entry of cache slot `unit · page + offset` is unit-strided: moved in place.
     #[written]
     pub views: Vec<Operand>,
-    /// `[tokens]` u32 for each view, in its order: the cache slot of each token of the step in
+    /// `[tokens]` i64 for each view, in its order: the cache slot of each token of the step in
     /// the view's layer, under its context's own table (that layer's row of the context's slots).
     pub slots: Vec<Operand>,
     /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
@@ -314,15 +314,15 @@ impl Extents for CompactEntriesArgs {
             let width = crate::abi::bytes(view.dtype).ok_or_else(|| {
                 crate::Error::Shape("a view of no whole-byte elements".to_owned())
             })?;
-            let slots: Vec<u32> = elements::<4>(&read(slots)?)
-                .map(u32::from_ne_bytes)
+            let slots: Vec<i64> = elements::<8>(&read(slots)?)
+                .map(i64::from_ne_bytes)
                 .collect();
             let [units, page, entry, unit_stride, slot_stride] =
                 [units, page, entry, unit_stride, slot_stride].map(|extent| extent as u64);
             let written = targets.iter().filter_map(|&target| {
-                let slot = u64::from(*slots.get(target)?);
+                let slot = u64::try_from(*slots.get(target)?).ok()?;
                 let unit = slot.checked_div(page)?;
-                (slot != u64::from(u32::MAX) && unit < units).then(|| Span {
+                (unit < units).then(|| Span {
                     at: (unit * unit_stride + slot % page * slot_stride) * width,
                     bytes: entry * width,
                 })
@@ -361,7 +361,7 @@ pub struct CommitEntriesArgs {
     pub written: Operand,
     /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
     pub rows: Operand,
-    /// `[layers, tokens]` u32: the context's cache slot of each token of the step in each layer.
+    /// `[layers, tokens]` i64: the context's cache slot of each token of the step in each layer.
     pub slots: Operand,
     /// `[rows]` u32: the tokens each row commits ([`CommitArgs::committed`]).
     pub committed: Operand,
@@ -423,12 +423,12 @@ mod tests {
         let view = Operand::meta_strided(0x10_000, DType::BF16, &[4, 2, 3], &[16, 3, 1]);
         let arguments = CompactEntriesArgs {
             views: vec![view],
-            slots: vec![at(0x1000, DType::U32, &[5])],
+            slots: vec![at(0x1000, DType::I64, &[5])],
             rows: at(0x2000, DType::U32, &[1, 6]),
             into: at(0x3000, DType::I32, &[5]),
             from: at(0x4000, DType::I32, &[5]),
         };
-        let slots: [u32; 5] = [7, 3, u32::MAX, 8, 0];
+        let slots: [i64; 5] = [7, 3, -1, 8, 0];
         let into: [i32; 5] = [-1, 1, 2, 3, 9];
 
         let spans = arguments
@@ -451,5 +451,34 @@ mod tests {
             }]]
         );
         assert_eq!(arguments.bounds(), [5 * 3 * 2]);
+
+        // Dual-arena flattened slots exceed `u32::MAX` (e.g. 67,109,376 * 64 = 4,295,000,064).
+        let huge_view =
+            Operand::meta_strided(0x20_000, DType::U8, &[70_000_000, 64, 256], &[4096, 256, 1]);
+        let huge_args = CompactEntriesArgs {
+            views: vec![huge_view],
+            slots: vec![at(0x1000, DType::I64, &[2])],
+            rows: at(0x2000, DType::U32, &[1, 6]),
+            into: at(0x3000, DType::I32, &[2]),
+            from: at(0x4000, DType::I32, &[2]),
+        };
+        let high_slot: i64 = 67_109_376_i64 * 64 + 7;
+        let huge_slots: [i64; 2] = [high_slot, -1];
+        let huge_into: [i32; 2] = [0, 1];
+        assert_eq!(
+            huge_args
+                .spans(&mut |operand: &Operand| {
+                    Ok(match operand.address() {
+                        0x1000 => huge_slots.iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                        0x3000 => huge_into.iter().flat_map(|t| t.to_ne_bytes()).collect(),
+                        address => panic!("unexpected operand {address:#x}"),
+                    })
+                })
+                .unwrap(),
+            [vec![Span {
+                at: 67_109_376 * 4096 + 7 * 256,
+                bytes: 256,
+            }]]
+        );
     }
 }

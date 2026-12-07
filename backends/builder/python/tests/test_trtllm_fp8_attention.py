@@ -319,7 +319,7 @@ def test_trtllm_bf16q_unit_fp8kv_matches_reference(
 
     all_k = torch.cat(all_k_list, dim=0)
     all_v = torch.cat(all_v_list, dim=0)
-    slots_t = torch.tensor(all_slots, dtype=torch.int32, device="cuda")
+    slots_t = torch.tensor(all_slots, dtype=torch.int64, device="cuda")
     tile = 128
     kv_write_mod._kv_write_kernel[
         (all_k.shape[0], math.ceil(kv_heads * head_dim / tile), 1)

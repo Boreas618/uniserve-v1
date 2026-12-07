@@ -69,6 +69,12 @@ __device__ __forceinline__ int32_t dsv41_ld_i32(const void* p) {
   return v;
 }
 
+__device__ __forceinline__ int64_t dsv41_ld_i64(const void* p) {
+  int64_t v;
+  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(p));
+  return v;
+}
+
 __device__ __forceinline__ uint32_t dsv41_ld_u32(const void* p) {
   uint32_t v;
   asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -439,7 +445,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_sm10
     const __nv_bfloat16* __restrict__ kv_norm_ptr,
     const int32_t* __restrict__ positions_ptr,
     const float* __restrict__ freq_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     __nv_bfloat16* __restrict__ plane_ptr,
     int64_t width,
     int64_t page,
@@ -467,7 +473,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_sm10
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
-  const int32_t slot = dsv41_ld_i32(slots_ptr + tok);
+  const int64_t slot = dsv41_ld_i64(slots_ptr + tok);
   if (slot >= 0) {
     const uint4 rx = dsv41_ld_u4(kv_ptr + tok * 512 + c8);
     if (tid < 32) {
@@ -537,8 +543,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_sm10
 
     // The slot's row (`page · page + offset`) of the draft plane: a field of the context's pages
     // in the device arena, whose pages lie `page_stride` elements apart, a page's rows `width`.
-    const int64_t row = (static_cast<int64_t>(slot) / page) * page_stride +
-                        (static_cast<int64_t>(slot) % page) * width;
+    const int64_t row = (slot / page) * page_stride + (slot % page) * width;
     uint8_t* dst = reinterpret_cast<uint8_t*>(plane_ptr + row + stage_off);
     *reinterpret_cast<uint2*>(dst + c8) = *reinterpret_cast<const uint2*>(pk);
     if ((tid & 3) == 0) {
@@ -704,7 +709,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_quant_sm100(
 // Grid: (tokens, 3, 1), Block: (64, 1, 1).
 // Fused 3-stage `DsparkWriteContext`: reads the 3 retained stage `wkv` outputs and `kv_norm`
 // weights directly (zero new `Weights::concat` keys for live hot-update safety), precomputes
-// RoPE `sincosf` before `DSV41_PDL_WAIT()`, reads dynamic `slots_ptr` via coherent `dsv41_ld_i32`
+// RoPE `sincosf` before `DSV41_PDL_WAIT()`, reads dynamic `slots_ptr` via coherent `dsv41_ld_i64`
 // after wait, and writes packed MXFP8 context keys at each slot's row of `plane_ptr`, `stage * stage_stride` into it.
 extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_sm100(
     const __nv_bfloat16* __restrict__ kv0_ptr,
@@ -715,7 +720,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
     const __nv_bfloat16* __restrict__ kv_norm2_ptr,
     const int32_t* __restrict__ positions_ptr,
     const float* __restrict__ freq_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     __nv_bfloat16* __restrict__ plane_ptr,
     int64_t width,
     int64_t page,
@@ -751,7 +756,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
-  const int32_t slot = dsv41_ld_i32(slots_ptr + tok);
+  const int64_t slot = dsv41_ld_i64(slots_ptr + tok);
   if (slot >= 0) {
     const uint4 rx = dsv41_ld_u4(kv_ptr + tok * 512 + c8);
     if (tid < 32) {
@@ -819,8 +824,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
     }
     // The slot's row (`page · page + offset`) of the draft plane, as in
     // `dsv41_dspark_write_context_sm100`.
-    const int64_t row = (static_cast<int64_t>(slot) / page) * page_stride +
-                        (static_cast<int64_t>(slot) % page) * width;
+    const int64_t row = (slot / page) * page_stride + (slot % page) * width;
     uint8_t* dst = reinterpret_cast<uint8_t*>(plane_ptr + row + stage * stage_stride);
     *reinterpret_cast<uint2*>(dst + c8) = *reinterpret_cast<const uint2*>(pk);
     if ((tid & 3) == 0) {
@@ -833,7 +837,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
 // Grid: (rows, 1, 1), Block: (64, 1, 1).
 // PDL CUDA replacement for Triton `dspark_prepare_entries` (rev 271): computes `next_ids`,
 // `last_idx`, and resolves `draft_slots` directly from `draft_tables`, `positions`, `max_pages`,
-// and `page_size` (storing `NO_SLOT = 0xFFFFFFFFu` on rejected/pad/unmapped tokens).
+// and `page_size` (storing `kNoSlot = -1` on rejected/pad/unmapped tokens).
 extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm100(
     const uint32_t* __restrict__ ids_ptr,
     const int32_t* __restrict__ positions_ptr,
@@ -843,14 +847,15 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
     const uint32_t* __restrict__ commit_ptr,
     uint32_t* __restrict__ next_ids_ptr,
     uint32_t* __restrict__ last_idx_ptr,
-    uint32_t* __restrict__ draft_slots_ptr,
+    int64_t* __restrict__ draft_slots_ptr,
     int64_t rows,
     int64_t tokens,
     int64_t vocab_cap,
     int64_t max_pages,
     int64_t page_size,
     int64_t is_verify) {
-  constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+  constexpr uint32_t kNoPage = 0xFFFFFFFFu;
+  constexpr int64_t kNoSlot = -1;
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;  // 0..63
   const int warp = tid >> 5;
@@ -878,7 +883,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
         const uint32_t comm = min(dsv41_ld_u32(chosen_ptr + pos), cap_u32);
         next_ids_ptr[pos] = comm;
         const bool stands = (c != 0u);
-        uint32_t slot_val = kNoSlot;
+        int64_t slot_val = kNoSlot;
         if (stands) {
           const int32_t kv_pos = dsv41_ld_i32(positions_ptr + pos);
           if (kv_pos >= 0) {
@@ -886,9 +891,9 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
             const int32_t page_off = kv_pos - pg * page_i32;
             if (pg >= 0 && pg < max_pg_i32) {
               const uint32_t unit = dsv41_ld_u32(table_base + pg);
-              if (unit != kNoSlot) {
-                slot_val = static_cast<uint32_t>(
-                    static_cast<int64_t>(unit) * page_size + static_cast<int64_t>(page_off));
+              if (unit != kNoPage) {
+                slot_val =
+                    static_cast<int64_t>(unit) * page_size + static_cast<int64_t>(page_off);
               }
             }
           }
@@ -915,16 +920,16 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
         const bool is_last = (j + 1 == count);
         const uint32_t nxt_raw = is_last ? row_chosen : dsv41_ld_u32(ids_ptr + pos + 1);
         next_ids_ptr[pos] = min(nxt_raw, cap_u32);
-        uint32_t slot_val = kNoSlot;
+        int64_t slot_val = kNoSlot;
         const int32_t kv_pos = dsv41_ld_i32(positions_ptr + pos);
         if (kv_pos >= 0) {
           const int32_t pg = kv_pos / page_i32;
           const int32_t page_off = kv_pos - pg * page_i32;
           if (pg >= 0 && pg < max_pg_i32) {
             const uint32_t unit = dsv41_ld_u32(table_base + pg);
-            if (unit != kNoSlot) {
-              slot_val = static_cast<uint32_t>(
-                  static_cast<int64_t>(unit) * page_size + static_cast<int64_t>(page_off));
+            if (unit != kNoPage) {
+              slot_val =
+                  static_cast<int64_t>(unit) * page_size + static_cast<int64_t>(page_off);
             }
           }
         }

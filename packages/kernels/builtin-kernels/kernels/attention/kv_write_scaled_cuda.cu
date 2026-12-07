@@ -148,7 +148,7 @@ __device__ __forceinline__ void kv_write_scaled_impl(
     const T* value_src,
     float* key_entries,
     float* value_entries,
-    const int32_t* slots,
+    const int64_t* slots,
     float* key_scales,
     float* value_scales,
     uint8_t* key_cache,
@@ -428,7 +428,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_kv_write_scaled_bf16(
     const __nv_bfloat16* value_src,
     float* key_entries,
     float* value_entries,
-    const int32_t* slots,
+    const int64_t* slots,
     float* key_scales,
     float* value_scales,
     uint8_t* key_cache,
@@ -476,7 +476,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_kv_write_scaled_f32(
     const float* value_src,
     float* key_entries,
     float* value_entries,
-    const int32_t* slots,
+    const int64_t* slots,
     float* key_scales,
     float* value_scales,
     uint8_t* key_cache,
@@ -557,7 +557,7 @@ __device__ __forceinline__ void kv_commit_scaled_impl(
     int64_t layer,
     uint8_t* written,
     const uint32_t* rows,
-    const uint32_t* slots,
+    const int64_t* slots,
     const uint32_t* committed,
     const int32_t* cache_from,
     int64_t tokens,
@@ -582,10 +582,10 @@ __device__ __forceinline__ void kv_commit_scaled_impl(
   // A row error (`u32::MAX`) stands nothing.
   const uint32_t standing = committed[row];
   const int64_t stands = standing == kNone ? 0 : min(static_cast<int64_t>(standing), count);
-  const uint32_t* layer_slots = slots + layer * tokens;
+  const int64_t* layer_slots = slots + layer * tokens;
   auto page_of = [&](int64_t k) -> int64_t {
-    const uint32_t slot = layer_slots[first + k];
-    return slot == kNone ? -1 : static_cast<int64_t>(slot) / page;
+    const int64_t slot = layer_slots[first + k];
+    return slot < 0 ? -1 : slot / page;
   };
 
   // The drafts are tokens `1 .. count` of the row, at consecutive positions.
@@ -601,7 +601,7 @@ __device__ __forceinline__ void kv_commit_scaled_impl(
     while (end < stands && page_of(end) == unit) {
       ++end;
     }
-    const bool held = (layer_slots[first + k] % static_cast<uint32_t>(page)) != 0u;
+    const bool held = (layer_slots[first + k] % page) != 0;
     auto source = [&](int64_t j) -> const float* {
       const int32_t from = cache_from[first + j];
       const int64_t token = from >= 0 ? static_cast<int64_t>(from) : first + j;
@@ -636,7 +636,7 @@ __device__ __forceinline__ void kv_commit_scaled_impl(
     }
     for (int64_t j = k; j < end; ++j) {
       const float* row_ptr = source(j);
-      uint8_t* dst = page_ptr + (layer_slots[first + j] % static_cast<uint32_t>(page)) * row_width;
+      uint8_t* dst = page_ptr + (layer_slots[first + j] % page) * row_width;
       for (int32_t col = tid; col < row_width; col += 256) {
         dst[col] = encode_e4m3(row_ptr[col] / scale);
       }
@@ -670,7 +670,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_kv_commit_scaled(
     HLSE_COMMIT_VIEWS(HLSE_COMMIT_PARAM)
     uint8_t* written,
     const uint32_t* rows,
-    const uint32_t* slots,
+    const int64_t* slots,
     const uint32_t* committed,
     const int32_t* cache_from,
     int64_t tokens,

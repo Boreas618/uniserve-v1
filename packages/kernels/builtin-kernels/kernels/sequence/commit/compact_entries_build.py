@@ -15,7 +15,7 @@ def signature_for(ptr_ty: str) -> dict[str, str]:
     sig: dict[str, str] = {}
     for i in range(VIEWS):
         sig[f"v{i}"] = ptr_ty
-        sig[f"s{i}"] = "*u32"
+        sig[f"s{i}"] = "*i64"
         sig[f"unit_stride{i}"] = "i64"
         sig[f"slot_stride{i}"] = "i64"
         sig[f"units{i}"] = "i64"

@@ -189,7 +189,7 @@ def block_slots(
     writable,  # *u32 [rows, pages]
     block_positions,  # *i32 [rows, width]
     queries,  # *u32 [rows]
-    slots,  # *u32 [rows, width]
+    slots,  # *i64 [rows, width]
     pages,
     page,
     width,
@@ -199,7 +199,7 @@ def block_slots(
     """The cache slot of each token of row ``r``'s block in one layer.
 
     ``tables[r, p / page] · page + p % page`` for the token at position ``p``,
-    where the entry names a page and its writable bit is set; ``NONE``
+    where the entry names a page and its writable bit is set; ``-1``
     elsewhere, past the table and for a row of no queries. ``WIDTH`` is a
     power of two at least ``width``. Grid: ``[rows]``.
     """
@@ -216,10 +216,10 @@ def block_slots(
     entry = tl.load(tables + row * pages + block, mask=inside, other=NONE)
     allowed = tl.load(writable + row * pages + block, mask=inside, other=0)
     slot = entry.to(tl.int64) * page + position % page
-    writes = inside & (entry != NONE) & (allowed != 0) & (slot < NONE)
+    writes = inside & (entry != NONE) & (allowed != 0)
     tl.store(
         slots + row * width + j,
-        tl.where(writes, slot, NONE).to(tl.uint32),
+        tl.where(writes, slot, -1).to(tl.int64),
         mask=lane,
     )
 

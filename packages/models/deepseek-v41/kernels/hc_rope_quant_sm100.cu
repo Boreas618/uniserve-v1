@@ -185,6 +185,12 @@ __device__ __forceinline__ int32_t dsv41_ld_i32(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ int64_t dsv41_ld_i64(const void* p) {
+    int64_t v;
+    asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ uint32_t dsv41_ld_u32(const void* p) {
     uint32_t v;
     asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -1535,7 +1541,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     const __nv_bfloat16* __restrict__ q_norm_ptr,
     const __nv_bfloat16* __restrict__ kv_norm_ptr,
     const int32_t* __restrict__ positions_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const float* __restrict__ freq_ptr,
     const float* __restrict__ proj_ptr,
     uint8_t* __restrict__ qr_codes_ptr,
@@ -1670,7 +1676,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
             }
         }
     } else {
-        const int32_t slot = dsv41_ld_i32(slots_ptr + tok);
+        const int64_t slot = dsv41_ld_i64(slots_ptr + tok);
         if (slot >= 0) {
             const int ktid = tid - 160;
             const int kw = ktid >> 5;
@@ -2446,7 +2452,7 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
     const __nv_bfloat16* __restrict__ pool_kv_plane_ptr,
     const __nv_bfloat16* __restrict__ pool_sc_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     int64_t requests,
@@ -2516,7 +2522,7 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
-    const int32_t slot = dsv41_ld_i32(slots_ptr + tok_i32);
+    const int64_t slot = dsv41_ld_i64(slots_ptr + tok_i32);
     const bool writes = (slot >= 0);
     const int32_t position = max(dsv41_ld_i32(positions_ptr + tok_i32), 0);
     const bool active = writes && (((position + 1) % RATIO) == 0);
@@ -2540,8 +2546,7 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
             // group's earlier member is read through the table. Element offsets: a plane's pages
             // lie `page_stride` apart (a field of the context's pages in the device arena), a
             // page's rows `width` apart.
-            s_own_idx = static_cast<int64_t>(slot / pg_sz) * page_stride +
-                        static_cast<int64_t>(slot % pg_sz) * width;
+            s_own_idx = (slot / page_size) * page_stride + (slot % page_size) * width;
             if constexpr (RATIO == 2) {
                 const int32_t pos0 = position - 1;
                 const int32_t pg0_idx = (pg_sz == 64) ? (pos0 >> 6) : (pos0 / pg_sz);

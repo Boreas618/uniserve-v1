@@ -289,7 +289,7 @@ def run(module, rejected: bool) -> dict:
     rows = torch.cat(prefix, dim=1).to(torch.bfloat16).cuda()
     slots = [row.slot(p) for row in ROWS for p in range(row.held)]
     write(
-        module, planes, rows, torch.tensor(slots, dtype=torch.int32).cuda(), 0
+        module, planes, rows, torch.tensor(slots, dtype=torch.int64).cuda(), 0
     )
 
     standing = standing_values(generator)
@@ -299,7 +299,7 @@ def run(module, rejected: bool) -> dict:
     # same standing rows and queries.
     drafts = torch.Generator().manual_seed(11)
     tokens = torch.zeros(2, len(ROWS) * SPAN, ROW)
-    step_slots = [NONE] * (len(ROWS) * SPAN)
+    step_slots = [-1] * (len(ROWS) * SPAN)
     cache_from = [-1] * (len(ROWS) * SPAN)
     committed = []
     for r, row in enumerate(ROWS):
@@ -319,16 +319,14 @@ def run(module, rejected: bool) -> dict:
             if index != k:
                 cache_from[first + k] = first + index
     step = Verification(
-        slots=torch.tensor(step_slots, dtype=torch.int64)
-        .to(torch.uint32)
-        .cuda(),
+        slots=torch.tensor(step_slots, dtype=torch.int64).cuda(),
     )
     entries = torch.zeros(2, step.tokens, ROW, device="cuda")
     write(
         module,
         planes,
         tokens.to(torch.bfloat16).cuda(),
-        step.slots.view(torch.int32),
+        step.slots,
         SPAN,
         entries,
     )

@@ -103,7 +103,7 @@ struct AppendedStepOffsets {
     layers: usize,
     /// `[layers, max_rows, width]` U32 gathered page tables.
     tables: usize,
-    /// `[layers, max_tokens]` U32 per-token cache slot mapping.
+    /// `[layers, max_tokens]` I64 per-token cache slot mapping.
     slots: usize,
     /// `[max_rows, width]` U32 per-block writable bits.
     writable: usize,
@@ -190,7 +190,7 @@ impl StepDescLayout {
                 .ok_or_else(|| Error::Invalid("StepDesc tables size overflows".into()))?;
             let slots_bytes = layers
                 .checked_mul(max_tokens)
-                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| v.checked_mul(8))
                 .ok_or_else(|| Error::Invalid("StepDesc slots size overflows".into()))?;
             let writable_bytes = max_rows
                 .checked_mul(width)
@@ -369,8 +369,8 @@ pub struct AppendedStepData<'a> {
     pub class: u8,
     /// `[layers, rows, width]` U32 gathered page tables.
     pub tables: &'a [u32],
-    /// `[layers, tokens]` U32 per-token cache slot mapping.
-    pub slots: &'a [u32],
+    /// `[layers, tokens]` I64 per-token cache slot mapping.
+    pub slots: &'a [i64],
     /// `[rows, width]` U32 per-block writable bits.
     pub writable: &'a [u32],
 }
@@ -960,7 +960,7 @@ impl TableRing {
                 DType::U32,
             )?;
             let slots =
-                self.ro_tensor(slot, base + spec.slots, &[spec.layers, tokens], DType::U32)?;
+                self.ro_tensor(slot, base + spec.slots, &[spec.layers, tokens], DType::I64)?;
             let writable =
                 self.ro_tensor(slot, base + spec.writable, &[rows, desc.width], DType::U32)?;
             appended.push(AppendedStepView {
@@ -2155,10 +2155,11 @@ mod tests {
             assert_eq!(off % STEP_DESC_ALIGN, 0);
         }
 
+        let high_slot: i64 = 4_295_000_064;
         let app_data = [AppendedStepData {
             class: 0,
             tables: &[10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25], // [2, 2, 3]
-            slots: &[1, 2, 3, 4, 5, 6, 7, 8],                          // [2, 4]
+            slots: &[1, 2, high_slot, -1, 5, 6, high_slot + 1, -1],    // [2, 4]
             writable: &[1, 0, 1, 0, 1, 0],                             // [2, 3]
         }];
         let data = StepDescData {
@@ -2175,6 +2176,12 @@ mod tests {
         };
         let packed = desc.pack(&data).unwrap();
         assert_eq!(packed.len(), desc.total_bytes());
+        assert_eq!(
+            bytemuck::cast_slice::<u8, i64>(
+                &packed[desc.appended[0].slots..desc.appended[0].slots + 8 * 8]
+            ),
+            app_data[0].slots
+        );
         assert_eq!(
             bytemuck::cast_slice::<u8, u32>(&packed[desc.offsets..desc.offsets + 12]),
             &[0, 2, 4]
@@ -2632,7 +2639,7 @@ mod tests {
         let app0 = [AppendedStepData {
             class: 0,
             tables: &[2, NO_PAGE, NO_PAGE, 3, NO_PAGE, NO_PAGE], // [2, 1, 3]
-            slots: &[32, 33, 48, 49],                            // [2, 2]
+            slots: &[32, 33, 4_295_000_064, -1],                 // [2, 2]
             writable: &[1, 0, 0],                                // [1, 3]
         }];
         let step0 = StepDescData {
@@ -2715,7 +2722,7 @@ mod tests {
         };
 
         assert_eq!(read_u32(&view3.appended[0].tables, 6), app0[0].tables);
-        assert_eq!(read_u32(&view3.appended[0].slots, 4), app0[0].slots);
+        assert_eq!(read_i64(&view3.appended[0].slots, 4), app0[0].slots);
         assert_eq!(read_u32(&view3.appended[0].writable, 3), app0[0].writable);
         assert_eq!(read_u32(&view3.offsets, 2), step0.offsets);
         assert_eq!(read_u32(&view3.lengths, 1), step0.lengths);

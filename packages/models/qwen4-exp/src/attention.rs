@@ -58,7 +58,7 @@ pub struct Placement<'a> {
     pub offsets: &'a Tensor,
     /// `[rows]` U32: the tokens each row writes, or unbound.
     pub queries: &'a Tensor,
-    /// `[tokens]` U32: the cache slot each token writes, `u32::MAX` for none, or unbound.
+    /// `[tokens]` I64: the cache slot each token writes, `-1` for none, or unbound.
     pub slots: &'a Tensor,
     /// `[tokens]` U32, or unbound: in a step that keeps a state after each token (a
     /// verification), the step's token whose ring page each token reads and advances in place
@@ -356,15 +356,15 @@ impl Attention {
         let ring_of = |field: &context::Field, row: usize| -> Result<(Tensor, Tensor)> {
             let row_bytes = row * field.arena.dtype().size();
             let rows = field.arena.len() / row;
-            if !context::PAGE_ALIGN.is_multiple_of(row_bytes) || rows > i32::MAX as usize {
+            if !context::PAGE_ALIGN.is_multiple_of(row_bytes) || i64::try_from(rows).is_err() {
                 return Err(Error::new(format!(
                     "a ring of {row_bytes}-byte rows over an arena of {rows} rows: a row's bytes \
-                     divide {} and 32-bit indices address every row",
+                     divide {} and 64-bit indices address every row",
                     context::PAGE_ALIGN
                 )));
             }
 
-            // The first ring row each token reads, I32, −1 for a token of no page (a padding
+            // The first ring row each token reads, I64, −1 for a token of no page (a padding
             // request, or a token past the last request). `named` is the U8 mask of the tokens
             // whose page is named: both comparisons are U8 masks, so their product is their
             // conjunction, and a U8 mask is what `where_cond` selects by.
@@ -384,9 +384,7 @@ impl Attention {
                     columns.live.reshape(&[tokens])?,
                 ),
             };
-            let first = page
-                .binary(&int(row_bytes as i64, &page)?, Div)?
-                .to_dtype(DType::I32)?;
+            let first = page.binary(&int(row_bytes as i64, &page)?, Div)?;
             let named = page.scalar(Ge, 0.0)?.binary(&live, Mul)?;
             let none = int(-1, &first)?.broadcast_as(&[tokens])?;
             let view = field
@@ -437,9 +435,12 @@ impl Attention {
             |step: &Tensor, ring: &Tensor, back: usize, start: &Tensor| -> Result<Tensor> {
                 let back = constant(back)?;
                 let earlier = position.binary(&back, Sub)?.scalar(Maximum, 0.0)?;
-                let in_ring = start
-                    .binary(&earlier.binary(&ring_capacity, Remainder)?, Add)?
-                    .to_dtype(DType::U32)?;
+                let in_ring = start.binary(
+                    &earlier
+                        .binary(&ring_capacity, Remainder)?
+                        .to_dtype(DType::I64)?,
+                    Add,
+                )?;
                 let in_step = token
                     .binary(&back, Sub)?
                     .scalar(Maximum, 0.0)?
@@ -510,16 +511,18 @@ impl Attention {
         let page = tables
             .reshape(&[table_entries * max_pages])?
             .take(&entry, 0)?
-            .to_dtype(DType::I32)?;
-        let stored_at = page
-            .binary(&groups_i, Mul)?
-            .binary(&group.binary(&groups_i, Remainder)?, Add)?;
+            .to_dtype(DType::I64)?;
+        let groups_i64 = int(groups as i64, &page)?;
+        let stored_at = page.binary(&groups_i64, Mul)?.binary(
+            &group.binary(&groups_i, Remainder)?.to_dtype(DType::I64)?,
+            Add,
+        )?;
         let slots = match placement.slots.is_bound() {
             true => placement.slots,
             false => &slots,
         };
-        let written = slots.view_as(DType::I32)?.scalar(Ge, 0.0)?;
-        let none = int(-1, position)?.broadcast_as(&[tokens])?;
+        let written = slots.scalar(Ge, 0.0)?;
+        let none = int(-1, &page)?.broadcast_as(&[tokens])?;
         let stored_at = partial
             .scalar(Eq, 0.0)?
             .binary(&written, Mul)?
@@ -535,7 +538,9 @@ impl Attention {
         // compression has read it: on the page each token read, or, for a verification's own
         // tokens, the ring after each token on that token's page.
         // A token of no page keeps nothing.
-        let ring_slot = position.binary(&ring_capacity, Remainder)?;
+        let ring_slot = position
+            .binary(&ring_capacity, Remainder)?
+            .to_dtype(DType::I64)?;
         if per_token && !chained {
             self.keep_after_tokens(
                 (&key_field, &coordinate_field),
@@ -711,14 +716,13 @@ impl Attention {
         //    `capacity` at most, on the token's page.
         let span = keys.span.max(1).min(self.capacity);
         let token = position.arange(tokens, DType::I32)?;
+        let none_i64 = int(-1, &keys.token_pages)?.broadcast_as(&[tokens])?;
         let first_row = |field: &context::Field, view: &Tensor| -> Result<Tensor> {
             let row_bytes = (view.width() * view.dtype().size()) as i64;
             let page = &field.token_pages;
-            let first = page
-                .binary(&int(row_bytes, page)?, Div)?
-                .to_dtype(DType::I32)?;
+            let first = page.binary(&int(row_bytes, page)?, Div)?;
             let named = page.scalar(Ge, 0.0)?.binary(&columns.live, Mul)?;
-            named.where_cond(&first, &none)
+            named.where_cond(&first, &none_i64)
         };
         let key_first = first_row(keys, ring_keys)?;
         let coordinate_first = first_row(coordinates, ring_positions)?;
@@ -730,12 +734,13 @@ impl Attention {
             let reaches = columns.leading.binary(&back_i, Ge)?;
             let slot = position
                 .binary(&back_i, Sub)?
-                .binary(&capacity, Remainder)?;
+                .binary(&capacity, Remainder)?
+                .to_dtype(DType::I64)?;
             let row_of = |first: &Tensor| -> Result<Tensor> {
                 first
                     .scalar(Ge, 0.0)?
                     .binary(&reaches, Mul)?
-                    .where_cond(&first.binary(&slot, Add)?, &none)
+                    .where_cond(&first.binary(&slot, Add)?, &none_i64)
             };
             call::<IndexPut>(IndexPutArgs {
                 into: ring_keys,

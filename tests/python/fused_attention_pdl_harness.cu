@@ -38,21 +38,22 @@ __device__ __forceinline__ unsigned long long now_ns() {
 }
 
 // Releases its dependents first, then writes token `i`'s slot `i` after `delay_ns`.
-__global__ void late_slots(uint32_t* slots, int tokens, unsigned long long delay_ns) {
+__global__ void late_slots(int64_t* slots, int tokens, unsigned long long delay_ns) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   const unsigned long long start = now_ns();
   while (now_ns() - start < delay_ns) {
     __nanosleep(1000);
   }
   for (int i = threadIdx.x; i < tokens; i += blockDim.x) {
-    slots[i] = static_cast<uint32_t>(i);
+    slots[i] = static_cast<int64_t>(i);
   }
 }
 
 struct Buffers {
   __nv_bfloat16 *query, *key, *value, *q_weight, *k_weight, *staged_q, *key_cache, *value_cache;
   float *cos, *sin;
-  uint32_t *queries, *slots;
+  uint32_t *queries;
+  int64_t *slots;
   uint8_t *key_written, *value_written;
 };
 
@@ -61,9 +62,9 @@ static size_t cache_elements() { return static_cast<size_t>(PAGES) * PAGE * KV_H
 // One run: stale slots, the predecessor, then the stage (with PDL when `pdl`); returns the bytes
 // the stage wrote, staged queries, both caches and both written-flag columns.
 static int run(const Buffers& b, bool pdl, std::vector<unsigned char>* written) {
-  std::vector<uint32_t> stale(TOKENS);
-  for (int i = 0; i < TOKENS; ++i) stale[i] = static_cast<uint32_t>(i + STALE_PAGES * PAGE);
-  CHECK(cudaMemcpy(b.slots, stale.data(), TOKENS * sizeof(uint32_t), cudaMemcpyHostToDevice));
+  std::vector<int64_t> stale(TOKENS);
+  for (int i = 0; i < TOKENS; ++i) stale[i] = static_cast<int64_t>(i + STALE_PAGES * PAGE);
+  CHECK(cudaMemcpy(b.slots, stale.data(), TOKENS * sizeof(int64_t), cudaMemcpyHostToDevice));
   CHECK(cudaMemset(b.staged_q, 0, TOKENS * Q_HEADS * DIM * sizeof(__nv_bfloat16)));
   CHECK(cudaMemset(b.key_cache, 0, cache_elements() * sizeof(__nv_bfloat16)));
   CHECK(cudaMemset(b.value_cache, 0, cache_elements() * sizeof(__nv_bfloat16)));
@@ -145,7 +146,7 @@ int main() {
   }
   std::vector<uint32_t> queries(TOKENS, 1u);
   if (upload(&b.queries, queries)) return 2;
-  CHECK(cudaMalloc(&b.slots, TOKENS * sizeof(uint32_t)));
+  CHECK(cudaMalloc(&b.slots, TOKENS * sizeof(int64_t)));
   CHECK(cudaMalloc(&b.staged_q, TOKENS * Q_HEADS * DIM * sizeof(__nv_bfloat16)));
   CHECK(cudaMalloc(&b.key_cache, cache_elements() * sizeof(__nv_bfloat16)));
   CHECK(cudaMalloc(&b.value_cache, cache_elements() * sizeof(__nv_bfloat16)));

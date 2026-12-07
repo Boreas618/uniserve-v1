@@ -90,6 +90,24 @@ __device__ __forceinline__ uint32_t ld_global_u32(uint64_t addr) {
     return v;
 }
 
+__device__ __forceinline__ int64_t ld_global_i64(uint64_t addr) {
+    int64_t v;
+    asm("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(addr));
+    return v;
+}
+
+__device__ __forceinline__ void div_slot_page(
+    int64_t slot, int32_t page, int64_t& page_of, int32_t& offset_of) {
+    if ((page & (page - 1)) == 0) {
+        const int32_t shift = __ffs(page) - 1;
+        page_of = slot >> shift;
+        offset_of = static_cast<int32_t>(slot & (page - 1));
+    } else {
+        page_of = slot / static_cast<int64_t>(page);
+        offset_of = static_cast<int32_t>(slot - page_of * static_cast<int64_t>(page));
+    }
+}
+
 __device__ __forceinline__ float ld_global_f32(uint64_t addr) {
     float v;
     asm("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(addr));
@@ -309,7 +327,7 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
     const float* cos,
     const float* sin,
     const uint32_t* queries,
-    const uint32_t* slots,
+    const int64_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -471,21 +489,13 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
             *reinterpret_cast<uint4*>(dst_row + col_base) = out;
         }
     } else {
-        const int32_t slot =
-            static_cast<int32_t>(ld_global_u32(launder_global_addr(slots + slot_idx)));
+        const int64_t slot = ld_global_i64(launder_global_addr(slots + slot_idx));
         if (slot >= 0) {
             const int32_t kv_h = head_idx - q_heads;
-            int32_t page_of;
+            int64_t page_of;
             int32_t offset_of;
-            if ((page & (page - 1)) == 0) {
-                const int32_t page_shift = __ffs(page) - 1;
-                page_of = slot >> page_shift;
-                offset_of = slot & (page - 1);
-            } else {
-                page_of = slot / page;
-                offset_of = slot - page_of * page;
-            }
-            const int64_t cache_off = static_cast<int64_t>(page_of) * cache_page_stride +
+            div_slot_page(slot, page, page_of, offset_of);
+            const int64_t cache_off = page_of * cache_page_stride +
                                       static_cast<int64_t>(offset_of) * cache_pos_stride +
                                       static_cast<int64_t>(kv_h) * cache_head_stride;
             const __nv_bfloat16* k_src =
@@ -667,12 +677,13 @@ __device__ __forceinline__ void apply_rope_128_v32(
 }
 
 // Verifies that a caller-supplied write slot `raw_slot` matches token `tok`'s own writable slot
-// in the layer's page table (`tables`, `writable`, `offsets`, `lengths`, `queries`), returning
-// `0xffffffffu` otherwise. Bit-exact with `_own_slots_kernel` in `kv_write.py`, using an O(1)
-// strided row lookup verified against `offsets[row] <= tok < offsets[row + 1]` with an exact
-// bisection fallback for non-uniform packed steps.
-__device__ __forceinline__ uint32_t verify_owned_slot(
-    uint32_t raw_slot,
+// Verifies caller-supplied `raw_slot` is token `tok`'s own writable slot in the layer's page
+// table (`tables`, `writable`, `offsets`, `lengths`, `queries`), returning `-1` otherwise.
+// Bit-exact with `_own_slots_kernel` in `kv_write.py`, using an O(1) strided row lookup verified
+// against `offsets[row] <= tok < offsets[row + 1]` with an exact bisection fallback for
+// non-uniform packed steps.
+__device__ __forceinline__ int64_t verify_owned_slot(
+    int64_t raw_slot,
     int32_t tok,
     const uint32_t* tables,
     const uint32_t* writable,
@@ -687,8 +698,8 @@ __device__ __forceinline__ uint32_t verify_owned_slot(
     int32_t span,
     uint32_t span_mul,
     uint32_t span_shift) {
-    if (raw_slot == 0xffffffffu || table_rows <= 0) {
-        return 0xffffffffu;
+    if (raw_slot < 0 || table_rows <= 0) {
+        return -1;
     }
     const int64_t t64 = static_cast<int64_t>(tok);
     int32_t row = -1;
@@ -737,13 +748,13 @@ __device__ __forceinline__ uint32_t verify_owned_slot(
     const int64_t q = t64 - start;
     const int64_t pos = len - q_cnt + q;
     if (q < 0 || q >= q_cnt || pos < 0) {
-        return 0xffffffffu;
+        return -1;
     }
     const int32_t col =
         (page > 1) ? fast_div_u31(static_cast<int32_t>(pos), page_mul, page_shift)
                    : static_cast<int32_t>(pos);
     if (static_cast<int64_t>(col) >= table_width) {
-        return 0xffffffffu;
+        return -1;
     }
     const int64_t at = static_cast<int64_t>(row) * table_width + static_cast<int64_t>(col);
     const uint32_t entry = ld_global_u32(launder_global_addr(tables + at));
@@ -751,10 +762,10 @@ __device__ __forceinline__ uint32_t verify_owned_slot(
     const int64_t own =
         static_cast<int64_t>(entry) * static_cast<int64_t>(page) +
         (pos - static_cast<int64_t>(col) * static_cast<int64_t>(page));
-    if (entry != 0xffffffffu && allowed != 0u && static_cast<int64_t>(raw_slot) == own) {
+    if (entry != 0xffffffffu && allowed != 0u && raw_slot == own) {
         return raw_slot;
     }
-    return 0xffffffffu;
+    return -1;
 }
 
 // Zero-smem specialized `head_dim == 128` 32-lane/head helper (4 elements/lane, bit-exact
@@ -769,7 +780,7 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
     const float* cos,
     const float* sin,
     const uint32_t* queries,
-    const uint32_t* slots,
+    const int64_t* slots,
     uint8_t* __restrict__ staged_q,
     uint8_t* __restrict__ key_cache,
     uint8_t* __restrict__ value_cache,
@@ -917,20 +928,20 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
                 }
             }
         } else {
-            uint32_t raw_slot = ld_global_u32(launder_global_addr(slots + slot_idx));
+            (void)page_mul;
+            (void)page_shift;
+            int64_t raw_slot = ld_global_i64(launder_global_addr(slots + slot_idx));
             if constexpr (kCheckSlots) {
                 raw_slot = verify_owned_slot(
                     raw_slot, slot_idx, tables, writable, offsets, lengths, queries, table_rows,
                     table_width, page, page_mul, page_shift, span, span_mul, span_shift);
             }
-            const int64_t slot64 = static_cast<int64_t>(raw_slot);
-            if (raw_slot != 0xffffffffu && slot64 < num_pages * static_cast<int64_t>(page)) {
+            if (raw_slot >= 0 && raw_slot < num_pages * static_cast<int64_t>(page)) {
                 const int32_t kv_h = head_idx - q_heads;
-                const int32_t slot32 = static_cast<int32_t>(raw_slot);
-                const int32_t page_of =
-                    (page > 1) ? fast_div_u31(slot32, page_mul, page_shift) : slot32;
-                const int32_t offset_of = slot32 - page_of * page;
-                const int64_t cache_off = static_cast<int64_t>(page_of) * cache_page_stride +
+                int64_t page_of;
+                int32_t offset_of;
+                div_slot_page(raw_slot, page, page_of, offset_of);
+                const int64_t cache_off = page_of * cache_page_stride +
                                           static_cast<int64_t>(offset_of) * cache_pos_stride +
                                           static_cast<int64_t>(kv_h) * cache_head_stride;
 
@@ -1104,7 +1115,7 @@ __device__ __forceinline__ void rope_kv_stage_128_v16_warp(
     const float* cos,
     const float* sin,
     const uint32_t* queries,
-    const uint32_t* slots,
+    const int64_t* slots,
     uint8_t* __restrict__ staged_q,
     uint8_t* __restrict__ key_cache,
     uint8_t* __restrict__ value_cache,
@@ -1257,20 +1268,20 @@ __device__ __forceinline__ void rope_kv_stage_128_v16_warp(
                 }
             }
         } else {
-            uint32_t raw_slot = ld_global_u32(launder_global_addr(slots + slot_idx));
+            (void)page_mul;
+            (void)page_shift;
+            int64_t raw_slot = ld_global_i64(launder_global_addr(slots + slot_idx));
             if constexpr (kCheckSlots) {
                 raw_slot = verify_owned_slot(
                     raw_slot, slot_idx, tables, writable, offsets, lengths, queries, table_rows,
                     table_width, page, page_mul, page_shift, span, span_mul, span_shift);
             }
-            const int64_t slot64 = static_cast<int64_t>(raw_slot);
-            if (raw_slot != 0xffffffffu && slot64 < num_pages * static_cast<int64_t>(page)) {
+            if (raw_slot >= 0 && raw_slot < num_pages * static_cast<int64_t>(page)) {
                 const int32_t kv_h = head_idx - q_heads;
-                const int32_t slot32 = static_cast<int32_t>(raw_slot);
-                const int32_t page_of =
-                    (page > 1) ? fast_div_u31(slot32, page_mul, page_shift) : slot32;
-                const int32_t offset_of = slot32 - page_of * page;
-                const int64_t cache_off = static_cast<int64_t>(page_of) * cache_page_stride +
+                int64_t page_of;
+                int32_t offset_of;
+                div_slot_page(raw_slot, page, page_of, offset_of);
+                const int64_t cache_off = page_of * cache_page_stride +
                                           static_cast<int64_t>(offset_of) * cache_pos_stride +
                                           static_cast<int64_t>(kv_h) * cache_head_stride;
 
@@ -1355,27 +1366,27 @@ struct LayerCacheSlice {
     uint8_t* value_written;
     float* key_scale;
     float* value_scale;
-    const uint32_t* slots;
+    const int64_t* slots;
 };
 
 __device__ __forceinline__ LayerCacheSlice select_layer_cache(
     int32_t layer_idx,
     uint8_t* kc0, uint8_t* vc0, uint8_t* kw0, uint8_t* vw0, float* ks0, float* vs0,
-    const uint32_t* sl0,
+    const int64_t* sl0,
     uint8_t* kc1, uint8_t* vc1, uint8_t* kw1, uint8_t* vw1, float* ks1, float* vs1,
-    const uint32_t* sl1,
+    const int64_t* sl1,
     uint8_t* kc2, uint8_t* vc2, uint8_t* kw2, uint8_t* vw2, float* ks2, float* vs2,
-    const uint32_t* sl2,
+    const int64_t* sl2,
     uint8_t* kc3, uint8_t* vc3, uint8_t* kw3, uint8_t* vw3, float* ks3, float* vs3,
-    const uint32_t* sl3,
+    const int64_t* sl3,
     uint8_t* kc4, uint8_t* vc4, uint8_t* kw4, uint8_t* vw4, float* ks4, float* vs4,
-    const uint32_t* sl4,
+    const int64_t* sl4,
     uint8_t* kc5, uint8_t* vc5, uint8_t* kw5, uint8_t* vw5, float* ks5, float* vs5,
-    const uint32_t* sl5,
+    const int64_t* sl5,
     uint8_t* kc6, uint8_t* vc6, uint8_t* kw6, uint8_t* vw6, float* ks6, float* vs6,
-    const uint32_t* sl6,
+    const int64_t* sl6,
     uint8_t* kc7, uint8_t* vc7, uint8_t* kw7, uint8_t* vw7, float* ks7, float* vs7,
-    const uint32_t* sl7) {
+    const int64_t* sl7) {
     switch (layer_idx) {
         case 0: return {kc0, vc0, kw0, vw0, ks0, vs0, sl0};
         case 1: return {kc1, vc1, kw1, vw1, ks1, vs1, sl1};
@@ -1457,9 +1468,10 @@ __device__ __forceinline__ void rope_kv_write_multi_128_warp(
 #endif
 
     if (slot_idx < tokens) {
-        const uint32_t raw_slot = ld_global_u32(launder_global_addr(slice.slots + slot_idx));
-        const int64_t slot64 = static_cast<int64_t>(raw_slot);
-        if (raw_slot != 0xffffffffu && slot64 < num_pages * static_cast<int64_t>(page)) {
+        (void)page_mul;
+        (void)page_shift;
+        const int64_t raw_slot = ld_global_i64(launder_global_addr(slice.slots + slot_idx));
+        if (raw_slot >= 0 && raw_slot < num_pages * static_cast<int64_t>(page)) {
             uint8_t* key_cache = slice.key_cache;
             uint8_t* value_cache = slice.value_cache;
             uint8_t* key_written = slice.key_written;
@@ -1467,11 +1479,10 @@ __device__ __forceinline__ void rope_kv_write_multi_128_warp(
             float* key_scale = slice.key_scale;
             float* value_scale = slice.value_scale;
 
-            const int32_t slot32 = static_cast<int32_t>(raw_slot);
-            const int32_t page_of =
-                (page > 1) ? fast_div_u31(slot32, page_mul, page_shift) : slot32;
-            const int32_t offset_of = slot32 - page_of * page;
-            const int64_t cache_off = static_cast<int64_t>(page_of) * cache_page_stride +
+            int64_t page_of;
+            int32_t offset_of;
+            div_slot_page(raw_slot, page, page_of, offset_of);
+            const int64_t cache_off = page_of * cache_page_stride +
                                       static_cast<int64_t>(offset_of) * cache_pos_stride +
                                       static_cast<int64_t>(kv_h) * cache_head_stride;
 
@@ -1608,9 +1619,10 @@ __device__ __forceinline__ void rope_kv_write_multi_128_v16_warp(
 #endif
 
     if (slot_idx < tokens) {
-        const uint32_t raw_slot = ld_global_u32(launder_global_addr(slice.slots + slot_idx));
-        const int64_t slot64 = static_cast<int64_t>(raw_slot);
-        if (raw_slot != 0xffffffffu && slot64 < num_pages * static_cast<int64_t>(page)) {
+        (void)page_mul;
+        (void)page_shift;
+        const int64_t raw_slot = ld_global_i64(launder_global_addr(slice.slots + slot_idx));
+        if (raw_slot >= 0 && raw_slot < num_pages * static_cast<int64_t>(page)) {
             uint8_t* key_cache = slice.key_cache;
             uint8_t* value_cache = slice.value_cache;
             uint8_t* key_written = slice.key_written;
@@ -1618,11 +1630,10 @@ __device__ __forceinline__ void rope_kv_write_multi_128_v16_warp(
             float* key_scale = slice.key_scale;
             float* value_scale = slice.value_scale;
 
-            const int32_t slot32 = static_cast<int32_t>(raw_slot);
-            const int32_t page_of =
-                (page > 1) ? fast_div_u31(slot32, page_mul, page_shift) : slot32;
-            const int32_t offset_of = slot32 - page_of * page;
-            const int64_t cache_off = static_cast<int64_t>(page_of) * cache_page_stride +
+            int64_t page_of;
+            int32_t offset_of;
+            div_slot_page(raw_slot, page, page_of, offset_of);
+            const int64_t cache_off = page_of * cache_page_stride +
                                       static_cast<int64_t>(offset_of) * cache_pos_stride +
                                       static_cast<int64_t>(kv_h) * cache_head_stride;
 
@@ -1862,7 +1873,7 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_256_bf16(
     const float* cos,
     const float* sin,
     const uint32_t* queries,
-    const uint32_t* slots,
+    const int64_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -1904,7 +1915,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_rope_kv_stage_256_w4_bf16
     const float* cos,
     const float* sin,
     const uint32_t* queries,
-    const uint32_t* slots,
+    const int64_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -1946,7 +1957,7 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
     const float* cos,
     const float* sin,
     const uint32_t* queries,
-    const uint32_t* slots,
+    const int64_t* slots,
     __nv_bfloat16* __restrict__ staged_q,
     __nv_bfloat16* __restrict__ key_cache,
     __nv_bfloat16* __restrict__ value_cache,
@@ -2039,15 +2050,15 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
 
     // KV head: normalize + rotate K and copy V directly into paged cache.
     const int32_t kv_h = head_idx - q_heads;
-    const int32_t slot =
-        static_cast<int32_t>(ld_global_u32(launder_global_addr(slots + slot_idx)));
+    const int64_t slot = ld_global_i64(launder_global_addr(slots + slot_idx));
     if (slot < 0) {
         return;
     }
-    const int32_t page_of = slot / page;
-    const int32_t offset_of = slot - page_of * page;
+    int64_t page_of;
+    int32_t offset_of;
+    div_slot_page(slot, page, page_of, offset_of);
     const int64_t cache_off =
-        static_cast<int64_t>(page_of) * cache_page_stride +
+        page_of * cache_page_stride +
         static_cast<int64_t>(offset_of) * cache_pos_stride +
         static_cast<int64_t>(kv_h) * cache_head_stride;
 
@@ -2131,7 +2142,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_gated_scatter_w4_bf16(
         const float* cos,                                                                          \
         const float* sin,                                                                          \
         const uint32_t* queries,                                                                   \
-        const uint32_t* slots,                                                                     \
+        const int64_t* slots,                                                                      \
         uint8_t* __restrict__ staged_q,                                                            \
         uint8_t* __restrict__ key_cache,                                                           \
         uint8_t* __restrict__ value_cache,                                                         \
@@ -2177,7 +2188,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_gated_scatter_w4_bf16(
         const float* cos,                                                                          \
         const float* sin,                                                                          \
         const uint32_t* queries,                                                                   \
-        const uint32_t* slots,                                                                     \
+        const int64_t* slots,                                                                      \
         uint8_t* __restrict__ staged_q,                                                            \
         uint8_t* __restrict__ key_cache,                                                           \
         uint8_t* __restrict__ value_cache,                                                         \
@@ -2226,7 +2237,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_gated_scatter_w4_bf16(
             const float* cos,                                                                      \
             const float* sin,                                                                      \
             const uint32_t* queries,                                                               \
-            const uint32_t* slots,                                                                 \
+            const int64_t* slots,                                                                  \
             uint8_t* __restrict__ staged_q,                                                        \
             uint8_t* __restrict__ key_cache,                                                       \
             uint8_t* __restrict__ value_cache,                                                     \
@@ -2287,7 +2298,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
             const float* cos,                                                                      \
             const float* sin,                                                                      \
             const uint32_t* queries,                                                               \
-            const uint32_t* slots,                                                                 \
+            const int64_t* slots,                                                                  \
             uint8_t* __restrict__ staged_q,                                                        \
             uint8_t* __restrict__ key_cache,                                                       \
             uint8_t* __restrict__ value_cache,                                                     \
@@ -2340,7 +2351,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
             const float* cos,                                                                      \
             const float* sin,                                                                      \
             const uint32_t* queries,                                                               \
-            const uint32_t* slots,                                                                 \
+            const int64_t* slots,                                                                  \
             uint8_t* __restrict__ staged_q,                                                        \
             uint8_t* __restrict__ key_cache,                                                       \
             uint8_t* __restrict__ value_cache,                                                     \
@@ -2395,7 +2406,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
             const float* cos,                                                                      \
             const float* sin,                                                                      \
             const uint32_t* queries,                                                               \
-            const uint32_t* slots,                                                                 \
+            const int64_t* slots,                                                                  \
             uint8_t* __restrict__ staged_q,                                                        \
             uint8_t* __restrict__ key_cache,                                                       \
             uint8_t* __restrict__ value_cache,                                                     \
@@ -2453,21 +2464,21 @@ DEFINE_ROPE_KV_128_OWNED_TRIPLE(bf16w_bf16kv, false, false, false)
 
 #define MULTI_CACHE_PARAMS                                                                         \
     uint8_t* kc0, uint8_t* vc0, uint8_t* kw0, uint8_t* vw0, float* ks0, float* vs0,                \
-        const uint32_t* sl0,                                                                       \
+        const int64_t* sl0,                                                                        \
     uint8_t* kc1, uint8_t* vc1, uint8_t* kw1, uint8_t* vw1, float* ks1, float* vs1,                \
-        const uint32_t* sl1,                                                                       \
+        const int64_t* sl1,                                                                        \
     uint8_t* kc2, uint8_t* vc2, uint8_t* kw2, uint8_t* vw2, float* ks2, float* vs2,                \
-        const uint32_t* sl2,                                                                       \
+        const int64_t* sl2,                                                                        \
     uint8_t* kc3, uint8_t* vc3, uint8_t* kw3, uint8_t* vw3, float* ks3, float* vs3,                \
-        const uint32_t* sl3,                                                                       \
+        const int64_t* sl3,                                                                        \
     uint8_t* kc4, uint8_t* vc4, uint8_t* kw4, uint8_t* vw4, float* ks4, float* vs4,                \
-        const uint32_t* sl4,                                                                       \
+        const int64_t* sl4,                                                                        \
     uint8_t* kc5, uint8_t* vc5, uint8_t* kw5, uint8_t* vw5, float* ks5, float* vs5,                \
-        const uint32_t* sl5,                                                                       \
+        const int64_t* sl5,                                                                        \
     uint8_t* kc6, uint8_t* vc6, uint8_t* kw6, uint8_t* vw6, float* ks6, float* vs6,                \
-        const uint32_t* sl6,                                                                       \
+        const int64_t* sl6,                                                                        \
     uint8_t* kc7, uint8_t* vc7, uint8_t* kw7, uint8_t* vw7, float* ks7, float* vs7,                \
-        const uint32_t* sl7
+        const int64_t* sl7
 
 #define SELECT_MULTI_CACHE()                                                                       \
     const int32_t head_idx = static_cast<int32_t>(blockIdx.y);                                     \

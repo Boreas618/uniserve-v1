@@ -59,7 +59,7 @@ KERNELS = {
             "kv_norm_ptr": "*bf16",
             "positions_ptr": "*i32",
             "freq_ptr": "*fp32",
-            "slots_ptr": "*i32",
+            "slots_ptr": "*i64",
             "plane_ptr": "*bf16",
             "width": "i64",
             "page": "i64",
@@ -125,7 +125,7 @@ KERNELS = {
             "kv_norm2_ptr": "*bf16",
             "positions_ptr": "*i32",
             "freq_ptr": "*fp32",
-            "slots_ptr": "*u32",
+            "slots_ptr": "*i64",
             "plane_ptr": "*bf16",
             "width": "i64",
             "page": "i64",
@@ -145,7 +145,7 @@ KERNELS = {
             "commit_ptr": "*u32",
             "next_ids_ptr": "*u32",
             "last_idx_ptr": "*u32",
-            "draft_slots_ptr": "*u32",
+            "draft_slots_ptr": "*i64",
             "rows": "i64",
             "tokens": "i64",
             "vocab_cap": "i64",
@@ -173,13 +173,6 @@ def compile(request):
     name = str(request.field("KERNEL"))
     warps, base_signature = KERNELS[name]
     signature = dict(base_signature)
-    if name in (
-        "dsv41_dspark_write_context_sm100",
-        "dsv41_dspark_write_context_all_sm100",
-    ):
-        slot_type = request.fields.get("SLOT_TYPE")
-        if slot_type is not None:
-            signature["slots_ptr"] = str(slot_type)
     definitions = {}
     if name == "dsv41_stream_mean_quant_sm100":
         definitions["HLSE_SWIZZLE_SCALES"] = (

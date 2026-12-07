@@ -103,6 +103,12 @@ namespace {
   return v;
 }
 
+[[maybe_unused]] __device__ __forceinline__ int64_t ld_g_i64(const int64_t* p) {
+  int64_t v;
+  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(p));
+  return v;
+}
+
 [[maybe_unused]] __device__ __forceinline__ uint2 ld_g_u2(const uint2* p) {
   uint2 v;
   asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
@@ -608,7 +614,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     const __nv_bfloat16* __restrict__ win_plane_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const float* __restrict__ sink_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
@@ -703,7 +709,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
   if (tid == 0) {
     int32_t req =
         find_request(offsets_ptr, static_cast<int32_t>(requests), static_cast<int32_t>(token));
-    int32_t slot = ld_g_i32(slots_ptr + token);
+    int64_t slot = ld_g_i64(slots_ptr + token);
     int32_t writes = (slot >= 0) ? 1 : 0;
     int32_t pos = ld_g_i32(positions_ptr + token);
     if (pos < 0 || !writes) pos = 0;
@@ -1139,7 +1145,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
     const __nv_bfloat16* __restrict__ win_plane_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const float* __restrict__ sink_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
@@ -1287,7 +1293,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
   if (tid == 0) {
     int32_t req =
         find_request(offsets_ptr, static_cast<int32_t>(requests), static_cast<int32_t>(token));
-    int32_t slot = ld_g_i32(slots_ptr + token);
+    int64_t slot = ld_g_i64(slots_ptr + token);
     int32_t writes = (slot >= 0) ? 1 : 0;
     int32_t pos = ld_g_i32(positions_ptr + token);
     if (pos < 0 || !writes) pos = 0;
@@ -2183,7 +2189,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h16_lean_cuda(
     const __nv_bfloat16* __restrict__ win_plane_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const float* __restrict__ sink_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
@@ -2254,7 +2260,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h16_lean_cuda(
   LeanSmem& smem = *reinterpret_cast<LeanSmem*>(smem_raw);
 
   const int32_t pos_raw = ld_g_i32(positions_ptr + token);
-  const int32_t sl = ld_g_i32(slots_ptr + token);
+  const int64_t sl = ld_g_i64(slots_ptr + token);
   const bool writes = (sl >= 0);
   const int32_t pos = (pos_raw < 0 || !writes) ? 0 : pos_raw;
   const int32_t req =
@@ -2549,7 +2555,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     const __nv_bfloat16* __restrict__ win_plane_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const float* __restrict__ sink_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
@@ -2631,7 +2637,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     if (tid == 0) {
       int32_t req =
           find_request(offsets_ptr, static_cast<int32_t>(requests), static_cast<int32_t>(token));
-      int32_t slot = slots_ptr[token];
+      int64_t slot = slots_ptr[token];
       int32_t writes = (slot >= 0) ? 1 : 0;
       int32_t pos = positions_ptr[token];
       if (pos < 0 || !writes) pos = 0;
@@ -3302,7 +3308,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
     const __nv_bfloat16* __restrict__ win_plane_ptr,
     const __nv_bfloat16* __restrict__ src_plane_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const float* __restrict__ sink_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
@@ -3529,7 +3535,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
                          ? sub_t0
                          : find_request(offsets_ptr, static_cast<int32_t>(requests), sub_t0);
         const int32_t* tbl0 = tables_ptr + static_cast<int64_t>(r0) * pitch;
-        int32_t sl0 = ld_g_i32(slots_ptr + sub_t0);
+        int64_t sl0 = ld_g_i64(slots_ptr + sub_t0);
         bool w0 = (sl0 >= 0);
         int32_t p0 = ld_g_i32(positions_ptr + sub_t0);
         int32_t gc = 1;
@@ -3543,7 +3549,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           s_wstart[0] = ws0;
           for (int k = 1; k < 4 && (sub_t0 + k) < t_lim; ++k) {
             int32_t tk = sub_t0 + k;
-            int32_t slk = ld_g_i32(slots_ptr + tk);
+            int64_t slk = ld_g_i64(slots_ptr + tk);
             int32_t pk = ld_g_i32(positions_ptr + tk);
             if (slk >= 0 && pk == p0 + k) {
               int32_t rk = (requests == tokens)
@@ -3681,7 +3687,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
                            ? sub_t0
                            : find_request(offsets_ptr, static_cast<int32_t>(requests), sub_t0);
           const int32_t* tbl0 = tables_ptr + static_cast<int64_t>(r0) * pitch;
-          int32_t sl0 = ld_g_i32(slots_ptr + sub_t0);
+          int64_t sl0 = ld_g_i64(slots_ptr + sub_t0);
           bool w0 = (sl0 >= 0);
           int32_t p0 = ld_g_i32(positions_ptr + sub_t0);
           int32_t gc = 1;
@@ -3705,7 +3711,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
             }
             for (int k = 1; k < 4 && (sub_t0 + k) < t_lim; ++k) {
               int32_t tk = sub_t0 + k;
-              int32_t slk = ld_g_i32(slots_ptr + tk);
+              int64_t slk = ld_g_i64(slots_ptr + tk);
               int32_t pk = ld_g_i32(positions_ptr + tk);
               if (slk >= 0 && pk == p0 + k) {
                 int32_t rk = (requests == tokens)
@@ -5167,7 +5173,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cuda(
     const int32_t* __restrict__ list_ptr,
     const int32_t* __restrict__ tables_ptr,
-    const int32_t* __restrict__ slots_ptr,
+    const int64_t* __restrict__ slots_ptr,
     const int32_t* __restrict__ positions_ptr,
     const int32_t* __restrict__ offsets_ptr,
     int32_t* __restrict__ dedup_meta_ptr,
@@ -5218,7 +5224,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
                      : find_request(offsets_ptr, static_cast<int32_t>(requests), t_base);
     (void)tables_ptr;
     (void)pitch;
-    int32_t sl0 = ld_g_i32(slots_ptr + t_base);
+    int64_t sl0 = ld_g_i64(slots_ptr + t_base);
     bool w0 = (sl0 >= 0);
     int32_t p0 = ld_g_i32(positions_ptr + t_base);
     bool valid0 = w0 && (p0 >= 0);
@@ -5236,7 +5242,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
     if (valid0) {
       for (int k = 1; k < want_gcnt; ++k) {
         int32_t tk = t_base + k;
-        int32_t slk = ld_g_i32(slots_ptr + tk);
+        int64_t slk = ld_g_i64(slots_ptr + tk);
         int32_t pk = ld_g_i32(positions_ptr + tk);
         if (slk >= 0 && pk == p0 + k) {
           int32_t rk = (requests == tokens)

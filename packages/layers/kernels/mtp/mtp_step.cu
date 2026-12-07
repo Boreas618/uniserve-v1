@@ -25,7 +25,8 @@
 
 namespace {
 
-constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+constexpr uint32_t kNone = 0xFFFFFFFFu;
+constexpr int64_t kNoSlot = -1;
 
 // Compiler barrier on step-produced pointers after `griddepcontrol.wait` so no coherent load can
 // hoist above `ACQBULK`.
@@ -46,12 +47,12 @@ __device__ __forceinline__ int32_t warp_max_i32(int32_t v) {
   return v;
 }
 
-// The draft group's cache slot of position `kv_pos` of a row whose table is `table`, or no slot:
-// a position past the table, an entry naming no page (`kNoSlot`; an entry is a page's index in
+// The draft group's cache slot of position `kv_pos` of a row whose table is `table`, or `kNoSlot`:
+// a position past the table, an entry naming no page (`kNone`; an entry is a page's index in
 // the device arena at its alignment, and index 0 is a page like any other), and an entry whose
 // writable bit is clear (`writable`, the base's bits of the same row: a shared block, or one
 // committed or replicated) write nothing, so a draft never writes a block the step may only read.
-__device__ __forceinline__ uint32_t resolve_slot(
+__device__ __forceinline__ int64_t resolve_slot(
     const uint32_t* table,
     const uint32_t* writable,
     int32_t kv_pos,
@@ -70,15 +71,12 @@ __device__ __forceinline__ uint32_t resolve_slot(
     return kNoSlot;
   }
   const uint32_t index = table[pg];
-  if (index == kNoSlot || writable[pg] == 0u) {
+  if (index == kNone || writable[pg] == 0u) {
     return kNoSlot;
   }
-  // The host sizes the arena so every page's slots lie below `kNoSlot`; one past them writes
-  // nothing.
-  const int64_t slot = pow2_page
+  return pow2_page
       ? ((static_cast<int64_t>(index) << page_shift) | static_cast<int64_t>(off))
       : (static_cast<int64_t>(index) * page + off);
-  return slot < static_cast<int64_t>(kNoSlot) ? static_cast<uint32_t>(slot) : kNoSlot;
 }
 
 // The logits row of token `token` among the step's `count` logits rows, or -1 when the step
@@ -117,7 +115,7 @@ __device__ __forceinline__ int32_t logits_row(
 
 // Grid: `(rows, 1, 1)`, Block: `(128, 1, 1)` (4 warps).
 //
-// `following[t]` is the token after token `t` where the base states it, `kNoSlot` where the step
+// `following[t]` is the token after token `t` where the base states it, `kNone` where the step
 // chooses it. The step's choice after token `t` is `chosen[t]` in a verification (`is_verify`:
 // the committed token after each position, every token a logits row), and otherwise `chosen[l]`
 // for the logits row `l` of token `t` (`logits`, `logits_count` rows). A row's tokens past its
@@ -135,13 +133,13 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     const uint32_t* commit,
     const uint32_t* following,
     uint32_t* __restrict__ next_ids,
-    uint32_t* __restrict__ entry_slots,
+    int64_t* __restrict__ entry_slots,
     uint32_t* __restrict__ last_idx,
     uint32_t* __restrict__ chain_offsets,
     uint32_t* __restrict__ chain_queries,
     int32_t* __restrict__ chain_pos,
     uint32_t* __restrict__ chain_lens,
-    uint32_t* __restrict__ chain_slots,
+    int64_t* __restrict__ chain_slots,
     int32_t rows,
     int32_t tokens,
     int32_t max_pages,
@@ -208,7 +206,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
   // the step's choice after it, else id 0 (a token the step chooses nothing after: padding).
   const auto after = [&](int32_t pos) -> uint32_t {
     uint32_t token = following[pos];
-    if (token == kNoSlot) {
+    if (token == kNone) {
       const int32_t chosen_row =
           (is_verify != 0) ? pos : logits_row(logits, logits_count, static_cast<uint32_t>(pos));
       token = (chosen_row >= 0) ? chosen[chosen_row] : 0u;
@@ -224,7 +222,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     for (int32_t j = tid; j < count; j += 128) {
       const int32_t pos = start + j;
       const bool stands = (commit[pos] != 0u) && (j < q);
-      const uint32_t slot = resolve_slot(
+      const int64_t slot = resolve_slot(
           table, row_writable, kv_start + j, page, pow2_page, page_shift, page_mask, max_pages,
           is_real && stands);
       next_ids[pos] = is_real ? after(pos) : 0u;
@@ -264,7 +262,7 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     const int32_t written = (count < q) ? count : q;
     for (int32_t j = tid; j < count; j += 128) {
       const int32_t pos = start + j;
-      const uint32_t slot = resolve_slot(
+      const int64_t slot = resolve_slot(
           table, row_writable, kv_start + j, page, pow2_page, page_shift, page_mask, max_pages,
           is_real && j < q);
       next_ids[pos] = is_real ? after(pos) : 0u;

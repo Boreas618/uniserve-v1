@@ -30,7 +30,7 @@ constexpr int32_t kWordsPerLane = kBlock / 32;
 template <typename WordT>
 struct View {
   WordT* words;
-  const uint32_t* slots;
+  const int64_t* slots;
   int64_t unit_stride;
   int64_t slot_stride;
   int64_t units;
@@ -85,20 +85,20 @@ __device__ __forceinline__ void compact_entries_impl(
         if (destination < 0 || destination >= token_count || source < 0 || source >= token_count) {
           continue;
         }
-        const uint32_t read_slot = view.slots[source];
-        const uint32_t write_slot = view.slots[destination];
-        if (read_slot == kNone || write_slot == kNone) {
+        const int64_t read_slot = view.slots[source];
+        const int64_t write_slot = view.slots[destination];
+        if (read_slot < 0 || write_slot < 0) {
           continue;
         }
-        const int64_t r_unit = static_cast<int64_t>(read_slot) / view.page;
-        const int64_t w_unit = static_cast<int64_t>(write_slot) / view.page;
+        const int64_t r_unit = read_slot / view.page;
+        const int64_t w_unit = write_slot / view.page;
         if (r_unit >= view.units || w_unit >= view.units) {
           continue;
         }
-        const int64_t r_off = r_unit * view.unit_stride +
-                              (static_cast<int64_t>(read_slot) % view.page) * view.slot_stride;
-        const int64_t w_off = w_unit * view.unit_stride +
-                              (static_cast<int64_t>(write_slot) % view.page) * view.slot_stride;
+        const int64_t r_off =
+            r_unit * view.unit_stride + (read_slot % view.page) * view.slot_stride;
+        const int64_t w_off =
+            w_unit * view.unit_stride + (write_slot % view.page) * view.slot_stride;
 
         WordT held[kWordsPerLane];
 #pragma unroll
@@ -127,7 +127,7 @@ __device__ __forceinline__ void compact_entries_impl(
 // The parameters of view `i`: its words, its layer's slots and its layout (`View`). A view the
 // launch binds none of is a null pointer and zero extents, which no CTA selects.
 #define COMPACT_VIEW_PARAMS(WORD_T, i)                                                             \
-  WORD_T *v##i, const uint32_t *s##i, int64_t unit_stride##i, int64_t slot_stride##i,              \
+  WORD_T *v##i, const int64_t *s##i, int64_t unit_stride##i, int64_t slot_stride##i,               \
       int64_t units##i, int64_t entry##i, int64_t page##i
 
 #define COMPACT_VIEW_CASE(i)                                                                       \

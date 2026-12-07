@@ -67,7 +67,7 @@ typedef struct hlse_reindex_select_call {
   const void* candidates;  // I32 [rows, 2048]: ascending logical blocks, -1 past the last
   const void* plane;       // BF16 source plane [pages, 64, width]
   const void* tables;      // I32 [requests, pitch]
-  const void* slots;       // I32 [tokens]
+  const void* slots;       // I64 [tokens]
   const void* positions;   // I32 [tokens]
   const void* offsets;     // I32 [requests + 1]
   void* out;               // I32 [rows, topk]
@@ -334,6 +334,12 @@ __device__ __forceinline__ int32_t ld_i32(const int32_t* p) {
   asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
   return v;
 }
+
+__device__ __forceinline__ int64_t ld_i64(const int64_t* p) {
+  int64_t v;
+  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(p));
+  return v;
+}
 __device__ __forceinline__ uint32_t ld_u32(const void* p) {
   uint32_t v;
   asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -427,7 +433,7 @@ __global__ __launch_bounds__(kThreads, 1) void dsv41_reindex_select(
     const __grid_constant__ CUtensorMap k_map, const uint8_t* __restrict__ q_codes,
     const uint8_t* __restrict__ q_scales, const __nv_bfloat16* __restrict__ weights,
     const int32_t* __restrict__ candidates, const uint8_t* __restrict__ plane, const int32_t* __restrict__ tables,
-    const int32_t* __restrict__ slots, const int32_t* __restrict__ positions, const int32_t* __restrict__ offsets,
+    const int64_t* __restrict__ slots, const int32_t* __restrict__ positions, const int32_t* __restrict__ offsets,
     int32_t* __restrict__ out, int64_t q_offset, int64_t requests, int64_t row_bytes, int64_t page_bytes,
     int64_t key_bytes, int64_t pitch, int64_t capacity, int32_t topk, float scale) {
   // tcgen05 exists in the architecture-specific code only; the family pass compiles no body
@@ -476,7 +482,7 @@ __global__ __launch_bounds__(kThreads, 1) void dsv41_reindex_select(
   if (tid == 0) {
     // the candidate top-k's visible keys (ratio 1)
     const int32_t pos = max(ld_i32(positions + token), 0);
-    const int32_t visible = ld_i32(slots + token) >= 0 ? min(pos + 1, static_cast<int32_t>(capacity)) : 0;
+    const int32_t visible = ld_i64(slots + token) >= 0 ? min(pos + 1, static_cast<int32_t>(capacity)) : 0;
     s.meta[0] = visible;
     s.meta[1] = find_request(offsets, static_cast<int32_t>(requests), static_cast<int32_t>(token));
     s.meta[2] = min((visible + static_cast<int32_t>(kBlockKeys) - 1) / static_cast<int32_t>(kBlockKeys),
@@ -818,7 +824,7 @@ int32_t use_reindex_select(hlse_reindex_select_call* call, void* raw_stream) {
       &config, dsv41_reindex_select, k_map, static_cast<const uint8_t*>(call->q_codes),
       static_cast<const uint8_t*>(call->q_scales), static_cast<const __nv_bfloat16*>(call->weights),
       static_cast<const int32_t*>(call->candidates), static_cast<const uint8_t*>(call->plane),
-      static_cast<const int32_t*>(call->tables), static_cast<const int32_t*>(call->slots),
+      static_cast<const int32_t*>(call->tables), static_cast<const int64_t*>(call->slots),
       static_cast<const int32_t*>(call->positions), static_cast<const int32_t*>(call->offsets),
       static_cast<int32_t*>(call->out), call->q_offset, call->requests, static_cast<int64_t>(row_bytes),
       static_cast<int64_t>(page_bytes), static_cast<int64_t>(key_bytes), call->pitch, call->capacity,

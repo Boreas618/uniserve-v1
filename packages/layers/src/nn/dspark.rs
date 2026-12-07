@@ -966,7 +966,7 @@ impl Drafter {
         queries: &Tensor,
     ) -> Result<Tensor> {
         let pages = hlse::context::pages(context.split().1, layer, KEYS)?;
-        let mut slots = Tensor::temporary(&positions.shape(), DType::U32);
+        let mut slots = Tensor::temporary(&positions.shape(), DType::I64);
         call::<BlockSlots>(BlockSlotsArgs {
             tables: &pages.tables,
             writable: &pages.writable,

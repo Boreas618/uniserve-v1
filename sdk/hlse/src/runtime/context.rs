@@ -664,7 +664,7 @@ pub fn field(present: &Tensor, layer: usize, name: &str) -> Result<Field> {
 /// sees the positions up to its own. Position `p` of row `r` is in block `tables[r, p / page]`,
 /// entry `(p mod page) / every` of it for a field of one entry every `every` positions
 /// ([`Context::every`]). Token `t` writes its entry at slot `slots[t]`, the block times the
-/// page plus the position's place in it, `u32::MAX` for a token that writes none.
+/// page plus the position's place in it, `-1` for a token that writes none.
 ///
 /// A row's span is `offsets[r] .. offsets[r + 1]`. A packed step (a prefill) holds no tokens
 /// between its rows' queries; a step of one stride (a decode, a verification of drafts) begins
@@ -689,7 +689,7 @@ pub struct Pages {
     pub offsets: Tensor,
     /// `[rows]` U32: the queries each row holds in this step, the first of its span.
     pub queries: Tensor,
-    /// `[tokens]` U32: the slot each token writes, `u32::MAX` for none.
+    /// `[tokens]` I64: the slot each token writes, `-1` for none.
     pub slots: Tensor,
     /// `[bytes]` U8: the kernel's transient memory, which the base reserves for the step and
     /// zeroes before its first use.

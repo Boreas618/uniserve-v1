@@ -45,8 +45,10 @@ SOURCE = (
     / "mtp_step.cu"
 )
 
-#: A token, cache slot or following token that is none.
+#: A token, page-table entry or following token that is none.
 NONE = 0xFFFFFFFF
+#: A cache slot that is none.
+NO_SLOT = -1
 
 #: Positions a page of the drafter's context holds, and the pages a row's
 #: table holds.
@@ -101,6 +103,10 @@ def i32(values) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.int32).cuda()
 
 
+def i64(values) -> torch.Tensor:
+    return torch.tensor(values, dtype=torch.int64).cuda()
+
+
 def unsigned(tensor: torch.Tensor) -> list:
     """A U32 result as Python integers."""
     return [value & 0xFFFFFFFF for value in tensor.cpu().tolist()]
@@ -120,13 +126,13 @@ def run(prepare, step: dict, verify: bool) -> dict:
     chain = max(DRAFTS - 1, 1)
     out = {
         "next_ids": u32([NONE] * tokens),
-        "entry_slots": u32([0] * tokens),
+        "entry_slots": i64([0] * tokens),
         "last_idx": u32([NONE] * rows),
         "chain_offsets": u32([NONE] * (rows + 1)),
         "chain_queries": u32([NONE] * rows),
         "chain_pos": i32([-7] * (chain * rows)),
         "chain_lens": u32([NONE] * (chain * rows)),
-        "chain_slots": u32([0] * (chain * rows)),
+        "chain_slots": i64([0] * (chain * rows)),
     }
     tables = [row + [0] * (PAGES - len(row)) for row in step["tables"]]
     writable = [row + [0] * (PAGES - len(row)) for row in step["writable"]]
@@ -168,7 +174,9 @@ def run(prepare, step: dict, verify: bool) -> dict:
     )
     torch.cuda.synchronize()
     return {
-        name: unsigned(tensor) if name != "chain_pos" else tensor.cpu().tolist()
+        name: tensor.cpu().tolist()
+        if name in ("chain_pos", "entry_slots", "chain_slots")
+        else unsigned(tensor)
         for name, tensor in out.items()
     }
 
@@ -256,7 +264,7 @@ def test_a_decode_embeds_each_rows_sampled_token(prepare):
     assert by_step(out["chain_lens"], 2, 0) == expected["lens"]
     assert by_step(out["chain_slots"], 2, 0) == expected["slots"]
     # Row 1's chain runs past its table's one page: it writes no entry there.
-    assert by_step(out["chain_slots"], 2, 1) == [NONE, NONE]
+    assert by_step(out["chain_slots"], 2, 1) == [NO_SLOT, NO_SLOT]
 
 
 def test_a_verification_writes_its_standing_positions_and_chains_from_the_last(
@@ -288,12 +296,12 @@ def test_a_verification_writes_its_standing_positions_and_chains_from_the_last(
     assert out["entry_slots"] == [
         slot(tables[0], 6),
         slot(tables[0], 7),
-        NONE,
-        NONE,
+        NO_SLOT,
+        NO_SLOT,
         slot(tables[1], 18),
         slot(tables[1], 19),
-        NONE,
-        NONE,
+        NO_SLOT,
+        NO_SLOT,
     ]
     assert out["last_idx"] == [1, stride + 1]
     for row, (last, position) in enumerate([(7, 7), (19, 19)]):
@@ -322,4 +330,4 @@ def test_a_chain_writes_no_page_the_step_may_not_write(prepare):
     out = run(prepare, step, verify=False)
 
     assert out["entry_slots"] == [slot(tables[0], 3)]
-    assert by_step(out["chain_slots"], 1, 0) == [NONE, NONE]
+    assert by_step(out["chain_slots"], 1, 0) == [NO_SLOT, NO_SLOT]

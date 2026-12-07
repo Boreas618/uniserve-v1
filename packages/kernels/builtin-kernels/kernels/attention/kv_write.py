@@ -129,8 +129,10 @@ def _kv_write_kernel(
         tl.store(value_initialized_ptr + page_of, 1)
 
 
-#: A slot that names no entry: ``u32::MAX``.
-NO_SLOT = tl.constexpr(0xFFFFFFFF)
+#: A page-table entry that names no page: ``u32::MAX``.
+NO_PAGE = tl.constexpr(0xFFFFFFFF)
+#: A cache slot that names no entry: ``-1``.
+NO_SLOT = tl.constexpr(-1)
 
 
 @triton.jit(do_not_specialize=["tokens", "rows", "width", "page", "steps"])
@@ -167,7 +169,7 @@ def _own_slots_kernel(
 
     ``tables`` and ``writable`` are ``[rows, width]`` U32, ``offsets``
     ``[rows + 1]``, ``lengths`` and ``queries`` ``[rows]``, ``slots`` and
-    ``owned`` ``[tokens]`` U32. Grid: ``[ceil(tokens / BLOCK), 1, 1]``.
+    ``owned`` ``[tokens]`` I64. Grid: ``[ceil(tokens / BLOCK), 1, 1]``.
     """
     dependent_launch.prologue(PDL)
     t = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -195,7 +197,7 @@ def _own_slots_kernel(
     column = position // page
     held = (
         inside
-        & (slot != NO_SLOT)
+        & (slot >= 0)
         & (query >= 0)
         & (query < queries)
         & (position >= 0)
@@ -203,10 +205,10 @@ def _own_slots_kernel(
     )
 
     at = row * width + tl.where(held, column, 0)
-    entry = tl.load(tables_ptr + at, mask=held, other=NO_SLOT).to(tl.int64)
+    entry = tl.load(tables_ptr + at, mask=held, other=NO_PAGE).to(tl.int64)
     allowed = tl.load(writable_ptr + at, mask=held, other=0)
     own = entry * page + position % page
-    held = held & (entry != NO_SLOT) & (allowed != 0) & (slot == own)
+    held = held & (entry != NO_PAGE) & (allowed != 0) & (slot == own)
     tl.store(
-        owned_ptr + t, tl.where(held, slot, NO_SLOT).to(tl.uint32), mask=inside
+        owned_ptr + t, tl.where(held, slot, NO_SLOT).to(tl.int64), mask=inside
     )

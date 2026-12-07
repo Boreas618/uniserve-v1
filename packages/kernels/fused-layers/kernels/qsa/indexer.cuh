@@ -79,8 +79,8 @@ struct Prepare {
     const uint32_t* index_tables;
     int index_width;
     uint8_t* index_written;
-    // The cache slot of each token, `u32::MAX` for a token that writes none.
-    const uint32_t* slots;
+    // The cache slot of each token, `-1` for a token that writes none.
+    const int64_t* slots;
     // The ring: the arena's element views of its two fields, each request's page of each as a
     // byte offset (−1 for none), and each token's pages of a verification (null outside one).
     bf16* ring_keys;
@@ -139,6 +139,13 @@ __device__ __forceinline__ uint32_t coherent_u32(const uint32_t* ptr) {
     return v;
 }
 
+/// Coherent 64-bit global load for step-produced `const int64_t*` cache slots inside a PDL kernel.
+__device__ __forceinline__ int64_t coherent_i64(const int64_t* ptr) {
+    int64_t v;
+    asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return v;
+}
+
 /// The request work of `prepare_kernel`: one warp for the request whose first token of the step
 /// is `t`.
 __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lane) {
@@ -190,7 +197,7 @@ __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lan
         norm_rotate<4>(pooled, gain, co, si);
         int64_t group = last / COMPRESS;
         int64_t column = group / p.groups_per_block;
-        bool writes = coherent_u32(p.slots + t + u) != 0xffffffffu && column < p.index_width;
+        bool writes = coherent_i64(p.slots + t + u) >= 0 && column < p.index_width;
         if (writes) {
             uint32_t block = coherent_u32(p.index_tables + int64_t(coherent_u32(p.entry + t)) * p.index_width + column);
             if (block != NO_BLOCK) {
@@ -322,13 +329,13 @@ __global__ __launch_bounds__(PREPARE_THREADS) void prepare_kernel(const Prepare 
         }
     } else {
         const bf16* value = p.projected + row * QKV + VALUE_COLUMN;
-        uint32_t slot = coherent_u32(p.slots + row);
+        int64_t slot = coherent_i64(p.slots + row);
         bf16* key_row = p.key + row * HD;
         bf16* value_row = p.value + row * HD;
         if (p.cache_keys) {
-            if (slot == 0xffffffffu) return;
-            int64_t block = slot / uint32_t(p.page);
-            int64_t at = block * p.cache_stride + int64_t(slot % uint32_t(p.page)) * HD;
+            if (slot < 0) return;
+            int64_t block = slot / int64_t(p.page);
+            int64_t at = block * p.cache_stride + (slot % int64_t(p.page)) * HD;
             key_row = p.cache_keys + at;
             value_row = p.cache_values + at;
             if (lane == 0) {

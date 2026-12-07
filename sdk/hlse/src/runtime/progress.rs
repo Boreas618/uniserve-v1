@@ -31,14 +31,14 @@
 //!               parents[t]   = future_parents[slot, t]           −1 for t = 0; a chain, or a tree
 //!               positions[t] = logical + depth(t)                 depth(first) = 0
 //!               drawn[t]     = sampling + depth(t)
-//!               refused[r]   = 1 when a token of the row takes NO_SLOT in a layer, 0 otherwise
+//!               refused[r]   = 1 when a token of the row takes -1 (no slot) in a layer, 0 otherwise
 //!               following[t] = u32::MAX                           the step chooses it
 //!               draft_rows[t] = slot · (width − 1) + t − 1        for 0 < t < width proposed;
 //!                               −1 for t = 0 and past the slot's proposals
 //! every row     cache[t]     = start + t                          start: staged, or the slot's length
 //!               slots[l, t]  = tables[l, row, cache[t] / page] · page + cache[t] % page
 //!                              where the entry names a page and writable[row, cache[t] / page] ≠ 0,
-//!                              NO_SLOT elsewhere (past the table, no page, or a page no batch may
+//!                              -1 elsewhere (past the table, no page, or a page no batch may
 //!                              write: a staged token's is a recomputed one, which refuses nothing)
 //!               seq_lens[r]  = start + count
 //!               draws[s, t]  = Philox(key, drawn[t], stage s)     s = 0 sampling, 1 acceptance
@@ -161,9 +161,8 @@ pub struct PrepareArgs<'a> {
     pub parents: &'a mut Tensor,
     /// `[tokens]` I32: receives each token's rotary position.
     pub positions: &'a mut Tensor,
-    /// `[layers, tokens]` U32: receives the cache slot each token's entry is written at in each
-    /// layer; `u32::MAX` past its row's tokens and where the layer's table holds no page it may
-    /// write.
+    /// `[layers, tokens]` I64: receives the cache slot each token's entry is written at in each
+    /// layer; `-1` past its row's tokens and where the layer's table holds no page it may write.
     pub slots: &'a mut Tensor,
     /// `[2 + drafts, tokens]` F32: receives each token's sampling and acceptance draws, at the
     /// position of the token its choice is; then, for a deployment whose drafter draws its

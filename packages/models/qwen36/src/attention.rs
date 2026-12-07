@@ -31,7 +31,7 @@ pub struct AttentionCoords<'a> {
     pub offsets: &'a Tensor,
     /// `[rows]` U32: the tokens each row writes, or unbound.
     pub queries: &'a Tensor,
-    /// `[tokens]` U32: the cache slot each token writes, `u32::MAX` for none, or unbound.
+    /// `[tokens]` I64: the cache slot each token writes, `-1` for none, or unbound.
     pub slots: &'a Tensor,
     /// The tokens of a row's span: [`DEFAULT_SPAN`] for the step's own.
     pub span: usize,

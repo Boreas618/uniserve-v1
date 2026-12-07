@@ -159,13 +159,18 @@ def slots_of(
 
 
 def as_i32(values: list[int]) -> torch.Tensor:
-    """An I32 device tensor of u32 ``values`` (a table entry, a slot)."""
+    """An I32 device tensor of u32 ``values`` (a table entry)."""
     return (
         torch.tensor(values, dtype=torch.int64)
         .to(torch.uint32)
         .view(torch.int32)
         .cuda()
     )
+
+
+def as_i64(values: list[int]) -> torch.Tensor:
+    """An I64 device tensor of cache slot ``values``."""
+    return torch.tensor(values, dtype=torch.int64, device="cuda")
 
 
 def reference_rows(
@@ -250,7 +255,7 @@ def test_each_layers_rows_land_in_its_own_pages_and_nowhere_else(
         slots = slots_of(tables[layer], lengths, counts)
         expected = reference_rows(arena, slots, key, value)
 
-        launch_write(write, arena, key, value, as_i32(slots), flags)
+        launch_write(write, arena, key, value, as_i64(slots), flags)
         torch.cuda.synchronize()
 
         # Every byte is the reference's: the rows each token names in its
@@ -283,10 +288,10 @@ def owned_slots(
     def u32(values: list[int]) -> torch.Tensor:
         return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
 
-    owned = u32([0] * len(slots))
+    owned = as_i64([0] * len(slots))
     block = 4
     write._own_slots_kernel[(math.ceil(len(slots) / block),)](
-        u32(slots),
+        as_i64(slots),
         u32([entry for row in tables for entry in row]),
         u32([bit for row in writable for bit in row]),
         u32(offsets),
@@ -300,7 +305,7 @@ def owned_slots(
         rows.bit_length(),
         BLOCK=block,
     )
-    return owned.to(torch.int64).cpu().tolist()
+    return owned.cpu().tolist()
 
 
 def test_a_stated_slot_is_kept_only_where_its_rows_table_gives_it(
@@ -317,12 +322,12 @@ def test_a_stated_slot_is_kept_only_where_its_rows_table_gives_it(
     stated = [44, 86, 86, 84, 88, 120, 121]
     assert owned_slots(write, stated, tables, writable, packed, 4) == [
         44,  # row 0's own slot of position 4
-        NONE,  # row 1's slot, stated for row 0's position 5
+        -1,  # row 1's slot, stated for row 0's position 5
         86,  # row 1's own slot of position 6
-        NONE,  # the right block at another position's offset
+        -1,  # the right block at another position's offset
         88,  # row 1's own slot of position 8, in its third block
         120,  # row 2's own slot of position 0
-        NONE,  # a padding token past row 2's queries
+        -1,  # a padding token past row 2's queries
     ]
 
     # A drafter's chain step, one token a row at the position after its
@@ -330,12 +335,12 @@ def test_a_stated_slot_is_kept_only_where_its_rows_table_gives_it(
     # 9 in its third block, row 2's position 12 past its table.
     chain = ([0, 1, 2, 3], [1, 10, 13], [1, 1, 1])
     assert owned_slots(write, [40, 89, 120], tables, writable, chain, 4) == [
-        NONE,
+        -1,
         89,
-        NONE,
+        -1,
     ]
     # A token that states no slot writes none.
-    unstated = [NONE] * 3
+    unstated = [-1] * 3
     assert owned_slots(write, unstated, tables, writable, chain, 4) == unstated
 
 
@@ -359,7 +364,7 @@ def test_a_quantized_write_scales_each_page_and_touches_no_other_byte(
     )
     write_scaled._kv_write_scaled_kernel[(tokens, 1, 1)](
         source,
-        as_i32(slots),
+        as_i64(slots),
         scales,
         arena.keys,
         flags,
@@ -828,7 +833,7 @@ def test_index_put_places_rows_by_block_and_group_in_a_strided_view(
     rows_module._rows_kernel[(len(at), 1, 1)](
         source,
         keys,
-        torch.tensor(at, dtype=torch.int32, device="cuda"),
+        torch.tensor(at, dtype=torch.int64, device="cuda"),
         len(at),
         width,
         width,
@@ -886,7 +891,7 @@ def test_unit_fp8_write_clamps_sets_unit_scales_and_matches_triton_read(
         value,
         arena.keys,
         arena.values,
-        as_i32(slots),
+        as_i64(slots),
         flags,
         flags,
         key_scales,

@@ -1754,7 +1754,7 @@ impl ModelRunner {
         let ids = ops::empty(tokens, DType::U32)?;
         let parents = ops::empty(tokens, DType::I32)?;
         let positions = ops::empty(tokens, DType::I32)?;
-        let slots = ops::empty((layers, tokens), DType::U32)?;
+        let slots = ops::empty((layers, tokens), DType::I64)?;
         // A drafter that draws its drafts draws each of the drafts a slot's next step holds
         // after a token by a draw of its own (`PrepareArgs::draws`).
         let draft_draws = match self.model.draws_drafts() {

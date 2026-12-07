@@ -249,7 +249,7 @@ impl Kernel<PrepareInputs> for PrepareInputsCuda {
         operand(
             "the cache slots",
             args.slots,
-            DType::U32,
+            DType::I64,
             &[Some(layers), Some(tokens)],
         )?;
         // Two draws a token, then the draft draws of a deployment whose drafter draws its
@@ -696,7 +696,7 @@ impl Kernel<CompactEntries> for CompactEntriesCuda {
             ));
         }
         for slots in &args.slots {
-            operand(name, "the cache slots", slots, DType::U32, &[Some(tokens)])?;
+            operand(name, "the cache slots", slots, DType::I64, &[Some(tokens)])?;
         }
 
         // The views of one word width move together, each bound as the words it moves (the same
@@ -798,7 +798,7 @@ impl Kernel<CommitEntries> for CommitEntriesCuda {
             name,
             "the cache slots",
             args.slots,
-            DType::U32,
+            DType::I64,
             &[Some(layers), Some(tokens)],
         )?;
         operand(

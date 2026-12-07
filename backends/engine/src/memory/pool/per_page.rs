@@ -18,7 +18,6 @@ use tensor::{DType, Tensor};
 
 use super::arena::ARENA;
 use super::layout::{Appended, MAX_ALIGN};
-use super::tables::NO_PAGE;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::exclusive::{ExclusiveConfig, ExclusiveStorage};
@@ -50,8 +49,8 @@ impl PerPageLayout {
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] if `granularity == 0` or if the aligned virtual index space
-    /// reaches `NO_PAGE` (`u32::MAX`), exceeds kernel virtual slot bounds (`i32::MAX`), or
-    /// overflows signed `i64` byte offsets.
+    /// exceeds signed 32-bit page table indices (`i32::MAX`), overflows signed 64-bit cache slots
+    /// (`i64::MAX`), or overflows signed `i64` byte offsets.
     pub(crate) fn new(
         immut_pages: usize,
         mut_pages: usize,
@@ -77,17 +76,19 @@ impl PerPageLayout {
             .ok_or_else(|| Error::Invalid("virtual per-page index count overflows".into()))?;
 
         let v_u64 = virtual_indices as u64;
-        if v_u64 >= u64::from(NO_PAGE) {
+        // Page table entries are 32-bit indices read as signed `i32` by attention kernels (with
+        // `NO_PAGE = u32::MAX` negative), so every valid page index must fit in `0..=i32::MAX`.
+        if v_u64 > i32::MAX as u64 {
             return Err(Error::Invalid(format!(
-                "virtual per-page index count {virtual_indices} reaches NO_PAGE"
+                "virtual per-page index count {virtual_indices} exceeds i32::MAX"
             )));
         }
         if v_u64
             .checked_mul(u64::from(positions.max(1)))
-            .is_none_or(|slots| slots > i32::MAX as u64)
+            .is_none_or(|slots| slots > i64::MAX as u64)
         {
             return Err(Error::Invalid(format!(
-                "virtual per-page slots ({virtual_indices} * {}) exceed i32::MAX",
+                "virtual per-page slots ({virtual_indices} * {}) exceed i64::MAX",
                 positions.max(1)
             )));
         }
@@ -925,9 +926,35 @@ mod tests {
         assert_eq!(layout.indices(), g + 20_000);
         assert_eq!(layout.mutable_base(), g);
 
-        // Zero granularity or slot overflow beyond i32::MAX fails cleanly.
+        // High-capacity 4 KiB-aligned dual arenas whose flattened `I64` cache slots exceed both
+        // `i32::MAX` and `u32::MAX` while page indices remain well within `i32::MAX`:
+        // - Qwen3.8-Flash-Next TP4: 40,813,056 * 64 = 2,612,035,584 (> i32::MAX)
+        // - DeepSeek-V4.1 TP8:      49,349,120 * 64 = 3,158,343,680 (> i32::MAX)
+        // - Qwen3.8-Flash-Next TP8: 67,109,376 * 64 = 4,295,000,064 (> u32::MAX)
+        assert_eq!(
+            PerPageLayout::new(0, 40_813_056, 4096, 64, g)
+                .unwrap()
+                .indices(),
+            40_813_056
+        );
+        assert_eq!(
+            PerPageLayout::new(0, 49_349_120, 4096, 64, g)
+                .unwrap()
+                .indices(),
+            49_349_120
+        );
+        assert_eq!(
+            PerPageLayout::new(0, 67_109_376, 4096, 64, g)
+                .unwrap()
+                .indices(),
+            67_109_376
+        );
+
+        // Zero granularity, page indices past `i32::MAX`, or byte spans past `i64::MAX` fail cleanly.
         assert!(PerPageLayout::new(1, 1, 65536, 64, 0).is_err());
-        assert!(PerPageLayout::new(4096, 1024, 65536, 2048, g).is_err());
+        assert!(PerPageLayout::new(0, (i32::MAX as usize) + 1, 4096, 64, g).is_err());
+        assert!(PerPageLayout::new(i32::MAX as usize, 1, 4096, 64, g).is_err());
+        assert!(PerPageLayout::new(0, 1 << 30, 1 << 34, 64, g).is_err());
     }
 
     const WRITE_PTX: &[u8] = b"\
