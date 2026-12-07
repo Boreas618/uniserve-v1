@@ -54,7 +54,7 @@
 //! row's pages through its block table itself, or a wild offset a consumer kernel derives from a
 //! slot or page it was given, reaches the address unchecked.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -176,6 +176,58 @@ impl DualShell {
             owner,
             column: owner_column(owner),
         }
+    }
+
+    /// Selects `part_index` values in `[base_idx + mapped, base_idx + capacity)` for restoring up
+    /// to `add` physical segments owned by `sub`, skipping every `part_index` already retained by
+    /// any live handle in `self.meta` (`ro_slots`, `rw_slots`, or `free_slots`) so Storage Server
+    /// `put` never collides with an already-retained exclusive tensor (`ExclusivePutExists`).
+    ///
+    /// Returns `(indices, park_into_free)`: direct mapping (`park_into_free == None`) is chosen
+    /// only when `sub` holds no foreign handles, `mapped == owned`, and every part in
+    /// `[base_idx + mapped, base_idx + mapped + add)` is unretained; otherwise the restored
+    /// handles are parked into `free_slots` (`Some(sub == Subregion::Immutable)`).
+    fn plan_restore_parts(&self, sub: Subregion, add: u32) -> (Vec<usize>, Option<bool>) {
+        let owned = self.pool.owned_count(sub) as u32;
+        let capacity = self.pool.capacity() as u32;
+        let (mapped, base_idx, has_foreign, dual_ro) = match sub {
+            Subregion::Immutable => (
+                self.pool.ro_held() as u32,
+                0usize,
+                self.pool
+                    .ro_slots()
+                    .iter()
+                    .any(|h| h.owner != Subregion::Immutable),
+                true,
+            ),
+            Subregion::Mutable => (
+                self.pool.rw_held() as u32,
+                self.pool.rw_start_index(),
+                self.pool
+                    .rw_slots()
+                    .iter()
+                    .any(|h| h.owner != Subregion::Mutable),
+                false,
+            ),
+        };
+        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.part_index).collect();
+        let direct_end = mapped.saturating_add(add);
+        let direct_ok = !has_foreign
+            && mapped == owned
+            && direct_end <= capacity
+            && (mapped..direct_end).all(|slot| !used_parts.contains(&(base_idx + slot as usize)));
+        if direct_ok {
+            let indices = (mapped..direct_end)
+                .map(|slot| base_idx + slot as usize)
+                .collect();
+            return (indices, None);
+        }
+        let indices: Vec<usize> = (mapped..capacity)
+            .map(|slot| base_idx + slot as usize)
+            .filter(|part_index| !used_parts.contains(part_index))
+            .take(add as usize)
+            .collect();
+        (indices, Some(dual_ro))
     }
 
     /// Rebuilds read-only slice views (`ro_runs`, `ro_table_segments`, `rw_table_segments`)
@@ -2010,40 +2062,30 @@ impl Arena {
                     if target <= owned || room == 0 {
                         return Ok(None);
                     }
-                    let add = (target - owned).min(room);
+                    let wanted = (target - owned).min(room);
+                    let (indices, park) = dual.plan_restore_parts(sub, wanted);
+                    let add = indices.len() as u32;
+                    if add == 0 {
+                        return Ok(None);
+                    }
                     let target = owned + add;
-                    let (mapped, base_idx, base_va, has_foreign, dual_ro) = match sub {
-                        Subregion::Immutable => (
-                            dual.pool.ro_held() as u32,
-                            0usize,
-                            0u64,
-                            dual.pool
-                                .ro_slots()
-                                .iter()
-                                .any(|h| h.owner != Subregion::Immutable),
-                            true,
-                        ),
-                        Subregion::Mutable => (
-                            dual.pool.rw_held() as u32,
-                            dual.pool.rw_start_index(),
-                            dual.mut_va_start,
-                            dual.pool
-                                .rw_slots()
-                                .iter()
-                                .any(|h| h.owner != Subregion::Mutable),
-                            false,
-                        ),
+                    let (mapped, base_va, dual_ro) = match sub {
+                        Subregion::Immutable => (dual.pool.ro_held() as u32, 0u64, true),
+                        Subregion::Mutable => {
+                            (dual.pool.rw_held() as u32, dual.mut_va_start, false)
+                        }
                     };
-                    let park = (has_foreign || mapped != owned).then_some(dual_ro);
-                    let start_slot = mapped.max(owned);
-                    let end_slot = start_slot + add;
-                    let first =
-                        base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
-                    let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
-                        - u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
-                    let indices = (start_slot..end_slot)
-                        .map(|i| base_idx + i as usize)
-                        .collect();
+                    let (first, bytes) = if park.is_none() {
+                        let start_slot = mapped;
+                        let end_slot = start_slot + add;
+                        let first =
+                            base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
+                        let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
+                            - u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
+                        (first, bytes)
+                    } else {
+                        (0, 0)
+                    };
                     (owned, target, indices, first, bytes, dual_ro, park)
                 }
                 _ => {
@@ -2076,11 +2118,17 @@ impl Arena {
 
     /// Records the segments restored by [`SplitRestore`] into [`DualPool`] (or single-arena
     /// `released_from`): the extent grows only once they are mapped again.
+    ///
+    /// When `part_indices` is `Some`, each newly created handle records the exact `part_index`
+    /// (and matching segment metadata / Storage Server run) that [`SplitRestore`] published,
+    /// keeping `DualShell::meta` aligned with Storage Server even when frontier migration pushed
+    /// `mapped != owned` or skipped already-retained parked parts.
     pub(crate) fn commit_restore_subregion(
         &mut self,
         subregion: ArenaSubregion,
         held: u32,
         parked: Option<bool>,
+        part_indices: Option<&[usize]>,
     ) {
         if let Some(device) = self.device.as_mut()
             && let Some(segments) = device.segments.as_mut()
@@ -2098,28 +2146,33 @@ impl Arena {
                         Subregion::Immutable => 0usize,
                         Subregion::Mutable => dual.pool.rw_start_index(),
                     };
-                    let start_slot = mapped_before.max(owned as usize);
                     let add = held.saturating_sub(owned) as usize;
                     if add > 0 {
-                        let mut handles = Vec::with_capacity(add);
-                        for k in 0..add {
-                            let ord = (owned as usize) + k;
-                            let part_index = base_idx + start_slot + k;
+                        let resolved: Vec<usize> = match part_indices {
+                            Some(indices) => indices.iter().copied().take(add).collect(),
+                            None => {
+                                let start_slot = mapped_before.max(owned as usize);
+                                (0..add).map(|k| base_idx + start_slot + k).collect()
+                            }
+                        };
+                        let mut handles = Vec::with_capacity(resolved.len());
+                        for part_index in resolved {
+                            let slot = part_index.saturating_sub(base_idx);
                             let (seg, run) = match sub {
                                 Subregion::Immutable => (
-                                    all_ro[ord.min(all_ro.len().saturating_sub(1))],
-                                    device.runs.get(ord).cloned(),
+                                    all_ro[slot.min(all_ro.len().saturating_sub(1))],
+                                    device.runs.get(slot).cloned(),
                                 ),
                                 Subregion::Mutable => (
                                     CacheSegment {
                                         epoch: own_epoch,
-                                        ordinal: ord as u32,
+                                        ordinal: slot as u32,
                                         units: all_ro
-                                            .get(ord)
+                                            .get(slot)
                                             .or_else(|| all_ro.first())
                                             .map_or(1, |s| s.units),
                                     },
-                                    device.runs_rw.get(ord).cloned(),
+                                    device.runs_rw.get(slot).cloned(),
                                 ),
                             };
                             handles.push(dual.alloc_handle(sub, seg, part_index, run));
@@ -2264,6 +2317,11 @@ impl SplitRestore {
     /// leaving them mapped directly (`None`).
     pub(crate) fn parked(&self) -> Option<bool> {
         self.park_into_free
+    }
+
+    /// Exact `Segments::parts` indices created (and published to Storage Server) by [`Self::run`].
+    pub(crate) fn part_indices(&self) -> &[usize] {
+        &self.indices
     }
 
     /// Creates the segments again at their addresses, then either parks them into the free pool
@@ -3120,5 +3178,161 @@ mod tests {
         assert!(extent.wait_ro_returned(32, short).is_err());
         drop(after);
         extent.wait_ro_returned(0, short).unwrap();
+    }
+
+    /// Regression test for `#711` (`RoToRw` -> `rw_held > rw_owned`) and `#726` (`RwToRo` ->
+    /// `ro_held > ro_owned`): across repeated `Grow` rounds that park restored segments into
+    /// `free_slots`, `DualShell::plan_restore_parts` skips every `part_index` already retained in
+    /// `ro_slots`, `rw_slots`, or `free_slots` so Storage Server `put` never triggers
+    /// `ExclusivePutExists`, while keeping direct mapping (`park == None`) when unmigrated.
+    #[test]
+    fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
+        use std::collections::{HashMap, HashSet};
+
+        use super::{DualShell, PoolHandleMeta};
+        use crate::storage::exclusive::CacheSegment;
+        use hlse_core::Machine;
+        use hlse_core::dual_pool::{DualPool, DualPoolInput, MigrateDir, RetireKind, Subregion};
+
+        let make_shell = |capacity: usize, ro_seed: usize, rw_seed: usize| {
+            let mut shell = DualShell {
+                pool: DualPool::new(capacity),
+                mut_va_start: 1024,
+                meta: HashMap::new(),
+                next_handle_id: 1,
+                ro_runs: Vec::new(),
+                rw_runs: Vec::new(),
+                ro_table_segments: Vec::new(),
+                rw_table_segments: Vec::new(),
+            };
+            let rw_start = shell.pool.rw_start_index();
+            for i in 0..ro_seed {
+                let seg = CacheSegment {
+                    epoch: 2,
+                    ordinal: i as u32,
+                    units: 1,
+                };
+                let h = shell.alloc_handle(Subregion::Immutable, seg, i, None);
+                shell.pool.take(DualPoolInput::SeedMapped {
+                    subregion: Subregion::Immutable,
+                    handle: h,
+                });
+                let _ = shell.pool.next();
+            }
+            for i in 0..rw_seed {
+                let seg = CacheSegment {
+                    epoch: 2,
+                    ordinal: i as u32,
+                    units: 1,
+                };
+                let h = shell.alloc_handle(Subregion::Mutable, seg, rw_start + i, None);
+                shell.pool.take(DualPoolInput::SeedMapped {
+                    subregion: Subregion::Mutable,
+                    handle: h,
+                });
+                let _ = shell.pool.next();
+            }
+            shell
+        };
+
+        let park_planned = |shell: &mut DualShell, sub: Subregion, add: u32| -> Vec<usize> {
+            let (indices, park) = shell.plan_restore_parts(sub, add);
+            let front = park.expect("migrated or parked restore must park into free_slots");
+            assert_eq!(front, sub == Subregion::Immutable);
+            let rw_start = shell.pool.rw_start_index();
+            for &part_index in &indices {
+                let slot = match sub {
+                    Subregion::Immutable => part_index,
+                    Subregion::Mutable => part_index - rw_start,
+                };
+                let seg = CacheSegment {
+                    epoch: 2,
+                    ordinal: slot as u32,
+                    units: 1,
+                };
+                let h = shell.alloc_handle(sub, seg, part_index, None);
+                shell
+                    .pool
+                    .take(DualPoolInput::AllocateParked { handle: h, front });
+                let _ = shell.pool.next();
+            }
+            indices
+        };
+
+        // Case 1 (`#711`): `RoToRw` moves RO segment 0 into `rw_slots` (`ro_held=0, rw_held=4`,
+        // `ro_owned=1, rw_owned=3`). Repeated `Mutable` and `Immutable` restores must never reuse
+        // an already-retained `part_index`.
+        let mut shell = make_shell(8, 1, 3);
+        let rw_start = shell.pool.rw_start_index();
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        let _ = shell.pool.next();
+        assert_eq!((shell.pool.ro_held(), shell.pool.rw_held()), (0, 4));
+
+        assert_eq!(
+            park_planned(&mut shell, Subregion::Mutable, 1),
+            vec![rw_start + 4]
+        );
+        assert_eq!(
+            park_planned(&mut shell, Subregion::Mutable, 2),
+            vec![rw_start + 5, rw_start + 6]
+        );
+        // `part_index = 0` is still retained inside `rw_slots`, so `Immutable` starts at `1`.
+        assert_eq!(park_planned(&mut shell, Subregion::Immutable, 1), vec![1]);
+        let unique: HashSet<usize> = shell
+            .meta
+            .values()
+            .map(|m: &PoolHandleMeta| m.part_index)
+            .collect();
+        assert_eq!(
+            unique.len(),
+            shell.meta.len(),
+            "every live handle must retain a distinct Storage Server part_index"
+        );
+
+        // Case 2 (`#726`): `RwToRo` moves 3 RW segments into `ro_slots` (`ro_held=4, ro_owned=1`).
+        // Consecutive `Immutable` grow rounds must advance `part_index` past parked handles.
+        let mut shell = make_shell(8, 1, 4);
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RwToRo),
+            count: 3,
+        });
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        let _ = shell.pool.next();
+        assert_eq!((shell.pool.ro_held(), shell.pool.rw_held()), (4, 1));
+
+        assert_eq!(park_planned(&mut shell, Subregion::Immutable, 1), vec![4]);
+        assert_eq!(
+            park_planned(&mut shell, Subregion::Immutable, 2),
+            vec![5, 6]
+        );
+        let unique: HashSet<usize> = shell.meta.values().map(|m| m.part_index).collect();
+        assert_eq!(unique.len(), shell.meta.len());
+
+        // Case 3: Unmigrated `DualPool` (`!has_foreign && mapped == owned`) keeps the direct
+        // mapping fast path (`park == None`).
+        let shell = make_shell(8, 2, 2);
+        let rw_start = shell.pool.rw_start_index();
+        assert_eq!(
+            shell.plan_restore_parts(Subregion::Immutable, 2),
+            (vec![2, 3], None)
+        );
+        assert_eq!(
+            shell.plan_restore_parts(Subregion::Mutable, 2),
+            (vec![rw_start + 2, rw_start + 3], None)
+        );
     }
 }

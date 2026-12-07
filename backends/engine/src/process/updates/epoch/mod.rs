@@ -280,8 +280,15 @@ pub(crate) fn grow(
     state_growth(schedulers, head, binding, true)?;
     let grown = (|| -> Result<Vec<(u8, u32)>> {
         let mut round = 1_u32;
+        let mut skipped_grants: HashMap<usize, BTreeSet<(Segment, u32, u32)>> = HashMap::new();
         loop {
-            let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
+            let created = create_fitting_with_skipped(
+                &mut lock(head),
+                binding,
+                None,
+                Some(round),
+                &mut skipped_grants,
+            )?;
             let reached = grow_regions(schedulers, head, binding)?;
             if created == 0 {
                 return Ok(reached);
@@ -425,6 +432,17 @@ pub(crate) fn create_fitting(
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
+) -> Result<usize> {
+    let mut skipped_grants = HashMap::new();
+    create_fitting_with_skipped(head, binding, arena, limit, &mut skipped_grants)
+}
+
+fn create_fitting_with_skipped(
+    head: &mut StorageClient,
+    binding: &WeightBinding,
+    arena: Option<u64>,
+    limit: Option<u32>,
+    skipped_grants: &mut HashMap<usize, BTreeSet<(Segment, u32, u32)>>,
 ) -> Result<usize> {
     /// Maximum immediate retries for an auto-sized (`arena.is_none()`) batch if concurrent GPU
     /// allocations shrink available quota between `fitting_segments` and `create_segments`.
@@ -580,7 +598,12 @@ pub(crate) fn create_fitting(
             let granted = if unsegmented {
                 0
             } else {
-                grant_held(head, index, &tables)?
+                grant_held_with_skipped(
+                    head,
+                    index,
+                    &tables,
+                    skipped_grants.entry(index).or_default(),
+                )?
             };
             progress += granted.max(1);
         }
@@ -596,7 +619,12 @@ pub(crate) fn create_fitting(
             // unsegmented and never enters `BufferPool::segments`.
             if limit.is_some() && !unsegmented {
                 let tables = binding.segment_tables(&groups, number)?;
-                let granted = grant_held(head, index, &tables)?;
+                let granted = grant_held_with_skipped(
+                    head,
+                    index,
+                    &tables,
+                    skipped_grants.entry(index).or_default(),
+                )?;
                 if granted > 0 {
                     progress += granted;
                     tracing::info!(
@@ -613,11 +641,19 @@ pub(crate) fn create_fitting(
         let granted = if unsegmented {
             0
         } else {
-            grant_held(head, index, &tables)?
+            grant_held_with_skipped(
+                head,
+                index,
+                &tables,
+                skipped_grants.entry(index).or_default(),
+            )?
         };
         grew_groups.insert(groups.clone());
-        if limit.is_none()
-            && let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+        // Pre-map newly parked dual-arena free-pool segments into `Mutable` (up to its warm
+        // target) and `Immutable` (the remainder) right after both startup (`limit.is_none()`)
+        // and post-switch `epoch::grow` (`limit.is_some()`) rounds so freed HBM from a retiring
+        // predecessor is immediately usable by `grow_regions` without waiting for shortage relief.
+        if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
             && free > 0
             && binding.premap_dual_buffers(&groups, number)?.is_some()
         {
@@ -1422,6 +1458,51 @@ pub(super) fn withdraw_from_reclaim(
     (from, Ok(()))
 }
 
+/// Whether a Storage Server grant refusal reports that at least one unit of the run is already
+/// in the memory space's free ranges or held by a region (for example when dual-arena `kv_ro`
+/// borrowed units from `kv_rw` via `grow_dual_from_peer`, or when a predecessor epoch withdrew
+/// segments whose unit range is still held by this epoch's region).
+fn is_unit_already_held(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("is free or in a region")
+}
+
+/// Grants one contiguous segment run to `head`, binary-splitting on `"is free or in a region"`
+/// refusals so already-held units are skipped cleanly (recorded in `skipped`) without blocking
+/// newly created tail segments in the same batch or aborting `epoch::grow`. Every other Storage
+/// Server refusal is returned unchanged.
+fn grant_run_skipping_held(
+    head: &mut StorageClient,
+    region: &str,
+    run: &[(Segment, u32, u32)],
+    skipped: &mut BTreeSet<(Segment, u32, u32)>,
+) -> Result<usize> {
+    if run.is_empty() {
+        return Ok(0);
+    }
+    match head.grant(region, run) {
+        Ok(()) => Ok(run.len()),
+        Err(error) if is_unit_already_held(&error) => {
+            if run.len() == 1 {
+                let entry = run[0];
+                skipped.insert(entry);
+                tracing::debug!(
+                    region,
+                    segment = %format!("{}/{}", entry.0.epoch, entry.0.ordinal),
+                    first = entry.1,
+                    units = entry.2,
+                    "skipping grant for segment whose units are already free or in a region"
+                );
+                return Ok(0);
+            }
+            let mid = run.len() / 2;
+            let left = grant_run_skipping_held(head, region, &run[..mid], skipped)?;
+            let right = grant_run_skipping_held(head, region, &run[mid..], skipped)?;
+            Ok(left + right)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Grants the segments every rank of the session's region at `index` holds now beyond those the
 /// Storage Server's authoritative segment table currently holds, as `tables` (the region's ranks',
 /// none for a rank whose planes are not split) state them: segment `i` holds the units from the
@@ -1432,10 +1513,21 @@ pub(super) fn withdraw_from_reclaim(
 /// # Errors
 ///
 /// The Storage Server's refusal.
+#[cfg(test)]
 pub(super) fn grant_held(
     head: &mut StorageClient,
     index: usize,
     tables: &[Option<CacheTable>],
+) -> Result<usize> {
+    let mut skipped = BTreeSet::new();
+    grant_held_with_skipped(head, index, tables, &mut skipped)
+}
+
+fn grant_held_with_skipped(
+    head: &mut StorageClient,
+    index: usize,
+    tables: &[Option<CacheTable>],
+    skipped: &mut BTreeSet<(Segment, u32, u32)>,
 ) -> Result<usize> {
     // A segment joins the space only once every rank that maps the region holds it.
     let held = tables.iter().flatten().map(|table| table.held).min();
@@ -1452,7 +1544,13 @@ pub(super) fn grant_held(
     };
 
     let server_table = head.server_segments(&name)?;
-    let present: BTreeSet<(Segment, u32, u32)> = server_table.iter().copied().collect();
+    let covered_by_server = |from: u32, units: u32| -> bool {
+        let end = from.saturating_add(units);
+        server_table.iter().any(|&(_, s_from, s_units)| {
+            let s_end = s_from.saturating_add(s_units);
+            from < s_end && s_from < end
+        })
+    };
 
     let mut first: u32 = 0;
     let mut expected = Vec::with_capacity(held as usize);
@@ -1467,20 +1565,37 @@ pub(super) fn grant_held(
             segment.units,
         );
         expected.push(entry);
-        if !present.contains(&entry) {
+        if !covered_by_server(first, segment.units) && !skipped.contains(&entry) {
             missing.push(entry);
         }
         first = first.saturating_add(segment.units);
     }
+    let mut granted = 0usize;
     if !missing.is_empty() {
-        head.grant(&name, &missing)?;
-        let mapped = first.saturating_sub(reserved);
-        if mapped > stated_units {
-            head.set_region_units(index, mapped)?;
+        let mut rest = missing.as_slice();
+        while let Some(&(_, run_first, _)) = rest.first() {
+            let mut end = run_first;
+            let len = rest
+                .iter()
+                .take_while(|&&(_, from, units)| {
+                    let contiguous = from == end;
+                    end = from.saturating_add(units);
+                    contiguous
+                })
+                .count();
+            let (run, after) = rest.split_at(len);
+            granted += grant_run_skipping_held(head, &name, run, skipped)?;
+            rest = after;
+        }
+        if granted > 0 {
+            let mapped = first.saturating_sub(reserved);
+            if mapped > stated_units {
+                head.set_region_units(index, mapped)?;
+            }
         }
     }
     head.set_local_table(&name, expected);
-    Ok(missing.len())
+    Ok(granted)
 }
 
 /// Resizes the regions each scheduler's queue pair uses to the units the session states each

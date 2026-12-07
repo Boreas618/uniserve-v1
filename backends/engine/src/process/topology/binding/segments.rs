@@ -404,10 +404,11 @@ impl WeightBinding {
                         if let Some(restore) = restore {
                             let held = restore.count();
                             let parked = restore.parked();
+                            let part_indices = restore.part_indices().to_vec();
                             platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
                             let table = {
                                 let mut cache = lock(&cache);
-                                cache.commit_wake(region, held, parked);
+                                cache.commit_wake(region, held, parked, Some(&part_indices));
                                 publish(gauge.as_deref(), &cache);
                                 crate::profiling::storage_remapped();
                                 segment_table(&cache, region)
@@ -501,6 +502,7 @@ impl WeightBinding {
                             cache.prepare_wake(region, Some(to))?
                         };
                         if let Some(restore) = restore {
+                            let part_indices = restore.part_indices().to_vec();
                             let held = platform::reclaim::relaxed(|| restore.run_import(&*client))?;
                             let table = {
                                 let mut cache = lock(&cache);
@@ -508,7 +510,9 @@ impl WeightBinding {
                                     .segment_table(region)
                                     .map_or(0, |(table, _)| table.held);
                                 if held > current {
-                                    cache.commit_wake(region, held, None);
+                                    let added = (held - current) as usize;
+                                    let imported = &part_indices[..added.min(part_indices.len())];
+                                    cache.commit_wake(region, held, None, Some(imported));
                                 }
                                 publish(gauge.as_deref(), &cache);
                                 crate::profiling::storage_remapped();
