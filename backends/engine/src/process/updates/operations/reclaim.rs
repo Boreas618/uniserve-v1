@@ -205,6 +205,11 @@ impl SwitchHostState {
         *generation
     }
 
+    /// Whether any GPU of this engine is currently under an active Storage Server reclaim window.
+    pub(crate) fn has_active_reclaim(&self) -> bool {
+        !self.active_gpus.is_empty()
+    }
+
     /// Current monotonic signal generation for `gpu` (`0` if never signaled).
     fn current_gen(&self, gpu: [u8; 16]) -> u64 {
         self.gpu_gen.get(&gpu).copied().unwrap_or(0)
@@ -448,11 +453,11 @@ fn return_peer_borrowed_segments(
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
     gpu: [u8; 16],
-    candidate: &ReclaimCandidate,
+    candidate: &mut ReclaimCandidate,
     deadline: Instant,
     fast_wait: Duration,
 ) -> Result<PeerReturn> {
-    let Some(info) = binding.dual_reclaim_info(&candidate.groups, candidate.number)? else {
+    let Some(mut info) = binding.dual_reclaim_info(&candidate.groups, candidate.number)? else {
         return Ok(PeerReturn::Ready(None));
     };
     if info.peer_borrowed == 0 || info.seg_units == 0 {
@@ -507,6 +512,61 @@ fn return_peer_borrowed_segments(
             peer_running_reach_bytes,
             target_peer_bytes,
         ) {
+            // `NoStarveWriteArena` forbids bounding writable `kv_rw` below live `running_reach`.
+            // When reclaiming segmented `Immutable` (`kv_ro`) under `ExpandSingleSession`,
+            // withdraw the already-unmapped tail past `info.mapped` from
+            // `BufferPool::segments[kv_ro]` and atomically transfer ownership of the borrowed
+            // handles to `Mutable` (`DualPoolInput::Rehome`), driving `peer_borrowed -> 0` so
+            // `kv_ro` reclaims its unpinned cache without touching active `kv_rw` mappings.
+            if !candidate.unsegmented {
+                let single_session = {
+                    let head = lock(head);
+                    head.server_region_state(&candidate.name)
+                        .ok()
+                        .and_then(|(_, _, sessions)| sessions)
+                        .is_some_and(|sessions| sessions <= 1)
+                };
+                if single_session {
+                    let mapped_usable = info
+                        .mapped
+                        .saturating_mul(info.seg_units)
+                        .saturating_sub(candidate.reserved);
+                    if let Some(inbox) = schedulers.get(candidate.scheduler) {
+                        let _ = ask(std::slice::from_ref(inbox), |reply| {
+                            Message::Resize(candidate.number, mapped_usable, reply)
+                        })?;
+                    }
+                    let (from, withdrawn) = epoch::withdraw_from(
+                        &mut lock(head),
+                        candidate.index,
+                        info.mapped as usize,
+                    );
+                    if withdrawn.is_ok() && from <= info.mapped as usize {
+                        // Keep `candidate.table` aligned with Storage Server's withdrawn table
+                        // so subsequent `tail_plan` and `release_region_tail` steps target the
+                        // remaining `Immutable`-owned segments rather than the rehomed tail.
+                        candidate.table.truncate(from);
+                        let _ =
+                            binding.rehome_dual_segments(&candidate.groups, info.peer_region)?;
+                        binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                        if let Some(updated) =
+                            binding.dual_reclaim_info(&candidate.groups, candidate.number)?
+                        {
+                            info = updated;
+                            if info.peer_borrowed == 0 {
+                                tracing::info!(
+                                    gpu = %platform::DeviceUuid(gpu),
+                                    region = candidate.number,
+                                    peer_region = info.peer_region,
+                                    running_reach = tail.running_reach,
+                                    "rehomed live borrowed Immutable handles to Mutable instead of starving kv_rw"
+                                );
+                                return Ok(PeerReturn::Ready(Some(info)));
+                            }
+                        }
+                    }
+                }
+            }
             tracing::info!(
                 gpu = %platform::DeviceUuid(gpu),
                 region = candidate.number,
@@ -1375,7 +1435,7 @@ pub(super) fn reclaim_gpu_with_budgets(
             head,
             binding,
             gpu,
-            &candidate,
+            &mut candidate,
             Instant::now() + fast_wait,
             fast_wait,
         )? {
@@ -1881,7 +1941,13 @@ pub(super) fn reclaim_gpu_with_budgets(
                 .ok_or_else(|| stopped(candidate.scheduler))?;
 
             let dual_info = match return_peer_borrowed_segments(
-                schedulers, head, binding, gpu, &candidate, deadline, fast_wait,
+                schedulers,
+                head,
+                binding,
+                gpu,
+                &mut candidate,
+                deadline,
+                fast_wait,
             )? {
                 PeerReturn::Ready(info) => info,
                 PeerReturn::Held | PeerReturn::HeldWritable => {

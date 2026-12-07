@@ -537,6 +537,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         tail_by_class: Vec::new(),
         hosted_by_class: Vec::new(),
         resident_by_class: Vec::new(),
+        pending_demand: 0,
     };
 
     // Part 1: `kv ro 0` is pinned (`past_running = 2`, `reach = 63`), sibling retained `kv ro 2`
@@ -774,6 +775,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
                             tail_by_class: Vec::new(),
                             hosted_by_class: Vec::new(),
                             resident_by_class: Vec::new(),
+                            pending_demand: 0,
                         }
                     } else {
                         crate::scheduler::TailState {
@@ -784,6 +786,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
                             tail_by_class: Vec::new(),
                             hosted_by_class: Vec::new(),
                             resident_by_class: Vec::new(),
+                            pending_demand: 0,
                         }
                     };
                     let _ = reply.send(state);
@@ -1401,6 +1404,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                         tail_by_class: Vec::new(),
                         hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
+                        pending_demand: 0,
                     });
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -1885,6 +1889,14 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
     let layout = two_region_dual_open(1);
     let mut pairs = client.open(layout).unwrap();
     let _pair = pairs.remove(0);
+    // Open a second live session sharing `kv_ro` (`ro_sessions == 2`) so `ExpandSingleSession`
+    // forbids `Rehome` and `NoStarveWriteArena` must defer promptly without bounding `kv_rw`.
+    let mut peer_client = head(&server, 2);
+    let mut peer_layout = two_region_dual_open(2);
+    peer_layout.regions[0].name = "kv rw 2".to_owned();
+    peer_layout.regions[0].space = "kv rw 2".to_owned();
+    peer_layout.regions[1].segments.clear();
+    let _peer_pairs = peer_client.open(peer_layout).unwrap();
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
     let ro_num = opened.regions[1].0;
@@ -2076,6 +2088,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                         tail_by_class: Vec::new(),
                         hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
+                        pending_demand: 0,
                     });
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -2511,6 +2524,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                         tail_by_class: Vec::new(),
                         hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
+                        pending_demand: 0,
                     });
                 }
                 Message::Bound(region, kept, _, _, reply) => {
@@ -2671,4 +2685,434 @@ fn switch_reclaim_pass1_target_coalesces_retained_unpinned_tail_only() {
         super::reclaim::switch_reclaim_pass1_target(5 * gib, true, 12 * gib, 40 * gib, quantum),
         5 * gib
     );
+}
+
+/// Regression test for `#783` (`TP2 -> TP4` / `generation_update` switch reclaim under
+/// `ExpandSingleSession`):
+/// when writable `kv_rw` holds borrowed `Immutable` (`kv_ro`) handles inside active
+/// `running_reach` (`NoStarveWriteArena` forbids bounding `kv_rw`), `return_peer_borrowed_segments`
+/// must:
+/// 1. NEVER issue `Message::Bound` on writable `kv_rw`,
+/// 2. shrink `kv_ro`, withdraw the unmapped tail from `BufferPool::segments[kv_ro]`, and call
+///    `DataOperation::RehomeDualSegments` to atomically transfer ownership of the borrowed handles
+///    to `Mutable` (`peer_borrowed -> 0`), and
+/// 3. immediately reclaim unpinned `kv_ro` segments (`freed_bytes > 0`) while `kv_rw` stays 100%
+///    mapped and untouched!
+#[test]
+fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_starving_kv_rw() {
+    use std::time::Duration;
+
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, SlotHandle, Subregion,
+    };
+    use hlse_core::machine::Machine;
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::storage::pool::info::DualReclaimInfo;
+
+    let server = StorageServer::start();
+    let mut client = head(&server, 1);
+    let layout = two_region_dual_open(1);
+    let mut pairs = client.open(layout).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = client.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let head = Mutex::new(client);
+    let config = testkit::serving::launch().engine_config;
+    let gpu = [0x93_u8; 16];
+
+    // Seed 4 RO segments (`0..4`) + 2 RW segments (`100..102`), migrate 1 RO segment (`3`) into
+    // `rw_slots` so `ro_held = 3`, `rw_held = 3`, `peer_borrowed(Immutable) = 1`,
+    // `peer_borrowed_floor(Immutable) = 2`.
+    let mut pool = DualPool::new(12);
+    for id in 0..4u64 {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Immutable,
+                column: 0,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    for id in 100..102u64 {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: SlotHandle {
+                handle_id: id,
+                owner: Subregion::Mutable,
+                column: 3,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 1,
+    });
+    while pool.next().is_some() {}
+    pool.take(DualPoolInput::ObserveLeaseDrain);
+    pool.take(DualPoolInput::ObservePublishDrain);
+    pool.take(DualPoolInput::CompleteRetire);
+    while pool.next().is_some() {}
+    assert_eq!(pool.ro_held(), 3);
+    assert_eq!(pool.rw_held(), 3);
+    assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 1);
+
+    let peer_pool = Arc::new(Mutex::new(pool));
+    let peer_pool_bg = Arc::clone(&peer_pool);
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        let mut ops = Vec::new();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = {
+                        let mut p = peer_pool_bg.lock().unwrap();
+                        match &operation {
+                            DataOperation::DeviceRooms { .. } => {
+                                OperatedReply::DeviceRooms(vec![(
+                                    gpu,
+                                    crate::storage::capacity::Room {
+                                        quota: 0,
+                                        quota_deficit: 0,
+                                        free: 0,
+                                        elsewhere: 0,
+                                    },
+                                    UNIT_BYTES,
+                                )])
+                            }
+                            DataOperation::SegmentTables { region, .. } => {
+                                let sub = if *region == ro_num {
+                                    Subregion::Immutable
+                                } else {
+                                    Subregion::Mutable
+                                };
+                                let owned = p.owned_count(sub) as u32;
+                                let segments = (0..owned)
+                                    .map(|ord| crate::storage::pool::info::CacheSegment {
+                                        epoch: 1,
+                                        ordinal: ord,
+                                        units: SEGMENT_UNITS,
+                                    })
+                                    .collect();
+                                OperatedReply::Tables(vec![Some(
+                                    crate::storage::pool::info::CacheTable {
+                                        segments,
+                                        held: owned,
+                                    },
+                                )])
+                            }
+                            DataOperation::DualReclaimInfo { region, .. } => {
+                                let (sub, peer_sub, peer_region, mapped, peer_mapped) =
+                                    if *region == ro_num {
+                                        (
+                                            Subregion::Immutable,
+                                            Subregion::Mutable,
+                                            rw_num,
+                                            p.ro_held() as u32,
+                                            p.rw_held() as u32,
+                                        )
+                                    } else {
+                                        (
+                                            Subregion::Mutable,
+                                            Subregion::Immutable,
+                                            ro_num,
+                                            p.rw_held() as u32,
+                                            p.ro_held() as u32,
+                                        )
+                                    };
+                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                    peer_region,
+                                    mapped,
+                                    peer_mapped,
+                                    peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                                    peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    parked_owned: p.parked_owned(sub) as u32,
+                                    peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                                    borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                                    owned: p.owned_count(sub) as u32,
+                                    seg_units: SEGMENT_UNITS,
+                                }))
+                            }
+                            DataOperation::RehomeDualSegments { region, .. } => {
+                                let target = if *region == ro_num {
+                                    Subregion::Immutable
+                                } else {
+                                    Subregion::Mutable
+                                };
+                                p.take(DualPoolInput::Rehome { target });
+                                let mut rehomed = false;
+                                while let Some(out) = p.next() {
+                                    if matches!(out, DualPoolOutput::Rehomed { .. }) {
+                                        rehomed = true;
+                                    }
+                                }
+                                assert!(rehomed, "DualPool must emit Rehomed");
+                                OperatedReply::DualPool(Some((
+                                    (p.ro_held() as u32) * SEGMENT_UNITS,
+                                    (p.rw_held() as u32) * SEGMENT_UNITS,
+                                    (p.free_held() as u32) * SEGMENT_UNITS,
+                                    SEGMENT_UNITS,
+                                )))
+                            }
+                            DataOperation::ReleaseSegments {
+                                region,
+                                from,
+                                bounded_mapped,
+                                ..
+                            } => {
+                                let sub = if *region == ro_num {
+                                    Subregion::Immutable
+                                } else {
+                                    Subregion::Mutable
+                                };
+                                let bounded = bounded_mapped.unwrap_or(*from) as usize;
+                                p.take(DualPoolInput::Detach {
+                                    subregion: sub,
+                                    keep_owned: *from as usize,
+                                    bounded_mapped: bounded,
+                                    lease_drained: true,
+                                    publish_drained: true,
+                                });
+                                let mut detached = false;
+                                while let Some(out) = p.next() {
+                                    if matches!(out, DualPoolOutput::Detached { .. }) {
+                                        detached = true;
+                                    }
+                                }
+                                assert!(detached, "DualPool must detach cleanly after Rehome");
+                                OperatedReply::Devices(vec![0])
+                            }
+                            DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                            DataOperation::DualPoolUnits { .. } => OperatedReply::DualPool(Some((
+                                (p.ro_held() as u32) * SEGMENT_UNITS,
+                                (p.rw_held() as u32) * SEGMENT_UNITS,
+                                (p.free_held() as u32) * SEGMENT_UNITS,
+                                SEGMENT_UNITS,
+                            ))),
+                            DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
+                                crate::storage::client::ReclaimGpuInfo::default(),
+                            ),
+                            DataOperation::ReportReclaimed { .. } => OperatedReply::Unit,
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        }
+                    };
+                    ops.push(operation);
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+                MainProcessRequest::Close => return ops,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    );
+
+    // Resize `kv_rw` to its initial `rw_held = 3` extent while leaving `kv_ro` at its full 4-segment
+    // extent in Storage Server's BufferPool (matching 3 mapped RO segments + 1 borrowed by `kv_rw`).
+    {
+        let mut record = Vec::new();
+        runtime::Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: u64::from(3 * SEGMENT_UNITS - 1) * UNIT_BYTES,
+        }
+        .encode(runtime::RequestId(1), &mut record);
+        assert!(pair.submit(&record).unwrap());
+        loop {
+            let seen = pair.signals();
+            record.clear();
+            if pair.next_completion(&mut record).unwrap() {
+                let (_, completion) = runtime::Completion::decode(&record).unwrap();
+                assert!(
+                    matches!(completion, runtime::Completion::Resized { .. }),
+                    "expected Resized completion for kv_rw setup, got {completion:?}"
+                );
+                break;
+            }
+            assert!(
+                pair.wait(
+                    storage::Interest::RECORDS,
+                    seen,
+                    Some(Duration::from_secs(5)),
+                )
+                .unwrap()
+            );
+        }
+    }
+
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let bound_log = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+    let bound_log_bg = Arc::clone(&bound_log);
+    let handler = std::thread::spawn(move || {
+        let mut next_id = 2_u64;
+        let mut record = Vec::new();
+        let mut ro_units = 4 * SEGMENT_UNITS - 1;
+        let mut rw_units = 3 * SEGMENT_UNITS - 1;
+        let submit_resize = |pair: &mut storage::QueuePair,
+                             next_id: &mut u64,
+                             record: &mut Vec<u8>,
+                             region: u8,
+                             target: u32|
+         -> u32 {
+            record.clear();
+            runtime::Request::Resize {
+                arena: u32::from(region),
+                bytes: u64::from(target) * UNIT_BYTES,
+            }
+            .encode(runtime::RequestId(*next_id), record);
+            *next_id += 1;
+            assert!(pair.submit(record).unwrap());
+            loop {
+                let seen = pair.signals();
+                record.clear();
+                if pair.next_completion(record).unwrap() {
+                    let (_, completion) = runtime::Completion::decode(record).unwrap();
+                    if let runtime::Completion::Resized { bytes } = completion {
+                        break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                    }
+                } else {
+                    assert!(
+                        pair.wait(
+                            storage::Interest::RECORDS,
+                            seen,
+                            Some(Duration::from_secs(5)),
+                        )
+                        .unwrap()
+                    );
+                }
+            }
+        };
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                Message::InspectTail(region, _, _, reply) => {
+                    // Active decode holds `running_reach = 3 * SEGMENT_UNITS - 1` on `kv_rw`,
+                    // covering the borrowed RO handle at slot 2 (`NoStarveWriteArena` forbids
+                    // bounding `kv_rw`). `kv_ro` holds unpinned cache (`running_reach = 0`).
+                    let (reach, running_reach, past_running) = if region == rw_num {
+                        let r = 3 * SEGMENT_UNITS - 1;
+                        (r, r, 1)
+                    } else {
+                        (ro_units.saturating_sub(SEGMENT_UNITS), 0, 0)
+                    };
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach,
+                        running_reach,
+                        past_unowned: 0,
+                        past_running,
+                        tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
+                        resident_by_class: Vec::new(),
+                        pending_demand: 0,
+                    });
+                }
+                Message::Bound(region, kept, _, _, reply) => {
+                    bound_log_bg.lock().unwrap().push((region, kept));
+                    let cur = if region == ro_num {
+                        &mut ro_units
+                    } else {
+                        &mut rw_units
+                    };
+                    let target = (*cur).min(kept);
+                    let reached =
+                        submit_resize(&mut pair, &mut next_id, &mut record, region, target);
+                    *cur = reached;
+                    let _ = reply.send(crate::scheduler::Bounded::Reached(reached));
+                }
+                Message::Resize(region, units, reply) => {
+                    let cur = if region == ro_num {
+                        &mut ro_units
+                    } else {
+                        &mut rw_units
+                    };
+                    let reached =
+                        submit_resize(&mut pair, &mut next_id, &mut record, region, units);
+                    *cur = reached;
+                    let _ = reply.send(reached);
+                }
+                _ => {}
+            }
+        }
+        pair
+    });
+
+    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    super::reclaim::reclaim_gpu_with_budgets(
+        std::slice::from_ref(&tx),
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu,
+        u64::from(SEGMENT_UNITS) * UNIT_BYTES,
+        Duration::from_millis(500),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    {
+        let p = peer_pool.lock().unwrap();
+        assert_eq!(p.rw_held(), 3, "kv_rw must stay 100% mapped and unstarved");
+        assert_eq!(
+            p.ro_held(),
+            2,
+            "kv_ro must immediately release 1 unpinned segment"
+        );
+        assert_eq!(p.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(p.owned_count(Subregion::Immutable), 2);
+        assert_eq!(p.owned_count(Subregion::Mutable), 3);
+    }
+    assert!(
+        bound_log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(region, _)| region == ro_num),
+        "must NEVER bound writable kv_rw below running_reach, got {:?}",
+        bound_log.lock().unwrap()
+    );
+    assert_eq!(
+        lock(&head).session().unwrap().1.segments[1].len(),
+        2,
+        "Storage Server kv_ro table must shrink contiguously from 4 -> 3 (rehome) -> 2 (reclaim)"
+    );
+
+    drop(tx);
+    let _pair = handler.join().unwrap();
+    drop(binding);
+    remote.close();
+    let ops = peer_thread.join().unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, DataOperation::RehomeDualSegments { .. })),
+        "must invoke RehomeDualSegments to clear live peer_borrowed without starving kv_rw"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, DataOperation::ReleaseSegments { .. })),
+        "must release reclaimed kv_ro tail segments immediately after Rehome"
+    );
+    drop(head);
+    drop(server);
 }

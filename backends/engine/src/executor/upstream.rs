@@ -62,10 +62,12 @@ impl ReplyKind {
             | DataOperation::PremapDualBuffers { .. }
             | DataOperation::MapFreeSegments { .. }
             | DataOperation::MigrateDualSegments { .. }
-            | DataOperation::ParkDualSegments { .. } => Self::DualPool,
+            | DataOperation::ParkDualSegments { .. }
+            | DataOperation::RehomeDualSegments { .. } => Self::DualPool,
             DataOperation::DualReclaimInfo { .. } => Self::DualReclaim,
             DataOperation::LoweredLimits { .. } => Self::LoweredLimits,
             DataOperation::SetFractions { .. }
+            | DataOperation::SetDualRwDemand { .. }
             | DataOperation::SuspendGraphs
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing

@@ -559,6 +559,21 @@ impl KvStorage {
         self.arena.premap_initial_buffers()
     }
 
+    /// Atomically transfers ownership of all peer-owned handles mapped inside `region`'s
+    /// dual-arena subregion to `region`'s subregion via [`hlse_core::DualPool`].
+    pub(crate) fn rehome_dual(&mut self, region: u8) -> Result<u32> {
+        let subregion = self
+            .arena_subregion(region)
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+        self.arena.rehome_dual(subregion)
+    }
+
+    /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor so
+    /// demand-driven `epoch::grow` allocates directly into `kv_rw` before filling `kv_ro`.
+    pub(crate) fn set_dual_rw_demand(&mut self, demand_segments: u32) {
+        self.arena.set_dual_rw_demand(demand_segments);
+    }
+
     /// Phase 1 (non-blocking) of a dual-arena frontier migration driven by [`hlse_core::DualPool`].
     pub(crate) fn begin_migrate_segments(
         &mut self,

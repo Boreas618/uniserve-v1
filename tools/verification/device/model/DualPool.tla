@@ -271,16 +271,19 @@ CancelRetire ==
     /\ UNCHANGED witnessVars
 
 (* Symmetrical detach of 1 owned tail handle (when freeSlots holds no sub-owned handle).
+   Segmented `"ro"` forbids detaching while `"rw"` still borrows `"ro"` handles (ordinal hole);
+   unsegmented `"rw"` has no Storage Server segment table and may detach its own free/tail
+   handles while `"ro"` borrows `"rw"` handles without touching `roSlots`.
    Hazards:
    - DropForeignHandleOnDetach drops the tail even if peer-owned.
-   - DetachWhilePeerBorrows detaches while peer still maps sub-owned handles (ordinal hole).
+   - DetachWhilePeerBorrows detaches `"ro"` while `"rw"` still maps `"ro"`-owned handles.
    - DetachUnboundedMapped shrinks mapped slots below the scheduler's bound. *)
 DetachOwnedTail(sub) ==
     /\ ~pending.active
     /\ sub \in Sides
     /\ \A i \in 1..Len(freeSlots) : freeSlots[i] # sub
-    /\ ~PeerBorrowed(sub) \/ H("DetachWhilePeerBorrows")
-    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ PeerBorrowed(sub))
+    /\ (sub = "rw" \/ ~PeerBorrowed("ro")) \/ H("DetachWhilePeerBorrows")
+    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ (sub = "ro" /\ PeerBorrowed("ro")))
     /\ \E bound \in 0..Cap :
          IF sub = "ro" THEN
              /\ Len(roSlots) >= 1
@@ -308,8 +311,8 @@ DetachWithPeerTail(sub) ==
     /\ ~pending.active
     /\ sub \in Sides
     /\ \A i \in 1..Len(freeSlots) : freeSlots[i] # sub
-    /\ ~PeerBorrowed(sub) \/ H("DetachWhilePeerBorrows")
-    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ PeerBorrowed(sub))
+    /\ (sub = "rw" \/ ~PeerBorrowed("ro")) \/ H("DetachWhilePeerBorrows")
+    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ (sub = "ro" /\ PeerBorrowed("ro")))
     /\ \E bound \in 0..Cap :
          IF sub = "ro" THEN
              /\ Len(roSlots) >= 2
@@ -338,8 +341,8 @@ DetachWithPeerTail(sub) ==
 DetachParkedOwned(sub) ==
     /\ ~pending.active
     /\ sub \in Sides
-    /\ ~PeerBorrowed(sub) \/ H("DetachWhilePeerBorrows")
-    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ PeerBorrowed(sub))
+    /\ (sub = "rw" \/ ~PeerBorrowed("ro")) \/ H("DetachWhilePeerBorrows")
+    /\ detachedWhileBorrowed' = (detachedWhileBorrowed \/ (sub = "ro" /\ PeerBorrowed("ro")))
     /\ Len(freeSlots) >= 1
     /\ freeSlots[Len(freeSlots)] = sub
     /\ freeSlots' = SubSeq(freeSlots, 1, Len(freeSlots) - 1)
@@ -366,6 +369,22 @@ RestoreOne(sub) ==
            ELSE /\ freeSlots' = Append(freeSlots, "rw")
                 /\ UNCHANGED <<roSlots, rwSlots>>
     /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign,
+                   detachedWhileBorrowed, detachedBelowBound>>
+    /\ UNCHANGED policyVars
+    /\ UNCHANGED witnessVars
+
+(* Atomically transfer ownership of all peer-owned handles currently mapped in `target`
+   to `target` (`DualPoolInput::Rehome { target }`), clearing `PeerBorrowed(OtherSide(target))`. *)
+Rehome(target) ==
+    /\ ~pending.active
+    /\ target \in Sides
+    /\ PeerBorrowed(OtherSide(target))
+    /\ IF target = "ro"
+       THEN /\ roSlots' = RepeatSide("ro", Len(roSlots))
+            /\ UNCHANGED rwSlots
+       ELSE /\ rwSlots' = RepeatSide("rw", Len(rwSlots))
+            /\ UNCHANGED roSlots
+    /\ UNCHANGED <<freeSlots, pending, slidBeforeObserved, droppedForeign,
                    detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars
     /\ UNCHANGED witnessVars
@@ -461,16 +480,21 @@ RequestExpand(target) ==
     /\ UNCHANGED <<sessions, draining, resizing, bounded, roReclaimable, donorPinned>>
     /\ UNCHANGED <<everMigrated, everDetachedWithPeer>>
 
-(* Resized completion for the active `expandFlight`: `grew = TRUE` clears donorPinned,
-   `grew = FALSE` on a cross-frontier shift marks `donorPinned[donor] = TRUE`. *)
+(* Resized completion for the active `expandFlight`: `grew = TRUE` clears `donorPinned` on
+   `target` (which just gained segments) and on `donor` (for cross-frontier shifts), matching
+   `DualExpandPolicy::resized`; `grew = FALSE` on a cross-frontier shift marks
+   `donorPinned[donor] = TRUE`. *)
 ExpandResized(grew) ==
     /\ expandFlight.active
     /\ grew \in BOOLEAN
     /\ LET f == expandFlight
        IN /\ expandFlight' = NoFlight
           /\ donorPinned' =
-               IF ~f.fromFree
-               THEN [donorPinned EXCEPT ![f.donor] = ~grew]
+               IF grew
+               THEN [donorPinned EXCEPT ![f.target] = FALSE,
+                                        ![f.donor] = IF ~f.fromFree THEN FALSE ELSE donorPinned[f.donor]]
+               ELSE IF ~f.fromFree
+               THEN [donorPinned EXCEPT ![f.donor] = TRUE]
                ELSE donorPinned
     /\ UNCHANGED poolVars
     /\ UNCHANGED <<sessions, draining, resizing, bounded, roReclaimable,
@@ -489,7 +513,7 @@ Next ==
     \/ ObservePublishDrain
     \/ CompleteRetire
     \/ CancelRetire
-    \/ \E s \in Sides : DetachOwnedTail(s) \/ DetachWithPeerTail(s) \/ DetachParkedOwned(s) \/ RestoreOne(s)
+    \/ \E s \in Sides : DetachOwnedTail(s) \/ DetachWithPeerTail(s) \/ DetachParkedOwned(s) \/ RestoreOne(s) \/ Rehome(s)
     \/ \E n \in 1..MaxSessions : SetSessions(n)
     \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b) \/ SetRoReclaimable(b)
     \/ \E s \in Sides : DonorFreed(s) \/ RequestExpand(s)

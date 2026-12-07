@@ -421,6 +421,12 @@ pub(crate) struct MainProcess {
     /// start, while it is parked, or during a drain; applied once a promotion makes the engine
     /// serve.
     pub(in crate::process) grow: bool,
+    /// Whether an incremental self-requeueing `GrowRoundJob` chain is currently running on the
+    /// serial operations queue.
+    pub(in crate::process) grow_in_flight: bool,
+    /// Whether another `Grow` command arrived while `grow_in_flight` was active and should start a
+    /// fresh round-1 pass once the current chain yields/ends.
+    pub(in crate::process) grow_retrigger: bool,
     /// Predecessor epoch whose retirement triggers a `Message::Relist` on every scheduler so
     /// shared-region blocks published during the predecessor's drain become visible.
     pub(in crate::process) relist_predecessor: Arc<std::sync::Mutex<Option<u64>>>,
@@ -582,6 +588,8 @@ impl MainProcess {
             recompute: false,
             warmed: false,
             grow: false,
+            grow_in_flight: false,
+            grow_retrigger: false,
             relist_predecessor: Arc::new(std::sync::Mutex::new(None)),
             promoted: None,
             readied: None,

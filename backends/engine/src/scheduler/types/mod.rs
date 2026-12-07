@@ -229,6 +229,9 @@ pub struct TailState {
     /// scheduler (deduplicated by digest), used only as the virtual address ceiling (`limit`) of
     /// sparse temporary switch host memfds.
     pub resident_by_class: Vec<u32>,
+    /// Exact live additional unit demand queued on this arena from pending handoff imports and
+    /// active shortage requests (`0` when no import or shortage awaits space on this arena).
+    pub pending_demand: u32,
 }
 
 /// Outcome of one tail-bounded `Message::DemoteUnheld` offload pass.

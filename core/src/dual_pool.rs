@@ -196,11 +196,13 @@ pub enum DualPoolInput {
     CompleteRetire,
     /// Abort a pending retire before VMM remapping and restore the subregion extent.
     CancelRetire,
-    /// Symmetrically detach `subregion` down to `keep_owned` owned handles: refuses if the peer
-    /// subregion still maps any `subregion`-owned handle (`BorrowedByPeer`) or if unmapping would
-    /// shrink mapped slots below `bounded_mapped` (`UnboundedMappedSlot`), otherwise releases
-    /// `subregion`-owned parked handles first, parks borrowed peer-owned tail handles into
-    /// `free_slots`, and removes ONLY `subregion`-owned handles.
+    /// Symmetrically detach `subregion` down to `keep_owned` owned handles: refuses if
+    /// segmented `Immutable` still has handles borrowed by `Mutable` (`BorrowedByPeer`), or if
+    /// unmapping would shrink mapped slots below `bounded_mapped` (`UnboundedMappedSlot`). For
+    /// unsegmented `Mutable`, clamps the kept count to `keep_owned.max(peer_borrowed)` so
+    /// unborrowed `free_slots` and `rw_slots` tail handles release cleanly without touching
+    /// `ro_slots`. Always releases `subregion`-owned parked handles first, parks borrowed
+    /// peer-owned tail handles into `free_slots`, and removes ONLY `subregion`-owned handles.
     Detach {
         subregion: Subregion,
         keep_owned: usize,
@@ -208,6 +210,10 @@ pub enum DualPoolInput {
         lease_drained: bool,
         publish_drained: bool,
     },
+    /// Atomically transfers ownership of every peer-owned handle currently mapped inside `target`
+    /// to `owner = target, column = owner_column(target)` without moving any slot or VMM mapping.
+    /// Drives `peer_borrowed(peer)` to `0` while conserving total physical handles.
+    Rehome { target: Subregion },
     /// Restore `subregion`-owned physical handles back into `subregion` (direct-mapped if no
     /// borrowed peer handles occupy `subregion`'s slots, otherwise parked into `free_slots`).
     Restore { subregion: Subregion, handles: Vec<SlotHandle> },
@@ -243,6 +249,8 @@ pub enum DualPoolOutput {
         release_mapped_start: usize,
         release_mapped_count: usize,
     },
+    /// Atomically rehomed `count` peer-owned handles mapped inside `target` to `target`.
+    Rehomed { target: Subregion, count: usize },
     /// Restored `count` `subregion`-owned handles: mapped directly at `dst_start` when
     /// `direct_mapped == true`, or appended to `free_slots` when `false`.
     Restored { subregion: Subregion, direct_mapped: bool, dst_start: usize, count: usize },
@@ -332,6 +340,48 @@ proof fn lemma_count_owned_concat(a: Seq<SlotHandle>, b: Seq<SlotHandle>, owner:
         assert((a + b).drop_last() =~= a + b_init);
         assert((a + b)[(a + b).len() - 1] == b[b.len() - 1]);
         lemma_count_owned_concat(a, b_init, owner);
+    }
+}
+
+/// Proof helper: updating one slot changes `spec_count_owned` by `+1`, `-1`, or `0`.
+proof fn lemma_count_owned_update(
+    s: Seq<SlotHandle>,
+    idx: int,
+    new_h: SlotHandle,
+    owner: Subregion,
+)
+    requires
+        0 <= idx < s.len(),
+    ensures
+        spec_count_owned(s.update(idx, new_h), owner)
+            + if s[idx].owner == owner { 1nat } else { 0nat }
+            == spec_count_owned(s, owner)
+                + if new_h.owner == owner { 1nat } else { 0nat },
+{
+    let left = s.subrange(0, idx);
+    let right = s.subrange(idx + 1, s.len() as int);
+    let old_one = seq![s[idx]];
+    let new_one = seq![new_h];
+    assert(s =~= left + (old_one + right));
+    assert(s.update(idx, new_h) =~= left + (new_one + right));
+    lemma_count_owned_concat(left, old_one + right, owner);
+    lemma_count_owned_concat(old_one, right, owner);
+    lemma_count_owned_singleton(s[idx], owner);
+    lemma_count_owned_concat(left, new_one + right, owner);
+    lemma_count_owned_concat(new_one, right, owner);
+    lemma_count_owned_singleton(new_h, owner);
+}
+
+/// Proof helper: if no slot in `s` has `owner`, then `spec_count_owned(s, owner) == 0`.
+proof fn lemma_count_owned_zero_when_none(s: Seq<SlotHandle>, owner: Subregion)
+    requires
+        forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).owner != owner,
+    ensures
+        spec_count_owned(s, owner) == 0nat,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_count_owned_zero_when_none(s.drop_last(), owner);
     }
 }
 
@@ -826,15 +876,16 @@ impl DualPool {
     }
 
     /// Exact post-detach mapped slot count of `subregion` if `Detach(subregion, keep_owned)` runs,
-    /// or `None` when handles must be released while the peer still borrows `subregion`-owned
-    /// handles (`BorrowedByPeer`).
+    /// or `None` when segmented `Immutable` must release handles while `Mutable` still borrows
+    /// `Immutable`-owned handles (`BorrowedByPeer`).
     pub fn detach_mapped_after(&self, subregion: Subregion, keep_owned: usize) -> (res: Option<usize>)
         requires
             self.inv(),
         ensures
             match res {
                 Some(after) => after <= self.spec_slots_of(subregion).len(),
-                None => self.spec_total_owned(subregion) > keep_owned as nat
+                None => matches!(subregion, Subregion::Immutable)
+                    && self.spec_total_owned(subregion) > keep_owned as nat
                     && self.spec_peer_borrowed(subregion) > 0,
             },
     {
@@ -843,10 +894,19 @@ impl DualPool {
         if owned <= keep_owned {
             return Some(mapped_before);
         }
-        if self.borrowed_by_peer(subregion) > 0 {
+        let peer_borrowed = self.borrowed_by_peer(subregion);
+        if subregion_eq(subregion, Subregion::Immutable) && peer_borrowed > 0 {
             return None;
         }
-        let to_release = owned - keep_owned;
+        let effective_keep = if keep_owned >= peer_borrowed {
+            keep_owned
+        } else {
+            peer_borrowed
+        };
+        if owned <= effective_keep {
+            return Some(mapped_before);
+        }
+        let to_release = owned - effective_keep;
         let free_owned = self.parked_owned(subregion);
         if to_release <= free_owned {
             return Some(mapped_before);
@@ -1967,6 +2027,25 @@ impl DualPool {
         (release_parked_indices, to_release)
     }
 
+    /// Appends one output event without altering any pool slot or invariant state.
+    fn push_output(&mut self, out: DualPoolOutput)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_ro_slots() == old(self).spec_ro_slots(),
+            final(self).spec_rw_slots() == old(self).spec_rw_slots(),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            final(self).spec_pending() == old(self).spec_pending(),
+            final(self).spec_total_owned(Subregion::Immutable)
+                == old(self).spec_total_owned(Subregion::Immutable),
+            final(self).spec_total_owned(Subregion::Mutable)
+                == old(self).spec_total_owned(Subregion::Mutable),
+            final(self).spec_outputs() == old(self).spec_outputs().push(out),
+    {
+        self.outputs.push_back(out);
+    }
+
     /// Parks `count` borrowed peer-owned tail handles from `subregion` into `free_slots` without
     /// altering peer handle conservation.
     fn detach_park_borrowed_tail(&mut self, subregion: Subregion, count: usize)
@@ -1980,10 +2059,12 @@ impl DualPool {
             final(self).spec_slots_of(subregion).len()
                 == old(self).spec_slots_of(subregion).len() - count,
             final(self).spec_slots_of(subregion)
-                =~= old(self).spec_slots_of(subregion).subrange(
+                == old(self).spec_slots_of(subregion).subrange(
                     0,
                     (old(self).spec_slots_of(subregion).len() as int) - (count as int),
                 ),
+            final(self).spec_slots_of(Self::spec_peer(subregion))
+                == old(self).spec_slots_of(Self::spec_peer(subregion)),
             final(self).spec_total_owned(Self::spec_peer(subregion))
                 == old(self).spec_total_owned(Self::spec_peer(subregion)),
     {
@@ -2004,6 +2085,7 @@ impl DualPool {
                         0,
                         (mapped_before as int) - (pi as int),
                     ),
+                self.spec_slots_of(peer) == old(self).spec_slots_of(peer),
                 self.spec_total_owned(peer) == old(self).spec_total_owned(peer),
             decreases count - pi,
         {
@@ -2048,6 +2130,127 @@ impl DualPool {
         }
     }
 
+    /// Releases up to `to_release` contiguous `subregion`-owned tail handles from `subregion`'s
+    /// mapped slots, stopping immediately before any peer-owned handle.
+    fn detach_release_mapped_tail(
+        &mut self,
+        subregion: Subregion,
+        mut to_release: usize,
+        Ghost(avail_owned): Ghost<usize>,
+    ) -> (release_mapped_count: usize)
+        requires
+            old(self).inv(),
+            old(self).spec_pending() is None,
+            avail_owned <= old(self).spec_slots_of(subregion).len(),
+            (to_release > 0 && avail_owned < old(self).spec_slots_of(subregion).len()) ==>
+                old(self).spec_slots_of(subregion)[
+                    (old(self).spec_slots_of(subregion).len() as int) - (avail_owned as int) - 1
+                ].owner != subregion,
+        ensures
+            final(self).inv(),
+            final(self).spec_pending() is None,
+            release_mapped_count <= to_release,
+            release_mapped_count <= avail_owned,
+            final(self).spec_slots_of(subregion).len()
+                == old(self).spec_slots_of(subregion).len() - release_mapped_count,
+            final(self).spec_slots_of(Self::spec_peer(subregion))
+                == old(self).spec_slots_of(Self::spec_peer(subregion)),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            final(self).spec_total_owned(Self::spec_peer(subregion))
+                == old(self).spec_total_owned(Self::spec_peer(subregion)),
+    {
+        let ghost peer = Self::spec_peer(subregion);
+        let ghost need_mapped = to_release;
+        let ghost mapped_start = old(self).spec_slots_of(subregion).len();
+        let mut release_mapped_count: usize = 0;
+        while to_release > 0
+            invariant
+                self.inv(),
+                self.pending is None,
+                peer == Self::spec_peer(subregion),
+                peer != subregion,
+                to_release == need_mapped - release_mapped_count,
+                release_mapped_count <= need_mapped,
+                release_mapped_count <= avail_owned,
+                avail_owned <= mapped_start,
+                old(self).spec_slots_of(subregion).len() == mapped_start,
+                (need_mapped > 0 && avail_owned < mapped_start) ==>
+                    old(self).spec_slots_of(subregion)[
+                        (mapped_start as int) - (avail_owned as int) - 1
+                    ].owner != subregion,
+                self.spec_slots_of(subregion).len() == mapped_start - release_mapped_count,
+                self.spec_slots_of(subregion) =~= old(self).spec_slots_of(subregion).subrange(
+                    0,
+                    (mapped_start as int) - (release_mapped_count as int),
+                ),
+                self.spec_slots_of(peer) == old(self).spec_slots_of(peer),
+                self.spec_free_slots() == old(self).spec_free_slots(),
+                self.spec_total_owned(peer) == old(self).spec_total_owned(peer),
+            decreases to_release,
+        {
+            let tail_is_owned = match subregion {
+                Subregion::Immutable => {
+                    let n = self.ro_slots.len();
+                    n > 0 && subregion_eq(self.ro_slots[n - 1].owner, subregion)
+                }
+                Subregion::Mutable => {
+                    let n = self.rw_slots.len();
+                    n > 0 && subregion_eq(self.rw_slots[n - 1].owner, subregion)
+                }
+            };
+            if !tail_is_owned {
+                break;
+            }
+            proof {
+                let last_idx = (mapped_start as int) - (release_mapped_count as int) - 1;
+                assert(self.spec_slots_of(subregion)[last_idx].owner == subregion);
+                assert(old(self).spec_slots_of(subregion)[last_idx].owner == subregion);
+                assert(release_mapped_count < avail_owned);
+            }
+            match subregion {
+                Subregion::Immutable => {
+                    let ghost pre_ro = self.ro_slots@;
+                    let popped = self.ro_slots.pop();
+                    if let Some(_h) = popped {
+                        proof {
+                            assert(pre_ro =~= self.ro_slots@.push(_h));
+                            assert(self.ro_slots@ =~= pre_ro.subrange(0, pre_ro.len() - 1));
+                            assert(
+                                self.ro_slots@ =~= old(self).spec_slots_of(subregion).subrange(
+                                    0,
+                                    (mapped_start as int) - (release_mapped_count as int) - 1,
+                                )
+                            );
+                            assert(_h == pre_ro[pre_ro.len() - 1]);
+                            lemma_count_owned_push(self.ro_slots@, _h, peer);
+                        }
+                    }
+                }
+                Subregion::Mutable => {
+                    let ghost pre_rw = self.rw_slots@;
+                    let popped = self.rw_slots.pop();
+                    if let Some(_h) = popped {
+                        proof {
+                            assert(pre_rw =~= self.rw_slots@.push(_h));
+                            assert(self.rw_slots@ =~= pre_rw.subrange(0, pre_rw.len() - 1));
+                            assert(
+                                self.rw_slots@ =~= old(self).spec_slots_of(subregion).subrange(
+                                    0,
+                                    (mapped_start as int) - (release_mapped_count as int) - 1,
+                                )
+                            );
+                            assert(_h == pre_rw[pre_rw.len() - 1]);
+                            lemma_count_owned_push(self.rw_slots@, _h, peer);
+                        }
+                    }
+                }
+            }
+            release_mapped_count = release_mapped_count + 1;
+            to_release = to_release - 1;
+        }
+        release_mapped_count
+    }
+
     fn detach(
         &mut self,
         subregion: Subregion,
@@ -2063,10 +2266,12 @@ impl DualPool {
             // Owner-exact conservation: detaching `subregion` NEVER drops a single peer-owned handle.
             final(self).spec_total_owned(Self::spec_peer(subregion))
                 == old(self).spec_total_owned(Self::spec_peer(subregion)),
-            // NoBorrowedPeerDetach: detaching while peer maps `subregion`-owned handles is refused.
+            // NoBorrowedPeerDetach (segmented `Immutable`): detaching `Immutable` while `Mutable`
+            // still maps `Immutable`-owned handles is refused with `BorrowedByPeer`.
             (old(self).spec_pending() is None
                 && lease_drained
-                && (!matches!(subregion, Subregion::Immutable) || publish_drained)
+                && matches!(subregion, Subregion::Immutable)
+                && publish_drained
                 && old(self).spec_total_owned(subregion) > keep_owned as nat
                 && old(self).spec_peer_borrowed(subregion) > 0) ==> {
                 &&& final(self).spec_ro_slots() == old(self).spec_ro_slots()
@@ -2077,11 +2282,17 @@ impl DualPool {
                         rule: DualPoolRule::BorrowedByPeer,
                     })
             },
+            // MutablePeerPreserved (unsegmented `Mutable`): detaching `Mutable` NEVER mutates
+            // `ro_slots` and keeps at least `peer_borrowed(Mutable)` owned handles intact.
+            matches!(subregion, Subregion::Mutable) ==> {
+                &&& final(self).spec_ro_slots() == old(self).spec_ro_slots()
+                &&& final(self).spec_total_owned(Subregion::Mutable)
+                    >= old(self).spec_peer_borrowed(Subregion::Mutable)
+            },
             // NoUnboundedDetach: mapped slots NEVER shrink below `bounded_mapped`.
             final(self).spec_slots_of(subregion).len() == old(self).spec_slots_of(subregion).len()
                 || final(self).spec_slots_of(subregion).len() >= bounded_mapped,
     {
-        let ghost peer = Self::spec_peer(subregion);
         if self.pending.is_some() {
             return self.refuse(DualPoolRule::ActiveRetire);
         }
@@ -2090,7 +2301,7 @@ impl DualPool {
         }
         let owned = self.owned_count(subregion);
         if owned <= keep_owned {
-            self.outputs.push_back(DualPoolOutput::Detached {
+            self.push_output(DualPoolOutput::Detached {
                 subregion,
                 park_tail_start: 0,
                 park_tail_count: 0,
@@ -2101,12 +2312,28 @@ impl DualPool {
             return;
         }
         let peer_borrowed = self.borrowed_by_peer(subregion);
-        if peer_borrowed > 0 {
+        if subregion_eq(subregion, Subregion::Immutable) && peer_borrowed > 0 {
             return self.refuse(DualPoolRule::BorrowedByPeer);
+        }
+        let effective_keep = if keep_owned >= peer_borrowed {
+            keep_owned
+        } else {
+            peer_borrowed
+        };
+        if owned <= effective_keep {
+            self.push_output(DualPoolOutput::Detached {
+                subregion,
+                park_tail_start: 0,
+                park_tail_count: 0,
+                release_parked_indices: Vec::new(),
+                release_mapped_start: 0,
+                release_mapped_count: 0,
+            });
+            return;
         }
 
         let mapped_before = self.mapped_held(subregion);
-        let to_release_orig = owned - keep_owned;
+        let to_release_orig = owned - effective_keep;
         let free_owned = self.parked_owned(subregion);
         let need_mapped = if to_release_orig <= free_owned {
             0usize
@@ -2135,7 +2362,7 @@ impl DualPool {
 
         // Step 1: release `subregion`-owned handles already parked in `free_slots` in descending
         // Storage Server ordinal order.
-        let (release_parked_indices, mut to_release) =
+        let (release_parked_indices, to_release) =
             if subregion_eq(subregion, Subregion::Immutable) {
                 self.detach_parked_immutable(to_release_orig, Ghost(free_owned))
             } else {
@@ -2153,84 +2380,13 @@ impl DualPool {
 
         // Step 3: release contiguous `subregion`-owned tail handles from `subregion`'s mapped
         // slots, stopping immediately before any peer-owned handle.
-        let mut release_mapped_count: usize = 0;
-        while to_release > 0
-            invariant
-                self.inv(),
-                self.pending is None,
-                peer == Self::spec_peer(subregion),
-                peer != subregion,
-                to_release == need_mapped - release_mapped_count,
-                release_mapped_count <= planned_release_mapped,
-                planned_release_mapped == if need_mapped <= avail_owned { need_mapped } else { avail_owned },
-                park_tail_count <= mapped_before,
-                old(self).spec_slots_of(subregion).len() == mapped_before,
-                avail_owned <= mapped_before - park_tail_count,
-                (need_mapped > 0 && avail_owned < mapped_before - park_tail_count) ==>
-                    old(self).spec_slots_of(subregion)[(mapped_before as int) - (park_tail_count as int) - (avail_owned as int) - 1].owner != subregion,
-                self.spec_slots_of(subregion).len() == mapped_before - park_tail_count - release_mapped_count,
-                self.spec_slots_of(subregion) =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (park_tail_count as int) - (release_mapped_count as int)),
-                self.spec_total_owned(peer) == old(self).spec_total_owned(peer),
-            decreases to_release,
-        {
-            let tail_is_owned = match subregion {
-                Subregion::Immutable => {
-                    let n = self.ro_slots.len();
-                    n > 0 && subregion_eq(self.ro_slots[n - 1].owner, subregion)
-                }
-                Subregion::Mutable => {
-                    let n = self.rw_slots.len();
-                    n > 0 && subregion_eq(self.rw_slots[n - 1].owner, subregion)
-                }
-            };
-            if !tail_is_owned {
-                break;
-            }
-            proof {
-                let last_idx = (mapped_before as int) - (park_tail_count as int) - (release_mapped_count as int) - 1;
-                assert(self.spec_slots_of(subregion)[last_idx].owner == subregion);
-                assert(old(self).spec_slots_of(subregion)[last_idx].owner == subregion);
-                assert(release_mapped_count < avail_owned);
-                assert(release_mapped_count < planned_release_mapped);
-            }
-            match subregion {
-                Subregion::Immutable => {
-                    let ghost pre_ro = self.ro_slots@;
-                    let popped = self.ro_slots.pop();
-                    if let Some(_h) = popped {
-                        proof {
-                            assert(pre_ro =~= self.ro_slots@.push(_h));
-                            assert(self.ro_slots@ =~= pre_ro.subrange(0, pre_ro.len() - 1));
-                            assert(pre_ro =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (park_tail_count as int) - (release_mapped_count as int)));
-                            assert(self.ro_slots@ =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (park_tail_count as int) - (release_mapped_count as int) - 1));
-                            assert(_h == pre_ro[pre_ro.len() - 1]);
-                            lemma_count_owned_push(self.ro_slots@, _h, peer);
-                        }
-                    }
-                }
-                Subregion::Mutable => {
-                    let ghost pre_rw = self.rw_slots@;
-                    let popped = self.rw_slots.pop();
-                    if let Some(_h) = popped {
-                        proof {
-                            assert(pre_rw =~= self.rw_slots@.push(_h));
-                            assert(self.rw_slots@ =~= pre_rw.subrange(0, pre_rw.len() - 1));
-                            assert(pre_rw =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (park_tail_count as int) - (release_mapped_count as int)));
-                            assert(self.rw_slots@ =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (park_tail_count as int) - (release_mapped_count as int) - 1));
-                            assert(_h == pre_rw[pre_rw.len() - 1]);
-                            lemma_count_owned_push(self.rw_slots@, _h, peer);
-                        }
-                    }
-                }
-            }
-            release_mapped_count = release_mapped_count + 1;
-            to_release = to_release - 1;
-        }
+        let release_mapped_count =
+            self.detach_release_mapped_tail(subregion, to_release, Ghost(avail_owned));
         let release_mapped_start = match subregion {
             Subregion::Immutable => self.ro_slots.len(),
             Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
         };
-        self.outputs.push_back(DualPoolOutput::Detached {
+        self.push_output(DualPoolOutput::Detached {
             subregion,
             park_tail_start,
             park_tail_count,
@@ -2238,6 +2394,112 @@ impl DualPool {
             release_mapped_start,
             release_mapped_count,
         });
+    }
+
+    /// Atomically transfers ownership of all peer-owned handles mapped inside `target` to
+    /// `owner = target, column = owner_column(target)` without moving any slot or VMM mapping.
+    fn rehome(&mut self, target: Subregion)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_ro_slots().len() == old(self).spec_ro_slots().len(),
+            final(self).spec_rw_slots().len() == old(self).spec_rw_slots().len(),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            final(self).spec_slots_of(Self::spec_peer(target))
+                == old(self).spec_slots_of(Self::spec_peer(target)),
+            forall|k: int|
+                0 <= k < final(self).spec_slots_of(target).len() ==> (
+                    #[trigger] final(self).spec_slots_of(target)[k]
+                ).handle_id == old(self).spec_slots_of(target)[k].handle_id,
+            final(self).spec_total_owned(Subregion::Immutable)
+                + final(self).spec_total_owned(Subregion::Mutable)
+                == old(self).spec_total_owned(Subregion::Immutable)
+                    + old(self).spec_total_owned(Subregion::Mutable),
+            old(self).spec_pending() is None ==> {
+                let peer = Self::spec_peer(target);
+                &&& final(self).spec_peer_borrowed(peer) == 0nat
+                &&& final(self).spec_total_owned(target)
+                    == old(self).spec_total_owned(target) + old(self).spec_peer_borrowed(peer)
+                &&& final(self).spec_total_owned(peer)
+                    == old(self).spec_total_owned(peer) - old(self).spec_peer_borrowed(peer)
+            },
+    {
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        let ghost peer = Self::spec_peer(target);
+        let target_col = owner_column(target);
+        let mut count: usize = 0;
+        let len = match target {
+            Subregion::Immutable => self.ro_slots.len(),
+            Subregion::Mutable => self.rw_slots.len(),
+        };
+        let ghost old_target_slots = self.spec_slots_of(target);
+        let ghost old_peer_in_target = spec_count_owned(old_target_slots, peer);
+        let ghost old_target_in_target = spec_count_owned(old_target_slots, target);
+        let mut i: usize = 0;
+        while i < len
+            invariant
+                self.inv(),
+                self.pending is None,
+                peer == Self::spec_peer(target),
+                peer != target,
+                target_col == spec_owner_column(target),
+                0 <= i <= len,
+                len == old_target_slots.len(),
+                self.spec_slots_of(target).len() == len,
+                self.spec_slots_of(peer) == old(self).spec_slots_of(peer),
+                self.free_slots == old(self).free_slots,
+                forall|k: int|
+                    0 <= k < len ==> (#[trigger] self.spec_slots_of(target)[k]).handle_id
+                        == old_target_slots[k].handle_id,
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.spec_slots_of(target)[k]).owner == target,
+                count as nat <= i as nat,
+                spec_count_owned(self.spec_slots_of(target), peer) + (count as nat)
+                    == old_peer_in_target,
+                spec_count_owned(self.spec_slots_of(target), target)
+                    == old_target_in_target + (count as nat),
+            decreases len - i,
+        {
+            let h = match target {
+                Subregion::Immutable => self.ro_slots[i],
+                Subregion::Mutable => self.rw_slots[i],
+            };
+            if !subregion_eq(h.owner, target) {
+                let rehomed = SlotHandle {
+                    handle_id: h.handle_id,
+                    owner: target,
+                    column: target_col,
+                };
+                let ghost pre_slots = self.spec_slots_of(target);
+                match target {
+                    Subregion::Immutable => {
+                        self.ro_slots.set(i, rehomed);
+                    }
+                    Subregion::Mutable => {
+                        self.rw_slots.set(i, rehomed);
+                    }
+                }
+                proof {
+                    lemma_count_owned_update(pre_slots, i as int, rehomed, peer);
+                    lemma_count_owned_update(pre_slots, i as int, rehomed, target);
+                    assert(h.owner == peer);
+                    assert(rehomed.owner == target);
+                    assert(rehomed.wf());
+                }
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        proof {
+            lemma_count_owned_zero_when_none(self.spec_slots_of(target), peer);
+            assert(spec_count_owned(self.spec_slots_of(target), peer) == 0nat);
+            assert(count as nat == old_peer_in_target);
+        }
+        self.outputs
+            .push_back(DualPoolOutput::Rehomed { target, count });
     }
 
     fn has_foreign_in_subregion(&self, subregion: Subregion) -> (has_foreign: bool)
@@ -2450,7 +2712,8 @@ impl Machine for DualPool {
                 &&& post.spec_total_owned(peer) == pre.spec_total_owned(peer)
                 &&& ((pre.spec_pending() is None
                     && lease_drained
-                    && (!matches!(subregion, Subregion::Immutable) || publish_drained)
+                    && matches!(subregion, Subregion::Immutable)
+                    && publish_drained
                     && pre.spec_total_owned(subregion) > keep_owned as nat
                     && pre.spec_peer_borrowed(subregion) > 0) ==> {
                     &&& post.spec_ro_slots() == pre.spec_ro_slots()
@@ -2461,8 +2724,30 @@ impl Machine for DualPool {
                             rule: DualPoolRule::BorrowedByPeer,
                         })
                 })
+                &&& (matches!(subregion, Subregion::Mutable) ==> {
+                    &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                    &&& post.spec_total_owned(Subregion::Mutable)
+                        >= pre.spec_peer_borrowed(Subregion::Mutable)
+                })
                 &&& (post.spec_slots_of(subregion).len() == pre.spec_slots_of(subregion).len()
                     || post.spec_slots_of(subregion).len() >= bounded_mapped)
+            }
+            DualPoolInput::Rehome { target } => {
+                let peer = Self::spec_peer(target);
+                &&& post.spec_ro_slots().len() == pre.spec_ro_slots().len()
+                &&& post.spec_rw_slots().len() == pre.spec_rw_slots().len()
+                &&& post.spec_free_slots() == pre.spec_free_slots()
+                &&& post.spec_total_owned(Subregion::Immutable)
+                    + post.spec_total_owned(Subregion::Mutable)
+                    == pre.spec_total_owned(Subregion::Immutable)
+                        + pre.spec_total_owned(Subregion::Mutable)
+                &&& (pre.spec_pending() is None ==> {
+                    &&& post.spec_peer_borrowed(peer) == 0nat
+                    &&& post.spec_total_owned(target)
+                        == pre.spec_total_owned(target) + pre.spec_peer_borrowed(peer)
+                    &&& post.spec_total_owned(peer)
+                        == pre.spec_total_owned(peer) - pre.spec_peer_borrowed(peer)
+                })
             }
             _ => true,
         }
@@ -2491,6 +2776,7 @@ impl Machine for DualPool {
                 lease_drained,
                 publish_drained,
             ),
+            DualPoolInput::Rehome { target } => self.rehome(target),
             DualPoolInput::Restore { subregion, handles } => self.restore(subregion, handles),
         }
     }
@@ -3331,7 +3617,8 @@ mod tests {
     }
 
     #[test]
-    fn mutable_detach_refuses_while_immutable_borrows_and_releases_parked_descending() {
+    fn mutable_detach_releases_unborrowed_tail_while_immutable_borrows_and_releases_parked_descending()
+     {
         let mut pool = DualPool::new(12);
         for id in 0..4u64 {
             pool.take(DualPoolInput::SeedMapped {
@@ -3348,7 +3635,8 @@ mod tests {
             let _ = drain(&mut pool);
         }
 
-        // Migrate 3 Mutable handles into ImmutableArena (`RwToRo`).
+        // Migrate 3 Mutable handles into ImmutableArena (`RwToRo`): ro_slots has 7 handles
+        // (4 RO + 3 borrowed RW), rw_slots has 5 handles (100..105).
         pool.take(DualPoolInput::BeginRetire {
             kind: RetireKind::Migrate(MigrateDir::RwToRo),
             count: 3,
@@ -3360,6 +3648,8 @@ mod tests {
         let _ = drain(&mut pool);
 
         assert_eq!(pool.borrowed_by_peer(Subregion::Mutable), 3);
+        assert_eq!(pool.detach_mapped_after(Subregion::Mutable, 6), Some(3));
+        // Still enforces `NoUnboundedDetach` if rw_slots is bounded at 5.
         pool.take(DualPoolInput::Detach {
             subregion: Subregion::Mutable,
             keep_owned: 6,
@@ -3370,9 +3660,60 @@ mod tests {
         assert_eq!(
             drain(&mut pool),
             vec![DualPoolOutput::Refused {
-                rule: DualPoolRule::BorrowedByPeer,
+                rule: DualPoolRule::UnboundedMappedSlot,
             }]
         );
+
+        // Once rw_slots is bounded to 3, unsegmented Mutable detaches 2 unborrowed tail handles
+        // (`103, 104`) even while Immutable borrows 3 Mutable handles, leaving `ro_slots` intact.
+        pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Mutable,
+            keep_owned: 6,
+            bounded_mapped: 3,
+            lease_drained: true,
+            publish_drained: false,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Detached {
+                subregion: Subregion::Mutable,
+                park_tail_start: pool.rw_start_index() + 5,
+                park_tail_count: 0,
+                release_parked_indices: vec![],
+                release_mapped_start: pool.rw_start_index() + 3,
+                release_mapped_count: 2,
+            }]
+        );
+        assert_eq!(pool.rw_held(), 3);
+        assert_eq!(pool.ro_held(), 7);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 6);
+        assert_eq!(pool.owned_count(Subregion::Immutable), 4);
+        assert_eq!(pool.borrowed_by_peer(Subregion::Mutable), 3);
+
+        // Requesting keep_owned=0 clamps at `peer_borrowed=3`, releasing the remaining 3 rw_slots
+        // without touching the 3 borrowed Mutable handles in `ro_slots`.
+        pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Mutable,
+            keep_owned: 0,
+            bounded_mapped: 0,
+            lease_drained: true,
+            publish_drained: false,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Detached {
+                subregion: Subregion::Mutable,
+                park_tail_start: pool.rw_start_index() + 3,
+                park_tail_count: 0,
+                release_parked_indices: vec![],
+                release_mapped_start: pool.rw_start_index(),
+                release_mapped_count: 3,
+            }]
+        );
+        assert_eq!(pool.rw_held(), 0);
+        assert_eq!(pool.ro_held(), 7);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 3);
+        assert_eq!(pool.owned_count(Subregion::Immutable), 4);
 
         // Park the 3 borrowed Mutable handles back from ImmutableArena.
         pool.take(DualPoolInput::BeginRetire {
@@ -3397,8 +3738,8 @@ mod tests {
         // descending index order, leaving lowest ordinal 105 parked and rw_slots untouched.
         pool.take(DualPoolInput::Detach {
             subregion: Subregion::Mutable,
-            keep_owned: 6,
-            bounded_mapped: 5,
+            keep_owned: 1,
+            bounded_mapped: 0,
             lease_drained: true,
             publish_drained: false,
         });
@@ -3406,10 +3747,10 @@ mod tests {
             drain(&mut pool),
             vec![DualPoolOutput::Detached {
                 subregion: Subregion::Mutable,
-                park_tail_start: pool.rw_start_index() + 5,
+                park_tail_start: pool.rw_start_index(),
                 park_tail_count: 0,
                 release_parked_indices: vec![1, 0],
-                release_mapped_start: pool.rw_start_index() + 5,
+                release_mapped_start: pool.rw_start_index(),
                 release_mapped_count: 0,
             }]
         );
@@ -3420,7 +3761,107 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![105]
         );
+        assert_eq!(pool.rw_held(), 0);
+    }
+
+    #[test]
+    fn rehome_transfers_borrowed_handles_and_unblocks_immutable_detach() {
+        let mut pool = DualPool::new(12);
+        for id in 0..8u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: ro_handle(id),
+            });
+            let _ = drain(&mut pool);
+        }
+        for id in 100..102u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: rw_handle(id),
+            });
+            let _ = drain(&mut pool);
+        }
+
+        // Migrate 3 Immutable segments into MutableArena (`RoToRw`).
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 3,
+        });
+        let _ = drain(&mut pool);
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::ObservePublishDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        let _ = drain(&mut pool);
+
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 3);
+        // Rehome while a retire is active must be refused with ActiveRetire.
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Park(Subregion::Immutable),
+            count: 1,
+        });
+        let _ = drain(&mut pool);
+        pool.take(DualPoolInput::Rehome {
+            target: Subregion::Mutable,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::ActiveRetire,
+            }]
+        );
+        pool.take(DualPoolInput::CancelRetire);
+        let _ = drain(&mut pool);
+
+        // Atomic Rehome transfers all 3 borrowed handles to Mutable without moving any slot.
+        let pre_rw_ids: Vec<u64> = pool.rw_slots().iter().map(|h| h.handle_id).collect();
+        pool.take(DualPoolInput::Rehome {
+            target: Subregion::Mutable,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Rehomed {
+                target: Subregion::Mutable,
+                count: 3,
+            }]
+        );
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(pool.owned_count(Subregion::Immutable), 5);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 5);
+        assert_eq!(
+            pool.rw_slots()
+                .iter()
+                .map(|h| h.handle_id)
+                .collect::<Vec<_>>(),
+            pre_rw_ids
+        );
+        assert!(
+            pool.rw_slots()
+                .iter()
+                .all(|h| h.owner == Subregion::Mutable && h.column == 3)
+        );
+
+        // Now Immutable detaches 3 tail segments immediately while rw_slots stays 100% live!
+        pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Immutable,
+            keep_owned: 2,
+            bounded_mapped: 2,
+            lease_drained: true,
+            publish_drained: true,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Detached {
+                subregion: Subregion::Immutable,
+                park_tail_start: 5,
+                park_tail_count: 0,
+                release_parked_indices: vec![],
+                release_mapped_start: 2,
+                release_mapped_count: 3,
+            }]
+        );
+        assert_eq!(pool.ro_held(), 2);
         assert_eq!(pool.rw_held(), 5);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 5);
     }
 
     #[test]

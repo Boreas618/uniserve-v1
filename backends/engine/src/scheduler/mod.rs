@@ -682,6 +682,10 @@ pub struct Scheduler {
     /// physical pool capacity, single-session gating, drain suppression, event-driven pinned-donor
     /// backoff, and cross-frontier hysteresis with zero shadow maps or wall-clock timers.
     expand: DualExpandPolicy,
+    /// Exact most-recent unsatisfied byte demand observed for each writable dual-arena (`kv_rw`),
+    /// reduced as the arena grows so demand-driven `epoch::grow` funds `kv_rw` directly before
+    /// filling `kv_ro`.
+    rw_shortage_bytes: HashMap<u32, u64>,
     /// Each `Resize` the pool has not answered, in the order submitted: the pool answers an
     /// arena's resizes in that order.
     resizing: Vec<PendingResize>,
@@ -1105,6 +1109,7 @@ impl Scheduler {
             mapped_shrink_retry_at: None,
             growth: HashMap::new(),
             expand,
+            rw_shortage_bytes: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
             schedule,
@@ -2335,6 +2340,12 @@ impl Scheduler {
         let Some((rw, _)) = self.dual_pair(target) else {
             return false;
         };
+        if target == rw && missing_bytes > 0 {
+            self.rw_shortage_bytes
+                .entry(rw)
+                .and_modify(|current| *current = (*current).max(missing_bytes))
+                .or_insert(missing_bytes);
+        }
         let target_part = self.part_bytes.get(&target).copied().unwrap_or(0).max(1);
         let missing_units =
             u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
@@ -2771,6 +2782,15 @@ impl Scheduler {
             units,
             given_units,
         });
+        if bytes > given {
+            let gained = bytes - given;
+            if let Some(shortage) = self.rw_shortage_bytes.get_mut(&arena) {
+                *shortage = shortage.saturating_sub(gained);
+                if *shortage == 0 {
+                    self.rw_shortage_bytes.remove(&arena);
+                }
+            }
+        }
         if bytes > given || (was_expanding && !self.expand.is_expanding(arena)) {
             self.wake_short_imports();
         }

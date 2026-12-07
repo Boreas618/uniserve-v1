@@ -50,6 +50,7 @@ SimDetachOwnedTail(s)      == PolicyQuiet /\ DetachOwnedTail(s)
 SimDetachWithPeerTail(s)   == PolicyQuiet /\ DetachWithPeerTail(s)
 SimDetachParkedOwned(s)    == PolicyQuiet /\ DetachParkedOwned(s)
 SimRestoreOne(s)           == PolicyQuiet /\ RestoreOne(s)
+SimRehome(s)               == PolicyQuiet /\ Rehome(s)
 SimSetSessions(n)          == SetSessions(n)
 SimSetDraining(b)          == SetDraining(b)
 SimSetResizing(b)          == SetResizing(b)
@@ -68,7 +69,7 @@ SimNext ==
     \/ SimCancelRetire
     \/ \E s \in Sides :
         SimDetachOwnedTail(s) \/ SimDetachWithPeerTail(s)
-        \/ SimDetachParkedOwned(s) \/ SimRestoreOne(s)
+        \/ SimDetachParkedOwned(s) \/ SimRestoreOne(s) \/ SimRehome(s)
     \/ \E n \in 1..MaxSessions : SimSetSessions(n)
     \/ \E b \in BOOLEAN :
         SimSetDraining(b) \/ SimSetResizing(b)
@@ -204,6 +205,16 @@ def _infer_action(
             return "DonorFreed", side, "-"
     prev_tot = prev_mapped + len(prev["freeSlots"])
     cur_tot = cur_mapped + len(cur["freeSlots"])
+    if cur_tot == prev_tot:
+        if (
+            len(cur["roSlots"]) == len(prev["roSlots"])
+            and len(cur["rwSlots"]) == len(prev["rwSlots"])
+            and cur["freeSlots"] == prev["freeSlots"]
+        ):
+            if cur["roSlots"] != prev["roSlots"]:
+                return "Rehome", "ro", "-"
+            if cur["rwSlots"] != prev["rwSlots"]:
+                return "Rehome", "rw", "-"
     if cur_tot == prev_tot + 1:
         if len(cur["roSlots"]) == len(prev["roSlots"]) + 1:
             return "RestoreOne", "ro", "-"

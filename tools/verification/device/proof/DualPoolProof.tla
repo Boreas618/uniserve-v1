@@ -641,12 +641,12 @@ LEMMA StepDetachOwnedTail ==
           /\ TotalHeld <= Cap
         BY LenProperties DEF IndInv, Safety, TypeOK, DualPoolConservation
     <1>3. detachedWhileBorrowed' = FALSE
-        <2>1. ~PeerBorrowed(s)
+        <2>1. s = "rw" \/ ~PeerBorrowed("ro")
             BY <1>1 DEF DetachOwnedTail
-        <2>2. PeerBorrowed(s) \in BOOLEAN
-            BY DEF PeerBorrowed
+        <2>2. (s = "ro" /\ PeerBorrowed("ro")) = FALSE
+            BY <2>1 DEF PeerBorrowed, Sides
         <2> QED
-            BY <2>1, <2>2 DEF IndInv, Safety, TypeOK, NoBorrowedPeerDetach, DetachOwnedTail
+            BY <2>2 DEF IndInv, Safety, TypeOK, NoBorrowedPeerDetach, DetachOwnedTail
     <1>4. PICK bound \in 0..Cap :
             IF s = "ro" THEN
                 /\ Len(roSlots) >= 1
@@ -707,12 +707,12 @@ LEMMA StepDetachWithPeerTail ==
           /\ TotalHeld <= Cap
         BY LenProperties DEF IndInv, Safety, TypeOK, DualPoolConservation
     <1>3. detachedWhileBorrowed' = FALSE
-        <2>1. ~PeerBorrowed(s)
+        <2>1. s = "rw" \/ ~PeerBorrowed("ro")
             BY <1>1 DEF DetachWithPeerTail
-        <2>2. PeerBorrowed(s) \in BOOLEAN
-            BY DEF PeerBorrowed
+        <2>2. (s = "ro" /\ PeerBorrowed("ro")) = FALSE
+            BY <2>1 DEF PeerBorrowed, Sides
         <2> QED
-            BY <2>1, <2>2 DEF IndInv, Safety, TypeOK, NoBorrowedPeerDetach, DetachWithPeerTail
+            BY <2>2 DEF IndInv, Safety, TypeOK, NoBorrowedPeerDetach, DetachWithPeerTail
     <1>4. PICK bound \in 0..Cap :
             IF s = "ro" THEN
                 /\ Len(roSlots) >= 2
@@ -783,12 +783,12 @@ LEMMA StepDetachParkedOwned ==
           /\ TotalHeld <= Cap
         BY LenProperties DEF IndInv, Safety, TypeOK, DualPoolConservation
     <1>3. detachedWhileBorrowed' = FALSE
-        <2>1. ~PeerBorrowed(s)
+        <2>1. s = "rw" \/ ~PeerBorrowed("ro")
             BY <1>1 DEF DetachParkedOwned
-        <2>2. PeerBorrowed(s) \in BOOLEAN
-            BY DEF PeerBorrowed
+        <2>2. (s = "ro" /\ PeerBorrowed("ro")) = FALSE
+            BY <2>1 DEF PeerBorrowed, Sides
         <2> QED
-            BY <2>1, <2>2 DEF IndInv, Safety, TypeOK, NoBorrowedPeerDetach, DetachParkedOwned
+            BY <2>2 DEF IndInv, Safety, TypeOK, NoBorrowedPeerDetach, DetachParkedOwned
     <1>4. /\ SubSeq(freeSlots, 1, Len(freeSlots) - 1) \in Seq(Sides)
           /\ Len(SubSeq(freeSlots, 1, Len(freeSlots) - 1)) = Len(freeSlots) - 1
         BY <1>2, SubSeqLen DEF IndInv, Safety, TypeOK, DetachParkedOwned
@@ -818,6 +818,37 @@ LEMMA StepRestoreOne ==
                           ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
                           NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
                           PendingValid, TotalHeld, RestoreOne, policyVars, witnessVars, Sizes
+
+LEMMA StepRehome ==
+    ASSUME IndInv, NEW t \in Sides, Rehome(t)
+    PROVE  IndInv'
+    <1>1. Len(roSlots) \in Nat /\ Len(rwSlots) \in Nat /\ Len(freeSlots) \in Nat
+          /\ TotalHeld <= Cap
+        BY LenProperties DEF IndInv, Safety, TypeOK, DualPoolConservation
+    <1>2. CASE t = "ro"
+        <2>1. /\ RepeatSide("ro", Len(roSlots)) \in Seq(Sides)
+              /\ Len(RepeatSide("ro", Len(roSlots))) = Len(roSlots)
+            BY <1>1, RepeatSideProps DEF Sides
+        <2> QED
+            BY <1>1, <1>2, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
+                              GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
+                              NoBorrowedPeerDetach, NoUnboundedDetach,
+                              ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
+                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              PendingValid, TotalHeld, Rehome, policyVars, witnessVars, Sizes
+    <1>3. CASE t = "rw"
+        <2>1. /\ RepeatSide("rw", Len(rwSlots)) \in Seq(Sides)
+              /\ Len(RepeatSide("rw", Len(rwSlots))) = Len(rwSlots)
+            BY <1>1, RepeatSideProps DEF Sides
+        <2> QED
+            BY <1>1, <1>3, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
+                              GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
+                              NoBorrowedPeerDetach, NoUnboundedDetach,
+                              ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
+                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              PendingValid, TotalHeld, Rehome, policyVars, witnessVars, Sizes
+    <1> QED
+        BY <1>2, <1>3 DEF Sides
 
 LEMMA StepPolicyEnv ==
     ASSUME IndInv,
@@ -932,9 +963,9 @@ LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
         <2>5. CASE CancelRetire
             BY <2>5, StepCancelRetire
         <2>6. CASE \E s \in Sides : DetachOwnedTail(s) \/ DetachWithPeerTail(s)
-                                    \/ DetachParkedOwned(s) \/ RestoreOne(s)
+                                    \/ DetachParkedOwned(s) \/ RestoreOne(s) \/ Rehome(s)
             BY <2>6, StepDetachOwnedTail, StepDetachWithPeerTail,
-               StepDetachParkedOwned, StepRestoreOne
+               StepDetachParkedOwned, StepRestoreOne, StepRehome
         <2>7. CASE \/ \E n \in 1..MaxSessions : SetSessions(n)
                    \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b) \/ SetRoReclaimable(b)
                    \/ \E s \in Sides : DonorFreed(s)

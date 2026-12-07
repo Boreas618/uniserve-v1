@@ -1467,8 +1467,11 @@ impl MainProcess {
             return;
         };
         let binding = Arc::clone(&engine.binding);
+        let switch_host = Arc::clone(&self.switch_host);
         self.dispatch(SilentJob::serial(move || {
-            if let Err(error) = epoch::expand_arena(&inbox, &head, &binding, target, donor, units) {
+            if let Err(error) =
+                epoch::expand_arena(&inbox, &head, &binding, &switch_host, target, donor, units)
+            {
                 tracing::warn!(
                     scheduler,
                     target,
@@ -1687,8 +1690,10 @@ impl MainProcess {
         else {
             return;
         };
+        let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.binding);
         self.dispatch(ReleaseShrunkJob {
+            schedulers,
             head,
             binding,
             region,
@@ -1703,6 +1708,10 @@ impl MainProcess {
         if !lifecycle::grow(self.lifecycle, &mut self.grow) {
             return;
         }
+        if self.grow_in_flight {
+            self.grow_retrigger = true;
+            return;
+        }
         let (schedulers, head, binding) = match self.segment_parts() {
             Ok(parts) => parts,
             Err(error) => {
@@ -1710,69 +1719,25 @@ impl MainProcess {
                 return;
             }
         };
+        self.grow_in_flight = true;
+        self.grow_retrigger = false;
         let relist = Arc::clone(&self.relist_predecessor);
         let switch_host = Arc::clone(&self.switch_host);
         let transfers = self
             .engine
             .as_ref()
             .map(|engine| Arc::clone(&engine.transfers));
-        self.dispatch(SilentJob::serial(move || {
-            // Once the predecessor's storage is retired it publishes nothing more into the regions
-            // the target shared with it, so each scheduler learns the pool's catalogue again (the
-            // blocks committed during the drain, less those evicted).
-            let predecessor = *lock(&relist);
-            if let Some(predecessor) = predecessor {
-                match binding.holds_storage_of(predecessor) {
-                    Ok(false) => {
-                        *lock(&relist) = None;
-                        for scheduler in &schedulers {
-                            let _ = scheduler.send(crate::scheduler::Message::Relist);
-                        }
-                        // Predecessor storage has retired and this epoch now owns the GPUs
-                        // exclusively; release any deferred background cold bucket captures.
-                        binding.warm_up_cold();
-                    }
-                    Ok(true) => {}
-                    Err(error) => tracing::warn!(
-                        predecessor,
-                        error = %format!("{error:#}"),
-                        "checking whether the predecessor's storage retired failed; will retry on \
-                         the next grow"
-                    ),
-                }
-            }
-            // The transfer session the target held for the switch's imports ends with its
-            // predecessor's storage, which no import of a lend reads any more.
-            if let Some(transfers) = transfers {
-                let held = *lock(&transfers);
-                if let Some(held) = held {
-                    match epoch::end_transfers(&head, &binding, held) {
-                        Ok(true) => *lock(&transfers) = None,
-                        Ok(false) => {}
-                        Err(error) => tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "the target keeps its transfer session, and the next grow closes it"
-                        ),
-                    }
-                }
-            }
-            if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
-                tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
-            }
-            if lock(&switch_host).ready_to_detach()
-                && let Err(error) = operations::reclaim::detach_switch_host(
-                    &schedulers,
-                    &head,
-                    &binding,
-                    &switch_host,
-                )
-            {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "detaching temporary switch host regions after grow failed"
-                );
-            }
-        }));
+        self.dispatch(GrowRoundJob {
+            schedulers,
+            head,
+            binding,
+            relist,
+            switch_host,
+            transfers,
+            round: 1,
+            first_round: true,
+            blocked_grants: std::collections::BTreeSet::new(),
+        });
     }
 
     /// Applies the grow kept while the engine could not grow, once it serves.
@@ -2451,9 +2416,156 @@ impl Job for DrainFinishJob {
     }
 }
 
+/// Incremental self-requeueing cache grow job on `Lane::Serial`: runs ONE grow round (at most
+/// `round` segments per region, prioritizing live `kv_rw` demand before `kv_ro`) and yields back
+/// to the serial operations queue between rounds so `ExpandArena`, `Reclaim`, `ReleaseShrunk`,
+/// and `Drain` jobs never stall behind a multi-second grow loop.
+struct GrowRoundJob {
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
+    binding: Arc<binding::WeightBinding>,
+    relist: Arc<std::sync::Mutex<Option<u64>>>,
+    switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
+    transfers: Option<Arc<std::sync::Mutex<Option<epoch::Transfers>>>>,
+    round: u32,
+    first_round: bool,
+    blocked_grants: std::collections::BTreeSet<usize>,
+}
+
+enum GrowRoundOutcome {
+    Continue(Box<GrowRoundJob>),
+    Done,
+}
+
+impl Job for GrowRoundJob {
+    type Output = GrowRoundOutcome;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(mut self) -> Self::Output {
+        if self.first_round {
+            let predecessor = *lock(&self.relist);
+            if let Some(predecessor) = predecessor {
+                match self.binding.holds_storage_of(predecessor) {
+                    Ok(false) => {
+                        *lock(&self.relist) = None;
+                        for scheduler in &self.schedulers {
+                            let _ = scheduler.send(crate::scheduler::Message::Relist);
+                        }
+                        // Predecessor storage has retired and this epoch now owns the GPUs
+                        // exclusively; release any deferred background cold bucket captures.
+                        self.binding.warm_up_cold();
+                    }
+                    Ok(true) => {}
+                    Err(error) => tracing::warn!(
+                        predecessor,
+                        error = %format!("{error:#}"),
+                        "checking whether the predecessor's storage retired failed; will retry on \
+                         the next grow"
+                    ),
+                }
+            }
+            if let Some(ref transfers) = self.transfers {
+                let held = *lock(transfers);
+                if let Some(held) = held {
+                    match epoch::end_transfers(&self.head, &self.binding, held) {
+                        Ok(true) => *lock(transfers) = None,
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "the target keeps its transfer session, and the next grow closes it"
+                        ),
+                    }
+                }
+            }
+            if let Err(error) =
+                epoch::state_growth(&self.schedulers, &self.head, &self.binding, true)
+            {
+                tracing::warn!(error = %format!("{error:#}"), "stating cache growth failed");
+                return GrowRoundOutcome::Done;
+            }
+            self.first_round = false;
+        }
+
+        if lock(&self.switch_host).has_active_reclaim() {
+            let _ = epoch::state_growth(&self.schedulers, &self.head, &self.binding, false);
+            return GrowRoundOutcome::Done;
+        }
+
+        match epoch::grow_round(
+            &self.schedulers,
+            &self.head,
+            &self.binding,
+            self.round,
+            &mut self.blocked_grants,
+        ) {
+            Ok((0, _)) => {
+                if let Err(error) =
+                    epoch::state_growth(&self.schedulers, &self.head, &self.binding, false)
+                {
+                    tracing::warn!(error = %format!("{error:#}"), "clearing cache growth failed");
+                }
+                if lock(&self.switch_host).ready_to_detach()
+                    && let Err(error) = operations::reclaim::detach_switch_host(
+                        &self.schedulers,
+                        &self.head,
+                        &self.binding,
+                        &self.switch_host,
+                    )
+                {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "detaching temporary switch host regions after grow failed"
+                    );
+                }
+                GrowRoundOutcome::Done
+            }
+            Ok((_, _)) => {
+                self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
+                GrowRoundOutcome::Continue(Box::new(self))
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
+                let _ = epoch::state_growth(&self.schedulers, &self.head, &self.binding, false);
+                GrowRoundOutcome::Done
+            }
+        }
+    }
+
+    fn finish(outcome: Self::Output, proc: &mut MainProcess) {
+        match outcome {
+            GrowRoundOutcome::Continue(next) => {
+                if proc.lifecycle == Lifecycle::Serving
+                    && !lock(&proc.switch_host).has_active_reclaim()
+                {
+                    proc.dispatch(*next);
+                    return;
+                }
+                let schedulers = next.schedulers;
+                let head = next.head;
+                let binding = next.binding;
+                proc.dispatch(SilentJob::serial(move || {
+                    let _ = epoch::state_growth(&schedulers, &head, &binding, false);
+                }));
+                proc.grow_in_flight = false;
+                proc.grow_retrigger = false;
+            }
+            GrowRoundOutcome::Done => {
+                proc.grow_in_flight = false;
+                if std::mem::take(&mut proc.grow_retrigger) {
+                    proc.grow();
+                }
+            }
+        }
+    }
+}
+
 /// Releases shrunk KV region segments on the serialized operations thread and reports freed
 /// device memory per host.
 struct ReleaseShrunkJob {
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
     head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
     binding: Arc<binding::WeightBinding>,
     region: u8,
@@ -2468,7 +2580,13 @@ impl Job for ReleaseShrunkJob {
     }
 
     fn run(self) -> Self::Output {
-        let released = epoch::release(&self.head, &self.binding, self.region, self.units);
+        let released = epoch::release(
+            &self.schedulers,
+            &self.head,
+            &self.binding,
+            self.region,
+            self.units,
+        );
         (self.region, self.units, released)
     }
 
