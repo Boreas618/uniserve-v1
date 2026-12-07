@@ -697,17 +697,20 @@ def test_a_kernel_generation_on_trial_rolls_back_under_load(
 def test_a_generation_of_the_same_launches_compares_exactly(
     deployments: Deployments, repository: Path, degree: int
 ) -> None:
-    """A generation whose probe steps launch the serving kernels alone, a
+    """A generation whose replay steps launch the serving kernels alone, a
     registration no step of the deployment reaches beside them, compares with
-    a relative logit difference of exactly zero and commits: on one GPU the
-    reduced add no forward launches, over a tensor-parallel group the
+    exact zero divergence against pinned Gen 0 GoldenRef and commits: on one
+    GPU the reduced add no forward launches, over a tensor-parallel group the
     unreduced add no forward launches.
     """  # noqa: D205
     mains = (chunked(1024), REDUCED) if degree == 1 else (MODEL, chunked(1024))
     _, verified = committed(deployments, repository, mains, degree)
 
-    assert verified[0]["verdict"] == "Strict", verified
+    assert verified[0]["verdict"] == "Admitted", verified
+    assert float(verified[0]["d_max"]) == 0.0, verified
     assert float(verified[0]["difference"]) == 0.0, verified
+    assert int(verified[0]["poison_tampered_bytes"]) == 0, verified
+    assert int(verified[0]["non_finite_rows"]) == 0, verified
 
 
 @pytest.mark.parametrize(
@@ -720,9 +723,8 @@ def test_lossless_reorderings_commit_one_after_another(
     """Residual adds whose accumulation order changes and nothing else (the
     chunked add at 1024 and then 256 elements, reduced over a
     tensor-parallel group, and back to the built-in kernel) each commit while
-    requests run, each verified against the baseline its predecessor's commit
-    left: a package that launches what the generation before it launched,
-    prepared right after that generation's commit, compares exactly.
+    requests run, each verified against pinned Gen 0 GoldenRef: returning to
+    the built-in model compares with exact zero divergence.
     """  # noqa: D205
     add = chunked if degree == 1 else reduced
     _, verified = committed(
@@ -732,8 +734,13 @@ def test_lossless_reorderings_commit_one_after_another(
         degree,
     )
 
-    assert verified[2]["verdict"] == "Strict", verified
-    assert float(verified[2]["difference"]) == 0.0, verified
+    assert len(verified) == 4, verified
+    for entry in verified:
+        assert entry["verdict"] == "Admitted", entry
+        assert int(entry["poison_tampered_bytes"]) == 0, entry
+        assert int(entry["non_finite_rows"]) == 0, entry
+    assert float(verified[3]["d_max"]) == 0.0, verified[3]
+    assert float(verified[3]["difference"]) == 0.0, verified[3]
 
 
 @pytest.mark.parametrize(
@@ -770,20 +777,19 @@ def test_a_module_that_changes_the_attention_compares_it_with_the_serving_one(
     deployments: Deployments, repository: Path
 ) -> None:
     """A module whose attention computes with the Triton programs (with the
-    chunked add) is compared call by call with the serving model, the
-    attention's reference reading the step's appended context in the serving
-    model's instance: the comparison runs over the add's and the attention's
-    calls, within the operator bound, and the update commits.
+    chunked add) is verified by the colocated sanitizer against pinned Gen 0
+    GoldenRef on real ReplayBuffer traffic within the self-calibrated B/2
+    NumericGate bound and commits with zero bystander poison tampering.
     """  # noqa: D205
     _, verified = committed(deployments, repository, (MODEL, TRITON_ATTENTION))
 
-    # The comparison ran over the 64 layers' two adds and their attention,
-    # and no call's reference was refused.
+    # Whole-model NumericGate admits the Triton attention + chunked-add
+    # generation directly without running post-rejection operator diagnostics.
     rest = verified[0]["rest"]
-    assert verified[0]["verdict"] == "Distribution", verified
+    assert verified[0]["verdict"] == "Admitted", verified
+    assert int(verified[0]["poison_tampered_bytes"]) == 0, verified
+    assert int(verified[0]["non_finite_rows"]) == 0, verified
     assert "operator_refused" not in rest, rest
-    calls = re.search(r"\boperator_calls=(\d+)", rest)
-    assert calls and int(calls.group(1)) >= 64 * 3, rest
 
 
 #: The drafts a verification of the speculating deployment carries at most.
