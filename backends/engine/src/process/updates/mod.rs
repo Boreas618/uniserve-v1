@@ -867,6 +867,7 @@ impl MainProcess {
         let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
         let (next_drafts, next_drafter) = (stated.num_draft_tokens, stated.drafter.clone());
         let serving_options = self.options.clone();
+        let serving_numerics = engine.numerics;
         let engine_config = self.launch.engine_config.clone();
         let engine_bounds = engine.bounds();
 
@@ -914,6 +915,7 @@ impl MainProcess {
             next_drafts,
             next_drafter,
             serving_options,
+            serving_numerics,
             engine_config,
             engine_bounds,
             workers,
@@ -1911,6 +1913,7 @@ struct PrepareJob {
     next_drafts: u32,
     next_drafter: Option<String>,
     serving_options: proto::config::GraphOptions,
+    serving_numerics: Numerics,
     engine_config: proto::config::EngineConfig,
     engine_bounds: shapes::Bounds,
     workers: Vec<Arc<crate::worker::Worker>>,
@@ -1941,6 +1944,7 @@ impl Job for PrepareJob {
             next_drafts,
             next_drafter,
             serving_options,
+            serving_numerics,
             engine_config,
             engine_bounds,
             workers,
@@ -2013,6 +2017,7 @@ impl Job for PrepareJob {
             )
         };
         let Verification {
+            admitted,
             uncompared,
             opens: verified_opens,
         } = match resolve() {
@@ -2050,8 +2055,38 @@ impl Job for PrepareJob {
                 next_drafter.as_deref().map(std::path::Path::new),
                 &engine_config.load.format,
             )?;
-            let numerics =
+            let drafter_unchanged = if (
+                serving_options.num_draft_tokens,
+                serving_options.drafter.as_deref(),
+            ) == (next_drafts, next_drafter.as_deref())
+            {
+                true
+            } else {
+                let serving_drafter = ranks::drafter_identity(
+                    serving_options.num_draft_tokens,
+                    serving_options.drafter.as_deref().map(std::path::Path::new),
+                    &engine_config.load.format,
+                )?;
+                drafter == serving_drafter
+            };
+            let reshapes = shaped.as_ref().is_some_and(|shaped| shaped.reshapes);
+            let candidate_numerics =
                 crate::modules::numerics((&builtins, package.as_ref()), &slices, drafter.as_ref());
+            let numerics = effective_generation_numerics(
+                serving_numerics,
+                candidate_numerics,
+                admitted,
+                &uncompared,
+                drafter_unchanged,
+                reshapes,
+            );
+            if numerics == serving_numerics && candidate_numerics != serving_numerics {
+                tracing::info!(
+                    generation,
+                    "sanitizer-admitted kernel generation inherits serving numerics; in-flight \
+                     requests and shared prefix cache continue without recomputation"
+                );
+            }
             generation::ready_first(route.as_ref(), &workers, generation)?;
             let opens = verified_opens + (binding.opens() - opened_before);
             let prepared = Prepared {
@@ -2696,6 +2731,7 @@ fn verify(
     };
     let Some(sanitizer) = sandbox else {
         return Ok(Verification {
+            admitted: false,
             uncompared: vec![format!(
                 "generation {generation}: the engine runs no sanitizer to verify it in"
             )],
@@ -2704,6 +2740,7 @@ fn verify(
     };
     if !config.sanitizer.enabled {
         return Ok(Verification {
+            admitted: false,
             uncompared: vec![format!(
                 "generation {generation}: sanitizer disabled (`sanitizer_config.enabled = false`)"
             )],
@@ -2783,9 +2820,34 @@ fn verify(
         return Err(error);
     }
     Ok(Verification {
+        admitted: matches!(outcome.verdict, sanitizer::Verdict::Admitted),
         uncompared: Vec::new(),
         opens: outcome.opens,
     })
+}
+
+/// Resolves the effective [`Numerics`] of a prepared generation.
+///
+/// When a same-epoch kernel update leaves graph options, KV layout, and the independent drafter
+/// weight identity unchanged (`!reshapes && drafter_unchanged`) and the `Sanitizer` actually ran
+/// and explicitly admitted numerical equivalence (`admitted && uncompared.is_empty()`), the
+/// candidate inherits `serving_numerics` so `Numerics::trial(kept, next) == kept` and neither
+/// `Switch` nor `Commit` triggers `Input::Replace` preemptive KV recomputation. Unverified
+/// generations, drafter swaps, and reshaped graph options retain `candidate_numerics` for strict
+/// trial and prefix-cache isolation.
+fn effective_generation_numerics(
+    serving_numerics: Numerics,
+    candidate_numerics: Numerics,
+    admitted: bool,
+    uncompared: &[String],
+    drafter_unchanged: bool,
+    reshapes: bool,
+) -> Numerics {
+    if admitted && uncompared.is_empty() && drafter_unchanged && !reshapes {
+        serving_numerics
+    } else {
+        candidate_numerics
+    }
 }
 
 /// Where an engine's generations are verified ([`verify`]).
@@ -2801,6 +2863,8 @@ enum Verifier {
 /// What [`verify`] found of a generation the shadow sandbox did not refuse.
 #[derive(Default)]
 struct Verification {
+    /// Whether the sanitizer actually ran and explicitly returned [`sanitizer::Verdict::Admitted`].
+    admitted: bool,
     /// What of the generation went unverified, each with the reason; empty when the sandbox
     /// verified it, or it had nothing to verify.
     uncompared: Vec<String>,
@@ -2950,4 +3014,55 @@ fn agreement(outcome: &sanitizer::VerifyOutcome) {
     candidate.candidates = outcome.candidates.clone();
     candidate.reference = Some(Box::new(reference));
     crate::probes::close(candidate);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distinct_numerics(tag: &str) -> Numerics {
+        let build = builder::Build::new(tag, "sm_100a", "NVIDIA GB200");
+        let kernels = BTreeMap::new();
+        Numerics::with_drafter(&build, ("slice", &kernels), None, None)
+    }
+
+    #[test]
+    fn sanitizer_admitted_same_drafter_kernel_update_inherits_serving_numerics() {
+        let serving = distinct_numerics("serving");
+        let candidate = distinct_numerics("candidate");
+        assert_ne!(serving, candidate);
+
+        // Sanitizer explicitly admitted, empty uncompared, same drafter, no reshape: inherits
+        // `serving` so `Numerics::trial(serving, effective) == serving` (zero `Input::Replace`).
+        let effective = effective_generation_numerics(serving, candidate, true, &[], true, false);
+        assert_eq!(effective, serving);
+        assert_eq!(Numerics::trial(serving, effective), serving);
+
+        // Unverified (sanitizer disabled/skipped) keeps strict isolation.
+        let unverified = effective_generation_numerics(serving, candidate, false, &[], true, false);
+        assert_eq!(unverified, candidate);
+        assert_ne!(Numerics::trial(serving, unverified), serving);
+
+        // Any non-empty `uncompared` reason keeps strict isolation.
+        let skipped = effective_generation_numerics(
+            serving,
+            candidate,
+            true,
+            &["generation 2: skipped".to_owned()],
+            true,
+            false,
+        );
+        assert_eq!(skipped, candidate);
+
+        // Independent drafter change keeps strict isolation even if admitted.
+        let new_drafter =
+            effective_generation_numerics(serving, candidate, true, &[], false, false);
+        assert_eq!(new_drafter, candidate);
+        assert_ne!(Numerics::trial(serving, new_drafter), serving);
+
+        // Reshaped graph options / layout keeps strict isolation even if admitted.
+        let reshaped = effective_generation_numerics(serving, candidate, true, &[], true, true);
+        assert_eq!(reshaped, candidate);
+        assert_ne!(Numerics::trial(serving, reshaped), serving);
+    }
 }
