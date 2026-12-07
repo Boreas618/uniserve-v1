@@ -75,7 +75,9 @@ use ::storage::protocol::{
     Throttle,
 };
 use hlse::kv::Transport;
-use platform::{DeviceId, DeviceRange, Event, Pending, Pitched, PitchedBatch, SmCopyBatch, Stream};
+use platform::{
+    CopyBatch, DeviceId, DeviceRange, Event, Pending, Pitched, PitchedBatch, SmCopyBatch, Stream,
+};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -175,11 +177,16 @@ impl End {
         }
     }
 
-    /// A lease of the `bytes` from byte `offset` of the end, as `runner`'s copies reach them:
-    /// page-locked for host storage of this host, device memory otherwise. The lease shares a
-    /// handle of the end, which keeps its allocation mapped (and registered) in the session of
-    /// the GPU it holds for as long as the lease exists.
-    fn lease(&self, runner: Runner, offset: u64, bytes: u64) -> Result<platform::Lease, String> {
+    /// Like [`Self::lease`], caching per-allocation [`DeviceRange`] lookups in `cache` across a
+    /// batched submission so many small pieces touching the same VMM segment acquire the GPU
+    /// session lock once per segment instead of once per piece.
+    fn lease_cached(
+        &self,
+        runner: Runner,
+        offset: u64,
+        bytes: u64,
+        cache: &mut HashMap<u64, DeviceRange>,
+    ) -> Result<platform::Lease, String> {
         if !matches!(runner, Runner::Device(_)) {
             return Err("a copy's runner does not reach one of its ends".into());
         }
@@ -187,16 +194,28 @@ impl End {
             usize::try_from(offset).map_err(|_| "a piece's range runs past the address space")?;
         let bytes =
             usize::try_from(bytes).map_err(|_| "a piece's range exceeds the address space")?;
-        let range = self
-            .device_range()?
+        let base = match self {
+            End::Given {
+                mapped,
+                hold: Some(_),
+            } => {
+                let id = mapped.id();
+                if let Some(&range) = cache.get(&id) {
+                    range
+                } else {
+                    let range = self.device_range()?;
+                    cache.insert(id, range);
+                    range
+                }
+            }
+            _ => self.device_range()?,
+        };
+        let range = base
             .slice(offset, bytes)
             .map_err(|error| format!("a piece's range: {error}"))?;
         let owner = Arc::new(self.clone());
-        // SAFETY: the end holds its allocation (`Mapping`, `Fabric`) and the hold of the GPU
-        // session that maps or registers it: the session's mapping or registration of the
-        // allocation is dropped only when the allocation's last handle drops (`forget_hook`)
-        // or the session closes after its last hold, neither of which happens while the lease
-        // shares this end. The range is a slice of what that mapping or registration states.
+        // SAFETY: `owner` keeps the allocation (`Mapping`, `Fabric`) and the GPU session `Hold`
+        // alive for the full lifetime of the lease; `range` is a verified slice of `base`.
         Ok(unsafe {
             match self.on_host() {
                 true => platform::Lease::page_locked(owner, range),
@@ -416,52 +435,107 @@ struct State {
     stranded: Vec<Box<dyn Send>>,
 }
 
+/// Maximum number of small pieces coalesced into a single batched GPU copy submission and
+/// completion event on a device copy thread (matching `platform::CopyBatch`'s 256-entry hardware
+/// batch size while keeping preemption latency bounded by `Sizing::bytes`).
+const MAX_DEVICE_BATCH_PIECES: usize = 256;
+
 /// What a copy thread does next.
 enum Next {
-    /// Copy this chunk.
-    Chunk(Piece),
-    /// Nothing is queued: complete the oldest chunk in flight.
+    /// Copy this batch of one or more chunks belonging to the same task.
+    Batch(Vec<Piece>),
+    /// Nothing is queued: complete the oldest batch in flight.
     Busy,
     /// Nothing is queued or in flight: the thread ends.
     Idle,
 }
 
 impl State {
-    /// One chunk of at most `chunk` bytes off the front piece of the
-    /// highest priority `copy thread` has.
-    fn take(&mut self, thread: &ThreadKey, chunk: u64) -> Option<Piece> {
+    /// Takes a batch of up to `max_pieces` chunks (totaling at most `chunk` bytes after the first
+    /// piece) belonging to the same task from the highest-priority non-empty queue of `thread`.
+    ///
+    /// Always takes at least one chunk (splitting an oversized piece just as single-chunk dequeue
+    /// does) and stops at task boundaries so per-task pacing caps, cancellation, and progress
+    /// accounting remain exact.
+    fn take_batch(&mut self, thread: &ThreadKey, chunk: u64, max_pieces: usize) -> Vec<Piece> {
+        self.take_batch_from_highest(thread, chunk, max_pieces)
+            .unwrap_or_default()
+    }
+
+    fn take_batch_from_highest(
+        &mut self,
+        thread: &ThreadKey,
+        chunk: u64,
+        max_pieces: usize,
+    ) -> Option<Vec<Piece>> {
+        let max_pieces = max_pieces.max(1);
         let queue = self.queues.get_mut(thread)?;
         let level = queue.levels.iter_mut().find(|level| !level.is_empty())?;
-        let front = level.front_mut()?;
-        let mut taken = front.clone();
-        let whole = if front.rows > 1 {
-            // Rows at a pitch are taken whole, as many as fit the chunk,
-            // and at least one.
-            let rows = (chunk / front.bytes).clamp(1, front.rows);
-            taken.rows = rows;
-            front.rows -= rows;
-            front.source_offset += rows * front.source_pitch;
-            front.destination_offset += rows * front.destination_pitch;
-            front.rows == 0
-        } else {
-            let bytes = front.bytes.min(chunk);
-            taken.bytes = bytes;
-            front.bytes -= bytes;
-            front.source_offset += bytes;
-            front.destination_offset += bytes;
-            front.bytes == 0
-        };
-        if whole {
-            level.pop_front();
-        }
-        if let Some(task) = self.tasks.get_mut(&taken.task) {
-            if whole {
-                task.pieces -= 1;
+
+        let mut taken_batch = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut whole_taken: usize = 0;
+        let mut task_id: Option<u64> = None;
+
+        while taken_batch.len() < max_pieces {
+            let Some(front) = level.front_mut() else {
+                break;
+            };
+            if let Some(expected_task) = task_id
+                && front.task != expected_task
+            {
+                break;
             }
-            task.running += 1;
+            let remaining = if taken_batch.is_empty() {
+                chunk
+            } else {
+                let left = chunk.saturating_sub(total_bytes);
+                if left == 0 || (front.rows > 1 && front.bytes > left) {
+                    break;
+                }
+                left
+            };
+
+            let mut taken = front.clone();
+            let whole = if front.rows > 1 {
+                // Rows at a pitch are taken whole, as many as fit the remaining budget, and at
+                // least one for the first piece in the batch.
+                let rows = (remaining / front.bytes.max(1)).clamp(1, front.rows);
+                taken.rows = rows;
+                front.rows -= rows;
+                front.source_offset += rows * front.source_pitch;
+                front.destination_offset += rows * front.destination_pitch;
+                front.rows == 0
+            } else {
+                let bytes = front.bytes.min(remaining);
+                taken.bytes = bytes;
+                front.bytes -= bytes;
+                front.source_offset += bytes;
+                front.destination_offset += bytes;
+                front.bytes == 0
+            };
+
+            task_id.get_or_insert(taken.task);
+            total_bytes = total_bytes.saturating_add(taken.copied());
+            if whole {
+                level.pop_front();
+                whole_taken += 1;
+            }
+            taken_batch.push(taken);
+
+            if total_bytes >= chunk {
+                break;
+            }
+        }
+
+        if let Some(task_id) = task_id
+            && let Some(task) = self.tasks.get_mut(&task_id)
+        {
+            task.pieces -= whole_taken;
+            task.running += taken_batch.len();
             task.timeline.started(Instant::now());
         }
-        Some(taken)
+        Some(taken_batch)
     }
 
     /// Take every queued piece of `task` out of its queue. The caller drops
@@ -573,11 +647,12 @@ impl State {
         false
     }
 
-    /// A chunk of `task` completed, copying `bytes`, failed, or was lost. Returns
+    /// `count` chunks of `task` completed together, copying `bytes`, failed, or were lost. Returns
     /// whether a report was made, and the pieces a failure or a loss dequeued.
-    fn complete(
+    fn complete_batch(
         &mut self,
         task: u64,
+        count: usize,
         bytes: u64,
         copied: Copied,
         now: Instant,
@@ -599,7 +674,7 @@ impl State {
         let Some(state) = self.tasks.get_mut(&task) else {
             return (false, Vec::new());
         };
-        state.running -= 1;
+        state.running -= count;
         let dequeued = match end {
             None => {
                 state.copied += bytes;
@@ -618,11 +693,11 @@ impl State {
         (self.report(task, now, progress), dequeued)
     }
 
-    /// A chunk of `task` that waited for its budget is not copied: its task
-    /// ended meanwhile. Returns whether a report was made.
-    fn abandon(&mut self, task: u64, now: Instant, progress: Duration) -> bool {
+    /// `count` chunks of `task` that waited for their budget are not copied: their task ended
+    /// meanwhile. Returns whether a report was made.
+    fn abandon_batch(&mut self, task: u64, count: usize, now: Instant, progress: Duration) -> bool {
         if let Some(state) = self.tasks.get_mut(&task) {
-            state.running -= 1;
+            state.running -= count;
         }
         self.report(task, now, progress)
     }
@@ -737,14 +812,15 @@ impl Shared {
         Ok(cost)
     }
 
-    /// What the copy thread `thread` does next: copy a chunk of at most
-    /// `chunk` bytes; complete a chunk in flight when `busy` and nothing is
-    /// queued; or end. A thread that ends leaves under the lock that saw its
-    /// queue empty, so a piece queued after it starts a new thread.
-    fn next(&self, thread: &ThreadKey, chunk: u64, busy: bool) -> Next {
+    /// What the copy thread `thread` does next: copy a batch of up to `max_pieces` chunks totaling
+    /// at most `chunk` bytes; complete a batch in flight when `busy` and nothing is queued; or
+    /// end. A thread that ends leaves under the lock that saw its queue empty, so a piece queued
+    /// after it starts a new thread.
+    fn next_batch(&self, thread: &ThreadKey, chunk: u64, max_pieces: usize, busy: bool) -> Next {
         let mut state = self.lock();
-        if let Some(piece) = state.take(thread, chunk) {
-            return Next::Chunk(piece);
+        let pieces = state.take_batch(thread, chunk, max_pieces);
+        if !pieces.is_empty() {
+            return Next::Batch(pieces);
         }
         if busy {
             return Next::Busy;
@@ -753,17 +829,23 @@ impl Shared {
         Next::Idle
     }
 
-    /// Charge `piece`, a chunk, to `link`'s budget and wait until the budget
-    /// covers it. The wait is cut short by a change of the budget's rate (a
-    /// throttle) and by the end of the piece's task, which abandons the chunk
-    /// and refunds its bytes. Returns whether the chunk is to be copied.
-    fn pace(&self, link: &Link, piece: &Piece, sizing: &Sizing) -> bool {
-        let bytes = piece.copied();
+    /// Charge a batch of `count` chunks (`bytes` total) of `task` to `link`'s budget and wait until
+    /// the budget covers it. The wait is cut short by a change of the budget's rate (a throttle)
+    /// and by the end of `task`, which abandons the batch and refunds its bytes. Returns whether
+    /// the batch is to be copied.
+    fn pace_batch(
+        &self,
+        link: &Link,
+        task: u64,
+        count: usize,
+        bytes: u64,
+        sizing: &Sizing,
+    ) -> bool {
         let capacity = (sizing.depth as u64 * sizing.bytes) as f64;
         let mut state = self.lock();
         let cap = state
             .tasks
-            .get(&piece.task)
+            .get(&task)
             .and_then(|task| task.pre_copy.get(link))
             .copied()
             .unwrap_or(1.0);
@@ -775,11 +857,11 @@ impl Shared {
             .charge(bytes, sizing.bandwidth, capacity, charged, cap);
         loop {
             let now = Instant::now();
-            if state.ended(piece.task) {
+            if state.ended(task) {
                 if let Some(budget) = state.budgets.get_mut(link) {
                     budget.refund(bytes);
                 }
-                let reported = state.abandon(piece.task, now, self.progress());
+                let reported = state.abandon_batch(task, count, now, self.progress());
                 drop(state);
                 if reported {
                     self.wake_main();
@@ -799,12 +881,18 @@ impl Shared {
         }
     }
 
-    /// `piece`, a chunk, completed, failed or was lost; the caller drops it after.
-    fn complete(&self, piece: &Piece, copied: Copied) {
+    /// `pieces`, a batch of chunks belonging to the same task, completed, failed or were lost; the
+    /// caller drops them after.
+    fn complete_batch(&self, pieces: &[Piece], copied: Copied) {
+        let Some(first) = pieces.first() else {
+            return;
+        };
+        let bytes: u64 = pieces.iter().map(Piece::copied).sum();
         let failed = !matches!(copied, Copied::Whole);
-        let (reported, dequeued) = self.lock().complete(
-            piece.task,
-            piece.copied(),
+        let (reported, dequeued) = self.lock().complete_batch(
+            first.task,
+            pieces.len(),
+            bytes,
             copied,
             Instant::now(),
             self.progress(),
@@ -822,8 +910,8 @@ impl Shared {
     /// Fail every chunk queued for `thread` with `message`, until nothing is
     /// queued: the thread cannot copy. It ends when its queue is idle.
     fn refuse(&self, thread: &ThreadKey, message: &str) {
-        while let Next::Chunk(piece) = self.next(thread, u64::MAX, false) {
-            self.complete(&piece, Copied::Failed(message.to_owned()));
+        while let Next::Batch(pieces) = self.next_batch(thread, u64::MAX, 1, false) {
+            self.complete_batch(&pieces, Copied::Failed(message.to_owned()));
         }
     }
 }
@@ -1118,24 +1206,27 @@ impl Drop for CopyThreads {
     }
 }
 
-/// What runs one copy thread's chunks: it submits a chunk's copy, and later
-/// waits until the copy completed, as the host observes it.
+/// What runs one copy thread's chunks: it submits one batch of chunks, and later
+/// waits until the batch completed, as the host observes it.
 trait Copier {
-    /// A submitted chunk's copy, until it is waited for.
+    /// A submitted batch's copy, until it is waited for.
     type Flight;
 
-    /// Whether a submitted copy runs on after [`Copier::submit`] returns
+    /// Whether a submitted copy runs on after [`Copier::submit_batch`] returns
     /// (copy engines, READs), so that the thread keeps several in flight; the
     /// CPU's copies end within it.
     const ASYNCHRONOUS: bool;
 
-    /// Submit `piece`'s copy; an error fails the piece's task, and no copy
-    /// runs.
-    fn submit(&mut self, piece: &Piece) -> Result<Self::Flight, String>;
+    /// Maximum pieces coalesced into one submission and completion event.
+    const MAX_BATCH_PIECES: usize = 1;
 
-    /// Wait until `flight`, the copy of `piece`, completed, whatever became of its task meanwhile:
-    /// returns how it came out.
-    fn complete(&mut self, piece: &Piece, flight: Self::Flight) -> Copied;
+    /// Submit `pieces`'s copies (always non-empty, all belonging to the same task); an error fails
+    /// the task, and no copy runs.
+    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Self::Flight, String>;
+
+    /// Wait until `flight`, the copies of `pieces`, completed, whatever became of their task
+    /// meanwhile: returns how they came out.
+    fn complete_batch(&mut self, pieces: &[Piece], flight: Self::Flight) -> Copied;
 }
 
 /// How a submitted chunk's copy came out, as its copier saw it.
@@ -1158,18 +1249,19 @@ enum Copied {
 #[derive(Default)]
 struct Spent {
     chunks: u64,
+    batches: u64,
     bytes: u64,
-    /// Waiting for the link's budget to cover a chunk ([`Shared::pace`]).
+    /// Waiting for the link's budget to cover a batch ([`Shared::pace_batch`]).
     paced: Duration,
-    /// Submitting chunks to the runner.
+    /// Submitting batches to the runner.
     submitting: Duration,
-    /// Waiting for chunks in flight to complete.
+    /// Waiting for batches in flight to complete.
     completing: Duration,
 }
 
 impl Spent {
-    /// Logs the thread's end: its link and runner, its chunks and bytes, the time from its start
-    /// (`born`) to its first chunk (holding the GPU and making its stream, for a GPU's copy
+    /// Logs the thread's end: its link and runner, its chunks, batches and bytes, the time from its
+    /// start (`born`) to its first batch (holding the GPU and making its stream, for a GPU's copy
     /// engines) and from then to its end, and the parts of the latter it paced, submitted and
     /// waited for completions.
     fn log(&self, thread: &ThreadKey, born: Instant, first: Option<Instant>) {
@@ -1182,6 +1274,7 @@ impl Spent {
             destination = %super::storage_name(&thread.link.destination),
             runner = ?thread.runner,
             chunks = self.chunks,
+            batches = self.batches,
             bytes = self.bytes,
             setup_ms = millis(first.duration_since(born)),
             copying_ms = millis(copying),
@@ -1199,27 +1292,32 @@ impl Spent {
 fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cost, born: Instant) {
     let mut chunk = shared.chunk();
     let mut sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
-    let mut flight: VecDeque<(Piece, C::Flight)> = VecDeque::with_capacity(sizing.depth);
+    let mut flight: VecDeque<(Vec<Piece>, C::Flight)> = VecDeque::with_capacity(sizing.depth);
     let mut spent = Spent::default();
     let mut first: Option<Instant> = None;
-    let complete = |copier: &mut C, spent: &mut Spent, (piece, submitted): (Piece, C::Flight)| {
-        let waiting = Instant::now();
-        let copied = copier.complete(&piece, submitted);
-        spent.completing += waiting.elapsed();
-        shared.complete(&piece, copied);
-    };
+    let complete =
+        |copier: &mut C, spent: &mut Spent, (pieces, submitted): (Vec<Piece>, C::Flight)| {
+            let waiting = Instant::now();
+            let copied = copier.complete_batch(&pieces, submitted);
+            spent.completing += waiting.elapsed();
+            shared.complete_batch(&pieces, copied);
+        };
     loop {
-        // A chunk time the server changed sizes the next chunk; the chunks in flight keep theirs.
+        // A chunk time the server changed sizes the next batch; batches in flight keep theirs.
         let paced = shared.chunk();
         if paced != chunk {
             chunk = paced;
             sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
         }
-        let piece = match shared.next(thread, sizing.bytes, !flight.is_empty()) {
-            Next::Chunk(piece) => piece,
+        let pieces = match shared.next_batch(
+            thread,
+            sizing.bytes,
+            C::MAX_BATCH_PIECES,
+            !flight.is_empty(),
+        ) {
+            Next::Batch(pieces) => pieces,
             Next::Busy => {
-                // Nothing is queued: the oldest chunk in flight completes
-                // first.
+                // Nothing is queued: the oldest batch in flight completes first.
                 if let Some(oldest) = flight.pop_front() {
                     complete(copier, &mut spent, oldest);
                 }
@@ -1230,24 +1328,27 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
                 return;
             }
         };
+        let batch_bytes: u64 = pieces.iter().map(Piece::copied).sum();
+        let task = pieces[0].task;
         let pacing = Instant::now();
         first.get_or_insert(pacing);
-        let paced = shared.pace(&thread.link, &piece, &sizing);
+        let paced = shared.pace_batch(&thread.link, task, pieces.len(), batch_bytes, &sizing);
         spent.paced += pacing.elapsed();
         if !paced {
             continue;
         }
         let submitting = Instant::now();
-        let submitted = copier.submit(&piece);
+        let submitted = copier.submit_batch(&pieces);
         spent.submitting += submitting.elapsed();
         match submitted {
             Ok(submitted) => {
-                spent.chunks += 1;
-                spent.bytes += piece.copied();
-                flight.push_back((piece, submitted));
+                spent.chunks += pieces.len() as u64;
+                spent.batches += 1;
+                spent.bytes += batch_bytes;
+                flight.push_back((pieces, submitted));
             }
             Err(message) => {
-                shared.complete(&piece, Copied::Failed(message));
+                shared.complete_batch(&pieces, Copied::Failed(message));
                 continue;
             }
         }
@@ -1316,63 +1417,228 @@ fn device_thread(
     run(shared, thread, &mut copier, cost, born);
 }
 
-/// Copies on one GPU, on a stream of the copy thread's: uses hardware copy engines for all
-/// contiguous (`rows == 1`) and pitched (`rows > 1`) device transfers so live serving SMs are
-/// never contended by background weight or KV copies.
+/// Tracks byte ranges already staged in an unordered GPU copy batch (`CopyBatch` / `PitchedBatch`)
+/// so overlapping destinations or read/write hazards flush in strict stream order before adding
+/// the conflicting copy.
+///
+/// Uses bounding-box fast paths so disjoint monotonic KV/weight spans check in O(1) while
+/// arbitrary overlapping `Request::Submit` spans remain 100% stream-ordered.
+#[derive(Default)]
+struct BatchOverlapTracker {
+    dsts: Vec<(u64, u64)>,
+    srcs: Vec<(u64, u64)>,
+    dst_min: u64,
+    dst_max: u64,
+    src_min: u64,
+    src_max: u64,
+}
+
+impl BatchOverlapTracker {
+    fn clear(&mut self) {
+        self.dsts.clear();
+        self.srcs.clear();
+    }
+
+    fn intervals_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+        a.0 < b.1 && b.0 < a.1
+    }
+
+    fn conflicts(&self, dst: (u64, u64), src: (u64, u64)) -> bool {
+        if self.dsts.is_empty() {
+            return false;
+        }
+        // O(1) fast path when the new ranges lie completely outside the existing bounding boxes.
+        let dst_hits_dst = Self::intervals_overlap(dst, (self.dst_min, self.dst_max));
+        let src_hits_dst = Self::intervals_overlap(src, (self.dst_min, self.dst_max));
+        let dst_hits_src = Self::intervals_overlap(dst, (self.src_min, self.src_max));
+        if !dst_hits_dst && !src_hits_dst && !dst_hits_src {
+            return false;
+        }
+        if (dst_hits_dst || src_hits_dst)
+            && self
+                .dsts
+                .iter()
+                .any(|&d| Self::intervals_overlap(dst, d) || Self::intervals_overlap(src, d))
+        {
+            return true;
+        }
+        dst_hits_src && self.srcs.iter().any(|&s| Self::intervals_overlap(dst, s))
+    }
+
+    fn record(&mut self, dst: (u64, u64), src: (u64, u64)) {
+        if self.dsts.is_empty() {
+            self.dst_min = dst.0;
+            self.dst_max = dst.1;
+            self.src_min = src.0;
+            self.src_max = src.1;
+        } else {
+            self.dst_min = self.dst_min.min(dst.0);
+            self.dst_max = self.dst_max.max(dst.1);
+            self.src_min = self.src_min.min(src.0);
+            self.src_max = self.src_max.max(src.1);
+        }
+        self.dsts.push(dst);
+        self.srcs.push(src);
+    }
+}
+
+/// Copies on one GPU, on a stream of the copy thread's: batches contiguous (`rows == 1`) and
+/// pitched (`rows > 1`) transfers into `CopyBatch` / `PitchedBatch` calls behind one completion
+/// event per batch so small KV/weight spans saturate HBM/NVLink without per-piece event stalls.
 struct DeviceCopier {
     stream: Stream,
     runner: Runner,
 }
 
 impl Copier for DeviceCopier {
-    /// The leases of the chunk's ends, behind the blocking point recorded after its copy.
+    /// The leases of the batch's ends, behind the blocking point recorded after its copies.
     type Flight = Event<Pending>;
 
     const ASYNCHRONOUS: bool = true;
+    const MAX_BATCH_PIECES: usize = MAX_DEVICE_BATCH_PIECES;
 
-    fn submit(&mut self, piece: &Piece) -> Result<Event<Pending>, String> {
-        // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
-        // pitches past the first.
-        let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
-        let destination = piece.destination.lease(
-            self.runner,
-            piece.destination_offset,
-            span(piece.destination_pitch),
-        )?;
-        let source =
-            piece
-                .source
-                .lease(self.runner, piece.source_offset, span(piece.source_pitch))?;
+    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Event<Pending>, String> {
+        // Resolve every end's lease up front (caching per-segment `DeviceRange` across the batch)
+        // so any mapping error fails cleanly before submitting CUDA work.
+        let mut range_cache: HashMap<u64, DeviceRange> = HashMap::new();
+        let mut resolved: Vec<(platform::Lease, platform::Lease, &Piece)> =
+            Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
+            // pitches past the first.
+            let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
+            let destination = piece.destination.lease_cached(
+                self.runner,
+                piece.destination_offset,
+                span(piece.destination_pitch),
+                &mut range_cache,
+            )?;
+            let source = piece.source.lease_cached(
+                self.runner,
+                piece.source_offset,
+                span(piece.source_pitch),
+                &mut range_cache,
+            )?;
+            resolved.push((destination, source, piece));
+        }
 
-        // Both contiguous (`rows == 1`) and pitched (`rows > 1`) transfers run on hardware copy
-        // engines (`platform::copy` / `PitchedBatch`) rather than SM copy kernels so intra-GPU
-        // weight and KV transfers do not queue behind live serving CUDA graphs on the SMs.
-        let submitted = if piece.rows == 1 {
-            platform::copy(&destination, &source, &self.stream)
-        } else {
-            let mut batch = PitchedBatch::new();
-            batch
-                .push(Pitched {
-                    destination,
-                    destination_pitch: piece.destination_pitch as usize,
-                    destination_layer: 0,
-                    source,
-                    source_pitch: piece.source_pitch as usize,
-                    source_layer: 0,
-                    width: piece.bytes as usize,
-                    height: piece.rows as usize,
-                    depth: 1,
-                })
-                .and_then(|()| batch.submit(&self.stream))
+        // Fast path for a single contiguous chunk (e.g. multi-GiB weight derivation wave): issue
+        // one direct `cuMemcpyAsync` without building batch vectors.
+        if resolved.len() == 1 && resolved[0].2.rows == 1 {
+            let (destination, source, _) = &resolved[0];
+            return match platform::copy(destination, source, &self.stream).and_then(Event::record) {
+                Ok(pending) => Ok(pending),
+                Err(error) => fatal("submitting a copy", &error),
+            };
+        }
+
+        let mut recording = Event::recording(&self.stream);
+        let mut copy_batch = CopyBatch::new();
+        let mut pitched_batch = PitchedBatch::new();
+        let mut overlap = BatchOverlapTracker::default();
+
+        let flush = |stream: &Stream,
+                     recording: &mut Event<platform::Recording>,
+                     copy_batch: &mut CopyBatch,
+                     pitched_batch: &mut PitchedBatch,
+                     overlap: &mut BatchOverlapTracker|
+         -> platform::Result<()> {
+            if !copy_batch.is_empty() {
+                recording.join(copy_batch.submit(stream)?)?;
+                *copy_batch = CopyBatch::new();
+            }
+            if !pitched_batch.is_empty() {
+                recording.join(pitched_batch.submit(stream)?)?;
+                *pitched_batch = PitchedBatch::new();
+            }
+            overlap.clear();
+            Ok(())
         };
-        // The thread blocks on the point when it waits for the copy, holding no core meanwhile.
-        match submitted.and_then(Event::record) {
+
+        let submit_result: platform::Result<()> = (|| {
+            for (destination, source, piece) in resolved {
+                let dst_interval = (
+                    destination.address(),
+                    destination.address().saturating_add(destination.bytes()),
+                );
+                let src_interval = (
+                    source.address(),
+                    source.address().saturating_add(source.bytes()),
+                );
+                if BatchOverlapTracker::intervals_overlap(dst_interval, src_interval) {
+                    // Self-overlapping copy must run in strict stream order outside unordered
+                    // batches.
+                    flush(
+                        &self.stream,
+                        &mut recording,
+                        &mut copy_batch,
+                        &mut pitched_batch,
+                        &mut overlap,
+                    )?;
+                    if piece.rows == 1 {
+                        recording.join(platform::copy(&destination, &source, &self.stream)?)?;
+                    } else {
+                        let mut single = PitchedBatch::new();
+                        single.push(Pitched {
+                            destination,
+                            destination_pitch: piece.destination_pitch as usize,
+                            destination_layer: 0,
+                            source,
+                            source_pitch: piece.source_pitch as usize,
+                            source_layer: 0,
+                            width: piece.bytes as usize,
+                            height: piece.rows as usize,
+                            depth: 1,
+                        })?;
+                        recording.join(single.submit(&self.stream)?)?;
+                    }
+                    continue;
+                }
+
+                if overlap.conflicts(dst_interval, src_interval) {
+                    flush(
+                        &self.stream,
+                        &mut recording,
+                        &mut copy_batch,
+                        &mut pitched_batch,
+                        &mut overlap,
+                    )?;
+                }
+                if piece.rows == 1 {
+                    copy_batch.push(destination, source)?;
+                } else {
+                    pitched_batch.push(Pitched {
+                        destination,
+                        destination_pitch: piece.destination_pitch as usize,
+                        destination_layer: 0,
+                        source,
+                        source_pitch: piece.source_pitch as usize,
+                        source_layer: 0,
+                        width: piece.bytes as usize,
+                        height: piece.rows as usize,
+                        depth: 1,
+                    })?;
+                }
+                overlap.record(dst_interval, src_interval);
+            }
+            flush(
+                &self.stream,
+                &mut recording,
+                &mut copy_batch,
+                &mut pitched_batch,
+                &mut overlap,
+            )
+        })();
+
+        // The thread blocks on the single event recorded for the whole batch, holding no core
+        // meanwhile.
+        match submit_result.and_then(|()| recording.record()) {
             Ok(pending) => Ok(pending),
             Err(error) => fatal("submitting a copy", &error),
         }
     }
 
-    fn complete(&mut self, _piece: &Piece, completion: Event<Pending>) -> Copied {
+    fn complete_batch(&mut self, _pieces: &[Piece], completion: Event<Pending>) -> Copied {
         if let Err(error) = completion.wait() {
             fatal("waiting for a copy", &error);
         }
@@ -1388,26 +1654,28 @@ impl Copier for HostCopier {
 
     const ASYNCHRONOUS: bool = false;
 
-    fn submit(&mut self, piece: &Piece) -> Result<(), String> {
-        let destination = piece.destination.host_address()?;
-        let source = piece.source.host_address()?;
-        for row in 0..piece.rows {
-            // SAFETY: every row lies within mappings the piece holds (the
-            // server checked each span's rows against its allocation). `copy`
-            // allows the two to overlap within one allocation.
-            unsafe {
-                std::ptr::copy(
-                    (source + piece.source_offset + row * piece.source_pitch) as *const u8,
-                    (destination + piece.destination_offset + row * piece.destination_pitch)
-                        as *mut u8,
-                    piece.bytes as usize,
-                );
+    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<(), String> {
+        for piece in pieces {
+            let destination = piece.destination.host_address()?;
+            let source = piece.source.host_address()?;
+            for row in 0..piece.rows {
+                // SAFETY: every row lies within mappings the piece holds (the
+                // server checked each span's rows against its allocation). `copy`
+                // allows the two to overlap within one allocation.
+                unsafe {
+                    std::ptr::copy(
+                        (source + piece.source_offset + row * piece.source_pitch) as *const u8,
+                        (destination + piece.destination_offset + row * piece.destination_pitch)
+                            as *mut u8,
+                        piece.bytes as usize,
+                    );
+                }
             }
         }
         Ok(())
     }
 
-    fn complete(&mut self, _piece: &Piece, (): ()) -> Copied {
+    fn complete_batch(&mut self, _pieces: &[Piece], (): ()) -> Copied {
         Copied::Whole
     }
 }
@@ -1428,7 +1696,8 @@ impl Copier for NetworkCopier<'_> {
 
     const ASYNCHRONOUS: bool = true;
 
-    fn submit(&mut self, piece: &Piece) -> Result<Self::Flight, String> {
+    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Self::Flight, String> {
+        let piece = &pieces[0];
         let transfer = post(self.network, piece)?;
         // Its bytes follow those of the READs posted before it.
         let seconds = piece.copied() as f64 / self.bandwidth;
@@ -1436,7 +1705,8 @@ impl Copier for NetworkCopier<'_> {
         Ok((transfer, self.due))
     }
 
-    fn complete(&mut self, piece: &Piece, (mut transfer, due): Self::Flight) -> Copied {
+    fn complete_batch(&mut self, pieces: &[Piece], (mut transfer, due): Self::Flight) -> Copied {
+        let piece = &pieces[0];
         // A READ or a WRITE that failed (another host or the network failed) fails its task, not
         // the process: no CUDA context took part in it. It frees its regions only once the
         // transport saw it end or stop.
@@ -1815,5 +2085,269 @@ mod tests {
         assert_eq!(descs[1].src, 0x2000_0000 + 512);
         assert_eq!(descs[2].dst, 0x1000_0000 + 2048);
         assert_eq!(descs[2].src, 0x2000_0000 + 1024);
+    }
+
+    fn test_end() -> End {
+        let (_read, write) = rustix::pipe::pipe().unwrap();
+        let gpus = crate::transfer::devices::Gpus::of(&[]).unwrap();
+        let mapping = Arc::new(Mapping::new(
+            LinkEnd::Host,
+            4096,
+            true,
+            write,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        ));
+        End::Given {
+            mapped: mapping,
+            hold: None,
+        }
+    }
+
+    fn test_piece(task: u64, bytes: u64, rows: u64, pitch: u64) -> Piece {
+        Piece {
+            task,
+            source: test_end(),
+            source_offset: 0,
+            destination: test_end(),
+            destination_offset: 0,
+            bytes,
+            rows,
+            source_pitch: pitch,
+            destination_pitch: pitch,
+            round: 0,
+        }
+    }
+
+    fn test_shared() -> (Arc<Shared>, OwnedFd, ThreadKey) {
+        let (wake_read, wake_write) = rustix::pipe::pipe().unwrap();
+        let thread = ThreadKey {
+            link: Link {
+                source: LinkEnd::Host,
+                destination: LinkEnd::Host,
+            },
+            runner: Runner::Host,
+            path: None,
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                tasks: HashMap::new(),
+                queues: HashMap::new(),
+                running: HashSet::new(),
+                budgets: HashMap::new(),
+                reports: Vec::new(),
+                starting: Vec::new(),
+                remote_links: Vec::new(),
+                reported_links: HashSet::new(),
+                stranded: Vec::new(),
+            }),
+            paced: Condvar::new(),
+            wake: wake_write,
+            calibration: Arc::new(Calibration {
+                format: crate::transfer::calibration::FORMAT,
+                method: crate::transfer::calibration::Method {
+                    chunk_us: 1000,
+                    sample_bytes: 0,
+                    samples: 0,
+                },
+                gpus: Vec::new(),
+                links: Vec::new(),
+                ends: Vec::new(),
+                remote: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+            }),
+            gpus: HashMap::new(),
+            chunk: AtomicU64::new(nanoseconds(Duration::from_millis(1))),
+            progress: AtomicU64::new(nanoseconds(Duration::from_secs(60))),
+            page: 4096,
+        });
+        (shared, wake_read, thread)
+    }
+
+    fn enqueue_task(
+        shared: &Shared,
+        thread: &ThreadKey,
+        task: u64,
+        priority: Priority,
+        pieces: Vec<Piece>,
+    ) {
+        let now = Instant::now();
+        let count = pieces.len();
+        let mut state = shared.lock();
+        state.running.insert(thread.clone());
+        state.tasks.insert(
+            task,
+            TaskState {
+                pieces: count,
+                running: 0,
+                copied: 0,
+                end: None,
+                reported: now,
+                queued: now,
+                queued_pieces: count,
+                links: HashSet::from([thread.link.clone()]),
+                pre_copy: HashMap::new(),
+                later: BTreeMap::new(),
+                priority,
+                timeline: Timeline::default(),
+            },
+        );
+        let level = &mut state.queues.entry(thread.clone()).or_default().levels[priority.rank()];
+        for piece in pieces {
+            level.push_back(piece);
+        }
+    }
+
+    #[test]
+    fn take_batch_coalesces_same_task_small_pieces_and_respects_boundaries() {
+        let (shared, _wake_read, thread) = test_shared();
+
+        // Task 1 queues 5 small 10 KiB pieces; Task 2 queues 2 small 10 KiB pieces on the same
+        // priority level.
+        enqueue_task(
+            &shared,
+            &thread,
+            1,
+            Priority::Request,
+            (0..5).map(|_| test_piece(1, 10_240, 1, 10_240)).collect(),
+        );
+        enqueue_task(
+            &shared,
+            &thread,
+            2,
+            Priority::Request,
+            (0..2).map(|_| test_piece(2, 10_240, 1, 10_240)).collect(),
+        );
+
+        // Max pieces = 3 caps the first batch at 3 pieces even though byte budget (1 MiB) fits all.
+        let batch1 = shared.lock().take_batch(&thread, 1 << 20, 3);
+        assert_eq!(batch1.len(), 3);
+        assert!(batch1.iter().all(|p| p.task == 1));
+        {
+            let state = shared.lock();
+            assert_eq!(state.tasks[&1].pieces, 2);
+            assert_eq!(state.tasks[&1].running, 3);
+        }
+
+        // Next batch takes the remaining 2 pieces of task 1 and stops at the task 2 boundary.
+        let batch2 = shared.lock().take_batch(&thread, 1 << 20, 10);
+        assert_eq!(batch2.len(), 2);
+        assert!(batch2.iter().all(|p| p.task == 1));
+        {
+            let state = shared.lock();
+            assert_eq!(state.tasks[&1].pieces, 0);
+            assert_eq!(state.tasks[&1].running, 5);
+        }
+
+        // Completing batch1 and abandoning batch2 settles task 1 cleanly.
+        shared.complete_batch(&batch1, Copied::Whole);
+        let reported =
+            shared
+                .lock()
+                .abandon_batch(1, batch2.len(), Instant::now(), Duration::from_secs(60));
+        assert!(reported);
+        assert!(!shared.lock().tasks.contains_key(&1));
+
+        // Task 2 now dequeues cleanly with a byte cap that splits its second piece.
+        let batch3 = shared.lock().take_batch(&thread, 15_360, 10);
+        assert_eq!(batch3.len(), 2);
+        assert_eq!(batch3[0].bytes, 10_240);
+        assert_eq!(batch3[1].bytes, 5_120);
+        let batch4 = shared.lock().take_batch(&thread, 15_360, 10);
+        assert_eq!(batch4.len(), 1);
+        assert_eq!(batch4[0].bytes, 5_120);
+        assert_eq!(batch4[0].source_offset, 5_120);
+        assert_eq!(batch4[0].destination_offset, 5_120);
+    }
+
+    #[test]
+    fn batch_overlap_tracker_accepts_disjoint_and_detects_destination_or_raw_hazards() {
+        let mut tracker = BatchOverlapTracker::default();
+        assert!(!tracker.conflicts((1000, 1200), (5000, 5200)));
+        tracker.record((1000, 1200), (5000, 5200));
+
+        // Adjacent disjoint monotonic destination and disjoint source: no conflict.
+        assert!(!tracker.conflicts((1200, 1400), (5200, 5400)));
+        tracker.record((1200, 1400), (5200, 5400));
+
+        // Overlapping destination (WAW): conflict.
+        assert!(tracker.conflicts((1150, 1250), (6000, 6100)));
+        // Reading an earlier destination (RAW): conflict.
+        assert!(tracker.conflicts((7000, 7200), (1100, 1300)));
+        // Writing an earlier source (WAR): conflict.
+        assert!(tracker.conflicts((5100, 5300), (8000, 8200)));
+        // Self-overlap helper catches overlapping source and destination.
+        assert!(BatchOverlapTracker::intervals_overlap(
+            (2000, 2500),
+            (2400, 2900)
+        ));
+        assert!(!BatchOverlapTracker::intervals_overlap(
+            (2000, 2500),
+            (2500, 3000)
+        ));
+
+        tracker.clear();
+        assert!(!tracker.conflicts((1150, 1250), (6000, 6100)));
+    }
+
+    #[test]
+    fn run_coalesces_520_small_pieces_into_three_batched_submissions() {
+        struct CountingBatchCopier {
+            submitted_sizes: Vec<usize>,
+            completed_batches: usize,
+        }
+
+        impl Copier for CountingBatchCopier {
+            type Flight = usize;
+            const ASYNCHRONOUS: bool = true;
+            const MAX_BATCH_PIECES: usize = MAX_DEVICE_BATCH_PIECES;
+
+            fn submit_batch(&mut self, pieces: &[Piece]) -> Result<usize, String> {
+                self.submitted_sizes.push(pieces.len());
+                Ok(pieces.len())
+            }
+
+            fn complete_batch(&mut self, _pieces: &[Piece], _flight: usize) -> Copied {
+                self.completed_batches += 1;
+                Copied::Whole
+            }
+        }
+
+        let (shared, _wake_read, thread) = test_shared();
+        let piece_bytes = 224 * 1024;
+        let count = 520_usize;
+        enqueue_task(
+            &shared,
+            &thread,
+            42,
+            Priority::Request,
+            (0..count)
+                .map(|_| test_piece(42, piece_bytes, 1, piece_bytes))
+                .collect(),
+        );
+
+        // GB200-like intra-GPU link (~3 TB/s, 10 us overhead -> chunk ~3 GB, depth = 2).
+        let cost = Cost {
+            bytes_per_second: 3_000_000_000_000,
+            overhead_ns: 10_000,
+        };
+        let mut copier = CountingBatchCopier {
+            submitted_sizes: Vec::new(),
+            completed_batches: 0,
+        };
+        run(&shared, &thread, &mut copier, cost, Instant::now());
+
+        // 520 small pieces coalesce into 3 batches [256, 256, 8] instead of 520 event waits.
+        assert_eq!(copier.submitted_sizes, vec![256, 256, 8]);
+        assert_eq!(copier.completed_batches, 3);
+
+        let reports = std::mem::take(&mut shared.lock().reports);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, 42);
+        assert_eq!(reports[0].1, count as u64 * piece_bytes);
+        assert!(matches!(reports[0].2, Some(TaskStatus::Complete)));
     }
 }
