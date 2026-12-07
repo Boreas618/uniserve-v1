@@ -71,7 +71,7 @@ pub use state::{
 use arena::Arenas;
 #[cfg(verus_keep_ghost)]
 use image::{blocks_state, regions_state, same_state};
-use pages::{PageTable, Placing, UnpublishedItem};
+use pages::{PageTable, Placing, UnpublishedItem, UnpublishedKey};
 use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
@@ -6225,9 +6225,10 @@ pub struct BufferPool {
     pub(crate) dual_borrowed: Vec<(u8, u8, u64, u64)>,
     /// Units past `reserved` mapped by each open session `(client, region)` for device regions.
     pub(crate) mapped: DenseMap<(ClientId, u8), u32>,
-    /// Transient retry queue for committed blocks whose publish relocation to `arena_ro` found no
-    /// room and waits for `arena_ro` to grow or free pages.
-    pub(crate) unpublished: Vec<UnpublishedItem>,
+    /// Transient retry map for committed blocks whose publish relocation to `arena_ro` found no
+    /// room and waits for `arena_ro` to grow or free pages, keyed by `(block, page_index, arena)`
+    /// for O(1) lookup, update, deduplication, and removal.
+    pub(crate) unpublished: DenseMap<UnpublishedKey, UnpublishedItem>,
     /// The allocators' questions, moves, freed places and refusals, for the backend.
     pub(crate) asked: FifoQueue<Output>,
     /// Control responses queued by the [`crate::Machine`] interface.
@@ -6339,6 +6340,7 @@ impl BufferPool {
         &&& self.placing.wf()
         &&& self.places.wf()
         &&& self.mapped.wf()
+        &&& self.unpublished.wf()
         &&& self.asked.wf()
     }
 
@@ -6554,7 +6556,7 @@ impl BufferPool {
             next_set: 0,
             dual_borrowed: Vec::new(),
             mapped: DenseMap::new(),
-            unpublished: Vec::new(),
+            unpublished: DenseMap::new(),
             asked: FifoQueue::new(),
             ghost_held: Ghost(held_empty()),
             ghost_priv: Ghost(held_empty()),

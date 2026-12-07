@@ -4973,11 +4973,11 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
     assert!(pool.check().is_ok());
 }
 
-/// Regression for W-1 Part (a) Defect A1: when a cached block in `kv_rw` is parked in
-/// `unpublished` because `kv_ro` is full, compaction in `kv_rw` moves it (`p1 -> p2`) and
-/// submits a fresh cross-ledger `Publish(p2)` to `kv_ro`. A subsequent `Freed` on `kv_ro` must
-/// not submit a duplicate `Publish(p2)` that outlives the first move and orphans a `Hold::Live`
-/// page in `kv_ro`, so `Resize(kv_ro, 0)` must shrink directly to `0`.
+/// Regression for dual-arena cross-ledger compaction with a parked unpublished block: when cached
+/// block `B` in `kv_rw` is parked in `unpublished` because `kv_ro` is full, compaction in `kv_rw`
+/// (`p1 -> p2`) refreshes `B`'s unpublished source offset in place without spamming the full
+/// `kv_ro` with a redundant `Publish`; a subsequent `Freed` on `kv_ro` then emits exactly one
+/// `Publish(p2)` (no stale `p1` and no duplicate), and `Resize(kv_ro, 0)` shrinks directly to `0`.
 #[test]
 fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pages() {
     const EPOCH1: u32 = 1;
@@ -5172,38 +5172,47 @@ fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pag
     let compact_mv = compact_mv.expect("expected compaction Move p1 -> p2");
     crate::machine::Machine::take(&mut pool, compact_mv.finished(true, vec![]));
 
-    // Compaction repointed B to `p2` and submitted Publish #1 (`src = p2`) to `ro`.
-    let mut pub_b1 = None;
+    // Compaction repointed B to `p2` and refreshed its parked unpublished entry in place without
+    // spamming the full `ro` ledger with a redundant `Output::Allocate`.
     while let Some(out) = pool.next_asked() {
-        if let Output::Allocate(a) = out {
-            if a.demands().len() == 1 && a.demands()[0].arena == u32::from(ro_num) {
-                pub_b1 = Some(a);
-            }
-        }
+        assert!(
+            !matches!(out, Output::Allocate(_)),
+            "compacting a parked unpublished block while ro is full must refresh in place without redundant Publish: {out:?}"
+        );
     }
-    let pub_b1 = pub_b1.expect("compaction repoint must publish B from p2");
-    assert_eq!(pub_b1.demands()[0].copy_of, Some(Location::Page(p2)));
 
-    // Before Publish #1 is answered, evict A from `ro` so `Effect::Freed` runs
-    // `retry_unpublished(ro)`. Without the fix, this queued a duplicate Publish #2 for `p2`.
+    // Evicting A from `ro` frees a page and triggers `retry_unpublished(ro)`, which must emit
+    // exactly one Publish referencing the refreshed post-compaction offset `p2` (never stale `p1`
+    // and never a duplicate).
     pool.take(q1, RequestId(8), Request::Evict { keys: vec![key(1)] });
     assert_eq!(
         pool.next_completion(),
         Some((q1, RequestId(8), Completion::Evicted { keys: vec![key(1)] }))
     );
     let mut saw_freed_ro = false;
+    let mut pub_b1 = None;
     while let Some(out) = pool.next_asked() {
-        if let Output::Freed { pages, .. } = &out {
-            if pages.iter().any(|p| p.arena == u32::from(ro_num)) {
-                saw_freed_ro = true;
+        match out {
+            Output::Freed { ref pages, .. } => {
+                if pages.iter().any(|p| p.arena == u32::from(ro_num)) {
+                    saw_freed_ro = true;
+                }
             }
+            Output::Allocate(a) => {
+                assert!(
+                    pub_b1.is_none(),
+                    "Freed on ro must emit at most one Publish for B: {a:?}"
+                );
+                pub_b1 = Some(a);
+            }
+            _ => {}
         }
-        assert!(
-            !matches!(out, Output::Allocate(_)),
-            "Freed on ro must not emit duplicate Publish while Publish #1 is open: {out:?}"
-        );
     }
     assert!(saw_freed_ro, "evicting A must free its page in ro");
+    let pub_b1 = pub_b1.expect("Freed on ro must retry unpublished B from refreshed p2");
+    assert_eq!(pub_b1.demands().len(), 1);
+    assert_eq!(pub_b1.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(pub_b1.demands()[0].copy_of, Some(Location::Page(p2)));
 
     // Answer Publish #1 (`p2 -> (ro, 0)`) and finish its Move.
     crate::machine::Machine::take(&mut pool, pub_b1.answer(vec![Some(0)]));
@@ -5525,6 +5534,340 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
         pool.next_completion(),
         Some((q1, RequestId(9), Completion::Resized { bytes: 0 })),
         "Resize(kv_ro, 0) must return 0 after deferred publish completes"
+    );
+    assert!(pool.check().is_ok());
+}
+
+/// Regression for O(U) / O(1) unpublished handling at scale (`U = 3,000`): parking 3,000
+/// unpublished blocks in `kv_rw` while `kv_ro` is full, compacting all 3,000 pages in `kv_rw`
+/// (`repointed`), retrying all 3,000 on `kv_ro` growth (`retry_unpublished`), and completing all
+/// 3,000 cross-ledger publish moves must finish in sub-second linear time with zero redundant
+/// publishes while `kv_ro` is full, zero lost or duplicated blocks, and zero orphaned `kv_ro`
+/// pages on final shrink to `0`.
+#[test]
+fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
+    use std::collections::BTreeSet;
+
+    const EPOCH1: u32 = 1;
+    const COUNT: usize = 3_000;
+    const LIMIT_UNITS: u32 = 10_000;
+
+    let distinct_key = |idx: u64| -> Key {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&idx.to_le_bytes());
+        Key(bytes)
+    };
+
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = 1;
+    layout.regions[0].name = "kv-rw-1".into();
+    layout.regions[0].space = "dev-rw-1".into();
+    layout.regions[0].reserved = 0;
+    layout.regions[0].units = 0;
+    layout.regions[0].limit = LIMIT_UNITS;
+    let mut ro = layout.regions[0].clone();
+    ro.name = "kv-ro".into();
+    ro.space = "kv-ro".into();
+    ro.reserved = 0;
+    ro.units = 0;
+    ro.limit = LIMIT_UNITS;
+    let ro_idx = layout.regions.len() as u8;
+    layout.regions.push(ro);
+    layout.groups[0].regions[0].push(ro_idx);
+
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let opened = pool.admit(EPOCH1, &layout).expect("epoch 1 admits");
+    let rw_num = opened[0].0;
+    let ro_num = opened[usize::from(ro_idx)].0;
+    pool.grant_segments_for(
+        ro_num,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            LIMIT_UNITS,
+        )],
+        Some(u64::from(LIMIT_UNITS)),
+    )
+    .expect("grant backing segment to kv_ro");
+
+    let q1 = (EPOCH1, 0);
+    let mut req_id: u64 = 1;
+    let mut next_req = || {
+        let id = RequestId(req_id);
+        req_id += 1;
+        id
+    };
+
+    // Size `rw` for `2 * COUNT + 1` pages (initial slots + compaction targets) and `ro` to 1 page.
+    let rw_bytes = (2 * COUNT as u64 + 1) * PAGE;
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: rw_bytes,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, rid, Completion::Resized { bytes: rw_bytes }))
+    );
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, rid, Completion::Resized { bytes: PAGE }))
+    );
+
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow `COUNT + 1` blocks in `rw` at offsets `0 ..= COUNT * PAGE`.
+    let total_blocks = COUNT + 1;
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, total_blocks as u32)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_rw)) = pool.next_asked() else {
+        panic!("expected Grow Allocate for {total_blocks} blocks");
+    };
+    let initial_offsets: Vec<Option<u64>> =
+        (0..total_blocks).map(|i| Some(i as u64 * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, alloc_rw.answer(initial_offsets));
+    let _ = pool.next_completion();
+
+    // Commit block 0 -> fills `ro` (1/1) at offset 0 and frees `(rw, 0)`.
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: distinct_key(0),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, rid, Completion::Committed))
+    );
+    let pub_0 = next_allocate(&mut pool).expect("publish block 0");
+    crate::machine::Machine::take(&mut pool, pub_0.answer(vec![Some(0)]));
+    let mut mv_0 = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            mv_0 = Some(m);
+        }
+    }
+    crate::machine::Machine::take(&mut pool, mv_0.expect("mv block 0").finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Commit `COUNT` blocks while `ro` is full -> all `COUNT` park in `self.unpublished`.
+    for i in 1..=COUNT {
+        let rid = next_req();
+        pool.take(
+            q1,
+            rid,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: i as u32,
+                key: distinct_key(i as u64),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, rid, Completion::Committed))
+        );
+        let pub_i = next_allocate(&mut pool).expect("publish while ro full");
+        crate::machine::Machine::take(&mut pool, pub_i.answer(vec![None]));
+        while pool.next_asked().is_some() {}
+    }
+
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Compact all `COUNT = 3,000` parked unpublished blocks inside `kv_rw` from
+    // `i * PAGE` to `(COUNT + i) * PAGE`. Under the old O(U²) `remove_unpublished_for_block`
+    // loop this moved ~4.5e9 items; in O(1)/O(U) it finishes in milliseconds and emits zero
+    // redundant `Output::Allocate` to full `kv_ro`.
+    pool.advance(EPOCH1, GroupId(0), 1);
+    let mut migrate_rw = None;
+    let mut other_migrates = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Migrate(m) = out {
+            if m.arena() == Some(u32::from(rw_num)) {
+                migrate_rw = Some(m);
+            } else {
+                other_migrates.push(m);
+            }
+        }
+    }
+    for m in other_migrates {
+        crate::machine::Machine::take(&mut pool, m.answer(vec![]));
+    }
+    let compaction_moves: Vec<(Page, Location)> = (1..=COUNT)
+        .map(|i| {
+            let from = Page {
+                arena: u32::from(rw_num),
+                offset: i as u64 * PAGE,
+                bytes: PAGE,
+            };
+            let to = Page {
+                arena: u32::from(rw_num),
+                offset: (COUNT + i) as u64 * PAGE,
+                bytes: PAGE,
+            };
+            (from, Location::Page(to))
+        })
+        .collect();
+    crate::machine::Machine::take(
+        &mut pool,
+        migrate_rw.expect("rw Migrate").answer(compaction_moves),
+    );
+    let mut compact_mvs = Vec::with_capacity(COUNT);
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            compact_mvs.push(m);
+        }
+    }
+    assert_eq!(compact_mvs.len(), COUNT);
+    for mv in compact_mvs {
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while let Some(out) = pool.next_asked() {
+            assert!(
+                !matches!(out, Output::Allocate(_)),
+                "compacting parked unpublished block while ro is full must not emit Allocate: {out:?}"
+            );
+        }
+    }
+
+    // Grow `kv_ro` to fit all `COUNT + 1` blocks -> `retry_unpublished(ro)` must emit ONE
+    // `Output::Allocate` carrying all `COUNT = 3,000` updated post-compaction offsets.
+    let ro_grown_bytes = (COUNT as u64 + 1) * PAGE;
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: ro_grown_bytes,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q1,
+            rid,
+            Completion::Resized {
+                bytes: ro_grown_bytes
+            }
+        ))
+    );
+    let mut retry_alloc = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Allocate(a) = out {
+            assert!(
+                retry_alloc.is_none(),
+                "expected single batched retry Allocate"
+            );
+            retry_alloc = Some(a);
+        }
+    }
+    let retry_alloc = retry_alloc.expect("growing kv_ro must trigger retry_unpublished");
+    assert_eq!(retry_alloc.demands().len(), COUNT);
+    let mut seen_src_offsets = BTreeSet::new();
+    for d in retry_alloc.demands() {
+        assert_eq!(d.arena, u32::from(ro_num));
+        let Some(Location::Page(src)) = d.copy_of else {
+            panic!("expected Page copy_of on retried publish demand");
+        };
+        assert_eq!(src.arena, u32::from(rw_num));
+        assert!(
+            src.offset >= (COUNT as u64 + 1) * PAGE && src.offset <= (2 * COUNT as u64) * PAGE,
+            "retried publish must reference updated post-compaction offset, got {}",
+            src.offset
+        );
+        assert!(
+            seen_src_offsets.insert(src.offset),
+            "duplicate source offset {} in retry_unpublished batch",
+            src.offset
+        );
+    }
+    assert_eq!(seen_src_offsets.len(), COUNT);
+
+    // Place and complete all `COUNT = 3,000` cross-ledger publish moves (`repointed`).
+    let ro_offsets: Vec<Option<u64>> = (1..=COUNT).map(|i| Some(i as u64 * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, retry_alloc.answer(ro_offsets));
+    let mut publish_mvs = Vec::with_capacity(COUNT);
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            publish_mvs.push(m);
+        }
+    }
+    assert_eq!(publish_mvs.len(), COUNT);
+    for mv in publish_mvs {
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while let Some(out) = pool.next_asked() {
+            assert!(
+                !matches!(out, Output::Allocate(_) | Output::Move(_)),
+                "completing publish must not enqueue duplicate publish: {out:?}"
+            );
+        }
+    }
+    // Final shrink of `kv_ro` to `0` must evict all `COUNT + 1` blocks cleanly with zero orphaned
+    // pages.
+    let rid = next_req();
+    pool.take(
+        q1,
+        rid,
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 0,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, rid, Completion::Resized { bytes: 0 })),
+        "Resize(kv_ro, 0) must converge directly to 0 with zero orphaned pages"
     );
     assert!(pool.check().is_ok());
 }

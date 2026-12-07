@@ -2207,22 +2207,32 @@ fn main() {
             }
             Machine::take(&mut pool, cmv.expect("compact mv").finished(true, Vec::new()));
             let mut pub1 = None;
-            while let Some(out) = pool.next_asked() {
-                if let Output::Allocate(a) = out {
-                    pub1 = Some(a);
-                }
-            }
-            let pub1 = pub1.expect("repoint publish #1");
-            // Grow `ro` to 2 pages while Publish #1 is open -> triggers `retry_unpublished(ro)`,
-            // and evict A so both offset 0 and offset PAGE are distinct free slots in `ro`.
-            pool.take(q1, RequestId(8), Request::Resize { arena: u32::from(ro), bytes: 2 * PAGE });
-            let _ = pool.next_completion();
             let mut extra_allocs = Vec::new();
             while let Some(out) = pool.next_asked() {
                 if let Output::Allocate(a) = out {
-                    extra_allocs.push(a);
+                    if pub1.is_none() {
+                        pub1 = Some(a);
+                    } else {
+                        extra_allocs.push(a);
+                    }
                 }
             }
+            // Grow `ro` to 2 pages -> triggers `retry_unpublished(ro)`, emitting Publish #1 when
+            // compaction refreshed the parked unpublished entry in place (or queueing a duplicate
+            // Publish #2 if compaction already emitted Publish #1 without clearing `unpublished`),
+            // and evict A so both offset 0 and offset PAGE are distinct free slots in `ro`.
+            pool.take(q1, RequestId(8), Request::Resize { arena: u32::from(ro), bytes: 2 * PAGE });
+            let _ = pool.next_completion();
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    if pub1.is_none() {
+                        pub1 = Some(a);
+                    } else {
+                        extra_allocs.push(a);
+                    }
+                }
+            }
+            let pub1 = pub1.expect("publish #1 after compaction or resize");
             pool.take(q1, RequestId(9), Request::Evict { keys: vec![Key([11u8; 32])] });
             let _ = pool.next_completion();
             while let Some(out) = pool.next_asked() {
