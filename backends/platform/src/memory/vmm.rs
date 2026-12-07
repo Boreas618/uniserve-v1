@@ -1469,21 +1469,25 @@ impl SegmentedMapping {
             });
         }
 
-        let runs = coalesce_unmap_runs(spans);
+        let runs = coalesce_unmap_runs(spans, UNMAP_CHUNK_BYTES);
+        let run_count = runs.len();
         let mut unmap_result = Ok(());
-        {
-            let _gate = crate::driver_gate::enter_driver_op();
-            for (address, bytes) in runs {
+        for (idx, (address, bytes)) in runs.into_iter().enumerate() {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 let unmapped =
                     driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
                 unmap_result = unmap_result.and(unmapped);
             }
-            if unmap_result.is_ok() {
-                for address in trace_addrs {
-                    crate::trace::release(crate::trace::Range::Address(address));
-                    crate::trace::unmap(crate::trace::Range::Address(address));
-                }
+            if idx + 1 < run_count {
+                std::thread::yield_now();
+            }
+        }
+        if unmap_result.is_ok() {
+            for address in trace_addrs {
+                crate::trace::release(crate::trace::Range::Address(address));
+                crate::trace::unmap(crate::trace::Range::Address(address));
             }
         }
 
@@ -2630,12 +2634,14 @@ impl DualMapping {
             });
         }
 
-        let rw_runs = coalesce_unmap_runs(rw_spans);
-        let kernel_runs = coalesce_unmap_runs(kernel_spans);
-        {
-            let _gate = crate::driver_gate::enter_driver_op();
-            let mut rw_ok = true;
-            for (rw_addr, bytes) in rw_runs {
+        let rw_runs = coalesce_unmap_runs(rw_spans, UNMAP_CHUNK_BYTES);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans, UNMAP_CHUNK_BYTES);
+        let rw_count = rw_runs.len();
+        let kernel_count = kernel_runs.len();
+        let mut rw_ok = true;
+        for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 let unmapped_rw =
                     driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
@@ -2644,14 +2650,20 @@ impl DualMapping {
                 }
                 result = result.and(unmapped_rw);
             }
-            if rw_ok {
-                for addr in rw_trace {
-                    crate::trace::release(crate::trace::Range::Address(addr));
-                    crate::trace::unmap(crate::trace::Range::Address(addr));
-                }
+            if idx + 1 < rw_count || kernel_count > 0 {
+                std::thread::yield_now();
             }
-            let mut kernel_ok = true;
-            for (kernel_addr, bytes) in kernel_runs {
+        }
+        if rw_ok {
+            for addr in rw_trace {
+                crate::trace::release(crate::trace::Range::Address(addr));
+                crate::trace::unmap(crate::trace::Range::Address(addr));
+            }
+        }
+        let mut kernel_ok = true;
+        for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 let unmapped_kernel = driver.check(
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
@@ -2662,11 +2674,14 @@ impl DualMapping {
                 }
                 result = result.and(unmapped_kernel);
             }
-            if kernel_ok {
-                for addr in kernel_trace {
-                    crate::trace::release(crate::trace::Range::Address(addr));
-                    crate::trace::unmap(crate::trace::Range::Address(addr));
-                }
+            if idx + 1 < kernel_count {
+                std::thread::yield_now();
+            }
+        }
+        if kernel_ok {
+            for addr in kernel_trace {
+                crate::trace::release(crate::trace::Range::Address(addr));
+                crate::trace::unmap(crate::trace::Range::Address(addr));
             }
         }
 
@@ -2748,8 +2763,8 @@ impl DualMapping {
         }
 
         let mut items = Vec::with_capacity(count);
-        let mut kernel_runs: Vec<(u64, usize)> = Vec::new();
-        let mut rw_runs: Vec<(u64, usize)> = Vec::new();
+        let mut kernel_spans: Vec<(u64, usize)> = Vec::with_capacity(count);
+        let mut rw_spans: Vec<(u64, usize)> = Vec::with_capacity(count);
         let mut trace_addrs: Vec<u64> = Vec::with_capacity(count * 2);
 
         for (idx, kernel_addr, rw_addr, mapped) in released_meta {
@@ -2766,43 +2781,47 @@ impl DualMapping {
                 reservation,
             });
 
-            match kernel_runs.last_mut() {
-                Some((run_addr, run_len)) if *run_addr + *run_len as u64 == kernel_addr => {
-                    *run_len += mapped;
-                }
-                _ => kernel_runs.push((kernel_addr, mapped)),
-            }
+            kernel_spans.push((kernel_addr, mapped));
             trace_addrs.push(kernel_addr);
 
             if let Some(rw_addr) = rw_addr {
-                match rw_runs.last_mut() {
-                    Some((run_addr, run_len)) if *run_addr + *run_len as u64 == rw_addr => {
-                        *run_len += mapped;
-                    }
-                    _ => rw_runs.push((rw_addr, mapped)),
-                }
+                rw_spans.push((rw_addr, mapped));
                 trace_addrs.push(rw_addr);
             }
         }
 
-        // Coalesced `cuMemUnmap` across contiguous runs per alias (typically 1 call per alias).
-        {
-            let _gate = crate::driver_gate::enter_driver_op();
-            for (rw_addr, bytes) in rw_runs {
+        // Coalesced `cuMemUnmap` in <= `UNMAP_CHUNK_BYTES` runs, releasing `driver_gate` between
+        // chunks so live collective graph launches interleave without multi-hundred-ms stalls.
+        let rw_runs = coalesce_unmap_runs(rw_spans, UNMAP_CHUNK_BYTES);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans, UNMAP_CHUNK_BYTES);
+        let rw_count = rw_runs.len();
+        let kernel_count = kernel_runs.len();
+        for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
             }
-            for (kernel_addr, bytes) in kernel_runs {
+            if idx + 1 < rw_count || kernel_count > 0 {
+                std::thread::yield_now();
+            }
+        }
+        for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 driver.check(
                     // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
                     "cuMemUnmap",
                 )?;
             }
-            for addr in trace_addrs {
-                crate::trace::release(crate::trace::Range::Address(addr));
-                crate::trace::unmap(crate::trace::Range::Address(addr));
+            if idx + 1 < kernel_count {
+                std::thread::yield_now();
             }
+        }
+        for addr in trace_addrs {
+            crate::trace::release(crate::trace::Range::Address(addr));
+            crate::trace::unmap(crate::trace::Range::Address(addr));
         }
 
         Ok(items)
@@ -3670,25 +3689,35 @@ impl Drop for DualMapping {
     }
 }
 
+/// Maximum bytes unmapped in a single `cuMemUnmap` call while holding
+/// [`crate::driver_gate::enter_driver_op`].
+///
+/// Coalescing contiguous segments avoids per-segment TLB shootdowns while capping each coalesced
+/// run at `<= 256 MiB` (never splitting an individual segment) and dropping `DriverOpGuard`
+/// between chunks so `BipartiteGate` (`prefer_a`) interleaves live collective decode launches
+/// within a few milliseconds even during 15–35 GiB KV tail releases.
+const UNMAP_CHUNK_BYTES: usize = 256 << 20;
+
 /// Number of `cuMemRelease` operations between cooperative `std::thread::yield_now()` hints so a
 /// multi-thousand-segment free never starves live serving threads on the CUDA driver gate.
-const RELEASE_YIELD_BATCH: usize = 64;
+const RELEASE_YIELD_BATCH: usize = 16;
 
-/// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into the minimal sorted
-/// sequence of contiguous runs so one `cuMemUnmap` syscall covers each contiguous range instead of
-/// issuing one GPU TLB shootdown per segment.
-fn coalesce_unmap_runs(mut spans: Vec<(u64, usize)>) -> Vec<(u64, usize)> {
+/// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted contiguous
+/// runs capped at `max_run_bytes` (without ever splitting an individual span) so `cuMemUnmap`
+/// amortizes TLB shootdowns while bounding each [`crate::driver_gate::enter_driver_op`] hold.
+fn coalesce_unmap_runs(mut spans: Vec<(u64, usize)>, max_run_bytes: usize) -> Vec<(u64, usize)> {
     spans.retain(|&(_, len)| len > 0);
     if spans.len() <= 1 {
         return spans;
     }
     spans.sort_unstable_by_key(|&(addr, _)| addr);
+    let cap = max_run_bytes.max(1);
     let mut runs: Vec<(u64, usize)> = Vec::with_capacity(spans.len());
     for (addr, len) in spans {
         match runs.last_mut() {
             Some((run_addr, run_len))
                 if run_addr.checked_add(*run_len as u64) == Some(addr)
-                    && run_len.checked_add(len).is_some() =>
+                    && run_len.checked_add(len).is_some_and(|total| total <= cap) =>
             {
                 *run_len += len;
             }
@@ -4084,9 +4113,24 @@ mod tests {
 
     #[test]
     fn coalesce_unmap_runs_merges_contiguous_spans_regardless_of_order() {
-        // Descending order (typical tail shrink) collapses to a single cuMemUnmap run.
+        // Descending order (typical tail shrink) collapses to a single cuMemUnmap run when under cap.
         let desc = vec![(0x3000, 0x1000), (0x2000, 0x1000), (0x1000, 0x1000)];
-        assert_eq!(coalesce_unmap_runs(desc), vec![(0x1000, 0x3000)]);
+        assert_eq!(
+            coalesce_unmap_runs(desc.clone(), UNMAP_CHUNK_BYTES),
+            vec![(0x1000, 0x3000)]
+        );
+
+        // Cap splits contiguous runs strictly on segment boundaries (never mid-segment).
+        assert_eq!(
+            coalesce_unmap_runs(desc, 0x2000),
+            vec![(0x1000, 0x2000), (0x3000, 0x1000)]
+        );
+
+        // A single segment larger than max_run_bytes stays intact without splitting.
+        assert_eq!(
+            coalesce_unmap_runs(vec![(0x1000, 0x4000), (0x5000, 0x1000)], 0x2000),
+            vec![(0x1000, 0x4000), (0x5000, 0x1000)]
+        );
 
         // Scattered runs with a gap coalesce per contiguous range and ignore zero-length spans.
         let mixed = vec![
@@ -4097,11 +4141,11 @@ mod tests {
             (0x2000, 0x2000),
         ];
         assert_eq!(
-            coalesce_unmap_runs(mixed),
+            coalesce_unmap_runs(mixed, UNMAP_CHUNK_BYTES),
             vec![(0x1000, 0x3000), (0x8000, 0x3000)]
         );
 
-        assert!(coalesce_unmap_runs(vec![]).is_empty());
+        assert!(coalesce_unmap_runs(vec![], UNMAP_CHUNK_BYTES).is_empty());
     }
 
     #[test]
