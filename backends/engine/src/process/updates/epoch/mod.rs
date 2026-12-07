@@ -480,11 +480,15 @@ pub(crate) fn grow_round(
     round: u32,
     blocked_grants: &mut BTreeSet<usize>,
 ) -> Result<(usize, Vec<(u8, u32)>)> {
+    // Re-evaluate contiguous segment grants fresh on each round so a transient `"is free or in a
+    // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
+    // for the rest of the engine's lifetime.
+    blocked_grants.clear();
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created =
         create_fitting_with_blocked(&mut lock(head), binding, None, Some(round), blocked_grants)?;
     if created > 0 {
-        map_parked_owned_after_grow(head, binding)?;
+        map_parked_owned_after_grow(head, binding, blocked_grants)?;
     }
     let reached = grow_regions(schedulers, head, binding)?;
     Ok((created, reached))
@@ -493,9 +497,15 @@ pub(crate) fn grow_round(
 /// Maps any owner-matched handles parked in `DualPool::free_slots` back into their owning
 /// subregion after a grow round (`kv_rw` unconditionally; `kv_ro` only under single-session
 /// ownership per `ExpandSingleSession`), preventing `GrowRoundJob` from accumulating unmapped
-/// parked handles across rounds when `mapped != owned`.
-fn map_parked_owned_after_grow(head: &Mutex<StorageClient>, binding: &WeightBinding) -> Result<()> {
-    let pairs: Vec<(u8, u8, String, Vec<GroupId>)> = {
+/// parked handles across rounds when `mapped != owned`. Also re-grants any newly mapped
+/// `Immutable`-owned segments to `BufferPool::segments[kv_ro]` so `BufferPool::mapped` stays
+/// strictly in lockstep with `ro_mapped` before `grow_regions` resizes `kv_ro`.
+fn map_parked_owned_after_grow(
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    blocked_grants: &mut BTreeSet<usize>,
+) -> Result<()> {
+    let pairs: Vec<(usize, u8, u8, String, Vec<GroupId>)> = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
         dual_pairs(open, opened)
@@ -503,12 +513,13 @@ fn map_parked_owned_after_grow(head: &Mutex<StorageClient>, binding: &WeightBind
             .filter_map(|(_, rw_num, ro_num, groups)| {
                 let ro_idx = index_of(opened, ro_num).ok()?;
                 let ro_name = open.regions.get(ro_idx)?.name.clone();
-                Some((rw_num, ro_num, ro_name, groups))
+                Some((ro_idx, rw_num, ro_num, ro_name, groups))
             })
             .collect()
     };
-    for (rw_num, ro_num, ro_name, groups) in pairs {
+    for (ro_idx, rw_num, ro_num, ro_name, groups) in pairs {
         let mut mapped_any = false;
+        let mut mapped_ro = false;
         if let Some(rw_info) = binding.dual_reclaim_info(&groups, rw_num)?
             && rw_info.parked_owned > 0
         {
@@ -528,10 +539,15 @@ fn map_parked_owned_after_grow(head: &Mutex<StorageClient>, binding: &WeightBind
             if single_session {
                 let _ = binding.map_free_segments(&groups, ro_num, ro_info.parked_owned)?;
                 mapped_any = true;
+                mapped_ro = true;
             }
         }
         if mapped_any {
             binding.place_peers(&mut lock(head), Some(&groups))?;
+        }
+        if mapped_ro {
+            let tables = binding.segment_tables(&groups, ro_num)?;
+            let _ = grant_held_with_blocked(&mut lock(head), ro_idx, &tables, blocked_grants)?;
         }
     }
     Ok(())
@@ -2053,6 +2069,7 @@ fn grant_held_with_blocked(
         first = first.saturating_add(segment.units);
     }
     let mut granted = 0usize;
+    let mut granted_end = server_end;
     if !missing.is_empty() && !blocked.contains(&index) {
         let (n, stopped) = grant_contiguous_prefix(head, &name, &missing)?;
         granted = n;
@@ -2060,7 +2077,7 @@ fn grant_held_with_blocked(
             blocked.insert(index);
         }
         if granted > 0 {
-            let granted_end = server_end.saturating_add(
+            granted_end = server_end.saturating_add(
                 missing[..granted]
                     .iter()
                     .map(|&(_, _, units)| units)
@@ -2072,6 +2089,10 @@ fn grant_held_with_blocked(
             }
         }
     }
+    // Keep `opened.segments[index]` strictly within the prefix actually granted at the Storage
+    // Server (`granted_end`, matching `BufferPool::mapped[(client, region)]`) so `ask_resizes`
+    // and `expand_dual_arena` never resize `kv_ro` past `BufferPool::mapped`.
+    expected.retain(|&(_, first, units)| first.saturating_add(units) <= granted_end);
     head.set_local_table(&name, expected);
     Ok(granted)
 }
@@ -2292,12 +2313,25 @@ pub(crate) fn expand_arena(
                 let ro_res = ro_idx
                     .and_then(|i| open.regions.get(i))
                     .map_or(0, |r| r.reserved);
-                (rw, ro, ro_idx, rw_res, ro_res, groups)
+                let max_dual = [rw_idx, ro_idx]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| open.regions.get(i))
+                    .map(|r| r.units.min(r.limit.saturating_sub(r.reserved)))
+                    .min()
+                    .unwrap_or(0);
+                (rw, ro, ro_idx, rw_res, ro_res, max_dual, groups)
             })
     };
-    let Some((rw_num, ro_num, ro_idx, rw_reserved, ro_reserved, groups)) = pair else {
+    let Some((rw_num, ro_num, ro_idx, rw_reserved, ro_reserved, max_dual, groups)) = pair else {
         cancel_local(0, false);
         return Ok(());
+    };
+    let granted_ro_usable = |head: &Mutex<StorageClient>, ro_index: usize| -> Result<u32> {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        let reserved = open.regions.get(ro_index).map_or(0, |r| r.reserved);
+        Ok(mapped_units(reserved, opened.segments.get(ro_index)))
     };
     let target_is_ro = target == ro_num;
     // Never expand retained `kv_ro` from `free_slots` or `RwToRo` while switch reclaim is actively
@@ -2395,8 +2429,22 @@ pub(crate) fn expand_arena(
             }
         }
         binding.place_peers(&mut lock(head), Some(&groups))?;
-        let new_target = if target_is_ro { new_ro } else { new_rw };
-        let new_target_usable = new_target.saturating_sub(target_reserved);
+        // Ensure `BufferPool::segments[kv_ro]` and `BufferPool::mapped[(client, kv_ro)]` cover
+        // every mapped `Immutable`-owned segment BEFORE `Message::Resize(kv_ro, ...)`: resizing
+        // `kv_ro` above granted segments causes both `"is free or in a region"` grant refusals
+        // and `!block_within_client_mapped` `Pin` misses.
+        let mut new_target_usable = if target_is_ro {
+            new_ro.saturating_sub(target_reserved)
+        } else {
+            new_rw.saturating_sub(target_reserved)
+        };
+        if target_is_ro && let Some(ro_index) = ro_idx {
+            let tables = binding.segment_tables(&groups, ro_num)?;
+            let mut blocked = BTreeSet::new();
+            let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+            let ro_granted = granted_ro_usable(head, ro_index)?;
+            new_target_usable = new_target_usable.min(ro_granted);
+        }
         // Sync actual remaining free-pool units before `Resize` (so `in_flight` clearing on a
         // peer-capped `reached < new_target` never leaves phantom `free_units`) and again after
         // `Resize` (so any grown extent plus remaining `new_free` stays exact).
@@ -2456,7 +2504,53 @@ pub(crate) fn expand_arena(
         );
         return Ok(());
     }
-    let bound_segs = cur_donor_segs.saturating_sub(want_segs).max(MIN_DONOR_SEGS);
+    // `BufferPool::pin` enforces `block_within_client_mapped`, which restricts every block in
+    // segmented `kv_ro` to `BufferPool::segments[kv_ro]` (real `column = 0` `Immutable`-owned
+    // granted segments). Never migrate epoch-private `column = 3` `Mutable`-owned handles into
+    // `kv_ro`: doing so cannot be granted into `BufferPool::segments[kv_ro]`, causes every block
+    // placed past `ro_granted` to fail `Pin` (`blocks.rs:620`), and poisons subsequent `Grant`s
+    // with `"is free or in a region"`.
+    //
+    // For `RwToRo` when `free_slots` is empty:
+    // 1. If `kv_rw` still holds borrowed `Immutable`-owned handles (`ro_info.peer_borrowed > 0`),
+    //    reclaim at most `peer_borrowed` of them back to `kv_ro` and re-grant before `Resize`.
+    // 2. Otherwise, if the dual-arena pool is still below `max_dual` (post-switch `GrowRoundJob`
+    //    still creating real `column = 0` segments), defer without touching `kv_rw` so `Grow`
+    //    creates and grants every `kv_ro` segment cleanly.
+    // 3. Otherwise (full steady-state pool), bound `kv_rw` non-preemptively, release idle tail
+    //    `Mutable` segments to Storage Server, and create/grant real `column = 0` segments for
+    //    `kv_ro` in the freed quota.
+    let ro_reclaim_info = if target_is_ro {
+        binding.dual_reclaim_info(&groups, ro_num)?
+    } else {
+        None
+    };
+    let ro_peer_borrowed = ro_reclaim_info.map_or(0, |info| info.peer_borrowed);
+    let ro_convert_via_release = target_is_ro && ro_peer_borrowed == 0;
+    if ro_convert_via_release
+        && ro_units.saturating_add(rw_units).saturating_add(free_units) < max_dual
+    {
+        cancel_local(0, true);
+        tracing::debug!(
+            target,
+            donor,
+            ro_units,
+            rw_units,
+            free_units,
+            max_dual,
+            "deferred RwToRo expansion while GrowRoundJob still creates real Immutable segments"
+        );
+        return Ok(());
+    }
+    let effective_want_segs = if target_is_ro && ro_peer_borrowed > 0 {
+        want_segs.min(ro_peer_borrowed)
+    } else {
+        want_segs
+    };
+
+    let bound_segs = cur_donor_segs
+        .saturating_sub(effective_want_segs)
+        .max(MIN_DONOR_SEGS);
     let bound_units = bound_segs
         .saturating_mul(seg_units)
         .saturating_sub(donor_reserved);
@@ -2483,11 +2577,76 @@ pub(crate) fn expand_arena(
     let keep_donor_segs = new_donor_units.div_ceil(seg_units).max(MIN_DONOR_SEGS);
     let freed_segs = cur_donor_segs.saturating_sub(keep_donor_segs);
     let min_batch = if target_is_ro {
-        want_segs.min(MIN_RO_MIGRATE_BATCH)
+        effective_want_segs.min(MIN_RO_MIGRATE_BATCH)
     } else {
         1
     };
-    if freed_segs >= min_batch {
+    if freed_segs >= min_batch && ro_convert_via_release {
+        // Full-pool `RwToRo` conversion: shrink `kv_rw`, release idle `Mutable` (`column = 3`)
+        // tail segments back to GPU quota, then grow/grant/map real `Immutable` (`column = 0`)
+        // segments for `kv_ro` so `BufferPool::mapped[(client, kv_ro)]` stays exact.
+        let _ = send_resize(
+            donor,
+            keep_donor_segs
+                .saturating_mul(seg_units)
+                .saturating_sub(donor_reserved),
+        )?;
+        if let Some(rw_info) = binding.dual_reclaim_info(&groups, rw_num)? {
+            let keep_rw_owned = rw_info.safe_keep_owned(keep_donor_segs, keep_donor_segs);
+            if keep_rw_owned < rw_info.owned {
+                let _ = binding.release_segments_bounded(
+                    &groups,
+                    rw_num,
+                    keep_rw_owned,
+                    keep_donor_segs,
+                )?;
+                binding.place_peers(&mut lock(head), Some(&groups))?;
+            }
+        }
+        if let Some(tables) = binding.grow_segments(&groups, ro_num, Some(freed_segs))? {
+            binding.place_peers(&mut lock(head), Some(&groups))?;
+            if let Some(ro_index) = ro_idx {
+                let mut blocked = BTreeSet::new();
+                let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+            }
+        }
+        if let Some(after_ro) = binding.dual_reclaim_info(&groups, ro_num)?
+            && after_ro.parked_owned > 0
+        {
+            let _ = binding.map_free_segments(&groups, ro_num, after_ro.parked_owned)?;
+            binding.place_peers(&mut lock(head), Some(&groups))?;
+            if let Some(ro_index) = ro_idx {
+                let tables = binding.segment_tables(&groups, ro_num)?;
+                let mut blocked = BTreeSet::new();
+                let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+            }
+        }
+        let (new_ro, new_rw, new_free) = binding
+            .dual_pool_units(&groups, target)?
+            .map_or((ro_units, rw_units, 0), |(r, w, f, _)| (r, w, f));
+        let total_units = new_ro
+            .saturating_add(new_rw)
+            .saturating_add(new_free)
+            .min(max_dual);
+        let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        let mut ro_usable = new_ro.saturating_sub(target_reserved);
+        if let Some(ro_index) = ro_idx {
+            ro_usable = ro_usable.min(granted_ro_usable(head, ro_index)?);
+        }
+        let reached = send_resize(target, ro_usable)?;
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        tracing::info!(
+            target,
+            donor,
+            converted_segs = freed_segs,
+            reached,
+            new_ro,
+            new_rw,
+            new_free,
+            "converted idle Mutable segments into granted Immutable kv_ro segments"
+        );
+    } else if freed_segs >= min_batch {
         let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
             Ok(migrated) => migrated,
             Err(error) => {
@@ -2523,7 +2682,14 @@ pub(crate) fn expand_arena(
                 binding.place_peers(&mut lock(head), Some(&groups))?;
             }
         }
-        let reached = send_resize(target, new_target_exact.saturating_sub(target_reserved))?;
+        let mut target_usable = new_target_exact.saturating_sub(target_reserved);
+        if target_is_ro && let Some(ro_index) = ro_idx {
+            let tables = binding.segment_tables(&groups, ro_num)?;
+            let mut blocked = BTreeSet::new();
+            let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+            target_usable = target_usable.min(granted_ro_usable(head, ro_index)?);
+        }
+        let reached = send_resize(target, target_usable)?;
         let _ = inbox.send(Message::PoolFree(rw_num, new_free));
         tracing::info!(
             target,
@@ -2698,13 +2864,24 @@ pub(super) fn ask_resizes(
             inbox
                 .send(Message::PoolCapacity(rw_num, total_units))
                 .map_err(|_| stopped(scheduler))?;
+            let ro_granted = targets
+                .iter()
+                .find(|&&(sched, number, _, _)| sched == scheduler && number == ro_num)
+                .map_or(0, |&(_, _, units, _)| units);
             let ro_floor = if ro_units > 0 && max_dual > seg_units {
                 seg_units
             } else {
                 0
             };
             let rw_target = rw_units.min(max_dual.saturating_sub(ro_floor));
-            let ro_target = ro_units.min(max_dual.saturating_sub(rw_target));
+            // Never resize segmented `kv_ro` past the segments granted in
+            // `BufferPool::segments[kv_ro]` (`ro_granted == self.mapped[(client, kv_ro)]`):
+            // resizing `kv_ro` above `ro_granted` via `grow_dual_from_peer` causes every block
+            // committed above `ro_granted` to fail `block_within_client_mapped` on `Pin` and
+            // blocks subsequent `Grant`s with `"is free or in a region"`.
+            let ro_target = ro_units
+                .min(ro_granted)
+                .min(max_dual.saturating_sub(rw_target));
             if ro_active > ro_target {
                 wait_before_resume = true;
             }
