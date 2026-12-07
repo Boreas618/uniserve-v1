@@ -118,9 +118,10 @@ pub(crate) fn release(
             .regions
             .get(index)
             .context("the session states no such region")?;
-        let table = opened.segments.get(index).cloned().unwrap_or_default();
+        let unsegmented = dual_mutable_regions(open).contains(&index);
         let (reserved, part_bytes) = (stated.reserved, stated.part_bytes);
         let groups = groups_of(open, index);
+        let table = region_segment_table(open, opened, binding, index, region, &groups)?;
 
         let end = reserved.saturating_add(units);
         let first = table
@@ -128,7 +129,11 @@ pub(crate) fn release(
             .position(|&(_, start, _)| start.max(reserved) >= end)
             .unwrap_or(table.len());
 
-        let (from, withdrawn) = withdraw_from(&mut head, index, first);
+        let (from, withdrawn) = if unsegmented {
+            (first, Ok(()))
+        } else {
+            withdraw_from(&mut head, index, first)
+        };
         if let Err(refusal) = withdrawn {
             tracing::info!(
                 region,
@@ -264,7 +269,7 @@ pub(crate) fn state_growth(
     binding: &WeightBinding,
     growing: bool,
 ) -> Result<()> {
-    let regions: Vec<(usize, u8, u32, u32, Vec<GroupId>)> = {
+    let regions: Vec<(usize, u8, u32, u32, Vec<GroupId>, bool)> = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
         let pairs = dual_pairs(open, opened);
@@ -276,33 +281,62 @@ pub(crate) fn state_growth(
                 let scheduler = scheduler_of(open, opened, number).ok()?;
                 // The units the region serves, as a promotion resizes it ([`grow_regions`]),
                 // and the units its segments hold now. For a dual-arena `(kv_rw, kv_ro)` pair
-                // sharing one physical pool, compare combined `rw + ro` mapped units against the
-                // shared ceiling so a 100% full pool never reports false outstanding growth.
+                // sharing one physical pool, compare combined `ro + rw + free` mapped units
+                // against the shared ceiling so a 100% full pool never reports false outstanding
+                // growth.
                 let numbered = stated.limit.saturating_sub(stated.reserved);
                 let serves = stated.units.min(numbered);
-                let held = if let Some((_, rw_num, ro_num, _)) = pairs
+                let is_dual = pairs
                     .iter()
-                    .find(|&&(_, rw, ro, _)| number == rw || number == ro)
-                {
-                    let peer_num = if number == *rw_num { *ro_num } else { *rw_num };
-                    let own_held = mapped_units(stated.reserved, opened.segments.get(index));
-                    let peer_held = index_of(opened, peer_num).ok().map_or(0, |peer_idx| {
-                        let peer_reserved = open
-                            .regions
-                            .get(peer_idx)
-                            .map_or(0, |region| region.reserved);
-                        mapped_units(peer_reserved, opened.segments.get(peer_idx))
-                    });
-                    own_held.saturating_add(peer_held)
+                    .any(|&(_, rw, ro, _)| number == rw || number == ro);
+                let fallback_held = if is_dual {
+                    if let Some(&(_, rw_num, ro_num, _)) = pairs
+                        .iter()
+                        .find(|&&(_, rw, ro, _)| number == rw || number == ro)
+                    {
+                        let peer_num = if number == rw_num { ro_num } else { rw_num };
+                        let own_held = mapped_units(stated.reserved, opened.segments.get(index));
+                        let peer_held = index_of(opened, peer_num).ok().map_or(0, |peer_idx| {
+                            let peer_reserved = open
+                                .regions
+                                .get(peer_idx)
+                                .map_or(0, |region| region.reserved);
+                            mapped_units(peer_reserved, opened.segments.get(peer_idx))
+                        });
+                        // On Meta device (no `dual_pool_units`), epoch-private `kv_rw` is
+                        // unsegmented so `ro_mapped > 0` already accounts for the full pair.
+                        if own_held == 0 && peer_held > 0 {
+                            serves
+                        } else {
+                            own_held.saturating_add(peer_held)
+                        }
+                    } else {
+                        mapped_units(stated.reserved, opened.segments.get(index))
+                    }
                 } else {
                     mapped_units(stated.reserved, opened.segments.get(index))
                 };
-                Some((scheduler, number, held, serves, groups_of(open, index)))
+                Some((
+                    scheduler,
+                    number,
+                    fallback_held,
+                    serves,
+                    groups_of(open, index),
+                    is_dual,
+                ))
             })
             .collect()
     };
 
-    for (scheduler, number, held, serves, groups) in regions {
+    for (scheduler, number, fallback_held, serves, groups, is_dual) in regions {
+        let held = if is_dual
+            && let Some((ro_units, rw_units, free_units, _)) =
+                binding.dual_pool_units(&groups, number)?
+        {
+            ro_units.saturating_add(rw_units).saturating_add(free_units)
+        } else {
+            fallback_held
+        };
         let outstanding = held < serves
             && (growing
                 || binding
@@ -412,6 +446,7 @@ pub(crate) fn create_fitting(
     }
 
     let regions = device_regions(head)?;
+    let dual_mutable = dual_mutable_regions(session(head)?.0);
     let primary_regions: BTreeSet<usize> = session(head)?
         .0
         .groups
@@ -489,6 +524,7 @@ pub(crate) fn create_fitting(
         {
             continue;
         }
+        let unsegmented = dual_mutable.contains(&index);
         // On an unsplit batch (`limit.is_none()`, i.e. startup settle or wake), prime one segment
         // first so every local and peer `TransferServer` retains its CUDA context and settles
         // exact `Item::TransferContext` before `fitting_segments` sizes the remaining segments.
@@ -496,7 +532,11 @@ pub(crate) fn create_fitting(
             && let Some(tables) = grow_with_retries(&groups, number, &name, Some(1))?
         {
             binding.place_peers(head, Some(&groups))?;
-            let granted = grant_held(head, index, &tables)?;
+            let granted = if unsegmented {
+                0
+            } else {
+                grant_held(head, index, &tables)?
+            };
             progress += granted.max(1);
         }
         if let Some(bytes) = arena {
@@ -504,12 +544,12 @@ pub(crate) fn create_fitting(
         }
         let tables = grow_with_retries(&groups, number, &name, limit)?;
         let Some(tables) = tables else {
-            // During post-promotion/post-lift `epoch::grow` (`limit.is_some()`), a region whose
-            // ranks already hold their full segment budget (e.g. own-epoch `MutableArena` when a
-            // predecessor withdrew tail segments during switch reclaim) may still have mapped
+            // During post-promotion/post-lift `epoch::grow` (`limit.is_some()`), a segmented
+            // region whose ranks already hold their full segment budget may still have mapped
             // segments missing from the Storage Server's segment table. Re-grant them contiguously
-            // without allocating new rank segments.
-            if limit.is_some() {
+            // without allocating new rank segments. Epoch-private `MutableArena` (`kv_rw`) is
+            // unsegmented and never enters `BufferPool::segments`.
+            if limit.is_some() && !unsegmented {
                 let tables = binding.segment_tables(&groups, number)?;
                 let granted = grant_held(head, index, &tables)?;
                 if granted > 0 {
@@ -525,7 +565,11 @@ pub(crate) fn create_fitting(
         };
         // Where the peers' ranks keep the created units is stated before they are granted.
         binding.place_peers(head, Some(&groups))?;
-        let granted = grant_held(head, index, &tables)?;
+        let granted = if unsegmented {
+            0
+        } else {
+            grant_held(head, index, &tables)?
+        };
         grew_groups.insert(groups.clone());
         if limit.is_none()
             && let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
@@ -538,7 +582,8 @@ pub(crate) fn create_fitting(
         tracing::info!(
             region = %name,
             granted,
-            "the ranks created the segments their quotas hold and the head granted them"
+            unsegmented,
+            "the ranks created the segments their quotas hold"
         );
     }
     Ok(progress)
@@ -550,6 +595,7 @@ pub(crate) fn create_fitting(
 /// ranks that mapped further than a peer rank so every rank agrees on the same prefix.
 pub(crate) fn sync_mapped_tables(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
     let regions = device_regions(head)?;
+    let dual_mutable = dual_mutable_regions(session(head)?.0);
     for (index, number, name, groups) in regions {
         let tables = binding.segment_tables(&groups, number)?;
         let Some(min_held) = tables.iter().flatten().map(|table| table.held).min() else {
@@ -564,6 +610,9 @@ pub(crate) fn sync_mapped_tables(head: &mut StorageClient, binding: &WeightBindi
         if min_held < max_held {
             binding.release_segments(&groups, number, min_held)?;
             binding.place_peers(head, Some(&groups))?;
+        }
+        if dual_mutable.contains(&index) {
+            continue;
         }
         let truncated = {
             let (_, opened) = session(head)?;
@@ -715,7 +764,7 @@ pub(crate) fn settle_warm(
     sync_mapped_tables(head, binding)?;
     create_fitting(head, binding, arena, None)?;
     if arena.is_none() {
-        raise_stated_units_to_mapped(head)?;
+        raise_stated_units_to_mapped(head, binding)?;
     }
     Ok(())
 }
@@ -724,17 +773,31 @@ pub(crate) fn settle_warm(
 /// local `stated.units` covers every segment this engine's ranks actually map (for example, on
 /// same-epoch rollback where startup `divide` saw the epoch's own existing shared `kv_ro`
 /// segments deducted from `alone` and under-split `stated.units`).
-fn raise_stated_units_to_mapped(head: &mut StorageClient) -> Result<()> {
+fn raise_stated_units_to_mapped(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
     let updates: Vec<(usize, u32)> = {
         let (open, opened) = session(head)?;
-        kv_regions(open)
-            .into_iter()
-            .filter_map(|index| {
-                let stated = open.regions.get(index)?;
-                let mapped = mapped_units(stated.reserved, opened.segments.get(index));
-                (mapped > stated.units).then_some((index, mapped))
-            })
-            .collect()
+        let dual_mutable = dual_mutable_regions(open);
+        let mut out = Vec::new();
+        for index in kv_regions(open) {
+            let (Some(stated), Some(&(number, _))) =
+                (open.regions.get(index), opened.regions.get(index))
+            else {
+                continue;
+            };
+            let mapped = if dual_mutable.contains(&index) {
+                let groups = groups_of(open, index);
+                match binding.dual_pool_units(&groups, number)? {
+                    Some((_, rw_units, _, _)) => rw_units,
+                    None => mapped_units(stated.reserved, opened.segments.get(index)),
+                }
+            } else {
+                mapped_units(stated.reserved, opened.segments.get(index))
+            };
+            if mapped > stated.units {
+                out.push((index, mapped));
+            }
+        }
+        out
     };
     for (index, mapped) in updates {
         head.set_region_units(index, mapped)?;
@@ -746,9 +809,15 @@ fn raise_stated_units_to_mapped(head: &mut StorageClient) -> Result<()> {
 /// `Arena::open` so the predecessor could reclaim unshared tail segments while `step_pages`,
 /// `Slots`, warm-up, graph instantiation, and process reservation settled.
 fn import_shared_segments(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
-    let epoch = session(head)?.0.epoch;
+    let (epoch, dual_mutable) = {
+        let open = session(head)?.0;
+        (open.epoch, dual_mutable_regions(open))
+    };
     let regions = device_regions(head)?;
-    for (_index, number, name, groups) in regions {
+    for (index, number, name, groups) in regions {
+        if dual_mutable.contains(&index) {
+            continue;
+        }
         let tables = binding.segment_tables(&groups, number)?;
         let held = tables.iter().flatten().map(|table| table.held).min();
         let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) else {
@@ -908,7 +977,7 @@ pub(crate) fn ready_promotion(
     opening.growth_ms = elapsed_ms(began);
 
     let began = Instant::now();
-    precopy_beside(schedulers, head, epoch)
+    precopy_beside(schedulers, head, binding, epoch)
         .context("pre-copying the predecessor's running requests")?;
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
@@ -920,19 +989,61 @@ pub(crate) fn ready_promotion(
 fn precopy_beside(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
     epoch: u64,
 ) -> Result<()> {
-    let targets: Vec<(usize, u8, u32)> = {
+    let (mut targets, unshared_dual_rw) = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
-        (0..schedulers.len())
+        let targets: Vec<(usize, u8, u32)> = (0..schedulers.len())
             .flat_map(|scheduler| {
                 unshared_kv_units(open, opened, scheduler, epoch)
                     .into_iter()
                     .map(move |(region, units)| (scheduler, region, units))
             })
-            .collect()
+            .collect();
+        // Cross-layout dual-arena targets have an unsegmented epoch-private `kv_rw` whose partner
+        // `kv_ro` holds no predecessor-epoch segments; include `kv_rw`'s live mapped units so
+        // `Message::Precopy` can allocate into `MutableArena`.
+        let mut unshared_dual_rw = Vec::new();
+        for (scheduler, rw_num, ro_num, groups) in dual_pairs(open, opened) {
+            let Ok(ro_idx) = index_of(opened, ro_num) else {
+                continue;
+            };
+            let ro_shared = opened
+                .segments
+                .get(ro_idx)
+                .is_some_and(|segs| segs.iter().any(|(seg, ..)| seg.epoch != epoch));
+            if ro_shared {
+                continue;
+            }
+            let Ok(rw_idx) = index_of(opened, rw_num) else {
+                continue;
+            };
+            let Some(stated) = open.regions.get(rw_idx) else {
+                continue;
+            };
+            let max_served = stated
+                .units
+                .min(stated.limit.saturating_sub(stated.reserved));
+            if max_served > 0
+                && !targets
+                    .iter()
+                    .any(|&(s, r, _)| s == scheduler && r == rw_num)
+            {
+                unshared_dual_rw.push((scheduler, rw_num, max_served, groups));
+            }
+        }
+        (targets, unshared_dual_rw)
     };
+    for (scheduler, rw_num, max_served, groups) in unshared_dual_rw {
+        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&groups, rw_num)? {
+            let units = rw_units.min(max_served);
+            if units > 0 {
+                targets.push((scheduler, rw_num, units));
+            }
+        }
+    }
 
     let mut resizes = Vec::with_capacity(targets.len());
     for (scheduler, region, units) in targets {
@@ -1357,6 +1468,64 @@ pub(super) fn grow_regions(
     reached(ask_resizes(schedulers, head, binding)?)
 }
 
+/// Indices of epoch-private dual-arena mutable KV regions (`kv_rw`, index 0 of a `[kv_rw, kv_ro]`
+/// context class). Their physical `MutableArena` segments (`column = 3`) are per-epoch and never
+/// entered into `BufferPool::segments`.
+pub(crate) fn dual_mutable_regions(open: &Open) -> BTreeSet<usize> {
+    open.groups
+        .iter()
+        .flat_map(|group| group.regions.iter().zip(&open.classes))
+        .filter(|(_, class)| class.context.is_some() || class.units > 0)
+        .filter_map(|(regions, _)| {
+            if regions.len() >= 2 && regions[0] != regions[1] {
+                let rw = usize::from(regions[0]);
+                open.regions
+                    .get(rw)
+                    .is_some_and(|r| r.tier == Medium::Device)
+                    .then_some(rw)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Authoritative mapped segment table `(segment, first_unit, units)` for device KV region `index`.
+/// Shared segmented regions (`kv` in `Off` mode and `kv_ro` in `Always` mode) read
+/// `opened.segments[index]`; epoch-private unsegmented `kv_rw` reads its live mapped segments
+/// from `binding.segment_tables` (falling back to `opened.segments[index]` in rankless tests).
+pub(crate) fn region_segment_table(
+    open: &Open,
+    opened: &Opened,
+    binding: &WeightBinding,
+    index: usize,
+    number: u8,
+    groups: &[GroupId],
+) -> Result<Segments> {
+    if !dual_mutable_regions(open).contains(&index) {
+        return Ok(opened.segments.get(index).cloned().unwrap_or_default());
+    }
+    let tables = binding.segment_tables(groups, number)?;
+    let held = tables.iter().flatten().map(|table| table.held).min();
+    if let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) {
+        let mut first = 0u32;
+        let mut entries = Vec::with_capacity(held as usize);
+        for seg in table.segments.iter().take(held as usize) {
+            entries.push((
+                Segment {
+                    epoch: seg.epoch,
+                    ordinal: seg.ordinal,
+                },
+                first,
+                seg.units,
+            ));
+            first = first.saturating_add(seg.units);
+        }
+        return Ok(entries);
+    }
+    Ok(opened.segments.get(index).cloned().unwrap_or_default())
+}
+
 /// Dual-arena `(scheduler, rw_number, ro_number, groups)` pairs declared in `open`/`opened`.
 type DualPair = (usize, u8, u8, Vec<GroupId>);
 
@@ -1523,8 +1692,23 @@ pub(crate) fn expand_arena(
     // tail segments across the frontier off the worker step thread, refresh `Place`, then resize
     // `target`. Keep the bound deadline tight (150 ms) so pinned tails fail fast and the verified
     // `DualExpandPolicy` marks `donor_pinned` until `DonorFreed` arrives.
+    // Keep at least 1 segment mapped in both `ImmutableArena` (segment 0 at `VA_ARENA_BASE + 0`
+    // is the padding-gather page read whenever a bucket's padding row gathers `NO_PAGE -> 0`, and
+    // is also required to keep publishing blocks) and `MutableArena` (active token writes).
+    const MIN_DONOR_SEGS: u32 = 1;
     let cur_donor_segs = cur_donor / seg_units;
-    let bound_segs = cur_donor_segs.saturating_sub(want_segs);
+    if cur_donor_segs <= MIN_DONOR_SEGS {
+        let _ = send_resize(target, cur_target)?;
+        tracing::debug!(
+            target,
+            donor,
+            cur_target,
+            cur_donor,
+            "dual-arena donor is at minimum 1-segment floor; kept current bounds"
+        );
+        return Ok(());
+    }
+    let bound_segs = cur_donor_segs.saturating_sub(want_segs).max(MIN_DONOR_SEGS);
     let bound_units = bound_segs.saturating_mul(seg_units);
     let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
     inbox
@@ -1546,7 +1730,7 @@ pub(crate) fn expand_arena(
         scheduler::Bounded::Unkept { .. } => cur_donor,
     };
 
-    let keep_donor_segs = new_donor_units.div_ceil(seg_units);
+    let keep_donor_segs = new_donor_units.div_ceil(seg_units).max(MIN_DONOR_SEGS);
     let freed_segs = cur_donor_segs.saturating_sub(keep_donor_segs);
     if freed_segs > 0 {
         let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
@@ -1667,6 +1851,7 @@ pub(super) fn ask_resizes(
         let head = lock(head);
         let (open, opened) = session(&head)?;
         let kv = kv_regions(open);
+        let dual_mutable = dual_mutable_regions(open);
         let pairs = dual_pairs(open, opened);
 
         let mut targets = Vec::new();
@@ -1685,13 +1870,15 @@ pub(super) fn ask_resizes(
             let numbered = stated.limit.saturating_sub(stated.reserved);
             let max_served = stated.units.min(numbered);
             let mut units = max_served;
-            // A region of the KV planes takes no unit past the segments this engine's ranks
-            // map: the space's free ranges may hold units of segments only another epoch's
+            // A segmented region of the KV planes takes no unit past the segments this engine's
+            // ranks map: the space's free ranges may hold units of segments only another epoch's
             // ranks created (a target's tail, which its promotion grew the shared region
             // into), and a promotion of this engine at a rollback shrinks the region off
             // them, so its blocks never lie in memory its ranks do not map, and the
-            // segments leave the space once their epoch's storage is gone.
-            if kv.contains(&index) {
+            // segments leave the space once their epoch's storage is gone. Epoch-private `kv_rw`
+            // is unsegmented and bounded directly below from `dual_pool_units` (or `max_served -
+            // ro_units` on Meta device).
+            if kv.contains(&index) && !dual_mutable.contains(&index) {
                 units = units.min(mapped_units(stated.reserved, opened.segments.get(index)));
             }
             targets.push((scheduler, number, units, max_served));
@@ -1704,12 +1891,23 @@ pub(super) fn ask_resizes(
     // and `kv_ro` `Resize` to actual currently mapped segments so `BufferPool` never places a page
     // into an unmapped VA slot.
     for (scheduler, rw_num, ro_num, groups) in pairs {
-        if let Some((ro_units, rw_units, free_units, _)) =
+        if let Some((ro_units, rw_units, free_units, seg_units)) =
             binding.dual_pool_units(&groups, rw_num)?
         {
             let shared = dual_pair_shared(binding, &groups, rw_num, ro_num)?;
             let sessions = if shared { 2 } else { 1 };
-            let total_units = ro_units.saturating_add(rw_units).saturating_add(free_units);
+            let max_dual = targets
+                .iter()
+                .filter(|&&(sched, number, _, _)| {
+                    sched == scheduler && (number == rw_num || number == ro_num)
+                })
+                .map(|&(_, _, _, max_served)| max_served)
+                .min()
+                .unwrap_or(0);
+            let total_units = ro_units
+                .saturating_add(rw_units)
+                .saturating_add(free_units)
+                .min(max_dual);
             let inbox = schedulers
                 .get(scheduler)
                 .ok_or_else(|| stopped(scheduler))?;
@@ -1722,14 +1920,49 @@ pub(super) fn ask_resizes(
             inbox
                 .send(Message::PoolCapacity(rw_num, total_units))
                 .map_err(|_| stopped(scheduler))?;
-            for (sched, number, units, max_served) in &mut targets {
+            let ro_floor = if ro_units > 0 && max_dual > seg_units {
+                seg_units
+            } else {
+                0
+            };
+            let rw_target = rw_units.min(max_dual.saturating_sub(ro_floor));
+            let ro_target = ro_units.min(max_dual.saturating_sub(rw_target));
+            for (sched, number, units, _) in &mut targets {
                 if *sched != scheduler {
                     continue;
                 }
                 if *number == rw_num {
-                    *units = rw_units.min(*max_served);
+                    *units = rw_target;
                 } else if *number == ro_num {
-                    *units = ro_units.min(*max_served);
+                    *units = ro_target;
+                }
+            }
+            // When `ro` is shrinking relative to its mapped extent (for example, an explicit
+            // `arena_bytes` halving promotion), send `ro`'s shrink before `rw`'s resize so
+            // `BufferPool::resize`'s dual-pair capacity cap sees the freed `ro` budget first.
+            if ro_target < ro_units {
+                let rw_pos = targets
+                    .iter()
+                    .position(|&(sched, number, _, _)| sched == scheduler && number == rw_num);
+                let ro_pos = targets
+                    .iter()
+                    .position(|&(sched, number, _, _)| sched == scheduler && number == ro_num);
+                if let (Some(rw_i), Some(ro_i)) = (rw_pos, ro_pos)
+                    && rw_i < ro_i
+                {
+                    targets.swap(rw_i, ro_i);
+                }
+            }
+        } else {
+            // Meta/rankless path (no `DualPool`): bound unsegmented `kv_rw` to the remaining
+            // physical budget beside `kv_ro` so `units(kv_rw) + units(kv_ro) == max_served`.
+            let ro_units = targets
+                .iter()
+                .find(|&&(sched, number, _, _)| sched == scheduler && number == ro_num)
+                .map_or(0, |&(_, _, units, _)| units);
+            for (sched, number, units, max_served) in &mut targets {
+                if *sched == scheduler && *number == rw_num {
+                    *units = max_served.saturating_sub(ro_units);
                 }
             }
         }

@@ -1794,6 +1794,7 @@ impl BufferPool {
                     ledger: pt.ledger,
                     arena: pt.arena,
                     set: pt.set,
+                    writer: pt.writer,
                     pages: pt.pages.clone(),
                 }),
                 encoding: block.encoding,

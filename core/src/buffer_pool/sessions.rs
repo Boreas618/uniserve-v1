@@ -2173,7 +2173,7 @@ impl BufferPool {
                 found_num
             }
             None => {
-                let space = self.space(region);
+                let space = self.space(region, false);
                 self.open_region_with(
                     region.name.as_str(),
                     Medium::Host,
@@ -2465,9 +2465,10 @@ impl BufferPool {
         {
             let stated = &open.regions[rj];
             let known = self.region_number(stated.name.as_str());
+            let grant_full = Self::is_open_dual_mutable(open, rj);
             let space = match known {
                 Some(num) => self.regions[num as usize].space,
-                None => self.space(stated),
+                None => self.space(stated, grant_full),
             };
             let limit = self.stated_limit(stated);
             let numbering = (space, stated.unit_bytes, (stated.reserved, limit));
@@ -2695,8 +2696,48 @@ impl BufferPool {
         out
     }
 
-    /// The number of the memory space a region of a layout states.
-    fn space(&mut self, stated: &crate::storage::Region) -> (sp: u8)
+    /// Whether `open.regions[region_idx]` is the epoch-private mutable arena (`kv_rw`, index 0) of
+    /// a dual-arena context class `[kv_rw, kv_ro]`. Its physical segments are private to each
+    /// engine epoch (never entered into `self.segments`), while its space quota covers its full
+    /// numbering so `Resize` tracks each epoch's mapped `MutableArena` without cross-epoch
+    /// segment-table collisions.
+    fn is_open_dual_mutable(open: &Open, region_idx: usize) -> bool {
+        if region_idx >= open.regions.len()
+            || !medium_eq(open.regions[region_idx].tier, Medium::Device)
+        {
+            return false;
+        }
+        let mut g: usize = 0;
+        while g < open.groups.len()
+            invariant
+                0 <= g <= open.groups@.len(),
+            decreases open.groups@.len() - g,
+        {
+            let group = &open.groups[g];
+            let mut c: usize = 0;
+            while c < open.classes.len() && c < group.regions.len()
+                invariant
+                    0 <= c,
+                decreases open.classes@.len() - c,
+            {
+                if open.classes[c].context.is_some()
+                    && group.regions[c].len() == 2
+                    && (group.regions[c][0] as usize) == region_idx
+                    && (group.regions[c][1] as usize) != region_idx
+                {
+                    return true;
+                }
+                c = c + 1;
+            }
+            g = g + 1;
+        }
+        false
+    }
+
+    /// The number of the memory space a region of a layout states. When `grant_full` is true for
+    /// an unsegmented device region (the epoch-private `MutableArena` of a dual-arena pair), the
+    /// space's quota covers `[reserved, limit)` while the region still opens at `stated.units`.
+    fn space(&mut self, stated: &crate::storage::Region, grant_full: bool) -> (sp: u8)
         requires
             old(self).inv(),
         ensures
@@ -2732,7 +2773,7 @@ impl BufferPool {
         if stated.segments.len() > 0 {
             return space;
         }
-        let end = if medium_eq(stated.tier, Medium::Host) {
+        let end = if medium_eq(stated.tier, Medium::Host) || grant_full {
             stated.limit
         } else {
             sat_add_u32(stated.reserved, stated.units)
@@ -3357,8 +3398,23 @@ impl BufferPool {
                 let name = *self.ledgers.key_at(lidx);
                 let lessee = self.ledgers.val_at(lidx).lessee();
                 if lessee.0 == client || self.sessions_find(lessee.0).is_none() {
+                    let prev_client = lessee.0;
+                    let ledger_arenas = self.ledgers.val_at(lidx).arenas();
+                    let mut arena_ids: Vec<u32> = Vec::with_capacity(ledger_arenas.len());
+                    let mut ai: usize = 0;
+                    while ai < ledger_arenas.len()
+                        invariant
+                            0 <= ai <= ledger_arenas@.len(),
+                        decreases ledger_arenas@.len() - ai,
+                    {
+                        arena_ids.push(ledger_arenas[ai].index());
+                        ai = ai + 1;
+                    }
                     let effects = self.ledger_take(name, super::arena::Input::Lease { lessee: queue });
                     self.apply(effects);
+                    if prev_client != client {
+                        self.purge_dual_mutable_on_takeover(name, arena_ids.as_slice());
+                    }
                 }
             } else if owned.len() > 0 {
                 if let Some(ledger) = super::arena::Arenas::new(queue, &owned) {

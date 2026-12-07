@@ -209,6 +209,37 @@ fn stated_of(engine: &Engine, names: &BTreeSet<String>) -> BTreeMap<String, u32>
         .collect()
 }
 
+/// Verifies that `actual` (`held` units reported by the buffer pool) matches `engine`'s stated
+/// served sizes: non-KV shared regions (e.g. host KV) match `stated` exactly, while a dual-arena
+/// `[kv_rw, kv_ro]` pair sharing one physical pool conserves `actual[kv_rw] + actual[kv_ro] ==
+/// stated[kv_rw]`.
+fn assert_matches_stated(
+    engine: &Engine,
+    shared: &BTreeSet<String>,
+    actual: &BTreeMap<String, u32>,
+) {
+    let expected = stated_of(engine, shared);
+    let head = service::lock(engine.head.as_ref().unwrap());
+    let (open, _) = head.session().unwrap();
+    let kv = kv_regions(open);
+    if kv.len() == 2 {
+        let rw_name = &open.regions[kv[0]].name;
+        let ro_name = &open.regions[kv[1]].name;
+        assert_eq!(
+            actual[rw_name] + actual[ro_name],
+            expected[rw_name],
+            "dual-arena physical conservation mismatch: actual={actual:?} expected={expected:?}"
+        );
+        for (name, &units) in &expected {
+            if name != rw_name && name != ro_name {
+                assert_eq!(actual.get(name), Some(&units), "{name}");
+            }
+        }
+    } else {
+        assert_eq!(actual, &expected);
+    }
+}
+
 /// The cache's size is no layout: a target of the serving epoch's layout that states half its
 /// arena names the regions the serving engine's session names, and its start parks it with
 /// every region the two share at the serving epoch's size, so the serving epoch keeps its
@@ -218,15 +249,20 @@ fn stated_of(engine: &Engine, names: &BTreeSet<String>) -> BTreeMap<String, u32>
 fn a_target_of_the_same_layout_resizes_the_shared_regions_once_it_is_promoted() {
     let server = StorageServer::start();
     let (serving, target, reader) = update(&server);
+    let before = held(&server, &reader, &stated(&serving).into_keys().collect());
     let target = start_on_meta(&server, &target);
     let shared = shared(&serving, &target);
-    let before = stated_of(&serving, &shared);
+    let before: BTreeMap<String, u32> = before
+        .into_iter()
+        .filter(|(name, _)| shared.contains(name))
+        .collect();
+    assert_matches_stated(&serving, &shared, &before);
     assert_eq!(held(&server, &reader, &shared), before);
 
     // The switch: the target opens admission, sized as it states.
     open_admission(&target);
-    let ours = stated_of(&target, &shared);
-    assert_eq!(held(&server, &reader, &shared), ours);
+    let ours = held(&server, &reader, &shared);
+    assert_matches_stated(&target, &shared, &ours);
 
     // The commit: the serving engine drains beside the target and ends.
     drain_beside(&serving);
@@ -264,13 +300,19 @@ fn a_target_abandoned_before_its_promotion_leaves_every_shared_region_at_the_ser
 fn a_rollback_restores_the_serving_size_of_every_shared_region() {
     let server = StorageServer::start();
     let (serving, target, reader) = update(&server);
+    let before = held(&server, &reader, &stated(&serving).into_keys().collect());
     let target = start_on_meta(&server, &target);
     let shared = shared(&serving, &target);
-    let before = stated_of(&serving, &shared);
+    let before: BTreeMap<String, u32> = before
+        .into_iter()
+        .filter(|(name, _)| shared.contains(name))
+        .collect();
+    assert_matches_stated(&serving, &shared, &before);
     assert_eq!(held(&server, &reader, &shared), before);
 
     open_admission(&target);
-    assert_eq!(held(&server, &reader, &shared), stated_of(&target, &shared));
+    let ours = held(&server, &reader, &shared);
+    assert_matches_stated(&target, &shared, &ours);
     drain_beside(&serving);
 
     // The rollback: the drained serving engine is promoted again, and the target drains and ends.
@@ -349,16 +391,18 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     );
     assert_eq!(next_opened.regions[kv].0, opened.regions[kv].0);
     assert_eq!(next_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
-    let units: u32 = next_opened.segments[kv]
+    // Epoch-private `kv_rw` stays unsegmented; shared `kv_ro` holds the granted ImmutableArena
+    // segments (`ro_units == limit - warm_rw`).
+    assert!(next_opened.segments[kv].is_empty());
+    let ro_units: u32 = next_opened.segments[kv_ro]
         .iter()
-        .chain(&next_opened.segments[kv_ro])
         .map(|(_, _, units)| units)
         .sum();
-    assert_eq!(units, limit);
+    let (expected_ro, _) = crate::memory::pool::initial_dual_seed(limit, (0, 0), limit);
+    assert_eq!(ro_units, expected_ro);
     assert!(
-        next_opened.segments[kv]
+        next_opened.segments[kv_ro]
             .iter()
-            .chain(&next_opened.segments[kv_ro])
             .all(|(segment, _, _)| segment.epoch == launch.epoch)
     );
     next.close().unwrap();
@@ -414,6 +458,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let serving = start(&launch, &storage, built_in_schedule(), liveness).unwrap();
     let (open, opened) = session(&serving);
     let kv = kv_regions(&open)[0];
+    let kv_ro = kv_regions(&open)[1];
 
     let mut parked = launch.clone();
     parked.engine = launch.engine + 1;
@@ -426,8 +471,9 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let (standby_open, standby_opened) = session(&standby);
     assert_eq!(standby_open.regions[kv].name, open.regions[kv].name);
     assert_eq!(standby_opened.regions[kv].0, opened.regions[kv].0);
-    assert!(!opened.segments[kv].is_empty());
-    assert_eq!(standby_opened.segments[kv], opened.segments[kv]);
+    assert!(opened.segments[kv].is_empty());
+    assert!(standby_opened.segments[kv].is_empty());
+    assert_eq!(standby_opened.segments[kv_ro], opened.segments[kv_ro]);
     let slots = |open: &storage::runtime::Open| {
         open.regions[usize::from(open.groups[0].slots)].name.clone()
     };
@@ -446,6 +492,75 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
             .all(|(_, output)| !matches!(output, crate::scheduler::Output::Failed(_))),
         "{outputs:?}"
     );
+}
+
+/// Regression test for Defect A: 2-hop same-layout `WriteProtection::Always` succession
+/// (`epoch 1 -> epoch 2 -> epoch 3`) over a real `StorageServer` succeeds cleanly with zero
+/// `kv_rw` segment-table collisions, preserves shared `kv_ro` segments across all 3 epochs, and
+/// leaves `kv_rw` unsegmented throughout.
+#[test]
+fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collision() {
+    let server = StorageServer::start();
+    let mut epoch1_args = launch();
+    epoch1_args.engine_config.device.device = proto::config::DeviceKind::Meta;
+    epoch1_args.engine_config.kv_cache.arena_bytes = NonZeroU64::new(SERVING_ARENA_BYTES);
+    epoch1_args.engine_config.kv_cache.write_protection = proto::config::WriteProtection::Always;
+
+    let engine1 = start_on_meta(&server, &epoch1_args);
+    open_admission(&engine1);
+
+    let (kv, kv_ro, ro_segs_1) = {
+        let head = service::lock(engine1.head.as_ref().unwrap());
+        let (open, opened) = head.session().unwrap();
+        let regs = kv_regions(open);
+        assert_eq!(regs.len(), 2);
+        assert!(opened.segments[regs[0]].is_empty());
+        assert!(!opened.segments[regs[1]].is_empty());
+        (regs[0], regs[1], opened.segments[regs[1]].clone())
+    };
+
+    // Hop 1: Epoch 2 starts with the SAME layout beside Epoch 1, promotes, and Epoch 1 closes.
+    let mut epoch2_args = epoch1_args.clone();
+    epoch2_args.epoch = 2;
+    epoch2_args.engine = 2;
+    epoch2_args.predecessor = Some(proto::request::wire::Predecessor {
+        epoch: 1,
+        ..Default::default()
+    });
+    let engine2 = start_on_meta(&server, &epoch2_args);
+    assert_eq!(engine2.shares_regions, Some(true));
+    open_admission(&engine2);
+    drain_beside(&engine1);
+    close(engine1);
+
+    {
+        let head = service::lock(engine2.head.as_ref().unwrap());
+        let (_, opened) = head.session().unwrap();
+        assert!(opened.segments[kv].is_empty());
+        assert_eq!(opened.segments[kv_ro], ro_segs_1);
+    }
+
+    // Hop 2: Epoch 3 starts with the SAME layout beside Epoch 2, promotes, and Epoch 2 closes.
+    let mut epoch3_args = epoch1_args.clone();
+    epoch3_args.epoch = 3;
+    epoch3_args.engine = 3;
+    epoch3_args.predecessor = Some(proto::request::wire::Predecessor {
+        epoch: 2,
+        ..Default::default()
+    });
+    let engine3 = start_on_meta(&server, &epoch3_args);
+    assert_eq!(engine3.shares_regions, Some(true));
+    open_admission(&engine3);
+    drain_beside(&engine2);
+    close(engine2);
+
+    {
+        let head = service::lock(engine3.head.as_ref().unwrap());
+        let (_, opened) = head.session().unwrap();
+        assert!(opened.segments[kv].is_empty());
+        assert_eq!(opened.segments[kv_ro], ro_segs_1);
+    }
+    close(engine3);
 }
 
 /// The released Qwen3.6 checkpoint (`Qwen3_5MoeForConditionalGeneration`) whose headers the

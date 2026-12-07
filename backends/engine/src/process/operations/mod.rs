@@ -148,15 +148,17 @@ pub(crate) fn shrink_for_limits(
     {
         let head = lock(head);
         let (open, opened) = epoch::session(&head)?;
+        let dual_mutable = epoch::dual_mutable_regions(open);
         for index in epoch::kv_regions(open) {
-            let (Some(stated), Some(&(number, _)), Some(table)) = (
-                open.regions.get(index),
-                opened.regions.get(index),
-                opened.segments.get(index),
-            ) else {
+            let (Some(stated), Some(&(number, _))) =
+                (open.regions.get(index), opened.regions.get(index))
+            else {
                 continue;
             };
-            let rooms = binding.device_rooms(&epoch::groups_of(open, index), number)?;
+            let unsegmented = dual_mutable.contains(&index);
+            let groups = epoch::groups_of(open, index);
+            let table = epoch::region_segment_table(open, opened, binding, index, number, &groups)?;
+            let rooms = binding.device_rooms(&groups, number)?;
             for (gpu, room, _) in &rooms {
                 gpu_rooms.entry(*gpu).or_insert(*room);
             }
@@ -199,7 +201,7 @@ pub(crate) fn shrink_for_limits(
 
             let scheduler = epoch::scheduler_of(open, opened, number)?;
             let kept = start.saturating_sub(stated.reserved);
-            releases.push((index, number, scheduler, first, kept));
+            releases.push((index, number, scheduler, first, kept, unsegmented));
         }
     }
 
@@ -213,7 +215,7 @@ pub(crate) fn shrink_for_limits(
         }
     }
 
-    for (index, number, scheduler, first, kept) in releases {
+    for (index, number, scheduler, first, kept, unsegmented) in releases {
         // The region gives back its units from the segment's first on; the requests that hold
         // some of them run on, and the scheduler responds once the region reached the units it
         // keeps, which it does as they let them go.
@@ -267,12 +269,13 @@ pub(crate) fn shrink_for_limits(
         // running without paying per-chunk RPC/unmap overhead.
         let (from, withdrawn, groups) = {
             let mut head = lock(head);
-            let (from, withdrawn) = epoch::withdraw_from(&mut head, index, first);
-            (
-                from,
-                withdrawn,
-                epoch::groups_of(epoch::session(&head)?.0, index),
-            )
+            let groups = epoch::groups_of(epoch::session(&head)?.0, index);
+            if unsegmented {
+                (first, Ok(()), groups)
+            } else {
+                let (from, withdrawn) = epoch::withdraw_from(&mut head, index, first);
+                (from, withdrawn, groups)
+            }
         };
         // What the head withdrew is released whatever stopped the withdrawals.
         binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;

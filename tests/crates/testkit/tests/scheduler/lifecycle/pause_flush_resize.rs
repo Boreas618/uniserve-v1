@@ -1141,8 +1141,7 @@ fn dual_arena_pool_capacity_admits_long_prompt_and_emits_expand_arena() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    // Grant the remaining 20 shared physical segments into `kv-0`'s space and declare total = 24.
-    harness.grant("kv-0", 1, 4, 20);
+    // Epoch-private `kv-0` already holds its full 24-unit space quota at `admit`; declare total = 24.
     harness.apply(Message::PoolCapacity(rw, 24));
 
     // A 36-token prompt needs 9 blocks (> seed rw = 4, <= shared pool 24): must NOT be refused.
@@ -1216,7 +1215,6 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.grant("kv-0", 1, 16, 32);
     harness.apply(Message::PoolCapacity(rw, 64));
 
     let mut cur_rw: u32 = 16;

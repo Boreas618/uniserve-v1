@@ -239,12 +239,12 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/pages.rs",
-                    old="""            let eff_wanted = match peer_cap {
+                    old="""            let mut eff_wanted = match peer_cap {
                 Some(cap) if cap < wanted => cap,
                 _ => wanted,
             };""",
                     new="""            let _ = peer_cap;
-            let eff_wanted = wanted;""",
+            let mut eff_wanted = wanted;""",
                 ),
             ),
         ),
@@ -373,6 +373,41 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                     rel_path="core/src/buffer_pool/sessions.rs",
                     old="        self.clear_imported_for_client(client);",
                     new="        let _ = client;",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="DualMutableQuotaIgnored",
+            expected_prop="DualMutableUnsegmented",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="        let end = if medium_eq(stated.tier, Medium::Host) || grant_full {",
+                    new="        let end = if medium_eq(stated.tier, Medium::Host) {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="ForeignDualMutablePin",
+            expected_prop="DualMutablePrivate",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/mod.rs",
+                    old="                && !self.block_in_foreign_dual_mutable(client, bid)",
+                    new="                && true",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="StaleDualMutableTakeover",
+            expected_prop="DualMutableTakeoverPurge",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="        if prev_client != queue.0 {\n"
+                    "            self.purge_dual_mutable_on_takeover(ledger, arena_ids.as_slice());\n"
+                    "        }",
+                    new="        let _ = (prev_client, &arena_ids);",
                 ),
             ),
         ),

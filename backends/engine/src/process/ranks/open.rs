@@ -203,24 +203,43 @@ fn open_rank(
             // physical budget (`ro + rw == total`, 0 extra HBM).
             if let Some((_, ro_table)) = ro_spec {
                 let existing_ro: u32 = ro_table.iter().map(|&(_, _, u)| u).sum();
-                let existing_rw: u32 = rw_table.iter().map(|&(_, _, u)| u).sum();
-                let existing_total = existing_ro.saturating_add(existing_rw);
-                let creates = !standing_by
-                    && (!rank.replaces || (ro_table.is_empty() && rw_table.is_empty()));
-                let target_total = if creates {
-                    rank.first.min(units).max(existing_total)
+                let warm_rw = crate::memory::pool::warm_rw_segments(units);
+                let creates = !standing_by && (!rank.replaces || ro_table.is_empty());
+                let (target_ro, target_rw) = if ro_table.is_empty() {
+                    let target_total = if creates { rank.first.min(units) } else { 0 };
+                    crate::memory::pool::initial_dual_seed(units, (0, 0), target_total)
                 } else {
-                    existing_total
+                    // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
+                    // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always
+                    // epoch-private and never enters `BufferPool::segments`. Import every existing
+                    // `ro_table` segment, create additional `ro` segments only when `!standing_by
+                    // && !replaces` and `rank.first` asks beyond `existing_ro + warm_rw`, and seed
+                    // this epoch's own `MutableArena` for warm-up (grown to `warm_rw` in
+                    // `epoch::settle_warm`).
+                    let target_total = if creates {
+                        rank.first.min(units).max(existing_ro)
+                    } else {
+                        existing_ro
+                    };
+                    let ideal_ro = target_total.saturating_sub(warm_rw.min(target_total));
+                    let target_ro = ideal_ro.max(existing_ro).min(units);
+                    let room_rw = units.saturating_sub(target_ro);
+                    let seed_rw = if !creates || room_rw == 0 {
+                        0
+                    } else {
+                        rank.first.max(1).min(warm_rw).min(room_rw)
+                    };
+                    (target_ro, seed_rw)
                 };
-                let (target_ro, target_rw) = crate::memory::pool::initial_dual_seed(
-                    units,
-                    (existing_ro, existing_rw),
-                    target_total,
-                );
 
-                let (ro_segs, ro_new) = if target_ro == 0 && ro_table.is_empty() && target_rw > 0 {
-                    // With `target_total == 1`, all physical segments belong to `MutableArena`;
-                    // `ImmutableArena` reserves its VA layout with all segments initially unmapped.
+                let (ro_segs, ro_new) = if target_ro == 0
+                    && ro_table.is_empty()
+                    && (target_rw > 0 || standing_by || rank.replaces)
+                {
+                    // With `target_total == 1` (all physical segments in `MutableArena`) or a
+                    // standby/relaunch opening beside a 1-unit serving epoch whose `ro_table` is
+                    // empty, `ImmutableArena` reserves its VA layout with all segments initially
+                    // unmapped.
                     let mut segs =
                         crate::memory::pool::segments::own(epoch, units, rank.unit, rank.unit)
                             .ok_or_else(|| {
@@ -235,9 +254,17 @@ fn open_rank(
                 } else {
                     plane_segments(epoch, (units, target_ro), rank.unit, rank.unit, ro_table)?
                 };
-                let (rw_segs, rw_new) =
-                    plane_segments(epoch, (units, target_rw), rank.unit, rank.unit, rw_table)?;
-                let rw_held_segs = rw_segs.iter().filter(|p| p.create).count() as u32;
+                // `MutableArena` segments are epoch-private (`column = 3`, own `epoch`): compute
+                // how many local segments `Arena::open` maps (`0` when `target_rw == 0`, e.g. on
+                // standby or relaunch before `settle_warm`), and return `Segments::new()` so
+                // `head.grant` never inserts private `kv_rw` segments into `BufferPool::segments`.
+                let rw_held_segs = if target_rw == 0 {
+                    0
+                } else {
+                    let (rw_segs, _) =
+                        plane_segments(epoch, (units, target_rw), rank.unit, rank.unit, &[])?;
+                    rw_segs.iter().filter(|p| p.create).count() as u32
+                };
                 // On a same-layout switch beside a live predecessor (`!standing_by && !replaces`),
                 // map only segment 0 of `ImmutableArena` before warm-up/graph instantiation so the
                 // predecessor keeps `1..` unshared and reclaimable while `Slots` and graphs settle;
@@ -249,7 +276,7 @@ fn open_rank(
                 .then_some(1);
                 (
                     Some(ro_segs),
-                    rw_new,
+                    Segments::new(),
                     Some(ro_new),
                     Some(rw_held_segs),
                     defer_shared,
