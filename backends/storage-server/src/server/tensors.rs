@@ -20,6 +20,11 @@ use super::{Attachment, Handling, Server, invalid, resource};
 use crate::ClientId;
 use crate::memory;
 
+/// Maximum number of settlement-time reclaim retries per worker device allocation request if the
+/// Transfer Server reports a larger observed VMM size (e.g., before granularity is known) or
+/// concurrent device reservations consume headroom while the allocation was in flight.
+const MAX_SETTLEMENT_RETRIES: u8 = 4;
+
 /// Linear ledger token carried by a pending device allocation until the Transfer Server reports
 /// its outcome.
 enum PendingAlloc {
@@ -28,6 +33,13 @@ enum PendingAlloc {
         segment: Option<Segment>,
     },
     Batch(AllocateBatch),
+}
+
+/// Result of settling a completed allocation (`Input::Allocated` / `Input::AllocatedBatch`)
+/// against [`DeviceStorage`].
+struct GrantOutcome {
+    handling: Handling,
+    quota_or_device_refused: bool,
 }
 
 /// Refusal classification for [`Server::try_reserve_immediate`].
@@ -48,6 +60,7 @@ pub(super) struct Pending {
     client: ClientId,
     request: u64,
     gpu: [u8; 16],
+    settlement_retries: u8,
 }
 
 /// Who reserves on a GPU's quota ([`Server::reserve`]).
@@ -613,6 +626,45 @@ impl Server {
         ))
     }
 
+    /// Exact physical byte size the Transfer Server's VMM allocator allocates for `bytes` on
+    /// `gpu`, matching `transfer::device_storage` (`bytes.checked_next_multiple_of(granularity)`).
+    fn physical_device_bytes(&self, gpu: [u8; 16], bytes: u64) -> Result<u64, (ErrorKind, String)> {
+        let gran = self.gpu_granularity(gpu);
+        bytes.checked_next_multiple_of(gran).ok_or_else(|| {
+            (
+                ErrorKind::Resource,
+                format!("allocating {bytes} bytes of storage: granularity alignment overflow"),
+            )
+        })
+    }
+
+    /// Exact per-storage physical byte sizes and their sum for a device batch allocation on `gpu`.
+    fn physical_device_batch(
+        &self,
+        gpu: [u8; 16],
+        sizes: &[u64],
+    ) -> Result<(Vec<u64>, u64), (ErrorKind, String)> {
+        let gran = self.gpu_granularity(gpu);
+        let mut physical_sizes = Vec::with_capacity(sizes.len());
+        let mut total_bytes: u64 = 0;
+        for &bytes in sizes {
+            let aligned = bytes.checked_next_multiple_of(gran).ok_or_else(|| {
+                (
+                    ErrorKind::Resource,
+                    "allocating storage batch: granularity alignment overflow".into(),
+                )
+            })?;
+            total_bytes = total_bytes.checked_add(aligned).ok_or_else(|| {
+                (
+                    ErrorKind::Resource,
+                    "allocating storage batch: total bytes overflow".into(),
+                )
+            })?;
+            physical_sizes.push(aligned);
+        }
+        Ok((physical_sizes, total_bytes))
+    }
+
     /// `allocate`: see [`::storage::protocol::Request::Allocate`], request `request` of the
     /// worker `id`. Host storage is created here and responded at once; device storage is the
     /// Transfer Server's to create, and its request is responded once it reported it
@@ -625,6 +677,10 @@ impl Server {
         segment: Option<Segment>,
     ) -> Result<Handling, (ErrorKind, String)> {
         if let Location::Device { gpu } = location {
+            // Align to the GPU's exact VMM allocation granularity up front so shortfall calculation,
+            // `ReclaimQueue` demand, and in-flight `DeviceStorage` booking match the physical size
+            // the Transfer Server allocates (preventing settlement-time rounding overshoot).
+            let physical_bytes = self.physical_device_bytes(gpu, bytes)?;
             let location_id = self.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             let caller_dep_epoch = self.proc_dep_epoch(id);
@@ -636,8 +692,13 @@ impl Server {
             // A newer epoch opening its initial KV arena beside an older epoch enters
             // `ReclaimQueue` normally to trigger switch-time reclaim from its predecessor.
             if segment.is_some() && !self.segment_can_reclaim(location_id, caller_dep_epoch) {
-                let shortfall =
-                    self.compute_shortfall(caller_dep_epoch, location_id, bytes, true, None);
+                let shortfall = self.compute_shortfall(
+                    caller_dep_epoch,
+                    location_id,
+                    physical_bytes,
+                    true,
+                    None,
+                );
                 if self.is_reclaim_target_on(location_id, caller_dep_epoch)
                     || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
                 {
@@ -655,29 +716,43 @@ impl Server {
                 // any other non-reclaimable allocation runs immediately and returns the standard
                 // quota refusal if it exceeds the limit.
                 if shortfall > 0 || !self.must_queue_on(location_id, owner) {
-                    return self.try_allocate_immediate((id, request), location, bytes, segment);
+                    return self.try_allocate_immediate(
+                        (id, request),
+                        location,
+                        physical_bytes,
+                        segment,
+                        0,
+                    );
                 }
             }
             if self.must_queue_on(location_id, owner)
-                || self.compute_shortfall(caller_dep_epoch, location_id, bytes, true, None) > 0
+                || self.compute_shortfall(caller_dep_epoch, location_id, physical_bytes, true, None)
+                    > 0
             {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
                     caller_dep_epoch,
                     location_id,
-                    (bytes, true),
+                    (physical_bytes, true),
                     Box::new(super::reclaim::AllocateWaiter {
                         location: location_id,
                         gpu,
-                        bytes,
+                        bytes: physical_bytes,
                         segment,
+                        settlement_retries: 0,
                     }),
                 ) {
                     return Ok(held);
                 }
                 if self.pending_derive_rounding(location_id) > 0
-                    && self.compute_shortfall(caller_dep_epoch, location_id, bytes, true, None) > 0
+                    && self.compute_shortfall(
+                        caller_dep_epoch,
+                        location_id,
+                        physical_bytes,
+                        true,
+                        None,
+                    ) > 0
                 {
                     return Err((
                         ErrorKind::Quota,
@@ -689,7 +764,7 @@ impl Server {
                     ));
                 }
             }
-            match self.try_allocate_immediate((id, request), location, bytes, segment) {
+            match self.try_allocate_immediate((id, request), location, physical_bytes, segment, 0) {
                 Ok(handling) => return Ok(handling),
                 Err((ErrorKind::Quota, msg)) => {
                     if let Some(held) = self.try_enqueue_admission(
@@ -697,12 +772,13 @@ impl Server {
                         owner,
                         caller_dep_epoch,
                         location_id,
-                        (bytes, true),
+                        (physical_bytes, true),
                         Box::new(super::reclaim::AllocateWaiter {
                             location: location_id,
                             gpu,
-                            bytes,
+                            bytes: physical_bytes,
                             segment,
+                            settlement_retries: 0,
                         }),
                     ) {
                         return Ok(held);
@@ -712,7 +788,7 @@ impl Server {
                 Err(err) => return Err(err),
             }
         }
-        self.try_allocate_immediate((id, request), location, bytes, segment)
+        self.try_allocate_immediate((id, request), location, bytes, segment, 0)
     }
 
     /// Attempts to allocate storage immediately against [`DeviceStorage`] without queuing.
@@ -722,6 +798,7 @@ impl Server {
         location: Location,
         bytes: u64,
         segment: Option<Segment>,
+        settlement_retries: u8,
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = format!("allocating {bytes} bytes of storage");
         let location_id = self.names.location_id(location)?;
@@ -750,12 +827,14 @@ impl Server {
                     memory::shared_memory("hlse-storage", bytes, numa_node, false).map_err(resource)
                 });
                 match created {
-                    Ok((descriptor, observed)) => Ok(self.grant(
-                        id,
-                        allocate.done(observed),
-                        (location, segment, None),
-                        descriptor,
-                    )),
+                    Ok((descriptor, observed)) => Ok(self
+                        .grant(
+                            id,
+                            allocate.done(observed),
+                            (location, segment, None),
+                            descriptor,
+                        )
+                        .handling),
                     Err(refusal) => {
                         self.allocation_failed(allocate);
                         Err(refusal)
@@ -786,6 +865,7 @@ impl Server {
                         client: id,
                         request,
                         gpu,
+                        settlement_retries,
                     },
                 );
                 Ok(Handling::Held)
@@ -805,37 +885,54 @@ impl Server {
         if sizes.is_empty() {
             return Err(invalid("allocating an empty storage batch"));
         }
-        let Some(total_bytes) = sizes
-            .iter()
-            .try_fold(0_u64, |acc, &bytes| acc.checked_add(bytes))
-        else {
-            return Err((
-                ErrorKind::Resource,
-                "allocating storage batch: total bytes overflow".into(),
-            ));
-        };
         if let Location::Device { gpu } = location {
+            // Round every storage in the batch up to the GPU's exact VMM allocation granularity up
+            // front so shortfall calculation, `ReclaimQueue` demand, and in-flight `DeviceStorage`
+            // booking match the physical sizes the Transfer Server allocates.
+            let (physical_sizes, physical_total) = self.physical_device_batch(gpu, sizes)?;
             let location_id = self.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             let caller_dep_epoch = self.proc_dep_epoch(id);
             if self.must_queue_on(location_id, owner)
-                && let Some(held) = self.try_enqueue_admission(
+                || self.compute_shortfall(caller_dep_epoch, location_id, physical_total, true, None)
+                    > 0
+            {
+                if let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
                     caller_dep_epoch,
                     location_id,
-                    (total_bytes, true),
+                    (physical_total, true),
                     Box::new(super::reclaim::AllocateBatchWaiter {
                         location: location_id,
                         gpu,
-                        sizes: sizes.to_vec(),
-                        total_bytes,
+                        sizes: physical_sizes.clone(),
+                        total_bytes: physical_total,
+                        settlement_retries: 0,
                     }),
-                )
-            {
-                return Ok(held);
+                ) {
+                    return Ok(held);
+                }
+                if self.pending_derive_rounding(location_id) > 0
+                    && self.compute_shortfall(
+                        caller_dep_epoch,
+                        location_id,
+                        physical_total,
+                        true,
+                        None,
+                    ) > 0
+                {
+                    return Err((
+                        ErrorKind::Quota,
+                        format!(
+                            "batch allocation on GPU {} deferred while an active derivation needs \
+                             the room",
+                            platform::DeviceUuid(gpu)
+                        ),
+                    ));
+                }
             }
-            match self.try_allocate_batch_immediate((id, request), location, sizes) {
+            match self.try_allocate_batch_immediate((id, request), location, &physical_sizes, 0) {
                 Ok(handling) => return Ok(handling),
                 Err((ErrorKind::Quota, msg)) => {
                     if let Some(held) = self.try_enqueue_admission(
@@ -843,12 +940,13 @@ impl Server {
                         owner,
                         caller_dep_epoch,
                         location_id,
-                        (total_bytes, true),
+                        (physical_total, true),
                         Box::new(super::reclaim::AllocateBatchWaiter {
                             location: location_id,
                             gpu,
-                            sizes: sizes.to_vec(),
-                            total_bytes,
+                            sizes: physical_sizes,
+                            total_bytes: physical_total,
+                            settlement_retries: 0,
                         }),
                     ) {
                         return Ok(held);
@@ -858,7 +956,16 @@ impl Server {
                 Err(err) => return Err(err),
             }
         }
-        self.try_allocate_batch_immediate((id, request), location, sizes)
+        let Some(_total_bytes) = sizes
+            .iter()
+            .try_fold(0_u64, |acc, &bytes| acc.checked_add(bytes))
+        else {
+            return Err((
+                ErrorKind::Resource,
+                "allocating storage batch: total bytes overflow".into(),
+            ));
+        };
+        self.try_allocate_batch_immediate((id, request), location, sizes, 0)
     }
 
     /// Attempts to allocate an atomic batch of storages immediately against [`DeviceStorage`]
@@ -868,6 +975,7 @@ impl Server {
         (id, request): (ClientId, u64),
         location: Location,
         sizes: &[u64],
+        settlement_retries: u8,
     ) -> Result<Handling, (ErrorKind, String)> {
         let total_bytes = sizes.iter().copied().fold(0_u64, u64::saturating_add);
         let what = format!(
@@ -915,7 +1023,9 @@ impl Server {
                         }
                     }
                 }
-                Ok(self.grant_batch(id, allocate.done(observed), location, items))
+                Ok(self
+                    .grant_batch(id, allocate.done(observed), location, items)
+                    .handling)
             }
             Location::Device { gpu } => {
                 let Some(transfer_server) = self.transfers.client else {
@@ -943,6 +1053,7 @@ impl Server {
                         client: id,
                         request,
                         gpu,
+                        settlement_retries,
                     },
                 );
                 Ok(Handling::Held)
@@ -959,7 +1070,7 @@ impl Server {
         done: Input,
         location: Location,
         items: Vec<(Option<FabricHandle>, OwnedFd)>,
-    ) -> Handling {
+    ) -> GrantOutcome {
         let what = "allocating storage batch";
         match self.take(done) {
             Answer::GrantingBatch(granting) => {
@@ -978,9 +1089,17 @@ impl Server {
                     storages.push((storage, record));
                     attachments.push(Attachment::Storage(storage));
                 }
-                Handling::Response(Response::AllocatedBatch { storages }, attachments)
+                GrantOutcome {
+                    handling: Handling::Response(
+                        Response::AllocatedBatch { storages },
+                        attachments,
+                    ),
+                    quota_or_device_refused: false,
+                }
             }
             Answer::Refused(reason) => {
+                let quota_or_device_refused =
+                    matches!(reason, Refusal::QuotaExceeded | Refusal::DeviceExceeded);
                 let (kind, message) = match reason {
                     Refusal::QuotaExceeded => {
                         let deployment = self.deployment_of_proc(id);
@@ -995,11 +1114,17 @@ impl Server {
                     },
                     reason => refused(reason, what),
                 };
-                Handling::Response(Response::Error { kind, message }, Vec::new())
+                GrantOutcome {
+                    handling: Handling::Response(Response::Error { kind, message }, Vec::new()),
+                    quota_or_device_refused,
+                }
             }
             _ => {
                 let (kind, message) = unanswered(what);
-                Handling::Response(Response::Error { kind, message }, Vec::new())
+                GrantOutcome {
+                    handling: Handling::Response(Response::Error { kind, message }, Vec::new()),
+                    quota_or_device_refused: false,
+                }
             }
         }
     }
@@ -1013,7 +1138,7 @@ impl Server {
         done: Input,
         (location, segment, fabric): (Location, Option<Segment>, Option<FabricHandle>),
         descriptor: OwnedFd,
-    ) -> Handling {
+    ) -> GrantOutcome {
         let what = "allocating storage";
         match self.take(done) {
             Answer::Granting(granting) => {
@@ -1025,12 +1150,17 @@ impl Server {
                     fabric,
                 };
                 self.back(storage, Backing { record, descriptor });
-                Handling::Response(
-                    Response::Allocated { storage, record },
-                    vec![Attachment::Storage(storage)],
-                )
+                GrantOutcome {
+                    handling: Handling::Response(
+                        Response::Allocated { storage, record },
+                        vec![Attachment::Storage(storage)],
+                    ),
+                    quota_or_device_refused: false,
+                }
             }
             Answer::Refused(reason) => {
+                let quota_or_device_refused =
+                    matches!(reason, Refusal::QuotaExceeded | Refusal::DeviceExceeded);
                 let (kind, message) = match reason {
                     Refusal::QuotaExceeded => {
                         let deployment = self.deployment_of_proc(id);
@@ -1045,11 +1175,17 @@ impl Server {
                     },
                     reason => refused(reason, what),
                 };
-                Handling::Response(Response::Error { kind, message }, Vec::new())
+                GrantOutcome {
+                    handling: Handling::Response(Response::Error { kind, message }, Vec::new()),
+                    quota_or_device_refused,
+                }
             }
             _ => {
                 let (kind, message) = unanswered(what);
-                Handling::Response(Response::Error { kind, message }, Vec::new())
+                GrantOutcome {
+                    handling: Handling::Response(Response::Error { kind, message }, Vec::new()),
+                    quota_or_device_refused: false,
+                }
             }
         }
     }
@@ -1082,11 +1218,12 @@ impl Server {
             client,
             request,
             gpu,
+            settlement_retries,
         }) = self.allocating.remove(&storage)
         else {
             return;
         };
-        let handling = match (failure, descriptor) {
+        let outcome = match (failure, descriptor) {
             (None, Some(descriptor)) => self.grant(
                 client,
                 allocate.done(bytes),
@@ -1096,26 +1233,58 @@ impl Server {
             (failure, _) => {
                 self.allocation_failed(allocate);
                 let reason = failure.unwrap_or("the device storage came without its descriptor");
-                Handling::Response(
-                    Response::Error {
-                        kind: ErrorKind::Resource,
-                        message: format!("creating device storage: {reason}"),
-                    },
-                    Vec::new(),
-                )
+                GrantOutcome {
+                    handling: Handling::Response(
+                        Response::Error {
+                            kind: ErrorKind::Resource,
+                            message: format!("creating device storage: {reason}"),
+                        },
+                        Vec::new(),
+                    ),
+                    quota_or_device_refused: false,
+                }
             }
         };
-        // A refused grant freed the storage; the worker's next requests, served below,
-        // release a granted one through the ledger.
+        // A refused grant freed the storage; release any unretained fabric handle immediately.
         if !self.storages.contains_key(&storage) {
-            if let Some(loc) = self.names.find_gpu(&gpu) {
-                self.reclaim.note_freed_gpu(loc);
-            }
             if fabric.is_some() {
                 self.storage_released(storage);
             }
+            // If settlement hit `QuotaExceeded` or `DeviceExceeded` (for example because the
+            // Transfer Server rounded up before granularity was known or concurrent reservations
+            // took headroom while the RPC was in flight), flush the rolled-back headroom and
+            // re-enter `ReclaimQueue` with the exact observed size when reclaimable epochs exist.
+            if outcome.quota_or_device_refused
+                && settlement_retries < MAX_SETTLEMENT_RETRIES
+                && self.clients.contains_key(&client)
+                && let Some(loc) = self.names.find_gpu(&gpu)
+            {
+                self.reclaim.clear_freed_gpu(loc);
+                self.on_gpu_space_freed(loc);
+                let caller_dep_epoch = self.proc_dep_epoch(client);
+                if (segment.is_none() || self.segment_can_reclaim(loc, caller_dep_epoch))
+                    && let Some(Handling::Held) = self.try_enqueue_admission(
+                        (client, request),
+                        hlse_core::device_storage::WindowOwner::Proc(client),
+                        caller_dep_epoch,
+                        loc,
+                        (bytes, true),
+                        Box::new(super::reclaim::AllocateWaiter {
+                            location: loc,
+                            gpu,
+                            bytes,
+                            segment,
+                            settlement_retries: settlement_retries + 1,
+                        }),
+                    )
+                {
+                    return;
+                }
+            } else if let Some(loc) = self.names.find_gpu(&gpu) {
+                self.reclaim.note_freed_gpu(loc);
+            }
         }
-        if let Handling::Response(reply, attachments) = handling {
+        if let Handling::Response(reply, attachments) = outcome.handling {
             self.respond(client, request, reply, &attachments);
         }
         if let Some(entry) = self.clients.get_mut(&client) {
@@ -1153,6 +1322,7 @@ impl Server {
             client,
             request,
             gpu,
+            settlement_retries,
         }) = self.allocating.remove(&first_storage)
         else {
             return;
@@ -1165,7 +1335,7 @@ impl Server {
                 .iter()
                 .zip(expected.iter())
                 .all(|(&(id, _, _), &(exp_id, _))| id == exp_id);
-        let handling = if valid {
+        let outcome = if valid {
             let observed: Vec<u64> = storages.iter().map(|&(_, bytes, _)| bytes).collect();
             let items: Vec<(Option<FabricHandle>, OwnedFd)> = storages
                 .iter()
@@ -1182,25 +1352,61 @@ impl Server {
             self.allocation_batch_failed(allocate);
             let reason = failure
                 .unwrap_or("the device storage batch came with mismatched storages or descriptors");
-            Handling::Response(
-                Response::Error {
-                    kind: ErrorKind::Resource,
-                    message: format!("creating device storage batch: {reason}"),
-                },
-                Vec::new(),
-            )
+            GrantOutcome {
+                handling: Handling::Response(
+                    Response::Error {
+                        kind: ErrorKind::Resource,
+                        message: format!("creating device storage batch: {reason}"),
+                    },
+                    Vec::new(),
+                ),
+                quota_or_device_refused: false,
+            }
         };
-        if !self.storages.contains_key(&first_storage)
-            && let Some(loc) = self.names.find_gpu(&gpu)
-        {
-            self.reclaim.note_freed_gpu(loc);
-        }
         for &(storage, _, fabric) in storages {
             if fabric.is_some() && !self.storages.contains_key(&storage) {
                 self.storage_released(storage);
             }
         }
-        if let Handling::Response(reply, attachments) = handling {
+        if !self.storages.contains_key(&first_storage) {
+            // If settlement hit `QuotaExceeded` or `DeviceExceeded`, flush the rolled-back batch
+            // headroom and re-enter `ReclaimQueue` with the exact observed VMM sizes so older
+            // non-exhausted epochs reclaim space before retrying.
+            if outcome.quota_or_device_refused
+                && settlement_retries < MAX_SETTLEMENT_RETRIES
+                && self.clients.contains_key(&client)
+                && let Some(loc) = self.names.find_gpu(&gpu)
+            {
+                self.reclaim.clear_freed_gpu(loc);
+                self.on_gpu_space_freed(loc);
+                let observed: Vec<u64> = storages.iter().map(|&(_, bytes, _)| bytes).collect();
+                if let Some(observed_total) = observed
+                    .iter()
+                    .try_fold(0_u64, |acc, &bytes| acc.checked_add(bytes))
+                {
+                    let caller_dep_epoch = self.proc_dep_epoch(client);
+                    if let Some(Handling::Held) = self.try_enqueue_admission(
+                        (client, request),
+                        hlse_core::device_storage::WindowOwner::Proc(client),
+                        caller_dep_epoch,
+                        loc,
+                        (observed_total, true),
+                        Box::new(super::reclaim::AllocateBatchWaiter {
+                            location: loc,
+                            gpu,
+                            sizes: observed,
+                            total_bytes: observed_total,
+                            settlement_retries: settlement_retries + 1,
+                        }),
+                    ) {
+                        return;
+                    }
+                }
+            } else if let Some(loc) = self.names.find_gpu(&gpu) {
+                self.reclaim.note_freed_gpu(loc);
+            }
+        }
+        if let Handling::Response(reply, attachments) = outcome.handling {
             self.respond(client, request, reply, &attachments);
         }
         if let Some(entry) = self.clients.get_mut(&client) {

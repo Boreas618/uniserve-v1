@@ -88,6 +88,7 @@ pub(super) struct AllocateWaiter {
     pub(super) gpu: [u8; 16],
     pub(super) bytes: u64,
     pub(super) segment: Option<Segment>,
+    pub(super) settlement_retries: u8,
 }
 
 impl Waiter for AllocateWaiter {
@@ -105,11 +106,18 @@ impl Waiter for AllocateWaiter {
         client: ClientId,
         request_id: u64,
     ) -> WaiterOutcome {
+        let caller = server.proc_dep_epoch(client);
+        if server.compute_shortfall(caller, self.location, self.bytes, true, None) > 0 {
+            return WaiterOutcome::RetryLater {
+                quota_refused: true,
+            };
+        }
         match server.try_allocate_immediate(
             (client, request_id),
             Location::Device { gpu: self.gpu },
             self.bytes,
             self.segment,
+            self.settlement_retries,
         ) {
             Ok(Handling::Held) => WaiterOutcome::HandedOff,
             Ok(Handling::Response(reply, attachments)) => {
@@ -145,6 +153,7 @@ pub(super) struct AllocateBatchWaiter {
     pub(super) gpu: [u8; 16],
     pub(super) sizes: Vec<u64>,
     pub(super) total_bytes: u64,
+    pub(super) settlement_retries: u8,
 }
 
 impl Waiter for AllocateBatchWaiter {
@@ -162,10 +171,17 @@ impl Waiter for AllocateBatchWaiter {
         client: ClientId,
         request_id: u64,
     ) -> WaiterOutcome {
+        let caller = server.proc_dep_epoch(client);
+        if server.compute_shortfall(caller, self.location, self.total_bytes, true, None) > 0 {
+            return WaiterOutcome::RetryLater {
+                quota_refused: true,
+            };
+        }
         match server.try_allocate_batch_immediate(
             (client, request_id),
             Location::Device { gpu: self.gpu },
             &self.sizes,
+            self.settlement_retries,
         ) {
             Ok(Handling::Held) => WaiterOutcome::HandedOff,
             Ok(Handling::Response(reply, attachments)) => {
@@ -491,6 +507,10 @@ impl Coordinator {
 
     pub(super) fn note_freed_gpu(&mut self, location: LocationId) {
         self.freed_gpus.insert(location);
+    }
+
+    pub(super) fn clear_freed_gpu(&mut self, location: LocationId) {
+        self.freed_gpus.remove(&location);
     }
 
     pub(super) fn has_freed_gpus(&self) -> bool {
