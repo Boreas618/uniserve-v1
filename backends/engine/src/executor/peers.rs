@@ -64,7 +64,7 @@ use service::{Connection, Listener};
 
 use super::messages::{
     DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, PeerAccepted,
-    PeerRegistration, ToPeer,
+    PeerReclaim, PeerRegistration, ToPeer,
 };
 use storage::runtime::{Open, Opened};
 
@@ -343,6 +343,22 @@ pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessRespon
 /// frame.
 type Asked = Mutex<HashMap<u64, Sender<std::result::Result<MainProcessResponse, String>>>>;
 
+/// Delivery state for unsolicited reclaim notifications arriving from a peer host: buffers
+/// early signals until the control thread attaches its handler in `MainProcess::started`.
+enum ReclaimSink {
+    Pending(Vec<PeerReclaim>),
+    Attached(Box<dyn Fn(PeerReclaim) + Send + Sync>),
+}
+
+impl ReclaimSink {
+    fn deliver(&mut self, signal: PeerReclaim) {
+        match self {
+            Self::Pending(buffered) => buffered.push(signal),
+            Self::Attached(callback) => callback(signal),
+        }
+    }
+}
+
 /// The scheduler node's link to one peer engine process: where a group's jobs for the peer's
 /// ranks go, and how what they return comes back.
 pub struct Remote {
@@ -352,6 +368,7 @@ pub struct Remote {
     wake: service::Wake,
     pending: Arc<Pending>,
     asked: Arc<Asked>,
+    reclaim: Arc<Mutex<ReclaimSink>>,
     /// The number of the next frame.
     next: AtomicU64,
     liveness: Arc<Liveness>,
@@ -373,6 +390,7 @@ impl Remote {
         let (outbox, queued) = crossbeam_channel::unbounded();
         let pending: Arc<Pending> = Arc::default();
         let asked: Arc<Asked> = Arc::default();
+        let reclaim = Arc::new(Mutex::new(ReclaimSink::Pending(Vec::new())));
         let closing = Arc::new(AtomicBool::new(false));
         let ending = Arc::new(Mutex::new(Instant::now()));
         let wake = channel.wake();
@@ -380,6 +398,7 @@ impl Remote {
         let thread = {
             let pending = Arc::clone(&pending);
             let asked = Arc::clone(&asked);
+            let reclaim = Arc::clone(&reclaim);
             let liveness = Arc::clone(&liveness);
             let closing = Arc::clone(&closing);
             let ending = Arc::clone(&ending);
@@ -391,7 +410,7 @@ impl Remote {
                         rank,
                         channel,
                         &queued,
-                        (&pending, &asked),
+                        (&pending, &asked, &reclaim),
                         &liveness,
                         (&closing, &ending),
                     );
@@ -405,12 +424,30 @@ impl Remote {
             wake,
             pending,
             asked,
+            reclaim,
             next: AtomicU64::new(1),
             liveness,
             closing,
             ending,
             thread: Mutex::new(Some(thread)),
         }))
+    }
+
+    /// Attaches the scheduler node's reclaim handler for unsolicited `Event::Reclaim` and
+    /// `Event::LiftReclaim` signals relayed from this peer's local Storage Server, immediately
+    /// delivering any signals that arrived while the engine was starting.
+    pub(crate) fn on_reclaim(&self, callback: impl Fn(PeerReclaim) + Send + Sync + 'static) {
+        let mut sink = lock(&self.reclaim);
+        let buffered =
+            match std::mem::replace(&mut *sink, ReclaimSink::Attached(Box::new(callback))) {
+                ReclaimSink::Pending(buffered) => buffered,
+                ReclaimSink::Attached(_) => Vec::new(),
+            };
+        if let ReclaimSink::Attached(cb) = &*sink {
+            for signal in buffered {
+                cb(signal);
+            }
+        }
     }
 
     /// The first rank the peer's process serves.
@@ -561,7 +598,7 @@ fn remote_link(
     rank: u32,
     mut channel: Connection,
     queued: &Receiver<ToPeer>,
-    (pending, asked): (&Pending, &Asked),
+    (pending, asked, reclaim): (&Pending, &Asked, &Mutex<ReclaimSink>),
     liveness: &Liveness,
     (closing, ending): (&AtomicBool, &Mutex<Instant>),
 ) {
@@ -601,7 +638,7 @@ fn remote_link(
 
         loop {
             match channel.try_recv::<FromPeer>() {
-                Ok(Some(frame)) => settle(rank, pending, asked, frame),
+                Ok(Some(frame)) => settle(rank, pending, asked, reclaim, frame),
                 Ok(None) => break,
                 Err(error) => {
                     failed = Some(format!("rank {rank}'s engine process: {error}"));
@@ -650,8 +687,27 @@ fn peer_closed(channel: &mut Connection, deadline: Instant) -> bool {
     }
 }
 
-/// Settles the submission or the request the frame `id` responds with `response`.
-fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }: FromPeer) {
+/// Settles the submission or the request the frame `id` responds with `response`, or forwards an
+/// unsolicited peer Storage Server reclaim notification to `reclaim`.
+fn settle(
+    rank: u32,
+    pending: &Pending,
+    asked: &Asked,
+    reclaim: &Mutex<ReclaimSink>,
+    FromPeer { id, response }: FromPeer,
+) {
+    match response {
+        MainProcessResponse::Reclaim { gpu, bytes } => {
+            lock(reclaim).deliver(PeerReclaim::Reclaim { gpu, bytes });
+            return;
+        }
+        MainProcessResponse::LiftReclaim { gpu } => {
+            lock(reclaim).deliver(PeerReclaim::LiftReclaim { gpu });
+            return;
+        }
+        _ => {}
+    }
+
     // A response to a request that is no job of a group, or its refusal, settles that request.
     if let Some(question) = lock(asked).remove(&id) {
         let _ = question.send(match response {

@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::bail;
 use crossbeam_channel::{Receiver, Sender};
@@ -905,4 +906,199 @@ fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
         resized.load(std::sync::atomic::Ordering::Relaxed) >= 2,
         "lift_reclaim must re-issue Resize for already-mapped shared KV regions"
     );
+}
+
+/// Multi-host Defect R regression: when a peer host's local Storage Server emits `Event::Reclaim`
+/// (and later `Event::LiftReclaim`) on the peer's `open_hosts` head connection, the peer's
+/// `ReclaimWatch` relays the signal over `Upstream` -> `Remote` to the scheduler node, and the
+/// scheduler node routes `ReclaimGpuInfo` and `Request::Reclaimed` back to the peer host's local
+/// Storage Server (not the scheduler host's head).
+#[test]
+fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_server() {
+    use crate::executor::messages::PeerReclaim;
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::route::Route;
+    use crate::executor::upstream::Upstream;
+
+    // Two distinct Storage Servers modeling the scheduler host (`head_server`) and a peer host
+    // (`peer_server`).
+    let head_server = StorageServer::start();
+    let mut head_client = head(&head_server, 1);
+    let layout = two_region_dual_open(1);
+    let _pairs = head_client.open(layout.clone()).unwrap();
+    let head_client = Mutex::new(head_client);
+
+    let peer_server = StorageServer::start();
+    let mut peer_hosts = head(&peer_server, 1);
+    peer_hosts.open_hosts(&layout).unwrap();
+    let peer_hosts = Arc::new(Mutex::new(peer_hosts));
+
+    // Real peer TCP link (`Upstream` on peer <-> `Remote` on scheduler node).
+    let listener =
+        service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).expect("bind peer listener");
+    let address = listener.endpoint().to_string();
+    let launch = testkit::serving::launch();
+    let config = launch.engine_config.clone();
+    let peer_binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        Vec::new(),
+    ));
+    let peer_hosts_for_op = Arc::clone(&peer_hosts);
+    let peer_modules = Arc::new(crate::process::epoch::PeerModules::default());
+    let peer_storage = crate::memory::client::StorageLaunch {
+        socket: peer_server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.to_owned(),
+        claim: peer_server.claim(1),
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: Default::default(),
+    };
+    let peer_sanitizer = Arc::new(crate::process::sanitizer::SanitizerMember::new(
+        launch,
+        peer_storage,
+        4,
+    ));
+    let peer_tuning = Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+        &config, 0,
+    )));
+    let peer_operate = super::operator(
+        (Arc::clone(&peer_binding), Vec::new()),
+        (peer_modules, peer_sanitizer, peer_hosts_for_op),
+        peer_tuning,
+    );
+
+    let peer_thread = std::thread::spawn(move || {
+        let channel = register(&address, 4, 1, Duration::from_secs(5)).expect("peer register");
+        let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
+        let liveness = Liveness::new(Arc::new(|| {}));
+        Upstream::serve(channel, route, liveness, peer_operate).expect("peer upstream")
+    });
+    let (accepted_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
+        .expect("accept peer")
+        .pop()
+        .expect("one peer");
+    assert_eq!(accepted_rank, 4);
+    let remote = Remote::spawn(accepted_rank, channel, Liveness::new(Arc::new(|| {})))
+        .expect("spawn remote");
+    let upstream = peer_thread.join().expect("peer upstream joined");
+
+    // Start `ReclaimWatch` on the peer's `hosts` connection forwarding via `upstream`.
+    let notify = upstream.reclaim_notifier();
+    let peer_watch = super::reclaim::ReclaimWatch::start(&peer_hosts, move |signal| {
+        let relayed = match signal {
+            super::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
+                PeerReclaim::Reclaim { gpu, bytes }
+            }
+            super::reclaim::ReclaimSignal::LiftReclaim { gpu } => PeerReclaim::LiftReclaim { gpu },
+        };
+        notify(relayed);
+    })
+    .expect("peer reclaim watch");
+
+    // On the scheduler node, attach `remote.on_reclaim` into a `WeightBinding` holding `remote`.
+    let binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    ));
+    let (sig_tx, sig_rx) = crossbeam_channel::unbounded();
+    {
+        let binding = Arc::clone(&binding);
+        remote.on_reclaim(move |signal| {
+            let gpu = match signal {
+                PeerReclaim::Reclaim { gpu, .. } | PeerReclaim::LiftReclaim { gpu } => gpu,
+            };
+            binding.record_peer_gpu(accepted_rank, gpu);
+            let _ = sig_tx.send(signal);
+        });
+    }
+
+    // Exercise a real `Event::Reclaim` on `peer_server`: epoch 1 holds a 64 MiB tracked reservation
+    // on `peer_gpu`, then epoch 2 tries to reserve 64 MiB exceeding the 96 MiB GPU limit.
+    let peer_gpu = [0x42_u8; 16];
+    let limit = 96 << 20;
+    let ep1_claim = peer_server.claim(1);
+    let ep2_claim = peer_server.claim(2);
+    let mut ep1_worker = storage::Client::connect(
+        &peer_server.socket,
+        storage::Role::Worker {
+            scope: storage::Scope {
+                deployment: DEPLOYMENT.to_owned(),
+                group: "default".to_owned(),
+                rank: 4,
+            },
+            generation: 1,
+            claim: storage::Claim(ep1_claim),
+            epoch: 1,
+        },
+    )
+    .expect("ep1 worker");
+    let mut ep2_worker = storage::Client::connect(
+        &peer_server.socket,
+        storage::Role::Worker {
+            scope: storage::Scope {
+                deployment: DEPLOYMENT.to_owned(),
+                group: "default".to_owned(),
+                rank: 4,
+            },
+            generation: 1,
+            claim: storage::Claim(ep2_claim),
+            epoch: 2,
+        },
+    )
+    .expect("ep2 worker");
+
+    ep1_worker
+        .reserve(
+            peer_gpu,
+            limit,
+            Some(limit),
+            vec![(storage::StorageTag::Process, 64 << 20)],
+        )
+        .expect("ep1 reserve 64 MiB");
+
+    // Spawn epoch 2's blocking reservation that exceeds `limit` and triggers `Event::Reclaim` on
+    // `peer_server` for epoch 1's peer `hosts` head.
+    let ep2_waiter = std::thread::spawn(move || {
+        ep2_worker.reserve(
+            peer_gpu,
+            limit,
+            Some(limit),
+            vec![(storage::StorageTag::Process, 64 << 20)],
+        )
+    });
+
+    // The scheduler node must receive the relayed `PeerReclaim::Reclaim` for `peer_gpu`.
+    let received = sig_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("scheduler node receives relayed Event::Reclaim from peer");
+    match received {
+        PeerReclaim::Reclaim { gpu, bytes } => {
+            assert_eq!(gpu, peer_gpu);
+            assert!(bytes > 0, "expected positive shortfall, got {bytes}");
+        }
+        other => panic!("expected PeerReclaim::Reclaim, got {other:?}"),
+    }
+
+    // Scheduler node's `gpu_reclaim_info` must query `peer_server` (not `head_server`), and
+    // `report_reclaimed(..., exhausted = true)` must route to `peer_server` so `ep2_waiter`
+    // immediately unblocks with `Quota` refusal rather than stalling until the 30s deadline.
+    let info = super::reclaim::gpu_reclaim_info(&head_client, &binding, peer_gpu)
+        .expect("peer reclaim info");
+    assert!(!info.has_other_epoch);
+    super::reclaim::report_reclaimed(&head_client, &binding, peer_gpu, true)
+        .expect("route Reclaimed(exhausted=true) to peer Storage Server");
+
+    let ep2_result = ep2_waiter.join().expect("ep2 waiter joined");
+    assert!(
+        ep2_result.is_err(),
+        "ep2 reservation must unblock promptly with Quota refusal once peer reports exhausted"
+    );
+
+    drop(peer_watch);
+    remote.close();
+    upstream.close();
 }

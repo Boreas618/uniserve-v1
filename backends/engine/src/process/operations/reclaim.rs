@@ -36,7 +36,7 @@ use proto::config::EngineConfig;
 use service::lock;
 use storage::protocol::Event;
 
-use crate::memory::client::StorageClient;
+use crate::memory::client::{ReclaimGpuInfo, StorageClient};
 use crate::process::binding::WeightBinding;
 use crate::process::epoch::{self, ask, stopped};
 use crate::process::ranks::switch_host_attachments;
@@ -361,6 +361,34 @@ struct ReleaseContext<'a> {
     empty_shared: &'a BTreeSet<storage::Segment>,
 }
 
+/// Queries `gpu`'s Storage Server reclaim context (`host_link_bytes_per_second`,
+/// `shared_cache_segments`, `has_other_epoch`) from the host that owns `gpu` (local `head` on
+/// this host, or the peer's local `hosts` connection over the peer link).
+pub(crate) fn gpu_reclaim_info(
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    gpu: [u8; 16],
+) -> Result<ReclaimGpuInfo> {
+    if let Some(info) = binding.peer_reclaim_info(gpu)? {
+        return Ok(info);
+    }
+    Ok(lock(head).reclaim_gpu_info(gpu))
+}
+
+/// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to the host Storage Server that
+/// owns `gpu` (the peer's local `hosts` connection for a peer GPU, or local `head` otherwise).
+pub(crate) fn report_reclaimed(
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    gpu: [u8; 16],
+    exhausted: bool,
+) -> Result<()> {
+    if binding.report_peer_reclaimed(gpu, exhausted)? {
+        return Ok(());
+    }
+    lock(head).reclaimed(gpu, exhausted)
+}
+
 /// Withdraws and releases tail segments `[release_from..candidate.table.len())` of `candidate`,
 /// re-checking live shared segments when `candidate.retained` is true, updating `candidate.table`
 /// in place, crediting peer GPUs, and returning the unshared physical bytes freed.
@@ -372,7 +400,7 @@ fn release_region_tail(
     credited_peers: &mut BTreeSet<[u8; 16]>,
 ) -> Result<u64> {
     let release_from = if candidate.retained {
-        let live_shared = lock(ctx.head).shared_cache_segments(ctx.gpu);
+        let live_shared = gpu_reclaim_info(ctx.head, ctx.binding, ctx.gpu)?.shared_cache_segments;
         candidate
             .table
             .iter()
@@ -685,8 +713,9 @@ pub(super) fn reclaim_gpu_with_budgets(
 ) -> Result<()> {
     lock(switch_host).active_gpus.insert(gpu);
 
-    let host_link_bps = lock(head).host_link_bytes_per_second(gpu);
-    let shared_segments = lock(head).shared_cache_segments(gpu);
+    let info = gpu_reclaim_info(head, binding, gpu)?;
+    let host_link_bps = info.host_link_bytes_per_second;
+    let shared_segments = info.shared_cache_segments;
     let empty_shared = BTreeSet::new();
 
     // Collect EVERY KV region touching `gpu` that has unshared releasable segments past segment 0
@@ -790,7 +819,7 @@ pub(super) fn reclaim_gpu_with_budgets(
             requested_bytes = bytes,
             "no releasable KV segments past segment 0 remain on GPU; reporting reclaim exhausted"
         );
-        lock(head).reclaimed(gpu, true)?;
+        report_reclaimed(head, binding, gpu, true)?;
         return Ok(());
     }
 
@@ -1390,12 +1419,12 @@ pub(super) fn reclaim_gpu_with_budgets(
         // `ExpirePending`. When no unshared segments exist on any candidate at all, report
         // `exhausted = true` immediately so the Storage Server does not loop indefinitely.
         let exhausted = freed_bytes == 0 && (!held_by_running || !any_unshared);
-        lock(head).reclaimed(gpu, exhausted)?;
+        report_reclaimed(head, binding, gpu, exhausted)?;
         // Also report `Reclaimed(peer_gpu, false)` for every peer GPU whose pre-release queued
         // demand was cleared by our shared TP segment release so the Storage Server immediately
         // re-emits any residual shortfall instead of waiting for the pending deadline.
         for peer_gpu in credited_peers {
-            if let Err(error) = lock(head).reclaimed(peer_gpu, false) {
+            if let Err(error) = report_reclaimed(head, binding, peer_gpu, false) {
                 tracing::warn!(
                     gpu = %platform::DeviceUuid(peer_gpu),
                     %error,
@@ -1591,7 +1620,7 @@ pub(crate) fn lift_reclaim(
     // detaching temporary switch host regions so we do not immediately steal back the space we
     // just freed for the successor. On rollback or promotion, `Command::Grow` / `CacheChange::Grow`
     // or a subsequent `LiftReclaim` once the other epoch exits regrows and detaches cleanly.
-    if lock(head).has_other_epoch(gpu) {
+    if gpu_reclaim_info(head, binding, gpu).is_ok_and(|info| info.has_other_epoch) {
         return Ok(());
     }
 

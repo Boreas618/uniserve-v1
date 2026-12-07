@@ -125,6 +125,9 @@ pub struct Engine {
     pub(crate) binding: Arc<WeightBinding>,
     /// The head of the session with the buffer pool, which grants and withdraws its segments.
     pub(crate) head: Option<Arc<Mutex<StorageClient>>>,
+    /// On a peer, its local Storage Server head connection (`open_hosts`), watched for
+    /// unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals on this host's GPUs.
+    pub(crate) peer_hosts: Option<Arc<Mutex<StorageClient>>>,
     /// On the scheduler node, the links to the epoch's other main processes.
     pub(crate) remotes: Vec<Arc<Remote>>,
     /// On a peer, its link to the scheduler node.
@@ -473,6 +476,7 @@ impl Engine {
                 Vec::new(),
             )),
             head: None,
+            peer_hosts: None,
             remotes: Vec::new(),
             upstream: None,
             peer_modules: None,
@@ -527,6 +531,7 @@ impl Engine {
             groups,
             binding,
             head,
+            peer_hosts,
             remotes,
             upstream,
             liveness,
@@ -628,7 +633,7 @@ impl Engine {
         let released = Arc::into_inner(binding).is_some() && streams_released;
 
         result = result.and(session().context("ending the session with the buffer pool"));
-        drop(head);
+        drop((head, peer_hosts));
 
         if devices && released {
             // SAFETY: the engine's workers are joined and the owners of their devices' storage
@@ -1287,6 +1292,7 @@ fn start_peer(
     );
     let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
 
+    let peer_hosts = Arc::clone(&hosts);
     let session: Box<dyn FnOnce() -> Result<()> + Send> =
         Box::new(move || service::lock(&hosts).close());
     let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
@@ -1324,6 +1330,7 @@ fn start_peer(
         groups: Some(route),
         binding,
         head: None,
+        peer_hosts: Some(peer_hosts),
         shares_regions: None,
         relist_predecessor: Arc::new(Mutex::new(None)),
         transfers: Arc::new(Mutex::new(None)),

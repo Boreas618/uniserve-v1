@@ -676,14 +676,95 @@ impl WeightBinding {
             groups: groups.to_vec(),
             region,
         })?;
+        let peer_ranks: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
         let here = self.device_rooms_here(groups, region);
         let peers = collect_replies(responses, |reply| match reply {
             OperatedReply::DeviceRooms(rooms) => Ok(rooms),
             other => Err(other),
         });
         let (mut rooms, peers) = both(here, peers)?;
-        rooms.extend(peers.into_iter().flatten());
+        for (peer_rank, peer_rooms) in peer_ranks.into_iter().zip(peers) {
+            for &(gpu, _, _) in &peer_rooms {
+                self.record_peer_gpu(peer_rank, gpu);
+            }
+            rooms.extend(peer_rooms);
+        }
         Ok(rooms)
+    }
+
+    /// Records that `gpu` belongs to the remote peer process whose first rank is `remote_rank`.
+    pub(crate) fn record_peer_gpu(&self, remote_rank: u32, gpu: [u8; 16]) {
+        if let Some(index) = self
+            .remotes
+            .iter()
+            .position(|(_, remote)| remote.rank() == remote_rank)
+        {
+            lock(&self.peer_gpus).insert(gpu, index);
+        }
+    }
+
+    /// Whether `gpu` belongs to this process's local host (always true on single-host epochs and
+    /// rankless CPU harnesses; on multi-host epochs, true iff a local rank owns `gpu`).
+    fn owns_gpu_locally(&self, gpu: [u8; 16]) -> bool {
+        if self.remotes.is_empty() {
+            return true;
+        }
+        self.ranks
+            .iter()
+            .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
+    }
+
+    /// Resolves the peer [`Remote`] owning `gpu`, if `gpu` is not local to this process.
+    fn remote_for_gpu(&self, gpu: [u8; 16]) -> Option<Arc<Remote>> {
+        if self.owns_gpu_locally(gpu) {
+            return None;
+        }
+        let cached = lock(&self.peer_gpus)
+            .get(&gpu)
+            .and_then(|&index| self.remotes.get(index))
+            .map(|(_, remote)| Arc::clone(remote));
+        if cached.is_some() {
+            return cached;
+        }
+        // On a host with local ranks (every real GPU scheduler node), `owns_gpu_locally` already
+        // filtered all local GPUs, so a single-peer epoch unambiguously routes any remaining GPU
+        // to the sole peer even before `device_rooms` runs.
+        (!self.ranks.is_empty() && self.remotes.len() == 1).then(|| Arc::clone(&self.remotes[0].1))
+    }
+
+    /// Queries reclaim context for `gpu` from its owning peer's local Storage Server; returns
+    /// `Ok(None)` when `gpu` belongs to this process's local Storage Server.
+    pub(crate) fn peer_reclaim_info(&self, gpu: [u8; 16]) -> Result<Option<ReclaimGpuInfo>> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(None);
+        };
+        let pending = remote.operate(DataOperation::ReclaimGpuInfo { gpu })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::ReclaimGpuInfo(info) => Ok(Some(info)),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to reclaim_gpu_info with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
+    }
+
+    /// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to its owning peer's local
+    /// Storage Server; returns `Ok(false)` when `gpu` belongs to this process's local Storage
+    /// Server.
+    pub(crate) fn report_peer_reclaimed(&self, gpu: [u8; 16], exhausted: bool) -> Result<bool> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(false);
+        };
+        let pending = remote.operate(DataOperation::ReportReclaimed { gpu, exhausted })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::Unit => Ok(true),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to report_reclaimed with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
     }
 
     /// [`Self::device_rooms`] of this process's ranks.

@@ -134,6 +134,18 @@ pub struct StorageClient {
     window_launch: Option<(PathBuf, Role)>,
 }
 
+/// Per-GPU Storage Server reclaim context read in one `usage(vec![gpu])` round-trip.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReclaimGpuInfo {
+    /// Calibrated host-link transfer rate (`bytes/s`) reported by the Storage Server for `gpu`.
+    pub host_link_bytes_per_second: Option<u64>,
+    /// [`Segment`]s on `gpu` currently held by more than one epoch (`epochs.len() > 1`).
+    /// Releasing a shared segment from one epoch frees 0 physical GPU bytes in the ledger.
+    pub shared_cache_segments: BTreeSet<Segment>,
+    /// Whether another epoch of this deployment currently holds any GPU reservation on `gpu`.
+    pub has_other_epoch: bool,
+}
+
 /// Dedicated Storage Server connection implementing [`StorageAccounting`] for a serving rank's GPU.
 ///
 /// Separate from [`StorageClient::state`] so `WindowEnd` never blocks behind another thread's
@@ -799,43 +811,6 @@ impl StorageClient {
         Ok((self.of_deployment(gpu, usage.quotas), usage.host))
     }
 
-    /// Returns the set of [`storage::Segment`]s on `gpu` currently held by more than one epoch
-    /// (`epochs.len() > 1`). Releasing a shared segment from one epoch frees 0 physical GPU bytes
-    /// in the Storage Server ledger.
-    pub(crate) fn shared_cache_segments(
-        &self,
-        gpu: [u8; 16],
-    ) -> std::collections::BTreeSet<Segment> {
-        let mut state = lock(&self.state);
-        let Ok(usage) = state.client.usage(vec![gpu]) else {
-            return std::collections::BTreeSet::new();
-        };
-        let quota = self.of_deployment(gpu, usage.quotas);
-        quota
-            .reservations
-            .into_iter()
-            .filter(|r| r.tag == StorageTag::CacheSegment && r.epochs.len() > 1)
-            .filter_map(|r| r.segment)
-            .collect()
-    }
-
-    /// Whether another epoch of this deployment currently holds any GPU reservation on `gpu`
-    /// (for example a starting successor epoch during an epoch switch). While another epoch is
-    /// still alive on `gpu`, `Event::LiftReclaim` defers regrowing reclaimed KV cache segments
-    /// back on the predecessor and detaching temporary switch host regions so the predecessor does
-    /// not immediately steal back space freed for the successor.
-    pub(crate) fn has_other_epoch(&self, gpu: [u8; 16]) -> bool {
-        let mut state = lock(&self.state);
-        let Ok(usage) = state.client.usage(vec![gpu]) else {
-            return false;
-        };
-        let quota = self.of_deployment(gpu, usage.quotas);
-        quota
-            .reservations
-            .iter()
-            .any(|r| r.epochs.iter().any(|&e| e != self.epoch))
-    }
-
     /// The bytes the ledger counts on the GPU of `device`: every reservation of every quota of
     /// the GPU, each deployment's and the Transfer Server's, whichever epoch holds it.
     ///
@@ -1314,16 +1289,35 @@ impl StorageClient {
         Ok(events)
     }
 
-    /// Calibrated host-link transfer rate (`bytes/s`) reported by the Storage Server for `gpu`,
-    /// used to compute the physical lower bound of switch-time offload and load phases.
-    pub(crate) fn host_link_bytes_per_second(&self, gpu: [u8; 16]) -> Option<u64> {
+    /// Queries `gpu`'s host-link rate, shared cache segments (`epochs.len() > 1`), and whether
+    /// another epoch of this deployment holds reservations on `gpu` from this host's Storage
+    /// Server in one `usage` round-trip.
+    pub(crate) fn reclaim_gpu_info(&self, gpu: [u8; 16]) -> ReclaimGpuInfo {
         let mut state = lock(&self.state);
-        let usage = state.client.usage(vec![gpu]).ok()?;
-        usage
+        let Ok(usage) = state.client.usage(vec![gpu]) else {
+            return ReclaimGpuInfo::default();
+        };
+        let host_link_bytes_per_second = usage
             .quotas
-            .into_iter()
+            .iter()
             .find(|quota| quota.gpu == gpu && quota.host_link_bytes_per_second.is_some())
-            .and_then(|quota| quota.host_link_bytes_per_second)
+            .and_then(|quota| quota.host_link_bytes_per_second);
+        let quota = self.of_deployment(gpu, usage.quotas);
+        let has_other_epoch = quota
+            .reservations
+            .iter()
+            .any(|r| r.epochs.iter().any(|&e| e != self.epoch));
+        let shared_cache_segments = quota
+            .reservations
+            .into_iter()
+            .filter(|r| r.tag == StorageTag::CacheSegment && r.epochs.len() > 1)
+            .filter_map(|r| r.segment)
+            .collect();
+        ReclaimGpuInfo {
+            host_link_bytes_per_second,
+            shared_cache_segments,
+            has_other_epoch,
+        }
     }
 
     /// Attaches a temporary switch-time host region to this head's open buffer pool session
