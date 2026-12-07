@@ -400,12 +400,11 @@ pub(crate) fn by_host(
 /// A rank's failure or refusal, the Storage Server's refusal of a grant, or a scheduler that
 /// stopped.
 ///
-/// Maximum segments per region created in one grow round: [`SplitRestore::run`] creates segments
-/// off worker threads in 8-segment `driver_gate` slices (~6-8 ms on GB200), so 32-segment rounds
-/// yield back to both `BipartiteGate` Side A (live decode) every 8 segments and the serial
-/// operations queue every 32 segments, eliminating multi-second grow stalls while regrowing tens
-/// of GiB in a few seconds.
-pub(crate) const MAX_GROW_ROUND: u32 = 32;
+/// Maximum segments per region created in one live grow round: [`SplitRestore::run`] creates
+/// segments off worker threads in `<= 8`-segment serialized slices with `4 * dt` closed-loop
+/// quiet windows, so 16-segment rounds (2 slices/rank) keep each `Lane::Serial` occupancy brief
+/// while regrowing tens of GiB cleanly at <= 20% GPU/RM duty cycle.
+pub(crate) const MAX_GROW_ROUND: u32 = 16;
 
 /// Target byte batch per rank when [`precopy_beside`] grows an unshared cross-layout target arena
 /// to cover exact `Completion::Owners` demand before pre-copy begins.

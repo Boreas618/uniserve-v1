@@ -371,6 +371,60 @@ impl Serving {
     /// again at the positions it committed (and, when `Contexts` left it waiting, preempts it),
     /// the scheduler drops it, the pending answer forgets its reservation, and none of its rows
     /// is on the device. The model is asked again once it runs.
+    /// Drops a faulted slot's in-flight steps in `Requests`, mounts its record again at the
+    /// committed positions, and preempts it when `Contexts` left it waiting.
+    fn recover_slot_requests(&mut self, slot: usize, request: RequestId, waits: bool)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).entries@[slot as int].unwrap().id == request,
+            old(self).requests.records_spec().dom().contains(request),
+            old(self).requests.records_spec()[request].state == RecordState::Running,
+            old(self).requests.records_spec()[request].mounted,
+        ensures
+            final(self).wf(),
+            spec_frame(*old(self), *final(self), slot as int, request),
+            final(self).entries@ == old(self).entries@,
+            final(self).contexts.reqs@ == old(self).contexts.reqs@,
+            final(self).ids.map_view() == old(self).ids.map_view(),
+            final(self).scheduler == old(self).scheduler,
+            final(self).requests.records_spec().dom().contains(request),
+            final(self).requests.records_spec()[request].state == RecordState::Running,
+            final(self).requests.records_spec()[request].mounted == !waits,
+            final(self).requests.records_spec()[request].steps@.len() == 0,
+            final(self).requests.records_spec()[request].rec_pos
+                == if waits { 0 } else { old(self).requests.records_spec()[request].rec_pos },
+            final(self).requests.records_spec()[request].prompt@
+                == old(self).requests.records_spec()[request].prompt@,
+            final(self).requests.records_spec()[request].generated@
+                == old(self).requests.records_spec()[request].generated@,
+    {
+        let _ = slot;
+        let ghost planned = *self;
+        self.requests.take(ReqInput::Lose { request });
+        self.drain_requests(End::Failed);
+        let ghost lost_r = *self;
+        self.requests.take(ReqInput::Mount { request });
+        self.drain_requests(End::Failed);
+        let ghost mounted = *self;
+        proof {
+            lemma_req_frame(planned, lost_r, slot as int, request);
+            lemma_req_frame(lost_r, mounted, slot as int, request);
+            lemma_frame_trans(planned, lost_r, mounted, slot as int, request);
+        }
+        if waits {
+            // `Contexts` left it waiting with no position: the record reaches none.
+            self.requests.take(ReqInput::Preempt { request });
+            self.drain_requests(End::Failed);
+            proof {
+                lemma_req_frame(mounted, *self, slot as int, request);
+                lemma_frame_trans(planned, mounted, *self, slot as int, request);
+            }
+        }
+    }
+
     #[verifier::spinoff_prover]
     pub(super) fn recover_slot(&mut self, slot: usize, Ghost(faulted): Ghost<ISet<int>>)
         requires
@@ -414,30 +468,11 @@ impl Serving {
         }
 
         // `Requests`: the steps are dropped, and the record is mounted again where it committed.
-        self.requests.take(ReqInput::Lose { request });
-        self.drain_requests(End::Failed);
-        let ghost lost_r = *self;
-        self.requests.take(ReqInput::Mount { request });
-        self.drain_requests(End::Failed);
-        let ghost mounted = *self;
-        proof {
-            lemma_req_frame(planned, lost_r, slot as int, request);
-            lemma_req_frame(lost_r, mounted, slot as int, request);
-            lemma_frame_trans(planned, lost_r, mounted, slot as int, request);
-        }
         let waits = match self.contexts.reqs[slot].state {
             RequestState::Waiting => true,
             _ => false,
         };
-        if waits {
-            // `Contexts` left it waiting with no position: the record reaches none.
-            self.requests.take(ReqInput::Preempt { request });
-            self.drain_requests(End::Failed);
-            proof {
-                lemma_req_frame(mounted, *self, slot as int, request);
-                lemma_frame_trans(planned, mounted, *self, slot as int, request);
-            }
-        }
+        self.recover_slot_requests(slot, request, waits);
         let ghost recorded = *self;
 
         // The scheduler: the request leaves it, and every batch in flight.

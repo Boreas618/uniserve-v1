@@ -326,8 +326,8 @@ DRAIN_WAVE_MODEL = shared_hazards.ModelSpec(
         guard(
             "WaveExceedsBound",
             "WaveWidthBound",
-            "        let limit: usize = if self.wave_done == 0 { 1 } else { 2 };",
-            "        let limit: usize = 4;",
+            "        } else if self.wave.done == 0 {\n            1\n        } else {\n            2",
+            "        } else {\n            4",
             SERVING_DRAIN_RS,
         ),
         guard(

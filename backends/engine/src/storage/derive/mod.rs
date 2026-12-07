@@ -1460,6 +1460,9 @@ fn convert_host_waves(
     }
 
     let waves_started = std::time::Instant::now();
+    // Use a least-priority stream for co-resident weight conversions so active serving decode
+    // kernels take SM priority on shared GPUs, paired with closed-loop 4x inter-wave pacing.
+    let conversion_stream = platform::Stream::with_least_priority(store.device()).ok();
     let mut converted_bytes = 0_u64;
     let mut wave_count = 0_usize;
     let mut budget = WAVE_STAGING_BUDGET;
@@ -1489,6 +1492,7 @@ fn convert_host_waves(
                             target_mappings.push(store.map_writable(fd, record.bytes as usize)?);
                         }
 
+                        let wave_started = std::time::Instant::now();
                         if decision.is_reusable() {
                             let staging = reusable_staging.as_ref().ok_or_else(|| {
                                 Error::Invariant(
@@ -1496,7 +1500,8 @@ fn convert_host_waves(
                                 )
                             })?;
                             let src_lease = staging.lease()?;
-                            let stream = store.stream();
+                            let stream =
+                                conversion_stream.as_ref().unwrap_or_else(|| store.stream());
                             for (_, packed_items) in &slice.stagings {
                                 launch_packed_conversions(
                                     converter,
@@ -1548,7 +1553,9 @@ fn convert_host_waves(
                             // once per staging blob; `with_record` releases staging synchronously.
                             for (staging_key, packed_items) in &slice.stagings {
                                 let ran = store.with_record(*staging_key, |src_lease| {
-                                    let stream = store.stream();
+                                    let stream = conversion_stream
+                                        .as_ref()
+                                        .unwrap_or_else(|| store.stream());
                                     launch_packed_conversions(
                                         converter,
                                         &uploaded_runs,
@@ -1575,6 +1582,13 @@ fn convert_host_waves(
                             mapping.release_mapping()?;
                         }
                         cursor = range.end;
+                        if cursor < conversions.len() {
+                            let pause = wave_started.elapsed().saturating_mul(4).clamp(
+                                std::time::Duration::from_millis(4),
+                                std::time::Duration::from_millis(120),
+                            );
+                            std::thread::sleep(pause);
+                        }
                     }
                     wave_seq += 1;
                 }

@@ -450,7 +450,12 @@ impl Scheduler {
                     let (held, capacity) = self.allocator.usage(self.arena(region));
                     let free = capacity.saturating_sub(held);
                     let deficit = needed.saturating_sub(free);
-                    (deficit > 0).then_some((region, deficit))
+                    let region_num = self
+                        .region_numbers
+                        .get(usize::from(region))
+                        .copied()
+                        .unwrap_or(region);
+                    (deficit > 0).then_some((region_num, deficit))
                 })
                 .collect();
             let _ = tx.send(deficits);

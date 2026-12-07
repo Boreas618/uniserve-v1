@@ -261,6 +261,7 @@ impl TraceReplay for Driver {
                     deadline: Some(dl),
                     lend: true,
                     fallback: Some(fb),
+                    wave_limit: None,
                 });
                 let out = drain(&mut rig.serving);
                 let _ = rig.handle_lends(out);

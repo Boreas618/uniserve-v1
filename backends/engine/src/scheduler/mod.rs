@@ -1366,10 +1366,16 @@ impl Scheduler {
                 } else {
                     None
                 };
+                // Hand off all running requests in one full-concurrency wave: cross-layout
+                // precopy and same-layout in-place sharing have already moved KV ahead of the
+                // drain, so avoiding multi-round serial waves eliminates dual-engine NVLS
+                // contention on the shared GPUs.
+                let wave_limit = lend.then_some(usize::MAX);
                 self.take(Input::Drain {
                     deadline,
                     lend,
                     fallback,
+                    wave_limit,
                 });
                 self.perform();
                 self.give_back();

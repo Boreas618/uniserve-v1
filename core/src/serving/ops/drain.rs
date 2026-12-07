@@ -55,25 +55,47 @@ impl Serving {
     /// The scheduler admits nothing from now on; every preempted request leaves at once, and
     /// every request, once `deadline` passed; with `lend`, a request still running then leaves
     /// through a lend of its positions ([`Serving::lend_due`]). When `lend` is `true` and
-    /// `fallback` is `Some(hard_deadline)`, running requests lend in bounded rolling waves
-    /// (`1` for Wave 1, `2` thereafter as [`Input::LendReturned`] arrives) until `hard_deadline`.
-    pub(super) fn drain(&mut self, deadline: Option<u64>, lend: bool, fallback: Option<u64>)
+    /// `fallback` is `Some(hard_deadline)`, running requests lend in bounded waves (up to
+    /// `wave_limit` when `Some(max)` clamped to `>= 1`, or `1` for Wave 1 and `2` thereafter when
+    /// `None`) until `hard_deadline`.
+    pub(super) fn drain(
+        &mut self,
+        deadline: Option<u64>,
+        lend: bool,
+        fallback: Option<u64>,
+        wave_limit: Option<usize>,
+    )
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let keep_wave = self.cordoned && self.lend && self.fallback.is_some() && lend && fallback.is_some();
+        let next_wave_max: usize = if lend && fallback.is_some() {
+            match wave_limit {
+                Some(max) => if max == 0 { 1 } else { max },
+                None => 0,
+            }
+        } else {
+            0
+        };
+        let keep_wave = self.cordoned
+            && self.lend
+            && self.fallback.is_some()
+            && lend
+            && fallback.is_some()
+            && self.wave.max == next_wave_max;
         self.cordoned = true;
         self.deadline = deadline;
         self.lend = lend;
         self.fallback = if lend { fallback } else { None };
+        self.wave.max = next_wave_max;
         if !keep_wave {
-            self.wave_active = Vec::new();
-            self.wave_done = 0;
+            self.wave.active = Vec::new();
+            self.wave.done = 0;
         }
         proof {
+            reveal(spec_wave_state_inv);
             lemma_same_links(pre, *self, Set::empty());
         }
         self.evict_all(true);
@@ -93,9 +115,11 @@ impl Serving {
         self.deadline = None;
         self.lend = false;
         self.fallback = None;
-        self.wave_active = Vec::new();
-        self.wave_done = 0;
+        self.wave.active = Vec::new();
+        self.wave.done = 0;
+        self.wave.max = 0;
         proof {
+            reveal(spec_wave_state_inv);
             lemma_same_links(pre, *self, Set::empty());
         }
         let n = self.entries.len();
@@ -122,43 +146,44 @@ impl Serving {
         }
     }
 
-    /// Removes `request` from `self.wave_active` if present (used when a wave-selected request
-    /// finishes naturally or is cancelled before lending, without advancing `wave_done`).
+    /// Removes `request` from `self.wave.active` if present (used when a wave-selected request
+    /// finishes naturally or is cancelled before lending, without advancing `wave.done`).
     pub(super) fn wave_remove(&mut self, request: RequestId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             Self::spec_same_tables(*old(self), *final(self)),
-            !final(self).wave_active@.contains(request),
+            !final(self).wave.active@.contains(request),
     {
         let mut i: usize = 0;
-        while i < self.wave_active.len()
+        while i < self.wave.active.len()
             invariant
                 self.wf(),
                 Self::spec_same_tables(*old(self), *self),
-                self.wave_active@ == old(self).wave_active@,
-                0 <= i <= self.wave_active@.len(),
-                forall|k: int| 0 <= k < i ==> (#[trigger] self.wave_active@[k]) != request,
-            decreases self.wave_active@.len() - i,
+                self.wave.active@ == old(self).wave.active@,
+                0 <= i <= self.wave.active@.len(),
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.wave.active@[k]) != request,
+            decreases self.wave.active@.len() - i,
         {
-            if self.wave_active[i] == request {
-                let ghost before = self.wave_active@;
-                let _ = self.wave_active.remove(i);
+            if self.wave.active[i] == request {
+                let ghost before = self.wave.active@;
+                let _ = self.wave.active.remove(i);
                 proof {
-                    assert forall|a: int, b: int| 0 <= a < b < self.wave_active@.len()
-                        implies (#[trigger] self.wave_active@[a]) != (#[trigger] self.wave_active@[b])
+                    reveal(spec_wave_state_inv);
+                    assert forall|a: int, b: int| 0 <= a < b < self.wave.active@.len()
+                        implies (#[trigger] self.wave.active@[a]) != (#[trigger] self.wave.active@[b])
                     by {
                         let a0 = if a < i as int { a } else { a + 1 };
                         let b0 = if b < i as int { b } else { b + 1 };
-                        assert(self.wave_active@[a] == before[a0]);
-                        assert(self.wave_active@[b] == before[b0]);
+                        assert(self.wave.active@[a] == before[a0]);
+                        assert(self.wave.active@[b] == before[b0]);
                         assert(0 <= a0 < b0 < before.len());
                     };
-                    assert(!self.wave_active@.contains(request)) by {
-                        if self.wave_active@.contains(request) {
+                    assert(!self.wave.active@.contains(request)) by {
+                        if self.wave.active@.contains(request) {
                             let j = choose|j: int|
-                                0 <= j < self.wave_active@.len() && self.wave_active@[j] == request;
+                                0 <= j < self.wave.active@.len() && self.wave.active@[j] == request;
                             let j0 = if j < i as int { j } else { j + 1 };
                             assert(before[j0] == request);
                             assert(before[i as int] == request);
@@ -173,7 +198,7 @@ impl Serving {
     }
 
     /// The pool notified that a drain-lent request's lend ended (`Completion::Returned`): frees
-    /// its rolling-wave slot and increments `wave_done` so subsequent waves widen from `1` to `2`.
+    /// its rolling-wave slot and increments `wave.done` so subsequent waves widen from `1` to `2`.
     pub(super) fn lend_returned(&mut self, request: RequestId)
         requires
             old(self).spec_inv(),
@@ -184,28 +209,29 @@ impl Serving {
             return;
         }
         let mut i: usize = 0;
-        while i < self.wave_active.len()
+        while i < self.wave.active.len()
             invariant
                 self.spec_inv(),
                 self.cordoned && self.lend && self.fallback.is_some(),
-                0 <= i <= self.wave_active@.len(),
-            decreases self.wave_active@.len() - i,
+                0 <= i <= self.wave.active@.len(),
+            decreases self.wave.active@.len() - i,
         {
-            if self.wave_active[i] == request {
+            if self.wave.active[i] == request {
                 let ghost pre = *self;
-                let ghost before = self.wave_active@;
-                let _ = self.wave_active.remove(i);
-                if self.wave_done < usize::MAX {
-                    self.wave_done += 1;
+                let ghost before = self.wave.active@;
+                let _ = self.wave.active.remove(i);
+                if self.wave.done < usize::MAX {
+                    self.wave.done += 1;
                 }
                 proof {
-                    assert forall|a: int, b: int| 0 <= a < b < self.wave_active@.len()
-                        implies (#[trigger] self.wave_active@[a]) != (#[trigger] self.wave_active@[b])
+                    reveal(spec_wave_state_inv);
+                    assert forall|a: int, b: int| 0 <= a < b < self.wave.active@.len()
+                        implies (#[trigger] self.wave.active@[a]) != (#[trigger] self.wave.active@[b])
                     by {
                         let a0 = if a < i as int { a } else { a + 1 };
                         let b0 = if b < i as int { b } else { b + 1 };
-                        assert(self.wave_active@[a] == before[a0]);
-                        assert(self.wave_active@[b] == before[b0]);
+                        assert(self.wave.active@[a] == before[a0]);
+                        assert(self.wave.active@[b] == before[b0]);
                         assert(0 <= a0 < b0 < before.len());
                     };
                     lemma_same_links(pre, *self, Set::empty());
@@ -216,7 +242,7 @@ impl Serving {
         }
     }
 
-    /// Selects up to `spec_wave_limit()` highest-slot running requests into `self.wave_active`
+    /// Selects up to `spec_wave_limit()` highest-slot running requests into `self.wave.active`
     /// while a rolling-wave lending drain is active before its hard fallback deadline.
     fn advance_wave(&mut self)
         requires
@@ -228,13 +254,19 @@ impl Serving {
             final(self).lend == old(self).lend,
             final(self).fallback == old(self).fallback,
     {
-        let limit: usize = if self.wave_done == 0 { 1 } else { 2 };
-        while self.wave_active.len() < limit
+        let limit: usize = if self.wave.max > 0 {
+            self.wave.max
+        } else if self.wave.done == 0 {
+            1
+        } else {
+            2
+        };
+        while self.wave.active.len() < limit
             invariant
                 self.spec_inv(),
                 self.cordoned && self.lend && self.fallback.is_some(),
                 limit == self.spec_wave_limit(),
-            decreases limit - self.wave_active@.len(),
+            decreases limit - self.wave.active@.len(),
         {
             let mut picked: Option<RequestId> = None;
             let mut cursor: usize = self.entries.len();
@@ -243,7 +275,7 @@ impl Serving {
                     self.spec_inv(),
                     0 <= cursor <= self.entries@.len(),
                     match picked {
-                        Some(req) => !self.wave_active@.contains(req),
+                        Some(req) => !self.wave.active@.contains(req),
                         None => true,
                     },
                 decreases cursor,
@@ -266,7 +298,7 @@ impl Serving {
                         Some(s) => s == slot,
                         None => false,
                     };
-                    if runs && held && !wave_contains(&self.wave_active, id) {
+                    if runs && held && !wave_contains(&self.wave.active, id) {
                         picked = Some(id);
                         break;
                     }
@@ -275,18 +307,19 @@ impl Serving {
             match picked {
                 Some(id) => {
                     let ghost pre = *self;
-                    let ghost before = self.wave_active@;
-                    self.wave_active.push(id);
+                    let ghost before = self.wave.active@;
+                    self.wave.active.push(id);
                     proof {
-                        assert forall|a: int, b: int| 0 <= a < b < self.wave_active@.len()
-                            implies (#[trigger] self.wave_active@[a]) != (#[trigger] self.wave_active@[b])
+                        reveal(spec_wave_state_inv);
+                        assert forall|a: int, b: int| 0 <= a < b < self.wave.active@.len()
+                            implies (#[trigger] self.wave.active@[a]) != (#[trigger] self.wave.active@[b])
                         by {
                             if b < before.len() {
-                                assert(self.wave_active@[a] == before[a]);
-                                assert(self.wave_active@[b] == before[b]);
+                                assert(self.wave.active@[a] == before[a]);
+                                assert(self.wave.active@[b] == before[b]);
                             } else {
-                                assert(self.wave_active@[a] == before[a]);
-                                assert(self.wave_active@[b] == id);
+                                assert(self.wave.active@[a] == before[a]);
+                                assert(self.wave.active@[b] == id);
                                 assert(!before.contains(id));
                             }
                         };
@@ -347,7 +380,7 @@ impl Serving {
         }
         if self.fallback.is_some() && !self.fallback_passed() {
             self.advance_wave();
-            let selected = copy_wave(&self.wave_active);
+            let selected = copy_wave(&self.wave.active);
             let mut i: usize = 0;
             while i < selected.len()
                 invariant

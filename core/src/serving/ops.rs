@@ -689,7 +689,9 @@ impl Machine for Serving {
             Input::Resume { request } => self.resume(request),
             Input::Replace { decls, snapshots } => self.replace(decls, snapshots),
             Input::MoveGroup { request, group } => self.move_group(request, group),
-            Input::Drain { deadline, lend, fallback } => self.drain(deadline, lend, fallback),
+            Input::Drain { deadline, lend, fallback, wave_limit } => {
+                self.drain(deadline, lend, fallback, wave_limit)
+            },
             Input::LendReturned { request } => self.lend_returned(request),
             Input::Uncordon => self.uncordon(),
             Input::Withdraw => self.withdraw(),
@@ -873,17 +875,23 @@ impl Serving {
 
     /// Requests currently selected by the rolling-wave lending drain.
     pub fn wave_active(&self) -> &[RequestId] {
-        &self.wave_active
+        &self.wave.active
     }
 
     /// Number of rolling-wave lends whose pool lend has returned (`Input::LendReturned`).
     pub fn wave_done(&self) -> usize {
-        self.wave_done
+        self.wave.done
     }
 
     /// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline.
     pub fn wave_limit(&self) -> usize {
-        if self.wave_done == 0 { 1 } else { 2 }
+        if self.wave.max > 0 {
+            self.wave.max
+        } else if self.wave.done == 0 {
+            1
+        } else {
+            2
+        }
     }
 
     /// Whether a reservation of `request` was withdrawn before the pool answered its [`Grow`],
