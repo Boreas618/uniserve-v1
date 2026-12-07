@@ -144,6 +144,18 @@ struct Pack {
     tensors: Vec<TensorRecord>,
 }
 
+/// A shared Storage Server allocation holding small (`< granularity`) candidate-only weights
+/// loaded into a read-only store ([`WeightStore::new_readonly`], e.g. an in-place drafter such as
+/// `mtp.*` verified by the sanitizer). Never published under any tensor key; freed via
+/// [`WeightStore::free_storages`] once every weight placed in it is forgotten or the store drops.
+struct EphemeralPack {
+    storage: u64,
+    written: Arc<Storage>,
+    descriptor: OwnedFd,
+    taken: Vec<Range<usize>>,
+    keys: BTreeSet<Key>,
+}
+
 /// A table a model writes after its load ([`weights::RetainedWeights::writable`]): device storage of
 /// this process alone, under the key the load asked it by.
 struct Written {
@@ -161,6 +173,12 @@ struct State {
     mapped: BTreeMap<Key, Mapping>,
     /// The shared allocations of the weights packed since the last [`WeightStore::finish`].
     packs: Vec<Pack>,
+    /// Unpublished Storage Server allocations backing whole-granularity candidate-only weights
+    /// loaded into a read-only store (`WeightStore::new_readonly`).
+    ephemeral_storages: BTreeMap<Key, u64>,
+    /// Shared unpublished Storage Server allocations backing small (`< granularity`)
+    /// candidate-only weights loaded into a read-only store.
+    ephemeral_packs: Vec<EphemeralPack>,
     /// The tables the serving model writes after its load, released when a replacement commits.
     serving_tables: Option<Vec<Written>>,
     /// Writable tables allocated during the load currently in progress.
@@ -1046,23 +1064,58 @@ impl WeightStore {
     /// not serve leaves no storage behind. The caller holds no tensor over them that a kernel
     /// may still read.
     pub(crate) fn forget(&self, keys: &[WeightKey]) -> Result<()> {
-        let mut state = lock(&self.state);
+        let (released, dropped_mappings, dropped_packs, freed_ephemeral) = {
+            let mut state = lock(&self.state);
 
-        let mut released = BTreeSet::new();
-        for key in keys {
-            let key = self.key(key);
-            state.mapped.remove(&key);
-            released.insert(key);
-        }
+            let mut released = BTreeSet::new();
+            let mut dropped_mappings = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key = self.key(key);
+                if let Some(mapping) = state.mapped.remove(&key) {
+                    dropped_mappings.push(mapping);
+                }
+                released.insert(key);
+            }
 
-        // A weight packed in an allocation not published yet is not published with it.
-        for pack in &mut state.packs {
-            pack.tensors
-                .retain(|tensor| !released.contains(&tensor.key));
-        }
+            // A weight packed in an allocation not published yet is not published with it.
+            for pack in &mut state.packs {
+                pack.tensors
+                    .retain(|tensor| !released.contains(&tensor.key));
+            }
 
-        // A read-only store retains nothing at the server.
+            let mut freed_ephemeral = Vec::new();
+            let mut dropped_packs = Vec::new();
+            if self.readonly.is_some() {
+                for key in &released {
+                    if let Some(storage) = state.ephemeral_storages.remove(key) {
+                        freed_ephemeral.push(storage);
+                    }
+                }
+                let mut kept_packs = Vec::with_capacity(state.ephemeral_packs.len());
+                for mut pack in std::mem::take(&mut state.ephemeral_packs) {
+                    pack.keys.retain(|key| !released.contains(key));
+                    if pack.keys.is_empty() {
+                        freed_ephemeral.push(pack.storage);
+                        dropped_packs.push(pack);
+                    } else {
+                        kept_packs.push(pack);
+                    }
+                }
+                state.ephemeral_packs = kept_packs;
+            }
+            (released, dropped_mappings, dropped_packs, freed_ephemeral)
+        };
+
+        drop(dropped_mappings);
+        drop(dropped_packs);
+
+        // A read-only store retains no published keys at the server; release any unpublished
+        // ephemeral Storage Server allocations backing forgotten candidate-only weights.
         if self.readonly.is_some() {
+            if !freed_ephemeral.is_empty() {
+                let _ = platform::reclaim::flush();
+                self.free_storages(freed_ephemeral)?;
+            }
             return Ok(());
         }
         self.client
@@ -1239,20 +1292,62 @@ impl WeightStore {
             return self.tensor(mapping, key, shape);
         }
 
-        // A read-only store publishes nothing: the weight lies in this process's own memory,
-        // which the store keeps mapped as it keeps a retained one.
+        // A read-only store publishes no tensor keys: allocate candidate-only weights (such as a
+        // newly enabled MTP drafter absent from Gen 0's snapshot) as unpublished ephemeral
+        // Storage Server allocations mapped read-only, so exact deployment quota accounts for the
+        // checkpoint weights rather than misbilling them against `sanitizer_config.memory_limit`.
         if self.readonly.is_some() {
+            if self.packs(length as u64) {
+                let (pack_index, offset) = self.reserve_ephemeral_pack(&mut state, length)?;
+                let lease = state.ephemeral_packs[pack_index]
+                    .written
+                    .lease()
+                    .slice(offset as u64, length as u64)?;
+                write(&lease, &self.stream)?;
+                self.stream.synchronize()?;
+                let mapping = self.finish_ephemeral_packed(
+                    &mut state,
+                    pack_index,
+                    storage_key,
+                    offset,
+                    length,
+                )?;
+                let tensor = self.tensor(&mapping, key, shape)?;
+                state.mapped.insert(storage_key, mapping);
+                return Ok(tensor);
+            }
             drop(state);
-            let storage = Storage::linear(self.device, length)?;
-            write(&storage.lease().slice(0, length as u64)?, &self.stream)?;
-            self.stream.synchronize()?;
+            let (storage_id, descriptor, alloc_bytes, written) =
+                self.allocate_ephemeral_own(length)?;
+            let mapped_ro = (|| -> Result<Arc<Storage>> {
+                write(&written.lease().slice(0, length as u64)?, &self.stream)?;
+                self.stream.synchronize()?;
+                drop(written);
+                Storage::map_device(
+                    &descriptor,
+                    alloc_bytes,
+                    self.device,
+                    &[],
+                    Protection::ReadOnly,
+                )
+            })();
+            let ro = match mapped_ro {
+                Ok(ro) => ro,
+                Err(error) => {
+                    let _ = platform::reclaim::flush();
+                    let _ = self.free_storages(vec![storage_id]);
+                    return Err(error);
+                }
+            };
             let mapping = Mapping {
-                storage,
+                storage: ro,
                 offset: 0,
                 length: length as u64,
             };
             let tensor = self.tensor(&mapping, key, shape)?;
-            lock(&self.state).mapped.insert(storage_key, mapping);
+            let mut state = lock(&self.state);
+            state.mapped.insert(storage_key, mapping);
+            state.ephemeral_storages.insert(storage_key, storage_id);
             return Ok(tensor);
         }
 
@@ -1415,6 +1510,116 @@ impl WeightStore {
         })
     }
 
+    /// Reserves an aligned range of `length` bytes inside an unpublished shared Storage Server
+    /// allocation for a read-only store (`WeightStore::new_readonly`).
+    fn reserve_ephemeral_pack(&self, state: &mut State, length: usize) -> Result<(usize, usize)> {
+        let allocation = self.granularity;
+        let found = state
+            .ephemeral_packs
+            .iter()
+            .enumerate()
+            .find_map(|(index, pack)| {
+                packed_offset(&pack.taken, length, None, allocation).map(|offset| (index, offset))
+            });
+        let (index, offset) = match found {
+            Some(found) => found,
+            None => {
+                let offset = packed_offset(&[], length, None, allocation).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "a weight of {length} bytes does not fit an empty allocation of \
+                         {allocation} bytes"
+                    ))
+                })?;
+                let (storage, record, descriptor) = self.allocate(
+                    "creating an ephemeral sanitizer weight pack",
+                    allocation as u64,
+                )?;
+                let written = match Storage::map_device(
+                    &descriptor,
+                    record.bytes as usize,
+                    self.device,
+                    &[],
+                    Protection::ReadWrite,
+                ) {
+                    Ok(written) => written,
+                    Err(error) => {
+                        let _ = self.free_storages(vec![storage]);
+                        return Err(error);
+                    }
+                };
+                state.ephemeral_packs.push(EphemeralPack {
+                    storage,
+                    written,
+                    descriptor,
+                    taken: Vec::new(),
+                    keys: BTreeSet::new(),
+                });
+                (state.ephemeral_packs.len() - 1, offset)
+            }
+        };
+        state.ephemeral_packs[index]
+            .taken
+            .push(offset..offset + length);
+        Ok((index, offset))
+    }
+
+    /// Maps a reserved range of `state.ephemeral_packs[index]` read-only and tracks `key` so
+    /// [`Self::forget`] frees the backing Storage Server allocation once its last key is dropped.
+    fn finish_ephemeral_packed(
+        &self,
+        state: &mut State,
+        index: usize,
+        key: Key,
+        offset: usize,
+        length: usize,
+    ) -> Result<Mapping> {
+        let allocation = self.granularity;
+        let pack = &mut state.ephemeral_packs[index];
+        let storage = Storage::map_device(
+            &pack.descriptor,
+            allocation,
+            self.device,
+            &[],
+            Protection::ReadOnly,
+        )?;
+        pack.keys.insert(key);
+        Ok(Mapping {
+            storage,
+            offset: offset as u64,
+            length: length as u64,
+        })
+    }
+
+    /// Allocates an unpublished whole-granularity Storage Server allocation for a read-only store
+    /// and maps it writable so the caller can populate it before re-mapping read-only.
+    fn allocate_ephemeral_own(&self, length: usize) -> Result<(u64, OwnedFd, usize, Arc<Storage>)> {
+        let allocation = allocation_bytes(length, self.granularity).ok_or_else(|| {
+            Error::Invalid(format!(
+                "a weight of {length} bytes has no allocation of whole multiples of {}",
+                self.granularity
+            ))
+        })?;
+        let (storage, record, descriptor) = self.allocate(
+            "creating an ephemeral sanitizer weight's storage",
+            allocation as u64,
+        )?;
+        let bytes = record.bytes as usize;
+        let written = match Storage::map_device(
+            &descriptor,
+            bytes,
+            self.device,
+            &[],
+            Protection::ReadWrite,
+        ) {
+            Ok(written) => written,
+            Err(error) => {
+                let _ = self.free_storages(vec![storage]);
+                return Err(error);
+            }
+        };
+        Ok((storage, descriptor, bytes, written))
+    }
+
     /// Places a weight of `length` bytes in an allocation shared with other weights smaller
     /// than the granularity, at `at` or the first free aligned offset, has `write` copy its
     /// bytes in and maps it read-only. The allocation is published by [`Self::finish`].
@@ -1530,10 +1735,22 @@ impl WeightStore {
                 mapping: Mapping,
                 scratch: Arc<Storage>,
             },
-            /// Read-only store (e.g. shadow sandbox remodeling changed packing kernels): allocate
-            /// process-private storage and map it in `state.mapped` without publishing.
-            ReadOnly {
-                storage: Arc<Storage>,
+            /// Read-only store small output (< granularity): reserved in an unpublished shared
+            /// Storage Server pack and mapped read-only on completion.
+            ReadOnlyPacked {
+                pack_index: usize,
+                offset: usize,
+                written: Arc<Storage>,
+                storage_key: Key,
+                length: usize,
+            },
+            /// Read-only store whole-granularity output: allocated as an unpublished Storage
+            /// Server allocation and mapped read-only after synchronization.
+            ReadOnlyOwn {
+                storage_id: u64,
+                descriptor: OwnedFd,
+                alloc_bytes: usize,
+                written: Arc<Storage>,
                 storage_key: Key,
                 length: usize,
             },
@@ -1561,7 +1778,10 @@ impl WeightStore {
                 let len = length as u64;
                 match self {
                     Self::Existing { scratch, .. } => Ok(scratch.lease().slice(0, len)?),
-                    Self::ReadOnly { storage, .. } => Ok(storage.lease().slice(0, len)?),
+                    Self::ReadOnlyPacked {
+                        written, offset, ..
+                    } => Ok(written.lease().slice(*offset as u64, len)?),
+                    Self::ReadOnlyOwn { written, .. } => Ok(written.lease().slice(0, len)?),
                     Self::Packed {
                         written, offset, ..
                     } => Ok(written.lease().slice(*offset as u64, len)?),
@@ -1573,6 +1793,8 @@ impl WeightStore {
         // Reserve packed offsets under the store lock first, then drop the lock before any large
         // Storage Server allocation (`RoomAsk`), zeroing, or GPU kernel launch.
         let mut packed_slots: Vec<Option<(usize, usize, Arc<Storage>)>> = vec![None; outputs.len()];
+        let mut ephemeral_packed_slots: Vec<Option<(usize, usize, Arc<Storage>)>> =
+            vec![None; outputs.len()];
         if self.readonly.is_none() {
             for index in 0..outputs.len() {
                 if existing[index].is_some() || !self.packs(lengths[index] as u64) {
@@ -1591,110 +1813,172 @@ impl WeightStore {
                 let written = Arc::clone(&state.packs[pack_index].written);
                 packed_slots[index] = Some((pack_index, offset, written));
             }
+        } else {
+            for index in 0..outputs.len() {
+                if existing[index].is_some() || !self.packs(lengths[index] as u64) {
+                    continue;
+                }
+                let (pack_index, offset) = self
+                    .reserve_ephemeral_pack(&mut state, lengths[index])
+                    .map_err(|error| refusal(outputs[index].0, error))?;
+                let written = Arc::clone(&state.ephemeral_packs[pack_index].written);
+                ephemeral_packed_slots[index] = Some((pack_index, offset, written));
+            }
         }
         drop(state);
+
+        let release_ephemeral_targets = |targets: Vec<Target>| {
+            let mut freed = Vec::new();
+            for target in targets {
+                if let Target::ReadOnlyOwn {
+                    storage_id,
+                    written,
+                    ..
+                } = target
+                {
+                    drop(written);
+                    freed.push(storage_id);
+                }
+            }
+            if !freed.is_empty() {
+                let _ = platform::reclaim::flush();
+                let _ = self.free_storages(freed);
+            }
+        };
 
         let cuda_device = ops::cuda(self.device.0 as usize);
         let mut targets: Vec<Target> = Vec::with_capacity(outputs.len());
         for (index, ((key, _), existing_mapping)) in outputs.iter().zip(existing).enumerate() {
             let length = lengths[index];
             let storage_key = storage_keys[index];
-            let target = if let Some(mapping) = existing_mapping {
-                let scratch =
-                    Storage::linear(self.device, length).map_err(|error| refusal(key, error))?;
-                Target::Existing { mapping, scratch }
-            } else if self.readonly.is_some() {
-                let storage =
-                    Storage::linear(self.device, length).map_err(|error| refusal(key, error))?;
-                Target::ReadOnly {
-                    storage,
-                    storage_key,
-                    length,
-                }
-            } else if let Some((pack_index, offset, written)) = packed_slots[index].take() {
-                Target::Packed {
+            let built: weights::Result<Target> = if let Some(mapping) = existing_mapping {
+                Storage::linear(self.device, length)
+                    .map(|scratch| Target::Existing { mapping, scratch })
+                    .map_err(|error| refusal(key, error))
+            } else if let Some((pack_index, offset, written)) = ephemeral_packed_slots[index].take()
+            {
+                Ok(Target::ReadOnlyPacked {
                     pack_index,
                     offset,
                     written,
                     storage_key,
                     length,
-                }
-            } else {
-                let allocation = allocation_bytes(length, self.granularity).ok_or_else(|| {
-                    refusal(
-                        key,
-                        Error::Invalid(format!(
-                            "a weight of {length} bytes has no allocation of whole multiples of {}",
-                            self.granularity
-                        )),
+                })
+            } else if self.readonly.is_some() {
+                self.allocate_ephemeral_own(length)
+                    .map(
+                        |(storage_id, descriptor, alloc_bytes, written)| Target::ReadOnlyOwn {
+                            storage_id,
+                            descriptor,
+                            alloc_bytes,
+                            written,
+                            storage_key,
+                            length,
+                        },
                     )
-                })?;
-                let (storage, record, descriptor) = self
-                    .allocate("creating a retained weight's storage", allocation as u64)
-                    .map_err(|error| refusal(key, error))?;
-                let written = Storage::map_device(
-                    &descriptor,
-                    record.bytes as usize,
-                    self.device,
-                    &[],
-                    Protection::ReadWrite,
-                )
-                .map_err(|error| refusal(key, error))?;
-                Target::Own {
-                    storage,
+                    .map_err(|error| refusal(key, error))
+            } else if let Some((pack_index, offset, written)) = packed_slots[index].take() {
+                Ok(Target::Packed {
+                    pack_index,
+                    offset,
                     written,
                     storage_key,
                     length,
-                }
+                })
+            } else {
+                allocation_bytes(length, self.granularity)
+                    .ok_or_else(|| {
+                        refusal(
+                            key,
+                            Error::Invalid(format!(
+                                "a weight of {length} bytes has no allocation of whole multiples \
+                                 of {}",
+                                self.granularity
+                            )),
+                        )
+                    })
+                    .and_then(|allocation| {
+                        let (storage, record, descriptor) = self
+                            .allocate("creating a retained weight's storage", allocation as u64)
+                            .map_err(|error| refusal(key, error))?;
+                        let written = Storage::map_device(
+                            &descriptor,
+                            record.bytes as usize,
+                            self.device,
+                            &[],
+                            Protection::ReadWrite,
+                        )
+                        .map_err(|error| refusal(key, error))?;
+                        Ok(Target::Own {
+                            storage,
+                            written,
+                            storage_key,
+                            length,
+                        })
+                    })
             };
-            targets.push(target);
+            match built {
+                Ok(target) => targets.push(target),
+                Err(error) => {
+                    release_ephemeral_targets(targets);
+                    return Err(error);
+                }
+            }
         }
 
         // Zero-initialize all writable targets on the store stream and wait before `write`
         // runs on the active execution stream so kernels observe clean zeroed memory.
-        let mut fills = Vec::with_capacity(targets.len());
-        for (index, target) in targets.iter().enumerate() {
-            let lease = target
-                .write_lease(lengths[index])
-                .map_err(|error| refusal(outputs[index].0, error))?;
-            fills.push(
-                platform::fill_u8(&lease, 0, &self.stream)
-                    .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?,
-            );
-        }
-        for (index, fill) in fills.into_iter().enumerate() {
-            fill.wait()
-                .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?;
-        }
-
-        let writable_tensors: Vec<Tensor> = targets
-            .iter()
-            .zip(outputs.iter())
-            .zip(lengths.iter())
-            .map(|((target, (key, shape)), &length)| {
+        let prepared = (|| -> weights::Result<()> {
+            let mut fills = Vec::with_capacity(targets.len());
+            for (index, target) in targets.iter().enumerate() {
                 let lease = target
-                    .write_lease(length)
-                    .map_err(|error| refusal(key, error))?;
-                Ok(ops::retained(
-                    &lease,
-                    (*shape).clone(),
-                    key.dtype,
-                    &cuda_device,
-                )?)
-            })
-            .collect::<weights::Result<Vec<_>>>()?;
+                    .write_lease(lengths[index])
+                    .map_err(|error| refusal(outputs[index].0, error))?;
+                fills.push(
+                    platform::fill_u8(&lease, 0, &self.stream)
+                        .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?,
+                );
+            }
+            for (index, fill) in fills.into_iter().enumerate() {
+                fill.wait()
+                    .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?;
+            }
 
-        write(&writable_tensors)?;
-        drop(writable_tensors);
+            let writable_tensors: Vec<Tensor> = targets
+                .iter()
+                .zip(outputs.iter())
+                .zip(lengths.iter())
+                .map(|((target, (key, shape)), &length)| {
+                    let lease = target
+                        .write_lease(length)
+                        .map_err(|error| refusal(key, error))?;
+                    Ok(ops::retained(
+                        &lease,
+                        (*shape).clone(),
+                        key.dtype,
+                        &cuda_device,
+                    )?)
+                })
+                .collect::<weights::Result<Vec<_>>>()?;
 
-        // Synchronize both the active execution context's stream (where `write` launched kernels)
-        // and the store's own stream so no reader can ever map partly-written storage.
-        if ops::compute::device().ok().flatten().is_some() {
-            cuda_device.synchronize()?;
+            write(&writable_tensors)?;
+            drop(writable_tensors);
+
+            // Synchronize both the active execution context's stream (where `write` launched
+            // kernels) and the store's own stream so no reader can ever map partly-written
+            // storage.
+            if ops::compute::device().ok().flatten().is_some() {
+                cuda_device.synchronize()?;
+            }
+            self.stream
+                .synchronize()
+                .map_err(|error| refusal(outputs[0].0, Error::Cuda(error)))?;
+            Ok(())
+        })();
+        if let Err(error) = prepared {
+            release_ephemeral_targets(targets);
+            return Err(error);
         }
-        self.stream
-            .synchronize()
-            .map_err(|error| refusal(outputs[0].0, Error::Cuda(error)))?;
 
         // Publish whole-allocation outputs to the Storage Server before re-acquiring `state`.
         let mut resolved: Vec<Option<Mapping>> = vec![None; outputs.len()];
@@ -1723,26 +2007,74 @@ impl WeightStore {
                 self.client.record_retained([*storage_key]);
             }
         }
-        // Drop writable mappings for `Own` targets before fetching read-only mappings, then fetch.
+        // Drop writable mappings for `Own` / `ReadOnlyOwn` targets before fetching / mapping
+        // read-only mappings.
         let mut own_keys: Vec<(usize, Key)> = Vec::new();
         let mut packed_finish: Vec<(usize, usize, Key, usize, usize)> = Vec::new();
-        let mut readonly_finish: Vec<(usize, Key, Mapping)> = Vec::new();
-        for (index, target) in targets.into_iter().enumerate() {
+        let mut readonly_packed_finish: Vec<(usize, usize, Key, usize, usize)> = Vec::new();
+        let mut readonly_own_finish: Vec<(usize, Key, u64, Mapping)> = Vec::new();
+        let mut iter = targets.into_iter().enumerate();
+        while let Some((index, target)) = iter.next() {
             match target {
                 Target::Existing { mapping, scratch } => {
                     drop(scratch);
                     resolved[index] = Some(mapping);
                 }
-                Target::ReadOnly {
-                    storage,
+                Target::ReadOnlyPacked {
+                    pack_index,
+                    offset,
+                    written,
                     storage_key,
                     length,
                 } => {
-                    readonly_finish.push((
+                    drop(written);
+                    readonly_packed_finish.push((index, pack_index, storage_key, offset, length));
+                }
+                Target::ReadOnlyOwn {
+                    storage_id,
+                    descriptor,
+                    alloc_bytes,
+                    written,
+                    storage_key,
+                    length,
+                } => {
+                    drop(written);
+                    let ro = match Storage::map_device(
+                        &descriptor,
+                        alloc_bytes,
+                        self.device,
+                        &[],
+                        Protection::ReadOnly,
+                    ) {
+                        Ok(ro) => ro,
+                        Err(error) => {
+                            let mut freed = vec![storage_id];
+                            for (_, _, id, mapping) in readonly_own_finish {
+                                drop(mapping);
+                                freed.push(id);
+                            }
+                            for (_, rem) in iter {
+                                if let Target::ReadOnlyOwn {
+                                    storage_id,
+                                    written,
+                                    ..
+                                } = rem
+                                {
+                                    drop(written);
+                                    freed.push(storage_id);
+                                }
+                            }
+                            let _ = platform::reclaim::flush();
+                            let _ = self.free_storages(freed);
+                            return Err(refusal(outputs[index].0, error));
+                        }
+                    };
+                    readonly_own_finish.push((
                         index,
                         storage_key,
+                        storage_id,
                         Mapping {
-                            storage,
+                            storage: ro,
                             offset: 0,
                             length: length as u64,
                         },
@@ -1800,8 +2132,17 @@ impl WeightStore {
             state.mapped.insert(storage_key, mapping.clone());
             resolved[index] = Some(mapping);
         }
-        for (index, storage_key, mapping) in readonly_finish {
+        for (index, pack_index, storage_key, offset, length) in readonly_packed_finish {
+            let key = outputs[index].0;
+            let mapping = self
+                .finish_ephemeral_packed(&mut state, pack_index, storage_key, offset, length)
+                .map_err(|error| refusal(key, error))?;
             state.mapped.insert(storage_key, mapping.clone());
+            resolved[index] = Some(mapping);
+        }
+        for (index, storage_key, storage_id, mapping) in readonly_own_finish {
+            state.mapped.insert(storage_key, mapping.clone());
+            state.ephemeral_storages.insert(storage_key, storage_id);
             resolved[index] = Some(mapping);
         }
 
@@ -1872,20 +2213,45 @@ impl Drop for WeightStore {
     /// reused its weights from one that grew the store; these two figures do, once per store
     /// because the question is about the store and not about a weight.
     fn drop(&mut self) {
-        let state = lock(&self.state);
-        if state.from_store == 0 && state.published == 0 {
-            return;
+        let (dropped_mappings, dropped_packs, freed_ephemeral) = {
+            let mut state = lock(&self.state);
+            if state.from_store > 0 || state.published > 0 {
+                tracing::info!(
+                    device = %self.device,
+                    mapped = state.mapped.len(),
+                    from_store = state.from_store,
+                    published = state.published,
+                    packed = state.packed,
+                    packed_allocations = state.packed_allocations,
+                    "the rank's retained weights: what it mapped, read back and published"
+                );
+            }
+            let mut freed = Vec::new();
+            let mut dropped_mappings = Vec::new();
+            let mut dropped_packs = Vec::new();
+            for (key, storage) in std::mem::take(&mut state.ephemeral_storages) {
+                if let Some(mapping) = state.mapped.remove(&key) {
+                    dropped_mappings.push(mapping);
+                }
+                freed.push(storage);
+            }
+            for pack in std::mem::take(&mut state.ephemeral_packs) {
+                for key in &pack.keys {
+                    if let Some(mapping) = state.mapped.remove(key) {
+                        dropped_mappings.push(mapping);
+                    }
+                }
+                freed.push(pack.storage);
+                dropped_packs.push(pack);
+            }
+            (dropped_mappings, dropped_packs, freed)
+        };
+        drop(dropped_mappings);
+        drop(dropped_packs);
+        if !freed_ephemeral.is_empty() {
+            let _ = platform::reclaim::flush();
+            let _ = self.free_storages(freed_ephemeral);
         }
-
-        tracing::info!(
-            device = %self.device,
-            mapped = state.mapped.len(),
-            from_store = state.from_store,
-            published = state.published,
-            packed = state.packed,
-            packed_allocations = state.packed_allocations,
-            "the rank's retained weights: what it mapped, read back and published"
-        );
     }
 }
 

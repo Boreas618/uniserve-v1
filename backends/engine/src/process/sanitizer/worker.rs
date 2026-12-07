@@ -1672,15 +1672,15 @@ impl Session {
         settle_sanitizer_devices(&devices);
     }
 
-    /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`)
-    /// before publishing an `HSB1` reference, so no successor epoch ever inherits an uncalibrated
-    /// `(0.0, 0.0)` predecessor baseline (e.g. after `Succession::Uncompared`, `PublishReference`,
-    /// or an `exact_zero` `Verify` path).
-    ///
-    /// Reuses an already-computed in-session baseline or an already-published calibrated baseline
-    /// for this exact epoch identity without re-running `B/2`; otherwise runs
-    /// [`Self::ensure_calibrated`] collectively across all peers.
-    fn ensure_calibrated_for_publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
+    /// Looks up an already-published calibrated Gen 0 `GoldenRef` baseline for this exact epoch
+    /// identity and active `batch_digest`, returning `Some(calibration)` when every peer agrees
+    /// on a non-empty (`rows > 0`) baseline.
+    fn reuse_published_calibration(
+        &mut self,
+        peers: &Peers,
+        require_batch_match: bool,
+    ) -> std::result::Result<bool, Failure> {
+        let active_digest = batch_digest(&self.plan.batch);
         let local_existing = if self.calibration.rows > 0 {
             self.calibration
         } else if self.ranks.iter().any(|rank| rank.golden_outputs.is_some()) {
@@ -1691,6 +1691,8 @@ impl Session {
                         .identity
                         .uncompared(&existing.identity, epoch)
                         .is_none()
+                        && (!require_batch_match
+                            || existing.identity.batch_digest == active_digest)
                         && existing.calibration.rows > 0 =>
                 {
                     existing.calibration
@@ -1705,15 +1707,30 @@ impl Session {
         if agreed.rows > 0 {
             self.calibration = agreed;
             self.calibrated = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`)
+    /// before publishing an `HSB1` reference, so no successor epoch ever inherits an uncalibrated
+    /// `(0.0, 0.0)` predecessor baseline (e.g. after `Succession::Uncompared`, `PublishReference`,
+    /// or an `exact_zero` `Verify` path).
+    ///
+    /// Reuses an already-computed in-session baseline or an already-published calibrated baseline
+    /// for this exact epoch identity without re-running `B/2`; otherwise runs
+    /// [`Self::ensure_calibrated`] collectively across all peers.
+    fn ensure_calibrated_for_publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
+        if self.reuse_published_calibration(peers, false)? {
             return Ok(());
         }
-
         let _ = self.ensure_calibrated(peers)?;
         Ok(())
     }
 
     /// Publishes pinned Gen 0 `GoldenRef` outputs and a non-empty `B/2 + B/2` self-calibration
-    /// baseline on this host's Storage Server for cross-epoch comparison.
+    /// baseline on this host's Storage Server for cross-epoch comparison. Skips redundant rewrites
+    /// when this exact epoch identity and pinned batch already hold a calibrated publication.
     fn publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
         self.ensure_calibrated_for_publish(peers)?;
         let Some(outputs) = self
@@ -1723,6 +1740,18 @@ impl Session {
         else {
             return Ok(());
         };
+        let epoch = self.publisher.epoch();
+        let active_digest = batch_digest(&self.plan.batch);
+        if let Ok(Some(existing)) = self.publisher.read(epoch)
+            && self
+                .identity
+                .uncompared(&existing.identity, epoch)
+                .is_none()
+            && existing.identity.batch_digest == active_digest
+            && existing.calibration.rows > 0
+        {
+            return Ok(());
+        }
         if let Err(error) =
             self.publisher
                 .publish(&self.identity, &self.plan.batch, outputs, &self.calibration)
@@ -1737,9 +1766,20 @@ impl Session {
 
     /// Lazily runs matched-sample `B/2 + B/2` self-calibration (`eps_nat_max`, `eps_nat_mean`) on
     /// pinned Gen 0 `GoldenRef` against the `golden_full` outputs computed during [`Session::load`].
-    /// No-op when this session has already calibrated.
+    /// Reuses this epoch's already-published calibrated baseline when the active batch digest
+    /// matches verbatim; no-op when this session has already calibrated.
     fn ensure_calibrated(&mut self, peers: &Peers) -> std::result::Result<Duration, Failure> {
         if self.calibrated {
+            return Ok(Duration::ZERO);
+        }
+        if self.reuse_published_calibration(peers, true)? {
+            tracing::info!(
+                eps_nat_max = self.calibration.eps_nat_max,
+                eps_nat_mean = self.calibration.eps_nat_mean,
+                rows = self.calibration.rows,
+                batch_seq = self.plan.batch.seq,
+                "sanitizer reused published pinned Gen 0 GoldenRef B/2 self-calibration"
+            );
             return Ok(Duration::ZERO);
         }
         let began = Instant::now();
@@ -1991,7 +2031,10 @@ impl Session {
                 .replacement
                 .as_ref()
                 .is_some_and(|(_, _, region, _)| region.is_some());
-            if let Some((.., order)) = candidate.replacement {
+            if let Some((model, runner, region, order)) = candidate.replacement {
+                // Drop candidate runner/model/region before `forget_weights` so every tensor lease
+                // over ephemeral candidate weight storage is released before VMM flush and free.
+                drop((runner, model, region));
                 forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
             }
             if had_region {
@@ -2234,18 +2277,27 @@ impl Session {
                 })
                 .collect()
         });
+        let mut outcomes = outcomes;
         if outcomes.iter().any(Result::is_err) {
             let mut released_devices = Vec::new();
-            for (rank, outcome) in self.ranks.iter().zip(&outcomes) {
-                if let Ok(Candidate {
-                    replacement: Some((_, _, region, order)),
-                    ..
-                }) = outcome
-                {
-                    if region.is_some() {
-                        released_devices.push((rank.client.as_deref(), rank.device));
+            for (rank, outcome) in self.ranks.iter().zip(&mut outcomes) {
+                match outcome {
+                    Ok(candidate) => {
+                        if let Some((model, runner, region, order)) = candidate.replacement.take() {
+                            let had_region = region.is_some();
+                            drop((runner, model, region));
+                            if had_region {
+                                released_devices.push((rank.client.as_deref(), rank.device));
+                            }
+                            forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
+                        }
                     }
-                    forget_weights(rank, weights_beside(order, &rank.golden_weights))?;
+                    Err(_) => {
+                        let partial = rank.store.abandon();
+                        if !partial.is_empty() {
+                            forget_weights(rank, weights_beside(&partial, &rank.golden_weights))?;
+                        }
+                    }
                 }
             }
             let failure = collect_rank_results(outcomes)

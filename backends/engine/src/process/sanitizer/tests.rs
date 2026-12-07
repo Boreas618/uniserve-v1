@@ -363,13 +363,13 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     let shape = test_shape(8);
 
     // Multi-row B = 4: full plan has 1 captured decode + D = 4 follow-up decodes (5 scored steps),
-    // and two matched halves (2 rows + 2 rows).
+    // and two interleaved matched halves (even slots `[1, 3]` and odd slots `[2, 4]`).
     let batch = sample_multi_row_batch(7, 4);
     let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build B=4 calibrated plan");
     assert_eq!(plan.full.slots, 4);
     assert_eq!(plan.halves.len(), 2);
-    assert_eq!(plan.halves[0].active_slots, vec![1, 2]);
-    assert_eq!(plan.halves[1].active_slots, vec![3, 4]);
+    assert_eq!(plan.halves[0].active_slots, vec![1, 3]);
+    assert_eq!(plan.halves[1].active_slots, vec![2, 4]);
     assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
 
     // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
@@ -1996,4 +1996,146 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
         baseline + extra_open + fixed_plus_region + compact_aligned + diag_bytes <= limit,
         "compact retry must leave full room for offline per-operator diagnostics"
     );
+}
+
+#[test]
+fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
+    use super::replay::{SuiteOutputs, candidate_buckets};
+
+    // 8-row Decode batch exceeding `chunk_size = 512` (mirroring `lossless_tensor2` Gen 5 and
+    // `recurrent` Qwen3.6 `B = 8 <= 8`): contiguous `[0..4]` would duplicate `full`'s first
+    // 512-token chunk, and unsplit prefixes with `B <= 8` stay inside `m`-invariant small-batch
+    // decode kernels. Interleaved even/odd rows + `T/2 + T/2` prefix splitting must keep every
+    // half prefill distinct from `full` while preserving exact `reassemble_halves` alignment.
+    let lengths = [54_usize, 238, 119, 233, 24, 83, 229, 232];
+    let rows: Vec<ReplayRow> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| {
+            let prefix: Vec<u32> = (0..len).map(|t| ((i * 3 + t) % 15 + 1) as u32).collect();
+            sample_row(
+                i as u64 + 1,
+                &prefix,
+                &[((i % 15) + 1) as u32],
+                &[],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let batch = ReplayBatch { seq: 8529, rows };
+    let shape = test_shape(16);
+    let plan = CalibratedPlan::build(&batch, &shape, 64).expect("build 8-row decode plan");
+
+    assert_eq!(plan.halves.len(), 2);
+    assert_eq!(plan.halves[0].active_slots, vec![1, 3, 5, 7]);
+    assert_eq!(plan.halves[1].active_slots, vec![2, 4, 6, 8]);
+
+    let full_first_prefill = &plan.full.steps[0].label;
+    for (half_idx, half) in plan.halves.iter().enumerate() {
+        let half_prefills: Vec<&str> = half
+            .steps
+            .iter()
+            .filter(|step| !half.buckets[step.bucket].is_decode())
+            .map(|step| step.label.as_str())
+            .collect();
+        assert!(
+            half_prefills.len() >= 2,
+            "half {half_idx} must split real prefixes across >= 2 chunked-prefill steps, got {half_prefills:?}"
+        );
+        assert_ne!(
+            half_prefills[0],
+            full_first_prefill.as_str(),
+            "half {half_idx} must not duplicate full's first 512-token prefill chunk"
+        );
+        assert_eq!(half.scored_step_count(), plan.full.scored_step_count());
+    }
+
+    // Verify `candidate_buckets` covers every bucket emitted by the interleaved split halves.
+    let (all, max_slots) = candidate_buckets(std::slice::from_ref(&batch), &shape, 64).unwrap();
+    assert_eq!(max_slots, 8);
+    for bucket in &plan.all_buckets {
+        assert!(
+            all.contains(bucket),
+            "candidate_buckets missing half-plan bucket {bucket:?}"
+        );
+    }
+
+    // Verify `reassemble_halves` reconstructs exact `0..8` row order across all scored steps.
+    let vocab = 4_usize;
+    let fake_half_outputs: Vec<Option<SuiteOutputs>> = plan
+        .halves
+        .iter()
+        .map(|half| {
+            let mut decode_ord = 0_usize;
+            let steps = half
+                .steps
+                .iter()
+                .map(|step| {
+                    if !step.scored {
+                        return StepOutputs::default();
+                    }
+                    let ord = decode_ord;
+                    decode_ord += 1;
+                    let mut logits = Vec::with_capacity(step.logical_rows.len() * vocab);
+                    let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                    for &row in &step.logical_rows {
+                        let tag = (ord * 100 + row) as f32;
+                        logits.extend_from_slice(&[tag, tag + 1.0, tag + 2.0, tag + 3.0]);
+                        chosen.push((ord * 100 + row) as u32);
+                    }
+                    StepOutputs {
+                        rows: step.logical_rows.len(),
+                        chosen,
+                        logits,
+                        futures: Vec::new(),
+                        lengths: Vec::new(),
+                        scored: true,
+                    }
+                })
+                .collect();
+            Some(SuiteOutputs { steps })
+        })
+        .collect();
+    let reassembled = plan
+        .reassemble_halves(&fake_half_outputs)
+        .expect("reassemble interleaved halves");
+    let mut decode_ord = 0_usize;
+    for (step, out) in plan.full.steps.iter().zip(&reassembled.steps) {
+        if !step.scored {
+            continue;
+        }
+        let expected_chosen: Vec<u32> = (0..8).map(|r| (decode_ord * 100 + r) as u32).collect();
+        assert_eq!(out.chosen, expected_chosen);
+        decode_ord += 1;
+    }
+
+    // Also verify multi-row `Prefill`-kind batches split `step_tokens` at `T/2` into unscored +
+    // scored passes and reassemble every row in exact `0..B` order.
+    let prefill_batch = ReplayBatch {
+        seq: 277,
+        rows: (0..6)
+            .map(|i| {
+                let toks: Vec<u32> = (0..16).map(|t| ((i * 3 + t) % 15 + 1) as u32).collect();
+                sample_row(i as u64 + 1, &[], &toks, &[], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let prefill_plan =
+        CalibratedPlan::build(&prefill_batch, &shape, 64).expect("build 6-row prefill plan");
+    for (half_idx, half) in prefill_plan.halves.iter().enumerate() {
+        let unscored_prefills = half
+            .steps
+            .iter()
+            .filter(|s| !half.buckets[s.bucket].is_decode() && !s.scored)
+            .count();
+        let scored_prefills = half
+            .steps
+            .iter()
+            .filter(|s| !half.buckets[s.bucket].is_decode() && s.scored)
+            .count();
+        assert!(
+            unscored_prefills >= 1 && scored_prefills >= 1,
+            "prefill half {half_idx} must emit unscored leading half + scored trailing half"
+        );
+    }
 }
