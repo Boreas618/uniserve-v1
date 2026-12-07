@@ -20,11 +20,12 @@
 //!   which launches nothing, issues no copy and meets no other rank, and hands each native call
 //!   to its module's plan entry ([`ops::plan`]). An entry runs a kernel only where the work it
 //!   does is done by running one (cuBLASLt's first `cublasLtMatmul` of an algorithm loads its
-//!   kernels), once per device and algorithm, writing the walk's own device memory. Those runs
-//!   are ordered on the runner's stream, between the serving replays: a native library may keep
-//!   scratch of its own (the workspace of the MXFP8 block products, `mxfp8_gemm.cu`) that the
-//!   graphs which call the same library use as well, and a run beside a replay on another
-//!   stream would write it while the replay reads it.
+//!   kernels), once per device and algorithm, writing only into the walk's own planning region
+//!   (every native plan entry takes caller-supplied scratch inside that region and shares no
+//!   mutable device workspace with serving replays). Those runs execute on the planning graphs'
+//!   own non-blocking stream rather than the runner's serving stream, so background planning of
+//!   cold buckets never serializes behind, synchronizes, or opens local timing captures on the
+//!   live serving stream.
 //! - **Capture.** The forward is captured on a stream beside the serving one
 //!   ([`Graphs::capture`]), with its launch table, the fingerprint of each launch, its input
 //!   copies and its output tensors, in one forward of the bucket, and instantiated at its first
@@ -561,9 +562,9 @@ impl Graphs {
     /// buckets the runner captures and so plans ([`Graphs::planning_peak`]), and every later
     /// one shares, held for as long as any of them (the planning region of the standing update
     /// room, `docs/configuration.md`). Each planning walk walks under a planning context
-    /// ([`ops::Context::planning`]) whose runs are ordered on the runner's stream, between its
-    /// replays (module documentation). Graphs that hold no device give graphs that hold none,
-    /// whose planning walks plan nothing.
+    /// ([`ops::Context::planning`]) whose runs execute on a dedicated non-blocking stream of its
+    /// own, isolated from the runner's serving stream (module documentation). Graphs that hold no
+    /// device give graphs that hold none, whose planning walks plan nothing.
     ///
     /// # Errors
     ///
@@ -577,7 +578,7 @@ impl Graphs {
         let state = self.state.borrow();
         let kernels = Arc::clone(&state.serving);
         let values = self.input_peak();
-        let stream = cuda.stream.clone();
+        let stream = Stream::new(cuda.stream.device())?;
         let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
 
         let memory = self.planning_region(captured)?;
@@ -1073,6 +1074,21 @@ impl Graphs {
             .chain(runner.eager_buckets())
             .collect();
         self.profile_buckets(runner, &buckets)
+    }
+
+    /// Controls whether symmetric buffer lookups during profile runs on these graphs' meta profile
+    /// context defer actual heap carving until [`Graphs::take_deferred_profile_symmetric`] and
+    /// [`ops::collective::commit_symmetric`].
+    pub(crate) fn set_defer_profile_symmetric(&self, defer: bool) {
+        self.profile.set_defer_symmetric(defer);
+    }
+
+    /// Drains and returns the deferred symmetric buffer reservations collected during profile runs
+    /// on these graphs' meta profile context.
+    pub(crate) fn take_deferred_profile_symmetric(
+        &self,
+    ) -> Vec<ops::collective::DeferredSymmetric> {
+        self.profile.take_deferred_symmetric()
     }
 
     /// The profile run of `buckets` alone, some of what `runner` states: a share of a profile
@@ -1658,9 +1674,9 @@ impl Graphs {
     /// hands each native call to its module's plan entry, so a later capture of the bucket finds
     /// every piece of host work its launches would do on their first use of a shape done. The
     /// walk launches nothing of the forward, issues no copy and meets no other rank; an entry's
-    /// runs are ordered on the runner's stream, between its replays, and write in the planning
-    /// region these graphs hold ([`Graphs::planning`]), which no replay reads. Returns once the
-    /// stream ran them. Graphs that hold no device plan nothing.
+    /// runs execute on these planning graphs' dedicated stream, isolated from serving replays, and
+    /// write in the planning region these graphs hold ([`Graphs::planning`]), which no replay
+    /// reads. Returns once the stream ran them. Graphs that hold no device plan nothing.
     ///
     /// # Errors
     ///

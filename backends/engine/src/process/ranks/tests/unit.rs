@@ -351,3 +351,83 @@ mod drafter_identity_unit {
         assert_ne!(id_a_replaced, id_a);
     }
 }
+
+mod fabric_layout_digest_unit {
+    use crate::parallel::HostGroup;
+    use crate::process::ranks::load::check_fabric_layout_digests;
+
+    fn run_check(entries: &[(Option<usize>, Option<u64>)]) -> Vec<Result<(), String>> {
+        let members = HostGroup::local(entries.len()).unwrap();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|member| {
+                    let (group_idx, digest) = entries[member.rank()];
+                    scope.spawn(move || {
+                        check_fabric_layout_digests(&member, "worker group", group_idx, digest)
+                            .map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn matching_fabric_digests_and_independent_groups_pass() {
+        // One 4-rank group with identical fabric layout digest passes.
+        assert_eq!(
+            run_check(&[
+                (Some(0), Some(0x1122_3344_5566_7788)),
+                (Some(0), Some(0x1122_3344_5566_7788)),
+                (Some(0), Some(0x1122_3344_5566_7788)),
+                (Some(0), Some(0x1122_3344_5566_7788)),
+            ]),
+            vec![Ok(()), Ok(()), Ok(()), Ok(())]
+        );
+
+        // Two distinct communicator groups (e.g. DP=2 x TP=2) may hold distinct digests.
+        assert_eq!(
+            run_check(&[
+                (Some(0), Some(0xaaaa_bbbb_cccc_dddd)),
+                (Some(0), Some(0xaaaa_bbbb_cccc_dddd)),
+                (Some(1), Some(0x1234_5678_9abc_def0)),
+                (Some(1), Some(0x1234_5678_9abc_def0)),
+            ]),
+            vec![Ok(()), Ok(()), Ok(()), Ok(())]
+        );
+
+        // Local-only communicators (digest = None) also pass.
+        assert_eq!(
+            run_check(&[(Some(0), None), (Some(0), None)]),
+            vec![Ok(()), Ok(())]
+        );
+    }
+
+    #[test]
+    fn diverged_fabric_digests_in_same_group_fail_naming_ranks_and_digests() {
+        let outcomes = run_check(&[
+            (Some(0), Some(0x1111_2222_3333_4444)),
+            (Some(0), Some(0x1111_2222_3333_4444)),
+            (Some(0), Some(0x9999_8888_7777_6666)),
+            (Some(0), Some(0x9999_8888_7777_6666)),
+        ]);
+        for outcome in outcomes {
+            let err = outcome.expect_err("diverged fabric layout digests must fail");
+            assert!(err.contains("worker group"), "missing label: {err}");
+            assert!(err.contains("rank 0"), "missing first rank: {err}");
+            assert!(err.contains("rank 2"), "missing diverging rank: {err}");
+            assert!(
+                err.contains("0x1111222233334444"),
+                "missing first digest: {err}"
+            );
+            assert!(
+                err.contains("0x9999888877776666"),
+                "missing second digest: {err}"
+            );
+        }
+    }
+}

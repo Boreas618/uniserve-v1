@@ -39,9 +39,12 @@
 //! dispatch) and each token's sums back (its combine). The transport is the context's, beside the group
 //! ([`Context::set_exchange`]), so a module states the exchange's tensors and never the handle.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use platform::nccl::{DataType, ReduceOp, Reservation, SymmetricWindow, group as nccl_group};
+use platform::nccl::{
+    DataType, ReduceOp, Reservation, SymmetricHeap, SymmetricWindow, group as nccl_group,
+};
 use platform::{CaptureStatus, Lease, Stream};
 use tensor::{DType, Tensor};
 
@@ -209,6 +212,57 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
     Ok(result)
 }
 
+/// A symmetric buffer reservation deferred during parallel meta profiling until all threads join
+/// and commit every buffer in canonical `(name, reservation)` order via [`commit_symmetric`].
+#[derive(Clone, Debug)]
+pub struct DeferredSymmetric {
+    heap: SymmetricHeap,
+    name: String,
+    reservation: Reservation,
+}
+
+impl DeferredSymmetric {
+    pub(crate) fn new(heap: SymmetricHeap, name: String, reservation: Reservation) -> Self {
+        Self {
+            heap,
+            name,
+            reservation,
+        }
+    }
+}
+
+/// Deduplicates `deferred` reservations and commits every buffer onto its communicator's
+/// [`SymmetricHeap`] in strict canonical `(name, reservation)` lexicographical order.
+///
+/// Multi-host MNNVL fabric arenas carve granules sequentially per process without cross-host IPC;
+/// committing deferred discoveries from parallel profiling threads in canonical order guarantees
+/// every host maps the exact same `(name, reservation)` to the exact same arena granules.
+///
+/// # Errors
+///
+/// [`Error::Platform`] when any reservation cannot be made or exceeds the fabric arena.
+pub fn commit_symmetric(deferred: impl IntoIterator<Item = DeferredSymmetric>) -> Result<()> {
+    let mut ordered: BTreeMap<(String, Reservation, usize), SymmetricHeap> = BTreeMap::new();
+    for entry in deferred {
+        ordered
+            .entry((entry.name, entry.reservation, entry.heap.team_id()))
+            .or_insert(entry.heap);
+    }
+    for ((name, reservation, _), heap) in ordered {
+        let window = heap.reserve(&name, reservation)?;
+        tracing::info!(
+            name = %name,
+            rank = window.rank,
+            ranks = window.ranks,
+            bytes = window.bytes,
+            local_bytes = window.local_bytes,
+            fill = %reservation.fill,
+            "committed symmetric buffer in canonical order"
+        );
+    }
+    Ok(())
+}
+
 /// The symmetric buffer `name` of the current axis's communicator as this rank reaches it
 /// ([`platform::SymmetricHeap::reserve`]): `None` when the communicator has no heap of symmetric
 /// buffers ([`crate::context::Member::symmetric`]), the same answer under every context of a
@@ -219,9 +273,11 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
 /// `reservation` states; every later reservation of both returns the same buffer, and one of the
 /// name that states another reservation (a generation whose kernel resized its buffer) is another
 /// buffer, beside the one the serving generation keeps. A meta context reserves as a launching one
-/// does, so the start's profile run, which runs every bucket's forward before any capture, makes
-/// every buffer the forwards reserve. A forward being captured only finds its buffers: making one
-/// allocates and fills memory of every rank and waits for it, host work a graph cannot record.
+/// does unless deferred profiling is active ([`Context::set_defer_symmetric`]), in which case it
+/// records the reservation and returns a placeholder window so parallel profiling threads commit
+/// every buffer in canonical order once joined ([`commit_symmetric`]). A forward being captured
+/// only finds its buffers: making one allocates and fills memory of every rank and waits for it,
+/// host work a graph cannot record.
 ///
 /// # Errors
 ///
@@ -231,7 +287,10 @@ pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<Symmetri
     let Some(context) = context::installed() else {
         return Ok(None);
     };
-    let heap = context.state().symmetric.clone();
+    let (heap, defer) = {
+        let state = context.state();
+        (state.symmetric.clone(), state.defer_symmetric)
+    };
     let Some(heap) = heap else {
         return Ok(None);
     };
@@ -241,6 +300,15 @@ pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<Symmetri
         None => false,
     };
     if !capturing {
+        if context.stream().is_none() && defer {
+            let window = heap.meta_window(reservation)?;
+            let mut state = context.state();
+            state
+                .deferred_symmetric
+                .entry((name.to_owned(), reservation, heap.team_id()))
+                .or_insert(heap);
+            return Ok(Some(window));
+        }
         return Ok(Some(heap.reserve(name, reservation)?));
     }
     match heap.reserved(name, reservation) {

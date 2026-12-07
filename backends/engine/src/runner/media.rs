@@ -453,10 +453,15 @@ impl MediaRunner {
         functions: &[String],
         partitionings: &BTreeMap<String, Partitioning>,
         records: &[(Arc<Media>, bool)],
-    ) -> Result<(crate::modules::kernels::Keys, Measured)> {
+    ) -> Result<(
+        crate::modules::kernels::Keys,
+        Measured,
+        Vec<ops::collective::DeferredSymmetric>,
+    )> {
         crate::modules::kernels::ensure_base();
         let context = ops::Context::meta(None);
         context.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+        context.set_defer_symmetric(true);
         context.record_launches();
         let contexts = model.contexts();
 
@@ -532,7 +537,8 @@ impl MediaRunner {
             )?
             .bytes(),
         };
-        Ok((keys, measured))
+        let deferred = context.take_deferred_symmetric();
+        Ok((keys, measured, deferred))
     }
 
     /// Plans the rank's media calls on its device at its load, before the division of the GPU's
