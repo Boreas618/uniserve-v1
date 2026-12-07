@@ -692,7 +692,7 @@ impl ShapeHost {
             meta(vec![1], DType::U32),
             meta(vec![2], DType::U32),
             meta(vec![1], DType::U32),
-            meta(vec![1], DType::U32),
+            meta(vec![1], DType::I64),
             meta(vec![1], DType::U8),
             meta(vec![1, 1], DType::U32),
             // A step of one stride keeps no drafts.
@@ -1255,5 +1255,36 @@ fn read_type(stored: DType, requested: DType) -> DType {
     match floating(stored) && floating(requested) {
         true => requested,
         false => stored,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_pages_lends_i64_slots_for_meta_probe() {
+        let mut host = ShapeHost::new(Arc::new(weights::Checkpoint::config_only(
+            std::path::Path::new("."),
+        )));
+        let mut handles = Handles::new();
+        let (_, present) = host.lend_context(
+            &mut handles,
+            "kv",
+            vec![StateField {
+                name: "key".to_owned(),
+                dtype: DType::BF16,
+                dims: vec![1, 64],
+            }],
+        );
+
+        let (lent, numbers) = host
+            .context_pages(&mut handles, present, "key")
+            .expect("context_pages lends probe tensors");
+        assert_eq!(numbers, vec![1, 1]);
+
+        let slots = meta_ref(&handles, lent[7]).expect("slots handle is lent");
+        assert_eq!(slots.shape, vec![1]);
+        assert_eq!(slots.dtype, DType::I64);
     }
 }
