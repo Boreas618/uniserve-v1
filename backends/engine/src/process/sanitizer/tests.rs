@@ -1891,3 +1891,109 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
         Verdict::Refused(_)
     ));
 }
+
+#[test]
+fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
+    use super::worker::observed_open_overhead;
+
+    let layout = test_cache_layout(64, 64);
+    let shape = ReplayShape {
+        max_model_len: 2048,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("decode"),
+        decode_rows: 16,
+        drafts: 0,
+        max_prefill_chunk: 512,
+        vocabulary: 32,
+    };
+
+    // 16-row short real prefill batch reproducing TP1 under 2 GiB where dense per-slot bystander
+    // guards leave less than the exact profiled diagnostic peak (`74 MiB`).
+    let batch = ReplayBatch {
+        seq: 1585,
+        rows: (1..=16)
+            .map(|id| {
+                let len = 15 + ((id as usize) % 7);
+                let toks: Vec<u32> = (0..len)
+                    .map(|p| ((p as u32 + id as u32) % 30) + 1)
+                    .collect();
+                sample_row(id, &[], &toks, &[1, 2, 3, 4], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let plan = CalibratedPlan::build(&batch, &shape, 64).unwrap();
+    let dense = build_poison_layout(&layout, &plan.full.pages, None);
+    let compact = build_poison_layout(&layout, &plan.full.pages, Some(0));
+    assert!(
+        dense.total_bytes > compact.total_bytes,
+        "dense guards ({}) must exceed compact guards ({})",
+        dense.total_bytes,
+        compact.total_bytes
+    );
+
+    let unit = crate::memory::pool::layout::MAX_ALIGN;
+    let dense_aligned = dense.total_bytes.div_ceil(unit) * unit;
+    let compact_aligned = compact.total_bytes.div_ceil(unit) * unit;
+    let fixed_plus_region = 116_000_000_u64;
+    let diag_bytes = 77_594_624_u64; // 74 MiB exact VMM-rounded diagnostic peak
+
+    // 1. When `non_arena` includes exact `diag_bytes`, a tight available budget that fits
+    //    `fixed_plus_region + dense_aligned` (but NOT `+ diag_bytes`) preserves all 16 rows and
+    //    automatically switches `PoisonPool` from dense to compact guards so diagnostic scratch
+    //    stays strictly inside the limit.
+    let tight_avail = fixed_plus_region + dense_aligned + diag_bytes - (10 << 20);
+    let selected = select_fitting_batch(
+        std::slice::from_ref(&batch),
+        &layout,
+        &shape,
+        8192,
+        None,
+        tight_avail,
+        |_, _| fixed_plus_region + diag_bytes,
+    )
+    .expect("16-row batch must fit with compact PoisonPool guards plus diagnostic scratch");
+    assert_eq!(selected.rows.len(), 16);
+    assert_eq!(batch_digest(&selected), batch_digest(&batch));
+
+    let arena_budget = tight_avail - (fixed_plus_region + diag_bytes);
+    let chosen_poison = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
+    assert_eq!(chosen_poison.total_bytes, compact.total_bytes);
+    assert!(
+        fixed_plus_region + compact_aligned + diag_bytes <= tight_avail,
+        "compact PoisonPool plus exact diagnostic scratch must stay within budget"
+    );
+
+    // 2. When real post-`golden_full` NVML (`measured`) includes extra non-arena open overhead
+    //    (e.g. `24 MiB`) such that `measured + diag_bytes > limit`, `observed_open_overhead`
+    //    captures the exact delta so the reclaim-and-retry `next_avail - selected_non_arena` is
+    //    strictly `< prev_arena` and deterministically selects compact guards on retry.
+    let baseline = 832_569_344_u64;
+    let limit = baseline + fixed_plus_region + dense_aligned + diag_bytes + (14 << 20);
+    let extra_open = 24 << 20;
+    let measured_nvml = baseline + fixed_plus_region + dense_aligned + extra_open;
+    assert!(measured_nvml <= limit, "base forward alone fits limit");
+    assert!(
+        measured_nvml + diag_bytes > limit,
+        "base forward plus offline diagnostic exceeds limit by 10 MiB"
+    );
+
+    let overhead = observed_open_overhead(
+        measured_nvml,
+        dense.total_bytes,
+        baseline,
+        fixed_plus_region,
+    );
+    let next_avail = limit.saturating_sub(baseline.saturating_add(overhead));
+    let retry_arena_budget = next_avail.saturating_sub(fixed_plus_region + diag_bytes);
+    assert!(
+        retry_arena_budget < dense.total_bytes,
+        "retry arena budget ({retry_arena_budget}) must be strictly below dense ({})",
+        dense.total_bytes
+    );
+    let retry_poison = build_poison_layout(&layout, &plan.full.pages, Some(retry_arena_budget));
+    assert_eq!(retry_poison.total_bytes, compact.total_bytes);
+    assert!(
+        baseline + extra_open + fixed_plus_region + compact_aligned + diag_bytes <= limit,
+        "compact retry must leave full room for offline per-operator diagnostics"
+    );
+}

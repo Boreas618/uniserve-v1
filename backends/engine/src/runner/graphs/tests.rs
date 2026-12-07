@@ -1279,3 +1279,30 @@ fn planning_peaks_replace_the_profiled_peaks_of_the_walked_buckets() {
         inputs.next_multiple_of(ALIGNMENT) + 9_000
     );
 }
+
+/// Offline diagnostic sizing returns the exact profiled scratch peak for the requested bucket
+/// subset so single-step decode diagnostics never reserve a larger prefill bucket's peak.
+#[test]
+fn diagnostic_bytes_for_returns_exact_peak_of_requested_buckets() {
+    let prefill = Bucket::prefill(16, 270, crate::batch::StepMode::PREFILL_GREEDY);
+    let decode = Bucket::decode(16, true);
+    let unprofiled = Bucket::decode(4, true);
+
+    let mut profiles = super::Profiles::default();
+    profiles.shadows.insert(prefill.clone(), 77_594_624);
+    profiles.shadows.insert(decode.clone(), 4_194_304);
+
+    assert_eq!(
+        profiles.diagnostic_bytes_for(std::slice::from_ref(&decode)),
+        4_194_304
+    );
+    assert_eq!(
+        profiles.diagnostic_bytes_for(&[prefill, decode]),
+        77_594_624
+    );
+    assert_eq!(
+        profiles.diagnostic_bytes_for(std::slice::from_ref(&unprofiled)),
+        0
+    );
+    assert_eq!(profiles.diagnostic_bytes_for(&[]), 0);
+}
