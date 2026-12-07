@@ -3218,3 +3218,229 @@ fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
         "newer epoch 2 must NEVER receive Event::Reclaim from older epoch 1's raise"
     );
 }
+
+/// Regression test (Defect U): when two sibling engine replicas of the same `(deployment, epoch)`
+/// run on the same host on distinct GPUs (for example, prefill `generation=1` on `GPU_0` and
+/// decode `generation=2` on `GPU_1`), a reclaim on `GPU_1` must:
+/// 1. dispatch `Event::Reclaim` and `Event::LiftReclaim` ONLY to the `GPU_1`-resident head,
+/// 2. ignore any spurious `Request::Reclaimed(GPU_1, exhausted = true)` from the `GPU_0`-only head
+///    so the pending epoch-2 admission on `GPU_1` is not prematurely failed with `exhausted`,
+/// 3. re-notify remaining shortfall ONLY to the `GPU_1`-resident head, and
+/// 4. still honor a genuine `exhausted = true` report from the `GPU_1`-resident head itself.
+#[test]
+fn same_epoch_multi_replica_reclaim_targets_only_resident_gpu_head_and_ignores_foreign_exhausted() {
+    use ::storage::protocol::Event;
+
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let gpu0 = [0x10_u8; 16];
+    let gpu1 = [0x20_u8; 16];
+    let prefill_scope = scope("model-0", 0);
+    let decode_scope = scope("model-1", 0);
+
+    let claim1 = daemon
+        .claim(
+            Claimant::Head,
+            1,
+            vec![prefill_scope.clone(), decode_scope.clone()],
+            Vec::new(),
+        )
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let claim2 = daemon
+        .claim(Claimant::Head, 2, vec![decode_scope.clone()], Vec::new())
+        .unwrap();
+
+    // Prefill replica (epoch 1, generation 1) lives exclusively on GPU 0.
+    let mut prefill_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim1),
+        },
+    )
+    .unwrap();
+    let mut prefill_worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: prefill_scope,
+            generation: 1,
+            claim: claim1,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    prefill_worker
+        .reserve(gpu0, 2000, Some(1000), vec![(StorageTag::Private, 800)])
+        .unwrap();
+
+    // Decode replica (epoch 1, generation 2) lives exclusively on GPU 1 and holds a retained KV
+    // cache segment (verifying storage-only + reservation residency via `Tally::scope_locations`).
+    let mut decode_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 2,
+            claim: Some(claim1),
+        },
+    )
+    .unwrap();
+    let mut decode_worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: decode_scope.clone(),
+            generation: 2,
+            claim: claim1,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    decode_worker
+        .reserve(gpu1, 2000, Some(1000), vec![(StorageTag::Private, 800)])
+        .unwrap();
+
+    // Epoch 2 asks for 400 bytes on GPU 1 (shortfall = 200 against 1000 limit).
+    let socket = server.socket.clone();
+    let decode_scope_bg = decode_scope.clone();
+    let target_thread = std::thread::spawn(move || {
+        let mut target_worker = Client::connect(
+            &socket,
+            Role::Worker {
+                scope: decode_scope_bg,
+                generation: 3,
+                claim: claim2,
+                epoch: 2,
+            },
+        )
+        .unwrap();
+        let usage = target_worker
+            .reserve(gpu1, 2000, Some(1000), vec![(StorageTag::Private, 400)])
+            .unwrap();
+        (target_worker, usage)
+    });
+
+    let next_event =
+        |client: &mut Client, deadline| match client.wait_next_event(None, Some(deadline)).unwrap()
+        {
+            ::storage::client::Wait::Done((event, _)) => event,
+            other => panic!("expected event before deadline, got {other:?}"),
+        };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    assert_eq!(
+        next_event(&mut decode_head, deadline),
+        Event::Reclaim {
+            gpu: gpu1,
+            bytes: 200,
+        }
+    );
+    assert!(
+        matches!(
+            prefill_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(80))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "GPU-0-only prefill head must NOT receive Event::Reclaim for GPU 1"
+    );
+
+    // Even if the GPU-0-only prefill head explicitly reports `exhausted = true` for GPU 1,
+    // Storage Server must ignore it and keep epoch 2 queued until the GPU-1 decode head responds.
+    prefill_head.reclaimed(gpu1, true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(
+        !target_thread.is_finished(),
+        "foreign GPU-0 head's exhausted=true must not fail epoch 2 on GPU 1"
+    );
+
+    // Partial free on GPU 1 (800 -> 700, remaining shortfall = 100) immediately re-notifies ONLY
+    // decode (and a subsequent `reclaimed(gpu1, false)` likewise re-notifies ONLY decode).
+    decode_worker
+        .reserve(gpu1, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    assert_eq!(
+        next_event(&mut decode_head, deadline),
+        Event::Reclaim {
+            gpu: gpu1,
+            bytes: 100,
+        }
+    );
+    decode_head.reclaimed(gpu1, false).unwrap();
+    assert_eq!(
+        next_event(&mut decode_head, deadline),
+        Event::Reclaim {
+            gpu: gpu1,
+            bytes: 100,
+        }
+    );
+    assert!(
+        matches!(
+            prefill_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(80))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "GPU-0-only prefill head must NOT receive remaining shortfall for GPU 1"
+    );
+
+    // Freeing the remaining 100 bytes on GPU 1 completes epoch 2 and delivers LiftReclaim ONLY to
+    // the GPU-1 decode head.
+    decode_worker
+        .reserve(gpu1, 2000, Some(1000), vec![(StorageTag::Private, 600)])
+        .unwrap();
+    let (_target_worker, _usage) = target_thread.join().unwrap();
+    assert_eq!(
+        next_event(&mut decode_head, deadline),
+        Event::LiftReclaim { gpu: gpu1 }
+    );
+    assert!(
+        matches!(
+            prefill_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(80))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "GPU-0-only prefill head must NOT receive Event::LiftReclaim for GPU 1"
+    );
+
+    // Genuine exhaustion reported by the GPU-1-resident decode head must still fail epoch 2 cleanly.
+    let socket2 = server.socket.clone();
+    let target2 = std::thread::spawn(move || {
+        let mut w = Client::connect(
+            &socket2,
+            Role::Worker {
+                scope: decode_scope,
+                generation: 4,
+                claim: claim2,
+                epoch: 2,
+            },
+        )
+        .unwrap();
+        w.reserve(gpu1, 2000, Some(1000), vec![(StorageTag::Private, 500)])
+    });
+    assert_eq!(
+        next_event(&mut decode_head, deadline),
+        Event::Reclaim {
+            gpu: gpu1,
+            bytes: 500,
+        }
+    );
+    decode_head.reclaimed(gpu1, true).unwrap();
+    assert_eq!(server_error(target2.join().unwrap()), ErrorKind::Quota);
+    assert_eq!(
+        next_event(&mut decode_head, deadline),
+        Event::LiftReclaim { gpu: gpu1 }
+    );
+}

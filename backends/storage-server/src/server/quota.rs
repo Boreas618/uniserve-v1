@@ -75,6 +75,10 @@ pub(super) struct Tally {
     /// Who holds each segment's storage, from the storages counted here whose backing names a
     /// segment: shared with the buffer pools' thread, which reads it while the main loop waits.
     pub(super) segments: Arc<Mutex<SegmentIndex>>,
+    /// Reference count of ledger storages retained or held by `(deployment, scope, epoch)` at each
+    /// location: O(1) derived index rebuilt by [`Self::from_ledger`], used to match an engine
+    /// head's worker scopes to the GPUs they actually occupy without scanning all storages/tensors.
+    scope_locations: BTreeMap<(DeploymentId, ScopeId, u64), BTreeMap<LocationId, usize>>,
 }
 
 /// Where one storage is counted.
@@ -88,6 +92,8 @@ pub(super) struct Place {
     holder: Option<ProcId>,
     /// The KV cache segment its backing was created for, whatever its entry's item.
     segment: Option<Segment>,
+    /// Distinct `(scope, epoch)` pairs retaining or holding this storage.
+    retainers: Vec<(ScopeId, u64)>,
 }
 
 impl Tally {
@@ -108,6 +114,14 @@ impl Tally {
         }
         if let Some(segment) = place.segment {
             ::service::lock(&self.segments).add(place.quota.0, segment, &place.entry.2);
+        }
+        for &(scope, epoch) in &place.retainers {
+            *self
+                .scope_locations
+                .entry((place.quota.0, scope, epoch))
+                .or_default()
+                .entry(place.quota.1)
+                .or_insert(0) += 1;
         }
         self.counted.insert(storage, place);
     }
@@ -139,6 +153,34 @@ impl Tally {
         }
         if let Some(segment) = place.segment {
             ::service::lock(&self.segments).remove(place.quota.0, segment, &place.entry.2);
+        }
+        for &(scope, epoch) in &place.retainers {
+            let key = (place.quota.0, scope, epoch);
+            if let Some(locs) = self.scope_locations.get_mut(&key) {
+                if let Some(count) = locs.get_mut(&place.quota.1) {
+                    *count -= 1;
+                    if *count == 0 {
+                        locs.remove(&place.quota.1);
+                    }
+                }
+                if locs.is_empty() {
+                    self.scope_locations.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Extends `out` with every location where `(dep, scope, epoch)` currently retains or holds at
+    /// least one ledger storage (`Weights`, `CacheSegment`, or `Exclusive`).
+    pub(super) fn extend_scope_locations(
+        &self,
+        dep: DeploymentId,
+        scope: ScopeId,
+        epoch: u64,
+        out: &mut BTreeSet<LocationId>,
+    ) {
+        if let Some(locs) = self.scope_locations.get(&(dep, scope, epoch)) {
+            out.extend(locs.keys().copied());
         }
     }
 
@@ -228,6 +270,7 @@ fn place_in(
         bytes: storage.size,
         holder,
         segment,
+        retainers: retainers.into_iter().collect(),
     })
 }
 

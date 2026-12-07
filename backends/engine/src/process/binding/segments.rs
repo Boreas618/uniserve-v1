@@ -738,6 +738,18 @@ impl WeightBinding {
             .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
     }
 
+    /// Whether this engine's ranks (local or known peers) touch `gpu`, or `true` in rankless CPU
+    /// test harnesses that bind no ranks or remotes.
+    pub(crate) fn serves_gpu_or_rankless(&self, gpu: [u8; 16]) -> bool {
+        if self.ranks.is_empty() && self.remotes.is_empty() {
+            return true;
+        }
+        self.ranks
+            .iter()
+            .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
+            || lock(&self.peer_gpus).contains_key(&gpu)
+    }
+
     /// Resolves the peer [`Remote`] owning `gpu`, if `gpu` is not local to this process.
     fn remote_for_gpu(&self, gpu: [u8; 16]) -> Option<Arc<Remote>> {
         if self.owns_gpu_locally(gpu) {
