@@ -27,6 +27,7 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
         deadline: Some(100),
         lend: false,
         fallback: None,
+        wave_limit: None,
     });
     let out = settled(&mut s);
     assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
@@ -93,6 +94,7 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
         deadline: Some(0),
         lend: false,
         fallback: None,
+        wave_limit: None,
     });
     let out = settled(&mut first);
     assert!(contains(
@@ -356,6 +358,7 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
         deadline: Some(100),
         lend: true,
         fallback: None,
+        wave_limit: None,
     });
     assert!(told(&settled(&mut s)).is_empty());
     s.take(Input::Preempt { request: 8 });
@@ -431,6 +434,7 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
         deadline: Some(0),
         lend: true,
         fallback: None,
+        wave_limit: None,
     });
     let out = settled(&mut s);
     assert!(
@@ -487,6 +491,7 @@ fn an_invalidation_asks_a_request_held_for_a_drain_s_lend_nothing() {
         deadline: Some(0),
         lend: true,
         fallback: None,
+        wave_limit: None,
     });
     assert!(lends(settled(&mut s)).is_empty());
 
@@ -534,6 +539,7 @@ fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordon
         deadline: Some(100),
         lend: true,
         fallback: None,
+        wave_limit: None,
     });
     let out = settled(&mut s);
     assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
@@ -572,6 +578,7 @@ fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
         deadline: Some(0),
         lend: true,
         fallback: Some(1000),
+        wave_limit: None,
     });
     assert!(!s.allows_arena_expansion());
     assert_eq!(s.wave_limit(), 1);
@@ -674,6 +681,7 @@ fn a_rolling_wave_drain_falls_back_to_all_requests_at_the_hard_deadline() {
         deadline: Some(0),
         lend: true,
         fallback: Some(500),
+        wave_limit: None,
     });
     let mut wave1 = lends(settled(&mut s));
     assert_eq!(wave1.len(), 1);
@@ -720,6 +728,7 @@ fn a_rolling_wave_drain_recovers_from_cancellation_and_uncordon() {
         deadline: Some(0),
         lend: true,
         fallback: Some(500),
+        wave_limit: None,
     });
     assert!(lends(settled(&mut s)).is_empty());
     assert_eq!(s.wave_active(), &[3]);
@@ -747,4 +756,62 @@ fn a_rolling_wave_drain_recovers_from_cancellation_and_uncordon() {
     let out = finish(&mut s, launch, &[&[10], &[11], &[12]]);
     assert!(lends(out).is_empty());
     assert_eq!(s.stated(1), Some(1));
+}
+
+/// Passing an explicit full-concurrency `wave_limit: Some(usize::MAX)` lends all running requests
+/// in a single concurrent wave (eliminating multi-round serial drain stalls while preserving
+/// `WaveWidthBound`, `LendAtMostOnce`, and `NoExpandDuringDrain`).
+#[test]
+fn explicit_full_wave_limit_lends_all_running_requests_in_one_wave() {
+    let budget = Budget {
+        tokens: 128,
+        requests: 16,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let mut s = Serving::try_new(
+        1,
+        budget,
+        1000,
+        B,
+        64,
+        16,
+        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        Vec::new(),
+    )
+    .expect("valid parameters");
+    for request in 1..=16 {
+        let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
+        let _ = answer_next(&mut s, out, 5);
+    }
+    let batch: Vec<(u64, u32)> = (1..=16).map(|r| (r, 5)).collect();
+    let out = decide(&mut s, &batch);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompts launch");
+    let _ = answer_next(&mut s, out, 1);
+    let generated: Vec<&[u32]> = vec![&[10]; 16];
+    let out = finish(&mut s, launch, &generated);
+    let _ = answer_next(&mut s, out, 1);
+
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: Some(1000),
+        wave_limit: Some(usize::MAX),
+    });
+    assert!(!s.allows_arena_expansion());
+    assert_eq!(s.wave_limit(), usize::MAX);
+    let wave1 = lends(settled(&mut s));
+    assert_eq!(wave1.len(), 16, "all 16 requests lend in Wave 1");
+    assert_eq!(s.wave_active().len(), 16);
+    for l in wave1 {
+        let req = l.request();
+        s.take(l.taken());
+        let _ = settled(&mut s);
+        s.take(Input::LendReturned { request: req });
+        let _ = settled(&mut s);
+    }
+    assert!(s.drained());
+    assert!(s.wave_active().is_empty());
+    assert_eq!(s.wave_done(), 16);
 }

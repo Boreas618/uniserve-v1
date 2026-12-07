@@ -2513,8 +2513,49 @@ struct GrowRoundJob {
 }
 
 enum GrowRoundOutcome {
-    Continue(Box<GrowRoundJob>),
+    Continue {
+        next: Box<GrowRoundJob>,
+        pause: Duration,
+    },
     Done,
+}
+
+/// Asynchronous detached timer job carrying a [`GrowRoundJob`] across its closed-loop `4 * dt`
+/// inter-round quiet window completely off `Lane::Serial`, so `ExpandArena`, `Reclaim`, `Drain`,
+/// and `Promote` never queue behind live grow pacing.
+struct GrowPaceJob {
+    next: Box<GrowRoundJob>,
+    pause: Duration,
+}
+
+impl Job for GrowPaceJob {
+    type Output = Box<GrowRoundJob>;
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("grow-pace")
+    }
+
+    fn run(self) -> Self::Output {
+        if !self.pause.is_zero() {
+            std::thread::sleep(self.pause);
+        }
+        self.next
+    }
+
+    fn finish(next: Self::Output, proc: &mut MainProcess) {
+        if proc.lifecycle == Lifecycle::Serving && !lock(&proc.switch_host).has_active_reclaim() {
+            proc.dispatch(*next);
+            return;
+        }
+        let schedulers = next.schedulers;
+        let head = next.head;
+        let binding = next.binding;
+        proc.dispatch(SilentJob::serial(move || {
+            let _ = epoch::state_growth(&schedulers, &head, &binding, false);
+        }));
+        proc.grow_in_flight = false;
+        proc.grow_retrigger = false;
+    }
 }
 
 impl Job for GrowRoundJob {
@@ -2574,13 +2615,19 @@ impl Job for GrowRoundJob {
             return GrowRoundOutcome::Done;
         }
 
-        match epoch::grow_round(
+        let round_began = Instant::now();
+        let pacing = crate::storage::pool::enter_live_grow_pacing();
+        let result = epoch::grow_round(
             &self.schedulers,
             &self.head,
             &self.binding,
             self.round,
             &mut self.blocked_grants,
-        ) {
+        );
+        let slept_in_slices = pacing.slept();
+        drop(pacing);
+
+        match result {
             Ok((0, _)) => {
                 if let Err(error) =
                     epoch::state_growth(&self.schedulers, &self.head, &self.binding, false)
@@ -2603,8 +2650,15 @@ impl Job for GrowRoundJob {
                 GrowRoundOutcome::Done
             }
             Ok((_, _)) => {
+                let pause = crate::storage::pool::live_grow_round_pause(
+                    round_began.elapsed(),
+                    slept_in_slices,
+                );
                 self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
-                GrowRoundOutcome::Continue(Box::new(self))
+                GrowRoundOutcome::Continue {
+                    next: Box::new(self),
+                    pause,
+                }
             }
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
@@ -2616,11 +2670,11 @@ impl Job for GrowRoundJob {
 
     fn finish(outcome: Self::Output, proc: &mut MainProcess) {
         match outcome {
-            GrowRoundOutcome::Continue(next) => {
+            GrowRoundOutcome::Continue { next, pause } => {
                 if proc.lifecycle == Lifecycle::Serving
                     && !lock(&proc.switch_host).has_active_reclaim()
                 {
-                    proc.dispatch(*next);
+                    proc.dispatch(GrowPaceJob { next, pause });
                     return;
                 }
                 let schedulers = next.schedulers;

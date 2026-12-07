@@ -452,11 +452,13 @@ pub enum Input {
     /// copy is taken and [`End::Evicted`] when it is refused; a preempted one is evicted.
     ///
     /// When `lend` is `true` and `fallback` is `Some(hard_deadline)`, requests lend in bounded
-    /// rolling waves (`1` in flight for Wave 1 so the successor seeds its session-scoped import
-    /// deduplication cache, then at most `2` concurrently as [`Input::LendReturned`] arrives) while
-    /// all other running requests continue decoding uninterrupted; once `now >= hard_deadline`,
-    /// every remaining running request lends at once as a liveness fallback.
-    Drain { deadline: Option<u64>, lend: bool, fallback: Option<u64> },
+    /// rolling waves while all other running requests continue decoding uninterrupted; once
+    /// `now >= hard_deadline`, every remaining running request lends at once as a liveness
+    /// fallback. When `wave_limit` is `Some(max)` (clamped to `>= 1`), waves may carry up to
+    /// `max` concurrent lends from Wave 1 (for example `Some(usize::MAX)` for a single
+    /// full-concurrency switchover wave once precopy or in-place sharing has eliminated residue);
+    /// when `None`, waves ramp from `1` (Wave 1 seed) to `2` as [`Input::LendReturned`] arrives.
+    Drain { deadline: Option<u64>, lend: bool, fallback: Option<u64>, wave_limit: Option<usize> },
     /// The pool notified that a drain-lent request's lend ended (`Completion::Returned`), advancing
     /// the rolling-wave lending drain to the next wave.
     LendReturned { request: RequestId },
@@ -1379,6 +1381,21 @@ pub(crate) struct Planned {
     pub(crate) row: LaunchRow,
 }
 
+/// Rolling-wave lending drain state carried on [`Serving`].
+#[derive(Debug)]
+pub(crate) struct WaveDrain {
+    /// Requests currently selected by the rolling-wave lending drain (held awaiting idle,
+    /// lending, or handed off and awaiting [`Input::LendReturned`]). Pairwise distinct
+    /// (`LendAtMostOnce`).
+    pub(crate) active: Vec<RequestId>,
+    /// Number of rolling-wave lends whose pool lend returned ([`Input::LendReturned`]); once
+    /// `>= 1` and `max == 0`, wave concurrency widens from `1` (Wave 1 seed) to `2`.
+    pub(crate) done: usize,
+    /// Optional explicit wave width bound (`0` uses the default `1 -> 2` ramp; `>= 1` permits up
+    /// to `max` concurrent lends from Wave 1). Always `0` outside a rolling-wave lending drain.
+    pub(crate) max: usize,
+}
+
 /// The serving machine of one scheduler.
 #[derive(Debug)]
 pub struct Serving {
@@ -1413,12 +1430,8 @@ pub struct Serving {
     /// at most `spec_wave_limit()` requests are held/lent concurrently (`WaveWidthBound`); once
     /// `now >= fb`, all remaining running requests lend immediately (`DrainFinality`).
     pub(crate) fallback: Option<u64>,
-    /// Requests currently selected by the rolling-wave lending drain (held awaiting idle, lending,
-    /// or handed off and awaiting [`Input::LendReturned`]). Pairwise distinct (`LendAtMostOnce`).
-    pub(crate) wave_active: Vec<RequestId>,
-    /// Number of rolling-wave lends whose pool lend returned ([`Input::LendReturned`]); once
-    /// `>= 1`, wave concurrency widens from `1` (Wave 1 seed) to `2`.
-    pub(crate) wave_done: usize,
+    /// Rolling-wave lending drain progress and width bound.
+    pub(crate) wave: WaveDrain,
     /// The time of the last [`Input::Tick`].
     pub(crate) now: u64,
     /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
@@ -1432,23 +1445,48 @@ pub(crate) open spec fn seq_distinct_reqs(s: Seq<RequestId>) -> bool {
     forall|i: int, j: int| 0 <= i < j < s.len() ==> (#[trigger] s[i]) != (#[trigger] s[j])
 }
 
+/// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline:
+/// `wave_max` when non-zero, otherwise `1` for Wave 1 (seeding cross-layout shared-prefix dedup)
+/// and `2` for subsequent waves.
+pub(crate) open spec fn spec_wave_limit_of(wave_done: usize, wave_max: usize) -> usize {
+    if wave_max > 0 {
+        wave_max
+    } else if wave_done == 0 {
+        1usize
+    } else {
+        2usize
+    }
+}
+
+/// Opaque rolling-wave lending drain safety invariant parameterized only by the wave fields, so
+/// transitions that do not touch wave state preserve `spec_wave_inv` by congruence without
+/// unfolding `seq_distinct_reqs` or `spec_wave_limit_of` into Z3.
+#[verifier::opaque]
+pub(crate) open spec fn spec_wave_state_inv(
+    cordoned: bool,
+    lend: bool,
+    fallback: Option<u64>,
+    wave: WaveDrain,
+) -> bool {
+    &&& seq_distinct_reqs(wave.active@)
+    &&& if cordoned && lend && fallback.is_some() {
+        wave.active@.len() <= spec_wave_limit_of(wave.done, wave.max) as nat
+    } else {
+        wave.active@.len() == 0 && wave.done == 0 && wave.max == 0
+    }
+}
+
 impl Serving {
-    /// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline:
-    /// `1` for Wave 1 (seeding cross-layout shared-prefix dedup), `2` for subsequent waves.
+    /// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline.
     pub(crate) open spec fn spec_wave_limit(&self) -> usize {
-        if self.wave_done == 0 { 1usize } else { 2usize }
+        spec_wave_limit_of(self.wave.done, self.wave.max)
     }
 
-    /// Rolling-wave lending drain safety invariant: `wave_active` holds distinct request ids
+    /// Rolling-wave lending drain safety invariant: `wave.active` holds distinct request ids
     /// (`LendAtMostOnce`), is empty outside a rolling-wave lending drain, and stays within
     /// `spec_wave_limit()` (`WaveWidthBound`).
     pub(crate) open spec fn spec_wave_inv(&self) -> bool {
-        &&& seq_distinct_reqs(self.wave_active@)
-        &&& if self.cordoned && self.lend && self.fallback.is_some() {
-            self.wave_active@.len() <= self.spec_wave_limit() as nat
-        } else {
-            self.wave_active@.len() == 0 && self.wave_done == 0
-        }
+        spec_wave_state_inv(self.cordoned, self.lend, self.fallback, self.wave)
     }
 
     /// Structural well-formedness: every machine's invariant, and the tables of `Serving`.
@@ -1762,6 +1800,9 @@ impl Serving {
         ranks.push(0);
         let requests = Requests::from_ranks(ranks, window);
         let scheduler = Scheduler::new(groups, budget, stall);
+        proof {
+            reveal(spec_wave_state_inv);
+        }
         Some(Serving {
             requests,
             contexts,
@@ -1776,8 +1817,11 @@ impl Serving {
             deadline: None,
             lend: false,
             fallback: None,
-            wave_active: Vec::new(),
-            wave_done: 0,
+            wave: WaveDrain {
+                active: Vec::new(),
+                done: 0,
+                max: 0,
+            },
             now: 0,
             refused: 0,
             outputs: FifoQueue::new(),

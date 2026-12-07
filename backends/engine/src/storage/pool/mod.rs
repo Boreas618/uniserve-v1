@@ -83,6 +83,7 @@ pub(crate) use self::arena::{
     initial_dual_seed, warm_rw_segments,
 };
 pub use self::arena::{MigrationDirection, View};
+pub(crate) use self::arena::{enter_live_grow_pacing, live_grow_round_pause};
 pub use self::blocks::Blocks;
 pub(crate) use self::host::{HostCache, MappedTemporaryHost};
 use self::host_pages::HostParts;

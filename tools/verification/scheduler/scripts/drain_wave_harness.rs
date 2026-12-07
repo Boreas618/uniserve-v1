@@ -145,6 +145,7 @@ fn check_rolling_waves() {
         deadline: Some(0),
         lend: true,
         fallback: Some(100),
+        wave_limit: None,
     });
     if s.allows_arena_expansion() {
         violate(
@@ -240,6 +241,7 @@ fn check_hard_fallback() {
         deadline: Some(0),
         lend: true,
         fallback: Some(50),
+        wave_limit: None,
     });
     let mut lent = BTreeSet::new();
     for o in drain(&mut s) {
@@ -286,6 +288,7 @@ fn check_uncordon_restores() {
         deadline: Some(0),
         lend: true,
         fallback: Some(100),
+        wave_limit: None,
     });
     let _ = drain(&mut s);
     if s.wave_active() != [4] {
