@@ -302,6 +302,7 @@ impl MainProcess {
         }
         let early_sanitized = engine.early_sanitizer.take();
         self.engine = Some(engine);
+        self.sync_cold_capture_idle();
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();
         // An engine that failed while it started is left as it is when the control thread ends.
@@ -526,6 +527,7 @@ impl MainProcess {
     /// The start ends parked. A grow kept during the start waits for the promotion.
     fn park(&mut self) {
         self.lifecycle = lifecycle::started(true);
+        self.sync_cold_capture_idle();
         self.announce(true);
         let shares = self
             .engine
@@ -591,6 +593,7 @@ impl MainProcess {
         // connected more of NCCL's transports since the start ended.
         state_shared_memory();
         self.lifecycle = Lifecycle::Serving;
+        self.sync_cold_capture_idle();
         self.announce(true);
         // The admission pause: from the promotion to the moment every scheduler was sent
         // `Resume`, after which each admits at its next step; the opening alone, as every start
@@ -1612,6 +1615,7 @@ impl MainProcess {
             Ok(false) => return,
             Err(report) => return self.report(report),
         }
+        self.sync_cold_capture_idle();
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.update) {
             self.discard(generation);
             let reason =
@@ -1670,6 +1674,7 @@ impl MainProcess {
             return;
         }
         let serves_again = lifecycle::drained(&mut self.lifecycle, &mut self.grow);
+        self.sync_cold_capture_idle();
         self.metrics();
         self.report(lifecycle::drained_report(epoch));
         self.announce(false);

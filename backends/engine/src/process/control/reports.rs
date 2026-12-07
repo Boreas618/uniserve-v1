@@ -301,6 +301,7 @@ impl MainProcess {
         }
         tracing::error!(%reason, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;
+        self.sync_cold_capture_idle();
         // A front reads its frames in order: told first that this engine failed, a daemon holds
         // the requests that then leave it until another engine serves. Told after, it would
         // submit them again to this engine, which still reads as serving, and lose them with it.

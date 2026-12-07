@@ -427,6 +427,9 @@ pub(crate) struct MainProcess {
     /// Whether another `Grow` command arrived while `grow_in_flight` was active and should start a
     /// fresh round-1 pass once the current chain yields/ends.
     pub(in crate::process) grow_retrigger: bool,
+    /// Last idle-gate value pushed to workers' background cold-capture threads (`None` before the
+    /// first sync once `engine` is installed).
+    pub(in crate::process) cold_capture_allowed: Option<bool>,
     /// Predecessor epoch whose retirement triggers a `Message::Relist` on every scheduler so
     /// shared-region blocks published during the predecessor's drain become visible.
     pub(in crate::process) relist_predecessor: Arc<std::sync::Mutex<Option<u64>>>,
@@ -590,6 +593,7 @@ impl MainProcess {
             grow: false,
             grow_in_flight: false,
             grow_retrigger: false,
+            cold_capture_allowed: None,
             relist_predecessor: Arc::new(std::sync::Mutex::new(None)),
             promoted: None,
             readied: None,
@@ -862,10 +866,9 @@ impl MainProcess {
     }
 
     /// Scheduler `scheduler` holds no request (`idle`) or holds one again: forwards idle state to
-    /// the colocated sanitizer (`sanitizer::Sanitizer::serving_idle`) and to every rank's capture
-    /// thread so background unplanned cold bucket planning runs only while serving is idle.
+    /// the colocated sanitizer (`sanitizer::Sanitizer::serving_idle`) and syncs background unplanned
+    /// cold bucket planning ([`Self::sync_cold_capture_idle`]).
     fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
-        let was_idle = self.serving_idle();
         if let Some(thread) = self
             .engine
             .as_mut()
@@ -873,21 +876,10 @@ impl MainProcess {
         {
             thread.idle = idle;
         }
-        let now_idle = self.serving_idle();
         if let Some(sanitizer) = &self.sanitizer {
-            sanitizer.serving_idle(now_idle);
+            sanitizer.serving_idle(self.serving_idle());
         }
-        if now_idle != was_idle
-            && let Some(engine) = self.engine.as_ref()
-        {
-            engine.binding.set_serving_idle_local(now_idle);
-            if !engine.remotes.is_empty() {
-                let binding = Arc::clone(&engine.binding);
-                self.dispatch(SilentJob::serial(move || {
-                    binding.set_serving_idle_peers(now_idle);
-                }));
-            }
-        }
+        self.sync_cold_capture_idle();
     }
 
     /// Whether every scheduler of the engine holds no request: none waits or runs.
@@ -895,6 +887,35 @@ impl MainProcess {
         self.engine
             .as_ref()
             .is_some_and(|engine| engine.schedulers.iter().all(|scheduler| scheduler.idle))
+    }
+
+    /// Whether background unplanned cold bucket planning (`ops::plan`) may run on this engine's
+    /// capture threads: only while actively [`Lifecycle::Serving`] and idle across all schedulers.
+    /// Once the engine enters `Draining`, `Parked`, `Failed`, or `Stopped`, cold capture stays
+    /// gated off even after the last draining request leaves so a retiring predecessor never wakes
+    /// up to contend for GPUs with its newly promoted successor.
+    pub(in crate::process) fn cold_capture_idle(&self) -> bool {
+        cold_capture_allowed(self.lifecycle, self.serving_idle())
+    }
+
+    /// Pushes [`Self::cold_capture_idle`] to local workers and peers whenever the allowed state
+    /// changes after the engine is installed.
+    pub(in crate::process) fn sync_cold_capture_idle(&mut self) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let allowed = self.cold_capture_idle();
+        if self.cold_capture_allowed == Some(allowed) {
+            return;
+        }
+        self.cold_capture_allowed = Some(allowed);
+        engine.binding.set_serving_idle_local(allowed);
+        if !engine.remotes.is_empty() {
+            let binding = Arc::clone(&engine.binding);
+            self.dispatch(SilentJob::serial(move || {
+                binding.set_serving_idle_peers(allowed);
+            }));
+        }
     }
 
     /// Each scheduler's channel out, in the order of the session's schedulers; none while
@@ -1018,6 +1039,7 @@ impl MainProcess {
         }
 
         self.lifecycle = Lifecycle::Stopped;
+        self.sync_cold_capture_idle();
         self.refuse_held("the engine shut down");
         if self.terminated {
             self.lose_requests();
@@ -1403,5 +1425,36 @@ impl Job for AttachJob {
 
     fn finish((address, result, process): Self::Output, proc: &mut MainProcess) {
         proc.attached(&address, result, process);
+    }
+}
+
+/// Pure gate deciding whether background unplanned cold bucket planning (`ops::plan`) may run
+/// given the process lifecycle and scheduler idle state.
+fn cold_capture_allowed(lifecycle: Lifecycle, serving_idle: bool) -> bool {
+    lifecycle == Lifecycle::Serving && serving_idle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_capture_is_only_allowed_while_actively_serving_and_idle() {
+        assert!(cold_capture_allowed(Lifecycle::Serving, true));
+        assert!(!cold_capture_allowed(Lifecycle::Serving, false));
+        assert!(!cold_capture_allowed(Lifecycle::Starting, true));
+        assert!(!cold_capture_allowed(Lifecycle::Parked, true));
+        assert!(!cold_capture_allowed(
+            Lifecycle::Draining {
+                serves_again: false,
+            },
+            true
+        ));
+        assert!(!cold_capture_allowed(
+            Lifecycle::Draining { serves_again: true },
+            true
+        ));
+        assert!(!cold_capture_allowed(Lifecycle::Failed, true));
+        assert!(!cold_capture_allowed(Lifecycle::Stopped, true));
     }
 }
