@@ -1,9 +1,9 @@
 //! Pure host-RAM ring buffer recording recent real prefill and decode batches for `Sanitizer`.
 //!
 //! Lives exclusively in daemon control-plane host RAM and is never persisted to disk. Strictly
-//! records real served traffic with zero synthetic fallback: when empty, [`ReplayBuffer::snapshot`]
-//! returns an empty `Vec` and [`ReplayBuffer::wait_non_empty`] waits until real traffic arrives
-//! (or times out).
+//! records real served traffic with zero synthetic fallback: when no matching real traffic is
+//! present, [`ReplayBuffer::snapshot`] returns an empty `Vec` and
+//! [`ReplayBuffer::wait_for_matching`] waits until matching real traffic arrives (or times out).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -19,6 +19,19 @@ pub const MAX_FOLLOWUP_TOKENS: usize = 4;
 
 /// Maximum rows coalesced into one staged batch before auto-flushing into the committed ring.
 const MAX_STAGED_ROWS: usize = 64;
+
+/// Maximum tokens kept per row when a real batch's rows individually exceed
+/// `ReplayFilter::max_total_tokens` (e.g. 128K long-context requests under default
+/// `replay_tokens = 8192`).
+///
+/// Bounding each contiguous real prefix window to 512 tokens keeps a 4-row `B/2 + B/2` batch at
+/// 2,048 real tokens (matching the sanitizer's 512-token prefill chunk limit and fitting cleanly
+/// within `sanitizer_config.memory_limit = 2GiB` across TP2/TP4/TP8 deployments).
+const MAX_WINDOWED_ROW_TOKENS: usize = 512;
+
+/// Target row count preserved when windowing oversized real batches so `B/2 + B/2`
+/// self-calibration still exercises multi-row tiling (`2 + 2`) in both halves.
+const WINDOWED_TARGET_ROWS: usize = 4;
 
 #[derive(Default)]
 struct RingState {
@@ -150,112 +163,171 @@ impl ReplayBuffer {
         }
     }
 
-    /// Waits up to `timeout` until at least one real batch is available (no synthetic fallback).
-    /// Returns `true` if the buffer is non-empty, `false` on timeout.
-    pub fn wait_non_empty(&self, timeout: Duration) -> bool {
+    /// Waits up to `timeout` until at least one real batch matching `filter` is available (no
+    /// synthetic fallback). Returns the matching batches, or an empty `Vec` if `timeout` elapses
+    /// without matching real traffic.
+    pub fn wait_for_matching(&self, filter: &ReplayFilter, timeout: Duration) -> Vec<ReplayBatch> {
+        if filter.max_batches == 0 || filter.max_total_tokens == 0 {
+            return Vec::new();
+        }
         let deadline = Instant::now() + timeout;
         let mut state = self.lock();
         loop {
-            if !state.batches.is_empty()
-                || !state.staged_prefill.is_empty()
-                || !state.staged_decode.is_empty()
-            {
-                return true;
+            let batches = self.snapshot_locked(&mut state, filter);
+            if !batches.is_empty() {
+                return batches;
             }
             let now = Instant::now();
             if now >= deadline {
-                return false;
+                return Vec::new();
             }
-            let (next, wait_res) = self
+            let (next, _) = self
                 .non_empty
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(PoisonError::into_inner);
             state = next;
-            if wait_res.timed_out() {
-                return !state.batches.is_empty()
-                    || !state.staged_prefill.is_empty()
-                    || !state.staged_decode.is_empty();
-            }
         }
     }
 
     /// Returns a snapshot of recent real batches matching `filter`.
     ///
-    /// Prioritizes real batches with `rows.len() >= 4` (so `Sanitizer`'s matched-sample
+    /// Prioritizes verbatim real batches with `rows.len() >= 4` (so `Sanitizer`'s matched-sample
     /// `B/2 + B/2` self-calibration exercises multi-row GEMM/MoE tiling in BOTH halves) ahead of
     /// `2..=3`-row batches, falling back to single-row batches only when no multi-row batch exists
-    /// (such as concurrency-1 or single-request warmup traffic). Returns empty when no real
-    /// batches match (never synthesizes inputs).
+    /// (such as concurrency-1 or single-request warmup traffic). When a real batch's rows fit
+    /// individually but together exceed `filter.max_total_tokens`, takes the largest verbatim row
+    /// prefix within the budget. When all eligible real rows individually exceed
+    /// `filter.max_total_tokens` (such as 128K long-context serving under `replay_tokens = 8192`),
+    /// extracts contiguous position-0 real prefix windows (preserving `kind` and up to
+    /// [`MAX_FOLLOWUP_TOKENS`] real follow-up tokens) rather than dropping all traffic. Returns
+    /// empty when no eligible real batches exist (never synthesizes inputs).
     pub fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
         let mut state = self.lock();
-        self.flush_locked(&mut state);
+        self.snapshot_locked(&mut state, filter)
+    }
+
+    fn snapshot_locked(&self, state: &mut RingState, filter: &ReplayFilter) -> Vec<ReplayBatch> {
+        if filter.max_batches == 0 || filter.max_total_tokens == 0 {
+            return Vec::new();
+        }
+        self.flush_locked(state);
 
         // Scan newest-first without mutating stored batches; stop as soon as `max_batches`
-        // `rows >= 4` batches fit within `max_total_tokens`.
+        // verbatim `rows >= 4` batches fit within `max_total_tokens`.
         let mut quad_plus = Vec::new();
         let mut quad_tokens = 0usize;
         let mut pair_or_triple = Vec::new();
         let mut single_row = Vec::new();
+
+        let mut windowed_quad = Vec::new();
+        let mut windowed_pair = Vec::new();
+        let mut windowed_single = Vec::new();
+
         for batch in state.batches.iter().rev() {
-            let rows: Vec<ReplayRow> = batch
+            let eligible: Vec<&ReplayRow> = batch
                 .rows
                 .iter()
                 .filter(|row| {
                     if filter.exclude_multimodal && row.has_multimodal {
                         return false;
                     }
+                    let total = row.total_tokens();
+                    if total == 0 {
+                        return false;
+                    }
                     if let Some(max_row) = filter.max_row_tokens
-                        && row.total_tokens() > max_row
+                        && total > max_row
                     {
                         return false;
                     }
                     true
                 })
-                .cloned()
                 .collect();
-            if rows.is_empty() {
+            if eligible.is_empty() {
                 continue;
             }
-            let filtered = ReplayBatch {
-                seq: batch.seq,
-                rows,
-            };
-            let batch_tokens = filtered.total_tokens();
-            if batch_tokens == 0 || batch_tokens > filter.max_total_tokens {
-                continue;
+
+            // First try keeping verbatim real rows within `filter.max_total_tokens` (taking the
+            // largest fitting prefix when a multi-row batch exceeds the budget in aggregate).
+            let mut verbatim_rows = Vec::new();
+            let mut verbatim_tokens = 0usize;
+            for &row in &eligible {
+                let row_tokens = row.total_tokens();
+                if verbatim_tokens.saturating_add(row_tokens) <= filter.max_total_tokens {
+                    verbatim_tokens = verbatim_tokens.saturating_add(row_tokens);
+                    verbatim_rows.push(row.clone());
+                }
             }
-            if filtered.rows.len() >= 4 {
-                if quad_tokens.saturating_add(batch_tokens) <= filter.max_total_tokens {
-                    quad_tokens = quad_tokens.saturating_add(batch_tokens);
-                    quad_plus.push(filtered);
-                    if quad_plus.len() >= filter.max_batches {
-                        break;
+
+            if !verbatim_rows.is_empty() {
+                let filtered = ReplayBatch {
+                    seq: batch.seq,
+                    rows: verbatim_rows,
+                };
+                if filtered.rows.len() >= 4 {
+                    if quad_tokens.saturating_add(verbatim_tokens) <= filter.max_total_tokens {
+                        quad_tokens = quad_tokens.saturating_add(verbatim_tokens);
+                        quad_plus.push(filtered);
+                        if quad_plus.len() >= filter.max_batches {
+                            break;
+                        }
                     }
+                } else if filtered.rows.len() >= 2 {
+                    if pair_or_triple.len() < filter.max_batches {
+                        pair_or_triple.push(filtered);
+                    }
+                } else if quad_plus.is_empty()
+                    && pair_or_triple.is_empty()
+                    && single_row.len() < filter.max_batches
+                {
+                    single_row.push(filtered);
                 }
-            } else if filtered.rows.len() >= 2 {
-                if pair_or_triple.len() < filter.max_batches {
-                    pair_or_triple.push(filtered);
+                continue;
+            }
+
+            // Every eligible row in this batch individually exceeds `filter.max_total_tokens`
+            // (e.g. 128K prompts under `replay_tokens = 8192`). Build a contiguous position-0 real
+            // prefix window over non-multimodal rows so real long-context traffic is verified
+            // without synthetic fallback.
+            if !quad_plus.is_empty() || !pair_or_triple.is_empty() || !single_row.is_empty() {
+                continue;
+            }
+            if let Some(windowed) = window_batch(batch.seq, &eligible, filter.max_total_tokens) {
+                if windowed.rows.len() >= 4 {
+                    if windowed_quad.len() < filter.max_batches {
+                        windowed_quad.push(windowed);
+                    }
+                } else if windowed.rows.len() >= 2 {
+                    if windowed_pair.len() < filter.max_batches {
+                        windowed_pair.push(windowed);
+                    }
+                } else if windowed_quad.is_empty()
+                    && windowed_pair.is_empty()
+                    && windowed_single.len() < filter.max_batches
+                {
+                    windowed_single.push(windowed);
                 }
-            } else if quad_plus.is_empty()
-                && pair_or_triple.is_empty()
-                && single_row.len() < filter.max_batches
-            {
-                single_row.push(filtered);
             }
         }
 
-        // Prefer `rows >= 4`, then `2..=3` rows, falling back to single-row only when no
-        // multi-row batch exists.
-        let mut selected = Vec::with_capacity(filter.max_batches);
-        let mut tokens_used = 0usize;
+        // Prefer verbatim batches (`rows >= 4`, then `2..=3`, then `1`), falling back to
+        // contiguous real prefix windows only when no verbatim batch fits within
+        // `filter.max_total_tokens`.
         let candidates: Vec<ReplayBatch> = if !quad_plus.is_empty() || !pair_or_triple.is_empty() {
             quad_plus.into_iter().chain(pair_or_triple).collect()
-        } else {
+        } else if !single_row.is_empty() {
             single_row
+        } else if !windowed_quad.is_empty() || !windowed_pair.is_empty() {
+            windowed_quad.into_iter().chain(windowed_pair).collect()
+        } else {
+            windowed_single
         };
+
+        let mut selected = Vec::with_capacity(filter.max_batches);
+        let mut tokens_used = 0usize;
         for batch in candidates {
             if selected.len() >= filter.max_batches {
                 break;
@@ -351,6 +423,95 @@ impl ReplayBuffer {
     }
 }
 
+/// Extracts a contiguous position-0 real prefix window of at most `budget` tokens from `row`,
+/// preserving causal token order, `row.kind`, and up to [`MAX_FOLLOWUP_TOKENS`] real follow-up
+/// tokens. Never slices multimodal rows (whose placeholder token spans cannot be split safely).
+fn window_row(row: &ReplayRow, budget: usize) -> Option<ReplayRow> {
+    if budget == 0 || row.total_tokens() == 0 {
+        return None;
+    }
+    if row.total_tokens() <= budget {
+        return Some(row.clone());
+    }
+    if row.has_multimodal {
+        return None;
+    }
+
+    let window: Vec<u32> = row
+        .prefix_tokens
+        .iter()
+        .chain(&row.step_tokens)
+        .chain(&row.followup_tokens)
+        .take(budget)
+        .copied()
+        .collect();
+    let len = window.len();
+    if len == 0 {
+        return None;
+    }
+
+    // Preserve up to `MAX_FOLLOWUP_TOKENS` (4) contiguous real follow-up decode tokens whenever
+    // the window retains at least 2 captured tokens before them.
+    let followup_len = if len >= MAX_FOLLOWUP_TOKENS + 2 {
+        MAX_FOLLOWUP_TOKENS
+    } else if len >= 3 {
+        len - 2
+    } else {
+        0
+    };
+    let captured_end = len - followup_len;
+    let (prefix_tokens, step_tokens, followup_tokens) = match row.kind {
+        ReplayKind::Decode if captured_end >= 2 => (
+            window[..captured_end - 1].to_vec(),
+            window[captured_end - 1..captured_end].to_vec(),
+            window[captured_end..].to_vec(),
+        ),
+        ReplayKind::Decode | ReplayKind::Prefill => (
+            Vec::new(),
+            window[..captured_end].to_vec(),
+            window[captured_end..].to_vec(),
+        ),
+    };
+
+    Some(ReplayRow {
+        request_id: row.request_id,
+        prefix_tokens,
+        step_tokens,
+        followup_tokens,
+        seed: row.seed,
+        kind: row.kind,
+        has_multimodal: row.has_multimodal,
+    })
+}
+
+/// Builds a bounded multi-row real prefix window from oversized `eligible` rows so long-context
+/// workloads (e.g. 128K `c16`) stay within `max_total_tokens` while keeping up to 4 real rows for
+/// `B/2 + B/2` self-calibration.
+fn window_batch(seq: u64, eligible: &[&ReplayRow], max_total_tokens: usize) -> Option<ReplayBatch> {
+    let sliceable: Vec<&ReplayRow> = eligible
+        .iter()
+        .copied()
+        .filter(|row| !row.has_multimodal)
+        .collect();
+    if sliceable.is_empty() || max_total_tokens == 0 {
+        return None;
+    }
+    let target_rows = sliceable
+        .len()
+        .min(WINDOWED_TARGET_ROWS)
+        .min(max_total_tokens);
+    let row_budget = (max_total_tokens / target_rows).min(MAX_WINDOWED_ROW_TOKENS);
+    let rows: Vec<ReplayRow> = sliceable
+        .into_iter()
+        .take(target_rows)
+        .filter_map(|row| window_row(row, row_budget))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(ReplayBatch { seq, rows })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +533,10 @@ mod tests {
         let buf = ReplayBuffer::default();
         assert!(buf.is_empty());
         assert!(buf.snapshot(&ReplayFilter::default()).is_empty());
-        assert!(!buf.wait_non_empty(Duration::from_millis(10)));
+        assert!(
+            buf.wait_for_matching(&ReplayFilter::default(), Duration::from_millis(10))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -474,5 +638,147 @@ mod tests {
             .find(|b| b.rows[0].kind == ReplayKind::Prefill)
             .expect("prefill batch retained");
         assert_eq!(prefill.rows[0].followup_tokens, vec![201, 202, 203, 204]);
+    }
+
+    #[test]
+    fn snapshot_windows_128k_real_batches_within_replay_tokens_and_preserves_followup() {
+        let buf = ReplayBuffer::default();
+        // Simulate 16 concurrent 128K decode requests (131,071 prefix + 1 decode token each).
+        let decode_rows: Vec<ReplayRow> = (0..16_u64)
+            .map(|id| {
+                let base = (id as u32) * 1000 + 1;
+                let prefix: Vec<u32> = (0..131_071_u32).map(|i| base + (i % 997)).collect();
+                row(id, &prefix, &[base + 998], ReplayKind::Decode)
+            })
+            .collect();
+        buf.record_batch(decode_rows.clone())
+            .expect("16x128K batch fits in 64 MiB host ring");
+
+        let filter = ReplayFilter {
+            max_total_tokens: 8192,
+            max_row_tokens: Some(131_072 + MAX_FOLLOWUP_TOKENS),
+            max_batches: 4,
+            exclude_multimodal: true,
+        };
+        let batches = buf.snapshot(&filter);
+        assert_eq!(batches.len(), 1);
+        let snap = &batches[0];
+        assert_eq!(snap.rows.len(), 4, "preserves 4 rows for B/2 + B/2 halves");
+        assert!(snap.total_tokens() <= filter.max_total_tokens);
+        for (idx, snap_row) in snap.rows.iter().enumerate() {
+            assert_eq!(snap_row.request_id, idx as u64);
+            assert_eq!(snap_row.kind, ReplayKind::Decode);
+            assert_eq!(snap_row.total_tokens(), MAX_WINDOWED_ROW_TOKENS);
+            assert_eq!(snap_row.step_tokens.len(), 1);
+            assert_eq!(snap_row.followup_tokens.len(), MAX_FOLLOWUP_TOKENS);
+            // Reconstructed tokens must match the exact position-0 real prefix verbatim.
+            let joined: Vec<u32> = snap_row
+                .prefix_tokens
+                .iter()
+                .chain(&snap_row.step_tokens)
+                .chain(&snap_row.followup_tokens)
+                .copied()
+                .collect();
+            assert_eq!(
+                joined,
+                decode_rows[idx].prefix_tokens[..MAX_WINDOWED_ROW_TOKENS]
+            );
+        }
+
+        // Also verify single-request 128K prefill windowing preserves Prefill kind + D=4 follow-up.
+        let prefill_buf = ReplayBuffer::default();
+        let prompt: Vec<u32> = (10..131_082_u32).collect();
+        prefill_buf.record_request_step(row(99, &[], &prompt, ReplayKind::Prefill));
+        let prefill_batches = prefill_buf.snapshot(&filter);
+        assert_eq!(prefill_batches.len(), 1);
+        let prow = &prefill_batches[0].rows[0];
+        assert_eq!(prow.kind, ReplayKind::Prefill);
+        assert!(prow.prefix_tokens.is_empty());
+        assert_eq!(
+            prow.step_tokens.len(),
+            MAX_WINDOWED_ROW_TOKENS - MAX_FOLLOWUP_TOKENS
+        );
+        assert_eq!(prow.followup_tokens.len(), MAX_FOLLOWUP_TOKENS);
+        let joined: Vec<u32> = prow
+            .step_tokens
+            .iter()
+            .chain(&prow.followup_tokens)
+            .copied()
+            .collect();
+        assert_eq!(joined, prompt[..MAX_WINDOWED_ROW_TOKENS]);
+    }
+
+    #[test]
+    fn snapshot_keeps_verbatim_row_prefix_when_individual_rows_fit() {
+        let buf = ReplayBuffer::default();
+        // 6 real rows of 2,000 tokens each (12,000 > 8,192 total, but each row <= 8,192).
+        let rows: Vec<ReplayRow> = (0..6_u64)
+            .map(|id| row(id, &vec![(id as u32) + 1; 1999], &[99], ReplayKind::Decode))
+            .collect();
+        buf.record_batch(rows).unwrap();
+
+        let filter = ReplayFilter {
+            max_total_tokens: 8192,
+            max_row_tokens: Some(131_072),
+            max_batches: 4,
+            exclude_multimodal: true,
+        };
+        let batches = buf.snapshot(&filter);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].rows.len(), 4);
+        assert_eq!(batches[0].total_tokens(), 8000);
+        for snap_row in &batches[0].rows {
+            assert_eq!(
+                snap_row.total_tokens(),
+                2000,
+                "kept verbatim without slicing"
+            );
+        }
+
+        // Tiny `max_total_tokens` boundary (e.g. 3) still produces a valid causal window.
+        let tiny = buf.snapshot(&ReplayFilter {
+            max_total_tokens: 3,
+            max_row_tokens: Some(131_072),
+            max_batches: 1,
+            exclude_multimodal: true,
+        });
+        assert_eq!(tiny.len(), 1);
+        assert!(tiny[0].total_tokens() <= 3);
+        assert!(!tiny[0].rows.is_empty());
+        for r in &tiny[0].rows {
+            assert!(r.prefix_tokens.len() + r.step_tokens.len() >= 1);
+        }
+    }
+
+    #[test]
+    fn wait_for_matching_respects_filter_instead_of_false_wakeup_on_excluded_rows() {
+        let buf = std::sync::Arc::new(ReplayBuffer::default());
+        // Populate with a multimodal-only batch that does not match `exclude_multimodal = true`.
+        let mut mm = row(1, &[1, 2, 3], &[4], ReplayKind::Decode);
+        mm.has_multimodal = true;
+        buf.record_batch(vec![mm]).unwrap();
+
+        let filter = ReplayFilter::default();
+        assert!(buf.snapshot(&filter).is_empty());
+
+        // Must genuinely wait until timeout rather than returning immediately on non-matching rows.
+        let started = Instant::now();
+        let timed_out = buf.wait_for_matching(&filter, Duration::from_millis(40));
+        assert!(timed_out.is_empty());
+        assert!(
+            started.elapsed() >= Duration::from_millis(30),
+            "wait_for_matching returned prematurely on non-matching buffered rows"
+        );
+
+        // Once a matching real request arrives concurrently, wake immediately and return it.
+        let producer = std::sync::Arc::clone(&buf);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            producer.record_request_step(row(2, &[10, 11], &[12], ReplayKind::Decode));
+        });
+        let matched = buf.wait_for_matching(&filter, Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].rows[0].request_id, 2);
     }
 }
