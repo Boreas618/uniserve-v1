@@ -97,7 +97,7 @@ impl MulticastApi {
 
 /// How a symmetric buffer's memory is filled once, when the buffer is made: the state a kernel's
 /// protocol starts from (a Lamport buffer's empty slots, a barrier's zeroed flags).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fill {
     /// Every byte zero.
     Zero,
@@ -124,7 +124,7 @@ impl fmt::Display for Fill {
 /// a name with the same reservation, and a reservation of the name that states another is
 /// another buffer ([`SymmetricHeap::reserve`]), which a generation whose kernel changed the
 /// buffer's size or fill reserves beside the one its predecessor serves with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Reservation {
     pub bytes: usize,
     pub local_bytes: usize,
@@ -868,6 +868,54 @@ impl SymmetricHeap {
         }
     }
 
+    /// Process-local identity of the underlying team backing this heap handle, used to deduplicate
+    /// deferred reservations per communicator without hashing pointers across hosts.
+    pub fn team_id(&self) -> usize {
+        match &self.backend {
+            HeapBackend::Local(team) => Arc::as_ptr(team) as usize,
+            HeapBackend::Fabric { team, .. } => Arc::as_ptr(team) as usize,
+        }
+    }
+
+    fn granularity(&self) -> usize {
+        match &self.backend {
+            HeapBackend::Local(team) => team.granularity,
+            HeapBackend::Fabric { team, .. } => team.granularity(),
+        }
+    }
+
+    /// Placeholder [`SymmetricWindow`] for meta profiling when actual device carving is deferred
+    /// until parallel profiling finishes and commits every buffer in canonical order.
+    ///
+    /// Preserves the real window's rounded extent, rank geometry, granularity alignment, and
+    /// `unicast == peers + rank * bytes` without touching device memory or advancing a fabric
+    /// arena's granule cursor.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `reservation` asks no bytes or overflows the address space.
+    pub fn meta_window(&self, reservation: Reservation) -> Result<SymmetricWindow> {
+        let bytes = self.extent(reservation.bytes)?;
+        meta_window_for(
+            self.rank,
+            self.ranks(),
+            self.granularity(),
+            bytes,
+            reservation.local_bytes,
+        )
+    }
+
+    /// Deterministic digest of this heap's carved fabric arena layout (buffer names, reservations,
+    /// and granule offsets), or `None` for a single-process local heap whose allocations are shared
+    /// in one process. Every host sharing a fabric communicator must agree on this digest before
+    /// any collective executes.
+    pub fn layout_digest(&self) -> Option<u64> {
+        match &self.backend {
+            HeapBackend::Local(_) => None,
+            HeapBackend::Fabric { team, .. } => Some(team.layout_digest()),
+        }
+    }
+
     /// The bytes of each rank's memory a reservation of `bytes` takes: `bytes` rounded up to the
     /// multicast granularity of the team's devices (2 MiB on current devices).
     ///
@@ -993,6 +1041,54 @@ impl SymmetricHeap {
             local_lease,
         }
     }
+}
+
+/// Builds a non-owning placeholder [`SymmetricWindow`] for meta profiling without device carving.
+fn meta_window_for(
+    rank: usize,
+    ranks: usize,
+    granularity: usize,
+    bytes: usize,
+    local_bytes: usize,
+) -> Result<SymmetricWindow> {
+    let gran = u64::try_from(granularity.max(4096))
+        .map_err(|_| Error::invalid("symmetric granularity overflows u64"))?;
+    let extent = u64::try_from(bytes)
+        .map_err(|_| Error::invalid("symmetric buffer extent overflows u64"))?;
+    let team_bytes = extent
+        .checked_mul(ranks as u64)
+        .ok_or_else(|| Error::invalid("symmetric team range size overflows u64"))?;
+    let multicast = gran;
+    let peers = multicast
+        .checked_add(extent)
+        .ok_or_else(|| Error::invalid("symmetric meta window overflows u64"))?;
+    let unicast = peers
+        .checked_add(
+            extent
+                .checked_mul(rank as u64)
+                .ok_or_else(|| Error::invalid("symmetric rank offset overflows u64"))?,
+        )
+        .ok_or_else(|| Error::invalid("symmetric unicast address overflows u64"))?;
+    let local = if local_bytes == 0 {
+        0
+    } else {
+        peers
+            .checked_add(team_bytes)
+            .ok_or_else(|| Error::invalid("symmetric local address overflows u64"))?
+    };
+    Ok(SymmetricWindow {
+        unicast,
+        multicast,
+        peers,
+        rank,
+        ranks,
+        bytes,
+        local,
+        local_bytes,
+        multicast_lease: Lease::empty(),
+        peers_lease: Lease::empty(),
+        local_lease: Lease::empty(),
+    })
 }
 
 /// This rank's heap of a single-process communicator: a two-phase in-process rendezvous keyed by
@@ -1430,5 +1526,25 @@ mod tests {
         });
         assert_eq!(results, vec![None, None]);
         assert!(!lock(rendezvous_table()).contains_key(&hang_key));
+    }
+
+    #[test]
+    fn meta_window_preserves_alignment_and_rank_stride_without_overlapping() {
+        let gran = 2 * 1024 * 1024;
+        let bytes = 4 * 1024 * 1024;
+        let window = meta_window_for(5, 8, gran, bytes, 512).unwrap();
+        assert_eq!(window.rank, 5);
+        assert_eq!(window.ranks, 8);
+        assert_eq!(window.bytes, bytes);
+        assert_eq!(window.local_bytes, 512);
+        assert_eq!(window.multicast % gran as u64, 0);
+        assert_eq!(window.peers % gran as u64, 0);
+        assert_eq!(window.unicast, window.peers + 5 * bytes as u64);
+        assert!(window.multicast + bytes as u64 <= window.peers);
+        assert!(window.peers + 8 * bytes as u64 <= window.local);
+
+        let no_local = meta_window_for(0, 8, gran, bytes, 0).unwrap();
+        assert_eq!(no_local.local, 0);
+        assert_eq!(no_local.local_bytes, 0);
     }
 }

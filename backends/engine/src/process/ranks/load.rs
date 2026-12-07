@@ -953,6 +953,64 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
     )
 }
 
+/// Verifies that every rank sharing a multi-host fabric communicator agrees on the exact same
+/// carved symmetric buffer arena layout digest before any GPU collective executes.
+///
+/// Ranks belonging to distinct communicator groups (e.g. separate DP/PP groups) are checked
+/// independently by `group_idx`; ranks without a fabric heap report `None`.
+pub(super) fn check_fabric_layout_digests(
+    host: &HostGroup,
+    label: &str,
+    group_idx: Option<usize>,
+    digest: Option<u64>,
+) -> Result<()> {
+    const RECORD_BYTES: usize = 17;
+    let members = host.size();
+    if members <= 1 {
+        return Ok(());
+    }
+    let mut record = [0u8; RECORD_BYTES];
+    record[0] = u8::from(digest.is_some());
+    let group_id = group_idx.map_or(u64::MAX, |idx| idx as u64);
+    record[1..9].copy_from_slice(&group_id.to_le_bytes());
+    record[9..17].copy_from_slice(&digest.unwrap_or(0).to_le_bytes());
+
+    let mut gathered = vec![0u8; members * RECORD_BYTES];
+    host.all_gather_fixed(&record, &mut gathered)?;
+
+    let mut seen: BTreeMap<u64, (usize, Option<u64>)> = BTreeMap::new();
+    for rank in 0..members {
+        let base = rank * RECORD_BYTES;
+        let has_fabric = gathered[base] != 0;
+        let mut group_bytes = [0u8; 8];
+        group_bytes.copy_from_slice(&gathered[base + 1..base + 9]);
+        let g_id = u64::from_le_bytes(group_bytes);
+        if g_id == u64::MAX {
+            continue;
+        }
+        let mut digest_bytes = [0u8; 8];
+        digest_bytes.copy_from_slice(&gathered[base + 9..base + 17]);
+        let g_digest = u64::from_le_bytes(digest_bytes);
+        let rank_digest = has_fabric.then_some(g_digest);
+        if let Some(&(first_rank, first_digest)) = seen.get(&g_id) {
+            if first_digest != rank_digest {
+                let fmt =
+                    |d: Option<u64>| d.map_or_else(|| "none".to_owned(), |v| format!("{v:#018x}"));
+                bail!(
+                    "fabric symmetric buffer layout diverged for {label} (communicator group \
+                     {g_id}): rank {first_rank} has layout digest {}, rank {rank} has layout \
+                     digest {}",
+                    fmt(first_digest),
+                    fmt(rank_digest),
+                );
+            }
+        } else {
+            seen.insert(g_id, (rank, rank_digest));
+        }
+    }
+    Ok(())
+}
+
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
 /// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
@@ -1055,58 +1113,70 @@ fn load_rank(
     // multicast) concurrently with loading the rank's meta model from checkpoint headers.
     let meet = meets.into_iter().next().flatten();
     let experts = model_runner.experts();
-    let ((group, block_axes), (planned, meta)) = std::thread::scope(|scope| -> Result<_> {
-        let model_runner_ref = &model_runner;
-        let experts_ref = &experts;
-        let meta_thread = std::thread::Builder::new()
-            .name(format!("rank-meta-{}", model_runner_ref.rank()))
-            .spawn_scoped(scope, move || {
-                let planned = MetaWeights::new();
-                let meta = model_runner_ref
-                    .load_text(&planned, experts_ref)
-                    .context("loading the epoch's model from its checkpoint's headers")?;
-                Ok::<_, anyhow::Error>((planned, meta))
-            })
-            .context("starting the rank's meta load")?;
-        let group = match model_runner.parallel_groups()? {
-            Some(collective) => group_over(
-                &host,
-                device,
-                &collective,
-                client.is_some(),
-                meet,
-                step_barrier,
-            )
-            .context("forming the worker group's communicator")?,
-            None => None,
-        };
-        // Every rank forms every block's groups in one order, so each identifier broadcast has
-        // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
-        let mut block_axes = Vec::new();
-        for kind in model_runner.block_collectives()? {
-            let formed = group_over(
-                &host,
-                device,
-                &kind.collective,
-                client.is_some(),
-                None,
-                None,
-            )
-            .with_context(|| {
-                format!(
-                    "forming the communicator of block `{}` along the {:?} axis",
-                    kind.block, kind.axis
+    let ((group, group_idx, block_axes, block_checks), (planned, meta)) =
+        std::thread::scope(|scope| -> Result<_> {
+            let model_runner_ref = &model_runner;
+            let experts_ref = &experts;
+            let meta_thread = std::thread::Builder::new()
+                .name(format!("rank-meta-{}", model_runner_ref.rank()))
+                .spawn_scoped(scope, move || {
+                    let planned = MetaWeights::new();
+                    let meta = model_runner_ref
+                        .load_text(&planned, experts_ref)
+                        .context("loading the epoch's model from its checkpoint's headers")?;
+                    Ok::<_, anyhow::Error>((planned, meta))
+                })
+                .context("starting the rank's meta load")?;
+            let (group, group_idx) = match model_runner.parallel_groups()? {
+                Some(collective) => {
+                    let idx = collective.member.map(|(index, _)| index);
+                    let formed = group_over(
+                        &host,
+                        device,
+                        &collective,
+                        client.is_some(),
+                        meet,
+                        step_barrier,
+                    )
+                    .context("forming the worker group's communicator")?;
+                    (formed, idx)
+                }
+                None => (None, None),
+            };
+            // Every rank forms every block's groups in one order, so each identifier broadcast has
+            // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
+            let mut block_axes = Vec::new();
+            let mut block_checks = Vec::new();
+            for kind in model_runner.block_collectives()? {
+                let idx = kind.collective.member.map(|(index, _)| index);
+                let formed = group_over(
+                    &host,
+                    device,
+                    &kind.collective,
+                    client.is_some(),
+                    None,
+                    None,
                 )
-            })?;
-            if let Some(formed) = formed {
-                block_axes.push((kind.block, kind.axis, formed));
+                .with_context(|| {
+                    format!(
+                        "forming the communicator of block `{}` along the {:?} axis",
+                        kind.block, kind.axis
+                    )
+                })?;
+                block_checks.push((
+                    format!("block `{}` {:?}", kind.block, kind.axis),
+                    idx,
+                    formed.clone(),
+                ));
+                if let Some(formed) = formed {
+                    block_axes.push((kind.block, kind.axis, formed));
+                }
             }
-        }
-        let loaded = meta_thread
-            .join()
-            .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
-        Ok(((group, block_axes), loaded))
-    })?;
+            let loaded = meta_thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
+            Ok(((group, group_idx, block_axes, block_checks), loaded))
+        })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout, META_UNIT);
     // The element types the rank keeps each recurrent state in, as the model declared them: the
@@ -1351,6 +1421,32 @@ fn load_rank(
         image_rows = images,
         "the rank's runner was profiled: the bytes of its region and inputs"
     );
+
+    if matches!(backing, Backing::Serving { .. }) {
+        let group_digest = group
+            .as_ref()
+            .and_then(|g| g.communicator().symmetric())
+            .and_then(|heap| heap.layout_digest());
+        check_fabric_layout_digests(&host, "worker group", group_idx, group_digest)
+            .context("verifying cross-host fabric symmetric buffer layout")?;
+        if let Some(digest) = group_digest {
+            tracing::info!(
+                rank = model_runner.rank(),
+                group = group_idx.unwrap_or(0),
+                digest = format_args!("{digest:#018x}"),
+                "verified matching fabric symmetric buffer layout across hosts"
+            );
+        }
+        for (label, idx, blk_group) in &block_checks {
+            let digest = blk_group
+                .as_ref()
+                .and_then(|g| g.communicator().symmetric())
+                .and_then(|heap| heap.layout_digest());
+            check_fabric_layout_digests(&host, label, *idx, digest).with_context(|| {
+                format!("verifying cross-host fabric symmetric buffer layout for {label}")
+            })?;
+        }
+    }
 
     let (storage, compiler) = match backing {
         Backing::Serving { storage, compiler } => (storage, compiler),
@@ -2145,13 +2241,17 @@ fn profile_media(
 
     let mut keys = crate::modules::kernels::Keys::new();
     let mut measured = crate::runner::media::Measured::default();
-    for (found, each) in found {
+    let mut deferred = Vec::new();
+    for (found, each, thread_deferred) in found {
         keys.extend(found);
         measured.peak = measured.peak.max(each.peak);
         measured.buffers = measured.buffers.max(each.buffers);
         measured.inputs = measured.inputs.max(each.inputs);
         measured.state = measured.state.max(each.state);
+        deferred.extend(thread_deferred);
     }
+    ops::collective::commit_symmetric(deferred)
+        .context("reserving the rank's media symmetric buffers in canonical order")?;
     Ok((keys, measured))
 }
 
@@ -2209,7 +2309,13 @@ fn widest_peaks(
         .into_iter()
         .chain(crate::runner::Forward::eager_buckets(&runner))
         .collect();
-    graphs.profile_buckets(&runner, &buckets)?;
+    graphs.set_defer_profile_symmetric(true);
+    let profiled = graphs.profile_buckets(&runner, &buckets);
+    graphs.set_defer_profile_symmetric(false);
+    let deferred = graphs.take_deferred_profile_symmetric();
+    profiled?;
+    ops::collective::commit_symmetric(deferred)
+        .context("reserving the widest buckets' symmetric buffers in canonical order")?;
     Ok(Some(Peaks {
         graph: graphs.peak(),
         widest: 0,

@@ -283,6 +283,26 @@ impl FabricTeam {
         Ok(window)
     }
 
+    /// Deterministic 64-bit FNV-1a digest of every carved buffer's identity and granule range in
+    /// this fabric arena. Two hosts sharing one fabric communicator agree on this digest if and
+    /// only if every carved buffer maps to the exact same arena granules.
+    pub(super) fn layout_digest(&self) -> u64 {
+        let state = lock(&self.state);
+        carved_layout_digest(
+            state.map.iter().flat_map(|(name, carved)| {
+                carved.iter().map(move |entry| {
+                    (
+                        name.as_str(),
+                        entry.reservation,
+                        entry.first_granule,
+                        entry.granules,
+                    )
+                })
+            }),
+            state.next_granule,
+        )
+    }
+
     /// The buffer of `name` that `reservation` states, when one was carved.
     fn find<'a>(
         state: &'a FabricState,
@@ -1176,4 +1196,125 @@ pub(super) fn rendezvous_fabric(
     Some(SymmetricHeap::from_fabric(
         team, rank_usize, local_idx, lender,
     ))
+}
+
+/// Deterministic 64-bit FNV-1a digest over `(name, reservation, first_granule, granules)` entries
+/// and `next_granule`, independent of process `RandomState`.
+fn carved_layout_digest<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Reservation, usize, usize)>,
+    next_granule: usize,
+) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut hash = OFFSET_BASIS;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+
+    for (name, reservation, first_granule, granules) in entries {
+        mix(&(name.len() as u64).to_le_bytes());
+        mix(name.as_bytes());
+        mix(&(reservation.bytes as u64).to_le_bytes());
+        mix(&(reservation.local_bytes as u64).to_le_bytes());
+        match reservation.fill {
+            Fill::Zero => {
+                mix(&[0]);
+                mix(&0_u32.to_le_bytes());
+            }
+            Fill::Bits16(bits) => {
+                mix(&[1]);
+                mix(&u32::from(bits).to_le_bytes());
+            }
+            Fill::Bits32(bits) => {
+                mix(&[2]);
+                mix(&bits.to_le_bytes());
+            }
+        }
+        mix(&(first_granule as u64).to_le_bytes());
+        mix(&(granules as u64).to_le_bytes());
+    }
+    mix(&(next_granule as u64).to_le_bytes());
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Fill, Reservation, carved_layout_digest};
+
+    fn simulate_carve(requests: &[(&str, Reservation)], gran: usize) -> u64 {
+        let mut next = 0usize;
+        let mut map: BTreeMap<String, Vec<(Reservation, usize, usize)>> = BTreeMap::new();
+        for &(name, reservation) in requests {
+            let entries = map.entry(name.to_owned()).or_default();
+            if entries.iter().any(|(res, _, _)| *res == reservation) {
+                continue;
+            }
+            let granules = reservation.bytes.div_ceil(gran);
+            entries.push((reservation, next, granules));
+            next += granules;
+        }
+        carved_layout_digest(
+            map.iter().flat_map(|(name, carved)| {
+                carved
+                    .iter()
+                    .map(move |&(res, first, count)| (name.as_str(), res, first, count))
+            }),
+            next,
+        )
+    }
+
+    #[test]
+    fn layout_digest_detects_out_of_order_carving_and_matches_under_canonical_order() {
+        let gran = 2 * 1024 * 1024;
+        let ar = (
+            "builtin-kernels/all_reduce",
+            Reservation {
+                bytes: 26 * 1024 * 1024 + 256,
+                local_bytes: 512,
+                fill: Fill::Zero,
+            },
+        );
+        let ar_bt = (
+            "builtin-kernels/all_reduce_bt",
+            Reservation {
+                bytes: 36 * 1024 * 1024,
+                local_bytes: 512,
+                fill: Fill::Bits16(0x8000),
+            },
+        );
+        let argmax = (
+            "builtin-kernels/all_reduce_argmax",
+            Reservation {
+                bytes: 4 * 1024 * 1024,
+                local_bytes: 256,
+                fill: Fill::Zero,
+            },
+        );
+
+        let order_host_a = simulate_carve(&[ar, ar_bt, argmax], gran);
+        let order_host_b = simulate_carve(&[argmax, ar, ar_bt], gran);
+        assert_ne!(
+            order_host_a, order_host_b,
+            "swapped carving order must yield different arena granule digests"
+        );
+
+        // Canonical lexicographical sorting by `(name, reservation)` produces the exact same
+        // granule offsets and digest regardless of which permutation each host discovered first.
+        let mut sorted_a = vec![ar, ar_bt, argmax, ar];
+        sorted_a.sort();
+        sorted_a.dedup();
+        let mut sorted_b = vec![argmax, ar_bt, ar, argmax];
+        sorted_b.sort();
+        sorted_b.dedup();
+        assert_eq!(
+            simulate_carve(&sorted_a, gran),
+            simulate_carve(&sorted_b, gran)
+        );
+    }
 }

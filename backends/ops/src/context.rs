@@ -6,11 +6,12 @@ pub use crate::sources::{Generation, has_build, set_build, set_sources};
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use platform::nccl::SymmetricHeap;
+use platform::nccl::{Reservation, SymmetricHeap};
 use platform::{
     Capture, CaptureMode, CaptureStatus, Event, Function, Graph, GraphExec, GraphNodeKind, Lease,
     Point, Recording as EventRecording, Retarget, Stream,
@@ -79,6 +80,13 @@ pub(crate) struct State {
     pub(crate) split: Option<(u64, u64)>,
     /// The heap of symmetric buffers of the current axis's communicator ([`Member::symmetric`]).
     pub(crate) symmetric: Option<SymmetricHeap>,
+    /// When true on a meta context, [`crate::collective::symmetric`] records `(name, reservation)`
+    /// here and returns a placeholder window rather than carving device memory immediately, so
+    /// parallel profiling threads commit every buffer in canonical sorted order after joining.
+    pub(crate) defer_symmetric: bool,
+    /// Deferred symmetric buffer reservations collected under a meta context, preserved across
+    /// [`Context::reset`] and drained by [`Context::take_deferred_symmetric`].
+    pub(crate) deferred_symmetric: BTreeMap<(String, Reservation, usize), SymmetricHeap>,
     /// Every axis of a forward partitioned along several ([`Context::set_axes`]), in the order
     /// the forward addresses them by.
     pub(crate) axes: Vec<Axis>,
@@ -567,6 +575,25 @@ impl Context {
         std::mem::take(&mut self.state().written_layouts)
     }
 
+    /// Controls whether symmetric buffer lookups under this meta context defer actual heap carving
+    /// until [`Context::take_deferred_symmetric`] and [`crate::collective::commit_symmetric`].
+    ///
+    /// Has no effect on a launching context, which always uses real carved device addresses.
+    pub fn set_defer_symmetric(&self, defer: bool) {
+        self.state().defer_symmetric = defer;
+    }
+
+    /// Drains and returns the symmetric buffer reservations recorded while deferred profiling was
+    /// active on this context, in canonical `(name, reservation)` order.
+    pub fn take_deferred_symmetric(&self) -> Vec<crate::collective::DeferredSymmetric> {
+        std::mem::take(&mut self.state().deferred_symmetric)
+            .into_iter()
+            .map(|((name, reservation, _), heap)| {
+                crate::collective::DeferredSymmetric::new(heap, name, reservation)
+            })
+            .collect()
+    }
+
     /// The input copies of the forward since the last reset, in the order the forward made them:
     /// those a capture recorded, or those a meta forward states a capture of it records.
     pub fn take_input_copies(&self) -> Vec<InputCopy> {
@@ -844,6 +871,8 @@ impl State {
             group: None,
             split: None,
             symmetric: None,
+            defer_symmetric: false,
+            deferred_symmetric: BTreeMap::new(),
             axes: Vec::new(),
             exchange: None,
             meet: None,

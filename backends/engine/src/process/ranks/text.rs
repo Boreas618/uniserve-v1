@@ -191,37 +191,61 @@ pub(crate) fn profile(
         buckets.iter().skip(index).step_by(count).cloned().collect()
     };
 
-    let found = std::thread::scope(|scope| -> Result<Vec<Profiles>> {
-        let mut threads = Vec::with_capacity(beside.len());
-        for (index, instance) in beside.into_iter().enumerate() {
-            let share = share(index + 1);
-            let thread = std::thread::Builder::new()
-                .name(format!("rank-profile-{}", index + 1))
-                .spawn_scoped(scope, move || {
-                    let graphs = crate::runner::Forward::graphs(&instance);
-                    graphs.profile_buckets(&instance, &share)?;
-                    Ok::<Profiles, crate::error::Error>(graphs.profiles())
-                })
-                .context("starting a thread of the rank's profile pass")?;
-            threads.push(thread);
-        }
-
-        let own = graphs.profile_buckets(runner, &share(0));
-        let mut found = Vec::with_capacity(threads.len());
-        for thread in threads {
-            let profiles = thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("a thread of the rank's profile pass panicked"))?
-                .context("profiling the rank's runner")?;
-            found.push(profiles);
-        }
-        own.context("profiling the rank's runner")?;
-        Ok(found)
-    })?;
-
-    for profiles in &found {
-        graphs.adopt_profiles(profiles);
+    // Defer symmetric buffer carving across parallel profiling threads so every host commits the
+    // discovered buffers in one canonical sorted `(name, reservation)` order after joining.
+    graphs.set_defer_profile_symmetric(true);
+    for instance in &beside {
+        crate::runner::Forward::graphs(instance).set_defer_profile_symmetric(true);
     }
+
+    let found = std::thread::scope(
+        |scope| -> Result<Vec<(Profiles, Vec<ops::collective::DeferredSymmetric>)>> {
+            let mut threads = Vec::with_capacity(beside.len());
+            for (index, instance) in beside.into_iter().enumerate() {
+                let share = share(index + 1);
+                let thread =
+                    std::thread::Builder::new()
+                        .name(format!("rank-profile-{}", index + 1))
+                        .spawn_scoped(scope, move || {
+                            let graphs = crate::runner::Forward::graphs(&instance);
+                            graphs.profile_buckets(&instance, &share)?;
+                            Ok::<
+                                (Profiles, Vec<ops::collective::DeferredSymmetric>),
+                                crate::error::Error,
+                            >((
+                                graphs.profiles(),
+                                graphs.take_deferred_profile_symmetric(),
+                            ))
+                        })
+                        .context("starting a thread of the rank's profile pass")?;
+                threads.push(thread);
+            }
+
+            let own = graphs.profile_buckets(runner, &share(0));
+            let mut found = Vec::with_capacity(threads.len());
+            for thread in threads {
+                let result = thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("a thread of the rank's profile pass panicked"))?
+                    .context("profiling the rank's runner")?;
+                found.push(result);
+            }
+            own.context("profiling the rank's runner")?;
+            Ok(found)
+        },
+    );
+
+    graphs.set_defer_profile_symmetric(false);
+    let own_deferred = graphs.take_deferred_profile_symmetric();
+    let found = found?;
+
+    let mut deferred = own_deferred;
+    for (profiles, thread_deferred) in found {
+        graphs.adopt_profiles(&profiles);
+        deferred.extend(thread_deferred);
+    }
+    ops::collective::commit_symmetric(deferred)
+        .context("reserving the rank's symmetric buffers in canonical order")?;
     Ok(graphs.profiles())
 }
 
