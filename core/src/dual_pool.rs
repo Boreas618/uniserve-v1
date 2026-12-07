@@ -220,8 +220,10 @@ pub enum DualPoolOutput {
     Seeded { subregion: Subregion, slot_idx: usize, handle_id: u64 },
     /// Parked handle added to `free_slots`.
     Parked { handle_id: u64, front: bool },
-    /// Map `count` parked handles from `free_slots` into `target` starting at VA part `dst_start`.
-    MapFree { target: Subregion, dst_start: usize, count: usize, from_front: bool },
+    /// Map `count` parked handles from `free_slots` into `target` starting at VA part `dst_start`,
+    /// preferring `target`-owned handles first (`OwnerFirstMapFree`) and returning the exact
+    /// pre-operation `free_slots` indices in mapping order.
+    MapFree { target: Subregion, dst_start: usize, count: usize, parked_indices: Vec<usize> },
     /// Phase 1: shrink `source`'s live extent to `new_units` segments before waiting on drains.
     ShrinkExtent { source: Subregion, new_units: usize },
     /// Phase 2 (migrate): batched VMM `move_segments_range(src_start, dst_start, count)`.
@@ -331,6 +333,87 @@ proof fn lemma_count_owned_concat(a: Seq<SlotHandle>, b: Seq<SlotHandle>, owner:
         assert((a + b)[(a + b).len() - 1] == b[b.len() - 1]);
         lemma_count_owned_concat(a, b_init, owner);
     }
+}
+
+/// Count of `true` entries in `flags`.
+pub open spec fn spec_count_true(flags: Seq<bool>) -> nat
+    decreases flags.len(),
+{
+    if flags.len() == 0 {
+        0nat
+    } else {
+        spec_count_true(flags.drop_last()) + if flags[flags.len() - 1] { 1nat } else { 0nat }
+    }
+}
+
+proof fn lemma_count_true_push(s: Seq<bool>, b: bool)
+    ensures
+        spec_count_true(s.push(b)) == spec_count_true(s) + if b { 1nat } else { 0nat },
+{
+    assert(s.push(b).drop_last() =~= s);
+}
+
+proof fn lemma_count_true_concat(a: Seq<bool>, b: Seq<bool>)
+    ensures
+        spec_count_true(a + b) == spec_count_true(a) + spec_count_true(b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+    } else {
+        let b_init = b.drop_last();
+        assert((a + b).drop_last() =~= a + b_init);
+        assert((a + b)[(a + b).len() - 1] == b[b.len() - 1]);
+        lemma_count_true_concat(a, b_init);
+    }
+}
+
+proof fn lemma_count_true_all_false(s: Seq<bool>)
+    requires
+        forall|i: int| 0 <= i < s.len() ==> !s[i],
+    ensures
+        spec_count_true(s) == 0nat,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_count_true_all_false(s.drop_last());
+    }
+}
+
+proof fn lemma_count_true_all_true(s: Seq<bool>)
+    requires
+        forall|i: int| 0 <= i < s.len() ==> s[i],
+    ensures
+        spec_count_true(s) == s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_count_true_all_true(s.drop_last());
+    }
+}
+
+proof fn lemma_count_true_set_true(s: Seq<bool>, idx: int)
+    requires
+        0 <= idx < s.len(),
+        !s[idx],
+    ensures
+        spec_count_true(s.update(idx, true)) == spec_count_true(s) + 1nat,
+{
+    let left = s.subrange(0, idx);
+    let right = s.subrange(idx + 1, s.len() as int);
+    let one_false = seq![false];
+    let one_true = seq![true];
+    assert(s =~= left + (one_false + right));
+    assert(s.update(idx, true) =~= left + (one_true + right));
+    lemma_count_true_concat(left, one_false + right);
+    lemma_count_true_concat(one_false, right);
+    assert(one_false.drop_last() =~= Seq::<bool>::empty());
+    assert(spec_count_true(Seq::<bool>::empty()) == 0nat);
+    assert(spec_count_true(one_false) == 0nat);
+    lemma_count_true_concat(left, one_true + right);
+    lemma_count_true_concat(one_true, right);
+    assert(one_true.drop_last() =~= Seq::<bool>::empty());
+    assert(spec_count_true(one_true) == 1nat);
 }
 
 /// Rank-local single-pool dual-arena physical segment and `GuardPage` state machine.
@@ -671,6 +754,43 @@ impl DualPool {
         n
     }
 
+    /// Lowest mapped slot index inside `peer(subregion)` currently holding a handle owned by
+    /// `subregion`, or `peer_slots.len()` if `peer(subregion)` borrows no handle of `subregion`.
+    ///
+    /// Parking `peer(subregion)` down to `floor` mapped slots clears `borrowed_by_peer(subregion)`
+    /// to zero in a single pass even when peer-owned handles were later mapped above borrowed
+    /// handles.
+    pub fn peer_borrowed_floor(&self, subregion: Subregion) -> (floor: usize)
+        requires
+            self.inv(),
+        ensures
+            floor <= self.spec_slots_of(Self::spec_peer(subregion)).len(),
+            forall|i: int|
+                0 <= i < floor ==> (#[trigger] self.spec_slots_of(Self::spec_peer(subregion))[i]).owner
+                    != subregion,
+            floor < self.spec_slots_of(Self::spec_peer(subregion)).len() ==>
+                self.spec_slots_of(Self::spec_peer(subregion))[floor as int].owner == subregion,
+    {
+        let peer_slots = match subregion {
+            Subregion::Immutable => &self.rw_slots,
+            Subregion::Mutable => &self.ro_slots,
+        };
+        let mut i: usize = 0;
+        while i < peer_slots.len()
+            invariant
+                0 <= i <= peer_slots@.len(),
+                peer_slots@ == self.spec_slots_of(Self::spec_peer(subregion)),
+                forall|k: int| 0 <= k < i ==> (#[trigger] peer_slots@[k]).owner != subregion,
+            decreases peer_slots@.len() - i,
+        {
+            if subregion_eq(peer_slots[i].owner, subregion) {
+                return i;
+            }
+            i = i + 1;
+        }
+        i
+    }
+
     /// Contiguous `subregion`-owned handles sitting directly below `borrowed_tail` peer-owned tail
     /// handles in `subregion`'s mapped slots.
     fn owned_tail_below_borrowed(&self, subregion: Subregion, borrowed_tail: usize) -> (n: usize)
@@ -884,11 +1004,259 @@ impl DualPool {
         });
     }
 
+    /// Selects `count` distinct pre-operation indices from `self.free_slots` for `MapFree`,
+    /// taking `target`-owned handles first (`OwnerFirstMapFree`) in ordinal-preserving scan order
+    /// (front-to-back for `Immutable`, back-to-front for `Mutable`) before borrowing peer-owned
+    /// handles. Returns `(parked_indices, chosen_mask)`.
+    fn select_free_indices(&self, target: Subregion, count: usize) -> (res: (Vec<usize>, Vec<bool>))
+        requires
+            self.inv(),
+            count > 0,
+            count <= self.free_slots@.len(),
+        ensures
+            res.0@.len() == count,
+            res.1@.len() == self.free_slots@.len(),
+            spec_count_true(res.1@) == count as nat,
+            forall|a: int| 0 <= a < res.0@.len() ==> {
+                &&& (#[trigger] res.0@[a]) < self.free_slots@.len()
+                &&& res.1@[res.0@[a] as int]
+            },
+            forall|a: int, b: int|
+                0 <= a < res.0@.len() && 0 <= b < res.0@.len() && a != b ==> res.0@[a] != res.0@[b],
+            self.spec_parked_owned(target) >= count as nat ==> forall|a: int|
+                0 <= a < res.0@.len() ==> self.free_slots@[res.0@[a] as int].owner == target,
+    {
+        let n = self.free_slots.len();
+        let mut chosen: Vec<bool> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < n
+            invariant
+                0 <= ci <= n,
+                n == self.free_slots@.len(),
+                chosen@.len() == ci,
+                forall|j: int| 0 <= j < ci ==> !chosen@[j],
+            decreases n - ci,
+        {
+            chosen.push(false);
+            ci = ci + 1;
+        }
+        proof {
+            lemma_count_true_all_false(chosen@);
+        }
+
+        let mut selected: Vec<usize> = Vec::new();
+        match target {
+            Subregion::Immutable => {
+                // Pass 1 (front-to-back): prefer `Immutable`-owned handles in ascending ordinal order.
+                let mut k: usize = 0;
+                while k < n && selected.len() < count
+                    invariant
+                        self.inv(),
+                        n == self.free_slots@.len(),
+                        0 <= k <= n,
+                        count <= n,
+                        chosen@.len() == n,
+                        selected@.len() <= count,
+                        spec_count_true(chosen@) == selected@.len() as nat,
+                        spec_count_owned(self.free_slots@.subrange(0, k as int), target)
+                            == selected@.len() as nat,
+                        forall|a: int| 0 <= a < selected@.len() ==> {
+                            &&& (#[trigger] selected@[a]) < k
+                            &&& chosen@[selected@[a] as int]
+                            &&& self.free_slots@[selected@[a] as int].owner == target
+                        },
+                        forall|a: int, b: int|
+                            0 <= a < selected@.len() && 0 <= b < selected@.len() && a != b
+                                ==> selected@[a] != selected@[b],
+                        forall|j: int| k <= j < n ==> !chosen@[j],
+                    decreases n - k,
+                {
+                    let h = self.free_slots[k];
+                    proof {
+                        let prev = self.free_slots@.subrange(0, k as int);
+                        let next = self.free_slots@.subrange(0, (k + 1) as int);
+                        assert(next =~= prev.push(h));
+                        lemma_count_owned_push(prev, h, target);
+                    }
+                    if subregion_eq(h.owner, target) {
+                        proof {
+                            lemma_count_true_set_true(chosen@, k as int);
+                        }
+                        chosen.set(k, true);
+                        selected.push(k);
+                    }
+                    k = k + 1;
+                }
+                proof {
+                    if selected@.len() < count {
+                        assert(k == n);
+                        assert(self.free_slots@.subrange(0, n as int) =~= self.free_slots@);
+                        assert(selected@.len() as nat == self.spec_parked_owned(target));
+                    }
+                }
+                // Pass 2 (front-to-back): only if fewer than `count` `Immutable` handles exist,
+                // fill remaining slots with unchosen (peer-owned) handles.
+                let mut m: usize = 0;
+                while m < n && selected.len() < count
+                    invariant
+                        self.inv(),
+                        n == self.free_slots@.len(),
+                        0 <= m <= n,
+                        count <= n,
+                        chosen@.len() == n,
+                        selected@.len() <= count,
+                        spec_count_true(chosen@) == selected@.len() as nat,
+                        forall|a: int| 0 <= a < selected@.len() ==> {
+                            &&& (#[trigger] selected@[a]) < n
+                            &&& chosen@[selected@[a] as int]
+                        },
+                        forall|a: int, b: int|
+                            0 <= a < selected@.len() && 0 <= b < selected@.len() && a != b
+                                ==> selected@[a] != selected@[b],
+                        forall|j: int| 0 <= j < m ==> chosen@[j],
+                        self.spec_parked_owned(target) >= count as nat ==> {
+                            &&& selected@.len() == count
+                            &&& forall|a: int| 0 <= a < selected@.len()
+                                ==> self.free_slots@[selected@[a] as int].owner == target
+                        },
+                    decreases n - m,
+                {
+                    if !chosen[m] {
+                        proof {
+                            lemma_count_true_set_true(chosen@, m as int);
+                        }
+                        chosen.set(m, true);
+                        selected.push(m);
+                    }
+                    m = m + 1;
+                }
+                proof {
+                    if selected@.len() < count {
+                        assert(m == n);
+                        lemma_count_true_all_true(chosen@);
+                        assert(false);
+                    }
+                }
+            }
+            Subregion::Mutable => {
+                // Pass 1 (back-to-front): prefer `Mutable`-owned handles in ascending ordinal order.
+                let mut rem: usize = n;
+                while rem > 0 && selected.len() < count
+                    invariant
+                        self.inv(),
+                        n == self.free_slots@.len(),
+                        0 <= rem <= n,
+                        count <= n,
+                        chosen@.len() == n,
+                        selected@.len() <= count,
+                        spec_count_true(chosen@) == selected@.len() as nat,
+                        spec_count_owned(self.free_slots@.subrange(rem as int, n as int), target)
+                            == selected@.len() as nat,
+                        forall|a: int| 0 <= a < selected@.len() ==> {
+                            &&& rem <= (#[trigger] selected@[a])
+                            &&& selected@[a] < n
+                            &&& chosen@[selected@[a] as int]
+                            &&& self.free_slots@[selected@[a] as int].owner == target
+                        },
+                        forall|a: int, b: int|
+                            0 <= a < selected@.len() && 0 <= b < selected@.len() && a != b
+                                ==> selected@[a] != selected@[b],
+                        forall|j: int| 0 <= j < rem ==> !chosen@[j],
+                    decreases rem,
+                {
+                    let idx = rem - 1;
+                    let h = self.free_slots[idx];
+                    proof {
+                        let tail = self.free_slots@.subrange(rem as int, n as int);
+                        let next = self.free_slots@.subrange(idx as int, n as int);
+                        let one = seq![h];
+                        assert(next =~= one + tail);
+                        lemma_count_owned_concat(one, tail, target);
+                        lemma_count_owned_singleton(h, target);
+                    }
+                    if subregion_eq(h.owner, target) {
+                        proof {
+                            lemma_count_true_set_true(chosen@, idx as int);
+                        }
+                        chosen.set(idx, true);
+                        selected.push(idx);
+                    }
+                    rem = idx;
+                }
+                proof {
+                    if selected@.len() < count {
+                        assert(rem == 0);
+                        assert(self.free_slots@.subrange(0, n as int) =~= self.free_slots@);
+                        assert(selected@.len() as nat == self.spec_parked_owned(target));
+                    }
+                }
+                // Pass 2 (back-to-front): only if fewer than `count` `Mutable` handles exist,
+                // fill remaining slots with unchosen (peer-owned) handles.
+                let mut rem2: usize = n;
+                while rem2 > 0 && selected.len() < count
+                    invariant
+                        self.inv(),
+                        n == self.free_slots@.len(),
+                        0 <= rem2 <= n,
+                        count <= n,
+                        chosen@.len() == n,
+                        selected@.len() <= count,
+                        spec_count_true(chosen@) == selected@.len() as nat,
+                        forall|a: int| 0 <= a < selected@.len() ==> {
+                            &&& (#[trigger] selected@[a]) < n
+                            &&& chosen@[selected@[a] as int]
+                        },
+                        forall|a: int, b: int|
+                            0 <= a < selected@.len() && 0 <= b < selected@.len() && a != b
+                                ==> selected@[a] != selected@[b],
+                        forall|j: int| rem2 <= j < n ==> chosen@[j],
+                        self.spec_parked_owned(target) >= count as nat ==> {
+                            &&& selected@.len() == count
+                            &&& forall|a: int| 0 <= a < selected@.len()
+                                ==> self.free_slots@[selected@[a] as int].owner == target
+                        },
+                    decreases rem2,
+                {
+                    let idx = rem2 - 1;
+                    if !chosen[idx] {
+                        proof {
+                            lemma_count_true_set_true(chosen@, idx as int);
+                        }
+                        chosen.set(idx, true);
+                        selected.push(idx);
+                    }
+                    rem2 = idx;
+                }
+                proof {
+                    if selected@.len() < count {
+                        assert(rem2 == 0);
+                        lemma_count_true_all_true(chosen@);
+                        assert(false);
+                    }
+                }
+            }
+        }
+        (selected, chosen)
+    }
+
     fn map_free(&mut self, target: Subregion, count: usize)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            // OwnerFirstMapFree: when at least `count` `target`-owned handles are parked in
+            // `free_slots`, every newly mapped slot is owned by `target` (zero peer borrowing).
+            (old(self).spec_pending() is None
+                && count > 0
+                && count <= old(self).spec_free_slots().len()
+                && old(self).spec_parked_owned(target) >= count as nat) ==> {
+                &&& final(self).spec_slots_of(target).len()
+                    == old(self).spec_slots_of(target).len() + count
+                &&& forall|i: int|
+                    old(self).spec_slots_of(target).len() <= i
+                        < final(self).spec_slots_of(target).len()
+                        ==> (#[trigger] final(self).spec_slots_of(target)[i]).owner == target
+            },
     {
         if self.pending.is_some() {
             return self.refuse(DualPoolRule::ActiveRetire);
@@ -899,54 +1267,273 @@ impl DualPool {
         if count > self.free_slots.len() {
             return self.refuse(DualPoolRule::Underflow);
         }
+        let (parked_indices, chosen) = self.select_free_indices(target, count);
+        let ghost old_ro = self.ro_slots@;
+        let ghost old_rw = self.rw_slots@;
+        let ghost old_free = self.free_slots@;
+        let dst_start = match target {
+            Subregion::Immutable => self.ro_slots.len(),
+            Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
+        };
+
+        // Append selected handles into `target`'s mapped slots in exact `parked_indices` order.
         match target {
             Subregion::Immutable => {
-                let dst_start = self.ro_slots.len();
                 let mut i: usize = 0;
                 while i < count
                     invariant
-                        self.inv(),
                         self.pending is None,
+                        self.capacity == old(self).capacity,
+                        self.capacity <= usize::MAX / 2 - 2,
+                        self.outputs.wf(),
+                        self.rw_slots@ == old_rw,
+                        self.free_slots@ == old_free,
+                        old_ro.len() + old_rw.len() + old_free.len() <= self.capacity,
                         0 <= i <= count,
-                        self.free_slots@.len() >= count - i,
+                        count <= old_free.len(),
+                        parked_indices@.len() == count,
+                        chosen@.len() == old_free.len(),
+                        self.ro_slots@.len() == old_ro.len() + i,
+                        self.ro_slots@.subrange(0, old_ro.len() as int) =~= old_ro,
+                        forall|k: int| 0 <= k < i ==>
+                            self.ro_slots@[old_ro.len() + k] == old_free[parked_indices@[k] as int],
+                        seq_slots_wf(self.ro_slots@),
+                        seq_unique_ids(self.ro_slots@),
+                        seqs_disjoint_ids(self.ro_slots@, old_rw),
+                        forall|a: int| 0 <= a < parked_indices@.len() ==> {
+                            &&& (#[trigger] parked_indices@[a]) < old_free.len()
+                            &&& chosen@[parked_indices@[a] as int]
+                        },
+                        forall|a: int, b: int|
+                            0 <= a < parked_indices@.len() && 0 <= b < parked_indices@.len() && a != b
+                                ==> parked_indices@[a] != parked_indices@[b],
+                        seq_slots_wf(old_free),
+                        seq_unique_ids(old_free),
+                        seqs_disjoint_ids(old_ro, old_free),
+                        seqs_disjoint_ids(old_rw, old_free),
                     decreases count - i,
                 {
-                    let h = self.free_slots.remove(0);
+                    let idx = parked_indices[i];
+                    let h = self.free_slots[idx];
+                    let ghost pre_ro = self.ro_slots@;
                     self.ro_slots.push(h);
-                    i = i + 1;
-                }
-                self.outputs.push_back(DualPoolOutput::MapFree {
-                    target,
-                    dst_start,
-                    count,
-                    from_front: true,
-                });
-            }
-            Subregion::Mutable => {
-                let dst_start = self.rw_start_index() + self.rw_slots.len();
-                let mut i: usize = 0;
-                while i < count
-                    invariant
-                        self.inv(),
-                        self.pending is None,
-                        0 <= i <= count,
-                        self.free_slots@.len() >= count - i,
-                    decreases count - i,
-                {
-                    let popped = self.free_slots.pop();
-                    if let Some(h) = popped {
-                        self.rw_slots.push(h);
+                    proof {
+                        assert(seq_unique_ids(self.ro_slots@)) by {
+                            assert forall|a: int, b: int|
+                                0 <= a < self.ro_slots@.len()
+                                    && 0 <= b < self.ro_slots@.len()
+                                    && a != b
+                                implies (#[trigger] self.ro_slots@[a]).handle_id
+                                    != (#[trigger] self.ro_slots@[b]).handle_id by {
+                                if a < pre_ro.len() && b < pre_ro.len() {
+                                    assert(self.ro_slots@[a] == pre_ro[a]);
+                                    assert(self.ro_slots@[b] == pre_ro[b]);
+                                } else {
+                                    let other = if a == pre_ro.len() { b } else { a };
+                                    assert(self.ro_slots@[pre_ro.len() as int] == old_free[idx as int]);
+                                    if other < old_ro.len() {
+                                        assert(self.ro_slots@[other] == old_ro[other]);
+                                    } else {
+                                        let k = other - old_ro.len();
+                                        let oi = parked_indices@[k] as int;
+                                        assert(self.ro_slots@[other] == old_free[oi]);
+                                        assert(oi != idx as int);
+                                    }
+                                }
+                            };
+                        };
                     }
                     i = i + 1;
                 }
-                self.outputs.push_back(DualPoolOutput::MapFree {
-                    target,
-                    dst_start,
-                    count,
-                    from_front: false,
-                });
+            }
+            Subregion::Mutable => {
+                let mut i: usize = 0;
+                while i < count
+                    invariant
+                        self.pending is None,
+                        self.capacity == old(self).capacity,
+                        self.capacity <= usize::MAX / 2 - 2,
+                        self.outputs.wf(),
+                        self.ro_slots@ == old_ro,
+                        self.free_slots@ == old_free,
+                        old_ro.len() + old_rw.len() + old_free.len() <= self.capacity,
+                        0 <= i <= count,
+                        count <= old_free.len(),
+                        parked_indices@.len() == count,
+                        chosen@.len() == old_free.len(),
+                        self.rw_slots@.len() == old_rw.len() + i,
+                        self.rw_slots@.subrange(0, old_rw.len() as int) =~= old_rw,
+                        forall|k: int| 0 <= k < i ==>
+                            self.rw_slots@[old_rw.len() + k] == old_free[parked_indices@[k] as int],
+                        seq_slots_wf(self.rw_slots@),
+                        seq_unique_ids(self.rw_slots@),
+                        seqs_disjoint_ids(old_ro, self.rw_slots@),
+                        forall|a: int| 0 <= a < parked_indices@.len() ==> {
+                            &&& (#[trigger] parked_indices@[a]) < old_free.len()
+                            &&& chosen@[parked_indices@[a] as int]
+                        },
+                        forall|a: int, b: int|
+                            0 <= a < parked_indices@.len() && 0 <= b < parked_indices@.len() && a != b
+                                ==> parked_indices@[a] != parked_indices@[b],
+                        seq_slots_wf(old_free),
+                        seq_unique_ids(old_free),
+                        seqs_disjoint_ids(old_ro, old_free),
+                        seqs_disjoint_ids(old_rw, old_free),
+                    decreases count - i,
+                {
+                    let idx = parked_indices[i];
+                    let h = self.free_slots[idx];
+                    let ghost pre_rw = self.rw_slots@;
+                    self.rw_slots.push(h);
+                    proof {
+                        assert(seq_unique_ids(self.rw_slots@)) by {
+                            assert forall|a: int, b: int|
+                                0 <= a < self.rw_slots@.len()
+                                    && 0 <= b < self.rw_slots@.len()
+                                    && a != b
+                                implies (#[trigger] self.rw_slots@[a]).handle_id
+                                    != (#[trigger] self.rw_slots@[b]).handle_id by {
+                                if a < pre_rw.len() && b < pre_rw.len() {
+                                    assert(self.rw_slots@[a] == pre_rw[a]);
+                                    assert(self.rw_slots@[b] == pre_rw[b]);
+                                } else {
+                                    let other = if a == pre_rw.len() { b } else { a };
+                                    assert(self.rw_slots@[pre_rw.len() as int] == old_free[idx as int]);
+                                    if other < old_rw.len() {
+                                        assert(self.rw_slots@[other] == old_rw[other]);
+                                    } else {
+                                        let k = other - old_rw.len();
+                                        let oi = parked_indices@[k] as int;
+                                        assert(self.rw_slots@[other] == old_free[oi]);
+                                        assert(oi != idx as int);
+                                    }
+                                }
+                            };
+                        };
+                    }
+                    i = i + 1;
+                }
             }
         }
+
+        // Compact remaining unchosen handles into `new_free`, preserving their relative order.
+        let mut new_free: Vec<SlotHandle> = Vec::new();
+        let ghost mut ghost_src: Seq<int> = Seq::empty();
+        let mut j: usize = 0;
+        while j < self.free_slots.len()
+            invariant
+                self.free_slots@ == old_free,
+                chosen@.len() == old_free.len(),
+                0 <= j <= old_free.len(),
+                new_free@.len() + spec_count_true(chosen@.subrange(0, j as int)) == j as nat,
+                ghost_src.len() == new_free@.len(),
+                forall|a: int| 0 <= a < new_free@.len() ==> {
+                    &&& 0 <= (#[trigger] ghost_src[a]) < j
+                    &&& !chosen@[ghost_src[a]]
+                    &&& new_free@[a] == old_free[ghost_src[a]]
+                },
+                forall|a: int, b: int|
+                    0 <= a < new_free@.len() && 0 <= b < new_free@.len() && a < b
+                        ==> ghost_src[a] < ghost_src[b],
+            decreases old_free.len() - j,
+        {
+            let flag = chosen[j];
+            proof {
+                let prev = chosen@.subrange(0, j as int);
+                let next = chosen@.subrange(0, (j + 1) as int);
+                assert(next =~= prev.push(flag));
+                lemma_count_true_push(prev, flag);
+            }
+            if !flag {
+                new_free.push(self.free_slots[j]);
+                proof {
+                    ghost_src = ghost_src.push(j as int);
+                }
+            }
+            j = j + 1;
+        }
+        proof {
+            assert(chosen@.subrange(0, old_free.len() as int) =~= chosen@);
+            assert(new_free@.len() == old_free.len() - count);
+        }
+        self.free_slots = new_free;
+        proof {
+            assert(seq_slots_wf(self.free_slots@)) by {
+                assert forall|a: int| 0 <= a < self.free_slots@.len() implies (#[trigger] self.free_slots@[a]).wf() by {
+                    let src = ghost_src[a];
+                    assert(self.free_slots@[a] == old_free[src]);
+                };
+            };
+            assert(seq_unique_ids(self.free_slots@)) by {
+                assert forall|a: int, b: int|
+                    0 <= a < self.free_slots@.len() && 0 <= b < self.free_slots@.len() && a != b
+                    implies (#[trigger] self.free_slots@[a]).handle_id
+                        != (#[trigger] self.free_slots@[b]).handle_id by {
+                    let sa = ghost_src[a];
+                    let sb = ghost_src[b];
+                    if a < b {
+                        assert(sa < sb);
+                    } else {
+                        assert(sb < sa);
+                    }
+                    assert(self.free_slots@[a] == old_free[sa]);
+                    assert(self.free_slots@[b] == old_free[sb]);
+                };
+            };
+            assert(seqs_disjoint_ids(self.ro_slots@, self.free_slots@)) by {
+                assert forall|a: int, b: int|
+                    0 <= a < self.ro_slots@.len() && 0 <= b < self.free_slots@.len()
+                    implies (#[trigger] self.ro_slots@[a]).handle_id
+                        != (#[trigger] self.free_slots@[b]).handle_id by {
+                    let sb = ghost_src[b];
+                    assert(self.free_slots@[b] == old_free[sb]);
+                    assert(!chosen@[sb]);
+                    if a < old_ro.len() {
+                        assert(self.ro_slots@[a] == old_ro[a]);
+                    } else {
+                        let k = a - old_ro.len();
+                        let sa = parked_indices@[k] as int;
+                        assert(self.ro_slots@[a] == old_free[sa]);
+                        assert(chosen@[sa]);
+                        assert(sa != sb);
+                    }
+                };
+            };
+            assert(seqs_disjoint_ids(self.rw_slots@, self.free_slots@)) by {
+                assert forall|a: int, b: int|
+                    0 <= a < self.rw_slots@.len() && 0 <= b < self.free_slots@.len()
+                    implies (#[trigger] self.rw_slots@[a]).handle_id
+                        != (#[trigger] self.free_slots@[b]).handle_id by {
+                    let sb = ghost_src[b];
+                    assert(self.free_slots@[b] == old_free[sb]);
+                    assert(!chosen@[sb]);
+                    if a < old_rw.len() {
+                        assert(self.rw_slots@[a] == old_rw[a]);
+                    } else {
+                        let k = a - old_rw.len();
+                        let sa = parked_indices@[k] as int;
+                        assert(self.rw_slots@[a] == old_free[sa]);
+                        assert(chosen@[sa]);
+                        assert(sa != sb);
+                    }
+                };
+            };
+            if old(self).spec_parked_owned(target) >= count as nat {
+                assert forall|i: int|
+                    old(self).spec_slots_of(target).len() <= i
+                        < self.spec_slots_of(target).len()
+                    implies (#[trigger] self.spec_slots_of(target)[i]).owner == target by {
+                    let k = i - old(self).spec_slots_of(target).len();
+                    assert(self.spec_slots_of(target)[i] == old_free[parked_indices@[k] as int]);
+                };
+            }
+        }
+        self.outputs.push_back(DualPoolOutput::MapFree {
+            target,
+            dst_start,
+            count,
+            parked_indices,
+        });
     }
 
     fn begin_retire(&mut self, kind: RetireKind, count: usize)
@@ -1828,6 +2415,18 @@ impl Machine for DualPool {
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
         &&& post.spec_guard_isolated()
         &&& match input {
+            DualPoolInput::MapFree { target, count } => {
+                (pre.spec_pending() is None
+                    && count > 0
+                    && count <= pre.spec_free_slots().len()
+                    && pre.spec_parked_owned(target) >= count as nat) ==> {
+                    &&& post.spec_slots_of(target).len()
+                        == pre.spec_slots_of(target).len() + count
+                    &&& forall|i: int|
+                        pre.spec_slots_of(target).len() <= i < post.spec_slots_of(target).len()
+                            ==> (#[trigger] post.spec_slots_of(target)[i]).owner == target
+                }
+            }
             DualPoolInput::CompleteRetire => match pre.spec_pending() {
                 Some(p) if !p.lease_drained
                     || (spec_needs_publish_drain(p.kind) && !p.publish_drained) => {
@@ -2484,7 +3083,7 @@ mod tests {
                 target: Subregion::Mutable,
                 dst_start: 6,
                 count: 1,
-                from_front: false,
+                parked_indices: vec![0],
             }]
         );
         assert_eq!(
@@ -2822,6 +3421,180 @@ mod tests {
             vec![105]
         );
         assert_eq!(pool.rw_held(), 5);
+    }
+
+    #[test]
+    fn owner_first_map_free_preserves_ordinals_and_only_borrows_after_own_parked() {
+        // Reproduce Bug X-3's exact `free_slots` ordering after parking `[RW, RO, RW]`:
+        // `free_slots` ends up with RW handles at the front and RO handles at the back.
+        // `MapFree(Mutable, ...)` must consume Mutable-owned handles first (back-to-front)
+        // before ever re-borrowing an Immutable-owned handle; symmetrically `MapFree(Immutable, ...)`
+        // consumes Immutable-owned handles first (front-to-back) before borrowing Mutable-owned.
+        let mut pool = DualPool::new(12);
+        for h in [
+            rw_handle(100),
+            rw_handle(101),
+            ro_handle(10),
+            rw_handle(102),
+            ro_handle(11),
+            ro_handle(12),
+        ] {
+            pool.take(DualPoolInput::AllocateParked {
+                handle: h,
+                front: false,
+            });
+            let _ = drain(&mut pool);
+        }
+        // free_slots = [RW(100), RW(101), RO(10), RW(102), RO(11), RO(12)]
+
+        // Mutable asks for 2: must select indices [3, 1] -> [RW(102), RW(101)] in back-to-front
+        // order, leaving zero Immutable handles borrowed by Mutable!
+        pool.take(DualPoolInput::MapFree {
+            target: Subregion::Mutable,
+            count: 2,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::MapFree {
+                target: Subregion::Mutable,
+                dst_start: pool.rw_start_index(),
+                count: 2,
+                parked_indices: vec![3, 1],
+            }]
+        );
+        assert_eq!(
+            pool.rw_slots()
+                .iter()
+                .map(|h| h.handle_id)
+                .collect::<Vec<_>>(),
+            vec![102, 101]
+        );
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 0);
+        // Remaining free_slots = [RW(100), RO(10), RO(11), RO(12)]
+        assert_eq!(
+            pool.free_slots()
+                .iter()
+                .map(|h| h.handle_id)
+                .collect::<Vec<_>>(),
+            vec![100, 10, 11, 12]
+        );
+
+        // Immutable asks for 2: must select indices [1, 2] -> [RO(10), RO(11)] front-to-back,
+        // leaving RW(100) untouched and zero Mutable handles borrowed by Immutable!
+        pool.take(DualPoolInput::MapFree {
+            target: Subregion::Immutable,
+            count: 2,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::MapFree {
+                target: Subregion::Immutable,
+                dst_start: 0,
+                count: 2,
+                parked_indices: vec![1, 2],
+            }]
+        );
+        assert_eq!(
+            pool.ro_slots()
+                .iter()
+                .map(|h| h.handle_id)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(pool.borrowed_by_peer(Subregion::Mutable), 0);
+        // Remaining free_slots = [RW(100), RO(12)]
+
+        // Mutable now asks for 2 when only 1 RW handle remains: must take RW(100) FIRST, then
+        // borrow RO(12) only for the 1-segment deficit.
+        pool.take(DualPoolInput::MapFree {
+            target: Subregion::Mutable,
+            count: 2,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::MapFree {
+                target: Subregion::Mutable,
+                dst_start: pool.rw_start_index() + 2,
+                count: 2,
+                parked_indices: vec![0, 1],
+            }]
+        );
+        assert_eq!(
+            pool.rw_slots()
+                .iter()
+                .map(|h| h.handle_id)
+                .collect::<Vec<_>>(),
+            vec![102, 101, 100, 12]
+        );
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 1);
+        assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 3);
+    }
+
+    #[test]
+    fn peer_borrowed_floor_tracks_lowest_buried_borrowed_slot() {
+        let mut pool = DualPool::new(12);
+        for id in 0..4u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: ro_handle(id),
+            });
+            let _ = drain(&mut pool);
+        }
+        for id in 100..102u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: rw_handle(id),
+            });
+            let _ = drain(&mut pool);
+        }
+        assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 2);
+
+        // Migrate 2 RO handles into rw_slots -> rw_slots = [RW(100), RW(101), RO(3), RO(2)].
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 2,
+        });
+        let _ = drain(&mut pool);
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::ObservePublishDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        let _ = drain(&mut pool);
+        assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 2);
+
+        // Stack 3 new RW handles above the borrowed RO handles -> [RW, RW, RO, RO, RW, RW, RW].
+        for id in 102..105u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: rw_handle(id),
+            });
+            let _ = drain(&mut pool);
+        }
+        assert_eq!(pool.rw_held(), 7);
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 2);
+        assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 2);
+        // Parking `rw_held - peer_borrowed_floor = 5` clears all buried RO handles in one pass,
+        // and restoring 3 RW handles via owner-first `MapFree` leaves `peer_borrowed == 0`!
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Park(Subregion::Mutable),
+            count: 5,
+        });
+        let _ = drain(&mut pool);
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        let _ = drain(&mut pool);
+        assert_eq!(pool.rw_held(), 2);
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(pool.parked_owned(Subregion::Mutable), 3);
+        assert_eq!(pool.parked_owned(Subregion::Immutable), 2);
+
+        pool.take(DualPoolInput::MapFree {
+            target: Subregion::Mutable,
+            count: 3,
+        });
+        let _ = drain(&mut pool);
+        assert_eq!(pool.rw_held(), 5);
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(pool.parked_owned(Subregion::Immutable), 2);
     }
 
     #[test]

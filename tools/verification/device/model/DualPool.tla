@@ -23,7 +23,7 @@
 (* Each defect class is switched on by name in `Hazards`.                  *)
 (***************************************************************************)
 
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Cap,            \* physical segment capacity N >= 1
@@ -39,6 +39,40 @@ RetireSource(k) ==
     IF k \in {"migrate_ro_to_rw", "park_ro"} THEN "ro" ELSE "rw"
 
 RevSuffix(seq, count) == [i \in 1..count |-> seq[Len(seq) - i + 1]]
+
+RepeatSide(side, n) == [i \in 1..n |-> side]
+
+MatchIdx(seq, side) == {i \in 1..Len(seq) : seq[i] = side}
+
+CountSide(seq, side) == Cardinality(MatchIdx(seq, side))
+
+PrefixMatches(seq, side, i) == Cardinality({j \in 1..i : seq[j] = side})
+
+SuffixMatches(seq, side, i) == Cardinality({j \in i..Len(seq) : seq[j] = side})
+
+DroppedFrontSet(seq, side, k) ==
+    {i \in 1..Len(seq) : seq[i] = side /\ PrefixMatches(seq, side, i) <= k}
+
+DroppedBackSet(seq, side, k) ==
+    {i \in 1..Len(seq) : seq[i] = side /\ SuffixMatches(seq, side, i) <= k}
+
+NthIn(S, p) == CHOOSE x \in S : Cardinality({y \in S : y <= x}) = p
+
+SubseqBySet(seq, S) == [p \in 1..Cardinality(S) |-> seq[NthIn(S, p)]]
+
+MapFreePicked(seq, target, count) ==
+    LET own == CountSide(seq, target)
+    IN IF count <= own
+       THEN RepeatSide(target, count)
+       ELSE RepeatSide(target, own) \o RepeatSide(OtherSide(target), count - own)
+
+MapFreeRest(seq, target, count) ==
+    LET own == CountSide(seq, target)
+    IN IF count <= own
+       THEN IF target = "ro"
+            THEN SubseqBySet(seq, (1..Len(seq)) \ DroppedFrontSet(seq, target, count))
+            ELSE SubseqBySet(seq, (1..Len(seq)) \ DroppedBackSet(seq, target, count))
+       ELSE RepeatSide(OtherSide(target), Len(seq) - count)
 
 H(name) == name \in Hazards
 
@@ -139,18 +173,20 @@ Init ==
 (* Part 1: DualPool Actions (`core/src/dual_pool.rs`)                        *)
 (* ========================================================================= *)
 
-(* Map `count` parked handles from `freeSlots` into `target`. *)
+(* Map `count` parked handles from `freeSlots` into `target`, preferring `target`-owned
+   handles first (front-to-back for `"ro"`, back-to-front for `"rw"`) before borrowing
+   peer-owned handles (`OwnerFirstMapFree`). *)
 MapFree(target, count) ==
     /\ ~pending.active
     /\ target \in Sides
     /\ count \in 1..Len(freeSlots)
     /\ IF target = "ro"
-       THEN /\ roSlots' = roSlots \o SubSeq(freeSlots, 1, count)
+       THEN /\ roSlots' = roSlots \o MapFreePicked(freeSlots, "ro", count)
             /\ rwSlots' = rwSlots
-            /\ freeSlots' = SubSeq(freeSlots, count + 1, Len(freeSlots))
+            /\ freeSlots' = MapFreeRest(freeSlots, "ro", count)
        ELSE /\ roSlots' = roSlots
-            /\ rwSlots' = rwSlots \o RevSuffix(freeSlots, count)
-            /\ freeSlots' = SubSeq(freeSlots, 1, Len(freeSlots) - count)
+            /\ rwSlots' = rwSlots \o MapFreePicked(freeSlots, "rw", count)
+            /\ freeSlots' = MapFreeRest(freeSlots, "rw", count)
     /\ UNCHANGED <<pending, slidBeforeObserved, droppedForeign,
                    detachedWhileBorrowed, detachedBelowBound>>
     /\ UNCHANGED policyVars

@@ -952,16 +952,26 @@ impl Arena {
         let segments = self.device.as_ref()?.segments.as_ref()?;
         let dual = segments.dual.as_ref()?;
         let seg_units = segments.segments.first().map_or(0, |s| s.units);
-        let (mapped, peer_mapped) = match sub {
-            Subregion::Immutable => (dual.pool.ro_held() as u32, dual.pool.rw_held() as u32),
-            Subregion::Mutable => (dual.pool.rw_held() as u32, dual.pool.ro_held() as u32),
+        let (mapped, peer_mapped, peer_sub) = match sub {
+            Subregion::Immutable => (
+                dual.pool.ro_held() as u32,
+                dual.pool.rw_held() as u32,
+                Subregion::Mutable,
+            ),
+            Subregion::Mutable => (
+                dual.pool.rw_held() as u32,
+                dual.pool.ro_held() as u32,
+                Subregion::Immutable,
+            ),
         };
         Some(super::info::DualReclaimInfo {
             peer_region,
             mapped,
             peer_mapped,
             peer_borrowed: dual.pool.borrowed_by_peer(sub) as u32,
+            peer_borrowed_floor: dual.pool.peer_borrowed_floor(sub) as u32,
             parked_owned: dual.pool.parked_owned(sub) as u32,
+            peer_parked_owned: dual.pool.parked_owned(peer_sub) as u32,
             borrowed_tail: dual.pool.borrowed_tail_count(sub) as u32,
             owned: dual.pool.owned_count(sub) as u32,
             seg_units,
@@ -969,7 +979,8 @@ impl Arena {
     }
 
     /// Maps up to `count` parked physical segments from [`DualPool`]'s free pool into `subregion`
-    /// in one batched VMM call (`DualMapping::map_parked_range`). Returns segments mapped.
+    /// in one batched VMM call (`DualMapping::map_parked_indices`), preferring `subregion`-owned
+    /// handles first (`OwnerFirstMapFree`). Returns segments mapped.
     pub(crate) fn map_free(&mut self, subregion: ArenaSubregion, count: u32) -> Result<u32> {
         let Some(target) = DualShell::subregion_of(subregion) else {
             return Ok(0);
@@ -998,10 +1009,12 @@ impl Arena {
                 Some(DualPoolOutput::MapFree {
                     dst_start,
                     count: n,
-                    from_front,
+                    parked_indices,
                     ..
                 }) => {
-                    device.storage.map_parked_range(dst_start, n, from_front)?;
+                    device
+                        .storage
+                        .map_parked_indices(dst_start, &parked_indices)?;
                     dual.sync_views(all_ro, own_epoch);
                     n as u32
                 }

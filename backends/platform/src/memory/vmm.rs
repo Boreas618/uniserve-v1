@@ -3048,10 +3048,39 @@ impl DualMapping {
                 self.parked.len()
             )));
         }
-        for k in 0..count {
+        let indices: Vec<usize> = if front {
+            (0..count).collect()
+        } else {
+            (0..count).map(|k| self.parked.len() - 1 - k).collect()
+        };
+        self.map_parked_indices(start, &indices)
+    }
+
+    /// Extracts the parked physical handles at `parked_indices` (distinct pre-operation indices
+    /// into `self.parked`, in exact mapping order) and maps them into contiguous unmapped segments
+    /// `[start, start + parked_indices.len())` in one context entry with one coalesced
+    /// `cuMemSetAccess` per alias, preserving the relative order of all remaining parked handles.
+    pub fn map_parked_indices(&mut self, start: usize, parked_indices: &[usize]) -> Result<()> {
+        let count = parked_indices.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut seen = vec![false; self.parked.len()];
+        for (k, &parked_idx) in parked_indices.iter().enumerate() {
             let dst_idx = start + k;
             let target_bytes = self.require_unmapped_mappable(dst_idx)?;
-            let parked_idx = if front { k } else { self.parked.len() - 1 - k };
+            if parked_idx >= self.parked.len() {
+                return Err(Error::invalid(format!(
+                    "parked segment index {parked_idx} out of bounds for {} parked segments",
+                    self.parked.len()
+                )));
+            }
+            if seen[parked_idx] {
+                return Err(Error::invalid(format!(
+                    "duplicate parked segment index {parked_idx} in map_parked_indices"
+                )));
+            }
+            seen[parked_idx] = true;
             let got = self.parked[parked_idx].bytes;
             if got != target_bytes {
                 return Err(Error::invalid(format!(
@@ -3061,21 +3090,25 @@ impl DualMapping {
             }
         }
 
-        let mut items = Vec::with_capacity(count);
-        for _ in 0..count {
-            let Some(parked) = (if front {
-                self.parked.pop_front()
-            } else {
-                self.parked.pop_back()
-            }) else {
-                break;
-            };
-            items.push(parked);
-        }
-
+        // Acquire driver context before mutating `self.parked` so a context or driver error leaves
+        // every parked handle intact (`DriverHostStateSync`, `NoHandleLeak`).
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
+
+        // Move selected handles out in O(parked.len()) while keeping all unchosen handles in their
+        // exact relative order.
+        let mut slots: Vec<Option<ParkedSegment>> = self.parked.drain(..).map(Some).collect();
+        let mut items = Vec::with_capacity(count);
+        for &parked_idx in parked_indices {
+            if let Some(parked) = slots[parked_idx].take() {
+                items.push(parked);
+            }
+        }
+        for parked in slots.into_iter().flatten() {
+            self.parked.push_back(parked);
+        }
+
         self.map_range_backing_in_context(driver, start, items)
     }
 

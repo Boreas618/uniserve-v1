@@ -63,8 +63,14 @@ pub(crate) struct DualReclaimInfo {
     pub peer_mapped: u32,
     /// Handles owned by this subregion currently borrowed and mapped inside `peer_region`.
     pub peer_borrowed: u32,
+    /// Lowest mapped slot index inside `peer_region` holding a handle owned by this subregion, or
+    /// `peer_mapped` when `peer_borrowed == 0`. Parking `peer_region` down to this floor clears
+    /// `peer_borrowed` in one pass even when peer-owned handles sit above borrowed handles.
+    pub peer_borrowed_floor: u32,
     /// Handles owned by this subregion currently parked in `DualPool::free_slots`.
     pub parked_owned: u32,
+    /// Handles owned by `peer_region` currently parked in `DualPool::free_slots`.
+    pub peer_parked_owned: u32,
     /// Handles owned by `peer_region` currently borrowed at the tail of this subregion.
     pub borrowed_tail: u32,
     /// Total handles owned by this subregion across mapped and parked slots.

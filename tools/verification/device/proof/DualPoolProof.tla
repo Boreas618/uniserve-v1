@@ -11,7 +11,7 @@
 (*              /\ NoConcurrentExpandOrBound                               *)
 (*              /\ NoRwToRoStealWhileRoReclaimable /\ NoPinnedDonorSpin)   *)
 (***************************************************************************)
-EXTENDS DualPool, SequenceTheorems, TLAPS
+EXTENDS DualPool, SequenceTheorems, FiniteSetTheorems, NaturalsInduction, TLAPS
 
 Design == Hazards = {}
 Sizes  == Cap \in Nat /\ Cap >= 1 /\ MaxSessions \in Nat /\ MaxSessions >= 2
@@ -78,6 +78,336 @@ LEMMA SingletonProps ==
            /\ Len(<<x>>) = 1
     OBVIOUS
 
+LEMMA RepeatSideProps ==
+    ASSUME NEW side \in Sides, NEW n \in Nat
+    PROVE  /\ RepeatSide(side, n) \in Seq(Sides)
+           /\ Len(RepeatSide(side, n)) = n
+    <1>1. RepeatSide(side, n) \in [1..n -> Sides]
+        BY DEF RepeatSide
+    <1> QED
+        BY <1>1, SeqDef, LenProperties
+
+LEMMA NatSubsetRankProps ==
+    \A n \in Nat : \A S \in SUBSET (1..n) :
+        /\ IsFiniteSet(S)
+        /\ Cardinality(S) \in Nat
+        /\ Cardinality(S) <= n
+        /\ \A p \in 1..Cardinality(S) :
+               \E x \in S : Cardinality({y \in S : y <= x}) = p
+        /\ \A k \in 0..Cardinality(S) :
+               Cardinality({x \in S : Cardinality({y \in S : y <= x}) <= k}) = k
+        /\ \A k \in 0..Cardinality(S) :
+               Cardinality({x \in S : Cardinality({y \in S : y >= x}) <= k}) = k
+    <1> DEFINE P(n) ==
+        \A S \in SUBSET (1..n) :
+            /\ IsFiniteSet(S)
+            /\ Cardinality(S) \in Nat
+            /\ Cardinality(S) <= n
+            /\ \A p \in 1..Cardinality(S) :
+                   \E x \in S : Cardinality({y \in S : y <= x}) = p
+            /\ \A k \in 0..Cardinality(S) :
+                   Cardinality({x \in S : Cardinality({y \in S : y <= x}) <= k}) = k
+            /\ \A k \in 0..Cardinality(S) :
+                   Cardinality({x \in S : Cardinality({y \in S : y >= x}) <= k}) = k
+    <1>1. P(0)
+        <2> SUFFICES ASSUME NEW S \in SUBSET (1..0)
+                     PROVE  /\ IsFiniteSet(S)
+                            /\ Cardinality(S) \in Nat
+                            /\ Cardinality(S) <= 0
+                            /\ \A p \in 1..Cardinality(S) :
+                                   \E x \in S : Cardinality({y \in S : y <= x}) = p
+                            /\ \A k \in 0..Cardinality(S) :
+                                   Cardinality({x \in S : Cardinality({y \in S : y <= x}) <= k}) = k
+                            /\ \A k \in 0..Cardinality(S) :
+                                   Cardinality({x \in S : Cardinality({y \in S : y >= x}) <= k}) = k
+            OBVIOUS
+        <2>1. S = {}
+            OBVIOUS
+        <2>2. IsFiniteSet(S) /\ Cardinality(S) = 0
+            BY <2>1, FS_EmptySet
+        <2>3. \A k \in 0..0 :
+                  /\ {x \in S : Cardinality({y \in S : y <= x}) <= k} = {}
+                  /\ {x \in S : Cardinality({y \in S : y >= x}) <= k} = {}
+            BY <2>1
+        <2> QED
+            BY <2>2, <2>3, FS_EmptySet
+    <1>2. ASSUME NEW n \in Nat, P(n)
+          PROVE  P(n + 1)
+        <2> SUFFICES ASSUME NEW S \in SUBSET (1..(n + 1))
+                     PROVE  /\ IsFiniteSet(S)
+                            /\ Cardinality(S) \in Nat
+                            /\ Cardinality(S) <= n + 1
+                            /\ \A p \in 1..Cardinality(S) :
+                                   \E x \in S : Cardinality({y \in S : y <= x}) = p
+                            /\ \A k \in 0..Cardinality(S) :
+                                   Cardinality({x \in S : Cardinality({y \in S : y <= x}) <= k}) = k
+                            /\ \A k \in 0..Cardinality(S) :
+                                   Cardinality({x \in S : Cardinality({y \in S : y >= x}) <= k}) = k
+            OBVIOUS
+        <2>1. CASE (n + 1) \notin S
+            <3>1. S \in SUBSET (1..n)
+                BY <2>1
+            <3> QED
+                BY <1>2, <3>1
+        <2>2. CASE (n + 1) \in S
+            <3> DEFINE T == S \ {n + 1}
+            <3>1. T \in SUBSET (1..n) /\ (n + 1) \notin T /\ S = T \cup {n + 1}
+                BY <2>2
+            <3>2. /\ IsFiniteSet(T)
+                  /\ Cardinality(T) \in Nat
+                  /\ Cardinality(T) <= n
+                  /\ \A p \in 1..Cardinality(T) :
+                         \E x \in T : Cardinality({y \in T : y <= x}) = p
+                  /\ \A k \in 0..Cardinality(T) :
+                         Cardinality({x \in T : Cardinality({y \in T : y <= x}) <= k}) = k
+                  /\ \A k \in 0..Cardinality(T) :
+                         Cardinality({x \in T : Cardinality({y \in T : y >= x}) <= k}) = k
+                BY <1>2, <3>1
+            <3>3. IsFiniteSet(S) /\ Cardinality(S) = Cardinality(T) + 1
+                  /\ Cardinality(S) \in Nat /\ Cardinality(S) <= n + 1
+                BY <3>1, <3>2, FS_AddElement
+            <3>4. \A x \in T : {y \in S : y <= x} = {y \in T : y <= x}
+                BY <3>1
+            <3>5. {y \in S : y <= n + 1} = S
+                OBVIOUS
+            <3>6. \A p \in 1..Cardinality(S) :
+                      \E x \in S : Cardinality({y \in S : y <= x}) = p
+                <4> TAKE p \in 1..Cardinality(S)
+                <4>1. CASE p <= Cardinality(T)
+                    <5>1. p \in 1..Cardinality(T)
+                        BY <3>2, <4>1
+                    <5>2. PICK x \in T : Cardinality({y \in T : y <= x}) = p
+                        BY <3>2, <5>1
+                    <5> QED
+                        BY <3>1, <3>4, <5>2
+                <4>2. CASE p = Cardinality(T) + 1
+                    BY <2>2, <3>3, <3>5, <4>2
+                <4> QED
+                    BY <3>2, <3>3, <4>1, <4>2
+            <3>7. \A k \in 0..Cardinality(S) :
+                      Cardinality({x \in S : Cardinality({y \in S : y <= x}) <= k}) = k
+                <4> TAKE k \in 0..Cardinality(S)
+                <4>1. CASE k <= Cardinality(T)
+                    <5>1. k \in 0..Cardinality(T)
+                        BY <3>2, <4>1
+                    <5>2. {x \in S : Cardinality({y \in S : y <= x}) <= k} =
+                          {x \in T : Cardinality({y \in T : y <= x}) <= k}
+                        <6>1. \A x \in S : (Cardinality({y \in S : y <= x}) <= k) <=>
+                                           (x \in T /\ Cardinality({y \in T : y <= x}) <= k)
+                            <7> TAKE x \in S
+                            <7>1. CASE x = n + 1
+                                BY <3>1, <3>2, <3>3, <3>5, <4>1, <7>1
+                            <7>2. CASE x \in T
+                                BY <3>4, <7>2
+                            <7> QED
+                                BY <3>1, <7>1, <7>2
+                        <6> QED
+                            BY <3>1, <6>1
+                    <5> QED
+                        BY <3>2, <5>1, <5>2
+                <4>2. CASE k = Cardinality(T) + 1
+                    <5>1. \A x \in S : Cardinality({y \in S : y <= x}) <= Cardinality(S)
+                        <6> TAKE x \in S
+                        <6>1. {y \in S : y <= x} \in SUBSET S
+                            OBVIOUS
+                        <6> QED
+                            BY <3>3, <6>1, FS_Subset
+                    <5>2. {x \in S : Cardinality({y \in S : y <= x}) <= k} = S
+                        BY <3>3, <4>2, <5>1
+                    <5> QED
+                        BY <3>3, <4>2, <5>2
+                <4> QED
+                    BY <3>2, <3>3, <4>1, <4>2
+            <3>8. {y \in S : y >= n + 1} = {n + 1}
+                  /\ Cardinality({y \in S : y >= n + 1}) = 1
+                BY <2>2, FS_Singleton
+            <3>9. \A x \in T :
+                      Cardinality({y \in S : y >= x}) = Cardinality({y \in T : y >= x}) + 1
+                <4> TAKE x \in T
+                <4>1. {y \in T : y >= x} \in SUBSET T
+                    OBVIOUS
+                <4>2. IsFiniteSet({y \in T : y >= x})
+                    BY <3>2, <4>1, FS_Subset
+                <4>3. (n + 1) \notin {y \in T : y >= x}
+                    BY <3>1
+                <4>4. {y \in S : y >= x} = {y \in T : y >= x} \cup {n + 1}
+                    BY <3>1
+                <4> QED
+                    BY <4>2, <4>3, <4>4, FS_AddElement
+            <3>10. \A k \in 0..Cardinality(S) :
+                       Cardinality({x \in S : Cardinality({y \in S : y >= x}) <= k}) = k
+                <4> TAKE k \in 0..Cardinality(S)
+                <4>1. CASE k = 0
+                    <5>1. \A x \in S : Cardinality({y \in S : y >= x}) # 0
+                        <6> TAKE x \in S
+                        <6>1. {y \in S : y >= x} \in SUBSET S /\ x \in {y \in S : y >= x}
+                            OBVIOUS
+                        <6>2. IsFiniteSet({y \in S : y >= x}) /\ {y \in S : y >= x} # {}
+                            BY <3>3, <6>1, FS_Subset
+                        <6> QED
+                            BY <6>2, FS_EmptySet
+                    <5>2. \A x \in S : Cardinality({y \in S : y >= x}) \in Nat
+                        <6> TAKE x \in S
+                        <6>1. IsFiniteSet({y \in S : y >= x})
+                            BY <3>3, FS_Subset
+                        <6> QED
+                            BY <6>1, FS_CardinalityType
+                    <5>3. {x \in S : Cardinality({y \in S : y >= x}) <= 0} = {}
+                        BY <5>1, <5>2
+                    <5> QED
+                        BY <4>1, <5>3, FS_EmptySet
+                <4>2. CASE k >= 1
+                    <5> DEFINE A == {x \in T : Cardinality({y \in T : y >= x}) <= k - 1}
+                    <5>1. k - 1 \in 0..Cardinality(T)
+                        BY <3>2, <3>3, <4>2
+                    <5>2. Cardinality(A) = k - 1
+                        BY <3>2, <5>1
+                    <5>3. A \in SUBSET T /\ IsFiniteSet(A) /\ (n + 1) \notin A
+                        BY <3>1, <3>2, FS_Subset
+                    <5>4. \A x \in T : Cardinality({y \in T : y >= x}) \in Nat
+                        <6> TAKE x \in T
+                        <6>1. IsFiniteSet({y \in T : y >= x})
+                            BY <3>2, FS_Subset
+                        <6> QED
+                            BY <6>1, FS_CardinalityType
+                    <5>5. {x \in S : Cardinality({y \in S : y >= x}) <= k} = A \cup {n + 1}
+                        <6>1. \A x \in S : (Cardinality({y \in S : y >= x}) <= k) <=>
+                                           (x \in A \/ x = n + 1)
+                            <7> TAKE x \in S
+                            <7>1. CASE x = n + 1
+                                BY <3>8, <4>2, <7>1
+                            <7>2. CASE x \in T
+                                <8>1. x # n + 1
+                                    BY <3>1, <7>2
+                                <8>2. Cardinality({y \in T : y >= x}) \in Nat /\ k \in Nat
+                                    BY <3>3, <5>4, <7>2
+                                <8>3. Cardinality({y \in S : y >= x}) = Cardinality({y \in T : y >= x}) + 1
+                                    BY <3>9, <7>2
+                                <8>4. (x \in A) <=> (Cardinality({y \in T : y >= x}) <= k - 1)
+                                    BY <7>2 DEF A
+                                <8> QED
+                                    BY <4>2, <8>1, <8>2, <8>3, <8>4
+                            <7> QED
+                                BY <3>1, <7>1, <7>2
+                        <6> QED
+                            BY <2>2, <3>1, <6>1
+                    <5> QED
+                        BY <3>2, <4>2, <5>2, <5>3, <5>5, FS_AddElement
+                <4> QED
+                    BY <4>1, <4>2
+            <3> QED
+                BY <3>3, <3>6, <3>7, <3>10
+        <2> QED
+            BY <2>1, <2>2
+    <1> QED
+        BY <1>1, <1>2, NatInduction
+
+LEMMA SubseqBySetProps ==
+    ASSUME NEW seq \in Seq(Sides), NEW S \in SUBSET (1..Len(seq))
+    PROVE  /\ SubseqBySet(seq, S) \in Seq(Sides)
+           /\ Len(SubseqBySet(seq, S)) = Cardinality(S)
+    <1>1. Len(seq) \in Nat
+        BY LenProperties
+    <1>2. /\ IsFiniteSet(S)
+          /\ Cardinality(S) \in Nat
+          /\ \A p \in 1..Cardinality(S) :
+                 \E x \in S : Cardinality({y \in S : y <= x}) = p
+        BY <1>1, NatSubsetRankProps
+    <1>3. \A p \in 1..Cardinality(S) : NthIn(S, p) \in S
+        <2> TAKE p \in 1..Cardinality(S)
+        <2>1. \E x \in S : Cardinality({y \in S : y <= x}) = p
+            BY <1>2
+        <2> QED
+            BY <2>1 DEF NthIn
+    <1>4. \A p \in 1..Cardinality(S) : seq[NthIn(S, p)] \in Sides
+        <2> TAKE p \in 1..Cardinality(S)
+        <2>1. NthIn(S, p) \in 1..Len(seq)
+            BY <1>3
+        <2> QED
+            BY <2>1, ElementOfSeq
+    <1>5. SubseqBySet(seq, S) \in [1..Cardinality(S) -> Sides]
+        BY <1>4 DEF SubseqBySet
+    <1> QED
+        BY <1>2, <1>5, SeqDef, LenProperties
+
+LEMMA MapFreeProps ==
+    ASSUME NEW seq \in Seq(Sides), NEW t \in Sides, NEW c \in Nat, 1 <= c, c <= Len(seq)
+    PROVE  /\ MapFreePicked(seq, t, c) \in Seq(Sides)
+           /\ Len(MapFreePicked(seq, t, c)) = c
+           /\ MapFreeRest(seq, t, c) \in Seq(Sides)
+           /\ Len(MapFreeRest(seq, t, c)) = Len(seq) - c
+    <1> DEFINE n == Len(seq)
+               M == MatchIdx(seq, t)
+    <1>1. n \in Nat /\ OtherSide(t) \in Sides /\ M \in SUBSET (1..n)
+        BY LenProperties DEF Sides, OtherSide, MatchIdx
+    <1>2. /\ IsFiniteSet(1..n)
+          /\ Cardinality(1..n) = n
+        BY <1>1, FS_Interval
+    <1>3. /\ IsFiniteSet(M)
+          /\ CountSide(seq, t) \in Nat
+          /\ CountSide(seq, t) <= n
+          /\ \A k \in 0..CountSide(seq, t) :
+                 Cardinality({x \in M : Cardinality({y \in M : y <= x}) <= k}) = k
+          /\ \A k \in 0..CountSide(seq, t) :
+                 Cardinality({x \in M : Cardinality({y \in M : y >= x}) <= k}) = k
+        BY <1>1, NatSubsetRankProps DEF CountSide
+    <1>4. CASE c <= CountSide(seq, t)
+        <2>1. RepeatSide(t, c) \in Seq(Sides) /\ Len(RepeatSide(t, c)) = c
+            BY RepeatSideProps
+        <2>2. c \in 0..CountSide(seq, t)
+            BY <1>3, <1>4
+        <2>3. CASE t = "ro"
+            <3> DEFINE D == DroppedFrontSet(seq, t, c)
+                       R == (1..n) \ D
+            <3>1. \A i \in M : {j \in 1..i : seq[j] = t} = {y \in M : y <= i}
+                BY DEF MatchIdx
+            <3>2. D = {x \in M : Cardinality({y \in M : y <= x}) <= c}
+                BY <3>1 DEF DroppedFrontSet, PrefixMatches, MatchIdx
+            <3>3. D \in SUBSET (1..n) /\ (1..n) \cap D = D /\ Cardinality(D) = c
+                BY <1>3, <2>2, <3>2 DEF DroppedFrontSet
+            <3>4. R \in SUBSET (1..n) /\ Cardinality(R) = n - c
+                BY <1>2, <3>3, FS_Difference
+            <3>5. SubseqBySet(seq, R) \in Seq(Sides) /\ Len(SubseqBySet(seq, R)) = n - c
+                BY <3>4, SubseqBySetProps
+            <3> QED
+                BY <1>4, <2>1, <2>3, <3>5 DEF MapFreePicked, MapFreeRest
+        <2>4. CASE t # "ro"
+            <3> DEFINE D == DroppedBackSet(seq, t, c)
+                       R == (1..n) \ D
+            <3>1. \A i \in M : {j \in i..n : seq[j] = t} = {y \in M : y >= i}
+                BY DEF MatchIdx
+            <3>2. D = {x \in M : Cardinality({y \in M : y >= x}) <= c}
+                BY <3>1 DEF DroppedBackSet, SuffixMatches, MatchIdx
+            <3>3. D \in SUBSET (1..n) /\ (1..n) \cap D = D /\ Cardinality(D) = c
+                BY <1>3, <2>2, <3>2 DEF DroppedBackSet
+            <3>4. R \in SUBSET (1..n) /\ Cardinality(R) = n - c
+                BY <1>2, <3>3, FS_Difference
+            <3>5. SubseqBySet(seq, R) \in Seq(Sides) /\ Len(SubseqBySet(seq, R)) = n - c
+                BY <3>4, SubseqBySetProps
+            <3> QED
+                BY <1>4, <2>1, <2>4, <3>5 DEF MapFreePicked, MapFreeRest
+        <2> QED
+            BY <2>3, <2>4
+    <1>5. CASE ~(c <= CountSide(seq, t))
+        <2> DEFINE own == CountSide(seq, t)
+        <2>1. own \in Nat /\ c - own \in Nat /\ n - c \in Nat
+            BY <1>1, <1>3, <1>5
+        <2>2. RepeatSide(t, own) \in Seq(Sides) /\ Len(RepeatSide(t, own)) = own
+            BY <2>1, RepeatSideProps
+        <2>3. RepeatSide(OtherSide(t), c - own) \in Seq(Sides)
+              /\ Len(RepeatSide(OtherSide(t), c - own)) = c - own
+            BY <1>1, <2>1, RepeatSideProps
+        <2>4. RepeatSide(OtherSide(t), n - c) \in Seq(Sides)
+              /\ Len(RepeatSide(OtherSide(t), n - c)) = n - c
+            BY <1>1, <2>1, RepeatSideProps
+        <2>5. RepeatSide(t, own) \o RepeatSide(OtherSide(t), c - own) \in Seq(Sides)
+              /\ Len(RepeatSide(t, own) \o RepeatSide(OtherSide(t), c - own)) = c
+            BY <2>1, <2>2, <2>3, ConcatProperties
+        <2> QED
+            BY <1>5, <2>4, <2>5 DEF MapFreePicked, MapFreeRest
+    <1> QED
+        BY <1>4, <1>5
+
 (***************************************************************************)
 (* Initiation and Safety Implication.                                      *)
 (***************************************************************************)
@@ -118,44 +448,37 @@ LEMMA StepMapFree ==
     <1>1. Len(roSlots) \in Nat /\ Len(rwSlots) \in Nat /\ Len(freeSlots) \in Nat
           /\ c \in 1..Len(freeSlots) /\ TotalHeld <= Cap
         BY LenProperties DEF IndInv, Safety, TypeOK, DualPoolConservation, MapFree
-    <1>2. CASE t = "ro"
-        <2>1. /\ SubSeq(freeSlots, 1, c) \in Seq(Sides)
-              /\ Len(SubSeq(freeSlots, 1, c)) = c
-            BY <1>1, SubSeqLen DEF IndInv, Safety, TypeOK
-        <2>2. /\ SubSeq(freeSlots, c + 1, Len(freeSlots)) \in Seq(Sides)
-              /\ Len(SubSeq(freeSlots, c + 1, Len(freeSlots))) = Len(freeSlots) - c
-            BY <1>1, SubSeqLen DEF IndInv, Safety, TypeOK
-        <2>3. /\ roSlots' \in Seq(Sides) /\ Len(roSlots') = Len(roSlots) + c
+    <1>2. /\ MapFreePicked(freeSlots, t, c) \in Seq(Sides)
+          /\ Len(MapFreePicked(freeSlots, t, c)) = c
+          /\ MapFreeRest(freeSlots, t, c) \in Seq(Sides)
+          /\ Len(MapFreeRest(freeSlots, t, c)) = Len(freeSlots) - c
+        BY <1>1, MapFreeProps DEF IndInv, Safety, TypeOK
+    <1>3. CASE t = "ro"
+        <2>1. /\ roSlots' \in Seq(Sides) /\ Len(roSlots') = Len(roSlots) + c
               /\ freeSlots' \in Seq(Sides) /\ Len(freeSlots') = Len(freeSlots) - c
               /\ rwSlots' = rwSlots
-            BY <1>2, <2>1, <2>2, ConcatProperties DEF IndInv, Safety, TypeOK, MapFree
+            BY <1>2, <1>3, ConcatProperties DEF IndInv, Safety, TypeOK, MapFree
         <2> QED
-            BY <1>1, <2>3, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
+            BY <1>1, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
                               NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
                               PendingValid, TotalHeld, MapFree, policyVars, witnessVars, Sizes
-    <1>3. CASE t = "rw"
-        <2>1. /\ RevSuffix(freeSlots, c) \in Seq(Sides)
-              /\ Len(RevSuffix(freeSlots, c)) = c
-            BY <1>1, RevSuffixProps DEF IndInv, Safety, TypeOK
-        <2>2. /\ SubSeq(freeSlots, 1, Len(freeSlots) - c) \in Seq(Sides)
-              /\ Len(SubSeq(freeSlots, 1, Len(freeSlots) - c)) = Len(freeSlots) - c
-            BY <1>1, SubSeqLen DEF IndInv, Safety, TypeOK
-        <2>3. /\ rwSlots' \in Seq(Sides) /\ Len(rwSlots') = Len(rwSlots) + c
+    <1>4. CASE t = "rw"
+        <2>1. /\ rwSlots' \in Seq(Sides) /\ Len(rwSlots') = Len(rwSlots) + c
               /\ freeSlots' \in Seq(Sides) /\ Len(freeSlots') = Len(freeSlots) - c
               /\ roSlots' = roSlots
-            BY <1>3, <2>1, <2>2, ConcatProperties DEF IndInv, Safety, TypeOK, MapFree
+            BY <1>2, <1>4, ConcatProperties DEF IndInv, Safety, TypeOK, MapFree
         <2> QED
-            BY <1>1, <2>3, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
+            BY <1>1, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
                               NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
                               PendingValid, TotalHeld, MapFree, policyVars, witnessVars, Sizes
     <1> QED
-        BY <1>2, <1>3 DEF Sides
+        BY <1>3, <1>4 DEF Sides
 
 LEMMA StepBeginRetire ==
     ASSUME IndInv, NEW k \in RetireKinds, NEW c \in 1..Cap, BeginRetire(k, c)
