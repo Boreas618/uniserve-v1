@@ -3678,3 +3678,90 @@ fn same_epoch_multi_replica_reclaim_targets_only_resident_gpu_head_and_ignores_f
         Event::LiftReclaim { gpu: gpu1 }
     );
 }
+
+#[test]
+fn retain_drops_subset_of_segments_with_exact_quota_accounting() {
+    use ::storage::protocol::Location;
+
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut ep1 = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut ep2 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    ep1.reserve(GPU, 1 << 30, Some(1 << 29), Vec::new())
+        .unwrap();
+
+    let n = 64u32;
+    let seg_bytes = 4000u64;
+    let mut keys = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let k = key((i + 1) as u8);
+        let fd = memfd(&[1; 4]);
+        publish(
+            &mut ep1,
+            vec![tensor(k, &format!("kv#{i}"), 0, 0, Sharing::Private)],
+            &[(device(seg_bytes, segment(1, i)), fd.as_fd())],
+        )
+        .unwrap();
+        keys.push(k);
+    }
+
+    // Epoch 2 maps the first half in standby (shared between epoch 1 and epoch 2).
+    let half = (n / 2) as usize;
+    ep2.get(keys[..half].to_vec(), Mode::Standby, Vec::new())
+        .unwrap();
+
+    let q = quota_of(&mut daemon);
+    let initial_usage = q.usage();
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1, 2]),
+        (half as u64) * seg_bytes
+    );
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1]),
+        (half as u64) * seg_bytes
+    );
+
+    // Epoch 1 drops 1 unshared tail segment (exercising the unchanged fast path on 63 segments).
+    ep1.retain(
+        keys[..(n as usize - 1)].to_vec(),
+        vec![Location::Device { gpu: GPU }],
+    )
+    .unwrap();
+    let q = quota_of(&mut daemon);
+    assert_eq!(q.usage(), initial_usage - seg_bytes);
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1, 2]),
+        (half as u64) * seg_bytes
+    );
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1]),
+        ((half - 1) as u64) * seg_bytes
+    );
+
+    // Epoch 1 drops all remaining segments: epoch 2's shared half transitions to epoch 2 alone.
+    ep1.retain(Vec::new(), vec![Location::Device { gpu: GPU }])
+        .unwrap();
+    let q = quota_of(&mut daemon);
+    assert_eq!(q.usage(), initial_usage - (half as u64) * seg_bytes);
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[2]),
+        (half as u64) * seg_bytes
+    );
+    assert_eq!(reserved(&q, StorageTag::CacheSegment, &[1]), 0);
+    assert_eq!(reserved(&q, StorageTag::CacheSegment, &[1, 2]), 0);
+
+    // Epoch 2 drops its retained half: all cache segment usage drops cleanly to 0.
+    ep2.retain(Vec::new(), vec![Location::Device { gpu: GPU }])
+        .unwrap();
+    let q = quota_of(&mut daemon);
+    assert_eq!(q.usage(), initial_usage - u64::from(n) * seg_bytes);
+    assert_eq!(reserved(&q, StorageTag::CacheSegment, &[2]), 0);
+}

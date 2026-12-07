@@ -82,6 +82,7 @@ pub(super) struct Tally {
 }
 
 /// Where one storage is counted.
+#[derive(PartialEq, Eq)]
 pub(super) struct Place {
     quota: (DeploymentId, LocationId),
     entry: Entry,
@@ -274,6 +275,76 @@ fn place_in(
     })
 }
 
+/// Fast O(1) zero-allocation check for whether a single-tensor storage's counted [`Place`] is
+/// completely unchanged since the last tally update.
+///
+/// `DeviceStorage::do_retain` touches every retained tensor on every `Request::Retain`, marking
+/// all 7,000–15,578 unchanged KV segments in `self.changed`. Verifying equality directly against
+/// `prev` avoids `tally.remove` / `place_in` / `tally.add` (and per-storage `BTreeSet`
+/// allocations and `SegmentIndex` mutex locks) when nothing about the storage changed.
+fn place_unchanged(
+    ledger: &hlse_core::device_storage::DeviceStorage,
+    storages: &HashMap<StorageId, super::ledger::Backing>,
+    id: StorageId,
+    prev: &Place,
+) -> bool {
+    let Some(storage) = ledger.storage(id) else {
+        return false;
+    };
+    if prev.quota != (storage.owner, storage.location) || prev.bytes != storage.size {
+        return false;
+    }
+    let segment = storages.get(&id).and_then(|backing| backing.record.segment);
+    if prev.segment != segment {
+        return false;
+    }
+    let holder = match storage.state {
+        StorageState::Allocating(StorageHolder::Proc(proc_id))
+        | StorageState::Allocated(StorageHolder::Proc(proc_id))
+            if ledger.proc(proc_id).is_some() =>
+        {
+            Some(proc_id)
+        }
+        _ => None,
+    };
+    if prev.holder != holder || holder.is_some() {
+        return false;
+    }
+    let mut tensors = ledger.storage_tensors(id);
+    let Some(&(key, location)) = tensors.next() else {
+        return false;
+    };
+    if tensors.next().is_some() {
+        return false;
+    }
+    let Some(tensor) = ledger.tensor(key, location) else {
+        return false;
+    };
+    let tag = match (tensor.access == TensorAccess::Shared, segment) {
+        (true, _) => StorageTag::Weights,
+        (false, Some(_)) => StorageTag::CacheSegment,
+        (false, None) => StorageTag::Exclusive,
+    };
+    if prev.entry.0 != tag {
+        return false;
+    }
+    // `prev.retainers` is sorted and deduplicated; verify exact set equality against
+    // `tensor.retainers` without allocating.
+    if !tensor
+        .retainers
+        .iter()
+        .all(|&(_, scope, epoch)| prev.retainers.binary_search(&(scope, epoch)).is_ok())
+    {
+        return false;
+    }
+    prev.retainers.iter().all(|&(scope, epoch)| {
+        tensor
+            .retainers
+            .iter()
+            .any(|&(_, ts, te)| ts == scope && te == epoch)
+    })
+}
+
 impl Server {
     /// Where storage `id` of the ledger is counted ([`place_in`]).
     fn place(&self, id: StorageId) -> Option<Place> {
@@ -281,10 +352,20 @@ impl Server {
     }
 
     /// Counts storage `id` where it stands now ([`Self::place`]), or no more once the ledger
-    /// released it.
+    /// released it, skipping redundant remove/re-add churn when the storage's [`Place`] did not
+    /// change.
     pub(super) fn count(&mut self, id: StorageId) {
+        if let Some(prev) = self.tally.counted.get(&id)
+            && place_unchanged(&self.ledger, &self.storages, id, prev)
+        {
+            return;
+        }
+        let next = self.place(id);
+        if self.tally.counted.get(&id) == next.as_ref() {
+            return;
+        }
         self.tally.remove(id);
-        if let Some(place) = self.place(id) {
+        if let Some(place) = next {
             self.tally.add(id, place);
         }
     }
@@ -296,11 +377,18 @@ impl Server {
     ///
     /// [`DeviceStorage::take_changed`]: hlse_core::device_storage::DeviceStorage::take_changed
     pub(super) fn count_changes(&mut self) {
-        let mut changed: BTreeSet<StorageId> = self.ledger.take_changed().into_iter().collect();
+        let mut changed = self.ledger.take_changed();
         for (proc_id, storages) in &self.tally.held {
             if self.ledger.proc(*proc_id).is_none() {
                 changed.extend(storages.iter().copied());
             }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        if changed.len() > 1 {
+            changed.sort_unstable();
+            changed.dedup();
         }
         for id in changed {
             self.count(id);
