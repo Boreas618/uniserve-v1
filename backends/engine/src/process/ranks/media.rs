@@ -83,6 +83,26 @@ fn function_placements(
     (functions, placements)
 }
 
+/// Every function of `declared` in declaration order, and the subset that the rank at `position`
+/// computes under `stated`.
+fn rank_functions(
+    declared: &[hlse::model::Block],
+    stated: &BTreeMap<String, proto::config::BlockConfig>,
+    position: usize,
+) -> (Vec<String>, Vec<String>) {
+    let (functions, placements) = function_placements(declared, stated);
+    let computes = functions
+        .iter()
+        .filter(|function| {
+            placements
+                .get(*function)
+                .is_some_and(|placement| placement.ranks().contains(&position))
+        })
+        .cloned()
+        .collect();
+    (functions, computes)
+}
+
 impl ModelRunner {
     /// Every function the model's blocks compute, in the order the model declares them, and
     /// those this rank computes calls of: each function of a model-parallel block that places
@@ -112,17 +132,7 @@ impl ModelRunner {
         let stated = super::blocks::stated(declared, group)?;
         let position = self.member.position as usize;
 
-        let (functions, placements) = function_placements(declared, &stated);
-        let computes = functions
-            .iter()
-            .filter(|function| {
-                placements
-                    .get(*function)
-                    .is_some_and(|placement| placement.ranks().contains(&position))
-            })
-            .cloned()
-            .collect();
-        Ok((functions, computes))
+        Ok(rank_functions(declared, &stated, position))
     }
 
     /// How the ranks of the rank's group compute each function of the model
@@ -469,5 +479,53 @@ mod tests {
         };
         assert_eq!(alone.ahead(0, 0), None);
         assert_eq!(Placement::Every(vec![0, 1]).ahead(0, 0), None);
+    }
+
+    /// When a media group splits its blocks across heterogeneous ranks (e.g. text encoder on rank
+    /// 0, denoiser and decoders on rank 1), `rank_functions` lists every group function first and
+    /// strictly the rank's own functions second so load profiling, capture stating, and load
+    /// planning never walk another rank's unmounted blocks.
+    #[test]
+    fn split_block_media_ranks_compute_only_their_own_functions() {
+        let declared = vec![
+            hlse::model::Block {
+                name: "text_encoder".to_owned(),
+                components: vec!["text_encoder".to_owned()],
+                functions: vec!["encode_prompt".to_owned()],
+                partition: hlse::model::Partition::Mesh(Vec::new()),
+            },
+            hlse::model::Block {
+                name: "transformer".to_owned(),
+                components: vec!["transformer".to_owned()],
+                functions: vec!["start".to_owned(), "denoise".to_owned()],
+                partition: hlse::model::Partition::Mesh(Vec::new()),
+            },
+            hlse::model::Block {
+                name: "video_decoder".to_owned(),
+                components: vec!["video_decoder".to_owned()],
+                functions: vec!["decode_video".to_owned()],
+                partition: hlse::model::Partition::Units,
+            },
+        ];
+        let mut stated = std::collections::BTreeMap::new();
+        stated.insert(
+            "text_encoder".to_owned(),
+            proto::config::BlockConfig::parallel(vec![0]),
+        );
+        stated.insert(
+            "transformer".to_owned(),
+            proto::config::BlockConfig::parallel(vec![1]),
+        );
+        stated.insert(
+            "video_decoder".to_owned(),
+            proto::config::BlockConfig::parallel(vec![1]),
+        );
+
+        let (all_0, computes_0) = super::rank_functions(&declared, &stated, 0);
+        let (all_1, computes_1) = super::rank_functions(&declared, &stated, 1);
+        assert_eq!(all_0, ["encode_prompt", "start", "denoise", "decode_video"]);
+        assert_eq!(all_1, all_0);
+        assert_eq!(computes_0, ["encode_prompt"]);
+        assert_eq!(computes_1, ["start", "denoise", "decode_video"]);
     }
 }

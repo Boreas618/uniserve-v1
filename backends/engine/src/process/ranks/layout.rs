@@ -235,8 +235,9 @@ pub fn text_layout(
         vec![None; cache.classes.len()]
     };
 
-    // Per scheduler, the region(s) of its KV units (`[kv_rw, kv_ro]` in `"always"` dual-arena mode,
-    // single `kv_rw` in `"trial"`/`"off"` mode); per group, its slot rows.
+    // Per scheduler, the region(s) of its KV units (`[kv_rw, kv_ro]` in `"always"` dual-arena mode
+    // when the arena holds at least one appended KV class, single writable `kv_rw` in `"off"` mode
+    // or for overwritten-only media arenas); per group, its slot rows.
     let slot_bytes = slot_bytes.max(1);
     let mut stated: Vec<Group> = Vec::new();
     for (scheduler, listed) in schedulers.iter().enumerate() {
@@ -257,7 +258,7 @@ pub fn text_layout(
             segments: Vec::new(),
             memory: String::new(),
         });
-        let kv_ro_region = match kv.write_protection {
+        let kv_ro_region = match super::memory::arena_write_protection(cache, kv.write_protection) {
             proto::config::WriteProtection::Always => {
                 let ro_name = format!("{name} ro");
                 let idx = region_index(&regions)?;
