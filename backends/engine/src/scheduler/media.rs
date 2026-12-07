@@ -45,7 +45,7 @@ use storage::runtime::GroupId;
 
 use super::Scheduler;
 use super::entry::{Entry, MediaWork};
-use crate::batch::{Batch, BatchId, CallOutput, Columns, Extent, Shape, StepMode};
+use crate::batch::{BatchExtent, BatchId, CallOutput, Columns, ScheduleOutput, Shape, StepMode};
 use crate::package::Waiting;
 use hlse_core::serving::{LaunchRow, RequestView};
 
@@ -258,7 +258,7 @@ impl Scheduler {
         group: GroupId,
         function: &str,
         rows: &[LaunchRow],
-    ) -> Result<Batch, usize> {
+    ) -> Result<ScheduleOutput, usize> {
         let media = rows.iter().position(|row| {
             self.cache
                 .get(&RequestId(row.request))
@@ -280,7 +280,7 @@ impl Scheduler {
         group: GroupId,
         function: &str,
         rows: &[LaunchRow],
-    ) -> Result<Batch, usize> {
+    ) -> Result<ScheduleOutput, usize> {
         let function: std::borrow::Cow<'static, str> = function.to_owned().into();
         let mut media = Vec::with_capacity(rows.len());
         let mut requests = Vec::with_capacity(rows.len());
@@ -300,7 +300,7 @@ impl Scheduler {
         }
 
         let rows = u32::try_from(media.len()).map_err(|_| 0usize)?;
-        let batch = Batch {
+        let batch = ScheduleOutput {
             id,
             group,
             function: function.clone(),
@@ -313,7 +313,7 @@ impl Scheduler {
                 mode: StepMode::HOST,
                 rows,
                 tokens: 0,
-                extent: Extent::None,
+                extent: BatchExtent::None,
             },
             requests,
             columns: Columns::default(),
@@ -329,7 +329,7 @@ impl Scheduler {
     /// the call muxed, which then ends the request as completed. Nothing for a token request.
     pub(super) fn media_landed(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         row: usize,
         id: RequestId,
         call: &CallOutput,

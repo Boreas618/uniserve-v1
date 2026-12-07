@@ -321,7 +321,7 @@ impl crate::runner::Runner for SourceCheckRunner {
 
     fn prepare_inputs(
         &mut self,
-        batch: &crate::batch::Batch,
+        batch: &crate::batch::ScheduleOutput,
         _: &crate::memory::tables::BlockTables,
     ) -> crate::worker::Result<crate::runner::buckets::Bucket> {
         Ok(crate::runner::buckets::Bucket::decode(
@@ -332,7 +332,7 @@ impl crate::runner::Runner for SourceCheckRunner {
 
     fn execute(
         &mut self,
-        _: &crate::batch::Batch,
+        _: &crate::batch::ScheduleOutput,
         _: &crate::memory::tables::BlockTables,
     ) -> crate::worker::Result<platform::Event<platform::Completed, crate::batch::BatchOutput>>
     {

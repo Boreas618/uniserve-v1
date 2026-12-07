@@ -1,5 +1,5 @@
 //! The rank's storage layer through its public surface: a model's load over the worker's weight
-//! stores, through `nn::WeightLoader`, and a rank's connection to a Storage Server in the
+//! stores, through `weights::WeightLoader`, and a rank's connection to a Storage Server in the
 //! test's process.
 //!
 //! The host tests load a small checkpoint over the meta store and connect ranks to the server.
@@ -18,11 +18,14 @@ use engine::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory, segments};
 use engine::memory::reload::{MetaWeights, Reload, paired};
 use engine::memory::tables::Change;
 use engine::memory::weights::WeightStore;
-use nn::{Checkpoint, DType, RetainedWeights, Shape, Tensor, WeightKey, WeightLoader};
 use platform::DeviceId;
 use storage::{Claim, Claimant, Client, Role, Scope};
 use tensor::DeviceLocation;
 use testkit::StorageServer;
+use weights::{
+    Checkpoint, CheckpointLoader, DType, RetainedWeights, Shape, Tensor, WeightKey,
+    WeightLoader as _,
+};
 
 /// The deployment, worker group and epoch the device tests' rank belongs to.
 const DEPLOYMENT: &str = "model";
@@ -75,7 +78,7 @@ fn checkpoint(directory: &Path, rows: usize, first: f32) -> Checkpoint {
 /// Loads the fixture's two weights from `checkpoint` through `store`, as a model's modules do:
 /// the norm, then the embedding.
 fn load(checkpoint: &Checkpoint, store: &dyn RetainedWeights, rows: usize) -> (Tensor, Tensor) {
-    let loader = WeightLoader::new(checkpoint, store, None);
+    let loader = CheckpointLoader::new(checkpoint, store, None);
     let root = loader.root();
 
     let norm = root.pp("norm").get(NORM, "weight").unwrap();
@@ -107,7 +110,7 @@ fn a_load_over_the_meta_store_states_its_weights_in_order_and_holds_no_data() {
 
     let store = MetaWeights::new();
     let (norm, embed) = load(&checkpoint, &store, ROWS);
-    let table = WeightLoader::new(&checkpoint, &store, None)
+    let table = CheckpointLoader::new(&checkpoint, &store, None)
         .writable_zeros("frequencies", DType::F32, &Shape::from(2))
         .unwrap();
 
@@ -332,7 +335,7 @@ fn a_finished_load_retains_a_manifest_that_states_each_weights_bytes() {
     let (norm, embed) = load(&checkpoint, &store, DEVICE_ROWS);
     // The second half of the embedding's rows, as a shard of two ranks holds them.
     let half = DEVICE_ROWS / 2;
-    let rows = WeightLoader::new(&checkpoint, &store, None)
+    let rows = CheckpointLoader::new(&checkpoint, &store, None)
         .root()
         .pp("embed")
         .get_rows((half, COLUMNS), "weight", half)
@@ -449,7 +452,7 @@ fn stacked_checkpoint(directory: &Path) -> Checkpoint {
 
 /// Loads the stacked fixture through `store`: each layer's matrix in turn.
 fn load_stack(checkpoint: &Checkpoint, store: &dyn RetainedWeights) -> Vec<Tensor> {
-    let loader = WeightLoader::new(checkpoint, store, None);
+    let loader = CheckpointLoader::new(checkpoint, store, None);
     let root = loader.root();
 
     let mut tensors = Vec::new();
@@ -550,7 +553,7 @@ fn a_writable_table_is_zeros_on_the_device_and_published_nowhere() {
     // A table larger than an allocation granularity, so its storage is not one page of a pack.
     let store = WeightStore::new(Arc::clone(&client), device).unwrap();
     load(&checkpoint, &store, DEVICE_ROWS);
-    let table = WeightLoader::new(&checkpoint, &store, None)
+    let table = CheckpointLoader::new(&checkpoint, &store, None)
         .writable_zeros(
             "frequencies",
             DType::BF16,

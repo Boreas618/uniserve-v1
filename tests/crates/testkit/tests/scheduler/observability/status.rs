@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use engine::batch::{Batch, ErrorCode};
+use engine::batch::{ErrorCode, ScheduleOutput};
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, RejectionKind, RequestId, StopReason, TokenLogprob};
 use testkit::executor::output_of;
@@ -141,7 +141,7 @@ fn a_token_carries_the_scores_its_request_asked_for_and_no_other() {
 
     // The workers score every token they sample with a candidate list that names the token,
     // another, the token again and a third.
-    let scores = move |batch: &Batch| {
+    let scores = move |batch: &ScheduleOutput| {
         let mut output = output_of(batch, None);
         for call in &mut output.calls {
             call.token_logprobs = call

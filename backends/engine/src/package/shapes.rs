@@ -8,7 +8,7 @@ use hlse::mesh::DeviceMesh;
 use hlse::model::Outputs;
 use hlse::objects::Checkpoint;
 use hlse::request::Request;
-use nn::family::{ExpertOrder, ExpertShape, TokenHistory};
+use ops::family::{ExpertOrder, ExpertShape, TokenHistory};
 use registry::{Access, Budget, Extent, Handle, Module, Objects, Registry, Term};
 use service::lock;
 use tensor::DType;
@@ -36,15 +36,18 @@ pub(super) const NO_WORKSPACE: &[(String, u32)] = &[];
 const MAX_CACHED_SHAPES: usize = 64;
 
 /// The error of a call into the module, as the model library states a refusal.
-pub(super) fn refused(error: impl std::fmt::Display) -> nn::Error {
-    nn::Error::Unsupported(format!("the deployment's model package: {error}"))
+pub(super) fn refused(error: impl std::fmt::Display) -> weights::Error {
+    weights::Error::Unsupported(format!("the deployment's model package: {error}"))
 }
 
 /// Lends the instance of the model registered for `architecture` the rank's checkpoint (the
 /// store's `Checkpoint` object) for the call that opens the model, which lends it on to the
 /// `load` kernels of the other module it calls; it ends with that call's lending
 /// (`Handles::end_call`).
-pub(super) fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> nn::Result<Handle> {
+pub(super) fn lend_checkpoint(
+    registry: &mut Registry,
+    architecture: &str,
+) -> weights::Result<Handle> {
     registry
         .objects_for(MODEL, architecture)
         .lend_payload(
@@ -67,7 +70,7 @@ pub(super) fn cached_probe(
     builtins: &Module,
     module: Option<&Module>,
     architecture: &str,
-    checkpoint: &Arc<nn::Checkpoint>,
+    checkpoint: &Arc<weights::Checkpoint>,
     mesh: DeviceMesh,
     blocks: &BTreeMap<String, DeviceMesh>,
     unread: &[String],
@@ -75,7 +78,7 @@ pub(super) fn cached_probe(
     load_format: &str,
     drafts: u32,
     acceptance: &hlse::progress::Acceptance,
-) -> nn::Result<ProbedShapes> {
+) -> weights::Result<ProbedShapes> {
     let placement = service::msgpack::encode(&(mesh, blocks))
         .map_err(|error| refused(format!("encoding placement key: {error}")))?;
     let shape_key = ShapeCacheKey {
@@ -160,7 +163,7 @@ fn probe_shapes(
     builtins: &Module,
     module: Option<&Module>,
     architecture: &str,
-    checkpoint: &Arc<nn::Checkpoint>,
+    checkpoint: &Arc<weights::Checkpoint>,
     mesh: DeviceMesh,
     blocks: &BTreeMap<String, DeviceMesh>,
     unread: &[String],
@@ -168,7 +171,7 @@ fn probe_shapes(
     load_format: &str,
     drafts: u32,
     acceptance: &hlse::progress::Acceptance,
-) -> nn::Result<ProbedShapes> {
+) -> weights::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it
     // continues where it is an export of one.
     let opened = Arc::clone(checkpoint);
@@ -253,7 +256,7 @@ fn declared_contexts(
     registry: &mut Registry,
     architecture: &str,
     mesh: DeviceMesh,
-) -> nn::Result<Vec<(String, Context)>> {
+) -> weights::Result<Vec<(String, Context)>> {
     let checkpoint = lend_checkpoint(registry, architecture)?;
     let model: u64 = registry
         .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
@@ -271,7 +274,7 @@ fn forward_one_token(
     host: &Arc<Mutex<ShapeHost>>,
     architecture: &str,
     mesh: DeviceMesh,
-) -> nn::Result<Vec<(String, Context)>> {
+) -> weights::Result<Vec<(String, Context)>> {
     let checkpoint = lend_checkpoint(registry, architecture)?;
     let model: u64 = registry
         .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
@@ -349,7 +352,7 @@ fn layout(
     paged: &Paged,
     rows: &BTreeMap<String, (Vec<usize>, DType)>,
     contexts: &[(String, Context)],
-) -> nn::Result<Vec<ContextLayout>> {
+) -> weights::Result<Vec<ContextLayout>> {
     let mut layouts: Vec<ContextLayout> = Vec::with_capacity(contexts.len());
     for (name, context) in contexts {
         if layouts.iter().any(|other| other.name == *name) {
@@ -415,7 +418,7 @@ fn layout(
                     .strides()
                     .iter()
                     .map(|&every| positions(every))
-                    .collect::<nn::Result<_>>()?,
+                    .collect::<weights::Result<_>>()?,
             )
             .shards(shards(context))
         } else if let Some((shape, dtype)) = rows.get(name) {
@@ -453,7 +456,7 @@ fn shards(context: &Context) -> Vec<Option<hlse::context::Shard>> {
 /// keys and values, an indexer's keys and a model's own encoded planes are all fields of a page.
 /// What no page can keep is refused: a context of no layer or no field, or a field whose entry
 /// holds no element.
-fn pages(name: &str, context: &Context) -> nn::Result<u32> {
+fn pages(name: &str, context: &Context) -> weights::Result<u32> {
     let fields = context.fields();
     let refuse = |reason: String| {
         refused(format!(
@@ -481,7 +484,7 @@ fn pages(name: &str, context: &Context) -> nn::Result<u32> {
 
 /// The layers an overwritten context `name` is laid out as: the fields the model declared for
 /// each of its layers, in order.
-fn overwritten(name: &str, context: &Context) -> nn::Result<Vec<Vec<StateField>>> {
+fn overwritten(name: &str, context: &Context) -> weights::Result<Vec<Vec<StateField>>> {
     let bytes = context.bytes();
     let fields = host::declared_fields(context);
     let layer = context::layer_bytes(&fields).map_err(refused)? as usize;

@@ -38,10 +38,10 @@ use std::sync::Arc;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Forward, Graphs};
 use engine::worker::Result;
-use nn::{Layout, Rows, Tiles};
 use ops::Argument;
 use platform::{DeviceAllocation, Stream};
 use tensor::{DType, Device, Tensor};
+use weights::{Layout, Rows, Tiles};
 
 use device::{DEVICE, Kernels, TestResult};
 
@@ -117,7 +117,7 @@ fn block_major_k(
     (matrices, rows, columns): (usize, usize, usize),
     gated: bool,
 ) -> Vec<u8> {
-    nn::weights::arrange(
+    weights::arrange(
         bytes,
         &[matrices, rows, columns],
         2,

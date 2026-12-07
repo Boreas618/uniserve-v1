@@ -14,7 +14,7 @@ use proto::request::RequestId;
 use service::span::{self, Stage};
 
 use super::entry::Entry;
-use crate::batch::Batch;
+use crate::batch::ScheduleOutput;
 
 /// The request of `entry` leaves the waiting queue for a group's slot: its admission begins.
 pub(super) fn admission_begins(entry: &Entry) {
@@ -95,7 +95,7 @@ pub(super) fn answered(question: u64, demands: &[storage::runtime::Demand], read
 /// `batch` was formed from `began` (nanoseconds of [`span::now`]) until now, of the requests
 /// `cache` holds: its formation, and a membership record of each traced request in it, which a
 /// reader joins to the formation by the batch's id (`span::spans`).
-pub(super) fn formed(batch: &Batch, began: u64, cache: &HashMap<RequestId, Entry>) {
+pub(super) fn formed(batch: &ScheduleOutput, began: u64, cache: &HashMap<RequestId, Entry>) {
     let id = batch.id.0;
     for request in &batch.requests {
         let trace = cache.get(request).map_or(0, |entry| entry.input.trace);

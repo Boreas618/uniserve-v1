@@ -6,17 +6,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
-use nn::WeightKey;
-use nn::family::ExpertOrder;
 use ops::Generation;
 use ops::collective::Meet;
+use ops::family::ExpertOrder;
 use platform::{DeviceId, Stream};
 use proto::config::EngineArgs;
+use weights::WeightKey;
 
 use super::memory::{Peaks, fewest_units};
 use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
 use super::text::{Keys, keys, profile};
-use crate::batch::Batch;
+use crate::batch::ScheduleOutput;
 use crate::memory::client::StorageClient;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
@@ -26,9 +26,9 @@ use crate::memory::weights::convert::Converter;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::runner::graphs::{Graphs, LoadPlan, Profiles};
 use crate::runner::media::MediaRunner;
-use crate::runner::step::content::ContentState;
-use crate::runner::step::experts::JoinHook;
-use crate::runner::step::{StepConfig, StepRunner};
+use crate::runner::step::plan::JoinHook;
+use crate::runner::step::stage::ContentState;
+use crate::runner::step::{self, StepConfig};
 use crate::worker::Worker;
 
 /// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
@@ -58,7 +58,7 @@ impl crate::process::binding::ModelLoad for RankModel {
     fn load(
         &self,
         target: &crate::process::binding::Target,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<(), String> {
         self.model(target, weights).map(drop)
     }
@@ -66,7 +66,7 @@ impl crate::process::binding::ModelLoad for RankModel {
     fn model(
         &self,
         target: &crate::process::binding::Target,
-        weights: &dyn nn::RetainedWeights,
+        weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String> {
         let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
         model_runner
@@ -243,13 +243,13 @@ pub(crate) enum Backing<'a> {
     /// (`WeightStore::new_readonly`), holds no share of the GPU's quota and divides nothing:
     /// its cache is the `PoisonPool` units the replayed steps take
     /// ([`super::open_sanitizer_ranks`]). Each rank profiles its buckets as probe steps
-    /// (`StepRunner::shadow_forward`), whose logits projection the generation resolves too.
+    /// (`step::ModelRunner::shadow_forward`), whose logits projection the generation resolves too.
     Sanitizer {
         storage: &'a crate::memory::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
     },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
-    /// ([`nn::MetaWeights`]), its runner and owners hold no device, its tensor group
+    /// ([`weights::MetaWeights`]), its runner and owners hold no device, its tensor group
     /// states its split with no communicator, and it serves generation [`FIRST_GENERATION`] of
     /// no kernel.
     Meta {
@@ -390,7 +390,7 @@ pub(crate) struct TextRank {
     /// opened over the session's memory.
     pub(crate) cache: Arc<Mutex<KvCacheMemory>>,
     /// The rank's serving runner, from its opening until its worker takes it ([`spawn`]).
-    pub(crate) runner: Option<StepRunner>,
+    pub(crate) runner: Option<step::ModelRunner>,
     /// The rank's media runner in place of [`Self::runner`], for a model of no token step
     /// (`super::media`), from its opening until its worker takes it.
     pub(crate) media: Option<MediaRunner>,
@@ -1210,7 +1210,7 @@ fn load_rank(
             )?,
             None => None,
         };
-        let inputs = StepRunner::input_bytes(&meta_config, meta.as_ref())?;
+        let inputs = step::ModelRunner::input_bytes(&meta_config, meta.as_ref())?;
         crate::modules::kernels::ensure_base();
         let unserved = Arc::new(crate::modules::kernels::generation(0));
         let mut profiled = model_runner.runner(
@@ -1232,7 +1232,7 @@ fn load_rank(
         }
         let profiles = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
-            // logits beside the step (`StepRunner::shadow_forward`).
+            // logits beside the step (`step::ModelRunner::shadow_forward`).
             Backing::Sanitizer { .. } => {
                 let graphs = crate::runner::Forward::graphs(&profiled);
                 let buckets: Vec<_> = crate::runner::Forward::buckets(&profiled)
@@ -1790,7 +1790,7 @@ fn load_rank(
     let graph = model_runner.pools(device, &[peaks])?;
     let mut regions = vec![("graph pool", graph)];
     if has_content {
-        let staging = StepRunner::content_bytes(&meta_config, model.as_ref())?;
+        let staging = step::ModelRunner::content_bytes(&meta_config, model.as_ref())?;
         regions.push(("content staging", staging));
     }
     // Only a member of the expert union holds a transport.
@@ -1926,7 +1926,7 @@ fn plan_load(
     region: Option<Arc<crate::runner::graphs::PlanningRegion>>,
 ) -> Result<LoadPass> {
     let began = std::time::Instant::now();
-    let inputs = StepRunner::input_bytes(config, model.as_ref())?;
+    let inputs = step::ModelRunner::input_bytes(config, model.as_ref())?;
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
     let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
@@ -2031,7 +2031,7 @@ fn plan_load(
 /// What the load, a kernel it launches or the stream's synchronization fails with.
 pub(crate) fn load_model_weights(
     model_runner: &ModelRunner,
-    weights: &dyn nn::RetainedWeights,
+    weights: &dyn weights::RetainedWeights,
     experts: &ExpertOrder,
     (device, kernels): (DeviceId, &Arc<Generation>),
 ) -> Result<(Arc<crate::package::PackageModel>, Keys)> {
@@ -2115,7 +2115,7 @@ fn profile_media(
                 .name(format!("rank-media-profile-{index}"))
                 .spawn_scoped(scope, move || -> Result<_> {
                     let instance = model_runner
-                        .load_text(&nn::MetaWeights::new(), experts)
+                        .load_text(&weights::MetaWeights::new(), experts)
                         .context("loading an instance of the epoch's model from its checkpoint's headers")?;
                     Ok(MediaRunner::profile(
                         instance.as_ref(),
@@ -2175,7 +2175,7 @@ fn widest_peaks(
     unserved: &Arc<Generation>,
     (group, member): (
         Option<&Arc<ops::Group>>,
-        Option<crate::runner::step::experts::Member>,
+        Option<crate::runner::step::plan::Member>,
     ),
     content: bool,
 ) -> Result<Option<Peaks>> {
@@ -2189,7 +2189,7 @@ fn widest_peaks(
 
     let widest = model_runner.with_buckets(model_runner.widest.clone());
     let (config, cache) = meta_owners(&widest, meta.as_ref(), layout)?;
-    let inputs = StepRunner::input_bytes(&config, meta.as_ref())?;
+    let inputs = step::ModelRunner::input_bytes(&config, meta.as_ref())?;
     let mut runner = widest.runner(
         Arc::clone(meta),
         config,
@@ -2226,10 +2226,10 @@ fn profile_instances(
     (unserved, inputs): (&Arc<Generation>, u64),
     group: Option<&Arc<ops::Group>>,
     content: bool,
-) -> Result<Vec<StepRunner>> {
-    let instance = || -> Result<StepRunner> {
+) -> Result<Vec<step::ModelRunner>> {
+    let instance = || -> Result<step::ModelRunner> {
         let model = model_runner
-            .load_text(&nn::MetaWeights::new(), experts)
+            .load_text(&weights::MetaWeights::new(), experts)
             .context("loading an instance of the epoch's model from its checkpoint's headers")?;
         let (config, cache) = meta_owners(model_runner, model.as_ref(), layout)?;
         let mut runner = model_runner.runner(
@@ -2287,7 +2287,7 @@ fn meta_owners(
 ) -> Result<(StepConfig, Arc<Mutex<KvCacheMemory>>)> {
     let least = fewest_units(layout, META_UNIT);
     let config = model_runner.causal_config(model)?;
-    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     let cache = KvCacheMemory::meta(model_runner.cache_config(
         Arc::clone(layout),
         (least, META_UNIT),
@@ -2301,7 +2301,7 @@ fn meta_owners(
 /// join batch to each one's worker, of the group that worker serves, once [`spawn`] set the
 /// members' workers in `targets`.
 pub(super) fn join_hook(targets: Members, place: usize) -> JoinHook {
-    Arc::new(move |batch: Batch| {
+    Arc::new(move |batch: ScheduleOutput| {
         let members = targets.get().ok_or(crate::worker::Error::State(
             "the expert union's workers are not spawned",
         ))?;

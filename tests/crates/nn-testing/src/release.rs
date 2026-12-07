@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};
-use nn::{Checkpoint, Library, Source, Sources};
+use weights::{Checkpoint, Library, Source, Sources};
 
 /// A released checkpoint identified by its Hugging Face model repository (`owner/name`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

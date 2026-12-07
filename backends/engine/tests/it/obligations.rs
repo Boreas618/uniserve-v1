@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape};
+use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape};
 use engine::executor::Route;
 use engine::executor::peers::{Liveness, Remote, accept, register};
 use engine::executor::upstream::Upstream;
@@ -1055,7 +1055,7 @@ struct Reader {
 
 impl Reader {
     /// What `batch` reads of `tables` and of what the runner was passed since its last batch.
-    fn seen(&mut self, batch: &Batch, tables: &BlockTables) -> Seen {
+    fn seen(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Seen {
         let mut entries = BTreeMap::new();
         for slot in SLOTS {
             for (position, block) in tables.entries(slot, CLASS) {
@@ -1073,7 +1073,7 @@ impl Reader {
         }
     }
 
-    /// Batch `number` ended: the last moment before the worker learns it, `completed` only rises,
+    /// ScheduleOutput `number` ended: the last moment before the worker learns it, `completed` only rises,
     /// so it has not reached the batch at any earlier moment either.
     fn left(&self, number: u64) {
         self.watch.below(self.rank, number);
@@ -1138,7 +1138,7 @@ impl Runner for Reader {
         )))
     }
 
-    fn prepare_inputs(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, _batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         Err(Error::Unsupported("the reader runs no forward".to_owned()))
     }
 
@@ -1146,7 +1146,7 @@ impl Runner for Reader {
     /// step reads its tables when it is issued, and returns with the step in flight.
     fn start(
         &mut self,
-        batch: &Arc<Batch>,
+        batch: &Arc<ScheduleOutput>,
         tables: &BlockTables,
         _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Resume,
@@ -1171,7 +1171,7 @@ impl Runner for Reader {
 
     fn execute(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         let number = batch.id.0;
@@ -1435,8 +1435,8 @@ fn stamped(request: &Request, stamps: Stamps) -> Request {
 
 /// The group's batch numbered `number`: one row of one request, which no forward reads. A batch
 /// with a request is one a runner may serve in two turns (`Runner::start`).
-fn batch(number: u64) -> Batch {
-    Batch {
+fn batch(number: u64) -> ScheduleOutput {
+    ScheduleOutput {
         id: BatchId(number),
         group: GROUP,
         function: Cow::Borrowed("decode"),

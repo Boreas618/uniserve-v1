@@ -1,4 +1,4 @@
-use nn::{DType, Layout, Rows, Tiles};
+use weights::{DType, Layout, Rows, Tiles};
 
 use super::*;
 use crate::memory::fixtures::identity;
@@ -11,7 +11,7 @@ fn key(directory: &std::path::Path, file: &str, dtype: DType, tensor: &str) -> W
         layout: Layout::ROW_MAJOR,
         tensors: vec![tensor.to_owned()],
         shape: Shape::from((4, 8)),
-        regions: vec![nn::Region::whole(tensor, &[4, 8])],
+        regions: vec![weights::Region::whole(tensor, &[4, 8])],
         provenance: None,
     }
 }
@@ -51,7 +51,7 @@ fn a_changed_file_element_type_layout_or_region_changes_the_key() {
     assert_ne!(storage_key(&base), storage_key(&other));
     // Other rows of the same tensor: another tensor-parallel rank's shard.
     let shard = WeightKey {
-        regions: vec![nn::Region {
+        regions: vec![weights::Region {
             tensor: "model.layers.0.mlp.up".to_owned(),
             extents: vec![8, 8],
             runs: vec![vec![(4, 4)], vec![(0, 8)]],

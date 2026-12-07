@@ -36,7 +36,7 @@ use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
 use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
 use crate::parallel::HostGroup;
-use crate::runner::step::{StepConfig, StepRunner};
+use crate::runner::step::{self, StepConfig};
 use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
 use proto::config::WorkerGroupConfig;
@@ -82,7 +82,7 @@ impl ModelRunner {
 
     /// Tokens one page of a causal language model's paged cache holds: the deployment's KV block
     /// size (`proto::config::KvCacheConfig::block_tokens`). The model reads it from the cache it is
-    /// passed (`nn::KvGroup::page_size`), and a block of the buffer pool's KV classes is one page.
+    /// passed (`weights::KvGroup::page_size`), and a block of the buffer pool's KV classes is one page.
     pub(crate) fn page_tokens(&self) -> u32 {
         self.engine_config().kv_cache.block_tokens()
     }
@@ -254,7 +254,7 @@ impl ModelRunner {
     /// The device bytes the storages of `slots` request slots take on this rank, serving `model`
     /// over an arena of `layout` in units of `unit` bytes, as a runner of that many slots states
     /// them (steps 6-7): each slot's state and the outputs a speculating runner keeps
-    /// (`StepRunner::slot_bytes`, `StepRunner::kept_bytes`), and the arena's tables, step pages
+    /// (`step::ModelRunner::slot_bytes`, `step::ModelRunner::kept_bytes`), and the arena's tables, step pages
     /// and the rest it keeps beside its region (`KvCacheConfig::fixed_bytes`). The state a slot's
     /// request holds in the arena is not in it ([`Self::divide_unreserved`]).
     ///
@@ -283,9 +283,9 @@ impl ModelRunner {
             return Ok(fixed.saturating_add(u64::from(slots).saturating_mul(self.request_buffers)));
         }
         let config = runner.token_config(model);
-        let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+        let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
 
-        let state = StepRunner::slot_bytes(&config, model)?;
+        let state = step::ModelRunner::slot_bytes(&config, model)?;
         let fixed = runner
             .cache_config(
                 Arc::clone(layout),
@@ -734,11 +734,11 @@ use crate::memory::pool::layout::stored_types;
 
 impl ModelRunner {
     /// The config of the rank's token-step runner of `model` (step 7): the phases its buckets
-    /// serve (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence,
+    /// serve (`step::ModelRunner::served_phases`), the rank's request slots, pages and longest sequence,
     /// and the candidates a scored row reports.
     pub(super) fn token_config(&self, model: &crate::package::PackageModel) -> StepConfig {
         StepConfig {
-            functions: StepRunner::served_functions(&self.buckets, model),
+            functions: step::ModelRunner::served_functions(&self.buckets, model),
             buckets: self.buckets.clone(),
             slots: self.slots(),
             page_size: self.page_tokens(),

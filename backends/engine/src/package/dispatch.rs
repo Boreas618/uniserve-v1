@@ -59,7 +59,7 @@ impl Kernels {
     /// # Errors
     ///
     /// A module that does not instantiate.
-    pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> nn::Result<Self> {
+    pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> weights::Result<Self> {
         let (objects, host) = super::host::tensor_objects(TensorHost::new(Files::default()));
         let registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;

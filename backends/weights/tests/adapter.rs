@@ -11,8 +11,10 @@
 
 use std::path::Path;
 
-use nn::{Adapter, Checkpoint, DType, Layout, Shape, Source, WeightLoader, WeightSource};
 use nn_testing::{CpuWeights, TestFormat, encode, values, write_file};
+use weights::{
+    Adapter, Checkpoint, CheckpointLoader, DType, Layout, Shape, Source, WeightLoader, WeightSource,
+};
 
 /// Writes the BF16 shard `name` of `tensors` in `directory`, stating `metadata`; every value
 /// here is exactly representable.
@@ -71,7 +73,7 @@ fn adapter(directory: &Path, metadata: &[(&str, &str)]) {
 }
 
 /// The adapter the directory `directory` holds.
-fn open(directory: &Path) -> nn::Result<Adapter> {
+fn open(directory: &Path) -> weights::Result<Adapter> {
     Adapter::open(&Source::Local(directory.to_path_buf()), &TestFormat)
 }
 
@@ -118,7 +120,7 @@ fn an_adapter_is_fused_into_every_read_of_what_it_edits() {
         start: 0,
         shape: Shape::from(2),
     };
-    let load = |loader: &WeightLoader<'_>, source: &WeightSource, shape, pinned| {
+    let load = |loader: &dyn WeightLoader, source: &WeightSource, shape, pinned| {
         loader
             .load(
                 "weight",
@@ -132,7 +134,7 @@ fn an_adapter_is_fused_into_every_read_of_what_it_edits() {
     };
 
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&adapted, &store, None);
+    let loader = CheckpointLoader::new(&adapted, &store, None);
     let fused = load(&loader, &column, vec![2, 2], None);
     assert_eq!(values(&fused), [3.0, 4.5, 3.0, 3.0]);
     let untouched = load(&loader, &other, vec![2], None);
@@ -146,7 +148,7 @@ fn an_adapter_is_fused_into_every_read_of_what_it_edits() {
 
     // The base checkpoint's own columns, for comparison.
     let base_store = CpuWeights::new();
-    let base_loader = WeightLoader::new(&plain, &base_store, None);
+    let base_loader = CheckpointLoader::new(&plain, &base_store, None);
     assert_eq!(
         values(&load(&base_loader, &column, vec![2, 2], None)),
         [2.0, 3.0, 5.0, 6.0]

@@ -20,15 +20,15 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
+use engine::batch::{BatchId, BatchOutput, Columns, ScheduleOutput, Shape as BatchShape};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{FirstUses, Graph, Graphs, Launches};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
-use nn::functional::WeightOrder;
-use nn::{ExpertExchange, TokenBatch};
 use ops::Generation;
+use ops::gemm::WeightOrder;
+use ops::{ExpertExchange, ForwardBatch};
 use platform::{DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
@@ -135,18 +135,18 @@ fn unread() -> Blocks {
 }
 
 impl Tiny {
-    fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
+    fn embed_input_ids(&self, ids: &Tensor) -> ops::Result<Tensor> {
         Ok(self.table.index_select(ids, 0)?)
     }
 
     fn forward(
         &self,
-        batch: &TokenBatch,
+        batch: &ForwardBatch,
         _pages: &Blocks,
         _state: Option<&View>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
-    ) -> nn::Result<Tensor> {
+    ) -> ops::Result<Tensor> {
         // A host value whose shape follows from the bucket and whose value is the step's.
         let bound = vec![batch.max_kv_len as f32; batch.tokens()];
         let bound = Tensor::from_vec(bound, (batch.tokens(), 1), &Device::Cpu)?
@@ -156,21 +156,35 @@ impl Tiny {
         Ok(shifted.broadcast_mul(&self.gain)?)
     }
 
-    fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
-        nn::functional::linear(hidden, &self.head, None, WeightOrder::NxK)
+    fn compute_logits(&self, hidden: &Tensor) -> ops::Result<Tensor> {
+        linear(hidden, &self.head, WeightOrder::NxK)
     }
 }
 
+/// Dense projection `x · weightᵀ` through `ops::gemm::Gemm` for device graph integration tests.
+fn linear(x: &Tensor, weight: &Tensor, order: WeightOrder) -> ops::Result<Tensor> {
+    let out = ops::empty((x.dims()[0], weight.dims()[0]), x.dtype())?;
+    ops::call::<ops::gemm::Gemm>(ops::gemm::Args {
+        input: ops::operand(x)?,
+        weight: ops::operand(weight)?,
+        bias: None,
+        out: ops::operand(&out)?,
+        alpha: 1.0,
+        order,
+    })?;
+    Ok(out)
+}
+
 /// The model's batch over five index columns of `rows` rows.
-fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
+fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> ForwardBatch {
     let [ids, positions, _, seq_lens, query_offsets] = columns;
 
-    TokenBatch {
+    ForwardBatch {
         token_ids: None,
         token_history: None,
         positions,
         seq_lens,
-        queries: nn::spans(&query_offsets).expect("the rows' spans"),
+        queries: ops::spans(&query_offsets).expect("the rows' spans"),
         query_offsets,
         logits_rows: ids,
         decode: true,
@@ -304,7 +318,7 @@ impl Runner for TinyRunner {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         let bucket = self
             .graphs
             .select(|bucket| bucket.holds(&batch.shape))
@@ -324,7 +338,7 @@ impl Runner for TinyRunner {
 
     fn execute(
         &mut self,
-        _batch: &Batch,
+        _batch: &ScheduleOutput,
         _tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
@@ -332,8 +346,8 @@ impl Runner for TinyRunner {
 }
 
 /// A decode batch of `ids`, whose model reads keys up to `bound`.
-fn batch(ids: &[u32], bound: u32) -> Batch {
-    Batch {
+fn batch(ids: &[u32], bound: u32) -> ScheduleOutput {
+    ScheduleOutput {
         id: BatchId(1),
         group: GroupId(0),
         function: Cow::Borrowed("decode"),
@@ -566,7 +580,7 @@ impl Runner for Copies {
         }))
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         let bucket = Bucket::step(
             "decode",
             engine::batch::StepMode::DECODE_GREEDY,
@@ -586,7 +600,7 @@ impl Runner for Copies {
 
     fn execute(
         &mut self,
-        _batch: &Batch,
+        _batch: &ScheduleOutput,
         _tables: &BlockTables,
     ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))

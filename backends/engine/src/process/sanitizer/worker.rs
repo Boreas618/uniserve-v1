@@ -54,7 +54,7 @@ use crate::process::ranks::{
     open_sanitizer_ranks, sanitizer_fixed_bytes, sanitizer_region_bytes,
 };
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::runner::step::StepRunner;
+use crate::runner::step;
 use crate::runner::{Forward, Runner as _};
 
 use super::group::{Leader, Lost, Member, Peers};
@@ -307,10 +307,10 @@ struct GoldenRank {
     region_bytes: usize,
     /// Pinned Gen 0 model, runner, kernels, launch keys, and weight load order.
     model: Arc<PackageModel>,
-    runner: StepRunner,
+    runner: step::ModelRunner,
     kernels: Arc<ops::Generation>,
     keys: Keys,
-    golden_weights: Vec<(nn::WeightKey, bool)>,
+    golden_weights: Vec<(weights::WeightKey, bool)>,
     /// Whether the offline diagnostic difference kernels have been compiled for this rank.
     differences: bool,
     watch: Arc<Watch>,
@@ -493,7 +493,7 @@ struct Opened {
 fn open_candidate(
     compiler: &crate::modules::kernels::Compiler,
     rank: &GoldenRank,
-    (aimed, experts): (&ModelRunner, &nn::family::ExpertOrder),
+    (aimed, experts): (&ModelRunner, &ops::family::ExpertOrder),
     generation: u64,
     sources: &Arc<ops::compute::Sources>,
 ) -> std::result::Result<Opened, Failure> {
@@ -533,7 +533,7 @@ fn open_candidate(
     opening.record_launches();
     {
         let _guard = opening.enter();
-        aimed.load_text(&nn::MetaWeights::new(), experts)
+        aimed.load_text(&weights::MetaWeights::new(), experts)
     }
     .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
     let open_keys: Keys = opening
@@ -561,9 +561,9 @@ fn open_candidate(
 
 type Replacement = (
     Arc<PackageModel>,
-    StepRunner,
+    step::ModelRunner,
     Option<(Arc<Storage>, usize)>,
-    Vec<(nn::WeightKey, bool)>,
+    Vec<(weights::WeightKey, bool)>,
 );
 
 struct Candidate {
@@ -2748,10 +2748,10 @@ impl Session {
 }
 
 fn weights_beside(
-    order: &[(nn::WeightKey, bool)],
-    kept: &[(nn::WeightKey, bool)],
-) -> Vec<nn::WeightKey> {
-    let mut seen: HashSet<&nn::WeightKey> = kept
+    order: &[(weights::WeightKey, bool)],
+    kept: &[(weights::WeightKey, bool)],
+) -> Vec<weights::WeightKey> {
+    let mut seen: HashSet<&weights::WeightKey> = kept
         .iter()
         .filter(|(_, writable)| !*writable)
         .map(|(key, _)| key)
@@ -2765,7 +2765,7 @@ fn weights_beside(
 
 fn forget_weights(
     rank: &GoldenRank,
-    weights: Vec<nn::WeightKey>,
+    weights: Vec<weights::WeightKey>,
 ) -> std::result::Result<(), Failure> {
     if weights.is_empty() {
         return Ok(());
@@ -3216,7 +3216,7 @@ fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
 
 #[allow(clippy::type_complexity)]
 fn run_replay_suite(
-    runner: &mut StepRunner,
+    runner: &mut step::ModelRunner,
     (cache, poison_layout, region, tables, stream, readback): (
         &Mutex<KvCacheMemory>,
         &PoisonLayout,
@@ -3301,7 +3301,7 @@ impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
 }
 
 struct RankSide<'a> {
-    runner: &'a mut StepRunner,
+    runner: &'a mut step::ModelRunner,
     cache: &'a Mutex<KvCacheMemory>,
     poison_layout: &'a PoisonLayout,
     region: &'a Arc<Storage>,
@@ -3624,7 +3624,7 @@ fn last_choices(
 /// `stream`, behind the step's forward and ahead of
 /// [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single synchronization.
 fn queue_probe_readback(
-    runner: &StepRunner,
+    runner: &step::ModelRunner,
     stream: &Stream,
     readback: &mut PinnedReadback,
     (chosen, logits): (&Tensor, &Tensor),
@@ -3719,7 +3719,7 @@ fn queue_probe_readback(
 /// Decodes a synchronized [`StagedReadback`] from its page-locked host buffer into
 /// [`StepOutputs`], converting large BF16/F16 logits buffers in parallel across bounded threads.
 fn decode_probe_readback(
-    runner: &StepRunner,
+    runner: &step::ModelRunner,
     staged: StagedReadback,
     rows: usize,
     scored: bool,

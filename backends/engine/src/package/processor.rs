@@ -117,7 +117,7 @@ impl Modules {
     }
 
     /// The modules, as the module cache holds them by their directory and digest.
-    fn load(&self) -> nn::Result<(Module, Option<Module>)> {
+    fn load(&self) -> weights::Result<(Module, Option<Module>)> {
         let package = |(directory, digest): &(String, String)| proto::config::Package {
             directory: directory.clone(),
             digest: digest.clone(),

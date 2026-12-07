@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode};
+use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
 use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
 use proto::request::RequestId;
 use storage::runtime;
@@ -64,7 +64,7 @@ impl Scheduler {
     /// its function's domain, where each holds a credit until its output is applied. `formed` is the
     /// start of the step that formed the batch: each call is charged the scheduler's time from
     /// there to its submission.
-    pub(super) fn count_submitted(&mut self, batch: &Batch, formed: Instant) {
+    pub(super) fn count_submitted(&mut self, batch: &ScheduleOutput, formed: Instant) {
         let calls = batch.requests.len() as u64;
         let waited = micros(formed.elapsed());
         add(&mut self.stats.step_counter, 1);
@@ -83,7 +83,7 @@ impl Scheduler {
     ///
     /// The batch's roundtrip is the time from its submission to its output as its workers
     /// measured it: the wait in its queue, its device time, and the copy and host time after it.
-    pub(super) fn count_batch(&mut self, batch: &Batch, output: &BatchOutput) {
+    pub(super) fn count_batch(&mut self, batch: &ScheduleOutput, output: &BatchOutput) {
         let timing = output.timing;
         let calls = output.calls.len() as u64;
         let failed = output
@@ -148,7 +148,12 @@ impl Scheduler {
     /// them, whichever rule accepted them, so a committed token equal to its draft need not be
     /// an accepted one), the rejected ones the rest, and the committed ones every token `call`
     /// committed. A call with no drafts is a decode and counts nothing here.
-    pub(super) fn count_speculation(&mut self, batch: &Batch, row: usize, call: &CallOutput) {
+    pub(super) fn count_speculation(
+        &mut self,
+        batch: &ScheduleOutput,
+        row: usize,
+        call: &CallOutput,
+    ) {
         // The call's input tokens span the query offsets of its rows: the committed token, then
         // the drafts.
         let rows = &batch.columns.rows;

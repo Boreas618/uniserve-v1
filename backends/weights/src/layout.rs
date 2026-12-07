@@ -3,8 +3,8 @@
 use half::{bf16, f16};
 use tensor::{CpuStorage, DType, Storage, Tensor};
 
-use super::store::{Layout, Rows, Tiles};
 use crate::error::{Error, Result};
+use crate::store::{Layout, Rows, Tiles};
 
 /// Validates that logical extents `shape` satisfy all divisibility and rank invariants required
 /// by [`arrange`] for `layout`.

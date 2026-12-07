@@ -18,10 +18,10 @@ static NEXT_CONTAINER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 ///
 /// The container's video stream is templated from the first unit and its
 /// audio stream from a one-sample silent AAC encoding, because both streams
-/// must exist before the MP4 header is written. [`Container::append`] shifts
+/// must exist before the MP4 header is written. [`Mp4Muxer::append`] shifts
 /// one unit's packets by the offset it is given and returns where the unit
 /// ends, the offset of the unit that follows.
-pub struct Container {
+pub struct Mp4Muxer {
     #[cfg(feature = "ffmpeg")]
     muxer: ffi::OpenMuxer,
     #[cfg(not(feature = "ffmpeg"))]
@@ -30,7 +30,7 @@ pub struct Container {
     active: bool,
 }
 
-impl Container {
+impl Mp4Muxer {
     /// Opens an empty container whose streams match the request's codecs.
     ///
     /// The audio template encodes one video frame's duration of silence.
@@ -123,7 +123,7 @@ impl Container {
 }
 
 #[cfg(not(feature = "ffmpeg"))]
-impl Drop for Container {
+impl Drop for Mp4Muxer {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
@@ -143,7 +143,7 @@ pub struct MuxSession {
     audio_rate: u32,
     /// Frames of each unit in request order; the timeline the units cover.
     unit_frames: Vec<u32>,
-    container: Option<Container>,
+    container: Option<Mp4Muxer>,
     audio: Option<Vec<u8>>,
     /// Decode time, in the video stream's time base, where the next unit
     /// starts.
@@ -221,7 +221,7 @@ impl MuxSession {
     fn append_units(&mut self, units: &[Vec<u8>]) -> Result<()> {
         for unit in units {
             if self.container.is_none() {
-                self.container = Some(Container::open(unit, self.frame_rate, self.audio_rate)?);
+                self.container = Some(Mp4Muxer::open(unit, self.frame_rate, self.audio_rate)?);
             }
             let container = self
                 .container
@@ -287,7 +287,7 @@ impl MuxSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{Container, MuxSession};
+    use super::{Mp4Muxer, MuxSession};
     use crate::Error;
 
     #[test]
@@ -357,12 +357,9 @@ mod tests {
     #[test]
     fn a_container_needs_positive_rates() {
         assert!(matches!(
-            Container::open(&[], 0, 24_000),
+            Mp4Muxer::open(&[], 0, 24_000),
             Err(Error::Invalid(_))
         ));
-        assert!(matches!(
-            Container::open(&[], 24, 0),
-            Err(Error::Invalid(_))
-        ));
+        assert!(matches!(Mp4Muxer::open(&[], 24, 0), Err(Error::Invalid(_))));
     }
 }

@@ -17,7 +17,7 @@ use proto::request::{Event, MigrationCause, RequestId};
 use storage::QueuePair;
 use storage::runtime::{self, GroupId, OwnerId};
 
-use crate::batch::{Batch, BatchId, Capacity};
+use crate::batch::{BatchId, Capacity, ScheduleOutput};
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it: the seam between the
 /// scheduler, which decides through the core's machines what each batch computes and which pages
@@ -67,7 +67,7 @@ use crate::batch::{Batch, BatchId, Capacity};
 ///   marked, and a copy's destination is written only by that copy.
 pub trait Executor: Send {
     /// Runs a batch on its group.
-    fn submit(&self, batch: Batch);
+    fn submit(&self, batch: ScheduleOutput);
 
     /// Applies a completion of the buffer pool to `group`'s device tables (the contract above),
     /// with the request it responds, if any.
@@ -303,7 +303,7 @@ pub struct GraphLimits {
 /// opening, which is how a generation that keeps the serving drafter hands the serving one on, so
 /// a scheduler opens its model again only for a generation that reads other files.
 #[derive(Clone)]
-pub struct ModelCheckpoint(pub Arc<nn::Checkpoint>);
+pub struct ModelCheckpoint(pub Arc<weights::Checkpoint>);
 
 impl PartialEq for ModelCheckpoint {
     fn eq(&self, other: &Self) -> bool {

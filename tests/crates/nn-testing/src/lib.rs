@@ -1,4 +1,4 @@
-//! Test support of the neural-network library (`nn`) and the model families (`models`): what
+//! Test support of the compute stack (`weights`, `ops`, `tensor`) and model families: what
 //! their integration tests share, stated once.
 //!
 //! - [`checkpoint`]: checkpoints a test writes, in the names the transformers and diffusers

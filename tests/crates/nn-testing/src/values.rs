@@ -1,6 +1,6 @@
 //! CPU tensors of stated values, their elements and bytes, and comparisons of them.
 
-use nn::{DType, Device, Shape, Tensor};
+use tensor::{DType, Device, Shape, Tensor};
 
 /// `values` as the little-endian bytes of `dtype`, a floating-point type, rounded to nearest
 /// even as the tensor library rounds (`ops::values::encode`).

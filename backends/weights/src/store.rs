@@ -30,13 +30,13 @@
 //! is read in ([`WeightKey::shape`]). That is the weight's whole layout, so the key alone states
 //! where every logical element lies in the bytes: what each parallel configuration holds of a
 //! tensor is its regions, and a row-major [`Layout`] is the canonical form every other layout
-//! converts from ([`arrange`](super::arrange)) and back ([`canonical`](super::canonical)).
+//! converts from ([`arrange`](crate::arrange)) and back ([`canonical`](crate::canonical)).
 //!
 //! ## Publishing
 //!
 //! Conversion happens here and nowhere else, and its output goes straight to retained storage
 //! through [`RetainedWeights`], which execution implements over the Storage Server and its
-//! device mappings. `nn` owns no device memory: a weight is the tensor the store returned for its
+//! device mappings. `weights` owns no device memory: a weight is the tensor the store returned for its
 //! key.
 //!
 //! ## Meta loading
@@ -54,8 +54,8 @@ pub use hlse::checkpoint::{Layout, Padding, Rows, Tiles};
 use sha2::{Digest, Sha256};
 use tensor::{DType, Shape, Tensor};
 
-use super::super::shards::{FileIdentity, TensorLocation};
 use crate::error::{Error, Result};
+use crate::shards::{FileIdentity, TensorLocation};
 
 /// Where a weight's bytes come from: one region of one checkpoint tensor, or whole tensors fused
 /// in order along their first axis.
@@ -462,7 +462,7 @@ impl std::hash::Hash for WeightKey {
 impl WeightKey {
     /// The region's text: every region the weight holds and the extents it is read in, as
     /// diagnostics name a weight.
-    pub(super) fn region(&self) -> String {
+    pub(crate) fn region(&self) -> String {
         let regions = self
             .regions
             .iter()

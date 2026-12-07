@@ -10,7 +10,7 @@ use hlse::interface::Interface;
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::objects::{Device, Module, Scheduler, Tensor};
 use hlse::progress::Acceptance;
-use nn::family::{ExpertOrder, ExpertShape};
+use ops::family::{ExpertOrder, ExpertShape};
 use registry::{
     Access, Extent, Fault, Handle, Handles, HostObject, Koid, ObjectEntry, Objects, Term,
     decode_borrowed, koid, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
@@ -328,7 +328,7 @@ pub(crate) struct ShapeSummary {
 /// `hlse-builtins` wasm kernels over [`MetaTensor`] views, with no-op `Module::launch` and
 /// `Graph::replay`.
 pub(crate) struct ShapeHost {
-    checkpoint: Arc<nn::Checkpoint>,
+    checkpoint: Arc<weights::Checkpoint>,
     load_format: String,
     drafts: u32,
     /// How the deployment's verifications accept drafts (`Checkpoint::acceptance`).
@@ -360,7 +360,7 @@ pub(crate) struct ShapeHost {
 
 impl ShapeHost {
     /// Creates a meta-device host for `checkpoint` using `"safetensors"` load format by default.
-    pub(crate) fn new(checkpoint: Arc<nn::Checkpoint>) -> Self {
+    pub(crate) fn new(checkpoint: Arc<weights::Checkpoint>) -> Self {
         Self {
             checkpoint,
             load_format: "safetensors".to_owned(),
@@ -747,7 +747,7 @@ impl ShapeHost {
                 dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
             }
         }
-        nn::check_arrange(name, &dims, layout).map_err(|error| error.to_string())?;
+        weights::check_arrange(name, &dims, layout).map_err(|error| error.to_string())?;
         let key = opened_key(name, axis, split);
         let read = MetaTensor::contiguous(layout.extents(&dims), read_type(stored, dtype));
         Ok(self.adopt_read(handles, read, Some(key)))
@@ -778,7 +778,7 @@ impl ShapeHost {
             }
             stated => stated.to_vec(),
         };
-        nn::check_arrange(first, &shape, layout).map_err(|error| error.to_string())?;
+        weights::check_arrange(first, &shape, layout).map_err(|error| error.to_string())?;
         let read = MetaTensor::contiguous(layout.extents(&shape), read_type(stored, dtype));
         Ok(self.adopt_read(handles, read, Some(selected_key(parts))))
     }

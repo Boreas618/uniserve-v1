@@ -1,14 +1,14 @@
 //! The rank's retained weights.
 //!
-//! A weight is converted once and kept: `nn::WeightLoader` reads a checkpoint tensor, converts
+//! A weight is converted once and kept: `weights::WeightLoader` reads a checkpoint tensor, converts
 //! it to the deployment's representation and publishes the bytes through
-//! [`nn::RetainedWeights`], which [`WeightStore`] implements over the host's Storage Server.
+//! [`weights::RetainedWeights`], which [`WeightStore`] implements over the host's Storage Server.
 //! Every later load of the same weight, by this rank, another rank of the GPU or a later
 //! epoch, is a read-only mapping of what was published.
 //!
 //! ## The key
 //!
-//! A weight is filed under the digest of [`nn::WeightKey`]'s text ([`storage_key`]): its logical
+//! A weight is filed under the digest of [`weights::WeightKey`]'s text ([`storage_key`]): its logical
 //! identity (the identity of every checkpoint file the weight was read from, the tensors, the
 //! element type the loader resolved and the layout the reading operator declares) and its
 //! regions, the indices of each logical tensor it holds. No kernel's name or revision enters it,
@@ -46,7 +46,7 @@
 //! tensors lie at their offsets when the load ends ([`WeightStore::finish`]). Every weight has
 //! a mapping of its own, a packed one included.
 //!
-//! A table a model writes after its load ([`nn::RetainedWeights::writable`]) is device storage
+//! A table a model writes after its load ([`weights::RetainedWeights::writable`]) is device storage
 //! of this process alone, since published storage is read-only.
 //!
 //! ## Allocation admission
@@ -83,10 +83,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use nn::{RetainedWeights, Shape, Tensor, WeightKey};
 use platform::{DeviceId, HandleType, Protection, Quiet, Stream};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
+use weights::{RetainedWeights, Shape, Tensor, WeightKey};
 
 use self::convert::Converter;
 pub(crate) use self::layout::refusal;
@@ -144,7 +144,7 @@ struct Pack {
     tensors: Vec<TensorRecord>,
 }
 
-/// A table a model writes after its load ([`nn::RetainedWeights::writable`]): device storage of
+/// A table a model writes after its load ([`weights::RetainedWeights::writable`]): device storage of
 /// this process alone, under the key the load asked it by.
 struct Written {
     key: WeightKey,
@@ -1450,8 +1450,8 @@ impl WeightStore {
         &self,
         outputs: &[(&WeightKey, &Shape)],
         replaced: &[Option<&WeightKey>],
-        write: &mut dyn FnMut(&[Tensor]) -> nn::Result<()>,
-    ) -> nn::Result<Vec<Tensor>> {
+        write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
+    ) -> weights::Result<Vec<Tensor>> {
         if outputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -1487,7 +1487,7 @@ impl WeightStore {
                 }
                 Ok(length)
             })
-            .collect::<nn::Result<Vec<_>>>()?;
+            .collect::<weights::Result<Vec<_>>>()?;
 
         let mut state = lock(&self.state);
         let mut existing: Vec<Option<Mapping>> = Vec::with_capacity(outputs.len());
@@ -1682,7 +1682,7 @@ impl WeightStore {
                     &cuda_device,
                 )?)
             })
-            .collect::<nn::Result<Vec<_>>>()?;
+            .collect::<weights::Result<Vec<_>>>()?;
 
         write(&writable_tensors)?;
         drop(writable_tensors);
@@ -1890,7 +1890,7 @@ impl Drop for WeightStore {
 }
 
 impl RetainedWeights for WeightStore {
-    fn retained(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Option<Tensor>> {
+    fn retained(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Option<Tensor>> {
         if let Some(layers) = self.offloaded(key) {
             let found = layers
                 .retained(key, shape)
@@ -1903,7 +1903,7 @@ impl RetainedWeights for WeightStore {
         self.find(key, shape).map_err(|error| refusal(key, error))
     }
 
-    fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+    fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> weights::Result<Tensor> {
         // The bytes a load publishes are the ones it read and converted from the checkpoint,
         // except a computed weight's (one with a provenance), which no checkpoint read gave.
         if key.provenance.is_none() {
@@ -1935,15 +1935,15 @@ impl RetainedWeights for WeightStore {
 
     /// The table lives in this process alone and is not retained: the launch that fills it
     /// runs in every load.
-    fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+    fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
         self.table(key, shape).map_err(|error| refusal(key, error))
     }
 
     fn derive(
         &self,
         outputs: &[(&WeightKey, &Shape)],
-        write: &mut dyn FnMut(&[Tensor]) -> nn::Result<()>,
-    ) -> nn::Result<Vec<Tensor>> {
+        write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
+    ) -> weights::Result<Vec<Tensor>> {
         self.derive_replacing(outputs, &[], write)
     }
 }

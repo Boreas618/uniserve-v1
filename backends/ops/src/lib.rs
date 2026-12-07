@@ -8,11 +8,13 @@ extern crate self as ops;
 pub mod abi;
 mod backend;
 mod base;
+pub mod batch;
 pub mod collective;
 pub mod comparison;
 pub mod context;
 mod dispatch;
 mod element;
+pub mod family;
 pub mod fingerprint;
 pub mod kernel;
 mod linear;
@@ -62,6 +64,8 @@ pub use backend::{
     meta_strided_at, meta_tensor, operand, retained, unread,
 };
 pub use base::{Allocator, Error, Profiler, Result};
+pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, spans};
+pub use collective::Split;
 pub use comparison::{Compared, Comparison};
 pub use context::{
     Context, ContextGuard, Generation, Group, InputCopy, Member, StepBarrier, clone_templates,

@@ -701,7 +701,7 @@ pub(crate) struct CalibratedPlan {
     /// - `[half_0, half_1]` (`rows[..B/2]` and `rows[B/2..]`) when `B >= 2`;
     /// - `[split_0]` (`T/2 + T/2` prefill split) when `B == 1`.
     pub(crate) halves: Vec<ReplayPlan>,
-    /// Union of all buckets across `full` and `halves`, so `StepRunner` profiles every bucket
+    /// Union of all buckets across `full` and `halves`, so `step::ModelRunner` profiles every bucket
     /// needed by both full and half-batch execution.
     pub(crate) all_buckets: Vec<Bucket>,
 }

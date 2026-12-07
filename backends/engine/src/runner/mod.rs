@@ -89,7 +89,7 @@
 //!
 //! | Runner | Model | Phases |
 //! | --- | --- | --- |
-//! | [`StepRunner`] | a model that declares an appended context of attention planes | every token step: prompt chunks, steps continued from the device, a token request's image encodings |
+//! | [`ModelRunner`] | a model that declares an appended context of attention planes | every token step: prompt chunks, steps continued from the device, a token request's image encodings |
 //! | [`MediaRunner`](media::MediaRunner) | a model that declares none (a diffusion pipeline) | every call of a media request, eagerly, over the request's latents in the arena and its buffers in the media region |
 
 pub mod buckets;
@@ -102,11 +102,11 @@ pub mod step;
 use platform::{Completed, Event, Lease, Pending, Recording, Stream};
 use tensor::Tensor;
 
-pub use step::StepRunner;
+pub use step::ModelRunner;
 
 use self::buckets::Bucket;
 use self::graphs::Graphs;
-use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode};
+use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
 use crate::error::Result;
 use crate::error::Waker;
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
@@ -167,11 +167,11 @@ pub struct Measure {
 
 /// A runner's member of an expert union as it leaves its runner ([`Runner::leave_union`]): what
 /// the runner's worker releases once the runner is gone.
-pub struct UnionMember(step::experts::Member);
+pub struct UnionMember(step::plan::Member);
 
 impl UnionMember {
     /// The member `member` leaving its runner.
-    pub(crate) const fn new(member: step::experts::Member) -> Self {
+    pub(crate) const fn new(member: step::plan::Member) -> Self {
         Self(member)
     }
 
@@ -203,7 +203,7 @@ pub trait Runner: Forward {
     /// yet installed in this runner's graphs (for example, cold buckets still queued for
     /// background warm-up or a reshaped generation's uncaptured cold buckets). Empty once all
     /// buckets are installed or for runners that handle lazy capture internally.
-    fn missing_buckets(&self, _batch: &Batch) -> Vec<(Bucket, u64)> {
+    fn missing_buckets(&self, _batch: &ScheduleOutput) -> Vec<(Bucket, u64)> {
         Vec::new()
     }
 
@@ -474,7 +474,7 @@ pub trait Runner: Forward {
     ///
     /// A batch no bucket holds, columns the runner refuses, or a position the tables hold no
     /// entry for, or a writable one for, where the batch writes.
-    fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket>;
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Bucket>;
 
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. Returns the outputs with the observed end of the step's work on every stream of
@@ -491,7 +491,7 @@ pub trait Runner: Forward {
     /// As [`Runner::prepare_inputs`], or the device's failure.
     fn execute(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         tables: &BlockTables,
     ) -> Result<Event<Completed, BatchOutput>>;
 
@@ -514,7 +514,7 @@ pub trait Runner: Forward {
     /// runner's [`Runner::execute`] does all of a batch's work.
     fn start(
         &mut self,
-        batch: &std::sync::Arc<Batch>,
+        batch: &std::sync::Arc<ScheduleOutput>,
         tables: &BlockTables,
         copies: &mut Option<Event<Pending>>,
         resume: Waker,

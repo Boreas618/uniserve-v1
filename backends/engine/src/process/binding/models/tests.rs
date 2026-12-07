@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use platform::Lease;
 
-use nn::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 use platform::{DeviceId, Stream};
 use storage::{Claimant, Client, Role, Scope, StorageTag};
 use tensor::{Shape, Tensor};
 use testkit::StorageServer;
+use weights::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 
 use super::{Drafting, Loaded};
 use crate::memory::client::{StorageClient, StorageLaunch};
@@ -90,14 +90,14 @@ fn rank_client(server: &StorageServer) -> (Client, Arc<StorageClient>) {
 struct Unloaded;
 
 impl ModelLoad for Unloaded {
-    fn load(&self, _: &Target, _: &dyn nn::RetainedWeights) -> Result<(), String> {
+    fn load(&self, _: &Target, _: &dyn weights::RetainedWeights) -> Result<(), String> {
         Err("the test loads no model".to_owned())
     }
 
     fn model(
         &self,
         _: &Target,
-        _: &dyn nn::RetainedWeights,
+        _: &dyn weights::RetainedWeights,
     ) -> Result<crate::runner::model::Model, String> {
         Err("the test loads no model".to_owned())
     }
@@ -123,7 +123,10 @@ fn key(directory: &Path, file: &str, tensor: &str) -> WeightKey {
         layout: Layout::ROW_MAJOR,
         tensors: vec![tensor.to_owned()],
         shape: Shape::from((ROWS, COLUMNS)),
-        regions: vec![nn::Region::whole(tensor, &[ROWS as u64, COLUMNS as u64])],
+        regions: vec![weights::Region::whole(
+            tensor,
+            &[ROWS as u64, COLUMNS as u64],
+        )],
         provenance: None,
     }
 }

@@ -8,12 +8,12 @@ use proto::checkpoint::RootFile;
 use sha2::Digest as _;
 use tensor::DType;
 
-use super::adapter::{Adapter, Fusion};
-use super::shards::Shards;
-pub use super::shards::{
+use crate::adapter::{Adapter, Fusion};
+use crate::error::{Error, Result};
+use crate::shards::Shards;
+pub use crate::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
 };
-use crate::error::{Error, Result};
 
 /// The bytes of a checkpoint tensor that a weight's bytes are gathered from: `rows` ranges of
 /// `len` bytes within the tensor's own bytes, the first at byte `start` and each `stride` bytes
@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 ///
 /// A run is the read's whole description, whatever its row count: a column block of a matrix (a
 /// tensor-parallel rank's share of every row) is one run, not a range per row, so computing a
-/// weight's runs, its key ([`super::weights::WeightKey`]) and its bounds takes time in the number
+/// weight's runs, its key ([`crate::store::WeightKey`]) and its bounds takes time in the number
 /// of runs. Only [`Checkpoint::gather`], which copies the bytes, visits the rows.
 ///
 /// A load computes its runs from the shard headers alone, so every bound a device load checks
@@ -704,7 +704,7 @@ impl Checkpoint {
     /// through here, so an adapter's edit reaches every reader of the tensor, and a tensor no
     /// adapter edits is read from its shard unchanged. The rows' reads are issued together, so
     /// a weight gathered from many tensors (a slice of each of a layer's experts) is read with
-    /// several reads in flight ([`super::reads`]).
+    /// several reads in flight ([`crate::reads`]).
     ///
     /// # Errors
     ///
@@ -737,7 +737,7 @@ impl Checkpoint {
                         .flat_map(Run::ranges)
                         .map(|range| (range.start, range.end))
                         .collect::<Vec<_>>();
-                    let fused = super::adapter::fused(&self.shards, location, delta, &ranges)?;
+                    let fused = crate::adapter::fused(&self.shards, location, delta, &ranges)?;
                     gathered[into..into + fused.len()].copy_from_slice(&fused);
                     into += fused.len();
                 }
@@ -863,7 +863,7 @@ mod tests {
     ///
     /// The format's own writer composes the file, so the test states tensors in the format's
     /// types (one the operator ABI refuses among them) and checks this crate's reading of them.
-    /// The integration tests share a writer of `nn` element types (`nn-testing`); a unit test
+    /// The integration tests share a writer of `weights` element types (`nn-testing`); a unit test
     /// of this crate cannot link a crate that depends on it.
     fn shard(directory: &Path, tensors: &[(&str, FormatDtype, &[usize], &[u8])]) {
         let views = tensors.iter().map(|(name, dtype, shape, bytes)| {

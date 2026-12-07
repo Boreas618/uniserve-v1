@@ -6,26 +6,164 @@ use std::fmt;
 
 use tensor::{DType, Shape, Tensor};
 
-use super::super::checkpoint::{Checkpoint, FileIdentity, Run, TensorLocation};
-use super::super::shards::{dim, last, numel};
-use super::layout::{arrange, check_arrange, conversion, convert, from_f32, host_bytes, to_f32};
-use super::store::{
+use crate::checkpoint::{Checkpoint, FileIdentity, Run, TensorLocation};
+use crate::error::{Error, Result};
+use crate::layout::{arrange, check_arrange, conversion, convert, from_f32, host_bytes, to_f32};
+use crate::shards::{dim, last, numel};
+use crate::store::{
     ElementRun, Layout, PartBlock, Provenance, Region, RetainedWeights, WeightKey, WeightSource,
     regions, stored_bytes,
 };
-use crate::error::{Error, Result};
+
+/// Contract for loading, converting, and publishing weights from a checkpoint into retained
+/// storage.
+///
+/// [`CheckpointLoader`] is the standard implementation backed by a [`Checkpoint`] and a
+/// [`RetainedWeights`] store; [`VarBuilder`] borrows any `&dyn WeightLoader` to scope tensor
+/// names by module path and per-module element-type pin.
+pub trait WeightLoader {
+    /// The checkpoint this loader reads.
+    fn checkpoint(&self) -> &Checkpoint;
+
+    /// Loads the weight `name` from `source` in `layout` as `shape`, returning both its tensor
+    /// and the retained [`WeightKey`] it was filed under so downstream open-time derivations can
+    /// incorporate its exact identity into their provenance.
+    ///
+    /// # Errors
+    ///
+    /// When the checkpoint lacks a tensor the source names, the source reaches past one, the
+    /// element types cannot be converted, the layout cannot be produced from the source, or the
+    /// store refuses.
+    fn load_with_key(
+        &self,
+        name: &str,
+        source: &WeightSource,
+        layout: Layout,
+        shape: &Shape,
+        pinned: Option<DType>,
+        nonzero: bool,
+    ) -> Result<(Tensor, WeightKey)>;
+
+    /// Publishes the weight-normalized form of `v` and `g` as one weight, returning both its
+    /// tensor and the retained [`WeightKey`].
+    ///
+    /// # Errors
+    ///
+    /// When a tensor is missing, the gain is not one magnitude per output channel, or an element
+    /// type is not floating point.
+    fn weight_norm_with_key(
+        &self,
+        name: &str,
+        v: &str,
+        g: &str,
+        pinned: Option<DType>,
+    ) -> Result<(Tensor, WeightKey)>;
+
+    /// The single positive scale the tensor named `tensor` holds, as the checkpoint states it.
+    ///
+    /// # Errors
+    ///
+    /// When the tensor is missing or not one floating number, or its value is zero, negative or
+    /// not finite.
+    fn tensor_scale(&self, tensor: &str) -> Result<f32>;
+
+    /// Publishes host-computed `bytes` as a retained constant weight under `producer`.
+    ///
+    /// # Errors
+    ///
+    /// When `bytes` is not `shape` elements of `dtype`, or `dtype` has no whole-byte element.
+    fn constant(
+        &self,
+        name: &str,
+        dtype: DType,
+        shape: &Shape,
+        bytes: &[u8],
+        producer: &'static str,
+    ) -> Result<Tensor>;
+
+    /// A table of `shape` elements of `dtype`, all zero, that the model writes once after the
+    /// load ([`RetainedWeights::writable`]).
+    ///
+    /// # Errors
+    ///
+    /// When `dtype` has no whole-byte element size, the table's bytes overflow, or the store
+    /// cannot hold it.
+    fn writable_zeros(&self, name: &str, dtype: DType, shape: &Shape) -> Result<Tensor>;
+
+    /// Retains a group of device-computed weights (`outputs`), each naming `(logical_name, dtype,
+    /// shape, provenance)`, through [`RetainedWeights::derive`].
+    ///
+    /// # Errors
+    ///
+    /// When an output's element type has no whole-byte width, its bytes overflow, `write` fails,
+    /// or the store refuses allocation or publication.
+    fn derive(
+        &self,
+        outputs: &[(&str, DType, &Shape, Provenance)],
+        write: &mut dyn FnMut(&[Tensor]) -> Result<()>,
+    ) -> Result<Vec<(Tensor, WeightKey)>>;
+
+    /// Loads the weight `name` from `source`, converting and publishing it the first time and
+    /// reusing it afterwards.
+    ///
+    /// `shape` is the logical extents the weight is returned in, `layout` the arrangement its
+    /// reading operator declares. `pinned` is the element type this tensor is read as whatever
+    /// the deployment states, and `nonzero` refuses an all-zero payload read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_with_key`].
+    fn load(
+        &self,
+        name: &str,
+        source: &WeightSource,
+        layout: Layout,
+        shape: &Shape,
+        pinned: Option<DType>,
+        nonzero: bool,
+    ) -> Result<Tensor> {
+        self.load_with_key(name, source, layout, shape, pinned, nonzero)
+            .map(|(tensor, _)| tensor)
+    }
+
+    /// Publishes the weight-normalized form of `v` and `g` as one weight.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::weight_norm_with_key`].
+    fn weight_norm(&self, name: &str, v: &str, g: &str, pinned: Option<DType>) -> Result<Tensor> {
+        self.weight_norm_with_key(name, v, g, pinned)
+            .map(|(tensor, _)| tensor)
+    }
+
+    /// The builder of the checkpoint's root: its tensors are named as the checkpoint names them,
+    /// and a module's are reached by pushing its path ([`VarBuilder::pp`]).
+    fn root(&self) -> VarBuilder<'_>
+    where
+        Self: Sized,
+    {
+        VarBuilder::new(self)
+    }
+}
+
+impl dyn WeightLoader + '_ {
+    /// The builder of the checkpoint's root for a dynamically dispatched loader.
+    pub fn root(&self) -> VarBuilder<'_> {
+        VarBuilder::new(self)
+    }
+}
 
 /// The boundary between a checkpoint and retained storage: converts a weight once and publishes
 /// it.
 ///
 /// A loader reads each weight's payload, converts it and publishes it to its
 /// [`RetainedWeights`] store, unless the store already holds the weight's key: then it reads
-/// nothing. What a load is follows from the store: a device's retained storage, the CPU's
-/// ([`CpuWeights`]), or a profile run's ([`MetaWeights`]), which holds every key and so makes a
+/// nothing. What a load is follows from the store: a device's retained storage, the CPU's,
+/// or a profile run's ([`MetaWeights`](crate::MetaWeights)), which holds every key and so makes a
 /// load that reads no weight's payload. Every refusal a load decides from a tensor's name,
 /// element type or extents is the same over every store; a refusal that depends on a weight's
 /// values (an all-zero matrix asked to hold a value) is made where its bytes are produced.
-pub struct WeightLoader<'a> {
+pub struct CheckpointLoader<'a> {
     /// The checkpoint the weights come from.
     checkpoint: &'a Checkpoint,
     /// Where the weights go.
@@ -35,7 +173,7 @@ pub struct WeightLoader<'a> {
     dtype: Option<DType>,
 }
 
-impl<'a> WeightLoader<'a> {
+impl<'a> CheckpointLoader<'a> {
     /// A loader over `checkpoint` publishing to `store`.
     ///
     /// `dtype` is the launch's explicit element type; with none, a weight keeps the checkpoint's
@@ -57,10 +195,45 @@ impl<'a> WeightLoader<'a> {
         self.checkpoint
     }
 
-    /// The builder of the checkpoint's root: its tensors are named as the checkpoint names them,
-    /// and a module's are reached by pushing its path ([`VarBuilder::pp`]).
-    pub fn root(&self) -> VarBuilder<'_, 'a> {
-        VarBuilder::new(self)
+    /// This loader over another checkpoint: the same store, the same element type, a different
+    /// shard set.
+    ///
+    /// A pipeline root holds one stage per subdirectory (`transformer/`, `vae/`,
+    /// `text_encoder/`, …), each with its own index and its own file identities, so a model
+    /// crate opens the root once and reads every stage through one store: a weight converted
+    /// once for one stage is reused for another and never converted twice.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Policy`] when the element type does not describe `checkpoint`.
+    pub fn reborrow<'b>(&'b self, checkpoint: &'b Checkpoint) -> Result<CheckpointLoader<'b>> {
+        self.check_policy(checkpoint)?;
+
+        Ok(CheckpointLoader {
+            checkpoint,
+            store: self.store,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Whether this loader's element type describes `checkpoint`'s weights.
+    fn check_policy(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let held = checkpoint.dtypes();
+
+        if let Some(dtype) = self.dtype {
+            for encoded in [DType::F8E4M3, DType::F4] {
+                if held.contains(&encoded) {
+                    return Err(Error::policy(format!(
+                        "this checkpoint holds {} encoded weights, which a {} element type does \
+                         not describe; encoded weights are read by the stage's declaration, not \
+                         by an element type",
+                        ops::abi::name(encoded),
+                        ops::abi::name(dtype)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The weight already held under `key`, as `shape` elements of its type.
@@ -87,39 +260,77 @@ impl<'a> WeightLoader<'a> {
         held(key, shape, tensor)
     }
 
-    /// Loads the weight `name` from `source`, converting and publishing it the first time and
-    /// reusing it afterwards.
+    /// Publishes bytes this loader computes, under a key it built, and returns the weight.
     ///
-    /// `shape` is the logical extents the weight is returned in, `layout` the arrangement its
-    /// reading operator declares. `pinned` is the element type this tensor is read as whatever
-    /// the deployment states: a representation the model pins per tensor (the reference keeps a
-    /// timestep embedding in FP32 and a modulation projection in BF16 at every preset) wins over
-    /// the loader's policy, and it is part of the retained key. `nonzero` asks that the tensor
-    /// hold a value: a matrix that multiplies the hidden state is never all zero in a trained or
-    /// a calibrated checkpoint, so an all-zero read of the bytes this load holds is refused by
-    /// name, where a norm's scale or a bias may legitimately be zero and is not asked.
-    ///
-    /// # Errors
-    ///
-    /// When the checkpoint lacks a tensor the source names, the source reaches past one, the
-    /// element types cannot be converted, the layout cannot be produced from the source, or the
-    /// store refuses.
-    pub fn load(
+    /// A key already held is returned without calling `bytes`.
+    pub(crate) fn publish_computed<'c>(
         &self,
-        name: &str,
-        source: &WeightSource,
-        layout: Layout,
+        key: &WeightKey,
         shape: &Shape,
-        pinned: Option<DType>,
-        nonzero: bool,
+        bytes: impl FnOnce(&Self) -> Result<Cow<'c, [u8]>>,
     ) -> Result<Tensor> {
-        self.load_with_key(name, source, layout, shape, pinned, nonzero)
-            .map(|(tensor, _)| tensor)
+        if let Some(weight) = self.retained(key, shape)? {
+            return Ok(weight);
+        }
+        self.publish_with(key, shape, bytes)
     }
 
-    /// As [`Self::load`], also returning the retained [`WeightKey`] the tensor was loaded under so
-    /// downstream open-time derivations can incorporate its exact identity into their provenance.
-    pub fn load_with_key(
+    /// The identity of each of `names`' files, in order.
+    pub(crate) fn identities(&self, names: &[String]) -> Result<Vec<FileIdentity>> {
+        names
+            .iter()
+            .map(|name| {
+                self.checkpoint
+                    .identity(name)
+                    .cloned()
+                    .ok_or_else(|| Error::MissingTensor(name.clone()))
+            })
+            .collect()
+    }
+
+    /// The element type the weight of the checkpoint tensors `names`, stored as `checkpoint`,
+    /// is retained as.
+    fn target_dtype(
+        &self,
+        names: &[String],
+        checkpoint: DType,
+        pinned: Option<DType>,
+    ) -> Result<DType> {
+        // A pin is the model's statement about this tensor; the policy is the deployment's about
+        // every tensor it reads. The pin wins, because a representation the reference fixes at
+        // every preset is not a property of the deployment.
+        let dtype = pinned.or(self.dtype).unwrap_or(checkpoint);
+
+        // A representation that is not converted (BF16 kept as BF16, a packed NVFP4 field of
+        // bytes kept as bytes) is read as it is; only a stated change goes through `convert`.
+        if dtype == checkpoint {
+            return Ok(dtype);
+        }
+        if !dtype.is_float() || !checkpoint.is_float() {
+            return Err(Error::weight(
+                names.first().map(String::as_str).unwrap_or(""),
+                format!(
+                    "converting {} to {} is not a floating-point conversion",
+                    ops::abi::name(checkpoint),
+                    ops::abi::name(dtype)
+                ),
+            ));
+        }
+        Ok(dtype)
+    }
+
+    /// The payload bytes of `runs`, concatenated in order ([`Checkpoint::gather`]).
+    pub(crate) fn gather(&self, runs: &[Run<'_>]) -> Result<Vec<u8>> {
+        self.checkpoint.gather(runs)
+    }
+}
+
+impl WeightLoader for CheckpointLoader<'_> {
+    fn checkpoint(&self) -> &Checkpoint {
+        self.checkpoint
+    }
+
+    fn load_with_key(
         &self,
         name: &str,
         source: &WeightSource,
@@ -249,36 +460,7 @@ impl<'a> WeightLoader<'a> {
         Ok((weight, key))
     }
 
-    /// Publishes the weight-normalized form of `v` and `g` as one weight.
-    ///
-    /// A checkpoint stores a weight-normalized convolution as two tensors: `v` with the weight's
-    /// extents and `g` with one magnitude per output channel (PyTorch keeps it as
-    /// `[channels, 1, 1]`). The weight the convolution reads is `v · g / ‖v‖`, where the norm
-    /// reduces every axis but the first per channel; it is computed once at loading, so a loaded
-    /// model never holds the pair. The computation is FP32 and the result keeps the checkpoint's
-    /// element type unless `pinned` or the loader's policy states another. Its extents are
-    /// `v`'s, as the header states them.
-    ///
-    /// `name` is the logical tensor the key records; the key also names both sources, so it
-    /// cannot be confused with a plain region of either.
-    ///
-    /// # Errors
-    ///
-    /// When a tensor is missing, the gain is not one magnitude per output channel, or an element
-    /// type is not floating point.
-    pub fn weight_norm(
-        &self,
-        name: &str,
-        v: &str,
-        g: &str,
-        pinned: Option<DType>,
-    ) -> Result<Tensor> {
-        self.weight_norm_with_key(name, v, g, pinned)
-            .map(|(tensor, _)| tensor)
-    }
-
-    /// As [`Self::weight_norm`], also returning the retained [`WeightKey`].
-    pub fn weight_norm_with_key(
+    fn weight_norm_with_key(
         &self,
         name: &str,
         v: &str,
@@ -363,68 +545,7 @@ impl<'a> WeightLoader<'a> {
         Ok((weight, key))
     }
 
-    /// This loader over another checkpoint: the same store, the same element type, a different
-    /// shard set.
-    ///
-    /// A pipeline root holds one stage per subdirectory (`transformer/`, `vae/`,
-    /// `text_encoder/`, …), each with its own index and its own file identities, so a model
-    /// crate opens the root once and reads every stage through one store: a weight converted
-    /// once for one stage is reused for another and never converted twice.
-    ///
-    /// The element type is the loader's, not the stage's, so a stage it does not describe is
-    /// refused here: a stage whose weights are an FP8 or NVFP4 encoding is read by its
-    /// declaration ([`Self::declare`]), and an element type stated over it would read weights as
-    /// something they are not. A model that needs two element types builds two loaders over the
-    /// same store.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Policy`] when the element type does not describe `checkpoint`.
-    pub fn reborrow<'b>(&'b self, checkpoint: &'b Checkpoint) -> Result<WeightLoader<'b>> {
-        self.check_policy(checkpoint)?;
-
-        Ok(WeightLoader {
-            checkpoint,
-            store: self.store,
-            dtype: self.dtype,
-        })
-    }
-
-    /// Whether this loader's element type describes `checkpoint`'s weights.
-    fn check_policy(&self, checkpoint: &Checkpoint) -> Result<()> {
-        let held = checkpoint.dtypes();
-
-        if let Some(dtype) = self.dtype {
-            for encoded in [DType::F8E4M3, DType::F4] {
-                if held.contains(&encoded) {
-                    return Err(Error::policy(format!(
-                        "this checkpoint holds {} encoded weights, which a {} element type does \
-                         not describe; encoded weights are read by the stage's declaration, not \
-                         by an element type",
-                        ops::abi::name(encoded),
-                        ops::abi::name(dtype)
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The single positive scale the tensor named `tensor` holds, as the checkpoint states it.
-    ///
-    /// Both tensor scales a calibrated NVFP4 export writes (the weight's `weight_scale_2` and
-    /// the activation's `input_scale`) are one positive float each, as are the two of a
-    /// per-tensor FP8 projection, and a loader that synthesized one would encode at an invented
-    /// magnitude. A projection reads its weight's scale to build the product's `alpha` and its
-    /// activation's to build the encoder's operand; the reciprocals are its callers'.
-    ///
-    /// The tensor must be one floating number by its header.
-    ///
-    /// # Errors
-    ///
-    /// When the tensor is missing or not one floating number, or its value is zero, negative or
-    /// not finite.
-    pub fn tensor_scale(&self, tensor: &str) -> Result<f32> {
+    fn tensor_scale(&self, tensor: &str) -> Result<f32> {
         let location = self.checkpoint.locate(tensor)?;
         if numel(&location.shape) != 1 || !location.dtype.is_float() {
             return Err(Error::weight(
@@ -448,34 +569,7 @@ impl<'a> WeightLoader<'a> {
         Ok(scale)
     }
 
-    /// Publishes bytes this loader computes, under a key it built, and returns the weight.
-    ///
-    /// A key already held is returned without calling `bytes`.
-    pub(crate) fn publish_computed<'c>(
-        &self,
-        key: &WeightKey,
-        shape: &Shape,
-        bytes: impl FnOnce(&Self) -> Result<Cow<'c, [u8]>>,
-    ) -> Result<Tensor> {
-        if let Some(weight) = self.retained(key, shape)? {
-            return Ok(weight);
-        }
-        self.publish_with(key, shape, bytes)
-    }
-
-    /// Publishes host-computed bytes as a weight, without a checkpoint tensor behind them.
-    ///
-    /// The rotary frequency table is such a weight: `inv_freq` is computed once at loading from
-    /// `rope_theta` and `rope_scaling`, and the operator that reads it reads a device weight, so
-    /// it takes the same retained-storage path as a checkpoint weight. There is no file to name
-    /// it, so the key states the **provenance**: the class that computed it, `producer`, and a
-    /// digest of the bytes it produced. Two computations of the same numbers share one retained
-    /// weight; two that compute different numbers under one name never do.
-    ///
-    /// # Errors
-    ///
-    /// When `bytes` is not `shape` elements of `dtype`, or `dtype` has no whole-byte element.
-    pub fn constant(
+    fn constant(
         &self,
         name: &str,
         dtype: DType,
@@ -503,20 +597,7 @@ impl<'a> WeightLoader<'a> {
         self.publish_computed(&key, shape, |_| Ok(Cow::Borrowed(bytes)))
     }
 
-    /// A table of `shape` elements of `dtype`, all zero, that the model writes once after the
-    /// load ([`RetainedWeights::writable`]).
-    ///
-    /// It stays writable on the device, and it is this process's own: no later load reads it
-    /// back, because the launch that fills it runs in every load. So its key is `name` in
-    /// `shape` with no provenance: there is no retained weight for a digest of its bytes to
-    /// tell apart, and the store zeroes the table itself, so no load produces its bytes on the
-    /// host.
-    ///
-    /// # Errors
-    ///
-    /// When `dtype` has no whole-byte element size, the table's bytes overflow, or the store
-    /// cannot hold it.
-    pub fn writable_zeros(&self, name: &str, dtype: DType, shape: &Shape) -> Result<Tensor> {
+    fn writable_zeros(&self, name: &str, dtype: DType, shape: &Shape) -> Result<Tensor> {
         constant_bytes(name, dtype, shape)?;
 
         let key = computed_key(name, dtype, shape);
@@ -524,18 +605,7 @@ impl<'a> WeightLoader<'a> {
         held(&key, shape, tensor)
     }
 
-    /// Retains a group of device-computed weights (`outputs`), each naming `(logical_name, dtype,
-    /// shape, provenance)`, through [`RetainedWeights::derive`].
-    ///
-    /// When the store already retains every output under its key, `write` is not called and the
-    /// retained read-only tensors are returned directly; otherwise `write` populates zeroed
-    /// writable device tensors in output order and the store publishes them read-only.
-    ///
-    /// # Errors
-    ///
-    /// When an output's element type has no whole-byte width, its bytes overflow, `write` fails,
-    /// or the store refuses allocation or publication.
-    pub fn derive(
+    fn derive(
         &self,
         outputs: &[(&str, DType, &Shape, Provenance)],
         write: &mut dyn FnMut(&[Tensor]) -> Result<()>,
@@ -569,55 +639,6 @@ impl<'a> WeightLoader<'a> {
             .zip(outputs.iter().map(|(_, _, shape, _)| *shape))
             .map(|((tensor, key), shape)| Ok((held(&key, shape, tensor)?, key)))
             .collect()
-    }
-
-    /// The identity of each of `names`' files, in order.
-    pub(crate) fn identities(&self, names: &[String]) -> Result<Vec<FileIdentity>> {
-        names
-            .iter()
-            .map(|name| {
-                self.checkpoint
-                    .identity(name)
-                    .cloned()
-                    .ok_or_else(|| Error::MissingTensor(name.clone()))
-            })
-            .collect()
-    }
-
-    /// The element type the weight of the checkpoint tensors `names`, stored as `checkpoint`,
-    /// is retained as.
-    fn target_dtype(
-        &self,
-        names: &[String],
-        checkpoint: DType,
-        pinned: Option<DType>,
-    ) -> Result<DType> {
-        // A pin is the model's statement about this tensor; the policy is the deployment's about
-        // every tensor it reads. The pin wins, because a representation the reference fixes at
-        // every preset is not a property of the deployment.
-        let dtype = pinned.or(self.dtype).unwrap_or(checkpoint);
-
-        // A representation that is not converted (BF16 kept as BF16, a packed NVFP4 field of
-        // bytes kept as bytes) is read as it is; only a stated change goes through `convert`.
-        if dtype == checkpoint {
-            return Ok(dtype);
-        }
-        if !dtype.is_float() || !checkpoint.is_float() {
-            return Err(Error::weight(
-                names.first().map(String::as_str).unwrap_or(""),
-                format!(
-                    "converting {} to {} is not a floating-point conversion",
-                    ops::abi::name(checkpoint),
-                    ops::abi::name(dtype)
-                ),
-            ));
-        }
-        Ok(dtype)
-    }
-
-    /// The payload bytes of `runs`, concatenated in order ([`Checkpoint::gather`]).
-    pub(crate) fn gather(&self, runs: &[Run<'_>]) -> Result<Vec<u8>> {
-        self.checkpoint.gather(runs)
     }
 }
 
@@ -1004,21 +1025,21 @@ fn row_run<'a>(
 /// The class the constants a module computes are filed under: the producer of their retained
 /// keys. Its text is part of every stored key of such a constant, so it does not follow the
 /// type's name.
-const PRODUCER: &str = "nn::weights::Scope";
+const PRODUCER: &str = "weights::VarBuilder";
 
-/// One module's view of a loader: the module's path, and the tensors named under it.
+/// One module's view of a [`WeightLoader`]: the module's path, and the tensors named under it.
 #[derive(Clone)]
-pub struct VarBuilder<'l, 'a> {
-    loader: &'l WeightLoader<'a>,
+pub struct VarBuilder<'l> {
+    loader: &'l dyn WeightLoader,
     /// The module's path in the checkpoint; empty at the root.
     path: String,
     /// The element type every tensor under this builder is read as, when the module pins one.
     dtype: Option<DType>,
 }
 
-impl<'l, 'a> VarBuilder<'l, 'a> {
+impl<'l> VarBuilder<'l> {
     /// The builder of `loader`'s checkpoint root.
-    pub(crate) fn new(loader: &'l WeightLoader<'a>) -> Self {
+    pub fn new(loader: &'l dyn WeightLoader) -> Self {
         Self {
             loader,
             path: String::new(),
@@ -1027,7 +1048,7 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
     }
 
     /// The module path this builder names its tensors under: the path a module states its
-    /// profiler range with ([`crate::profiler::range`]).
+    /// profiler range with ([`ops::profiler::range`]).
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -1213,12 +1234,12 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
     }
 
     /// The loader, for a module that reads its own packed fields.
-    pub fn loader(&self) -> &'l WeightLoader<'a> {
+    pub fn loader(&self) -> &'l dyn WeightLoader {
         self.loader
     }
 }
 
-impl fmt::Debug for VarBuilder<'_, '_> {
+impl fmt::Debug for VarBuilder<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("VarBuilder")
@@ -1232,8 +1253,8 @@ impl fmt::Debug for VarBuilder<'_, '_> {
 mod tests {
     use std::ops::Range;
 
-    use super::super::store::{Rows, Tiles};
     use super::*;
+    use crate::store::{Rows, Tiles};
 
     #[test]
     fn a_key_names_the_checkpoint_the_type_the_layout_and_the_region() {
@@ -1267,11 +1288,11 @@ mod tests {
 
         // A computed weight adds its provenance last.
         let computed = WeightKey {
-            provenance: Some(Provenance::computed("nn::Linear", &[1, 2, 3])),
+            provenance: Some(Provenance::computed("weights::Linear", &[1, 2, 3])),
             ..key
         };
         let text = computed.to_string();
-        let tail = text.split("|computed:nn::Linear:").nth(1).unwrap();
+        let tail = text.split("|computed:weights::Linear:").nth(1).unwrap();
         assert_eq!(tail.len(), 64, "a SHA-256 digest in hexadecimal");
     }
 

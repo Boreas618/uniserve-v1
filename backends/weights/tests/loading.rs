@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nn::weights::{PartBlock, arrange, check_arrange};
-use nn::{
-    Checkpoint, DType, Device, Layout, Library, MetaWeights, PipelineIndex, Rows, Shape, Source,
-    Tensor, Tiles, WeightKey, WeightLoader, WeightSource,
-};
 use nn_testing::{CpuWeights, Stored, encode, stored, values, write_checkpoint, write_file};
 use proto::checkpoint::RootFile;
+use weights::{
+    Checkpoint, CheckpointLoader, DType, Device, Layout, Library, MetaWeights, PartBlock,
+    PipelineIndex, Rows, Shape, Source, Tensor, Tiles, WeightKey, WeightLoader, WeightSource,
+    arrange, check_arrange,
+};
 
 /// The local directory `directory`.
 fn local(directory: &Path) -> Source {
@@ -39,7 +39,7 @@ fn region(tensor: &str, shape: impl Into<Shape>) -> WeightSource {
 }
 
 /// A plain load of `source` as `shape`, row-major, unpinned and not asked to hold a value.
-fn load(loader: &WeightLoader<'_>, source: &WeightSource, shape: impl Into<Shape>) -> Tensor {
+fn load(loader: &dyn WeightLoader, source: &WeightSource, shape: impl Into<Shape>) -> Tensor {
     loader
         .load(
             "weight",
@@ -547,14 +547,14 @@ fn a_region_is_converted_once_and_reused_by_its_key() {
     let store = CpuWeights::new();
 
     // The launch states FP32, so the BF16 tensor is converted, once.
-    let loader = WeightLoader::new(&checkpoint, &store, Some(DType::F32));
+    let loader = CheckpointLoader::new(&checkpoint, &store, Some(DType::F32));
     let first = load(&loader, &region("weight", (2, 4)), (2, 4));
     assert_eq!((first.dtype(), first.dims()), (DType::F32, &[2, 4][..]));
     assert_eq!(values(&first), numbers);
     assert_eq!(store.keys().len(), 1);
 
     // The same weight is served from retained storage by another loader: no second publish.
-    let loader = WeightLoader::new(&checkpoint, &store, Some(DType::F32));
+    let loader = CheckpointLoader::new(&checkpoint, &store, Some(DType::F32));
     let second = load(&loader, &region("weight", (2, 4)), (2, 4));
     assert_eq!(values(&second), numbers);
     assert_eq!(store.keys().len(), 1);
@@ -591,7 +591,7 @@ fn reads_of_the_same_rows_are_one_weight() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
 
     // Rows 1 and 2 as elements 4..12.
     let flat = WeightSource::Region {
@@ -643,7 +643,7 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, Some(DType::F32));
+    let loader = CheckpointLoader::new(&checkpoint, &store, Some(DType::F32));
 
     // `up` before `gate`, concatenated in part order.
     let parts = vec!["up".to_owned(), "gate".to_owned()];
@@ -713,7 +713,7 @@ fn a_strided_row_parallel_shard_gathers_its_columns() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
 
     let columns = |first: u64| WeightSource::Strided {
         tensor: "o_proj.weight".to_owned(),
@@ -756,8 +756,8 @@ fn a_region_of_zeros_is_refused_when_the_load_asks_for_a_value() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-    let asked = |loader: &WeightLoader<'_>, tensor: &str, nonzero: bool| {
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
+    let asked = |loader: &dyn WeightLoader, tensor: &str, nonzero: bool| {
         loader.load(
             tensor,
             &region(tensor, (2, 2)),
@@ -783,7 +783,7 @@ fn a_region_of_zeros_is_refused_when_the_load_asks_for_a_value() {
 
     // A meta loader reads no payload, so the zeros are not there for it to refuse.
     let store = MetaWeights::new();
-    let meta = WeightLoader::new(&checkpoint, &store, None);
+    let meta = CheckpointLoader::new(&checkpoint, &store, None);
     asked(&meta, "v_proj.weight", true).unwrap();
 }
 
@@ -806,7 +806,7 @@ fn a_weight_normalized_convolution_is_computed_once_at_load() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
 
     // v · g / ‖v‖ per channel: [3, 4] · 5/5 and [0, 1] · 10/1.
     let weight = loader.root().pp("conv").weight_norm("weight").unwrap();
@@ -841,7 +841,7 @@ fn a_computed_weight_is_named_by_its_provenance_and_not_by_its_label_alone() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
 
     let (name, shape) = ("denoiser.video.student_heads.weight", Shape::from(2));
     let (base, reference) = (
@@ -891,7 +891,7 @@ fn a_builder_names_its_constants_by_its_module_path_and_encodes_their_type() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
     let vb = loader.root().pp("model").pp("rotary_emb");
     assert_eq!(vb.path(), "model.rotary_emb");
     assert_eq!(vb.name("inv_freq"), "model.rotary_emb.inv_freq");
@@ -937,7 +937,7 @@ fn a_builder_names_its_constants_by_its_module_path_and_encodes_their_type() {
             "{key}"
         );
         assert!(
-            key.to_string().contains("|computed:nn::weights::Scope:"),
+            key.to_string().contains("|computed:weights::VarBuilder:"),
             "{key}"
         );
     }
@@ -1079,7 +1079,10 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
     assert_eq!(expanded.len(), 128 * 4);
     for r in 0..64 {
         for c in 0..4 {
-            assert_eq!(expanded[c + (r % 32) * 16 + (r / 32) * 4], small_src[(r / 32) * 4 + c]);
+            assert_eq!(
+                expanded[c + (r % 32) * 16 + (r / 32) * 4],
+                small_src[(r / 32) * 4 + c]
+            );
         }
     }
     assert_eq!(expanded.iter().filter(|&&b| b != 0).count(), 64 * 4);
@@ -1260,7 +1263,7 @@ fn weight_loader_publishes_arranged_layouts_under_distinct_keys() {
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = CheckpointLoader::new(&checkpoint, &store, None);
 
     let swizzled_layout = Layout::new(Rows::Stored, Tiles::Swizzled);
     let swizzled = loader
@@ -1304,7 +1307,7 @@ fn weight_loader_publishes_arranged_layouts_under_distinct_keys() {
 
     // Meta loader agrees on held extents for swizzled and block-K layouts without reading payloads.
     let meta_store = MetaWeights::new();
-    let meta = WeightLoader::new(&checkpoint, &meta_store, None);
+    let meta = CheckpointLoader::new(&checkpoint, &meta_store, None);
     let meta_swizzled = meta
         .load(
             "w_scale",
@@ -1340,7 +1343,7 @@ fn a_loader_borrows_another_stage_s_checkpoint_and_keeps_the_store() {
     let transformer = Checkpoint::open(&transformer).unwrap();
     let vae = Checkpoint::open(&vae).unwrap();
     let store = CpuWeights::new();
-    let loader = WeightLoader::new(&transformer, &store, Some(DType::F32));
+    let loader = CheckpointLoader::new(&transformer, &store, Some(DType::F32));
 
     let first = load(&loader, &region("weight", 2), 2);
     let second = load(&loader.reborrow(&vae).unwrap(), &region("weight", 2), 2);
@@ -1365,7 +1368,10 @@ fn a_loader_borrows_another_stage_s_checkpoint_and_keeps_the_store() {
     );
     let encoded = Checkpoint::open(&encoded).unwrap();
     let refused = loader.reborrow(&encoded).err().unwrap();
-    assert!(matches!(refused, nn::Error::Policy { .. }), "{refused}");
+    assert!(
+        matches!(refused, weights::Error::Policy { .. }),
+        "{refused}"
+    );
 }
 
 // ---- Meta loads -------------------------------------------------------------------------------
@@ -1394,7 +1400,7 @@ fn dense_checkpoint(directory: &Path) -> Checkpoint {
 /// Every kind of dense load, in one order: a pinned region, a strided column block, fused
 /// parts, a tensor-parallel block of each part, a weight-normalized weight and a computed
 /// constant; each as its element type and extents.
-fn dense_loads(loader: &WeightLoader<'_>) -> Vec<(DType, Vec<usize>)> {
+fn dense_loads(loader: &dyn WeightLoader) -> Vec<(DType, Vec<usize>)> {
     let parts = vec!["experts.0.up".to_owned(), "experts.0.gate".to_owned()];
     let fused = |shape: (usize, usize), block| {
         loader
@@ -1473,7 +1479,7 @@ fn a_meta_load_returns_what_a_load_of_the_payload_returns() {
 
     let store = MetaWeights::new();
 
-    let meta = WeightLoader::new(&checkpoint, &store, None);
+    let meta = CheckpointLoader::new(&checkpoint, &store, None);
     let from_headers = dense_loads(&meta);
     assert_eq!(
         checkpoint.reading().0,
@@ -1482,7 +1488,7 @@ fn a_meta_load_returns_what_a_load_of_the_payload_returns() {
     );
 
     let store = CpuWeights::new();
-    let from_payload = dense_loads(&WeightLoader::new(&checkpoint, &store, None));
+    let from_payload = dense_loads(&CheckpointLoader::new(&checkpoint, &store, None));
     assert_eq!(from_headers, from_payload);
     assert_eq!(
         from_headers,
@@ -1525,9 +1531,9 @@ fn a_meta_load_refuses_what_the_header_contradicts() {
     let directory = tempfile::tempdir().unwrap();
     let checkpoint = dense_checkpoint(directory.path());
     let store = CpuWeights::new();
-    let payload = WeightLoader::new(&checkpoint, &store, None);
+    let payload = CheckpointLoader::new(&checkpoint, &store, None);
     let store = MetaWeights::new();
-    let meta = WeightLoader::new(&checkpoint, &store, None);
+    let meta = CheckpointLoader::new(&checkpoint, &store, None);
 
     let past = region("proj.weight", (8, 8));
     let tails = WeightSource::Parts {
@@ -1549,7 +1555,7 @@ fn a_meta_load_refuses_what_the_header_contradicts() {
             Layout::new(Rows::Stored, Tiles::BlockMajorK),
         ),
     ] {
-        let refusal = |loader: &WeightLoader<'_>| {
+        let refusal = |loader: &dyn WeightLoader| {
             loader
                 .load("weight", source, layout, &Shape::from(shape), None, false)
                 .unwrap_err()
@@ -1558,7 +1564,7 @@ fn a_meta_load_refuses_what_the_header_contradicts() {
         assert_eq!(refusal(&meta), refusal(&payload));
     }
 
-    let gain = |loader: &WeightLoader<'_>| {
+    let gain = |loader: &dyn WeightLoader| {
         loader
             .weight_norm("conv.weight", "conv.weight_v", "proj.weight", None)
             .unwrap_err()
@@ -1585,8 +1591,8 @@ fn a_tensor_scale_is_refused_by_its_value_over_every_store() {
     let (store, meta) = (CpuWeights::new(), MetaWeights::new());
 
     for loader in [
-        WeightLoader::new(&checkpoint, &store, None),
-        WeightLoader::new(&checkpoint, &meta, None),
+        CheckpointLoader::new(&checkpoint, &store, None),
+        CheckpointLoader::new(&checkpoint, &meta, None),
     ] {
         let refused = loader.tensor_scale("proj.weight_scale_2").unwrap_err();
         assert!(

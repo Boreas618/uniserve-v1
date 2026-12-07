@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex};
 use hlse_core::scheduler::Sequencer;
 
 use super::messages::MainProcessRequest;
-use crate::batch::Batch;
+use crate::batch::ScheduleOutput;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use super::peers::Remote;
@@ -185,18 +185,18 @@ impl Route {
     ///
     /// [`Error::Invalid`] when nothing here serves the batch's group and phase, or a rank it
     /// names; what a queue or a peer link refuses.
-    pub fn submit(&self, batch: Batch) -> Result<Submission> {
+    pub fn submit(&self, batch: ScheduleOutput) -> Result<Submission> {
         self.numbered(Arc::new(batch))
     }
 
-    /// Hands a shared `Arc<Batch>` to every rank of its group without cloning the batch on the
+    /// Hands a shared `Arc<ScheduleOutput>` to every rank of its group without cloning the batch on the
     /// scheduler hot path (`WorkerExecutor::submit`).
-    pub(crate) fn submit_shared(&self, batch: Arc<Batch>) -> Result<Submission> {
+    pub(crate) fn submit_shared(&self, batch: Arc<ScheduleOutput>) -> Result<Submission> {
         self.numbered(batch)
     }
 
     /// Numbers `batch` for its group and hands it to the group's ranks.
-    fn numbered(&self, batch: Arc<Batch>) -> Result<Submission> {
+    fn numbered(&self, batch: Arc<ScheduleOutput>) -> Result<Submission> {
         let group = self.group(batch.group)?;
         let mut next = lock(&group.next);
 
@@ -220,7 +220,12 @@ impl Route {
     /// its ranks serve (a text encoding on a group whose text encoder lies on another host, a
     /// video encode round whose units no rank here decoded). Host work the scheduler node
     /// passed this process to run once is refused when nothing here serves it.
-    pub(super) fn run(&self, sequence: u64, batch: Batch, pass: bool) -> Result<Submission> {
+    pub(super) fn run(
+        &self,
+        sequence: u64,
+        batch: ScheduleOutput,
+        pass: bool,
+    ) -> Result<Submission> {
         let group = self.group(batch.group)?;
         let once = group
             .host_work(&batch, pass)?
@@ -445,7 +450,7 @@ impl Group {
     /// (module documentation): `None` for any other job; otherwise whether every process runs
     /// it ([`crate::batch::StepMode::dealt`]) and the rank of this node that runs it, the first
     /// of this node's workers of the group that serves its phase, `None` when none here does.
-    fn host_work(&self, batch: &Batch, pass: bool) -> Result<Option<(bool, Option<u32>)>> {
+    fn host_work(&self, batch: &ScheduleOutput, pass: bool) -> Result<Option<(bool, Option<u32>)>> {
         let mode = batch.shape.mode;
         if pass || !mode.host || batch.media.is_empty() || alone(batch)?.is_some() {
             return Ok(None);
@@ -473,7 +478,7 @@ impl Group {
 
     /// Whether the group's ranks can take `batch`: a rank it names is one of this node's
     /// workers and serves its function, and a batch that is not passed has a rank to run it.
-    fn check(&self, batch: &Batch, pass: bool) -> Result<()> {
+    fn check(&self, batch: &ScheduleOutput, pass: bool) -> Result<()> {
         if pass {
             return Ok(());
         }
@@ -506,7 +511,7 @@ impl Group {
     /// the ranks that run it run it, and the others pass its number. The peers take it first: it
     /// travels while this node's workers prepare their inputs, and the ranks' collectives meet
     /// in the batch's forward.
-    fn hand(&self, sequence: u64, batch: Arc<Batch>, pass: bool) -> Result<Submission> {
+    fn hand(&self, sequence: u64, batch: Arc<ScheduleOutput>, pass: bool) -> Result<Submission> {
         let named = if pass { None } else { alone(&batch)? };
         let host = self.host_work(&batch, pass)?;
 
@@ -521,7 +526,7 @@ impl Group {
         };
 
         // Host work this node runs is named in its rows as the rank that runs it; the links take
-        // the batch as the scheduler formed it and name their own. Share one `Arc<Batch>` across
+        // the batch as the scheduler formed it and name their own. Share one `Arc<ScheduleOutput>` across
         // all local workers so TP dispatch performs zero per-rank deep clones on the hot path.
         let here = host.and_then(|(_, rank)| rank);
         let named = named.or(here);

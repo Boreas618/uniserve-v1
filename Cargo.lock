@@ -1350,7 +1350,6 @@ dependencies = [
  "indexmap 2.14.0",
  "libc",
  "media",
- "nn",
  "nn-testing",
  "nvtx",
  "ops",
@@ -1378,6 +1377,7 @@ dependencies = [
  "toml 1.1.3+spec-1.1.0",
  "tracing",
  "wat",
+ "weights",
 ]
 
 [[package]]
@@ -3091,36 +3091,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
-name = "nn"
-version = "2.0.0"
-dependencies = [
- "half",
- "hlse",
- "indexmap 2.14.0",
- "nn-testing",
- "ops",
- "proto",
- "safetensors",
- "serde",
- "serde_json",
- "service",
- "sha2",
- "tempfile",
- "tensor",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "nn-testing"
 version = "2.0.0"
 dependencies = [
  "builder",
  "hf-hub",
- "nn",
  "ops",
  "proto",
  "safetensors",
  "serde_json",
+ "tensor",
+ "weights",
 ]
 
 [[package]]
@@ -4983,7 +4964,6 @@ dependencies = [
  "hlse-core",
  "hlse-testing",
  "media",
- "nn",
  "nn-testing",
  "ops",
  "platform",
@@ -5000,6 +4980,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasmtime",
+ "weights",
 ]
 
 [[package]]
@@ -6120,6 +6101,26 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "weights"
+version = "2.0.0"
+dependencies = [
+ "half",
+ "hlse",
+ "indexmap 2.14.0",
+ "nn-testing",
+ "ops",
+ "proto",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "service",
+ "sha2",
+ "tempfile",
+ "tensor",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "widestring"

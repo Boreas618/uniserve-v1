@@ -1,9 +1,9 @@
 //! The input values execution passes a model: the index columns of a causal batch
-//! ([`TokenBatch`]), and the plain values of a video pipeline's rules and media formats.
+//! ([`ForwardBatch`]), and the plain values of a video pipeline's rules and media formats.
 //!
 //! Execution dispatches by model interface, never by concrete model: a causal language model is a
 //! model package (`hlse::model::Model`), which the base serves over the contexts it declares,
-//! with the index columns of [`TokenBatch`], and a video pipeline is called by its functions'
+//! with the index columns of [`ForwardBatch`], and a video pipeline is called by its functions'
 //! names. Every call takes and returns tensors and small
 //! plain values: no request identity, no sampling state, no pool slot, no context and no stream
 //! crosses this boundary (`AGENTS.md`, Model Library Boundary). The execution context a call
@@ -11,7 +11,7 @@
 //!
 //! ## What a method takes
 //!
-//! - **Inputs** are tensors execution lends: a batch's index columns ([`TokenBatch`]), token
+//! - **Inputs** are tensors execution lends: a batch's index columns ([`ForwardBatch`]), token
 //!   ids, hidden rows, media. They are external tensors over a runner's buffers, at the same
 //!   addresses from a graph's capture to each of its replays.
 //! - **Results** are returned: the hidden rows and the logits of a causal language model are
@@ -37,7 +37,7 @@
 
 use tensor::{DType, Tensor};
 
-use crate::error::{Error, Result};
+use crate::{Error, Result};
 
 /// The entry of a slot column that addresses no slot: a padding token writes no cache row.
 pub const NO_SLOT: u32 = u32::MAX;
@@ -54,7 +54,7 @@ pub const NO_PAGE: i64 = -1;
 /// attention and KV-write kernels read them, and live as long as the runner's batch buffers, so
 /// a captured graph addresses them unchanged from capture to replay.
 #[derive(Clone)]
-pub struct TokenBatch {
+pub struct ForwardBatch {
     /// `[tokens]` I32 rotary positions.
     pub positions: Tensor,
     /// `[rows]` U32 keys visible to each row's last query.
@@ -153,7 +153,7 @@ pub struct TokenBatch {
     pub draft_rows: Option<Tensor>,
 }
 
-/// Staged content-keyed context fields lent to a step (`TokenBatch::content`): each declared
+/// Staged content-keyed context fields lent to a step (`ForwardBatch::content`): each declared
 /// field tensor `[tokens, ...dims]` alongside the `[tokens, 1]` U8 mask naming rows that hold
 /// content entries.
 #[derive(Clone, Debug)]
@@ -173,17 +173,19 @@ pub struct ContentBatch {
 ///
 /// Offsets of no rows, or the device's refusal.
 pub fn spans(offsets: &Tensor) -> Result<Tensor> {
-    let rows = offsets
-        .elem_count()
-        .checked_sub(1)
-        .ok_or_else(|| Error::shape("TokenBatch", "offsets of no rows hold no spans".to_owned()))?;
+    let rows = offsets.elem_count().checked_sub(1).ok_or_else(|| {
+        Error::shape(
+            "ForwardBatch",
+            "offsets of no rows hold no spans".to_owned(),
+        )
+    })?;
 
     Ok(offsets
         .narrow(0, 1, rows)?
         .sub(&offsets.narrow(0, 0, rows)?)?)
 }
 
-impl TokenBatch {
+impl ForwardBatch {
     /// The number of rows (sequences) of the batch.
     pub fn rows(&self) -> usize {
         self.seq_lens.elem_count()
@@ -221,7 +223,7 @@ impl TokenBatch {
     ///
     /// [`Error::Shape`], naming the column that disagrees.
     pub fn check(&self) -> Result<()> {
-        const OWNER: &str = "TokenBatch";
+        const OWNER: &str = "ForwardBatch";
 
         if self.rows() == 0 || self.tokens() == 0 {
             return Err(Error::shape(
@@ -267,8 +269,8 @@ impl TokenBatch {
                     OWNER,
                     format!(
                         "{name} is {}, not {}",
-                        ops::abi::name(column.dtype()),
-                        ops::abi::name(dtype)
+                        crate::abi::name(column.dtype()),
+                        crate::abi::name(dtype)
                     ),
                 ));
             }
@@ -284,7 +286,7 @@ impl TokenBatch {
                     "logits_rows is {} {} elements, at most {logits} u32 for {rows} rows of span \
                      {}",
                     self.logits_rows.elem_count(),
-                    ops::abi::name(self.logits_rows.dtype()),
+                    crate::abi::name(self.logits_rows.dtype()),
                     self.span()
                 ),
             ));
@@ -306,7 +308,7 @@ impl TokenBatch {
                 format!(
                     "following is {} {} elements, {tokens} u32 expected",
                     following.elem_count(),
-                    ops::abi::name(following.dtype())
+                    crate::abi::name(following.dtype())
                 ),
             ));
         }
@@ -319,7 +321,7 @@ impl TokenBatch {
                 format!(
                     "draft_rows is {} {} elements, {tokens} i32 expected",
                     rows.elem_count(),
-                    ops::abi::name(rows.dtype())
+                    crate::abi::name(rows.dtype())
                 ),
             ));
         }
@@ -330,7 +332,7 @@ impl TokenBatch {
                 OWNER,
                 format!(
                     "draft is {} {:?}, f32 [entries, vocabulary] expected",
-                    ops::abi::name(draft.dtype()),
+                    crate::abi::name(draft.dtype()),
                     draft.dims()
                 ),
             ));
@@ -344,7 +346,7 @@ impl TokenBatch {
                 format!(
                     "live_tokens is {} {} elements, one u32 expected",
                     live.elem_count(),
-                    ops::abi::name(live.dtype())
+                    crate::abi::name(live.dtype())
                 ),
             ));
         }
@@ -389,7 +391,7 @@ impl TokenBatch {
     /// [`Error::Shape`] for a batch that is not laid out at one stride, rows outside it or none,
     /// or one that lends content; the device's refusal.
     pub fn part(&self, rows: std::ops::Range<usize>) -> Result<Self> {
-        const OWNER: &str = "TokenBatch";
+        const OWNER: &str = "ForwardBatch";
 
         let span = self.span();
         if span == 0 || rows.is_empty() || rows.end > self.rows() {
@@ -507,7 +509,7 @@ impl TokenBatch {
     /// `[layer fields, state rows]` I64 over the same layer fields, and the token pages, when
     /// present, `[layer fields, state tokens]` I64 over those layer fields too.
     fn check_state(&self) -> Result<()> {
-        const OWNER: &str = "TokenBatch";
+        const OWNER: &str = "ForwardBatch";
 
         let fields = match (
             &self.state_offsets,
@@ -539,7 +541,7 @@ impl TokenBatch {
                                 "{name} is {} {} elements, {expected} u32 expected for {rows} \
                                  state rows",
                                 column.elem_count(),
-                                ops::abi::name(column.dtype())
+                                crate::abi::name(column.dtype())
                             ),
                         ));
                     }
@@ -554,7 +556,7 @@ impl TokenBatch {
                                 "{name} is {:?} {}, [{fields}, {rows}] i64 expected for {rows} \
                                  state rows",
                                 column.dims(),
-                                ops::abi::name(column.dtype())
+                                crate::abi::name(column.dtype())
                             ),
                         ));
                     }
@@ -586,7 +588,7 @@ impl TokenBatch {
                     "token pages of {:?} {}: [{fields}, tokens] i64 expected, one page a layer \
                      field and token of the state rows",
                     pages.dims(),
-                    ops::abi::name(pages.dtype())
+                    crate::abi::name(pages.dtype())
                 ),
             )),
         }
@@ -598,7 +600,7 @@ impl TokenBatch {
 /// (`collective::dispatch`, `collective::combine`) move rows through.
 ///
 /// A token routed to another rank's expert travels there. The base owns the transport (its
-/// buffers, its ordering, its state, `ops::moe::exchange`); execution creates it once per device
+/// buffers, its ordering, its state, `crate::moe::exchange`); execution creates it once per device
 /// and group and sets it on the execution context of the forward, so no value here holds it. What a model reads are the
 /// tensors the transport wrote and the extents of the layout they are in. `ranks × rank_rows`
 /// rows exist, and `live` states how many of them the running step holds, which the ranks agree
@@ -617,7 +619,7 @@ pub struct ExpertExchange {
     /// `rank_rows`.
     pub step_rows: u32,
     /// Multiprocessors of the device the exchange runs on, which the exchange's kernels are
-    /// compiled for (`ops::moe::ExchangeArgs::multiprocessors`).
+    /// compiled for (`crate::moe::ExchangeArgs::multiprocessors`).
     pub multiprocessors: u32,
     /// Experts in the router's vocabulary: the slots a route names, which the ranks' windows
     /// divide.
@@ -640,20 +642,20 @@ pub struct ExpertExchange {
 impl ExpertExchange {
     /// A launch of the transport in `mode` that sends and takes back no row: the extents of the
     /// transport, which a dispatch or a combine states its tensors over
-    /// (`ops::collective::expert_exchange`).
-    pub fn launch(&self, mode: ops::moe::exchange::Mode) -> ops::moe::ExchangeArgs {
+    /// (`crate::collective::expert_exchange`).
+    pub fn launch(&self, mode: crate::moe::exchange::Mode) -> crate::moe::ExchangeArgs {
         let hidden = self.states.dims().last().copied().unwrap_or(0);
         let top = self.ids.dims().last().copied().unwrap_or(0);
 
-        ops::moe::ExchangeArgs {
+        crate::moe::ExchangeArgs {
             transport: None,
             mode,
             tokens: 0,
-            state: ops::Operand::unread(),
-            ids: ops::Operand::unread(),
-            weights: ops::Operand::unread(),
+            state: crate::Operand::unread(),
+            ids: crate::Operand::unread(),
+            weights: crate::Operand::unread(),
             live: None,
-            out: ops::Operand::unread(),
+            out: crate::Operand::unread(),
             hidden: hidden as u32,
             top: top as u32,
             experts: self.experts,
@@ -733,9 +735,9 @@ impl ExpertExchange {
                     OWNER,
                     format!(
                         "the exchange's {name} is {} {:?}, {} {expected:?} expected",
-                        ops::abi::name(tensor.dtype()),
+                        crate::abi::name(tensor.dtype()),
                         tensor.dims(),
-                        ops::abi::name(dtype)
+                        crate::abi::name(dtype)
                     ),
                 ));
             }
@@ -747,7 +749,7 @@ impl ExpertExchange {
                 format!(
                     "the exchange's live count is {} {} elements, one u32 expected",
                     self.live.elem_count(),
-                    ops::abi::name(self.live.dtype())
+                    crate::abi::name(self.live.dtype())
                 ),
             ));
         }
@@ -768,8 +770,8 @@ mod tests {
     }
 
     /// A batch of `rows` sequences, one token each, over 64-token pages.
-    fn batch(rows: usize) -> TokenBatch {
-        TokenBatch {
+    fn batch(rows: usize) -> ForwardBatch {
+        ForwardBatch {
             positions: column(DType::I32, rows),
             seq_lens: column(DType::U32, rows),
             query_offsets: column(DType::U32, rows + 1),

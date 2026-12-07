@@ -44,7 +44,7 @@ pub(super) struct Read {
 }
 
 /// One contiguous range of output matrices within a [`Converted`] weight that share an identical
-/// single-matrix [`nn::Runs`] gather table, stepping by `runs.input` bytes in staging per matrix.
+/// single-matrix [`weights::Runs`] gather table, stepping by `runs.input` bytes in staging per matrix.
 pub(super) struct PeriodicSlice {
     /// Byte offset inside the target weight where this slice's first output matrix begins.
     pub(super) output_offset: u64,
@@ -54,7 +54,7 @@ pub(super) struct PeriodicSlice {
     pub(super) matrices: u64,
     /// The gather that writes one matrix of this slice from `staging + staging_offset`, repeated
     /// `matrices` times stepping `runs.input` bytes per matrix.
-    pub(super) runs: Arc<nn::Runs>,
+    pub(super) runs: Arc<weights::Runs>,
 }
 
 /// One converted weight: the source ranges its staging copies and the gather slices that write it.
@@ -67,7 +67,7 @@ pub(super) struct Converted {
     pub(super) staging: u64,
     /// Disjoint contiguous output slices covering `[0..target_bytes)`; unsplit periodic stacks
     /// emit 1 slice (`matrices = M`), multi-GPU apportioned stacks emit 1 slice per contiguous
-    /// source assignment sharing one memoized `Arc<nn::Runs>`, and irregular weights emit 1
+    /// source assignment sharing one memoized `Arc<weights::Runs>`, and irregular weights emit 1
     /// whole-weight slice (`matrices = 1`).
     pub(super) slices: Vec<PeriodicSlice>,
 }
@@ -86,7 +86,7 @@ struct MatrixCopyKey {
     rows: u64,
 }
 
-/// Cache key for periodic single-matrix [`nn::Runs`] shared across layers with identical shapes
+/// Cache key for periodic single-matrix [`weights::Runs`] shared across layers with identical shapes
 /// and staging layouts. Valid for the lifetime of one [`plan`] call where [`FormCache`] keeps
 /// every referenced `Arc<Form>` alive at a stable address.
 #[derive(PartialEq, Eq, Hash)]
@@ -97,13 +97,13 @@ struct RunsCacheKey {
     ops: Vec<MatrixCopyKey>,
 }
 
-type RunsCache = HashMap<RunsCacheKey, Arc<nn::Runs>>;
+type RunsCache = HashMap<RunsCacheKey, Arc<weights::Runs>>;
 
 /// An encoded group's conversion between its stored and its canonical bytes: matrix by matrix,
 /// at the runs of its layout.
 struct Form {
-    /// Each canonical run's held run (`nn::canonical_runs`) and each held run's canonical run or
-    /// [`nn::Runs::ZERO`] (`nn::arrange_runs`), of one matrix.
+    /// Each canonical run's held run (`weights::canonical_runs`) and each held run's canonical run or
+    /// [`weights::Runs::ZERO`] (`weights::arrange_runs`), of one matrix.
     held_of: Vec<u32>,
     canonical_of: Vec<u32>,
     /// The bytes of a run, of one canonical and of one held matrix.
@@ -114,7 +114,7 @@ struct Form {
 
 /// Memoized per-matrix conversion tables keyed by `(layout, rows, cols, element)`: stacked
 /// expert weights repeat the same matrix geometry across hundreds of experts and dozens of layers.
-type FormCache = HashMap<(nn::Layout, usize, usize, usize), Option<Arc<Form>>>;
+type FormCache = HashMap<(weights::Layout, usize, usize, usize), Option<Arc<Form>>>;
 
 impl Form {
     /// The form of the encoded field `field`; `None` for an affine field or an encoding this
@@ -131,7 +131,7 @@ impl Form {
         if name == WIDENED {
             return Some(Arc::new(Self::widened()));
         }
-        let layout: nn::Layout = name.parse().ok()?;
+        let layout: weights::Layout = name.parse().ok()?;
         let dims: Vec<usize> = canonical
             .parameters
             .get("shape")?
@@ -146,8 +146,8 @@ impl Form {
         cache
             .entry((layout, rows, cols, element))
             .or_insert_with(|| {
-                let canonical_runs = nn::canonical_runs(rows, cols, element, layout).ok()?;
-                let arrange_runs = nn::arrange_runs(rows, cols, element, layout).ok()?;
+                let canonical_runs = weights::canonical_runs(rows, cols, element, layout).ok()?;
+                let arrange_runs = weights::arrange_runs(rows, cols, element, layout).ok()?;
                 Some(Arc::new(Self {
                     run: canonical_runs.run as u64,
                     canonical: (rows * cols * element) as u64,
@@ -165,7 +165,7 @@ impl Form {
     fn widened() -> Self {
         Self {
             held_of: vec![1],
-            canonical_of: vec![nn::Runs::ZERO, 0],
+            canonical_of: vec![weights::Runs::ZERO, 0],
             run: 2,
             canonical: 2,
             held: 4,
@@ -176,7 +176,7 @@ impl Form {
     fn held(&self, byte: u64) -> Option<u64> {
         let (matrix, within) = (byte / self.canonical, byte % self.canonical);
         let run = *self.held_of.get((within / self.run) as usize)?;
-        (run != nn::Runs::ZERO)
+        (run != weights::Runs::ZERO)
             .then(|| matrix * self.held + u64::from(run) * self.run + within % self.run)
     }
 
@@ -184,7 +184,7 @@ impl Form {
     fn canonical(&self, byte: u64) -> Option<u64> {
         let (matrix, within) = (byte / self.held, byte % self.held);
         let run = *self.canonical_of.get((within / self.run) as usize)?;
-        (run != nn::Runs::ZERO)
+        (run != weights::Runs::ZERO)
             .then(|| matrix * self.canonical + u64::from(run) * self.run + within % self.run)
     }
 }
@@ -429,7 +429,7 @@ fn weight(
     // Fast path for stacked multi-matrix weights (e.g. 256 MoE experts): partition output
     // matrices into maximal contiguous periodic slices (1 slice for unsplit stacks, 2+ slices
     // when source apportionment splits experts across GPUs) so every slice shares the memoized
-    // single-matrix `nn::Runs` index instead of expanding tens of millions of runs.
+    // single-matrix `weights::Runs` index instead of expanding tens of millions of runs.
     if let Some(slices) = try_periodic_slices(
         sources, stagings, copies, fills, length, staging, &placed, runs_cache,
     ) {
@@ -503,12 +503,12 @@ fn resolve_matrix_copy<'a>(
 }
 
 /// Factors a stacked multi-matrix conversion into maximal contiguous [`PeriodicSlice`]s, each
-/// reusing a memoized single-matrix [`nn::Runs`] repeated `matrices` times (`gather_runs.cu`
+/// reusing a memoized single-matrix [`weights::Runs`] repeated `matrices` times (`gather_runs.cu`
 /// addresses `source + staging_offset + matrix * input + index[run] * run_bytes`).
 ///
 /// Normalizing each slice's staging bases relative to its 16-byte-aligned `staging_offset` lets
 /// multi-GPU apportioned expert stacks (e.g. experts `0..k` from GPU A and `k..M` from GPU B)
-/// share the exact same single-matrix `Arc<nn::Runs>` across both slices and across layers.
+/// share the exact same single-matrix `Arc<weights::Runs>` across both slices and across layers.
 #[allow(clippy::too_many_arguments)]
 fn try_periodic_slices(
     sources: &HashMap<u32, Group>,
@@ -692,7 +692,7 @@ fn try_periodic_slices(
             let max_end = cached
                 .index
                 .iter()
-                .filter(|&&slot| slot != nn::Runs::ZERO)
+                .filter(|&&slot| slot != weights::Runs::ZERO)
                 .copied()
                 .max()
                 .map_or(0, |slot| (u64::from(slot) + 1) * run);
@@ -746,11 +746,11 @@ fn try_periodic_slices(
             let mut written: Vec<Option<u32>> = vec![None; (matrix_bytes / run) as usize];
             for held in (0..matrix_bytes).step_by(run as usize) {
                 let position = match first_form.canonical(held) {
-                    None => nn::Runs::ZERO,
+                    None => weights::Runs::ZERO,
                     Some(byte) => {
                         let pos = (*canonical.get((byte / run) as usize)?)?;
                         let index = u32::try_from(pos / run).ok()?;
-                        if index == nn::Runs::ZERO {
+                        if index == weights::Runs::ZERO {
                             return None;
                         }
                         index
@@ -759,7 +759,7 @@ fn try_periodic_slices(
                 *written.get_mut((held / run) as usize)? = Some(position);
             }
             let index: Vec<u32> = written.into_iter().collect::<Option<_>>()?;
-            let built = Arc::new(nn::Runs {
+            let built = Arc::new(weights::Runs {
                 run: usize::try_from(run).ok()?,
                 input: usize::try_from(input_stride).ok()?,
                 index,
@@ -792,7 +792,7 @@ fn unfactored_runs(
     staging: u64,
     ranges: &BTreeMap<(u32, u32), (u64, u64)>,
     placed: &BTreeMap<(u32, u32), (u64, u64)>,
-) -> Option<nn::Runs> {
+) -> Option<weights::Runs> {
     // The finest run: every form's run, every copy's offsets, lengths and pitches, and every
     // range and group bound divides it.
     let mut run = 0_u64;
@@ -880,7 +880,7 @@ fn unfactored_runs(
         for held in (0..group.length).step_by(run as usize) {
             let position = match group.form.canonical(held) {
                 // A position the layout pads holds zeros.
-                None => nn::Runs::ZERO,
+                None => weights::Runs::ZERO,
                 Some(byte) => u32::try_from((*runs.get((byte / run) as usize)?)? / run).ok()?,
             };
             *written.get_mut(((group.start + held) / run) as usize)? = Some(position);
@@ -890,13 +890,13 @@ fn unfactored_runs(
         for row in 0..fill.rows {
             for done in (0..fill.length).step_by(run as usize) {
                 let at = fill.offset + row * fill.pitch + done;
-                *written.get_mut((at / run) as usize)? = Some(nn::Runs::ZERO);
+                *written.get_mut((at / run) as usize)? = Some(weights::Runs::ZERO);
             }
         }
     }
     let index: Vec<u32> = written.into_iter().collect::<Option<_>>()?;
 
-    Some(nn::Runs {
+    Some(weights::Runs {
         run: run as usize,
         input: staging as usize,
         index,
@@ -937,7 +937,7 @@ impl Converted {
                     [out_base + matrix * matrix_output..out_base + (matrix + 1) * matrix_output];
                 let source_base = stg_base + matrix * slice.runs.input;
                 for (slot, &source_run) in slice.runs.index.iter().enumerate() {
-                    if source_run != nn::Runs::ZERO {
+                    if source_run != weights::Runs::ZERO {
                         let from = source_base + source_run as usize * run;
                         into[slot * run..(slot + 1) * run]
                             .copy_from_slice(&staging[from..from + run]);
@@ -951,13 +951,13 @@ impl Converted {
 
 #[cfg(test)]
 mod tests {
-    use nn::{
-        Checkpoint, DType, Layout, PartBlock, Rows, Shape, Tiles, WeightKey, WeightLoader,
-        WeightSource,
-    };
     use nn_testing::{CpuWeights, stored, write_checkpoint};
     use storage::manifest::{Epoch, Rank};
     use storage::protocol::{Link, LinkBandwidth, LinkEnd};
+    use weights::{
+        Checkpoint, CheckpointLoader, DType, Layout, PartBlock, Rows, Shape, Tiles, WeightKey,
+        WeightLoader as _, WeightSource,
+    };
 
     use super::*;
     use crate::memory::manifest::storage;
@@ -1004,7 +1004,7 @@ mod tests {
     /// The stack of both experts' rows `first..first + count`, in [`UP_GATE`].
     fn stack(checkpoint: &Checkpoint, first: u64, count: u64) -> WeightKey {
         let store = CpuWeights::new();
-        let loader = WeightLoader::new(checkpoint, &store, None);
+        let loader = CheckpointLoader::new(checkpoint, &store, None);
         let shape = Shape::from((2, count as usize, 64));
         let parts = ["e0", "e1"]
             .iter()
@@ -1038,7 +1038,7 @@ mod tests {
                 plain.extend_from_slice(&stored[at..at + (count * 64 * 2) as usize]);
             }
         }
-        nn::arrange(&plain, key.shape.dims(), 2, key.layout).unwrap()
+        weights::arrange(&plain, key.shape.dims(), 2, key.layout).unwrap()
     }
 
     fn gpu(index: u8) -> [u8; 16] {
@@ -1235,7 +1235,7 @@ mod tests {
         dtype: Option<DType>,
     ) -> (WeightKey, Vec<u8>) {
         let store = CpuWeights::new();
-        let loader = WeightLoader::new(checkpoint, &store, None);
+        let loader = CheckpointLoader::new(checkpoint, &store, None);
         let tensor = loader
             .load(name, source, layout, shape, dtype, false)
             .unwrap();
@@ -1687,7 +1687,7 @@ mod tests {
         );
     }
 
-    /// Two stacked expert layers with identical shapes share one memoized single-matrix `nn::Runs`
+    /// Two stacked expert layers with identical shapes share one memoized single-matrix `weights::Runs`
     /// (`Arc::ptr_eq`) and factor into `matrices == experts` on both splitting (`TP1 -> TP2`) and
     /// joining (`TP2 -> TP1`).
     #[test]
@@ -1809,7 +1809,7 @@ mod tests {
         assert_eq!(converted[1].slices[0].matrices, experts as u64);
         assert!(
             Arc::ptr_eq(&converted[0].slices[0].runs, &converted[1].slices[0].runs),
-            "identical stacked layers must share one memoized Arc<nn::Runs>"
+            "identical stacked layers must share one memoized Arc<weights::Runs>"
         );
 
         let by_key: HashMap<storage::Key, &[u8]> = HashMap::from([

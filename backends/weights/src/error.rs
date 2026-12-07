@@ -1,18 +1,8 @@
-//! What the neural-network library fails with.
-//!
-//! A function or a module propagates the failure of the tensor operation or the launch it made,
-//! unchanged; nothing here retries or takes another path. The loading boundary adds the failures
-//! of reading a checkpoint and converting a weight, and a module adds the one failure of its own:
-//! a tensor whose shape or element type it was not loaded for.
-//!
-//! The tensor library carries the device backend's failure, and this crate's, across its own interfaces
-//! (`Module::forward` returns the tensor library's result) as a boxed error. Converting back
-//! recovers the typed cause, so a failure that crossed a `Module::forward` matches as the variant
-//! it was raised as.
+//! Errors produced while reading checkpoints, fusing adapters, or converting and publishing weights.
 
 use std::path::PathBuf;
 
-/// A failed function, module call, checkpoint read or weight conversion.
+/// A failed checkpoint read, adapter fusion, weight conversion, or publication.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A tensor operation was refused: operands of other shapes, element types or devices than
@@ -20,9 +10,8 @@ pub enum Error {
     #[error(transparent)]
     Tensor(tensor::Error),
 
-    /// The device side refused a call: a launch, an allocation, a collective, a profiler range,
-    /// or a value outside a launch (a row count no packed product is compiled for, an element
-    /// type with no host encoding). A refused launch names its operator and its key.
+    /// The device side refused a call: a meta allocation, host encoding, or retained storage
+    /// failure carried from `ops`.
     #[error(transparent)]
     Ops(#[from] ops::Error),
 
@@ -58,15 +47,6 @@ pub enum Error {
         problem: String,
     },
 
-    /// A tensor's shape, element type or rank does not fit what the function or module takes.
-    #[error("{owner}: {problem}")]
-    Shape {
-        /// The function or module that refused.
-        owner: &'static str,
-        /// What it was given and what it takes.
-        problem: String,
-    },
-
     /// A loader's policy does not describe the checkpoint it is asked to read.
     ///
     /// A policy (an element type, a quantization) is chosen once for a model; a stage whose
@@ -80,33 +60,9 @@ pub enum Error {
     /// A capability of the design that this crate does not implement, named precisely.
     #[error("unsupported: {0}")]
     Unsupported(String),
-
-    /// A checkpoint configuration field that is absent, of the wrong JSON type, or outside the
-    /// values its reader accepts.
-    ///
-    /// `owner` is the document the field was read from (a sidecar's path, or the object within
-    /// it), `field` the key, and `problem` what the reader requires of it, so a refused
-    /// checkpoint says which value it would have to state.
-    #[error("{owner}{separator}{field} {problem}", separator = if .field.is_empty() { "" } else { "." })]
-    Config {
-        /// The document or object the field belongs to.
-        owner: String,
-        /// The field's key.
-        field: String,
-        /// What is wrong with the value.
-        problem: String,
-    },
 }
 
 impl Error {
-    /// A shape disagreement of `owner`.
-    pub fn shape(owner: &'static str, problem: impl Into<String>) -> Self {
-        Self::Shape {
-            owner,
-            problem: problem.into(),
-        }
-    }
-
     /// A policy that does not describe the checkpoint.
     pub(crate) fn policy(problem: impl Into<String>) -> Self {
         Self::Policy {
@@ -128,7 +84,6 @@ impl From<tensor::Error> for Error {
     /// tensor library carried for this crate or for the device backend.
     fn from(error: tensor::Error) -> Self {
         match error {
-            // A captured backtrace wraps the failure it was taken for.
             tensor::Error::WithBacktrace { inner, backtrace } => match Self::from(*inner) {
                 Self::Tensor(inner) => Self::Tensor(tensor::Error::WithBacktrace {
                     inner: Box::new(inner),
@@ -151,7 +106,7 @@ impl From<tensor::Error> for Error {
 }
 
 impl From<Error> for tensor::Error {
-    /// This crate's failure as the tensor library carries it across `Module::forward`.
+    /// This crate's failure as the tensor library carries it across tensor boundaries.
     fn from(error: Error) -> Self {
         match error {
             Error::Tensor(error) => error,
@@ -170,14 +125,11 @@ mod tests {
 
     #[test]
     fn a_failure_carried_by_the_tensor_library_comes_back_as_the_variant_it_was_raised_as() {
-        let raised = Error::shape("rms_norm", "a weight of 4 elements for rows of 8");
+        let raised = Error::weight("proj.weight", "wrong shape");
         let carried = tensor::Error::from(raised);
         assert!(matches!(
             Error::from(carried),
-            Error::Shape {
-                owner: "rms_norm",
-                ..
-            }
+            Error::Weight { tensor, .. } if tensor == "proj.weight"
         ));
 
         let device = ops::Error::NoContext {

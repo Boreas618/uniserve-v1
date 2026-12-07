@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use service::Message;
 
 use crate::limits::CALL_DEADLINE;
-use crate::types::{Container, DecodedTrack};
+use crate::types::{ContainerFormat, DecodedTrack};
 use crate::{Error, Result};
 
 /// Command-line option naming the inherited Unix socketpair descriptor.
@@ -124,7 +124,7 @@ pub enum Response {
     Pong,
     Ok,
     Offset { next: i64 },
-    Container(Container),
+    Container(ContainerFormat),
     AudioTrack(DecodedTrack),
     Media { bytes: u64 },
     Error { kind: ErrorKind, message: String },

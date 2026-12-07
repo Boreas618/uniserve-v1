@@ -14,7 +14,7 @@ use proto::request::ImageEncoder;
 use serde::{Deserialize, Serialize};
 
 use super::cache::ContextPolicy;
-use super::{Batch, Shape};
+use super::{ScheduleOutput, Shape};
 
 mod serde_keys {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -68,7 +68,7 @@ pub struct Capacity {
     pub bos_token_id: u32,
     pub eos_token_ids: Vec<u32>,
     /// The token ids before a row's first token the group's model reads
-    /// (`nn::family::TokenHistory::width`), which a request's first row on a slot states
+    /// (`ops::family::TokenHistory::width`), which a request's first row on a slot states
     /// (`crate::batch::NewSlot::context`); zero for a model that reads no token ids.
     pub token_history: u32,
     /// The bytes of one token of an encoder output the group computes; 0 when it encodes nothing.
@@ -189,7 +189,7 @@ impl Capacity {
     /// batch. A host stage's bucket bounds nothing, since the stage serves however many calls
     /// arrive one after another. The batch's tokens are bounded by the step's token budget, which
     /// is within the widest bucket.
-    pub fn holds(&self, batch: &Batch, function: &str) -> bool {
+    pub fn holds(&self, batch: &ScheduleOutput, function: &str) -> bool {
         if self.is_encoder(function) {
             return true;
         }

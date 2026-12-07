@@ -77,7 +77,10 @@ fn mode_flags(mode: crate::batch::StepMode) -> u8 {
 /// `bucket` as the runner reads it: its function at its tokens, rows, expert capacity class and
 /// microbatches; `None` for a host or media bucket or an auxiliary join bucket.
 pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
-    if bucket.extent != crate::batch::Extent::None || bucket.mode.host || bucket.is_expert_join() {
+    if bucket.extent != crate::batch::BatchExtent::None
+        || bucket.mode.host
+        || bucket.is_expert_join()
+    {
         return None;
     }
 
@@ -95,7 +98,8 @@ pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
 /// A batch's shape as the runner reads it: the bucket of its function at its tokens and rows;
 /// `None` for a host, media, or join batch.
 pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
-    if shape.extent != crate::batch::Extent::None || shape.mode.host || shape.is_expert_join() {
+    if shape.extent != crate::batch::BatchExtent::None || shape.mode.host || shape.is_expert_join()
+    {
         return None;
     }
     Some(Shape {

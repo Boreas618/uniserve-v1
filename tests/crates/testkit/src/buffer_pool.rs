@@ -636,7 +636,7 @@ mod tests {
     use std::borrow::Cow;
 
     use crossbeam_channel::{Receiver, unbounded};
-    use engine::batch::{Batch, BatchId, Columns, Row, Rows, Shape, StepMode};
+    use engine::batch::{BatchId, Columns, Row, Rows, ScheduleOutput, Shape, StepMode};
     use engine::executor::Executor;
     use engine::scheduler::Message;
     use storage::runtime::{Class, Context, Group, Medium, OwnerId, Region, VERSIONS};
@@ -890,9 +890,9 @@ mod tests {
     }
 
     /// A prefill on group `A` of one call in `slot` writing `positions`.
-    fn prefill(slot: u32, positions: Vec<i32>) -> Batch {
+    fn prefill(slot: u32, positions: Vec<i32>) -> ScheduleOutput {
         let tokens = positions.len() as i32;
-        Batch {
+        ScheduleOutput {
             id: BatchId(1),
             group: A,
             function: Cow::Borrowed("prefill"),

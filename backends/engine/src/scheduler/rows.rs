@@ -33,7 +33,8 @@ use storage::runtime::GroupId;
 
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, BatchId, Capacity, Extent, NewSlot, Row, Shape, StateCopy, StepMode, ValidationResult,
+    BatchExtent, BatchId, Capacity, NewSlot, Row, ScheduleOutput, Shape, StateCopy, StepMode,
+    ValidationResult,
 };
 
 use super::entry::ImageBlock;
@@ -53,9 +54,9 @@ impl Scheduler {
         group: GroupId,
         function: &str,
         rows: &[LaunchRow],
-    ) -> Result<Batch, usize> {
+    ) -> Result<ScheduleOutput, usize> {
         let function: std::borrow::Cow<'static, str> = function.to_owned().into();
-        let mut batch = Batch {
+        let mut batch = ScheduleOutput {
             id,
             group,
             function: function.clone(),
@@ -68,7 +69,7 @@ impl Scheduler {
                 mode: StepMode::default(),
                 rows: 0,
                 tokens: 0,
-                extent: Extent::None,
+                extent: BatchExtent::None,
             },
             requests: Vec::new(),
             columns: crate::batch::Columns::default(),
@@ -132,7 +133,7 @@ impl Scheduler {
     /// The scheduler calls it as the batch leaves the group's queue for the executor (module
     /// documentation): every release the machine stated before is stamped into the workers'
     /// tables ahead of the batch, and every later one behind it.
-    pub(super) fn restate(&self, batch: &mut Batch, step: u64, rows: &[LaunchRow]) {
+    pub(super) fn restate(&self, batch: &mut ScheduleOutput, step: u64, rows: &[LaunchRow]) {
         let columns = &mut batch.columns;
         if columns.rows.calls.len() != rows.len() || columns.draws.len() != rows.len() {
             return;
@@ -185,7 +186,7 @@ impl Scheduler {
     }
 
     /// Appends `row` to `batch`; `None`, with the batch unchanged, when the row cannot be stated.
-    fn append_row(&self, batch: &mut Batch, row: &LaunchRow) -> Option<()> {
+    fn append_row(&self, batch: &mut ScheduleOutput, row: &LaunchRow) -> Option<()> {
         let id = RequestId(row.request);
         let capacity = &self.group(batch.group)?.capacity;
         let entry = self.cache.get(&id)?;
@@ -427,7 +428,7 @@ impl Scheduler {
 
     /// Completes a batch: stamps the generation it is assembled for and the step values its ranks
     /// read, orders its new slots, states the shape that selects its bucket, and checks it
-    /// ([`Batch::check`]).
+    /// ([`ScheduleOutput::check`]).
     ///
     /// A prefill batch is served by the writing variant when no row samples, greedily when every
     /// row that samples is greedy, and with a draw otherwise; a decode or a verification batch
@@ -435,8 +436,8 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// The first rule of the batch [`Batch::check`] finds broken.
-    fn seal(&self, batch: &mut Batch) -> ValidationResult<()> {
+    /// The first rule of the batch [`ScheduleOutput::check`] finds broken.
+    fn seal(&self, batch: &mut ScheduleOutput) -> ValidationResult<()> {
         batch.kernels = self.generations.kernels();
         batch.schedule = self.generations.schedule();
         batch.revision = self.budget.revision;
@@ -449,7 +450,7 @@ impl Scheduler {
     }
 
     /// The shape of [`Scheduler::seal`]; `None` for a function the group serves no token step of.
-    fn shape(&self, batch: &Batch) -> Option<Shape> {
+    fn shape(&self, batch: &ScheduleOutput) -> Option<Shape> {
         let columns = &batch.columns;
 
         // A row is greedy only when its temperature is zero and nothing shapes its logits
@@ -508,7 +509,7 @@ impl Scheduler {
             mode,
             rows: u32::try_from(columns.rows()).ok()?,
             tokens: u32::try_from(columns.tokens()).ok()?,
-            extent: Extent::None,
+            extent: BatchExtent::None,
         })
     }
 }

@@ -127,7 +127,7 @@ pub fn probe_image(encoded: &[u8]) -> Result<ImageFacts> {
     })
 }
 
-pub use crate::types::{AudioStream, Container, DecodedTrack, DisplaySize, VideoStream};
+pub use crate::types::{AudioStream, ContainerFormat, DecodedTrack, DisplaySize, VideoStream};
 
 /// Reads `encoded`'s container and streams through the demuxers `formats`
 /// names, within `timeout`; a demuxer outside them, and any file or URL the
@@ -137,7 +137,11 @@ pub use crate::types::{AudioStream, Container, DecodedTrack, DisplaySize, VideoS
 ///
 /// [`Error::Codec`] when the media cannot be demuxed through `formats` or the
 /// timeout passes.
-pub fn probe_container(encoded: &[u8], formats: &[&str], timeout: Duration) -> Result<Container> {
+pub fn probe_container(
+    encoded: &[u8],
+    formats: &[&str],
+    timeout: Duration,
+) -> Result<ContainerFormat> {
     #[cfg(feature = "ffmpeg")]
     {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
@@ -147,7 +151,7 @@ pub fn probe_container(encoded: &[u8], formats: &[&str], timeout: Duration) -> R
             let denominator = u32::try_from(denominator).ok().filter(|&value| value > 0)?;
             Some((numerator, denominator))
         };
-        Ok(Container {
+        Ok(ContainerFormat {
             format_name: probed.format_name,
             video: probed.video.map(|video| VideoStream {
                 codec: video.codec,

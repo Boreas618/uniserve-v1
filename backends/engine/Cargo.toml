@@ -12,7 +12,7 @@ autotests = false
 # data-parallel rank, the executor each scheduler hands its batches to, one
 # worker thread per device with the runners, captured graphs, sampler and device
 # memory it serves from, and the generation update between them
-# (`engine -> nn -> ops -> platform`, beside `tensor` and `registry`). The
+# (`engine -> ops + weights -> platform`, beside `tensor` and `registry`). The
 # library dispatches by computational capability and links no concrete model
 # package; its `command` is the `engine` command of the `hlse` executable,
 # which loads WebAssembly model, protocol, schedule, runner, and kernel packages
@@ -43,7 +43,7 @@ libc.workspace = true
 # per process.
 media.workspace = true
 service.workspace = true
-nn.workspace = true
+weights.workspace = true
 nvtx.workspace = true
 # The execution context a runner's forwards compute under, and tensors over memory a rank owns:
 # weights, cache planes, recurrent state and a graph's inputs; the operators it launches.

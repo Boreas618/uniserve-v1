@@ -33,7 +33,9 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, unbounded};
 use engine::batch::Capacity;
 use engine::batch::cache::ContextPolicy;
-use engine::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Shape, StepMode};
+use engine::batch::{
+    BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput, Shape, StepMode,
+};
 use engine::memory::pool::layout::align_of;
 use engine::scheduler::{Clock, GraphLimits, Message, ModelCheckpoint, Output, Scheduler};
 use proto::config::{
@@ -456,7 +458,9 @@ impl Deployment {
         };
         let rule = Arc::new(Mutex::new(Rule::default()));
         let responding = Arc::clone(&rule);
-        let fake = fake.with_output(Arc::new(move |batch: &Batch| respond(&responding, batch)));
+        let fake = fake.with_output(Arc::new(move |batch: &ScheduleOutput| {
+            respond(&responding, batch)
+        }));
 
         // Another replica's session first: regions of other names and groups of other ids,
         // whose executor no case reads.
@@ -990,10 +994,12 @@ fn media_checkpoint() -> std::path::PathBuf {
 
 /// The checkpoint of the suite's media model as its schedulers ask it: one opening, which every
 /// scheduler's model and every generation's graphs name.
-fn media_model() -> Arc<nn::Checkpoint> {
-    static MODEL: OnceLock<Arc<nn::Checkpoint>> = OnceLock::new();
+fn media_model() -> Arc<weights::Checkpoint> {
+    static MODEL: OnceLock<Arc<weights::Checkpoint>> = OnceLock::new();
 
-    Arc::clone(MODEL.get_or_init(|| Arc::new(nn::Checkpoint::config_only(&media_checkpoint()))))
+    Arc::clone(
+        MODEL.get_or_init(|| Arc::new(weights::Checkpoint::config_only(&media_checkpoint()))),
+    )
 }
 
 /// A media request of `steps` denoising steps, which writes no cache and reads none, as the
@@ -1055,7 +1061,7 @@ struct Rule {
 /// A batch's output: the fake's rule, with each call of a failing request failed, the tokens a
 /// verification's row holds past its first accepted where the host staged them, and a scripted
 /// token in place of the one the call samples.
-fn respond(rule: &Mutex<Rule>, batch: &Batch) -> Result<BatchOutput, engine::Error> {
+fn respond(rule: &Mutex<Rule>, batch: &ScheduleOutput) -> Result<BatchOutput, engine::Error> {
     let mut output = output_of(batch, None);
     let mut rule = lock(rule);
     if let Some(us) = rule.copy_us {
@@ -1108,7 +1114,7 @@ fn respond(rule: &Mutex<Rule>, batch: &Batch) -> Result<BatchOutput, engine::Err
 }
 
 /// The drafts call `index` of a verification carried: its input ids after its first.
-fn drafts_of(batch: &Batch, index: usize) -> Vec<u32> {
+fn drafts_of(batch: &ScheduleOutput, index: usize) -> Vec<u32> {
     let rows = &batch.columns.rows;
     let Some(call) = rows.calls.get(index) else {
         return Vec::new();
@@ -1572,18 +1578,18 @@ impl Harness {
     }
 
     /// The batches the scheduler passed to the executor, in order.
-    pub(crate) fn batches(&self) -> Vec<Batch> {
+    pub(crate) fn batches(&self) -> Vec<ScheduleOutput> {
         self.fake.submitted()
     }
 
     /// The batches that carried a call of request `id`, in order.
-    pub(crate) fn batches_of(&self, id: RequestId) -> Vec<Batch> {
-        let carries = |batch: &Batch| batch.requests.contains(&id);
+    pub(crate) fn batches_of(&self, id: RequestId) -> Vec<ScheduleOutput> {
+        let carries = |batch: &ScheduleOutput| batch.requests.contains(&id);
         self.batches().into_iter().filter(carries).collect()
     }
 
     /// The batches of `function` that carried a call of request `id`, in order.
-    pub(crate) fn batches_of_function(&self, id: RequestId, function: &str) -> Vec<Batch> {
+    pub(crate) fn batches_of_function(&self, id: RequestId, function: &str) -> Vec<ScheduleOutput> {
         let batches = self.batches_of(id).into_iter();
         batches.filter(|batch| batch.function == function).collect()
     }
@@ -1765,7 +1771,7 @@ fn responded_to(request: &runtime::Request) -> bool {
 
 /// The span of request `id`'s row in token batch `batch`, in the batch's token columns: its
 /// first token to its end. `None` when the batch carries no token row of it.
-pub(crate) fn row_span(batch: &Batch, id: RequestId) -> Option<Range<usize>> {
+pub(crate) fn row_span(batch: &ScheduleOutput, id: RequestId) -> Option<Range<usize>> {
     let rows = &batch.columns.rows;
     let row = batch.requests.iter().position(|of| *of == id)?;
     let call = rows.calls.get(row)?;
@@ -1778,7 +1784,7 @@ pub(crate) fn row_span(batch: &Batch, id: RequestId) -> Option<Range<usize>> {
 
 /// The cache positions request `id`'s row in token batch `batch` writes, `-1` where it writes
 /// none; empty when the batch carries no token row of it.
-pub(crate) fn row_positions(batch: &Batch, id: RequestId) -> Vec<i32> {
+pub(crate) fn row_positions(batch: &ScheduleOutput, id: RequestId) -> Vec<i32> {
     let positions = &batch.columns.rows.cache_positions;
     let span = row_span(batch, id).and_then(|span| positions.get(span));
     span.unwrap_or_default().to_vec()

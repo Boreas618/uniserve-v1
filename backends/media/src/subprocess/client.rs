@@ -22,7 +22,7 @@ use super::protocol::{
     map_optional_payload, response_error, seal_to_memfd,
 };
 use crate::limits::{CALL_CPU, CALL_GRACE, CHILD_ADDRESS_SPACE, CHILD_PROCESSES};
-use crate::types::{AudioTransform, Container, DecodedTrack, Rgb24Frames, VideoClip};
+use crate::types::{AudioTransform, ContainerFormat, DecodedTrack, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
 
 /// Owns a newly spawned child process during setup and kills and reaps it on drop unless
@@ -253,7 +253,7 @@ impl Client {
         data: &[u8],
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<Container> {
+    ) -> Result<ContainerFormat> {
         let fd = (!data.is_empty())
             .then(|| seal_to_memfd(data))
             .transpose()?;
@@ -267,7 +267,7 @@ impl Client {
         media: &MappedMedia,
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<Container> {
+    ) -> Result<ContainerFormat> {
         let fd = media
             .descriptor()
             .ok_or_else(|| Error::invalid("mapped media missing descriptor"))?;
@@ -280,7 +280,7 @@ impl Client {
         fds: &[BorrowedFd<'_>],
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<Container> {
+    ) -> Result<ContainerFormat> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         expect_container(self.call(
             &Request::ProbeContainer {
@@ -441,7 +441,7 @@ impl Client {
         expect_ok(self.call(&Request::CloseMux { request }, &[])?)
     }
 
-    /// Opens a standalone low-level MP4 [`crate::mux::Container`] session inside the child.
+    /// Opens a standalone low-level MP4 [`crate::mux::Mp4Muxer`] session inside the child.
     pub fn open_container(
         &mut self,
         id: u64,
@@ -808,7 +808,7 @@ impl SupervisedClient {
         data: &[u8],
         formats: &[&str],
         timeout: Duration,
-    ) -> Result<Container> {
+    ) -> Result<ContainerFormat> {
         let fd = (!data.is_empty())
             .then(|| seal_to_memfd(data))
             .transpose()?;
@@ -1206,7 +1206,7 @@ fn expect_offset(reply: (Response, Vec<OwnedFd>)) -> Result<i64> {
     }
 }
 
-fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<Container> {
+fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<ContainerFormat> {
     match reply {
         (Response::Container(container), out_fds) => {
             ensure_no_descriptors(&out_fds)?;

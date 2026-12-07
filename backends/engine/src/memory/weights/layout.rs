@@ -3,8 +3,8 @@
 
 use std::ops::Range;
 
-use nn::{Shape, WeightKey};
 use storage::Key;
+use weights::{Shape, WeightKey};
 
 use crate::error::{Error, Result, report};
 
@@ -64,11 +64,11 @@ pub(super) fn byte_length(key: &WeightKey, shape: &Shape) -> Result<u64> {
 /// A store's failure as a loader reports it for the weight `key`. A driver failure keeps its
 /// type, so it is classified by its result code wherever the load's failure arrives; any other
 /// failure is stated with the weight it met.
-pub(crate) fn refusal(key: &WeightKey, error: Error) -> nn::Error {
+pub(crate) fn refusal(key: &WeightKey, error: Error) -> weights::Error {
     match error {
-        Error::Nn(error) => error,
-        Error::Cuda(error) => nn::Error::Ops(ops::Error::Platform(error)),
-        other => nn::Error::Weight {
+        Error::Weights(error) => error,
+        Error::Cuda(error) => weights::Error::Ops(ops::Error::Platform(error)),
+        other => weights::Error::Weight {
             tensor: key.to_string(),
             problem: report(&other),
         },

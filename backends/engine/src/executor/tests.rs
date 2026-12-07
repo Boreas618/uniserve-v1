@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::batch::{Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, Shape};
+use crate::batch::{BatchId, BatchOutput, CallOutput, CallStatus, Columns, ScheduleOutput, Shape};
 use crate::executor::Route;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
@@ -99,15 +99,19 @@ impl Runner for Stub {
         )))
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<Bucket> {
+    fn prepare_inputs(
+        &mut self,
+        batch: &ScheduleOutput,
+        _: &BlockTables,
+    ) -> crate::worker::Result<Bucket> {
         Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
     }
 
-    /// Batch [`RUNNING`]'s work runs on until its test ends it; every other batch's runs in
+    /// ScheduleOutput [`RUNNING`]'s work runs on until its test ends it; every other batch's runs in
     /// `execute`.
     fn start(
         &mut self,
-        batch: &Arc<Batch>,
+        batch: &Arc<ScheduleOutput>,
         _: &BlockTables,
         _: &mut Option<platform::Event<platform::Pending>>,
         resume: crate::error::Waker,
@@ -125,7 +129,7 @@ impl Runner for Stub {
 
     fn execute(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         _: &BlockTables,
     ) -> crate::worker::Result<platform::Event<platform::Completed, BatchOutput>> {
         if batch.id.0 == FAILING {
@@ -218,9 +222,9 @@ fn sent(groups: WorkerExecutor, messages: &Receiver<Message>) -> Vec<Message> {
     messages.try_iter().collect()
 }
 
-/// Batch `id` of `GROUP`: a greedy decode of `rows` requests.
-pub(crate) fn decode(id: u64, rows: u32) -> Batch {
-    Batch {
+/// ScheduleOutput `id` of `GROUP`: a greedy decode of `rows` requests.
+pub(crate) fn decode(id: u64, rows: u32) -> ScheduleOutput {
+    ScheduleOutput {
         id: BatchId(id),
         group: GROUP,
         function: Cow::Borrowed("decode"),
@@ -240,7 +244,12 @@ pub(crate) fn decode(id: u64, rows: u32) -> Batch {
 
 /// Host batch `id` of `function` on `group`: one row of one request, which names no rank and reads
 /// one result and writes another.
-pub(crate) fn host_batch(id: u64, group: GroupId, function: &'static str, dealt: bool) -> Batch {
+pub(crate) fn host_batch(
+    id: u64,
+    group: GroupId,
+    function: &'static str,
+    dealt: bool,
+) -> ScheduleOutput {
     let row = crate::batch::MediaRow {
         request: RequestId(9),
         slot: 1,
@@ -261,7 +270,7 @@ pub(crate) fn host_batch(id: u64, group: GroupId, function: &'static str, dealt:
         call: 0,
         calls: 0,
     };
-    Batch {
+    ScheduleOutput {
         id: BatchId(id),
         group,
         function: Cow::Borrowed(function),
@@ -431,7 +440,7 @@ fn a_stamp_returns_while_a_batch_its_group_launched_before_it_still_runs() {
         },
     );
 
-    // Batch RUNNING is the group's first, and its work runs on.
+    // ScheduleOutput RUNNING is the group's first, and its work runs on.
     groups.submit(decode(RUNNING, 1));
     groups.stamp(GROUP, vec![release(Vec::new())]);
 

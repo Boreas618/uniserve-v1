@@ -4,8 +4,8 @@
 //! or released for none, or opened in the generation's module.
 //!
 //! A rank's model loads its drafter only when the deployment speculates
-//! (`nn::family::TextSplit::drafter`), and a model whose layers keep a recurrent state lays
-//! its state out for the drafts (`nn::family::TextSplit::draft_tokens`: a window's draft rows,
+//! (`ops::family::TextSplit::drafter`), and a model whose layers keep a recurrent state lays
+//! its state out for the drafts (`ops::family::TextSplit::draft_tokens`: a window's draft rows,
 //! a stepwise field's slots, a ring's groups). A generation of other drafts therefore loads the
 //! model again for them, through the rank's own store: every weight the rank maps already is
 //! returned as it is, and only the drafter's weights are published, when it starts speculating.
@@ -25,8 +25,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::runner::model::Model;
-use nn::WeightKey;
 use service::lock;
+use weights::WeightKey;
 
 use super::{Target, WeightBinding};
 use crate::memory::reload::MetaWeights;

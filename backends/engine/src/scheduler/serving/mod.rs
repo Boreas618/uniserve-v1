@@ -63,7 +63,7 @@ use proto::request::{Event, FinishReason, RequestId};
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId, OwnerId};
 
-use crate::batch::{Batch, BatchId};
+use crate::batch::{BatchId, ScheduleOutput};
 use crate::package::Waiting;
 
 pub(super) use adoption::Adoptions;
@@ -738,7 +738,7 @@ impl Scheduler {
             return;
         };
         let function: std::borrow::Cow<'static, str> = function.into();
-        let batch = Batch {
+        let batch = ScheduleOutput {
             id: BatchId(self.next_batch),
             group,
             function: function.clone(),
@@ -753,7 +753,7 @@ impl Scheduler {
                 mode,
                 rows: 0,
                 tokens: 0,
-                extent: crate::batch::Extent::None,
+                extent: crate::batch::BatchExtent::None,
             },
             requests: Vec::new(),
             columns: crate::batch::Columns::default(),
@@ -1893,7 +1893,7 @@ impl Scheduler {
 }
 
 /// Picks the function and step mode for an empty copy/move carrier batch on a worker group:
-/// always prefers a token-step function (`StepRunner`, served by every rank of a KV-holding group)
+/// always prefers a token-step function (`ModelRunner`, served by every rank of a KV-holding group)
 /// over a media encoder function that may sort earlier alphabetically (e.g. `encode_image`), and
 /// sets `StepMode::HOST` when the group serves only media functions.
 fn carrier_function(capacity: &crate::batch::Capacity) -> Option<(String, crate::batch::StepMode)> {
@@ -1917,7 +1917,7 @@ mod carrier_tests {
 
     use super::carrier_function;
     use crate::batch::capacity::CapturedShapes;
-    use crate::batch::{Capacity, Extent, Shape, StepMode};
+    use crate::batch::{BatchExtent, Capacity, Shape, StepMode};
 
     #[test]
     fn carrier_selects_token_function_over_alphabetically_earlier_media_encoder() {
@@ -1934,7 +1934,7 @@ mod carrier_tests {
                     mode: StepMode::HOST,
                     rows: 1,
                     tokens: 0,
-                    extent: Extent::None,
+                    extent: BatchExtent::None,
                 },
                 Shape::prefill(32, 1024, StepMode::default()),
                 Shape::verify(32, 128, true),

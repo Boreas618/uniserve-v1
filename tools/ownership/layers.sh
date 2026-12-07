@@ -6,9 +6,9 @@
 #   - the default `hlse-core` reaches `serde` or depends on another workspace crate;
 #   - `daemon` reaches the engine, the numerical crates, media, `wasmtime` or a protocol crate;
 #   - `engine` reaches `daemon`;
-#   - `storage-server` reaches `daemon`, `engine`, `tensor` or `nn`;
+#   - `storage-server` reaches `daemon`, `engine`, `tensor` or `weights`;
 #   - `tensor` depends on another workspace crate;
-#   - `nn` depends on `platform` directly.
+#   - `weights` depends on `platform` directly.
 #
 # A graph it cannot read fails the check: every query must exit zero and print the tree of the
 # crate it names (its root line `<crate> v<version> (<path>)`), so no boundary is reported as
@@ -55,7 +55,7 @@ daemon=$(tree daemon -e normal)
 engine=$(tree engine -e normal)
 storage=$(tree storage-server -e normal)
 tensor_direct=$(tree tensor -e normal --depth 1)
-nn_direct=$(tree nn -e normal --depth 1)
+weights_direct=$(tree weights -e normal --depth 1)
 
 # The core: no serde in its default build and no edge to another workspace crate, whose lines
 # name a path under the workspace root.
@@ -67,22 +67,22 @@ if direct "$core_direct" | grep -Fq "($root/"; then
 fi
 
 # The daemon executes no package code and holds no numerical or protocol crate.
-if grep -qE '\b(engine|tensor|ops|nn|media|wasmtime|axum|datafusion|arrow|hf-hub|reqwest|zeromq)\b' <<<"$daemon"; then
+if grep -qE '\b(engine|tensor|ops|weights|media|wasmtime|axum|datafusion|arrow|hf-hub|reqwest|zeromq)\b' <<<"$daemon"; then
     violation "daemon violates its layer boundary"
 fi
 if grep -qE '\bdaemon v' <<<"$engine"; then
     violation "engine depends on daemon"
 fi
-if grep -qE '\b(daemon|engine|tensor|nn) v' <<<"$storage"; then
+if grep -qE '\b(daemon|engine|tensor|weights) v' <<<"$storage"; then
     violation "storage-server violates its layer boundary"
 fi
 
-# The numerical crates: tensor stands alone, and nn reaches the device only through its layers.
+# The numerical crates: tensor stands alone, and weights reaches the device only through ops.
 if direct "$tensor_direct" | grep -Fq "($root/"; then
     violation "tensor depends on a workspace crate"
 fi
-if direct "$nn_direct" | grep -qE '\bplatform v'; then
-    violation "nn directly depends on platform"
+if direct "$weights_direct" | grep -qE '\bplatform v'; then
+    violation "weights directly depends on platform"
 fi
 
 if ((failed)); then

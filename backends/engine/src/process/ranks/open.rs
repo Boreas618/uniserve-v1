@@ -24,7 +24,7 @@ use crate::process::binding::{self, Served};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graphs, LaunchBarrier};
 use crate::runner::media::{Captures, MediaRunner};
-use crate::runner::step::StepRunner;
+use crate::runner::step;
 use crate::runner::{Runner, RunnerId};
 use crate::worker::{Watermark, Worker};
 
@@ -173,12 +173,12 @@ fn open_rank(
     }
     rank.units = units;
     let config = model_runner.causal_config(rank.model.as_ref())?;
-    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     // A model of no token step is served by a media runner, which stages no input tensors.
     let media = !super::model::computes_tokens(rank.model.as_ref());
     let inputs = match media {
         true => 0,
-        false => StepRunner::input_bytes(&config, rank.model.as_ref())?,
+        false => step::ModelRunner::input_bytes(&config, rank.model.as_ref())?,
     };
     // The request slots of the rank's group, whose buffers a media rank's region holds.
     let slots = model_runner.slots();
@@ -1225,9 +1225,9 @@ pub(crate) fn sanitizer_fixed_bytes(rank: &LoadedRank, selected_slots: u32) -> R
     let runner = rank.model_runner.with_slots(selected_slots);
     let layout = Arc::clone(service::lock(&text.cache).layout());
     let config = runner.causal_config(text.model.as_ref())?;
-    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     let cache_config = sanitizer_cache_config(&runner, layout, (1, SANITIZER_UNIT), step);
-    let slots = StepRunner::slot_bytes(&config, text.model.as_ref())?;
+    let slots = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     Ok(cache_config.fixed_bytes().saturating_add(slots))
 }
 
@@ -1242,7 +1242,7 @@ pub(crate) fn sanitizer_region_bytes(
     let Loaded::Text(text) = &rank.loaded;
     let runner = rank.model_runner.with_slots(selected_slots);
     let config = runner.causal_config(text.model.as_ref())?;
-    let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
+    let inputs = step::ModelRunner::input_bytes(&config, text.model.as_ref())?;
     let peak = text.profiles.region_bytes_for(inputs, selected_buckets);
     Ok((peak as usize)
         .max(1)
@@ -1335,7 +1335,7 @@ fn open_sanitizer_rank(
         .max(super::memory::fewest_units(&layout, SANITIZER_UNIT));
     let arena_bytes = u64::from(units).saturating_mul(SANITIZER_UNIT);
 
-    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     let cache_config = sanitizer_cache_config(
         model_runner,
         Arc::clone(&layout),
@@ -1381,12 +1381,12 @@ fn open_sanitizer_rank(
 
     // Exact profiled activation peak for `selected_buckets` only, rounded to hardware VMM
     // granularity (zero headroom and no inflation from unselected ReplayBuffer batches).
-    let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
+    let inputs = step::ModelRunner::input_bytes(&config, text.model.as_ref())?;
     let graph_peak = text.profiles.region_bytes_for(inputs, selected_buckets);
     let region_bytes = (graph_peak as usize)
         .max(1)
         .next_multiple_of(SANITIZER_VMM_GRANULARITY);
-    let slot_bytes = StepRunner::slot_bytes(&config, text.model.as_ref())?;
+    let slot_bytes = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
     crate::process::sanitizer::worker::reserve_outside(client, device, booked, memory_limit)?;
     let region = crate::memory::allocation::Storage::linear(device, region_bytes)

@@ -40,10 +40,9 @@ pub enum Error {
     /// operation (a context, an allocation, a copy) failed.
     #[error(transparent)]
     Ops(#[from] ops::Error),
-    /// A model's computation failed: a module, a tensor operation or a launch of the device
-    /// backend, which the tensor library and `nn` carry here as typed causes.
+    /// Checkpoint reading, adapter fusion, or weight conversion/publication failed.
     #[error(transparent)]
-    Nn(#[from] nn::Error),
+    Weights(#[from] weights::Error),
     /// The media encoders or the muxer refused: a raster or a track the codecs cannot take, or an
     /// assembly that is not complete. The class is the media crate's own, kept whole so a caller
     /// can tell a refused request from a codec failure.
@@ -147,11 +146,10 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A tensor operation's failure is a model computation's: the conversion through `nn::Error`
-/// recovers the backend's typed cause the tensor library carried boxed.
+/// A tensor operation's failure recovers any typed `ops::Error` the tensor library carried boxed.
 impl From<tensor::Error> for Error {
     fn from(error: tensor::Error) -> Self {
-        Self::Nn(nn::Error::from(error))
+        Self::Ops(ops::Error::from(error))
     }
 }
 

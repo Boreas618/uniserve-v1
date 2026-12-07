@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use hlse::mesh::Split;
-use nn::WeightLoader;
-use nn::weights::{Layout, PartBlock, WeightKey, WeightSource};
 use tensor::{DType, Shape, Tensor};
+use weights::{CheckpointLoader, Layout, PartBlock, WeightKey, WeightLoader as _, WeightSource};
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
 /// component's directory wherever its source put it (an export reads the components it omits
@@ -72,8 +71,8 @@ impl Files {
     }
 
     /// The files of `checkpoint`: its own directory's, each of its components', and those of
-    /// the adapter fused into it or into one of its stages (`nn::adapter::Fusion::directory`).
-    pub(crate) fn of(checkpoint: &nn::Checkpoint) -> Self {
+    /// the adapter fused into it or into one of its stages (`weights::adapter::Fusion::directory`).
+    pub(crate) fn of(checkpoint: &weights::Checkpoint) -> Self {
         let adapter = checkpoint
             .adapter()
             .into_iter()
@@ -149,7 +148,7 @@ impl Files {
 /// that states a type. A pipeline's tensor is named by its component, `transformer.proj_in.weight`:
 /// the component's directory, then the tensor's name in its shards.
 pub(super) fn read_tensor(
-    loader: &WeightLoader<'_>,
+    loader: &CheckpointLoader<'_>,
     name: &str,
     pinned: Option<DType>,
     layout: Layout,
@@ -183,8 +182,8 @@ pub(super) fn read_tensor(
 /// ([`read_tensor`]): of its own shards, or of a pipeline component's, the tensor named by its
 /// component (`transformer.proj_in.weight`); a weight-normalized one at its direction's extents,
 /// computed in FP32.
-pub(super) fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<usize>, DType)> {
-    let of = |checkpoint: &nn::Checkpoint, name: &str| {
+pub(super) fn extents(checkpoint: &weights::Checkpoint, name: &str) -> Option<(Vec<usize>, DType)> {
+    let of = |checkpoint: &weights::Checkpoint, name: &str| {
         if let Some(stored) = checkpoint.tensor(name) {
             return Some((stored.shape.dims().to_vec(), stored.dtype));
         }
@@ -204,9 +203,9 @@ pub(super) fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<us
 /// names them: `checkpoint` itself, or the stage of a pipeline's component that the first name
 /// starts with, every part's name then naming a tensor of that component.
 pub(super) fn staged<'a>(
-    checkpoint: &'a nn::Checkpoint,
+    checkpoint: &'a weights::Checkpoint,
     parts: &[hlse::base::Part],
-) -> Result<(&'a nn::Checkpoint, Vec<hlse::base::Part>), String> {
+) -> Result<(&'a weights::Checkpoint, Vec<hlse::base::Part>), String> {
     let (first, _) = parts.first().ok_or("a read of no parts")?;
     if holds_own(checkpoint, first) {
         return Ok((checkpoint, parts.to_vec()));
@@ -232,14 +231,14 @@ pub(super) fn staged<'a>(
 }
 
 /// Whether `checkpoint`'s own shards hold the tensor `name`, stored or weight-normalized.
-fn holds_own(checkpoint: &nn::Checkpoint, name: &str) -> bool {
+fn holds_own(checkpoint: &weights::Checkpoint, name: &str) -> bool {
     let (direction, gain) = weight_normalized(name);
     checkpoint.tensor(name).is_some()
         || (checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some())
 }
 
 /// Whether `checkpoint` (or a pipeline component named by `name`'s prefix) holds the tensor `name`.
-pub(super) fn holds(checkpoint: &nn::Checkpoint, name: &str) -> bool {
+pub(super) fn holds(checkpoint: &weights::Checkpoint, name: &str) -> bool {
     extents(checkpoint, name).is_some()
 }
 
@@ -253,11 +252,11 @@ pub(super) fn weight_normalized(name: &str) -> (String, String) {
 /// or, for a weight that PyTorch's weight normalization parametrizes, the product of its direction
 /// and its gain, computed in FP32.
 pub(super) fn read_stored(
-    loader: &WeightLoader<'_>,
+    loader: &CheckpointLoader<'_>,
     name: &str,
     pinned: Option<DType>,
     layout: Layout,
-) -> Result<(Tensor, WeightKey), nn::Error> {
+) -> Result<(Tensor, WeightKey), weights::Error> {
     if let Some(stored) = loader.checkpoint().tensor(name) {
         let shape = stored.shape.clone();
         let source = WeightSource::Region {
@@ -269,7 +268,7 @@ pub(super) fn read_stored(
     }
 
     if layout != Layout::ROW_MAJOR {
-        return Err(nn::Error::Weight {
+        return Err(weights::Error::Weight {
             tensor: name.to_owned(),
             problem: format!("weight-normalized tensor does not support layout `{layout}`"),
         });
@@ -279,10 +278,10 @@ pub(super) fn read_stored(
 }
 
 /// `root` with every tensor read as `pinned`, when that states a type.
-pub(super) fn pin<'l, 'a>(
-    root: nn::VarBuilder<'l, 'a>,
+pub(super) fn pin<'l>(
+    root: weights::VarBuilder<'l>,
     pinned: Option<DType>,
-) -> nn::VarBuilder<'l, 'a> {
+) -> weights::VarBuilder<'l> {
     match pinned {
         Some(dtype) => root.to_dtype(dtype),
         None => root,
@@ -315,7 +314,7 @@ pub(super) fn shard(
 /// tensor of the checkpoint's own shards, or of the pipeline component its name starts with
 /// ([`staged`]).
 pub(super) fn read_shard(
-    loader: &WeightLoader<'_>,
+    loader: &CheckpointLoader<'_>,
     name: &str,
     part: (u32, Split),
     pinned: Option<DType>,
@@ -352,7 +351,7 @@ pub(super) fn read_shard(
 /// and viewed with the extents `shape`, read onto the device as stored or converted to `pinned`
 /// and arranged in `layout`.
 pub(super) fn read_select(
-    loader: &WeightLoader<'_>,
+    loader: &CheckpointLoader<'_>,
     parts: &[hlse::base::Part],
     pinned: Option<DType>,
     (shape, layout): (&[usize], Layout),

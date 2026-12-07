@@ -24,7 +24,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{Extent, Shape, StepMode};
+use crate::batch::{BatchExtent, Shape, StepMode};
 use crate::error::{Error, Result};
 
 /// A captured size: the rows and tokens a bucket's graph holds, and what it computes.
@@ -38,8 +38,8 @@ pub struct Bucket {
     pub mode: StepMode,
     pub rows: u32,
     pub tokens: u32,
-    /// A media computation's extent, and [`Extent::None`] for causal-LM steps.
-    pub extent: Extent,
+    /// A media computation's extent, and [`BatchExtent::None`] for causal-LM steps.
+    pub extent: BatchExtent,
     /// The request this bucket serves as `(frames, width, height)`, when the extent alone does not
     /// say: a layout states latents, and a request states output frames and a resolution.
     pub serves: Option<(u32, u32, u32)>,
@@ -51,7 +51,7 @@ pub struct Bucket {
     /// The parts a step of this bucket is cut into and run interleaved
     /// (`hlse::schedule::Bucket::microbatches`), `1` for a step run whole. A bucket of more
     /// is a progress bucket whose rows each part takes a consecutive run of
-    /// (`crate::runner::step::parts`), or an expert join, whose forward runs once a part.
+    /// (`crate::runner::step::plan`), or an expert join, whose forward runs once a part.
     pub microbatches: u32,
 }
 
@@ -68,7 +68,7 @@ impl Bucket {
             mode,
             rows,
             tokens,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -158,7 +158,7 @@ impl Bucket {
 
     /// Whether this bucket is a causal-LM forward, and the refusal when it is not.
     pub(crate) fn causal_lm(&self) -> Result<()> {
-        if self.extent == Extent::None && !self.is_media() {
+        if self.extent == BatchExtent::None && !self.is_media() {
             return Ok(());
         }
         Err(Error::Invariant(format!(
@@ -184,11 +184,11 @@ impl Bucket {
 impl fmt::Display for Bucket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.extent {
-            Extent::None if self.capacity > 0 => {
+            BatchExtent::None if self.capacity > 0 => {
                 write!(formatter, "{}/{} expert rows", self.shape(), self.capacity)?;
             }
-            Extent::None => self.shape().fmt(formatter)?,
-            Extent::Media {
+            BatchExtent::None => self.shape().fmt(formatter)?,
+            BatchExtent::Media {
                 frames,
                 width,
                 height,
@@ -341,7 +341,7 @@ impl Buckets {
         let mut rows = 0;
         let mut tokens = 0;
         for bucket in self.iter() {
-            if bucket.extent != Extent::None || bucket.mode.host {
+            if bucket.extent != BatchExtent::None || bucket.mode.host {
                 continue;
             }
             rows = rows.max(bucket.rows);
@@ -402,7 +402,7 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
 
     // Group progress (decode/verify) and prefill buckets by their structural shape family so each
     // function, expert capacity class, microbatch count, and media extent gets coverage.
-    type Family<'a> = (&'a str, u32, u32, Extent);
+    type Family<'a> = (&'a str, u32, u32, BatchExtent);
     let mut decode_greedy: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
         std::collections::BTreeMap::new();
     let mut decode_any: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
@@ -494,7 +494,7 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
 
     let mut selected: BTreeSet<Bucket> = hot_startup_buckets(buckets).into_iter().collect();
 
-    type ModeFamily<'a> = (&'a str, StepMode, u32, u32, Extent);
+    type ModeFamily<'a> = (&'a str, StepMode, u32, u32, BatchExtent);
     let mut widest_per_mode: std::collections::BTreeMap<ModeFamily<'_>, &Bucket> =
         std::collections::BTreeMap::new();
     for bucket in buckets {
@@ -625,7 +625,7 @@ impl Bucket {
             mode: StepMode::EXPERT_JOIN,
             rows: 1,
             tokens: 1,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -643,7 +643,7 @@ impl Bucket {
             },
             rows,
             tokens: rows,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -666,7 +666,7 @@ impl Bucket {
             },
             rows,
             tokens: rows * stride,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -680,7 +680,7 @@ impl Bucket {
             mode,
             rows,
             tokens,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -761,7 +761,7 @@ mod tests {
             },
             rows: 1,
             tokens: 0,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -792,7 +792,7 @@ mod tests {
             mode: StepMode::HOST,
             rows: 1,
             tokens: 64,
-            extent: Extent::None,
+            extent: BatchExtent::None,
             serves: None,
             capacity: 0,
             microbatches: 1,
@@ -803,7 +803,7 @@ mod tests {
         assert!(refusal.to_string().contains("encode_image"));
 
         let decode = Bucket::decode(8, true);
-        assert_eq!(decode.extent, Extent::None);
+        assert_eq!(decode.extent, BatchExtent::None);
         assert!(!decode.is_media());
         decode
             .causal_lm()
@@ -849,7 +849,7 @@ mod tests {
                         mode,
                         rows,
                         tokens,
-                        extent: Extent::None,
+                        extent: BatchExtent::None,
                     };
                     let expected = captured
                         .iter()
@@ -1017,7 +1017,7 @@ mod tests {
                 mode: bucket.mode,
                 rows: 1,
                 tokens: 1,
-                extent: Extent::None,
+                extent: BatchExtent::None,
             }));
         }
     }

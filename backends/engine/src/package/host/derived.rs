@@ -7,7 +7,7 @@
 //! provenance of every input weight, host buffer, kernel source, compile constant, and view.
 //!
 //! When `Model::open` succeeds ([`DerivedGraph::finalize_all`]), each live output (and its
-//! connected write-group) is looked up in or published to the rank's [`nn::RetainedWeights`] store
+//! connected write-group) is looked up in or published to the rank's [`weights::RetainedWeights`] store
 //! through [`WeightLoader::derive`]:
 //! - On a Storage Server hit (shadow sandbox, subsequent epochs, model-reloading generation
 //!   updates that keep the same packing kernels), the tensors are mapped read-only in zero bytes
@@ -20,12 +20,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use builder::Value;
-use nn::weights::Provenance;
-use nn::{WeightKey, WeightLoader};
 use ops::LaunchGrid;
 use ops::compute::{Arg, Module};
 use sha2::{Digest, Sha256};
 use tensor::{DType, Device, Layout, Shape, Tensor};
+use weights::Provenance;
+use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
 
 use crate::memory::allocation::Storage;
 
@@ -351,7 +351,7 @@ impl DerivedGraph {
     /// retaining them through `loader.derive` in deterministic creation order.
     pub(super) fn finalize_all(
         &mut self,
-        loader: &WeightLoader<'_>,
+        loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<(), String> {
         let live: Vec<bool> = self
@@ -384,7 +384,7 @@ impl DerivedGraph {
     pub(super) fn materialize_writable(
         &mut self,
         buffer: usize,
-        loader: &WeightLoader<'_>,
+        loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<Tensor, String> {
         if let Some(existing) = self.buffers[buffer].cell.get() {
@@ -455,7 +455,7 @@ impl DerivedGraph {
         &mut self,
         root: usize,
         live: &[bool],
-        loader: &WeightLoader<'_>,
+        loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<(), String> {
         let root = self.find(root);
@@ -519,7 +519,7 @@ impl DerivedGraph {
                     Ok(()) => Ok(()),
                     Err(reason) => {
                         write_error = Some(reason.clone());
-                        Err(nn::Error::Weight {
+                        Err(weights::Error::Weight {
                             tensor: specs
                                 .first()
                                 .map_or_else(|| "open.derived".to_owned(), |(n, ..)| n.clone()),

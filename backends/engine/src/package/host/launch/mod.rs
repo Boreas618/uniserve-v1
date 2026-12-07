@@ -15,10 +15,11 @@
 mod compare;
 
 use hlse::mesh::{Axis, DeviceMesh, Split};
-use nn::TokenBatch;
+use ops::ForwardBatch;
 use platform::nccl::{Fill, Reservation};
 use registry::{Access, Argument, Handles, ObjectEntry, Objects, koid};
 use tensor::{DType, Device, Shape, Tensor};
+use weights::WeightLoader as _;
 
 pub(crate) use self::compare::DeferredCompare;
 use super::super::compute::{Issue, Reach};
@@ -35,7 +36,7 @@ const NOISE_THREADS: usize = 16;
 
 /// The name of every constant a package copies from the host into device storage while it opens
 /// (`TensorHost::copy`). A constant's key states its element type, its extents and the digest of
-/// its bytes ([`nn::Provenance`]), which identify its values; the handle the package copied into
+/// its bytes ([`weights::Provenance`]), which identify its values; the handle the package copied into
 /// is the process's allocation order, which another parallel layout or model build shifts, so a
 /// name by it would make one constant a different weight in each of them and keep an epoch of
 /// another layout from mapping or copying it.
@@ -60,7 +61,7 @@ fn fill_of(code: (u32, u32)) -> Result<Fill, String> {
     }
 }
 
-fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tensor> {
+fn live_tokens<'a>(batch: &'a ForwardBatch, mesh: &DeviceMesh) -> Option<&'a Tensor> {
     match mesh.sequence.parts {
         1 => batch.live_tokens.as_ref(),
         _ => None,
@@ -781,7 +782,7 @@ impl TensorHost {
     /// view of the device arena (written in place), in a step that keeps a state after each token
     /// the page after each token (handle zero otherwise), and the tokens each request advances
     /// by; with the positions one page of the context holds and the step's span
-    /// ([`TokenBatch::span`]).
+    /// ([`ForwardBatch::span`]).
     ///
     /// While a diagnostic forward compares a generation's kernels, the states of every page the
     /// kernel may write are kept first, so the comparison can put them back.
@@ -808,7 +809,7 @@ impl TensorHost {
         let span = batch.span() as u64;
         let queries = batch.queries.clone();
 
-        // A page column holds a row a layer field (`nn::TokenBatch::state_pages`): this field's
+        // A page column holds a row a layer field (`ops::ForwardBatch::state_pages`): this field's
         // row is the `[requests]` (or `[tokens]`) column its kernel reads.
         let field_row = |column: &Tensor| {
             column
@@ -936,7 +937,7 @@ impl TensorHost {
         tensor: u32,
     ) -> Result<(), String> {
         let x = self.storage(handles, tensor)?;
-        self.along(axis, || nn::collective::all_reduce(&x))
+        self.along(axis, || ops::collective::all_reduce(&x))
             .map_err(|error| format!("all_reduce: {error}"))
     }
 
@@ -951,7 +952,7 @@ impl TensorHost {
             self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
-        self.along(axis, || nn::collective::all_gather(&send, &receive))
+        self.along(axis, || ops::collective::all_gather(&send, &receive))
             .map_err(|error| format!("all_gather: {error}"))
     }
 
@@ -966,13 +967,13 @@ impl TensorHost {
             self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
-        self.along(axis, || nn::collective::all_to_all(&send, &receive))
+        self.along(axis, || ops::collective::all_to_all(&send, &receive))
             .map_err(|error| format!("all_to_all: {error}"))
     }
 
     /// The exchange transport the forward is lent, for a collective along `axis`, which only the
     /// expert axis's routes travel over.
-    pub(super) fn transport_along(&self, axis: Axis) -> Result<nn::ExpertExchange, String> {
+    pub(super) fn transport_along(&self, axis: Axis) -> Result<ops::ExpertExchange, String> {
         if axis != Axis::Experts {
             return Err(format!(
                 "routes are dispatched and combined along the expert axis, not {axis:?}"
@@ -985,7 +986,7 @@ impl TensorHost {
     /// rank's block of it.
     pub(super) fn exchanged_rows(
         tokens: usize,
-        exchange: &nn::ExpertExchange,
+        exchange: &ops::ExpertExchange,
     ) -> Result<u32, String> {
         u32::try_from(tokens)
             .ok()
@@ -1105,7 +1106,7 @@ impl TensorHost {
             .map_err(|error| format!("broadcast: {error}"))?;
         let mut received = None;
         self.along(axis, || {
-            received = Some(nn::collective::broadcast(&x, root)?);
+            received = Some(ops::collective::broadcast(&x, u64::from(root))?);
             Ok(())
         })
         .map_err(|error| format!("broadcast: {error}"))?;
@@ -1126,7 +1127,7 @@ impl TensorHost {
         );
         let mut started = 0;
         self.along(axis, || {
-            started = nn::collective::start_all_to_all(&send, &receive)?;
+            started = ops::collective::start_all_to_all(&send, &receive)?;
             Ok(())
         })
         .map_err(|error| format!("start_all_to_all: {error}"))?;
@@ -1144,7 +1145,7 @@ impl TensorHost {
         let gathered = self.storage(handles, gathered)?;
         let mut started = 0;
         self.along(axis, || {
-            started = nn::collective::start_gather_rows(&gathered, own, first, count)?;
+            started = ops::collective::start_gather_rows(&gathered, own, first, count)?;
             Ok(())
         })
         .map_err(|error| format!("start_gather_rows: {error}"))?;
@@ -1152,7 +1153,7 @@ impl TensorHost {
     }
 
     pub(super) fn wait(&self, axis: Axis, work: u32) -> Result<(), String> {
-        self.along(axis, || nn::collective::finish(work as usize))
+        self.along(axis, || ops::collective::finish(work as usize))
             .map_err(|error| format!("wait: {error}"))
     }
 

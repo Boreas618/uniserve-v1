@@ -93,7 +93,7 @@ pub(crate) use captures::{Captures, Measured, media_bucket};
 use super::buckets::Bucket;
 use super::graphs::{FirstUses, Graphs};
 use super::{Forward, HostForward, Runner, performed};
-use crate::batch::{Batch, BatchOutput, MediaOutput, MediaRow};
+use crate::batch::{BatchOutput, MediaOutput, MediaRow, ScheduleOutput};
 use crate::error::{Error, Result};
 use crate::memory::context::ContextLayout;
 use crate::memory::pool::KvCacheMemory;
@@ -2031,7 +2031,7 @@ impl Runner for MediaRunner {
         self.warm_buckets()
     }
 
-    fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &BlockTables) -> Result<Bucket> {
         Err(Error::Unsupported(format!(
             "batch {} is a media call, which replays no graph",
             batch.id.0
@@ -2041,7 +2041,7 @@ impl Runner for MediaRunner {
     /// Starts a batch whose one call replays its bucket's graph ([`MediaRunner::start_call`]).
     fn start(
         &mut self,
-        batch: &Arc<Batch>,
+        batch: &Arc<ScheduleOutput>,
         _tables: &BlockTables,
         _copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
@@ -2065,7 +2065,7 @@ impl Runner for MediaRunner {
 
     fn execute(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         _tables: &BlockTables,
     ) -> Result<Event<Completed, BatchOutput>> {
         // A started call's device work ended: its landing observed it, or states why it could

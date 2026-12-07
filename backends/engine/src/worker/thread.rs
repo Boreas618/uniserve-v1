@@ -19,7 +19,7 @@ use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, admitted, alone, empty, forwards,
 };
-use crate::batch::{Batch, BatchOutput};
+use crate::batch::{BatchOutput, ScheduleOutput};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
 use crate::runner::Runner;
@@ -647,7 +647,7 @@ impl Thread {
     /// their `Finish { ok: false }` ([`Thread::failed`]).
     fn execute(
         &mut self,
-        batch: Arc<Batch>,
+        batch: Arc<ScheduleOutput>,
         sequence: Option<u64>,
         queued: Duration,
         guard: Option<PassGuard>,
@@ -760,7 +760,7 @@ impl Thread {
     /// carrying the copies' `Finish { ok: false }` ([`Thread::failed`]).
     fn ended(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         sequence: u64,
         output: Result<Event<Completed, BatchOutput>>,
         started: Started,
@@ -1196,7 +1196,7 @@ impl Thread {
     /// Synchronously captures any uncaptured cold bucket(s) required to replay `batch` on
     /// runner `index` by checking the capture stash or issuing a high-priority `CaptureNow`
     /// request to this rank's capture thread.
-    fn ensure_captured(&mut self, index: usize, batch: &Batch) -> Result<()> {
+    fn ensure_captured(&mut self, index: usize, batch: &ScheduleOutput) -> Result<()> {
         let missing = self.runners[index].missing_buckets(batch);
         if missing.is_empty() {
             return Ok(());

@@ -4,7 +4,8 @@
 //! model declares; the values here are the batch of one forward, assembled from the columns a
 //! test states.
 
-use nn::{Tensor, TokenBatch};
+use ops::ForwardBatch;
+use tensor::Tensor;
 
 /// Tokens of one cache page: the page a deployment's cache holds when its
 /// `kv_cache_config.block_size` states none, the largest the attention packages read. It holds
@@ -14,7 +15,7 @@ pub const PAGE_TOKENS: u32 = 64;
 /// The batch of one forward (`decode` = true for decode, false for prefill) over pages of
 /// `page_size` tokens whose rows read at most `max_kv_len` keys: `columns` holds its `positions`,
 /// `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
-/// tokens' ids and the ids before each row (`TokenBatch::token_history`) for a model that reads
+/// tokens' ids and the ids before each row (`ForwardBatch::token_history`) for a model that reads
 /// them.
 #[expect(
     clippy::expect_used,
@@ -26,15 +27,15 @@ pub fn batch(
     ngram: Option<(Tensor, Tensor)>,
     page_size: u32,
     max_kv_len: u32,
-) -> TokenBatch {
+) -> ForwardBatch {
     let [positions, seq_lens, query_offsets, logits_rows] = columns;
     let num_tokens = positions.elem_count() as u32;
     let (token_ids, token_history) = ngram.unzip();
 
-    TokenBatch {
+    ForwardBatch {
         positions,
         seq_lens,
-        queries: nn::spans(&query_offsets).expect("the rows' spans of their offsets"),
+        queries: ops::spans(&query_offsets).expect("the rows' spans of their offsets"),
         query_offsets,
         logits_rows,
         decode,
@@ -62,12 +63,12 @@ pub fn batch(
 /// `batch` with the state rows of a model that declares an overwritten context: `columns` holds
 /// the state rows' `state_offsets`, `state_lens`, `state_pages`, `checkpoints` and
 /// `checkpoint_pages`, in that order, and `token_pages` the page of each layer field each token
-/// of a verification keeps the state after it in (`nn::TokenBatch` states each column).
+/// of a verification keeps the state after it in (`ops::ForwardBatch` states each column).
 pub fn with_state(
-    batch: TokenBatch,
+    batch: ForwardBatch,
     columns: [Tensor; 5],
     token_pages: Option<Tensor>,
-) -> TokenBatch {
+) -> ForwardBatch {
     let [
         state_offsets,
         state_lens,
@@ -76,7 +77,7 @@ pub fn with_state(
         checkpoint_pages,
     ] = columns;
 
-    TokenBatch {
+    ForwardBatch {
         state_offsets: Some(state_offsets),
         state_lens: Some(state_lens),
         state_pages: Some(state_pages),

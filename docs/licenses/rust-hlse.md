@@ -171,7 +171,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | mooncake_store | 0.1.0 | Apache-2.0 | git: https://github.com/kvcache-ai/Mooncake @ 719735896c86 | linked |  |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | crates.io | linked |  |
 | multimap | 0.10.1 | MIT OR Apache-2.0 | crates.io | build |  |
-| nn | 2.0.0 | Apache-2.0 | workspace: backends/nn | linked |  |
 | nom | 7.1.3 | MIT | crates.io | linked |  |
 | nu-ansi-term | 0.50.3 | MIT | crates.io | linked |  |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -331,6 +330,7 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | wasmtime-internal-unwinder | 50.0.3 | Apache-2.0 WITH LLVM-exception | crates.io | linked |  |
 | wasmtime-internal-versioned-export-macros | 50.0.3 | Apache-2.0 WITH LLVM-exception | crates.io | build |  |
 | weezl | 0.1.12 | MIT OR Apache-2.0 | crates.io | linked |  |
+| weights | 2.0.0 | Apache-2.0 | workspace: backends/weights | linked |  |
 | widestring | 1.2.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | winnow | 1.0.3 | MIT | crates.io | linked |  |
 | zerocopy | 0.8.50 | BSD-2-Clause OR Apache-2.0 OR MIT | crates.io | linked |  |

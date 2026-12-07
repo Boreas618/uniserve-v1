@@ -2,7 +2,7 @@
 //!
 //! An expert redistribution is, seen from a rank, the model loaded again against another expert
 //! order of the served checkpoint, each weight whose key changed taking the address of the weight
-//! it replaces. The load is the model's own, through `nn::WeightLoader`, so nothing here knows a
+//! it replaces. The load is the model's own, through `weights::WeightLoader`, so nothing here knows a
 //! model's tensors, and a changed weight reaches the Storage Server by the path every weight
 //! takes.
 //!
@@ -16,7 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use nn::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
+use weights::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
 
 use crate::error::{Error, Result};
 use crate::memory::weights::{WeightStore, refusal};
@@ -29,7 +29,7 @@ const META_BASE: u64 = 1 << 47;
 /// Retained storage on the meta device: every weight a load asks for is a tensor with a shape
 /// and an element type and no data, and the store records the order the load asked in.
 ///
-/// A loader over this store (`nn::WeightLoader::new`) runs a model's own load without reading
+/// A loader over this store (`weights::CheckpointLoader::new`) runs a model's own load without reading
 /// a weight's payload, because every key is held already; what comes out is the order of a
 /// load of that checkpoint ([`MetaWeights::into_order`]) and a model nothing computes with.
 pub struct MetaWeights {
@@ -76,7 +76,7 @@ impl MetaWeights {
     }
 
     /// Records `key` and states its tensor of `shape` elements at an address of its own.
-    fn tensor(&self, key: &WeightKey, shape: &Shape, writable: bool) -> nn::Result<Tensor> {
+    fn tensor(&self, key: &WeightKey, shape: &Shape, writable: bool) -> weights::Result<Tensor> {
         self.order.borrow_mut().push((key.clone(), writable));
 
         // Every tensor takes at least one aligned block, so no two share an address.
@@ -102,15 +102,15 @@ impl MetaWeights {
 }
 
 impl RetainedWeights for MetaWeights {
-    fn retained(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Option<Tensor>> {
+    fn retained(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Option<Tensor>> {
         self.tensor(key, shape, false).map(Some)
     }
 
-    fn publish(&self, key: &WeightKey, shape: &Shape, _bytes: &[u8]) -> nn::Result<Tensor> {
+    fn publish(&self, key: &WeightKey, shape: &Shape, _bytes: &[u8]) -> weights::Result<Tensor> {
         self.tensor(key, shape, false)
     }
 
-    fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+    fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
         self.tensor(key, shape, true)
     }
 }
@@ -352,7 +352,7 @@ impl<'a> Reload<'a> {
 }
 
 impl RetainedWeights for Reload<'_> {
-    fn retained(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Option<Tensor>> {
+    fn retained(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Option<Tensor>> {
         if let Some(tensor) = self.store.retained(key, shape)? {
             return Ok(Some(tensor));
         }
@@ -361,7 +361,7 @@ impl RetainedWeights for Reload<'_> {
             .map_err(|error| refusal(key, error))
     }
 
-    fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+    fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> weights::Result<Tensor> {
         match self.replaced() {
             Some(replaced) => self
                 .store
@@ -374,7 +374,7 @@ impl RetainedWeights for Reload<'_> {
     /// The serving table stays: its address is what the captured graphs read, and the model
     /// writes it again once the changed weights are in place, so this load allocates none and
     /// states the table as a tensor with no data.
-    fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+    fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
         self.store.note_table(key);
 
         Ok(ops::meta_at(META_BASE, shape.clone(), key.dtype)?)
@@ -383,8 +383,8 @@ impl RetainedWeights for Reload<'_> {
     fn derive(
         &self,
         outputs: &[(&WeightKey, &Shape)],
-        write: &mut dyn FnMut(&[Tensor]) -> nn::Result<()>,
-    ) -> nn::Result<Vec<Tensor>> {
+        write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
+    ) -> weights::Result<Vec<Tensor>> {
         let start = self.store.reached();
         let replaced: Vec<Option<&WeightKey>> = (0..outputs.len())
             .map(|offset| self.serving.get(start + offset).map(|(key, _)| key))
@@ -395,7 +395,7 @@ impl RetainedWeights for Reload<'_> {
 
 #[cfg(test)]
 mod tests {
-    use nn::{DType, Layout};
+    use weights::{DType, Layout};
 
     use super::*;
     use crate::memory::fixtures::identity;
@@ -418,15 +418,19 @@ mod tests {
             shape: Shape::from((slots, 8)),
             regions: tensors
                 .iter()
-                .map(|tensor| nn::Region::whole(*tensor, &[slots as u64 / tensors.len() as u64, 8]))
+                .map(|tensor| {
+                    weights::Region::whole(*tensor, &[slots as u64 / tensors.len() as u64, 8])
+                })
                 .collect(),
             provenance: None,
         };
         (key, false)
     }
 
-    const UP_GATE_LAYOUT: Layout =
-        Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::BlockMajorK);
+    const UP_GATE_LAYOUT: Layout = Layout::new(
+        weights::Rows::Shuffled { gated: true },
+        weights::Tiles::BlockMajorK,
+    );
 
     #[test]
     fn another_expert_order_pairs_every_changed_weight_by_its_position() {

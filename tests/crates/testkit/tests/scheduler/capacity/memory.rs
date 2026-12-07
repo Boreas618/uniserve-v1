@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use engine::batch::cache::ContextPolicy;
-use engine::batch::{Batch, StateCopy};
+use engine::batch::{ScheduleOutput, StateCopy};
 use engine::scheduler::Message;
 use proto::report::StreamTime;
 use proto::request::{FinishReason, GenerationRequest, RequestId};
@@ -65,7 +65,7 @@ fn a_prompt_longer_than_the_region_is_computed_in_chunks_when_a_window_bounds_it
 
 /// The batches `harness`'s workers launched on group `group`, in launch order: a stamp names
 /// the last of them by its position from 1.
-fn launched(harness: &Harness, group: GroupId) -> Vec<Batch> {
+fn launched(harness: &Harness, group: GroupId) -> Vec<ScheduleOutput> {
     let batches = harness.batches().into_iter();
     batches.filter(|batch| batch.group == group).collect()
 }

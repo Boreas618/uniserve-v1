@@ -1,9 +1,14 @@
-//! `StepRunner`: the runner of every causal language model.
+//! `ModelRunner`: the runner of every causal language model.
 //!
 //! The runner holds its model through `crate::runner::model::TextModel` and never names a concrete one.
 //! It owns the input tensors its forwards read, the request slots' device state and the
 //! sampler over it, and its [`Graphs`]; it borrows the key/value cache, the recurrent state's
 //! blocks included, as tensors its owner lends.
+//!
+//! The runner is structured into four step-execution stage modules: [`plan`] (rank wiring, expert
+//! exchange, and pipeline parts), [`stage`] (columns, multimodal content staging, and slot state),
+//! [`execute`] (forward/graph replay and step probes), and [`commit`] (slot commit, device-to-host
+//! readback, and output assembly).
 //!
 //! ## The forward
 //!
@@ -15,7 +20,7 @@
 //! page tables [layers, slots + 1, w]    ─ index_select(table rows) → Blocks::tables
 //! slots' progress, staged rows          → prepare_inputs  → ids, parents, positions, cache
 //!                                                            slots, draws, following tokens
-//! contexts           [slots + 1, w]     ─ index_select(slot rows) → TokenBatch::token_history
+//! contexts           [slots + 1, w]     ─ index_select(slot rows) → ForwardBatch::token_history
 //! ids, batch, cache, state, record      → Model::forward  → tokens [logits], commit flags,
 //!                                                            proposal, hidden [tokens, hidden]
 //! hidden, targets (a scoring bucket)    → compute_logits, logprobs, in chunks
@@ -33,7 +38,7 @@
 //! the step's stream, so the host learns only how many positions each row committed and their
 //! tokens. Every bucket that draws scores its chosen tokens: whether a row's request asked is not
 //! a value a captured graph branches on, and the completion keeps what the batch asked for. The
-//! outputs and their order are stated in [`output`].
+//! outputs and their order are stated in [`commit`].
 //!
 //! A model whose layers read token ids (`TextModel::token_history`) is lent the ids the
 //! forward embeds and the `w` ids before each row its history declares, which its slot keeps on
@@ -50,11 +55,11 @@
 //! ring is its live block, which the buffer pool places, and its spare pages, which the runner's
 //! step pages hold: before the live block leaves the runner, a lend of the request to another
 //! engine or a switch to a shape of other rings, the runner settles the ring, copying the state
-//! of a slot whose rotation names a spare into its live block ([`StepRunner::settle`]).
+//! of a slot whose rotation names a spare into its live block ([`ModelRunner::settle`]).
 //!
-//! A runner given a content staging ([`StepRunner::set_content`]) serves prefills with image
+//! A runner given a content staging ([`ModelRunner::set_content`]) serves prefills with image
 //! rows: before the replay each image block the batch carries is encoded into the staging at the
-//! block's token rows ([`content`]), and the forward of every prefill bucket takes the marked
+//! block's token rows ([`stage`]), and the forward of every prefill bucket takes the marked
 //! rows' embeddings from it and lends the batch its rotary coordinates.
 //!
 //! ## A step
@@ -65,10 +70,10 @@
 //!
 //! 1. the batch is checked and the smallest captured bucket that holds it is chosen;
 //! 2. a staged call that would write an entry that is missing or read-only is refused through the
-//!    tables (`columns::refusals`); every token's cache slot in each layer is the device's;
-//! 3. the batch's columns are padded to the bucket ([`columns`]);
+//!    tables (`stage::refusals`); every token's cache slot in each layer is the device's;
+//! 3. the batch's columns are padded to the bucket ([`stage`]);
 //! 4. the slots the batch starts a request on are started, and its ban masks copied
-//!    ([`slots`]);
+//!    ([`stage`]);
 //! 5. the batch's page work that precedes the forward is issued ([`PageWork::BeforeReplay`]);
 //! 6. the padded columns are written into the input block, with the host values the forward
 //!    computes, and the bucket's graph is replayed;
@@ -85,7 +90,7 @@
 //!
 //! ## Steps in flight
 //!
-//! A batch that overlaps (`StepRunner::overlaps`: no expert union, no content staging) is served
+//! A batch that overlaps (`ModelRunner::overlaps`: no expert union, no content staging) is served
 //! in two turns of the worker. [`Runner::start`] issues steps 1 to 7 and returns; the runner's
 //! lander thread waits for the event behind the step's read, reads the step's outputs into the
 //! batch's output and wakes the worker, which meanwhile issues its next job, the next step
@@ -115,7 +120,7 @@
 //! ## Expert unions
 //!
 //! A runner whose model's experts are split across ranks is a member of an expert union
-//! ([`StepRunner::join_union`], [`experts`]). Its buckets are captured once per capacity
+//! ([`ModelRunner::join_union`], [`experts`]). Its buckets are captured once per capacity
 //! class, with the join bucket beside them. Before the replay of a batch the member agrees
 //! the step's capacity with the other members, which blocks until each has entered, and
 //! replays the smallest class of its bucket that holds it; a member with no batch is driven
@@ -161,38 +166,29 @@
 //! handed-over future being dropped with its distributions, so the slot's next step verifies no
 //! drafts.
 
-mod columns;
+pub(crate) mod commit;
 mod execute;
+pub(crate) mod plan;
+pub(crate) mod stage;
 
 use self::execute::{at_capacity, check_cache, check_state, refuse_drawn_rows, stated};
-pub(crate) mod content;
-pub(crate) mod experts;
-mod output;
-mod parts;
-mod probe;
-mod readback;
-mod slots;
-pub(crate) mod wiring;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
+use crate::batch::{BatchOutput, ScheduleOutput, Shape as BatchShape, TimingCounters};
 use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
-use nn::TokenBatch;
+use ops::ForwardBatch;
 use platform::{Completed, Event, Stream};
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
 
-use self::columns::{Column, Layout, Refusal};
-use self::content::ContentState;
-use self::experts::{Agreed, Member, Regions};
-use self::parts::Step;
-use self::readback::{Pending, Readback};
-use self::slots::Slots;
+use self::commit::{Pending, Readback};
+use self::plan::{Agreed, Member, Regions, Step};
+use self::stage::{Column, ContentState, Layout, Refusal, Slots};
 use crate::error::Waker;
 use crate::error::{Error, Result};
 use crate::memory::context;
@@ -210,7 +206,7 @@ use service::lock;
 /// the next chunk takes the memory the one before it returned.
 const SCORE_ROWS: usize = 64;
 
-/// The function of a step runner's settle buckets ([`StepRunner::settle_buckets`]): the settle
+/// The function of a step runner's settle buckets ([`ModelRunner::settle_buckets`]): the settle
 /// of its slots' state rings, which it runs eagerly and states for its profiles alone.
 pub(crate) const SETTLE: &str = "settle";
 
@@ -258,14 +254,14 @@ pub enum PageWork<'a> {
     /// each a checkpoint's pages and the live pages of the request that continues from it, and
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is
     /// copied into the live pages.
-    BeforeReplay(&'a Batch, &'a BlockTables),
+    BeforeReplay(&'a ScheduleOutput, &'a BlockTables),
     /// Whether the cache's memory holds the region of this number (`KvCacheMemory::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
 }
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream
-/// (`wiring::page_work` builds it from the rank's cache).
+/// (`plan::page_work` builds it from the rank's cache).
 ///
 /// The runner calls the hook on the worker thread: with [`PageWork::Tables`] for the changes of
 /// the device block table the worker hands it, with [`PageWork::Copies`] for the copies that
@@ -324,7 +320,7 @@ impl State {
 }
 
 /// The runner of a causal language model (module documentation).
-pub struct StepRunner {
+pub struct ModelRunner {
     model: Arc<crate::package::PackageModel>,
     /// How the forwards of each function of a model of blocks are partitioned: the axes of the
     /// function's block and the rank's groups along them, which every forward of the function
@@ -340,9 +336,9 @@ pub struct StepRunner {
     /// The model's appended contexts, as the arena lends them, in class order: each one's page
     /// tables `[layers, slots + 1, width]` with their writable bits.
     cache: Vec<Blocks>,
-    /// Whether the writer of each appended context of [`StepRunner::cache`] keeps a
+    /// Whether the writer of each appended context of [`ModelRunner::cache`] keeps a
     /// verification's drafts in the step's entries under the model's kernels
-    /// ([`StepRunner::keeps_drafts`]): the entries a strided step allocates and the commit
+    /// ([`ModelRunner::keeps_drafts`]): the entries a strided step allocates and the commit
     /// writes the standing drafts from (`hlse::progress::CommitEntries`).
     drafts: Vec<bool>,
     /// What the arena lends a model that keeps a recurrent state: what the serving shape's
@@ -352,8 +348,8 @@ pub struct StepRunner {
     /// ([`Column::Bound`]): what its tables' entries may name.
     extent: crate::memory::pool::Extent,
     /// The rank's arena, which a shape that steps through more step pages than it laid out takes
-    /// its own from (`StepRunner::shape_state`); `None` for a runner built over an arena it does
-    /// not share ([`StepRunner::over`]).
+    /// its own from (`ModelRunner::shape_state`); `None` for a runner built over an arena it does
+    /// not share ([`ModelRunner::over`]).
     arena: Option<Arc<Mutex<crate::memory::pool::KvCacheMemory>>>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
@@ -364,11 +360,11 @@ pub struct StepRunner {
     /// The deployment's runner over the buckets: which are captured, and whether a step
     /// replays one or executes now.
     policy: Arc<Mutex<Policy>>,
-    /// Whether the runner decided to execute the step [`StepRunner::choose`] chose last
+    /// Whether the runner decided to execute the step [`ModelRunner::choose`] chose last
     /// rather than replay its graph.
     eager: Cell<bool>,
     /// Policy decision cached by [`Runner::missing_buckets`] for `batch.id.0` so
-    /// [`StepRunner::choose`] never runs the deployment's runner policy twice for one batch.
+    /// [`ModelRunner::choose`] never runs the deployment's runner policy twice for one batch.
     cached_decision: RefCell<Option<(u64, Decision)>>,
     /// This rank's member of the expert union, for a model whose experts are split across
     /// ranks.
@@ -402,18 +398,18 @@ pub struct StepRunner {
     /// the generation's number ([`Runner::prepare_model`]): a forward instance over graphs beside
     /// the runner's, whose input tensors are the runner's, holding the model and its runner
     /// policy. It writes the host values of each step that computes at the generation
-    /// ([`StepRunner::writer`]).
-    next_model: Option<(u64, Box<StepRunner>)>,
-    /// After the switch to the generation of this number, the instance [`StepRunner::next_model`]
+    /// ([`ModelRunner::writer`]).
+    next_model: Option<(u64, Box<ModelRunner>)>,
+    /// After the switch to the generation of this number, the instance [`ModelRunner::next_model`]
     /// was holding the model and the policy that served before: it writes the host values of the
     /// steps that still compute at the kept generation (a batch stamped before the switch, a
     /// bucket the generation holds), until the generation commits or serves it again on a
     /// rollback ([`Runner::switch_model`]).
-    kept_model: Option<(u64, Box<StepRunner>)>,
+    kept_model: Option<(u64, Box<ModelRunner>)>,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
-/// for them (module documentation, "Shapes"), as the fields of [`StepRunner`] of the same
+/// for them (module documentation, "Shapes"), as the fields of [`ModelRunner`] of the same
 /// names, which a switch exchanges whole.
 struct Form {
     model: Arc<crate::package::PackageModel>,
@@ -425,11 +421,11 @@ struct Form {
     policy: Arc<Mutex<Policy>>,
     content: Option<ContentState>,
     /// Whether the writer of each appended context keeps a verification's drafts under the
-    /// shape's model's kernels, as [`StepRunner::drafts`].
+    /// shape's model's kernels, as [`ModelRunner::drafts`].
     drafts: Vec<bool>,
     /// What the shape's forwards address a recurrent state through, with the step pages the
     /// shape holds of its own when it steps through more than the arena laid out
-    /// (`StepRunner::shape_state`). Declared after `graphs`, so a shape's graphs are released
+    /// (`ModelRunner::shape_state`). Declared after `graphs`, so a shape's graphs are released
     /// before the pages they were captured over.
     state: Option<State>,
 }
@@ -462,7 +458,7 @@ struct Landed(Mutex<Option<Result<Event<Completed, BatchOutput>>>>);
 /// are copied to, where it leaves them and whom it wakes then.
 struct Landing {
     flight: Flight,
-    batch: Arc<Batch>,
+    batch: Arc<ScheduleOutput>,
     /// The point behind the copy of the step's outputs to the host.
     event: platform::Watch,
     /// The pending work of the copies that started with this batch, observed here on the lander
@@ -504,7 +500,7 @@ impl Landing {
 /// for the copies the batch took). Returns the outputs with the observed end of the step.
 fn land(
     readback: &mut Readback,
-    batch: &Batch,
+    batch: &ScheduleOutput,
     flight: Flight,
 ) -> Result<Event<Completed, BatchOutput>> {
     let Flight {
@@ -518,8 +514,8 @@ fn land(
     } = flight;
 
     let observed = readback.read_with(pending, |read| {
-        let read = output::read(&bucket, candidates, read)?;
-        let calls = output::calls_output(&batch.columns, &bucket, vocabulary, candidates, &read)?;
+        let read = commit::read(&bucket, candidates, read)?;
+        let calls = commit::calls_output(&batch.columns, &bucket, vocabulary, candidates, &read)?;
         Ok((calls, read.refused.to_vec()))
     })?;
     let (end, (mut calls, denied)) = observed.split();
@@ -527,8 +523,8 @@ fn land(
     span::end(Stage::CopyOut, batch.id.0);
     let _postprocess = span::enter(Stage::Postprocess, batch.id.0);
 
-    output::refuse(&mut calls, &refused);
-    output::deny(&mut calls, &batch.columns, &denied);
+    commit::refuse(&mut calls, &refused);
+    commit::deny(&mut calls, &batch.columns, &denied);
 
     let host = launched.duration_since(started) + landed.elapsed();
     Ok(end.map(|_| BatchOutput {
@@ -545,7 +541,7 @@ fn land(
     }))
 }
 
-impl StepRunner {
+impl ModelRunner {
     /// Partitions the forwards of each function of a model of blocks along its block's axes
     /// (`process::ranks::blocks::partitionings`), which each forward of the function binds
     /// before it computes.
@@ -571,11 +567,11 @@ impl StepRunner {
     }
 }
 
-impl StepRunner {
+impl ModelRunner {
     /// The bounds every step of the runner is staged with ([`Column::Bound`]): the arena's held
     /// extent now, then the first byte and the end of the mapped step pages its state's spare
     /// pages lie in (none for a runner of no recurrent state, which keeps no spare page).
-    fn bounds(&self) -> [u64; columns::BOUNDS] {
+    fn bounds(&self) -> [u64; stage::BOUNDS] {
         let (first, end) = self.state.as_ref().map_or((0, 0), |state| state.steps);
         [self.extent.bytes(), first, end]
     }
@@ -584,8 +580,8 @@ impl StepRunner {
     /// holds no token, so its routed layers dispatch no route.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
         let joined = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
-        let idle = columns::idle(&joined, self.config.page_size, self.config.max_kv_len);
-        columns::fill(
+        let idle = stage::idle(&joined, self.config.page_size, self.config.max_kv_len);
+        stage::fill(
             (
                 &self.layout,
                 self.config.slots,
@@ -668,7 +664,7 @@ impl StepRunner {
 
     /// A runner of `model` under `config`.
     ///
-    /// - `graphs` are made for [`StepRunner::input_bytes`] bytes of input tensors.
+    /// - `graphs` are made for [`ModelRunner::input_bytes`] bytes of input tensors.
     /// - `stream` is the stream `graphs` replay on, on which the runner issues the slot
     ///   state's writes; `None` for graphs that serve no device (`Graphs::meta` and
     ///   `Graphs::load_planning`), whose runner holds meta slot, cache and state tensors and
@@ -789,7 +785,7 @@ impl StepRunner {
     }
 
     /// The bytes of device memory the content staging buffer of a runner of `model` under `config`
-    /// takes ([`StepRunner::set_content`]): zero for a model without a content-keyed context.
+    /// takes ([`ModelRunner::set_content`]): zero for a model without a content-keyed context.
     ///
     /// # Errors
     ///
@@ -801,7 +797,7 @@ impl StepRunner {
         ContentState::staging_bytes(model, stated(config)?.1.tokens())
     }
 
-    /// Gives the runner its content staging, [`StepRunner::content_bytes`] of device memory it
+    /// Gives the runner its content staging, [`ModelRunner::content_bytes`] of device memory it
     /// allocates on its stream's device, through which a prefill encodes its image blocks before
     /// its forward and the forward reads their rows ([`ContentState`]).
     ///
@@ -823,7 +819,7 @@ impl StepRunner {
     /// Encodes `batch`'s image blocks into the content staging and marks their rows, on the
     /// runner's stream ahead of the batch's inputs and replay, after clearing the marks an earlier
     /// batch set ([`ContentState::encode`]); nothing for a runner of no content staging.
-    fn place_content(&mut self, batch: &Batch) -> Result<()> {
+    fn place_content(&mut self, batch: &ScheduleOutput) -> Result<()> {
         match self.content.as_mut() {
             Some(content) => content.encode(&self.model, &self.graphs, self.stream.as_ref(), batch),
             None => Ok(()),
@@ -831,7 +827,7 @@ impl StepRunner {
     }
 
     /// Makes the runner `member` of an expert union: its buckets become the capacity classes
-    /// of the config's buckets and the join bucket (`experts::classes`), its forwards are lent
+    /// of the config's buckets and the join bucket (`plan::classes`), its forwards are lent
     /// the member's exchange, and its steps are agreed with the other members.
     ///
     /// It is called before the profile run and the captures, which state the buckets, and for
@@ -870,7 +866,7 @@ impl StepRunner {
             ));
         }
 
-        self.buckets = experts::union_buckets(&Policy::plan_expert_buckets(
+        self.buckets = plan::union_buckets(&Policy::plan_expert_buckets(
             (self.model.builtins(), self.model.module().as_ref()),
             &self.config.buckets,
             member.capacity(),
@@ -937,7 +933,7 @@ impl StepRunner {
                     member.capacity()
                 )));
             }
-            buckets = experts::union_buckets(&Policy::plan_expert_buckets(
+            buckets = plan::union_buckets(&Policy::plan_expert_buckets(
                 (model.builtins(), model.module().as_ref()),
                 &config.buckets,
                 member.capacity(),
@@ -1174,7 +1170,7 @@ impl StepRunner {
     }
 
     /// Scores `tokens` under `logits` (`[rows, vocabulary]`): the `logprobs` operator
-    /// (`hlse::sampling::Logprobs`), into the outputs of [`StepRunner::scores`], in the order
+    /// (`hlse::sampling::Logprobs`), into the outputs of [`ModelRunner::scores`], in the order
     /// a step's outputs state them.
     pub(crate) fn score_logits(&self, logits: &Tensor, tokens: &Tensor) -> Result<Vec<Tensor>> {
         let rows = tokens.dims().first().copied().unwrap_or(0);
@@ -1203,7 +1199,7 @@ impl StepRunner {
 
     /// Checks `batch` against what the runner serves and returns the smallest captured bucket
     /// that holds it.
-    fn choose(&self, batch: &Batch) -> Result<Bucket> {
+    fn choose(&self, batch: &ScheduleOutput) -> Result<Bucket> {
         let columns = &batch.columns;
         let shape = &batch.shape;
 
@@ -1343,9 +1339,9 @@ impl StepRunner {
     }
 
     /// The calls of `batch` refused for a staged token whose entry may not be written
-    /// (`columns::refusals`). A call writes the appended context its class names.
-    fn refusals(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<Refusal>> {
-        columns::refusals(
+    /// (`stage::refusals`). A call writes the appended context its class names.
+    fn refusals(&self, batch: &ScheduleOutput, tables: &BlockTables) -> Result<Vec<Refusal>> {
+        stage::refusals(
             &batch.columns.rows,
             tables,
             self.config.page_size,
@@ -1354,9 +1350,9 @@ impl StepRunner {
         .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))
     }
 
-    /// Prepares the inputs of a step of `batch` in `bucket`: its padded columns (`columns::fill`)
+    /// Prepares the inputs of a step of `batch` in `bucket`: its padded columns (`stage::fill`)
     /// and the host values the bucket's forward computes.
-    fn fill(&mut self, batch: &Batch, bucket: &Bucket) -> Result<()> {
+    fn fill(&mut self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<()> {
         self.fill_inputs(batch, bucket)?;
         self.write_inputs(bucket)
     }
@@ -1367,11 +1363,11 @@ impl StepRunner {
     /// `InputBuffer` slot on the direct serving path or `self.inputs` for the union path.
     fn fill_inputs_into(
         &self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         bucket: &Bucket,
         block: &mut [u8],
     ) -> Result<Vec<u32>> {
-        columns::fill(
+        stage::fill(
             (
                 &self.layout,
                 self.config.slots,
@@ -1384,7 +1380,7 @@ impl StepRunner {
         )
     }
 
-    fn fill_inputs(&mut self, batch: &Batch, bucket: &Bucket) -> Result<Vec<u32>> {
+    fn fill_inputs(&mut self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<Vec<u32>> {
         self.inputs.resize(self.layout.bytes() as usize, 0);
         let mut inputs = std::mem::take(&mut self.inputs);
         let result = self.fill_inputs_into(batch, bucket, &mut inputs);
@@ -1394,7 +1390,7 @@ impl StepRunner {
 
     /// Fills `batch`'s columns directly into the pinned `InputBuffer` slot prepared for `bucket`,
     /// eliminating the intermediate `self.inputs` memcpy on the hot serving path.
-    fn prepare_direct_inputs(&self, batch: &Batch, bucket: &Bucket) -> Result<Vec<u32>> {
+    fn prepare_direct_inputs(&self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<Vec<u32>> {
         let active = self.layout.active_bytes(bucket);
         let mut masks = Vec::new();
         self.graphs
@@ -1422,9 +1418,9 @@ impl StepRunner {
     /// replays: the forward of the model of the generation the step computes at
     /// (`Graphs::computes_at`). That is the serving model, unless a generation of other modules
     /// is in flight: a step of a bucket switched ahead to the prepared generation computes with
-    /// its model ([`StepRunner::next_model`]), and on trial a step of the kept generation (a
+    /// its model ([`ModelRunner::next_model`]), and on trial a step of the kept generation (a
     /// batch stamped before the switch, a bucket still held) with the model it kept
-    /// ([`StepRunner::kept_model`]). A bucket whose graph the generation kept computes at
+    /// ([`ModelRunner::kept_model`]). A bucket whose graph the generation kept computes at
     /// whichever generation serves it: both models' launches of it are equal, fingerprints and
     /// input copies included, so either writes host values its graph reads.
     fn writer(&self, bucket: &Bucket) -> &dyn Forward {
@@ -1450,7 +1446,7 @@ impl StepRunner {
         &self,
         model: &Arc<crate::package::PackageModel>,
         graphs: Graphs,
-    ) -> Result<Box<StepRunner>> {
+    ) -> Result<Box<ModelRunner>> {
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),
             self.buckets.iter(),
@@ -1474,7 +1470,7 @@ impl StepRunner {
 
     /// Exchanges the model and the runner policy the runner serves with `other`'s: what a switch
     /// of models, and its rollback, does ([`Runner::switch_model`]).
-    fn exchange_model(&mut self, other: &mut StepRunner) {
+    fn exchange_model(&mut self, other: &mut ModelRunner) {
         std::mem::swap(&mut self.model, &mut other.model);
         std::mem::swap(&mut self.policy, &mut other.policy);
         std::mem::swap(&mut self.drafts, &mut other.drafts);
@@ -1484,7 +1480,7 @@ impl StepRunner {
     /// take part in, or nothing when the member already took part in that step.
     fn join_step(
         &mut self,
-        batch: &Batch,
+        batch: &ScheduleOutput,
         started: Instant,
     ) -> Result<Event<Completed, BatchOutput>> {
         let member = self.union.as_mut().ok_or_else(|| {
@@ -1553,7 +1549,7 @@ impl StepRunner {
     }
 }
 
-/// The state a step's overwritten contexts are lent ([`StepRunner::state_columns`]).
+/// The state a step's overwritten contexts are lent ([`ModelRunner::state_columns`]).
 pub(super) struct LentState {
     /// The view the page columns address.
     pub(super) arena: View,
@@ -1568,7 +1564,7 @@ pub(super) struct LentState {
     pub(super) tokens: Option<Tensor>,
 }
 
-/// What `prepare_inputs` reads of a step's recurrent state ([`StepRunner::prepare_over`]).
+/// What `prepare_inputs` reads of a step's recurrent state ([`ModelRunner::prepare_over`]).
 pub(super) struct StateTables {
     /// `[rows, fields, columns]` U32: the rows' gathered state table rows.
     tables: Tensor,
@@ -1583,7 +1579,7 @@ pub(super) struct StateTables {
 }
 
 /// The inputs of a step's rows, computed on the device from their progress
-/// ([`StepRunner::prepare`]): each a function of the row's slot and position alone.
+/// ([`ModelRunner::prepare`]): each a function of the row's slot and position alone.
 pub(super) struct Prepared {
     /// `[tokens]` U32: each token's id, a staged one or its slot's future token.
     pub(super) ids: Tensor,
@@ -1606,23 +1602,23 @@ pub(super) struct Prepared {
     /// `[rows]` U32: the token position each row checkpoints its recurrent state at (`0` for none).
     pub(super) checkpoints: Tensor,
     /// `[fields, rows]` I64: the page each row's checkpoint of each layer field goes into
-    /// (`nn::NO_PAGE` for none).
+    /// (`ops::NO_PAGE` for none).
     pub(super) checkpoint_pages: Tensor,
     /// `[rows]` U32: 1 for a row one of whose device-placed tokens named an entry it may not
     /// write, which therefore wrote nothing; the step's last output, which fails the row's call.
     pub(super) refused: Tensor,
     /// `[tokens]` U32: the token after each token where the step does not choose it: a staged
     /// token's next staged one, a staged row's last token's prompt token after it; `u32::MAX`
-    /// elsewhere (`nn::TokenBatch::following`).
+    /// elsewhere (`ops::ForwardBatch::following`).
     pub(super) following: Tensor,
     /// `[tokens]` I32: each token's draw position, the position of the token its choice is.
     pub(super) drawn: Tensor,
     /// `[tokens]` I32: each token's row of the slots' draft distributions, the one it was drawn
-    /// from, −1 for none (`nn::TokenBatch::draft_rows`).
+    /// from, −1 for none (`ops::ForwardBatch::draft_rows`).
     pub(super) draft_rows: Tensor,
 }
 
-impl StepRunner {
+impl ModelRunner {
     /// The inputs of a step of `rows` rows and `tokens` tokens from the requests' progress on
     /// the device: the base's call of `prepare_inputs` (`hlse::progress`) for each appended
     /// context of `pages`, the rows' gathered tables, which a forward issues before anything
@@ -1740,7 +1736,7 @@ impl StepRunner {
         })
     }
 
-    /// [`StepRunner::prepare`] over one appended context `context` of the rows, its tables
+    /// [`ModelRunner::prepare`] over one appended context `context` of the rows, its tables
     /// gathered: `lengths` states the position each slot's first future token takes in it,
     /// `[slots + 1]` I32, and `page` the positions of one of its blocks. When `state` is `Some`,
     /// the rows' state pages and checkpoints are computed from its tables and the slots' rings,
@@ -1805,7 +1801,7 @@ impl StepRunner {
             future_parents: ops::operand(self.slots.parents())?,
             logical: ops::operand(self.slots.logical())?,
             sampling: ops::operand(self.slots.sampling())?,
-            rows: ops::operand(&self.column(Column::Progress, (rows, columns::PROGRESS_FIELDS))?)?,
+            rows: ops::operand(&self.column(Column::Progress, (rows, stage::PROGRESS_FIELDS))?)?,
             staged: ops::operand(&self.column(Column::StagedIds, tokens)?)?,
             staged_positions: ops::operand(&self.column(Column::Positions, tokens)?)?,
             tables: ops::operand(&context.tables)?,
@@ -1828,7 +1824,7 @@ impl StepRunner {
             following: ops::operand(&following)?,
             drawn: ops::operand(&drawn)?,
             draft_rows: ops::operand(&draft_rows)?,
-            bound: ops::operand(&self.column(Column::Bound, columns::BOUNDS)?)?,
+            bound: ops::operand(&self.column(Column::Bound, stage::BOUNDS)?)?,
             state_bytes: ops::operand(&state_bytes)?,
             spares: ops::operand(&spares)?,
             rotation: ops::operand(self.slots.rotation())?,

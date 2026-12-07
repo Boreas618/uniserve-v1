@@ -56,12 +56,12 @@ use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nn::WeightKey;
 use storage::manifest::{
     Epoch, GapReport, Gpu, Manifest, MigrationTiming, Rank, Reason, Request, Side, Space,
 };
 use storage::protocol::{ErrorKind, Region, Rounds, Sharing, Span, StorageRecord, TensorRecord};
 use storage::{Key, Location, Mode};
+use weights::WeightKey;
 
 use super::client::byte_tensor;
 use super::manifest;
@@ -1217,7 +1217,7 @@ fn launch_packed_conversions(
 /// 1. One atomic `AllocateBatch` per GPU for any small-direct pack storages, all conversion target
 ///    storages, one reusable gather-index scratch storage, and (when every conversion source is
 ///    local) one reusable `Sharing::Private` wave staging storage;
-/// 2. One-time upload of deduplicated single-matrix `nn::Runs` tables into the reusable scratch;
+/// 2. One-time upload of deduplicated single-matrix `weights::Runs` tables into the reusable scratch;
 /// 3. Pre-Wave-0 negotiation of reusable staging: if any rank fell back to per-wave derivation,
 ///    ranks holding an unused reusable staging release it synchronously before Wave 0 allocates;
 /// 4. Host-coordinated multi-GB waves (`Request::Submit` into reusable staging, or
@@ -1243,9 +1243,9 @@ fn convert_host_waves(
         Error::Invariant("a conversion was planned on a store that compiles no kernel".into())
     })?;
 
-    // Deduplicate `Arc<nn::Runs>` by pointer identity across slices and layers and compute
+    // Deduplicate `Arc<weights::Runs>` by pointer identity across slices and layers and compute
     // 256-byte-aligned offsets in one shared index scratch storage.
-    let mut unique_runs: Vec<(usize, &Arc<nn::Runs>, u64)> = Vec::new();
+    let mut unique_runs: Vec<(usize, &Arc<weights::Runs>, u64)> = Vec::new();
     let mut seen_runs: HashMap<usize, usize> = HashMap::new();
     let mut index_bytes = 0_u64;
     for weight in conversions {
@@ -1413,7 +1413,7 @@ fn convert_host_waves(
         )?;
     }
 
-    // Map the reusable index scratch once and upload every unique `nn::Runs` table once.
+    // Map the reusable index scratch once and upload every unique `weights::Runs` table once.
     let index_mapping = store.map_writable(&index_descriptor, index_record.bytes as usize)?;
     let mut uploaded_runs: HashMap<usize, DeviceRuns> = HashMap::with_capacity(unique_runs.len());
     {

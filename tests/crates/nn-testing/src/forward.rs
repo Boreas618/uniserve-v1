@@ -7,7 +7,8 @@
 
 use std::borrow::Cow;
 
-use nn::{DType, Shape, Split, Tensor};
+use ops::Split;
+use weights::{DType, Shape, Tensor};
 
 /// One launch of a recorded forward: its operator and its kernel key.
 pub type Launch = (Cow<'static, str>, String);
@@ -40,13 +41,13 @@ pub fn meta(shape: impl Into<Shape>, dtype: DType) -> Tensor {
 /// returned with the context's [`Recording`].
 ///
 /// `axes` states this rank's place on each collective axis of the forward, in the order the
-/// forward addresses them (a group's single axis, or a denoiser's axes,
-/// `nn::family::DenoiserSplit::axes`); a whole split stands for an axis the forward does not
-/// partition, and a forward of no partitioned axis is recorded with none.
-pub fn record<T>(
+/// forward addresses them (a group's single axis, or a denoiser's axes); a whole split stands for
+/// an axis the forward does not partition, and a forward of no partitioned axis is recorded with
+/// none.
+pub fn record<T, E>(
     axes: &[Split],
-    forward: impl FnOnce() -> nn::Result<T>,
-) -> (nn::Result<T>, Recording) {
+    forward: impl FnOnce() -> std::result::Result<T, E>,
+) -> (std::result::Result<T, E>, Recording) {
     install_kernels();
     let context = ops::Context::meta(None);
 
@@ -93,7 +94,7 @@ pub fn record<T>(
     (output, recording)
 }
 
-/// Minimal `ops::Packages` double for meta-device forward recordings in `nn` tests.
+/// Minimal `ops::Packages` double for meta-device forward recordings in weight/model tests.
 struct MetaPackages;
 
 impl ops::Packages for MetaPackages {

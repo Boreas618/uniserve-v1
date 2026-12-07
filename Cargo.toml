@@ -41,7 +41,7 @@ members = [
     "backends/tensor",
     "backends/ops",
     "backends/ops/derive",
-    "backends/nn",
+    "backends/weights",
     "backends/builder",
 
     # Layer 3: WebAssembly packages
@@ -122,7 +122,7 @@ platform = { path = "backends/platform" }
 tensor = { path = "backends/tensor" }
 ops = { path = "backends/ops" }
 ops-derive = { path = "backends/ops/derive" }
-nn = { path = "backends/nn" }
+weights = { path = "backends/weights" }
 builder = { path = "backends/builder" }
 
 # ---- Layer 3: WebAssembly packages ----
@@ -343,8 +343,9 @@ backend = [
     "builder",
     "download",
 ]
-# Tensors, operators and layers: computation over storage a backend owns, through its safe API.
-numerics = ["tensor", "ops", "ops-derive", "nn"]
+# Tensors, operators, and checkpoint weight loading: computation over storage a backend owns,
+# through its safe API.
+numerics = ["tensor", "ops", "ops-derive", "weights"]
 # The `main` of each process and its glue. The engine and the daemon are wiring once the parts of
 # them that perform outputs are backends of their own.
 wiring = ["hlse-cli", "engine", "daemon"]
@@ -430,8 +431,8 @@ crates = ["proto"]
 reason = "holds and writes memory files (`shared_memory.rs`, `media.rs`), and its tests read configuration files"
 
 [[workspace.metadata.rules.pending.disallowed]]
-crates = ["nn"]
-reason = "opens and reads checkpoint files (`load/`)"
+crates = ["weights"]
+reason = "opens and reads checkpoint files (`reads`, `shards`, `checkpoint`)"
 
 [[workspace.metadata.rules.pending.disallowed]]
 crates = ["ops"]

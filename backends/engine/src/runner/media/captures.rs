@@ -8,7 +8,7 @@ use platform::Stream;
 use tensor::{DType, Tensor};
 
 use super::super::buckets::Bucket;
-use crate::batch::{Extent, StepMode};
+use crate::batch::{BatchExtent, StepMode};
 use crate::error::{Error, Result};
 use crate::memory::context::ContextLayout;
 use crate::memory::pool::KvCacheMemory;
@@ -184,13 +184,13 @@ impl Captures {
 }
 
 /// The bucket a call of `function` of `media` is captured and replayed in: one per request shape
-/// the call's launches follow from ([`Extent::Media`]), its generated video's frames and
+/// the call's launches follow from ([`BatchExtent::Media`]), its generated video's frames and
 /// resolution, its prompt capacity's rows and its condition rung's. A call whose launches are not
 /// its bucket's graph's nonetheless is told apart before its replay
 /// (`Graphs::prepare_matching`) and runs eagerly.
 pub(crate) fn media_bucket(function: &str, media: &Media) -> Bucket {
     Bucket {
-        extent: Extent::Media {
+        extent: BatchExtent::Media {
             frames: media.frames,
             width: media.width,
             height: media.height,

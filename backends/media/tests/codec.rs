@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use media::probe::{AudioStream, VideoStream, decoded_track, probe_container};
 use media::{
-    Container, Error, MediaRunner, MuxSession, Rgb24Frames, VideoClip, audio_samples,
+    Error, MediaRunner, Mp4Muxer, MuxSession, Rgb24Frames, VideoClip, audio_samples,
     encode_audio_track, encode_video_unit, read_video, require_codecs,
 };
 
@@ -149,7 +149,7 @@ fn units_play_back_in_order_on_one_timeline() {
     let track = encode_audio_track(&silence, samples, AUDIO_RATE).expect("a soundtrack encodes");
 
     let mut container =
-        Container::open(&encoded[0], FRAME_RATE, AUDIO_RATE).expect("the first unit templates it");
+        Mp4Muxer::open(&encoded[0], FRAME_RATE, AUDIO_RATE).expect("the first unit templates it");
     let mut offset = 0;
     for payload in &encoded {
         offset = container.append(payload, offset).expect("a unit appends");
@@ -328,7 +328,7 @@ fn a_session_assembles_a_complete_request_and_refuses_the_rest() {
 
     // A container is templated from a unit with a video stream.
     assert!(matches!(
-        Container::open(&track, FRAME_RATE, AUDIO_RATE),
+        Mp4Muxer::open(&track, FRAME_RATE, AUDIO_RATE),
         Err(Error::Invalid(_))
     ));
 }

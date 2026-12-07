@@ -47,7 +47,7 @@
 //! switches to a prepared generation once every rank of the groups that hold it is ready for
 //! it, by a job each rank takes between the same two batches ([`Worker::switch_buckets`]), and
 //! a batch replays the newest graph of its bucket at or below what its bucket switched to and
-//! its kernel stamp (`Batch::kernels`), so every rank replays it with graphs of one
+//! its kernel stamp (`ScheduleOutput::kernels`), so every rank replays it with graphs of one
 //! generation.
 //!
 //! A generation of other graph options (other buckets, candidates or drafts) prepares each
@@ -86,7 +86,7 @@
 //! the budget, and the first copy that would pass it waits, with every copy behind it, for a
 //! later batch. A copy larger than the budget starts alone, as the only copy of its batch. The
 //! bytes are those [`BlockTables::queued_copies`] counts over the group's ranks, and the budget is
-//! the one the batch carries ([`Batch::copy_budget`], of the step values it was assembled under),
+//! the one the batch carries ([`ScheduleOutput::copy_budget`], of the step values it was assembled under),
 //! so every rank of a group starts the same copies with the same batch and returns the same
 //! `Finish`es, and a change of the budget takes effect with the next step's batches.
 //!
@@ -188,7 +188,7 @@ use ops::Generation;
 use platform::DeviceId;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
-use crate::batch::{Batch, BatchId};
+use crate::batch::{BatchId, ScheduleOutput};
 
 use self::completion::{Status, Submission, Waker};
 
@@ -433,7 +433,7 @@ pub(crate) enum Job {
     /// number among the group's jobs that address its device block tables; an expert join has
     /// none.
     Execute {
-        batch: Arc<Batch>,
+        batch: Arc<ScheduleOutput>,
         sequence: Option<u64>,
         guard: Option<PassGuard>,
     },
@@ -441,7 +441,7 @@ pub(crate) enum Job {
     /// the runner writes what the work produced, and the batch ends with the copies that started
     /// with it.
     Resume {
-        batch: Arc<Batch>,
+        batch: Arc<ScheduleOutput>,
         sequence: u64,
         /// The copies that started with the batch, and the runners that issued them.
         copies: Started,
@@ -517,7 +517,7 @@ pub(crate) enum Job {
 
 impl Job {
     /// The batch the job executes or ends.
-    fn batch(&self) -> Option<&Batch> {
+    fn batch(&self) -> Option<&ScheduleOutput> {
         match self {
             Self::Execute { batch, .. } | Self::Resume { batch, .. } => Some(batch),
             _ => None,
@@ -652,7 +652,7 @@ pub(crate) fn planning(runner: &dyn Runner) -> crate::error::Result<crate::runne
 /// # Errors
 ///
 /// Rows that name different ranks, or some a rank and some none.
-pub(crate) fn alone(batch: &Batch) -> Result<Option<u32>> {
+pub(crate) fn alone(batch: &ScheduleOutput) -> Result<Option<u32>> {
     let Some(first) = batch.media.first() else {
         return Ok(None);
     };
@@ -671,13 +671,13 @@ pub(crate) fn alone(batch: &Batch) -> Result<Option<u32>> {
 /// finished when a step formed no other batch for the group:
 /// it takes its number, hands the runners the tables' changes and starts the copies the copy
 /// budget admits as any batch does, and runs no forward.
-pub(super) fn empty(batch: &Batch) -> bool {
+pub(super) fn empty(batch: &ScheduleOutput) -> bool {
     batch.requests.is_empty() && !batch.shape.is_expert_join()
 }
 
 /// Whether `batch` runs a forward on the device: it has rows, and its work is not the host's. Only
 /// such a batch is a step its graphs' probe points name.
-pub(super) fn forwards(batch: &Batch) -> bool {
+pub(super) fn forwards(batch: &ScheduleOutput) -> bool {
     !empty(batch) && !batch.shape.mode.host
 }
 
@@ -738,7 +738,7 @@ impl Worker {
     /// `rank` of the worker group whose device block tables `tables` holds for this rank, and
     /// which advances `watermark`.
     ///
-    /// The copies a batch starts are those its copy budget admits ([`Batch::copy_budget`]); they
+    /// The copies a batch starts are those its copy budget admits ([`ScheduleOutput::copy_budget`]); they
     /// run on the device's copy stream beside the batch's forward, and the batch ends with them.
     /// Every worker of a group is given tables of the same unit sizes, or the ranks would start
     /// different copies with one batch and the group's submission would fail.
@@ -921,7 +921,11 @@ impl Worker {
     ///
     /// As [`Queue::submit`]: a batch no runner serves is refused here.
     #[cfg(test)]
-    pub(crate) fn submit(&self, sequence: u64, batch: impl Into<Arc<Batch>>) -> Result<Submission> {
+    pub(crate) fn submit(
+        &self,
+        sequence: u64,
+        batch: impl Into<Arc<ScheduleOutput>>,
+    ) -> Result<Submission> {
         self.submit_guarded(sequence, batch, None)
     }
 
@@ -929,7 +933,7 @@ impl Worker {
     pub(crate) fn submit_guarded(
         &self,
         sequence: u64,
-        batch: impl Into<Arc<Batch>>,
+        batch: impl Into<Arc<ScheduleOutput>>,
         guard: Option<PassGuard>,
     ) -> Result<Submission> {
         self.queue.submit(Job::Execute {
@@ -952,7 +956,7 @@ impl Worker {
     /// # Errors
     ///
     /// A batch of another variant, or as [`Queue::submit`].
-    pub(crate) fn join(&self, batch: Batch) -> Result<Submission> {
+    pub(crate) fn join(&self, batch: ScheduleOutput) -> Result<Submission> {
         if !batch.shape.is_expert_join() {
             return Err(Error::Invalid(format!(
                 "batch {} of {} is no expert join: a batch that addresses the device \
