@@ -918,30 +918,45 @@ fn sanitizer_pacer_narrows_and_paces_after_sustained_2x_p99() {
         }
     );
 
+    assert!(!pacer.is_throttled());
+    assert_eq!(pacer.latest_ratio(), None);
+    assert!((pacer.tolerance() - (JITTER_RATIO - 1.0)).abs() < 1e-12);
+
     // Below 2x P99 (19 ms) never triggers even after > 3 s.
-    assert!(!pacer.observe_colocated_step(Duration::from_millis(19), t0));
-    assert!(!pacer.observe_colocated_step(
-        Duration::from_millis(19),
-        t0 + JITTER_SUSTAINED + Duration::from_secs(1)
-    ));
+    assert_eq!(pacer.evaluate(&(Duration::from_millis(19), t0)), None);
+    assert_eq!(
+        pacer.evaluate(&(
+            Duration::from_millis(19),
+            t0 + JITTER_SUSTAINED + Duration::from_secs(1),
+        )),
+        None
+    );
+    assert!(!pacer.is_throttled());
+    assert!((pacer.latest_ratio().unwrap() - 1.9).abs() < 1e-9);
     assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
     assert_eq!(pacer.pacing(8192).inter_step_pause, Duration::ZERO);
 
     // Sustained > 2x P99 (25 ms > 2.0 * 10 ms) for <= 3 s does NOT trigger yet.
-    assert!(!pacer.observe_colocated_step(Duration::from_millis(25), t0));
-    assert!(!pacer.observe_colocated_step(
-        Duration::from_millis(25),
-        t0 + JITTER_SUSTAINED - Duration::from_millis(50)
-    ));
+    assert_eq!(pacer.evaluate(&(Duration::from_millis(25), t0)), None);
+    assert_eq!(
+        pacer.evaluate(&(
+            Duration::from_millis(25),
+            t0 + JITTER_SUSTAINED - Duration::from_millis(50),
+        )),
+        None
+    );
+    assert!(!pacer.is_throttled());
     assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
 
     // Sustained > 2x P99 past 3 s halves 8192 -> 4096 (floored at MIN_NARROWED_REPLAY_TOKENS = 512)
     // and adds an inter-step yield pause.
-    let _ = JITTER_RATIO;
-    assert!(pacer.observe_colocated_step(
+    let action = pacer.evaluate(&(
         Duration::from_millis(25),
-        t0 + JITTER_SUSTAINED + Duration::from_millis(10)
+        t0 + JITTER_SUSTAINED + Duration::from_millis(10),
     ));
+    assert!(matches!(action, Some((Backoff::Yield, ratio)) if (ratio - 2.5).abs() < 1e-9));
+    assert!(pacer.is_throttled());
+    assert!((pacer.latest_ratio().unwrap() - 2.5).abs() < 1e-9);
     let narrowed = pacer.pacing(8192);
     assert_eq!(narrowed.replay_tokens, 4096);
     assert!(narrowed.replay_tokens >= MIN_NARROWED_REPLAY_TOKENS);

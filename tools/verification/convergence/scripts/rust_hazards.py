@@ -435,15 +435,15 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         shipped_guards=(
             VerbatimGuard(
                 rel_path="backends/engine/src/process/reports.rs",
-                snippet="""            let relayed = binding
-                .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
-                .map(|_| {
-                    snapshot.store(Arc::new(tuning));
-                    for inbox in &schedulers {
-                        let _ = inbox.send(Message::Retune);
-                    }
-                    None
-                })""",
+                snippet="""                binding
+                    .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
+                    .map(|_| {
+                        snapshot.store(Arc::new(tuning));
+                        for inbox in &schedulers {
+                            let _ = inbox.send(Message::Retune);
+                        }
+                        None
+                    })""",
             ),
             VerbatimGuard(
                 rel_path="backends/daemon/src/leader/updates/follow.rs",

@@ -18,16 +18,18 @@
 //! | Work | job beside the batches | the job's waits | its `Done` |
 //! | Scheduler | DP rank | its inbox | `Output`s; batches to its executor |
 //!
-//! A job is a closure that runs elsewhere and returns the [`Completed`] the control thread
-//! applies when it ends (`MainProcess::apply_completed`). The operations thread runs, one at a time and in order, every
-//! job that pauses the schedulers or changes the ranks' device memory (a switch, a commit, a
-//! rollback, sleep and wake, a flush, an expert commit, making room, growing, the release after
-//! a `Shrunk`, the start and the end of a drain), so two pause sequences never
-//! interleave; while the engine drains the control thread starts none that pauses the schedulers,
-//! since a `Resume` ends a drain as well as a pause (`Lifecycle::boundary_refusal`). A job beside
-//! the batches (a preparation, an adapter, a profiling change, a drain's wait, an attach) runs on
-//! a thread of its own. The job functions are `generation`, `epoch` and `operations`, which read
-//! the engine's parts and never this thread's state.
+//! A job implements [`jobs::Job`]: it runs on its declared [`jobs::Lane`] off the control thread
+//! and applies its typed [`jobs::Job::Output`] on [`MainProcess`] when it ends. The operations
+//! thread (`Lane::Serial`) runs, one at a time and in order, every job that pauses the schedulers
+//! or changes the ranks' device memory (a switch, a commit, a rollback, sleep and wake, a flush,
+//! an expert commit, making room, growing, the release after a `Shrunk`, the start and the end of
+//! a drain), so two pause sequences never interleave; while the engine drains the control thread
+//! starts none that pauses the schedulers, since a `Resume` ends a drain as well as a pause
+//! (`Lifecycle::boundary_refusal`). A job beside the batches (a preparation, an adapter, a
+//! profiling change, a drain's wait, an attach) runs on a thread of its own (`Lane::Detached`),
+//! while high-rate inference, observability, and query RPCs run on persistent pools
+//! (`Lane::WorkPool`, `Lane::AdminPool`, `Lane::QueryPool`). The job functions are `generation`,
+//! `epoch` and `operations`, which read the engine's parts and never this thread's state.
 //!
 //! The control thread and the request interface are library code: [`serve`] runs them over two
 //! given connections and a [`Start`], the function that builds the [`Engine`]. The binary's
@@ -43,6 +45,7 @@ pub(crate) mod egress;
 mod epoch;
 mod generation;
 pub mod handlers;
+mod jobs;
 mod lifecycle;
 mod operations;
 pub(crate) mod ranks;
@@ -77,6 +80,10 @@ use proto::request::{ArtifactMedia, RequestId};
 use service::{Connection, lock};
 
 pub use daemon::connect;
+use jobs::{
+    ControlHandle, Job, JobQueue, Lane, OperatedJob, QUERY_POOL_THREADS, SilentJob,
+    WORK_POOL_THREADS,
+};
 use lifecycle::{Lifecycle, Update};
 use reports::{starting, weight_reports};
 use requests::RequestStream;
@@ -97,130 +104,6 @@ enum Answer {
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
 pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
-
-/// Outcome produced by a background job and applied on the control thread.
-enum Completed {
-    Started(Box<Result<Engine>>),
-    /// An epoch update target's sanitizer compared it against its predecessor's published Gen 0
-    /// `GoldenRef` ([`sanitizer::Sanitizer::succeed`]).
-    Sanitized(Result<Option<sanitizer::Succession>>),
-    Suspended(std::result::Result<(), crate::worker::Error>),
-    /// The start that parks for its promotion was readied before it reports `Parked`
-    /// ([`epoch::ready_promotion`]), or failed to be.
-    Readied(Result<epoch::Opening>),
-    Opened(Result<epoch::Opening>),
-    LoadModules {
-        generation: u64,
-        job: Box<dyn FnOnce() -> Result<()> + Send>,
-        reply: Sender<Result<()>>,
-    },
-    /// The preparation of `generation` for update `update` ended.
-    Prepared {
-        generation: u64,
-        update: u64,
-        result: Box<Result<(Prepared, Vec<String>)>>,
-    },
-    Switched {
-        generation: u64,
-        shaped: Option<Box<Shaped>>,
-        numerics: Numerics,
-        result: Result<Option<generation::Switching>>,
-    },
-    /// The switch of generation `generation`'s buckets during its trial failed for `reason`.
-    SwitchingFailed {
-        generation: u64,
-        reason: String,
-    },
-    Committed {
-        generation: u64,
-        result: Result<()>,
-    },
-    /// The switch back to `kept` for update `update` ended.
-    RolledBack {
-        kept: u64,
-        update: u64,
-        reason: String,
-        result: Result<()>,
-    },
-    Draining {
-        epoch: u64,
-        replies: Result<Vec<Receiver<()>>>,
-    },
-    DrainRepliesDone {
-        epoch: u64,
-    },
-    Drained {
-        epoch: u64,
-    },
-    Shrunk {
-        region: u8,
-        units: u32,
-        released: Result<(binding::Released, u64)>,
-    },
-    Attached {
-        address: String,
-        result: Result<(Connection, NonZeroU32)>,
-        process: Option<Result<Connection>>,
-    },
-    Operated {
-        front: usize,
-        id: u64,
-        /// Boxed: an operation's reports are several times the size of every other completion.
-        result: Box<Result<Option<wire::operated::Reports>>>,
-    },
-    FractionsLowered {
-        front: usize,
-        id: u64,
-        config: Box<proto::config::EngineConfig>,
-        result: Result<()>,
-    },
-    /// KV tail shrink preceding `StartExperts` finished on the operations thread.
-    ExpertsRoomMade {
-        front: usize,
-        id: u64,
-        result: Result<()>,
-    },
-    InstallProgram {
-        front: usize,
-        id: u64,
-        /// The program prepared beside serving: its packages, modules and instances.
-        program: Box<reports::ProgramReady>,
-    },
-    ProgramInstalled {
-        front: usize,
-        id: u64,
-        target: (proto::config::Package, Option<proto::config::Package>),
-        built: (crate::modules::Built, Option<crate::modules::Built>),
-        result: Result<()>,
-    },
-    /// The program a swap replaced, prepared again beside serving, and kept for a swap back
-    /// ([`MainProcess::kept_program`]); `None` when it could not be prepared. The number is
-    /// [`MainProcess::changes`] as the swap left it: a later change makes the program stale.
-    ProgramKept(u64, Option<Box<reports::ProgramReady>>),
-    /// The Storage Server requested GPU memory reclaim on `gpu` (`Event::Reclaim`).
-    Reclaim {
-        gpu: [u8; 16],
-        bytes: u64,
-    },
-    /// The Storage Server lifted reclaim pressure on `gpu` (`Event::LiftReclaim`).
-    LiftReclaim {
-        gpu: [u8; 16],
-    },
-    Noop,
-}
-
-/// Number of persistent worker threads handling concurrent `HandleBytes` and `FormatEvents` RPCs.
-const WORK_POOL_THREADS: usize = 16;
-
-/// Number of threads, and of `HandlerHost` instances, that execute `/admin/query` statements.
-///
-/// A statement runs as long as its tables take to read, with no bound but the rows it reads, so
-/// statements execute apart from the admin thread that serves `/metrics` and every other admin
-/// route: a long statement delays none of them. Statements execute concurrently, each in an
-/// instance of its own (an instance runs one call at a time, and its memory grows up to the
-/// handler's budget, 1 GiB); four bound what concurrent statements hold, in instances and in the
-/// daemon's cursors, while a statement waits only behind four that are already running.
-const QUERY_POOL_THREADS: usize = 4;
 
 /// Pool of engine-hosted wasm protocol `HandlerHost` instances, split into:
 /// - a pooled set for concurrent inference `HandleBytes` / `FormatEvents` calls,
@@ -469,10 +352,6 @@ impl Drop for PooledHandler<'_> {
         }
     }
 }
-
-/// A job: work off the control thread, which returns what the control thread applies when it
-/// ends.
-type Job = Box<dyn FnOnce() -> Completed + Send>;
 
 /// What reaches the control thread's inbox.
 pub(crate) enum Input {
@@ -1108,8 +987,9 @@ pub fn serve(
 pub(crate) struct MainProcess {
     /// The control thread's inbox, and the sender every reader, job and callback is given.
     inbox: (Sender<Input>, Receiver<Input>),
-    /// Completed background jobs applied on the control thread.
-    completed: (Sender<Completed>, Receiver<Completed>),
+    /// Background job dispatcher owning the serialized operations lane, persistent RPC/admin/query
+    /// pools, and completion channel watched by `MainProcess::serve`.
+    jobs: JobQueue,
     /// The write half of each daemon front's request connection, by front: the launching
     /// daemon's first, then each that attached; `None` once it closed.
     fronts: Vec<Option<Connection>>,
@@ -1198,16 +1078,6 @@ pub(crate) struct MainProcess {
     /// What readying the start for its promotion took, while the start that parked is readied
     /// and not yet promoted ([`epoch::ready_promotion`]): its promotion resizes and admits alone.
     readied: Option<epoch::Opening>,
-    operations: Sender<Job>,
-    /// Persistent worker thread pool for high-frequency `HandleBytes` and `FormatEvents` RPCs,
-    /// avoiding per-RPC OS thread creation and stack mmap/munmap overhead.
-    work_pool: Sender<Job>,
-    /// Dedicated persistent worker for observability `/metrics` and `/admin*` `HandleBytes` RPCs
-    /// so scrapes never queue behind high-rate token-streaming `FormatEvents` traffic.
-    admin_pool: Sender<Job>,
-    /// The [`QUERY_POOL_THREADS`] workers that execute `/admin/query` statements, apart from the
-    /// admin worker, so a long statement delays no scrape.
-    query_pool: Sender<Job>,
     watchdog: Watchdog,
     /// The metrics' running sums since the start, and each scheduler's lifetime counts as its
     /// last statistics stated them (steps, batches, schedule calls).
@@ -1293,7 +1163,6 @@ impl MainProcess {
         launch: EngineArgs,
     ) -> Result<Self> {
         let inbox = crossbeam_channel::unbounded();
-        let completed = crossbeam_channel::unbounded();
         let front = requests
             .writer()
             .context("a write half of the request connection")?;
@@ -1306,65 +1175,7 @@ impl MainProcess {
         daemon::read_requests(0, requests, inbox.0.clone())?;
         daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?;
 
-        let (operations, jobs) = crossbeam_channel::unbounded::<Job>();
-        let done = completed.0.clone();
-        std::thread::Builder::new()
-            .name("operations".to_owned())
-            .spawn(move || {
-                for job in jobs {
-                    if done.send(job()).is_err() {
-                        return;
-                    }
-                }
-            })
-            .context("starting the operations thread")?;
-
-        let (work_pool, pool_jobs) = crossbeam_channel::unbounded::<Job>();
-        for worker_idx in 0..WORK_POOL_THREADS {
-            let rx = pool_jobs.clone();
-            let done = completed.0.clone();
-            std::thread::Builder::new()
-                .name(format!("work-pool-{worker_idx}"))
-                .spawn(move || {
-                    for job in rx {
-                        if done.send(job()).is_err() {
-                            return;
-                        }
-                    }
-                })
-                .context("starting the engine work pool")?;
-        }
-
-        let (admin_pool, admin_jobs) = crossbeam_channel::unbounded::<Job>();
-        {
-            let done = completed.0.clone();
-            std::thread::Builder::new()
-                .name("admin-pool".to_owned())
-                .spawn(move || {
-                    for job in admin_jobs {
-                        if done.send(job()).is_err() {
-                            return;
-                        }
-                    }
-                })
-                .context("starting the engine admin pool")?;
-        }
-
-        let (query_pool, query_jobs) = crossbeam_channel::unbounded::<Job>();
-        for worker_idx in 0..QUERY_POOL_THREADS {
-            let rx = query_jobs.clone();
-            let done = completed.0.clone();
-            std::thread::Builder::new()
-                .name(format!("query-pool-{worker_idx}"))
-                .spawn(move || {
-                    for job in rx {
-                        if done.send(job()).is_err() {
-                            return;
-                        }
-                    }
-                })
-                .context("starting the engine query pool")?;
-        }
+        let jobs = JobQueue::new()?;
 
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
@@ -1385,7 +1196,7 @@ impl MainProcess {
         };
         Ok(Self {
             inbox,
-            completed,
+            jobs,
             fronts: vec![Some(front)],
             windows: vec![window],
             agreed,
@@ -1422,10 +1233,6 @@ impl MainProcess {
             relist_predecessor: Arc::new(std::sync::Mutex::new(None)),
             promoted: None,
             readied: None,
-            operations,
-            work_pool,
-            admin_pool,
-            query_pool,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
             next_metrics: Instant::now() + report_period,
@@ -1497,7 +1304,7 @@ impl MainProcess {
             Arc<dyn Fn(&str, u32, &[String]) -> std::result::Result<Vec<u8>, String> + Send + Sync>,
         > = {
             let fetches = Arc::clone(&self.fetches);
-            let control = self.completed.0.clone();
+            let control = self.jobs.control();
             let reply_to = Arc::clone(&reply_to);
             Some(Arc::new(
                 move |table: &str, cursor: u32, names: &[String]| {
@@ -1511,12 +1318,14 @@ impl MainProcess {
                         names: names.to_vec(),
                         table: table.to_owned(),
                     };
-                    let sent = control.send(Completed::Operated {
-                        front,
-                        id: asked,
-                        result: Box::new(Ok(Some(wire::operated::Reports::Fetch(fetch)))),
+                    let sent = control.post(move |proc| {
+                        proc.operated(
+                            front,
+                            asked,
+                            Ok(Some(wire::operated::Reports::Fetch(fetch))),
+                        );
                     });
-                    if sent.is_err() {
+                    if !sent {
                         service::lock(&fetches).remove(&asked);
                         return Err("the engine's control thread ended".to_owned());
                     }
@@ -1547,7 +1356,7 @@ impl MainProcess {
         // makes that answer the command its next response answers.
         let resolve_media = {
             let fetches = Arc::clone(&self.fetches);
-            let control = self.completed.0.clone();
+            let control = self.jobs.control();
             let reply_to = Arc::clone(&reply_to);
             move |remote: video::Remote| -> std::result::Result<Vec<Vec<u8>>, video::Unresolved> {
                 let failed = |message: String| {
@@ -1576,12 +1385,14 @@ impl MainProcess {
                     urls: remote.urls,
                     inline_bytes: remote.inline_bytes,
                 };
-                let sent = control.send(Completed::Operated {
-                    front,
-                    id: asked,
-                    result: Box::new(Ok(Some(wire::operated::Reports::FetchMedia(fetch)))),
+                let sent = control.post(move |proc| {
+                    proc.operated(
+                        front,
+                        asked,
+                        Ok(Some(wire::operated::Reports::FetchMedia(fetch))),
+                    );
                 });
-                if sent.is_err() {
+                if !sent {
                     service::lock(&fetches).remove(&asked);
                     return Err(failed("the engine's control thread ended".to_owned()));
                 }
@@ -1607,12 +1418,22 @@ impl MainProcess {
                 Ok(media.iter().map(|medium| medium.bytes().to_vec()).collect())
             }
         };
-        let job_reply_to = Arc::clone(&reply_to);
-        let job: Job = Box::new(move || {
-            // The request is the pooled thread's while it handles it: a service its packages call
-            // meanwhile (the media a processor reads) records its stages under the request's id.
-            let _attached = service::span::attach(trace);
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
+        let lane = if is_query {
+            Lane::QueryPool
+        } else if is_observability {
+            Lane::AdminPool
+        } else {
+            Lane::WorkPool
+        };
+        self.dispatch(DynamicReplyJob {
+            lane,
+            front,
+            reply_to,
+            work: move || {
+                // The request is the pooled thread's while it handles it: a service its packages
+                // call meanwhile (the media a processor reads) records its stages under the
+                // request's id.
+                let _attached = service::span::attach(trace);
                 let capabilities =
                     video::capabilities(req.capabilities, chat.media(), &modules, &engine_config);
                 let context = handlers::HandlerContext {
@@ -2095,32 +1916,8 @@ impl MainProcess {
                     } => subscribed(consumed, key, request, request_id)?,
                 };
                 Ok(Some(wire::operated::Reports::HandledBytes(handled)))
-            })();
-            Completed::Operated {
-                front,
-                id: job_reply_to.load(Ordering::Acquire),
-                result: Box::new(result),
-            }
+            },
         });
-        if is_query {
-            if self.query_pool.send(job).is_err() {
-                let reason = "the engine query pool ended".to_owned();
-                self.fail(
-                    reason.clone(),
-                    lifecycle::fault(proto::process::FaultKind::Work, reason, None),
-                );
-            }
-        } else if is_observability {
-            if self.admin_pool.send(job).is_err() {
-                let reason = "the engine admin pool ended".to_owned();
-                self.fail(
-                    reason.clone(),
-                    lifecycle::fault(proto::process::FaultKind::Work, reason, None),
-                );
-            }
-        } else {
-            self.work_pooled(job);
-        }
     }
 
     /// `FetchResponse`: resumes the handler that waits for the rows it fetched.
@@ -2168,85 +1965,72 @@ impl MainProcess {
         let incompatible_predecessor = self.incompatible_predecessor.clone();
         let chat = Arc::clone(&self.chat);
 
-        self.work_pooled(Box::new(move || {
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
-                // A synchronous video request's events are its job's: the handler responds to
-                // its record and its video once they ended.
-                if let Ok(video) = service::msgpack::decode::<handlers::VideoSession>(&req.session)
-                {
-                    return format_video(
-                        &handlers,
-                        (&builtins, package.as_ref()),
-                        video,
-                        req.events.clone(),
-                    );
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+            // A synchronous video request's events are its job's: the handler responds to
+            // its record and its video once they ended.
+            if let Ok(video) = service::msgpack::decode::<handlers::VideoSession>(&req.session) {
+                return format_video(
+                    &handlers,
+                    (&builtins, package.as_ref()),
+                    video,
+                    req.events.clone(),
+                );
+            }
+            let mut session: chat::ChatFormatSession = service::msgpack::decode(&req.session)
+                .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
+            session.bind_modules(&fallback_modules, incompatible_predecessor.as_ref());
+            let mut decoded = Vec::with_capacity(req.events.len());
+            for timed in req.events {
+                if let Some(ev) = timed.event {
+                    let (_, event) = proto::request::Event::from_wire(ev, None)
+                        .map_err(|err| anyhow::anyhow!("decoding scheduler event: {err}"))?;
+                    decoded.push((timed.choice, timed.at_ns, event));
                 }
-                let mut session: chat::ChatFormatSession =
-                    service::msgpack::decode(&req.session)
-                        .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
-                session.bind_modules(&fallback_modules, incompatible_predecessor.as_ref());
-                let mut decoded = Vec::with_capacity(req.events.len());
-                for timed in req.events {
-                    if let Some(ev) = timed.event {
-                        let (_, event) = proto::request::Event::from_wire(ev, None)
-                            .map_err(|err| anyhow::anyhow!("decoding scheduler event: {err}"))?;
-                        decoded.push((timed.choice, timed.at_ns, event));
+            }
+            let respond_fn = |key: &str,
+                              request: &hlse::request::Request,
+                              outputs: &[hlse::handler::Output]|
+             -> std::result::Result<hlse::handler::Response, String> {
+                // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
+                // tokens in parallel and never contend with `/metrics` scrapes.
+                let mut pooled = handlers
+                    .checkout(
+                        &builtins,
+                        package.as_ref(),
+                        handlers::HandlerContext::default(),
+                    )
+                    .map_err(|err| err.to_string())?;
+                match pooled
+                    .get_mut()
+                    .map_err(|err| err.to_string())?
+                    .respond_without_probe(key, request, outputs)
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(err) => {
+                        if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
+                            pooled.discard();
+                        }
+                        Err(err.to_string())
                     }
                 }
-                let respond_fn =
-                    |key: &str,
-                     request: &hlse::request::Request,
-                     outputs: &[hlse::handler::Output]|
-                     -> std::result::Result<hlse::handler::Response, String> {
-                        // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
-                        // tokens in parallel and never contend with `/metrics` scrapes.
-                        let mut pooled = handlers
-                            .checkout(
-                                &builtins,
-                                package.as_ref(),
-                                handlers::HandlerContext::default(),
-                            )
-                            .map_err(|err| err.to_string())?;
-                        match pooled
-                            .get_mut()
-                            .map_err(|err| err.to_string())?
-                            .respond_without_probe(key, request, outputs)
-                        {
-                            Ok(resp) => Ok(resp),
-                            Err(err) => {
-                                if matches!(
-                                    err,
-                                    registry::Error::Fault(_) | registry::Error::Ended(_)
-                                ) {
-                                    pooled.discard();
-                                }
-                                Err(err.to_string())
-                            }
-                        }
-                    };
-                let formatted = chat
-                    .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
-                    .map_err(|err| anyhow::anyhow!("{err}"))?;
-                let encoded_session = service::msgpack::encode(&session)
-                    .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
-                // A response that was not streamed writes its head now.
-                let response =
-                    handlers::with_request_id(formatted.response, session.request_id.as_deref());
-                Ok(Some(wire::operated::Reports::FormattedEvents(
-                    wire::FormattedEvents {
-                        session: encoded_session,
-                        response,
-                        finished: formatted.finished,
-                        failed: formatted.failed,
-                        samples: formatted.samples,
-                    },
-                )))
-            })();
-            Completed::Operated {
-                front,
-                id: req.id,
-                result: Box::new(result),
-            }
+            };
+            let formatted = chat
+                .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let encoded_session = service::msgpack::encode(&session)
+                .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
+            // A response that was not streamed writes its head now.
+            let response =
+                handlers::with_request_id(formatted.response, session.request_id.as_deref());
+            Ok(Some(wire::operated::Reports::FormattedEvents(
+                wire::FormattedEvents {
+                    session: encoded_session,
+                    response,
+                    finished: formatted.finished,
+                    failed: formatted.failed,
+                    samples: formatted.samples,
+                },
+            )))
         }));
     }
 
@@ -2258,39 +2042,32 @@ impl MainProcess {
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         let engine_config = self.launch.engine_config.clone();
 
-        self.work_pooled(Box::new(move || {
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let decoded = proto::request::Request::decode_wire(&req.request)
-                    .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
-                let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
-                // The routing program places a token request by its prompt's cached prefix; a
-                // media request reads no cached block, so it goes to the scheduler of the
-                // fewest running requests, the first of them on a tie.
-                let routed = match &decoded {
-                    proto::request::Request::Generation(request) => service::lock(&router).route(
-                        &engine_config,
-                        (&builtins, package.as_ref()),
-                        request,
-                        &slots,
-                        Some(req.waiter),
-                    ),
-                    proto::request::Request::Media(_) => slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, slot)| slot.running)
-                        .map(|(index, _)| (index, index)),
-                };
-                let index = |slot: usize| u32::try_from(slot).ok();
-                Ok(Some(wire::operated::Reports::Routed(wire::Routed {
-                    prefill_slot: routed.and_then(|(prefill, _)| index(prefill)),
-                    decode_slot: routed.and_then(|(_, decode)| index(decode)),
-                })))
-            })();
-            Completed::Operated {
-                front,
-                id: req.id,
-                result: Box::new(result),
-            }
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+            let decoded = proto::request::Request::decode_wire(&req.request)
+                .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
+            let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
+            // The routing program places a token request by its prompt's cached prefix; a
+            // media request reads no cached block, so it goes to the scheduler of the
+            // fewest running requests, the first of them on a tie.
+            let routed = match &decoded {
+                proto::request::Request::Generation(request) => service::lock(&router).route(
+                    &engine_config,
+                    (&builtins, package.as_ref()),
+                    request,
+                    &slots,
+                    Some(req.waiter),
+                ),
+                proto::request::Request::Media(_) => slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.running)
+                    .map(|(index, _)| (index, index)),
+            };
+            let index = |slot: usize| u32::try_from(slot).ok();
+            Ok(Some(wire::operated::Reports::Routed(wire::Routed {
+                prefill_slot: routed.and_then(|(prefill, _)| index(prefill)),
+                decode_slot: routed.and_then(|(_, decode)| index(decode)),
+            })))
         }));
     }
 
@@ -2302,41 +2079,33 @@ impl MainProcess {
         let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
 
-        self.work_pooled(Box::new(move || {
-            let id = req.id;
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let handlers::Subscription {
-                    key,
-                    request,
-                    request_id,
-                } = service::msgpack::decode(&req.session)
-                    .map_err(|err| anyhow::anyhow!("decoding a job session: {err}"))?;
-                let failed = req.failure.is_some();
-                let outputs = job_outputs(req);
-                let mut pooled = handlers.checkout(
-                    &builtins,
-                    package.as_ref(),
-                    handlers::HandlerContext::default(),
-                )?;
-                let response = pooled
-                    .get_mut()?
-                    .respond(&key, &request, &outputs)
-                    .map_err(|err| anyhow::anyhow!("{err}"))?;
-                Ok(Some(wire::operated::Reports::FormattedEvents(
-                    wire::FormattedEvents {
-                        session: Vec::new(),
-                        response: handlers::with_request_id(response.bytes, request_id.as_deref()),
-                        finished: true,
-                        failed,
-                        samples: Vec::new(),
-                    },
-                )))
-            })();
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(result),
-            }
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+            let handlers::Subscription {
+                key,
+                request,
+                request_id,
+            } = service::msgpack::decode(&req.session)
+                .map_err(|err| anyhow::anyhow!("decoding a job session: {err}"))?;
+            let failed = req.failure.is_some();
+            let outputs = job_outputs(req);
+            let mut pooled = handlers.checkout(
+                &builtins,
+                package.as_ref(),
+                handlers::HandlerContext::default(),
+            )?;
+            let response = pooled
+                .get_mut()?
+                .respond(&key, &request, &outputs)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            Ok(Some(wire::operated::Reports::FormattedEvents(
+                wire::FormattedEvents {
+                    session: Vec::new(),
+                    response: handlers::with_request_id(response.bytes, request_id.as_deref()),
+                    finished: true,
+                    failed,
+                    samples: Vec::new(),
+                },
+            )))
         }));
     }
 
@@ -2350,8 +2119,11 @@ impl MainProcess {
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         let chat = Arc::clone(&self.chat);
 
-        let job: Job = Box::new(move || {
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
+        self.dispatch(OperatedJob::new(
+            Lane::AdminPool,
+            front,
+            req.id,
+            move || {
                 let handlers::Subscription {
                     key,
                     mut request,
@@ -2385,20 +2157,8 @@ impl MainProcess {
                         samples: Vec::new(),
                     },
                 )))
-            })();
-            Completed::Operated {
-                front,
-                id: req.id,
-                result: Box::new(result),
-            }
-        });
-        if self.admin_pool.send(job).is_err() {
-            let reason = "the engine admin pool ended".to_owned();
-            self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Work, reason, None),
-            );
-        }
+            },
+        ));
     }
 
     fn link_closed(&self) -> crate::worker::completion::Waker {
@@ -2422,7 +2182,6 @@ impl MainProcess {
         start: Start,
         filed: Vec<proto::process::Command>,
     ) -> std::result::Result<(), Failed> {
-        let inbox = self.completed.0.clone();
         let launch = self.launch.clone();
         let chat = Arc::clone(&self.chat);
         let predecessor = match launch
@@ -2448,18 +2207,14 @@ impl MainProcess {
             }
             None => None,
         };
-        std::thread::Builder::new()
-            .name("start".to_owned())
-            .spawn(move || {
-                let started = std::thread::scope(|scope| {
-                    if let Some(modules) = &predecessor {
-                        scope.spawn(|| open_predecessor_processor(&chat, modules));
-                    }
-                    start(&launch)
-                });
-                let _ = inbox.send(Completed::Started(Box::new(started)));
+        self.jobs
+            .submit(StartJob {
+                start,
+                launch,
+                chat,
+                predecessor,
             })
-            .context("starting the rank start's thread")?;
+            .map_err(|(_, reason)| anyhow::anyhow!("starting the rank start's thread: {reason}"))?;
         for command in filed {
             self.command(command);
         }
@@ -2478,7 +2233,7 @@ impl MainProcess {
                 .unwrap_or(self.next_metrics)
                 .min(self.next_metrics);
             let inbox = self.inbox.1.clone();
-            let completed = self.completed.1.clone();
+            let completed = self.jobs.completions();
             let outputs = self.outputs();
             let mut select = Select::new();
             select.recv(&inbox);
@@ -2495,8 +2250,8 @@ impl MainProcess {
                         }
                     }
                     1 => {
-                        if let Ok(completed) = ready.recv(&completed) {
-                            self.apply_completed(completed);
+                        if let Ok(done) = ready.recv(&completed) {
+                            done.apply(&mut self);
                         }
                     }
                     index => {
@@ -2516,139 +2271,6 @@ impl MainProcess {
                 }
             }
             self.watch(Instant::now());
-        }
-    }
-
-    /// Applies the typed outcome of a finished background job on the control thread.
-    fn apply_completed(&mut self, completed: Completed) {
-        match completed {
-            Completed::Started(started) => self.started(*started),
-            Completed::Sanitized(sanitized) => self.sanitized(sanitized),
-            Completed::Suspended(Ok(())) => self.park(),
-            Completed::Suspended(Err(error)) => {
-                let reason = format!("suspending the graph storage: {error}");
-                self.fail(
-                    reason.clone(),
-                    lifecycle::fault(proto::process::FaultKind::Start, reason, None),
-                );
-            }
-            Completed::Readied(readied) => self.readied(readied),
-            Completed::Opened(opened) => self.opened(opened),
-            Completed::LoadModules {
-                generation,
-                job,
-                reply,
-            } => self.load_modules(generation, job, reply),
-            Completed::Prepared {
-                generation,
-                update,
-                result,
-            } => self.prepared(generation, update, *result),
-            Completed::Switched {
-                generation,
-                shaped,
-                numerics,
-                result,
-            } => self.switched(generation, (shaped.map(|shaped| *shaped), numerics), result),
-            Completed::SwitchingFailed { generation, reason } => {
-                self.switching_failed(generation, reason);
-            }
-            Completed::Committed { generation, result } => self.committed(generation, result),
-            Completed::RolledBack {
-                kept,
-                update,
-                reason,
-                result,
-            } => self.rolled_back(kept, update, reason, result),
-            Completed::Draining { epoch, replies } => self.draining(epoch, replies),
-            Completed::DrainRepliesDone { epoch } => {
-                self.outputs_sent();
-                self.serial(Box::new(move || Completed::Drained { epoch }));
-            }
-            Completed::Drained { epoch } => self.drained(epoch),
-            Completed::Shrunk {
-                region,
-                units,
-                released,
-            } => match released {
-                // One report per host whose quotas the release freed memory in: the daemon has
-                // the target engines with ranks there grow into it.
-                Ok((devices, bytes)) => {
-                    let launch = &self.launch;
-                    let hosts =
-                        epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
-                    for (host, devices) in hosts {
-                        let shrunk = proto::process::Shrunk {
-                            devices,
-                            bytes,
-                            host,
-                        };
-                        self.report(lifecycle::report(proto::process::report::Kind::Shrunk(
-                            shrunk,
-                        )));
-                    }
-                }
-                Err(error) => {
-                    let reason = format!("releasing region {region} past unit {units}: {error:#}");
-                    self.fail(
-                        reason.clone(),
-                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
-                    );
-                }
-            },
-            Completed::Attached {
-                address,
-                result,
-                process,
-            } => self.attached(&address, result, process),
-            Completed::Operated { front, id, result } => {
-                if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = *result {
-                    let mut devices: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-                    for rank in &allocs.ranks {
-                        if let Ok(gpu) = <[u8; 16]>::try_from(rank.gpu.as_slice()) {
-                            let entry = devices.entry(gpu).or_default();
-                            *entry = entry.saturating_add(rank.bytes);
-                        }
-                    }
-                    self.prepared_experts = devices;
-                }
-                self.operated(front, id, *result);
-            }
-            Completed::FractionsLowered {
-                front,
-                id,
-                config,
-                result,
-            } => {
-                // A relaunch of this process's ranks divides the shares it serves with.
-                if result.is_ok() {
-                    self.launch.engine_config = *config;
-                }
-                self.operated(front, id, result.map(|()| None));
-            }
-            Completed::ExpertsRoomMade { front, id, result } => match result {
-                Ok(()) => self.on_ranks(front, id, Ok(RankOperation::StartExperts)),
-                Err(error) => self.operated(front, id, Err(error)),
-            },
-            Completed::InstallProgram { front, id, program } => {
-                self.install_program(front, id, program);
-            }
-            // A program kept is the swapped one's alternative only while nothing changed since.
-            Completed::ProgramKept(changes, program) => {
-                if changes == self.changes {
-                    self.kept_program = program;
-                }
-            }
-            Completed::ProgramInstalled {
-                front,
-                id,
-                target,
-                built,
-                result,
-            } => self.program_installed(front, id, target, built, result),
-            Completed::Reclaim { gpu, bytes } => self.on_reclaim(gpu, bytes),
-            Completed::LiftReclaim { gpu } => self.on_lift_reclaim(gpu),
-            Completed::Noop => {}
         }
     }
 
@@ -2829,49 +2451,14 @@ impl MainProcess {
             return;
         };
         let binding = Arc::clone(&engine.binding);
-        self.serial(Box::new(move || {
-            binding.state_ledger(&ended);
-            Completed::Noop
-        }));
+        self.dispatch(SilentJob::serial(move || binding.state_ledger(&ended)));
     }
 
-    /// Queues `job` on the operations thread, after every job queued before it.
-    fn serial(&mut self, job: Job) {
-        if self.operations.send(job).is_err() {
-            let reason = "the operations thread ended".to_owned();
-            self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Operations, reason, None),
-            );
-        }
-    }
-
-    /// Dispatches a high-frequency RPC (`HandleBytes`, `FormatEvents`) onto the persistent worker
-    /// pool so the hot serving path pays zero OS thread creation overhead.
-    fn work_pooled(&mut self, job: Job) {
-        if self.work_pool.send(job).is_err() {
-            let reason = "the engine work pool ended".to_owned();
-            self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Work, reason, None),
-            );
-        }
-    }
-
-    /// Runs `job` beside the batches, on a thread of its own.
-    fn work(&mut self, job: Job) {
-        let inbox = self.completed.0.clone();
-        let spawned = std::thread::Builder::new()
-            .name("work".to_owned())
-            .spawn(move || {
-                let _ = inbox.send(job());
-            });
-        if let Err(error) = spawned {
-            let reason = format!("a job beside the batches could not start: {error}");
-            self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Work, reason, None),
-            );
+    /// Dispatches `job` onto its declared [`Lane`], failing the epoch if the lane ended or a
+    /// detached worker thread could not start.
+    pub(super) fn dispatch<J: Job>(&mut self, job: J) {
+        if let Err((kind, reason)) = self.jobs.submit(job) {
+            self.fail(reason.clone(), lifecycle::fault(kind, reason, None));
         }
     }
 
@@ -3050,7 +2637,7 @@ impl MainProcess {
         let binding = Arc::clone(&engine.binding);
         let switch_host = Arc::clone(&self.switch_host);
         let config = self.launch.engine_config.clone();
-        self.serial(Box::new(move || {
+        self.dispatch(SilentJob::serial(move || {
             if let Err(error) = operations::reclaim::reclaim_queued_gpu(
                 &schedulers,
                 &head,
@@ -3067,7 +2654,6 @@ impl MainProcess {
                 );
                 let _ = operations::reclaim::report_reclaimed(&head, &binding, gpu, true);
             }
-            Completed::Noop
         }));
     }
 
@@ -3097,7 +2683,7 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.binding);
         let switch_host = Arc::clone(&self.switch_host);
-        self.serial(Box::new(move || {
+        self.dispatch(SilentJob::serial(move || {
             if let Err(error) = operations::reclaim::lift_reclaim(
                 &schedulers,
                 &head,
@@ -3112,7 +2698,6 @@ impl MainProcess {
                     "lifting GPU reclaim failed"
                 );
             }
-            Completed::Noop
         }));
     }
 
@@ -3138,17 +2723,16 @@ impl MainProcess {
         }
         *lock(&self.relist_predecessor) = lock(&engine.relist_predecessor).take();
         if let Some(head) = engine.head.as_ref() {
-            let completed = self.completed.0.clone();
+            let control = self.jobs.control();
             match operations::reclaim::ReclaimWatch::start(head, move |signal| {
-                let message = match signal {
+                let _ = control.post(move |proc| match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
-                        Completed::Reclaim { gpu, bytes }
+                        proc.on_reclaim(gpu, bytes);
                     }
                     operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
-                        Completed::LiftReclaim { gpu }
+                        proc.on_lift_reclaim(gpu);
                     }
-                };
-                let _ = completed.send(message);
+                });
             }) {
                 Ok(watch) => self.reclaim_watch = Some(watch),
                 Err(error) => {
@@ -3158,21 +2742,18 @@ impl MainProcess {
             // Subscribe to unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals relayed
             // from each peer host's local Storage Server over its peer link.
             for remote in &engine.remotes {
-                let completed = self.completed.0.clone();
+                let control = self.jobs.control();
                 let binding = Arc::clone(&engine.binding);
                 let remote_rank = remote.rank();
-                remote.on_reclaim(move |signal| {
-                    let message = match signal {
-                        crate::executor::messages::PeerReclaim::Reclaim { gpu, bytes } => {
-                            binding.record_peer_gpu(remote_rank, gpu);
-                            Completed::Reclaim { gpu, bytes }
-                        }
-                        crate::executor::messages::PeerReclaim::LiftReclaim { gpu } => {
-                            binding.record_peer_gpu(remote_rank, gpu);
-                            Completed::LiftReclaim { gpu }
-                        }
-                    };
-                    let _ = completed.send(message);
+                remote.on_reclaim(move |signal| match signal {
+                    crate::executor::messages::PeerReclaim::Reclaim { gpu, bytes } => {
+                        binding.record_peer_gpu(remote_rank, gpu);
+                        let _ = control.post(move |proc| proc.on_reclaim(gpu, bytes));
+                    }
+                    crate::executor::messages::PeerReclaim::LiftReclaim { gpu } => {
+                        binding.record_peer_gpu(remote_rank, gpu);
+                        let _ = control.post(move |proc| proc.on_lift_reclaim(gpu));
+                    }
                 });
             }
         } else if let (Some(peer_hosts), Some(upstream)) =
@@ -3232,10 +2813,11 @@ impl MainProcess {
         let predecessor = ranks::beside(&self.launch);
         let compile_timeout = self.launch.engine_config.builder.timeout;
         if let (Some(predecessor), Some(sanitizer)) = (predecessor, self.sanitizer.clone()) {
-            return self.serial(Box::new(move || {
-                let succeeded = sanitizer.succeed(predecessor, compile_timeout).map(Some);
-                Completed::Sanitized(succeeded)
-            }));
+            return self.dispatch(SanitizeSuccessionJob {
+                sanitizer,
+                predecessor,
+                compile_timeout,
+            });
         }
         if let Some(predecessor) = predecessor
             && self
@@ -3374,10 +2956,9 @@ impl MainProcess {
         if self.launch.standby_storage == proto::request::StandbyStorage::Suspended
             && let Some(engine) = self.engine.as_ref()
         {
-            let binding = Arc::clone(&engine.binding);
-            return self.serial(Box::new(move || {
-                Completed::Suspended(binding.suspend_graphs())
-            }));
+            return self.dispatch(SuspendGraphsJob {
+                binding: Arc::clone(&engine.binding),
+            });
         }
         // An epoch update's target is readied before it parks: everything its promotion would
         // do that does not wait for its predecessor's drain, so the promotion only resizes its
@@ -3387,12 +2968,12 @@ impl MainProcess {
             && let Some(engine) = self.engine.as_ref()
             && let Some(head) = engine.head.clone()
         {
-            let schedulers = engine.inboxes();
-            let binding = Arc::clone(&engine.binding);
-            let epoch = self.launch.epoch;
-            return self.serial(Box::new(move || {
-                Completed::Readied(epoch::ready_promotion(&schedulers, &head, &binding, epoch))
-            }));
+            return self.dispatch(ReadyPromotionJob {
+                schedulers: engine.inboxes(),
+                head,
+                binding: Arc::clone(&engine.binding),
+                epoch: self.launch.epoch,
+            });
         }
         self.park();
     }
@@ -3457,24 +3038,13 @@ impl MainProcess {
         let readied = self.readied.take().is_some();
         let promoted = Instant::now();
         self.promoted = Some(promoted);
-        self.serial(Box::new(move || {
-            // The operations thread takes the opening after the jobs queued before it.
-            let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
-            let opened = epoch::promote(&schedulers, head.as_deref(), &binding, readied);
-            if let Ok(opening) = &opened {
-                tracing::info!(
-                    queued_ms,
-                    readied,
-                    restore_ms = opening.restore_ms,
-                    reserve_ms = opening.reserve_ms,
-                    resize_ms = opening.resize_ms,
-                    growth_ms = opening.growth_ms,
-                    resized_ms = opening.resized_ms,
-                    "the promotion's opening, part by part"
-                );
-            }
-            Completed::Opened(opened)
-        }));
+        self.dispatch(OpenAdmissionJob {
+            schedulers,
+            head,
+            binding,
+            readied,
+            promoted,
+        });
     }
 
     fn opened(&mut self, opened: Result<epoch::Opening>) {
@@ -3772,31 +3342,11 @@ impl MainProcess {
             .flatten();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
-        let control = self.completed.0.clone();
+        let control = self.jobs.control();
         // A process of one device and no peer computes no collective: nothing it launches waits
         // on another device, so a module loads into its context while it serves, and serving
         // never stops for it.
         let alone = peer_modules.is_none() && workers.len() == 1;
-        // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
-        // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
-        // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
-        // `Drain` and refuses to pause if the engine began draining or discarded the update.
-        let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
-            if alone {
-                return service::logging::timed("load", job);
-            }
-            let (reply, replied) = crossbeam_channel::bounded(1);
-            control
-                .send(Completed::LoadModules {
-                    generation,
-                    job,
-                    reply,
-                })
-                .map_err(|_| anyhow::anyhow!("the control thread ended before loading modules"))?;
-            replied
-                .recv()
-                .map_err(|_| anyhow::anyhow!("the engine ended before loading modules"))?
-        };
         // The sanitizer's candidate kernel build uses `builder_config.timeout` while its execution
         // step budget uses `sanitizer_config.timeout` (read from live `Tuning`).
         let bound = self.launch.engine_config.builder.timeout;
@@ -3811,116 +3361,27 @@ impl MainProcess {
                 }
             }
         };
-        self.work(Box::new(move || {
-            // Build candidate runner options (which may compile the deployment's wasm module) and
-            // resolve package probes on the preparation worker thread rather than the control loop
-            // so building wasm modules never stalls HTTP intake, streaming output, or `/v1/models`.
-            let shaped = match stated_graphs
-                .map(|stated| {
-                    shape_generation(&engine_config, &engine_bounds, &serving_options, stated)
-                })
-                .transpose()
-            {
-                Ok(shaped) => shaped,
-                Err(error) => {
-                    if let Some(peer_modules) = peer_modules.as_ref() {
-                        peer_modules.finish_early(generation, Err(format!("{error:#}")));
-                    }
-                    return Completed::Prepared {
-                        generation,
-                        update: updating,
-                        result: Box::new(Err(error)),
-                    };
-                }
-            };
-            let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
-            let mut shaped = shaped.map(|(_, shaped)| shaped);
-            let next_probes = crate::probes::device(&builtins, package.as_ref());
-            if let Some(markers) = crate::profiling::markers::Markers::installed() {
-                markers.place(generation, Arc::clone(&next_probes));
-            }
-            let mut resolve = || -> Result<Verification> {
-                if let Some(options) = options.as_mut() {
-                    let serving_probes = crate::probes::device(
-                        &serving_options.builtins,
-                        serving_options.package.as_ref(),
-                    );
-                    options.recapture = next_probes != serving_probes;
-                }
-                // The generation is verified in the sanitizer before anything of it reaches the
-                // engine.
-                verify(
-                    &sandbox,
-                    (generation, options.as_ref()),
-                    replay_batches.clone(),
-                    bound,
-                    (&serving_options, &engine_config),
-                )
-            };
-            let Verification {
-                uncompared,
-                opens: verified_opens,
-            } = match resolve() {
-                Ok(verification) => verification,
-                Err(error) => {
-                    if let Some(peer_modules) = peer_modules.as_ref() {
-                        peer_modules.finish_early(generation, Err(format!("{error:#}")));
-                    }
-                    return Completed::Prepared {
-                        generation,
-                        update: updating,
-                        result: Box::new(Err(error)),
-                    };
-                }
-            };
-
-            // The models this process opens for the generation: its binding counts every open
-            // of a rank's model, and the preparation is the only one that opens any while it runs.
-            let opened_before = binding.opens();
-            let prepared = generation::kernels(
-                &workers,
-                (generation, options.as_ref()),
-                &binding,
-                peer_modules.as_ref(),
-                &boundary,
-            )
-            .and_then(|sources| {
-                // A generation that composes another drafter has the schedulers ask the model of
-                // its checkpoint, as its ranks' model reads it; opened here, beside serving, so
-                // its switch reads no file.
-                if let Some(shaped) = shaped.as_mut() {
-                    asked_model(shaped, &serving_options, &engine_config)?;
-                }
-                let schedule = generation::schedule(&builtins, package.as_ref())?;
-                let slices = crate::modules::slices(&builtins, package.as_ref())
-                    .context("building the generation's device slices")?;
-                let drafter = ranks::drafter_identity(
-                    next_drafts,
-                    next_drafter.as_deref().map(std::path::Path::new),
-                    &engine_config.load.format,
-                )?;
-                let numerics = crate::modules::numerics(
-                    (&builtins, package.as_ref()),
-                    &slices,
-                    drafter.as_ref(),
-                );
-                generation::ready_first(route.as_ref(), &workers, generation)?;
-                let opens = verified_opens + (binding.opens() - opened_before);
-                let prepared = Prepared {
-                    schedule,
-                    shaped,
-                    sources,
-                    numerics,
-                    opens,
-                };
-                Ok((prepared, uncompared))
-            });
-            Completed::Prepared {
-                generation,
-                update: updating,
-                result: Box::new(prepared),
-            }
-        }));
+        self.dispatch(PrepareJob {
+            generation,
+            updating,
+            stated_graphs,
+            builtins,
+            package,
+            next_drafts,
+            next_drafter,
+            serving_options,
+            engine_config,
+            engine_bounds,
+            workers,
+            sandbox,
+            route,
+            binding,
+            peer_modules,
+            control,
+            alone,
+            bound,
+            replay_batches,
+        });
     }
 
     /// Runs `job` (CUDA module loading for generation `generation`) on the operations thread at
@@ -3951,10 +3412,9 @@ impl MainProcess {
             let _ = reply.send(job());
             return;
         }
-        self.serial(Box::new(move || {
+        self.dispatch(SilentJob::serial(move || {
             let result = epoch::at_boundary(&schedulers, job);
             let _ = reply.send(result);
-            Completed::Noop
         }));
     }
 
@@ -3976,46 +3436,16 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return self.operated(front, id, Err(starting()));
         };
-        let schedulers = engine.inboxes();
-        let chat = Arc::clone(&self.chat);
-        let router = Arc::clone(&self.router);
-        let handlers = Arc::clone(&self.handlers);
-        let queued = std::time::Instant::now();
-        self.serial(Box::new(move || {
-            service::logging::phase("queued", queued);
-            let reports::ProgramReady {
-                target,
-                schedule,
-                built,
-                instances,
-            } = *program;
-            let reports::Instances {
-                schedules,
-                router: routed,
-                handlers: hosts,
-            } = instances;
-            let result = generation::swap_schedule(&schedulers, schedules);
-            if result.is_ok() {
-                // The requests that arrive from here on are routed and handled by the program's
-                // instances, prepared beside serving.
-                service::logging::timed("adopt", || {
-                    let replaced = service::lock(&router).install(routed);
-                    crate::reaper::reap(replaced);
-                    handlers.install(hosts);
-                    chat.adopt_processor(
-                        &crate::package::processor::Modules::of(&target.0, target.1.as_ref()),
-                        schedule,
-                    );
-                });
-            }
-            Completed::ProgramInstalled {
-                front,
-                id,
-                target,
-                built,
-                result,
-            }
-        }));
+        self.dispatch(InstallProgramJob {
+            front,
+            id,
+            schedulers: engine.inboxes(),
+            chat: Arc::clone(&self.chat),
+            router: Arc::clone(&self.router),
+            handlers: Arc::clone(&self.handlers),
+            program,
+            queued: std::time::Instant::now(),
+        });
     }
 
     /// Finalizes an [`proto::reload::Effect::Program`] swap once every scheduler switched cleanly:
@@ -4057,8 +3487,11 @@ impl MainProcess {
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
-        self.work(Box::new(move || {
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || {
                 let mut guard = service::lock(&slot);
                 let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
                 let target_lost = match host.target_lost() {
@@ -4070,13 +3503,8 @@ impl MainProcess {
                         target_lost: target_lost as i32,
                     },
                 )))
-            })();
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(result),
-            }
-        }));
+            },
+        ));
     }
 
     /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,
@@ -4087,8 +3515,11 @@ impl MainProcess {
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
-        self.work(Box::new(move || {
-            let result = (|| -> Result<Option<wire::operated::Reports>> {
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || {
                 let options: hlse::options::Options = hlse::abi::decode(&req.options)
                     .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
                 let trial: Option<hlse::controller::Trial> = req
@@ -4152,13 +3583,8 @@ impl MainProcess {
                     }
                 };
                 Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
-            })();
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(result),
-            }
-        }));
+            },
+        ));
     }
 
     fn prepared(
@@ -4216,14 +3642,13 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
-        self.serial(Box::new(move || {
+        self.dispatch(SilentJob::serial(move || {
             if let Err(error) = generation::discard(&workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
             }
             if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
                 tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
-            Completed::Noop
         }));
         self.grow_after_update();
         self.state_ledger(format!("the discard of generation {generation}"));
@@ -4272,28 +3697,23 @@ impl MainProcess {
                 )
             });
         // A switch of the trial's buckets that fails ends the trial in a rollback.
-        let control = self.completed.0.clone();
+        let control = self.jobs.control();
         let failed: generation::Failed = Box::new(move |reason| {
-            let _ = control.send(Completed::SwitchingFailed { generation, reason });
+            let _ = control.post(move |proc| proc.switching_failed(generation, reason));
         });
-        self.serial(Box::new(move || {
-            let switched = generation::switch(
-                &schedulers,
-                route.as_ref(),
-                &workers,
-                &served,
-                (generation, failed),
-                &schedule,
-                limits.as_ref().map(|(next, kept)| (next, kept)),
-                (kept_numerics, numerics),
-            );
-            Completed::Switched {
-                generation,
-                shaped: shaped.map(Box::new),
-                numerics,
-                result: switched,
-            }
-        }));
+        self.dispatch(SwitchJob {
+            generation,
+            schedulers,
+            route,
+            workers,
+            served,
+            failed,
+            schedule,
+            limits,
+            kept_numerics,
+            numerics,
+            shaped: shaped.map(Box::new),
+        });
     }
 
     /// The switch to `generation`, of graph options `shaped` where they differ from the serving
@@ -4371,16 +3791,10 @@ impl MainProcess {
         // trial began: the regions the generation replaced on its devices are given back.
         let binding = Arc::clone(&engine.binding);
         if engine.upstream.is_some() {
-            return self.serial(Box::new(move || {
-                let committed = binding
-                    .commit_regions(generation)
-                    .and_then(|()| binding.commit_models(generation))
-                    .map_err(anyhow::Error::from);
-                Completed::Committed {
-                    generation,
-                    result: committed,
-                }
-            }));
+            return self.dispatch(CommitPeerJob {
+                binding,
+                generation,
+            });
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
@@ -4402,41 +3816,20 @@ impl MainProcess {
         // Generation numbers are the daemon's, so it is not the trial's number less one.
         let kept = self.kept.unwrap_or(self.generation);
         let updating = self.updating;
-        self.serial(Box::new(move || {
-            // The trial's buckets after its hottest group switch before the commit; a switch
-            // that failed ends the trial in a rollback instead.
-            if let Some(Err(error)) = switching.map(generation::Switching::finish) {
-                let reason = format!(
-                    "generation {generation}'s buckets did not switch before its commit: \
-                     {error:#}"
-                );
-                let rolled = generation::rollback(
-                    &schedulers,
-                    route.as_deref(),
-                    (&workers, &binding),
-                    &served,
-                    ((generation, kept), kept_numerics),
-                    limits.as_ref(),
-                );
-                return Completed::RolledBack {
-                    update: updating,
-                    kept,
-                    reason,
-                    result: rolled,
-                };
-            }
-            let committed = generation::commit(
-                &schedulers,
-                route.as_deref(),
-                (&workers, &binding),
-                generation,
-                renumbered,
-            );
-            Completed::Committed {
-                generation,
-                result: committed,
-            }
-        }));
+        self.dispatch(CommitJob {
+            generation,
+            kept,
+            updating,
+            schedulers,
+            route,
+            workers,
+            binding,
+            served,
+            switching,
+            limits,
+            kept_numerics,
+            renumbered,
+        });
     }
 
     /// The switch of generation `generation`'s buckets during its trial failed for `reason`: a
@@ -4518,7 +3911,7 @@ impl MainProcess {
             return;
         };
         let binding = Arc::clone(&engine.binding);
-        self.serial(Box::new(move || {
+        self.dispatch(SilentJob::serial(move || {
             if let Err(error) = epoch::expand_arena(&inbox, &head, &binding, target, donor, units) {
                 tracing::warn!(
                     scheduler,
@@ -4529,7 +3922,6 @@ impl MainProcess {
                     "dual-arena expansion failed"
                 );
             }
-            Completed::Noop
         }));
     }
 
@@ -4575,25 +3967,20 @@ impl MainProcess {
             switching.stop();
         }
         let updating = self.updating;
-        self.serial(Box::new(move || {
-            let rolled = generation::rollback(
-                &schedulers,
-                route.as_deref(),
-                (&workers, &binding),
-                &served,
-                ((generation, kept), kept_numerics),
-                limits.as_ref(),
-            );
-            if let Some(Err(error)) = switching.map(generation::Switching::finish) {
-                tracing::info!(generation, %error, "the trial's buckets stopped switching");
-            }
-            Completed::RolledBack {
-                update: updating,
-                kept,
-                reason,
-                result: rolled,
-            }
-        }));
+        self.dispatch(RollbackJob {
+            generation,
+            kept,
+            updating,
+            reason,
+            schedulers,
+            route,
+            workers,
+            binding,
+            served,
+            limits,
+            kept_numerics,
+            switching,
+        });
     }
 
     /// Grows the KV cache into what the update's reclaim gave back of the processes'
@@ -4690,10 +4077,13 @@ impl MainProcess {
         );
         let schedulers = engine.inboxes();
         let (epoch, shrink) = (drain.epoch, drain.shrink);
-        self.serial(Box::new(move || {
-            let replies = epoch::drain(&schedulers, deadline, shrink, lend);
-            Completed::Draining { epoch, replies }
-        }));
+        self.dispatch(DrainStartJob {
+            epoch,
+            schedulers,
+            deadline,
+            shrink,
+            lend,
+        });
     }
 
     /// Every scheduler was told to drain, and `replies` arrive once each drained.
@@ -4708,13 +4098,7 @@ impl MainProcess {
                 );
             }
         };
-        self.work(Box::new(move || {
-            // A scheduler that stopped drops its reply; its `Failed` output says why.
-            for reply in replies {
-                let _ = reply.recv();
-            }
-            Completed::DrainRepliesDone { epoch }
-        }));
+        self.dispatch(DrainWaitJob { epoch, replies });
     }
 
     fn drained(&mut self, epoch: u64) {
@@ -4743,14 +4127,12 @@ impl MainProcess {
             return;
         };
         let binding = Arc::clone(&engine.binding);
-        self.serial(Box::new(move || {
-            let released = epoch::release(&head, &binding, region, units);
-            Completed::Shrunk {
-                region,
-                units,
-                released,
-            }
-        }));
+        self.dispatch(ReleaseShrunkJob {
+            head,
+            binding,
+            region,
+            units,
+        });
     }
 
     /// `Grow`, or a promotion with `grow`: the ranks create the segments their quotas now hold,
@@ -4773,7 +4155,7 @@ impl MainProcess {
             .engine
             .as_ref()
             .map(|engine| Arc::clone(&engine.transfers));
-        self.serial(Box::new(move || {
+        self.dispatch(SilentJob::serial(move || {
             // Once the predecessor's storage is retired it publishes nothing more into the regions
             // the target shared with it, so each scheduler learns the pool's catalogue again (the
             // blocks committed during the drain, less those evicted).
@@ -4826,7 +4208,6 @@ impl MainProcess {
                     "detaching temporary switch host regions after grow failed"
                 );
             }
-            Completed::Noop
         }));
     }
 
@@ -4911,30 +4292,14 @@ impl MainProcess {
                 // connection; it waits on a thread of its own, so that no operation waits behind
                 // it. When a cross-host leader handover names a new process socket, connect it
                 // before the request socket so the process link is registered before `State` arrives.
-                let engine = self.launch.engine;
-                let deployment = self.launch.deployment.clone();
-                let agreed = self.agreed;
-                let inbox = self.completed.0.clone();
-                let attaching =
-                    std::thread::Builder::new()
-                        .name("attach".to_owned())
-                        .spawn(move || {
-                            let process = (!attach.process.is_empty()).then(|| {
-                                daemon::attach_process(&attach.process, &deployment, engine, agreed)
-                            });
-                            let attached = match &process {
-                                Some(Err(error)) => Err(anyhow::anyhow!(
-                                    "process socket attach failed before request attach: {error:#}"
-                                )),
-                                _ => daemon::attach(&attach.requests, engine, agreed),
-                            };
-                            let _ = inbox.send(Completed::Attached {
-                                address: attach.requests,
-                                result: attached,
-                                process,
-                            });
-                        });
-                if let Err(error) = attaching {
+                let job = AttachJob {
+                    engine: self.launch.engine,
+                    deployment: self.launch.deployment.clone(),
+                    agreed: self.agreed,
+                    requests: attach.requests,
+                    process: attach.process,
+                };
+                if let Err((_, error)) = self.jobs.submit(job) {
                     tracing::warn!(%error, "an attach did not start");
                 }
             }
@@ -4956,18 +4321,15 @@ impl MainProcess {
                     && let Ok((schedulers, head, binding)) = self.segment_parts()
                 {
                     let wait = self.launch.engine_config.sanitizer.timeout;
-                    let id = start.id;
-                    self.serial(Box::new(move || {
-                        let result = operations::shrink_for_limits(
-                            &schedulers,
-                            &head,
-                            &binding,
-                            &devices,
-                            false,
-                            wait,
-                        );
-                        Completed::ExpertsRoomMade { front, id, result }
-                    }));
+                    self.dispatch(ExpertsRoomJob {
+                        front,
+                        id: start.id,
+                        schedulers,
+                        head,
+                        binding,
+                        devices,
+                        wait,
+                    });
                 } else {
                     self.on_ranks(front, start.id, Ok(RankOperation::StartExperts));
                 }
@@ -5022,15 +4384,15 @@ impl MainProcess {
                 };
                 let schedulers = engine.inboxes();
                 let binding = Arc::clone(&engine.binding);
-                self.serial(Box::new(move || {
-                    let reports = operations::commit_experts(&schedulers, &binding, &order)
-                        .map(|reports| Some(weight_reports(reports)));
-                    Completed::Operated {
-                        front,
-                        id: commit.id,
-                        result: Box::new(reports),
-                    }
-                }));
+                self.dispatch(OperatedJob::new(
+                    Lane::Serial,
+                    front,
+                    commit.id,
+                    move || {
+                        operations::commit_experts(&schedulers, &binding, &order)
+                            .map(|reports| Some(weight_reports(reports)))
+                    },
+                ));
             }
             Kind::FlushCache(_) => {
                 if let Some(refusal) = self.lifecycle.boundary_refusal() {
@@ -5041,11 +4403,10 @@ impl MainProcess {
                     return;
                 };
                 let schedulers = engine.inboxes();
-                self.serial(Box::new(move || {
+                self.dispatch(SilentJob::serial(move || {
                     if let Err(error) = operations::flush(&schedulers) {
                         tracing::warn!(error = %format!("{error:#}"), "a flush failed");
                     }
-                    Completed::Noop
                 }));
             }
         }
@@ -5109,6 +4470,846 @@ impl MainProcess {
         crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
         crate::profiling::kernel_records::set(tuning.kernel_records.as_deref());
         self.tuned = Some(tuning);
+    }
+}
+
+/// RPC job whose final reply command id advances mid-execution as the handler performs
+/// interactive `Fetch` / `FetchMedia` round-trips.
+struct DynamicReplyJob<F> {
+    lane: Lane,
+    front: usize,
+    reply_to: Arc<AtomicU64>,
+    work: F,
+}
+
+impl<F> Job for DynamicReplyJob<F>
+where
+    F: FnOnce() -> Result<Option<wire::operated::Reports>> + Send + 'static,
+{
+    type Output = (usize, u64, Result<Option<wire::operated::Reports>>);
+
+    fn lane(&self) -> Lane {
+        self.lane
+    }
+
+    fn run(self) -> Self::Output {
+        let result = (self.work)();
+        let id = self.reply_to.load(Ordering::Acquire);
+        (self.front, id, result)
+    }
+
+    fn finish((front, id, result): Self::Output, proc: &mut MainProcess) {
+        proc.operated(front, id, result);
+    }
+}
+
+/// Starts the epoch's ranks on a dedicated thread while optionally pre-opening the predecessor
+/// processor in parallel.
+struct StartJob {
+    start: Start,
+    launch: EngineArgs,
+    chat: Arc<chat::ChatEngine>,
+    predecessor: Option<crate::package::processor::Modules>,
+}
+
+impl Job for StartJob {
+    type Output = Result<Engine>;
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("start")
+    }
+
+    fn run(self) -> Self::Output {
+        let Self {
+            start,
+            launch,
+            chat,
+            predecessor,
+        } = self;
+        std::thread::scope(|scope| {
+            if let Some(modules) = &predecessor {
+                scope.spawn(|| open_predecessor_processor(&chat, modules));
+            }
+            start(&launch)
+        })
+    }
+
+    fn finish(started: Self::Output, proc: &mut MainProcess) {
+        proc.started(started);
+    }
+}
+
+/// Runs cross-epoch sanitizer verification against the predecessor's published Gen 0 `GoldenRef`
+/// on the serialized operations thread before parking or opening admission.
+struct SanitizeSuccessionJob {
+    sanitizer: Arc<sanitizer::Sanitizer>,
+    predecessor: u64,
+    compile_timeout: Duration,
+}
+
+impl Job for SanitizeSuccessionJob {
+    type Output = Result<Option<sanitizer::Succession>>;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        self.sanitizer
+            .succeed(self.predecessor, self.compile_timeout)
+            .map(Some)
+    }
+
+    fn finish(sanitized: Self::Output, proc: &mut MainProcess) {
+        proc.sanitized(sanitized);
+    }
+}
+
+/// Suspends graph pool storage for a parked standby on the serialized operations thread.
+struct SuspendGraphsJob {
+    binding: Arc<binding::WeightBinding>,
+}
+
+impl Job for SuspendGraphsJob {
+    type Output = std::result::Result<(), crate::worker::Error>;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        self.binding.suspend_graphs()
+    }
+
+    fn finish(suspended: Self::Output, proc: &mut MainProcess) {
+        match suspended {
+            Ok(()) => proc.park(),
+            Err(error) => {
+                let reason = format!("suspending the graph storage: {error}");
+                proc.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                );
+            }
+        }
+    }
+}
+
+/// Readies an epoch update's target for promotion before it parks.
+struct ReadyPromotionJob {
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    head: Arc<std::sync::Mutex<crate::memory::client::StorageClient>>,
+    binding: Arc<binding::WeightBinding>,
+    epoch: u64,
+}
+
+impl Job for ReadyPromotionJob {
+    type Output = Result<epoch::Opening>;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        epoch::ready_promotion(&self.schedulers, &self.head, &self.binding, self.epoch)
+    }
+
+    fn finish(readied: Self::Output, proc: &mut MainProcess) {
+        proc.readied(readied);
+    }
+}
+
+/// Opens admission on the serialized operations thread by resizing regions and resuming
+/// schedulers.
+struct OpenAdmissionJob {
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    head: Option<Arc<std::sync::Mutex<crate::memory::client::StorageClient>>>,
+    binding: Arc<binding::WeightBinding>,
+    readied: bool,
+    promoted: Instant,
+}
+
+impl Job for OpenAdmissionJob {
+    type Output = Result<epoch::Opening>;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        // The operations thread takes the opening after the jobs queued before it.
+        let queued_ms = self.promoted.elapsed().as_secs_f64() * 1e3;
+        let opened = epoch::promote(
+            &self.schedulers,
+            self.head.as_deref(),
+            &self.binding,
+            self.readied,
+        );
+        if let Ok(opening) = &opened {
+            tracing::info!(
+                queued_ms,
+                readied = self.readied,
+                restore_ms = opening.restore_ms,
+                reserve_ms = opening.reserve_ms,
+                resize_ms = opening.resize_ms,
+                growth_ms = opening.growth_ms,
+                resized_ms = opening.resized_ms,
+                "the promotion's opening, part by part"
+            );
+        }
+        opened
+    }
+
+    fn finish(opened: Self::Output, proc: &mut MainProcess) {
+        proc.opened(opened);
+    }
+}
+
+/// Builds, verifies, compiles, and stages a candidate generation beside live serving.
+struct PrepareJob {
+    generation: u64,
+    updating: u64,
+    stated_graphs: Option<proto::config::GraphOptions>,
+    builtins: proto::config::Package,
+    package: Option<proto::config::Package>,
+    next_drafts: u32,
+    next_drafter: Option<String>,
+    serving_options: proto::config::GraphOptions,
+    engine_config: proto::config::EngineConfig,
+    engine_bounds: shapes::Bounds,
+    workers: Vec<Arc<crate::worker::Worker>>,
+    sandbox: Verifier,
+    route: Option<Arc<crate::executor::Route>>,
+    binding: Arc<binding::WeightBinding>,
+    peer_modules: Option<Arc<epoch::PeerModules>>,
+    control: ControlHandle,
+    alone: bool,
+    bound: Duration,
+    replay_batches: Vec<proto::replay::ReplayBatch>,
+}
+
+impl Job for PrepareJob {
+    type Output = (u64, u64, Result<(Prepared, Vec<String>)>);
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("work")
+    }
+
+    fn run(self) -> Self::Output {
+        let Self {
+            generation,
+            updating,
+            stated_graphs,
+            builtins,
+            package,
+            next_drafts,
+            next_drafter,
+            serving_options,
+            engine_config,
+            engine_bounds,
+            workers,
+            sandbox,
+            route,
+            binding,
+            peer_modules,
+            control,
+            alone,
+            bound,
+            replay_batches,
+        } = self;
+
+        // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
+        // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
+        // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
+        // `Drain` and refuses to pause if the engine began draining or discarded the update.
+        let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
+            if alone {
+                return service::logging::timed("load", job);
+            }
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            if !control.post(move |proc| proc.load_modules(generation, job, reply)) {
+                bail!("the control thread ended before loading modules");
+            }
+            replied
+                .recv()
+                .map_err(|_| anyhow::anyhow!("the engine ended before loading modules"))?
+        };
+
+        // Build candidate runner options (which may compile the deployment's wasm module) and
+        // resolve package probes on the preparation worker thread rather than the control loop
+        // so building wasm modules never stalls HTTP intake, streaming output, or `/v1/models`.
+        let shaped = match stated_graphs
+            .map(|stated| {
+                shape_generation(&engine_config, &engine_bounds, &serving_options, stated)
+            })
+            .transpose()
+        {
+            Ok(shaped) => shaped,
+            Err(error) => {
+                if let Some(peer_modules) = peer_modules.as_ref() {
+                    peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                }
+                return (generation, updating, Err(error));
+            }
+        };
+        let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
+        let mut shaped = shaped.map(|(_, shaped)| shaped);
+        let next_probes = crate::probes::device(&builtins, package.as_ref());
+        if let Some(markers) = crate::profiling::markers::Markers::installed() {
+            markers.place(generation, Arc::clone(&next_probes));
+        }
+        let mut resolve = || -> Result<Verification> {
+            if let Some(options) = options.as_mut() {
+                let serving_probes = crate::probes::device(
+                    &serving_options.builtins,
+                    serving_options.package.as_ref(),
+                );
+                options.recapture = next_probes != serving_probes;
+            }
+            // The generation is verified in the sanitizer before anything of it reaches the
+            // engine.
+            verify(
+                &sandbox,
+                (generation, options.as_ref()),
+                replay_batches.clone(),
+                bound,
+                (&serving_options, &engine_config),
+            )
+        };
+        let Verification {
+            uncompared,
+            opens: verified_opens,
+        } = match resolve() {
+            Ok(verification) => verification,
+            Err(error) => {
+                if let Some(peer_modules) = peer_modules.as_ref() {
+                    peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                }
+                return (generation, updating, Err(error));
+            }
+        };
+
+        // The models this process opens for the generation: its binding counts every open of a
+        // rank's model, and the preparation is the only one that opens any while it runs.
+        let opened_before = binding.opens();
+        let prepared = generation::kernels(
+            &workers,
+            (generation, options.as_ref()),
+            &binding,
+            peer_modules.as_ref(),
+            &boundary,
+        )
+        .and_then(|sources| {
+            // A generation that composes another drafter has the schedulers ask the model of its
+            // checkpoint, as its ranks' model reads it; opened here, beside serving, so its
+            // switch reads no file.
+            if let Some(shaped) = shaped.as_mut() {
+                asked_model(shaped, &serving_options, &engine_config)?;
+            }
+            let schedule = generation::schedule(&builtins, package.as_ref())?;
+            let slices = crate::modules::slices(&builtins, package.as_ref())
+                .context("building the generation's device slices")?;
+            let drafter = ranks::drafter_identity(
+                next_drafts,
+                next_drafter.as_deref().map(std::path::Path::new),
+                &engine_config.load.format,
+            )?;
+            let numerics =
+                crate::modules::numerics((&builtins, package.as_ref()), &slices, drafter.as_ref());
+            generation::ready_first(route.as_ref(), &workers, generation)?;
+            let opens = verified_opens + (binding.opens() - opened_before);
+            let prepared = Prepared {
+                schedule,
+                shaped,
+                sources,
+                numerics,
+                opens,
+            };
+            Ok((prepared, uncompared))
+        });
+        (generation, updating, prepared)
+    }
+
+    fn finish((generation, update, result): Self::Output, proc: &mut MainProcess) {
+        proc.prepared(generation, update, result);
+    }
+}
+
+/// Swaps host schedule, router, handler pool, and processor instances at a step boundary on the
+/// serialized operations thread.
+struct InstallProgramJob {
+    front: usize,
+    id: u64,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    chat: Arc<chat::ChatEngine>,
+    router: Arc<std::sync::Mutex<router::Router>>,
+    handlers: Arc<HandlerPool>,
+    program: Box<reports::ProgramReady>,
+    queued: Instant,
+}
+
+impl Job for InstallProgramJob {
+    type Output = (
+        usize,
+        u64,
+        (proto::config::Package, Option<proto::config::Package>),
+        (crate::modules::Built, Option<crate::modules::Built>),
+        Result<()>,
+    );
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        service::logging::phase("queued", self.queued);
+        let reports::ProgramReady {
+            target,
+            schedule,
+            built,
+            instances,
+        } = *self.program;
+        let reports::Instances {
+            schedules,
+            router: routed,
+            handlers: hosts,
+        } = instances;
+        let result = generation::swap_schedule(&self.schedulers, schedules);
+        if result.is_ok() {
+            // The requests that arrive from here on are routed and handled by the program's
+            // instances, prepared beside serving.
+            service::logging::timed("adopt", || {
+                let replaced = service::lock(&self.router).install(routed);
+                crate::reaper::reap(replaced);
+                self.handlers.install(hosts);
+                self.chat.adopt_processor(
+                    &crate::package::processor::Modules::of(&target.0, target.1.as_ref()),
+                    schedule,
+                );
+            });
+        }
+        (self.front, self.id, target, built, result)
+    }
+
+    fn finish((front, id, target, built, result): Self::Output, proc: &mut MainProcess) {
+        proc.program_installed(front, id, target, built, result);
+    }
+}
+
+/// Switches all schedulers and workers to a prepared generation on the serialized operations
+/// thread.
+struct SwitchJob {
+    generation: u64,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    route: Option<Arc<crate::executor::Route>>,
+    workers: Vec<Arc<crate::worker::Worker>>,
+    served: Arc<crate::batch::Generations>,
+    failed: generation::Failed,
+    schedule: (registry::Module, Option<registry::Module>),
+    limits: Option<(
+        Arc<crate::scheduler::GraphLimits>,
+        Arc<crate::scheduler::GraphLimits>,
+    )>,
+    kept_numerics: Numerics,
+    numerics: Numerics,
+    shaped: Option<Box<Shaped>>,
+}
+
+impl Job for SwitchJob {
+    type Output = (
+        u64,
+        Option<Box<Shaped>>,
+        Numerics,
+        Result<Option<generation::Switching>>,
+    );
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let switched = generation::switch(
+            &self.schedulers,
+            self.route.as_ref(),
+            &self.workers,
+            &self.served,
+            (self.generation, self.failed),
+            &self.schedule,
+            self.limits.as_ref().map(|(next, kept)| (next, kept)),
+            (self.kept_numerics, self.numerics),
+        );
+        (self.generation, self.shaped, self.numerics, switched)
+    }
+
+    fn finish((generation, shaped, numerics, result): Self::Output, proc: &mut MainProcess) {
+        proc.switched(generation, (shaped.map(|s| *s), numerics), result);
+    }
+}
+
+/// Commits regions and models on a peer process after a trial switch.
+struct CommitPeerJob {
+    binding: Arc<binding::WeightBinding>,
+    generation: u64,
+}
+
+impl Job for CommitPeerJob {
+    type Output = (u64, Result<()>);
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let committed = self
+            .binding
+            .commit_regions(self.generation)
+            .and_then(|()| self.binding.commit_models(self.generation))
+            .map_err(anyhow::Error::from);
+        (self.generation, committed)
+    }
+
+    fn finish((generation, result): Self::Output, proc: &mut MainProcess) {
+        proc.committed(generation, result);
+    }
+}
+
+/// Outcome of [`CommitJob`]: either the generation committed or a late bucket switch failure
+/// forced an immediate rollback on the operations thread.
+enum CommitOutcome {
+    Committed {
+        generation: u64,
+        result: Result<()>,
+    },
+    RolledBack {
+        kept: u64,
+        update: u64,
+        reason: String,
+        result: Result<()>,
+    },
+}
+
+/// Finalizes a trial generation commit (or rolls back if remaining bucket switches failed) on the
+/// serialized operations thread.
+struct CommitJob {
+    generation: u64,
+    kept: u64,
+    updating: u64,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    route: Option<Arc<crate::executor::Route>>,
+    workers: Vec<Arc<crate::worker::Worker>>,
+    binding: Arc<binding::WeightBinding>,
+    served: Arc<crate::batch::Generations>,
+    switching: Option<generation::Switching>,
+    limits: Option<Arc<crate::scheduler::GraphLimits>>,
+    kept_numerics: Numerics,
+    renumbered: Option<Numerics>,
+}
+
+impl Job for CommitJob {
+    type Output = CommitOutcome;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        // The trial's buckets after its hottest group switch before the commit; a switch that
+        // failed ends the trial in a rollback instead.
+        if let Some(Err(error)) = self.switching.map(generation::Switching::finish) {
+            let reason = format!(
+                "generation {}'s buckets did not switch before its commit: {error:#}",
+                self.generation
+            );
+            let rolled = generation::rollback(
+                &self.schedulers,
+                self.route.as_deref(),
+                (&self.workers, &self.binding),
+                &self.served,
+                ((self.generation, self.kept), self.kept_numerics),
+                self.limits.as_ref(),
+            );
+            return CommitOutcome::RolledBack {
+                update: self.updating,
+                kept: self.kept,
+                reason,
+                result: rolled,
+            };
+        }
+        let committed = generation::commit(
+            &self.schedulers,
+            self.route.as_deref(),
+            (&self.workers, &self.binding),
+            self.generation,
+            self.renumbered,
+        );
+        CommitOutcome::Committed {
+            generation: self.generation,
+            result: committed,
+        }
+    }
+
+    fn finish(outcome: Self::Output, proc: &mut MainProcess) {
+        match outcome {
+            CommitOutcome::Committed { generation, result } => proc.committed(generation, result),
+            CommitOutcome::RolledBack {
+                kept,
+                update,
+                reason,
+                result,
+            } => proc.rolled_back(kept, update, reason, result),
+        }
+    }
+}
+
+/// Rolls back an executing trial generation to `kept` on the serialized operations thread.
+struct RollbackJob {
+    generation: u64,
+    kept: u64,
+    updating: u64,
+    reason: String,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    route: Option<Arc<crate::executor::Route>>,
+    workers: Vec<Arc<crate::worker::Worker>>,
+    binding: Arc<binding::WeightBinding>,
+    served: Arc<crate::batch::Generations>,
+    limits: Option<Arc<crate::scheduler::GraphLimits>>,
+    kept_numerics: Numerics,
+    switching: Option<generation::Switching>,
+}
+
+impl Job for RollbackJob {
+    type Output = (u64, u64, String, Result<()>);
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let rolled = generation::rollback(
+            &self.schedulers,
+            self.route.as_deref(),
+            (&self.workers, &self.binding),
+            &self.served,
+            ((self.generation, self.kept), self.kept_numerics),
+            self.limits.as_ref(),
+        );
+        if let Some(Err(error)) = self.switching.map(generation::Switching::finish) {
+            tracing::info!(
+                generation = self.generation,
+                %error,
+                "the trial's buckets stopped switching"
+            );
+        }
+        (self.kept, self.updating, self.reason, rolled)
+    }
+
+    fn finish((kept, update, reason, result): Self::Output, proc: &mut MainProcess) {
+        proc.rolled_back(kept, update, reason, result);
+    }
+}
+
+/// Sends `Drain` to every scheduler on the serialized operations thread so it orders behind any
+/// in-flight scheduler pause.
+struct DrainStartJob {
+    epoch: u64,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    deadline: Option<Instant>,
+    shrink: bool,
+    lend: bool,
+}
+
+impl Job for DrainStartJob {
+    type Output = (u64, Result<Vec<Receiver<()>>>);
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let replies = epoch::drain(&self.schedulers, self.deadline, self.shrink, self.lend);
+        (self.epoch, replies)
+    }
+
+    fn finish((epoch, replies): Self::Output, proc: &mut MainProcess) {
+        proc.draining(epoch, replies);
+    }
+}
+
+/// Awaits every scheduler's drain completion beside the control thread, then fences behind
+/// queued `Shrunk` releases via [`DrainFinishJob`].
+struct DrainWaitJob {
+    epoch: u64,
+    replies: Vec<Receiver<()>>,
+}
+
+impl Job for DrainWaitJob {
+    type Output = u64;
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("work")
+    }
+
+    fn run(self) -> Self::Output {
+        // A scheduler that stopped drops its reply; its `Failed` output says why.
+        for reply in self.replies {
+            let _ = reply.recv();
+        }
+        self.epoch
+    }
+
+    fn finish(epoch: Self::Output, proc: &mut MainProcess) {
+        proc.outputs_sent();
+        proc.dispatch(DrainFinishJob { epoch });
+    }
+}
+
+/// Fence job queued on the serialized operations thread behind any `Shrunk` release jobs emitted
+/// before a drain finished.
+struct DrainFinishJob {
+    epoch: u64,
+}
+
+impl Job for DrainFinishJob {
+    type Output = u64;
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        self.epoch
+    }
+
+    fn finish(epoch: Self::Output, proc: &mut MainProcess) {
+        proc.drained(epoch);
+    }
+}
+
+/// Releases shrunk KV region segments on the serialized operations thread and reports freed
+/// device memory per host.
+struct ReleaseShrunkJob {
+    head: Arc<std::sync::Mutex<crate::memory::client::StorageClient>>,
+    binding: Arc<binding::WeightBinding>,
+    region: u8,
+    units: u32,
+}
+
+impl Job for ReleaseShrunkJob {
+    type Output = (u8, u32, Result<(binding::Released, u64)>);
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let released = epoch::release(&self.head, &self.binding, self.region, self.units);
+        (self.region, self.units, released)
+    }
+
+    fn finish((region, units, released): Self::Output, proc: &mut MainProcess) {
+        match released {
+            // One report per host whose quotas the release freed memory in: the daemon has the
+            // target engines with ranks there grow into it.
+            Ok((devices, bytes)) => {
+                let launch = &proc.launch;
+                let hosts = epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
+                for (host, devices) in hosts {
+                    let shrunk = proto::process::Shrunk {
+                        devices,
+                        bytes,
+                        host,
+                    };
+                    proc.report(lifecycle::report(proto::process::report::Kind::Shrunk(
+                        shrunk,
+                    )));
+                }
+            }
+            Err(error) => {
+                let reason = format!("releasing region {region} past unit {units}: {error:#}");
+                proc.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                );
+            }
+        }
+    }
+}
+
+/// Connects to an attaching daemon's optional process socket and request socket on a dedicated
+/// thread so slow connects never block operations.
+struct AttachJob {
+    engine: u64,
+    deployment: String,
+    agreed: proto::Version,
+    requests: String,
+    process: String,
+}
+
+impl Job for AttachJob {
+    type Output = (
+        String,
+        Result<(Connection, NonZeroU32)>,
+        Option<Result<Connection>>,
+    );
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("attach")
+    }
+
+    fn run(self) -> Self::Output {
+        let process = (!self.process.is_empty()).then(|| {
+            daemon::attach_process(&self.process, &self.deployment, self.engine, self.agreed)
+        });
+        let attached = match &process {
+            Some(Err(error)) => Err(anyhow::anyhow!(
+                "process socket attach failed before request attach: {error:#}"
+            )),
+            _ => daemon::attach(&self.requests, self.engine, self.agreed),
+        };
+        (self.requests, attached, process)
+    }
+
+    fn finish((address, result, process): Self::Output, proc: &mut MainProcess) {
+        proc.attached(&address, result, process);
+    }
+}
+
+/// Shrinks KV tail segments on the serialized operations thread to make room before
+/// `StartExperts`, then starts experts on all ranks or reports the shrink failure.
+struct ExpertsRoomJob {
+    front: usize,
+    id: u64,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+    head: Arc<std::sync::Mutex<crate::memory::client::StorageClient>>,
+    binding: Arc<binding::WeightBinding>,
+    devices: BTreeMap<[u8; 16], u64>,
+    wait: Duration,
+}
+
+impl Job for ExpertsRoomJob {
+    type Output = (usize, u64, Result<()>);
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let result = operations::shrink_for_limits(
+            &self.schedulers,
+            &self.head,
+            &self.binding,
+            &self.devices,
+            false,
+            self.wait,
+        );
+        (self.front, self.id, result)
+    }
+
+    fn finish((front, id, result): Self::Output, proc: &mut MainProcess) {
+        match result {
+            Ok(()) => proc.on_ranks(front, id, Ok(RankOperation::StartExperts)),
+            Err(error) => proc.operated(front, id, Err(error)),
+        }
     }
 }
 

@@ -20,8 +20,9 @@ use crossbeam_channel::Sender;
 use proto::config::Tuning;
 use service::{Connection, lock};
 
+use super::jobs::{Job, Lane, OperatedJob};
 use super::lifecycle::{self, Lifecycle};
-use super::{Completed, Job, MainProcess, daemon, epoch, generation, operations};
+use super::{MainProcess, daemon, epoch, generation, operations};
 use crate::executor::messages::{RankOperation, RankReports};
 use crate::memory::client::StorageClient;
 use crate::process::binding::WeightsUpdated;
@@ -398,14 +399,12 @@ impl MainProcess {
         else {
             return self.operated(front, id, Err(starting()));
         };
-        self.work(Box::new(move || {
-            let reports = operations::on_ranks(&binding, &operation).map(rank_reports);
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(reports),
-            }
-        }));
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || operations::on_ranks(&binding, &operation).map(rank_reports),
+        ));
     }
 
     /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
@@ -431,48 +430,47 @@ impl MainProcess {
         let handler_spans = self.agreed.0 >= proto::HANDLER_SPANS;
         let pager = Arc::clone(&self.span_pager);
         let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
-        self.work(Box::new(move || {
-            let cached = service::lock(&pager).take_page(since, page_bytes);
-            let read = match cached {
-                Some(result) => result.map_err(anyhow::Error::from),
-                None => {
-                    let cutoff = service::span::now();
-                    operations::on_ranks(&binding, &RankOperation::ReadSpans { since }).and_then(
-                        |reports| {
-                            let RankReports::Spans(processes) = reports else {
-                                anyhow::bail!(
-                                    "the processes responded to a read of their spans with \
-                                     {reports:?}"
-                                );
-                            };
-                            let spans = processes
-                                .into_iter()
-                                .flatten()
-                                .filter(|span| {
-                                    (handler_spans
-                                        || span.process != service::span::Process::Handler)
-                                        && span.end <= cutoff
-                                })
-                                .collect();
-                            Ok(service::lock(&pager)
-                                .start_snapshot(spans, since, cutoff, page_bytes)?)
-                        },
-                    )
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || {
+                let cached = service::lock(&pager).take_page(since, page_bytes);
+                match cached {
+                    Some(result) => result.map_err(anyhow::Error::from),
+                    None => {
+                        let cutoff = service::span::now();
+                        operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
+                            .and_then(|reports| {
+                                let RankReports::Spans(processes) = reports else {
+                                    anyhow::bail!(
+                                        "the processes responded to a read of their spans with \
+                                         {reports:?}"
+                                    );
+                                };
+                                let spans = processes
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|span| {
+                                        (handler_spans
+                                            || span.process != service::span::Process::Handler)
+                                            && span.end <= cutoff
+                                    })
+                                    .collect();
+                                Ok(service::lock(&pager)
+                                    .start_snapshot(spans, since, cutoff, page_bytes)?)
+                            })
+                    }
                 }
-            }
-            .map(|(spans, next)| {
-                Some(wire::operated::Reports::Spans(wire::Spans {
-                    spans,
-                    epoch,
-                    next,
-                }))
-            });
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(read),
-            }
-        }));
+                .map(|(spans, next)| {
+                    Some(wire::operated::Reports::Spans(wire::Spans {
+                        spans,
+                        epoch,
+                        next,
+                    }))
+                })
+            },
+        ));
     }
 
     /// What a job that changes the KV planes' segments reads: each scheduler's inbox, the head of
@@ -508,6 +506,16 @@ impl MainProcess {
         id: u64,
         reports: Result<Option<wire::operated::Reports>>,
     ) {
+        if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = reports {
+            let mut devices: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+            for rank in &allocs.ranks {
+                if let Ok(gpu) = <[u8; 16]>::try_from(rank.gpu.as_slice()) {
+                    let entry = devices.entry(gpu).or_default();
+                    *entry = entry.saturating_add(rank.bytes);
+                }
+            }
+            self.prepared_experts = devices;
+        }
         let operated = match reports {
             // A program's modules are named by their digests: no module's bytes share the link
             // that carries the token events (`proto::MODULES_BY_DIGEST`).
@@ -610,23 +618,23 @@ impl MainProcess {
                 ),
             };
         let id = tune.id;
-        self.work(Box::new(move || {
-            let relayed = binding
-                .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
-                .map(|_| {
-                    snapshot.store(Arc::new(tuning));
-                    for inbox in &schedulers {
-                        let _ = inbox.send(Message::Retune);
-                    }
-                    None
-                })
-                .map_err(anyhow::Error::from);
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(relayed),
-            }
-        }));
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || {
+                binding
+                    .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
+                    .map(|_| {
+                        snapshot.store(Arc::new(tuning));
+                        for inbox in &schedulers {
+                            let _ = inbox.send(Message::Retune);
+                        }
+                        None
+                    })
+                    .map_err(anyhow::Error::from)
+            },
+        ));
     }
 
     /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares, or
@@ -654,14 +662,15 @@ impl MainProcess {
         } else {
             service::msgpack::decode(&hold.replay_batches).unwrap_or_default()
         };
-        self.work(Box::new(move || {
-            sanitizer.hold(replay_batches, compile_timeout);
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(Ok(None)),
-            }
-        }));
+        self.dispatch(OperatedJob::new(
+            Lane::Detached("work"),
+            front,
+            id,
+            move || {
+                sanitizer.hold(replay_batches, compile_timeout);
+                Ok(None)
+            },
+        ));
     }
 
     /// `ApplyProgram`: replaces the serving generation's packages (the built-in packages and the
@@ -723,90 +732,18 @@ impl MainProcess {
             return self.install_program(front, id, kept);
         }
 
-        self.work(Box::new(move || {
-            let prepared = (|| -> Result<Program> {
-                let installing = std::time::Instant::now();
-                let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
-                let module = target
-                    .1
-                    .as_ref()
-                    .map(|package| crate::modules::installed(package, handed.1.as_ref()))
-                    .transpose()?;
-                service::logging::phase("install", installing);
-                let alike = service::logging::timed("alike", || -> weights::Result<bool> {
-                    if crate::probes::device(&serving.0, serving.1.as_ref())
-                        != crate::probes::device(&target.0, target.1.as_ref())
-                    {
-                        return Ok(false);
-                    }
-                    crate::modules::computes_alike(
-                        (&serving.0, serving.1.as_ref()),
-                        (&target.0, target.1.as_ref()),
-                    )
-                })?;
-                // Read the modules back after `computes_alike` so any on-demand slice digest is
-                // carried in `Built` when handing the compiled module to sibling processes.
-                let built = (
-                    crate::modules::module(&target.0)
-                        .map(|cached| crate::modules::Built::of(&cached))
-                        .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
-                    match (&target.1, &module) {
-                        (Some(package), Some(loaded)) => Some(
-                            crate::modules::module(package)
-                                .map(|cached| crate::modules::Built::of(&cached))
-                                .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
-                        ),
-                        _ => None,
-                    },
-                );
-                if !alike {
-                    return Ok(Program::Generation(built));
-                }
-
-                // The target's host programs are instantiated, and so validated, before any
-                // serving state changes: every scheduler's schedule, the router's registry and
-                // the handlers the next calls take.
-                let checking = std::time::Instant::now();
-                if schedulers.is_empty() {
-                    crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
-                        .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
-                }
-                let instances = Instances::prepare(
-                    (&schedulers, &router, pooled),
-                    (&target.0, target.1.as_ref()),
-                    (&builtins, module.as_ref()),
-                )?;
-                chat.check_processor(&builtins, module.as_ref())
-                    .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
-                service::logging::phase("check", checking);
-                service::logging::timed("peers", || {
-                    binding.on_peers(&RankOperation::ServeProbes {
-                        builtins: target.0.clone(),
-                        package: target.1.clone(),
-                        built: Box::new(built.clone()),
-                    })
-                })?;
-                Ok(Program::Swap(Box::new(ProgramReady {
-                    target: target.clone(),
-                    schedule: (builtins, module),
-                    built,
-                    instances,
-                })))
-            })();
-            match prepared {
-                Ok(Program::Swap(program)) => Completed::InstallProgram { front, id, program },
-                Ok(Program::Generation(built)) => Completed::Operated {
-                    front,
-                    id,
-                    result: Box::new(Ok(Some(program_applied(false, built)))),
-                },
-                Err(error) => Completed::Operated {
-                    front,
-                    id,
-                    result: Box::new(Err(error)),
-                },
-            }
-        }));
+        self.dispatch(PrepareProgramJob {
+            front,
+            id,
+            binding,
+            schedulers,
+            router,
+            pooled,
+            chat,
+            serving,
+            target,
+            handed,
+        });
     }
 
     /// An attach ended: the daemon at `address` is a further front, told what this engine is.
@@ -920,26 +857,20 @@ impl MainProcess {
         };
 
         // A change of the cache reports nothing beyond its success.
-        let job: Job = match change {
-            Ok(wire::CacheChange::Sleep) => Box::new(move || {
-                let slept = operations::sleep(&schedulers, &head, &binding);
-                Completed::Operated {
-                    front,
-                    id,
-                    result: Box::new(slept.map(|()| None)),
-                }
-            }),
-            Ok(wire::CacheChange::Wake) => Box::new(move || {
-                let woken = operations::wake(&schedulers, &head, &binding);
-                Completed::Operated {
-                    front,
-                    id,
-                    result: Box::new(woken.map(|_| None)),
-                }
-            }),
+        match change {
+            Ok(wire::CacheChange::Sleep) => {
+                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
+                    operations::sleep(&schedulers, &head, &binding).map(|()| None)
+                }));
+            }
+            Ok(wire::CacheChange::Wake) => {
+                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
+                    operations::wake(&schedulers, &head, &binding).map(|_| None)
+                }));
+            }
             Ok(wire::CacheChange::Grow) => {
                 let switch_host = Arc::clone(&self.switch_host);
-                Box::new(move || {
+                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
                     let grown = epoch::grow(&schedulers, &head, &binding);
                     if lock(&switch_host).ready_to_detach()
                         && let Err(error) = operations::reclaim::detach_switch_host(
@@ -951,15 +882,12 @@ impl MainProcess {
                     {
                         tracing::warn!(
                             error = %format!("{error:#}"),
-                            "detaching temporary switch host regions after CacheChange::Grow failed"
+                            "detaching temporary switch host regions after CacheChange::Grow \
+                             failed"
                         );
                     }
-                    Completed::Operated {
-                        front,
-                        id,
-                        result: Box::new(grown.map(|_| None)),
-                    }
-                })
+                    grown.map(|_| None)
+                }));
             }
             Ok(wire::CacheChange::Fraction) => {
                 let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {
@@ -967,29 +895,22 @@ impl MainProcess {
                     Err(error) => return self.operated(front, id, Err(error)),
                 };
                 let wait = self.launch.engine_config.sanitizer.timeout;
-                Box::new(move || {
-                    let lowered = operations::set_shares(
-                        &schedulers,
-                        &head,
-                        &binding,
-                        &fractions,
-                        true,
-                        wait,
-                    );
-                    Completed::FractionsLowered {
-                        front,
-                        id,
-                        config: Box::new(config),
-                        result: lowered,
-                    }
-                })
+                self.dispatch(LowerFractionsJob {
+                    front,
+                    id,
+                    schedulers,
+                    head,
+                    binding,
+                    config: Box::new(config),
+                    fractions,
+                    wait,
+                });
             }
             Ok(wire::CacheChange::Unspecified) | Err(_) => {
                 let error = anyhow::anyhow!("a cache change that states no change");
-                return self.operated(front, id, Err(error));
+                self.operated(front, id, Err(error));
             }
-        };
-        self.serial(job);
+        }
     }
 }
 
@@ -1135,38 +1056,237 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let router = Arc::clone(&self.router);
         let pooled = self.handlers.idle();
-        self.work(Box::new(move || {
-            let kept = (|| -> Result<ProgramReady> {
-                let builtins = crate::modules::module(&replaced.0)?;
-                let module = replaced
-                    .1
-                    .as_ref()
-                    .map(crate::modules::module)
-                    .transpose()?;
-                let built = (
-                    crate::modules::Built::of(&builtins),
-                    module.as_ref().map(crate::modules::Built::of),
-                );
-                let instances = Instances::prepare(
-                    (&schedulers, &router, pooled),
-                    (&replaced.0, replaced.1.as_ref()),
-                    (&builtins, module.as_ref()),
-                )?;
-                Ok(ProgramReady {
-                    target: replaced,
-                    schedule: (builtins, module),
-                    built,
-                    instances,
-                })
-            })();
-            match kept {
-                Ok(kept) => Completed::ProgramKept(changes, Some(Box::new(kept))),
-                Err(error) => {
-                    tracing::warn!("the replaced program is not kept for a swap back: {error:#}");
-                    Completed::ProgramKept(changes, None)
+        self.dispatch(KeepProgramJob {
+            changes,
+            replaced,
+            schedulers,
+            router,
+            pooled,
+        });
+    }
+}
+
+/// Lowers per-GPU quota shares on the serialized operations thread and updates the engine's
+/// stored launch config on success.
+struct LowerFractionsJob {
+    front: usize,
+    id: u64,
+    schedulers: Vec<Sender<Message>>,
+    head: Arc<Mutex<StorageClient>>,
+    binding: Arc<crate::process::binding::WeightBinding>,
+    config: Box<proto::config::EngineConfig>,
+    fractions: BTreeMap<u32, f64>,
+    wait: std::time::Duration,
+}
+
+impl Job for LowerFractionsJob {
+    type Output = (usize, u64, Box<proto::config::EngineConfig>, Result<()>);
+
+    fn lane(&self) -> Lane {
+        Lane::Serial
+    }
+
+    fn run(self) -> Self::Output {
+        let lowered = operations::set_shares(
+            &self.schedulers,
+            &self.head,
+            &self.binding,
+            &self.fractions,
+            true,
+            self.wait,
+        );
+        (self.front, self.id, self.config, lowered)
+    }
+
+    fn finish((front, id, config, result): Self::Output, proc: &mut MainProcess) {
+        // A relaunch of this process's ranks divides the shares it serves with.
+        if result.is_ok() {
+            proc.launch.engine_config = *config;
+        }
+        proc.operated(front, id, result.map(|()| None));
+    }
+}
+
+/// Builds, compares, and instantiates candidate host program modules beside serving for
+/// `ApplyProgram`.
+struct PrepareProgramJob {
+    front: usize,
+    id: u64,
+    binding: Arc<crate::process::binding::WeightBinding>,
+    schedulers: Vec<Sender<Message>>,
+    router: Arc<Mutex<super::router::Router>>,
+    pooled: usize,
+    chat: Arc<super::chat::ChatEngine>,
+    serving: (proto::config::Package, Option<proto::config::Package>),
+    target: (proto::config::Package, Option<proto::config::Package>),
+    handed: (Option<crate::modules::Built>, Option<crate::modules::Built>),
+}
+
+impl Job for PrepareProgramJob {
+    type Output = (usize, u64, Result<Program>);
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("work")
+    }
+
+    fn run(self) -> Self::Output {
+        let Self {
+            front,
+            id,
+            binding,
+            schedulers,
+            router,
+            pooled,
+            chat,
+            serving,
+            target,
+            handed,
+        } = self;
+        let prepared = (|| -> Result<Program> {
+            let installing = std::time::Instant::now();
+            let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
+            let module = target
+                .1
+                .as_ref()
+                .map(|package| crate::modules::installed(package, handed.1.as_ref()))
+                .transpose()?;
+            service::logging::phase("install", installing);
+            let alike = service::logging::timed("alike", || -> weights::Result<bool> {
+                if crate::probes::device(&serving.0, serving.1.as_ref())
+                    != crate::probes::device(&target.0, target.1.as_ref())
+                {
+                    return Ok(false);
                 }
+                crate::modules::computes_alike(
+                    (&serving.0, serving.1.as_ref()),
+                    (&target.0, target.1.as_ref()),
+                )
+            })?;
+            // Read the modules back after `computes_alike` so any on-demand slice digest is
+            // carried in `Built` when handing the compiled module to sibling processes.
+            let built = (
+                crate::modules::module(&target.0)
+                    .map(|cached| crate::modules::Built::of(&cached))
+                    .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
+                match (&target.1, &module) {
+                    (Some(package), Some(loaded)) => Some(
+                        crate::modules::module(package)
+                            .map(|cached| crate::modules::Built::of(&cached))
+                            .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
+                    ),
+                    _ => None,
+                },
+            );
+            if !alike {
+                return Ok(Program::Generation(built));
             }
-        }));
+
+            // The target's host programs are instantiated, and so validated, before any serving
+            // state changes: every scheduler's schedule, the router's registry and the handlers
+            // the next calls take.
+            let checking = std::time::Instant::now();
+            if schedulers.is_empty() {
+                crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
+                    .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
+            }
+            let instances = Instances::prepare(
+                (&schedulers, &router, pooled),
+                (&target.0, target.1.as_ref()),
+                (&builtins, module.as_ref()),
+            )?;
+            chat.check_processor(&builtins, module.as_ref())
+                .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
+            service::logging::phase("check", checking);
+            service::logging::timed("peers", || {
+                binding.on_peers(&RankOperation::ServeProbes {
+                    builtins: target.0.clone(),
+                    package: target.1.clone(),
+                    built: Box::new(built.clone()),
+                })
+            })?;
+            Ok(Program::Swap(Box::new(ProgramReady {
+                target: target.clone(),
+                schedule: (builtins, module),
+                built,
+                instances,
+            })))
+        })();
+        (front, id, prepared)
+    }
+
+    fn finish((front, id, prepared): Self::Output, proc: &mut MainProcess) {
+        match prepared {
+            Ok(Program::Swap(program)) => proc.install_program(front, id, program),
+            Ok(Program::Generation(built)) => {
+                proc.operated(front, id, Ok(Some(program_applied(false, built))));
+            }
+            Err(error) => proc.operated(front, id, Err(error)),
+        }
+    }
+}
+
+/// Re-instantiates a replaced program beside serving so an undo/restore can swap back at the next
+/// step if no newer change intervened.
+struct KeepProgramJob {
+    changes: u64,
+    replaced: (proto::config::Package, Option<proto::config::Package>),
+    schedulers: Vec<Sender<Message>>,
+    router: Arc<Mutex<super::router::Router>>,
+    pooled: usize,
+}
+
+impl Job for KeepProgramJob {
+    type Output = (u64, Option<Box<ProgramReady>>);
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("work")
+    }
+
+    fn run(self) -> Self::Output {
+        let Self {
+            changes,
+            replaced,
+            schedulers,
+            router,
+            pooled,
+        } = self;
+        let kept = (|| -> Result<ProgramReady> {
+            let builtins = crate::modules::module(&replaced.0)?;
+            let module = replaced
+                .1
+                .as_ref()
+                .map(crate::modules::module)
+                .transpose()?;
+            let built = (
+                crate::modules::Built::of(&builtins),
+                module.as_ref().map(crate::modules::Built::of),
+            );
+            let instances = Instances::prepare(
+                (&schedulers, &router, pooled),
+                (&replaced.0, replaced.1.as_ref()),
+                (&builtins, module.as_ref()),
+            )?;
+            Ok(ProgramReady {
+                target: replaced,
+                schedule: (builtins, module),
+                built,
+                instances,
+            })
+        })();
+        match kept {
+            Ok(kept) => (changes, Some(Box::new(kept))),
+            Err(error) => {
+                tracing::warn!("the replaced program is not kept for a swap back: {error:#}");
+                (changes, None)
+            }
+        }
+    }
+
+    fn finish((changes, program): Self::Output, proc: &mut MainProcess) {
+        // A program kept is the swapped one's alternative only while nothing changed since.
+        if changes == proc.changes {
+            proc.kept_program = program;
+        }
     }
 }
 

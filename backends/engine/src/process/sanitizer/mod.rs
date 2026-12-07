@@ -82,6 +82,39 @@ pub(crate) struct Pacing {
     pub(crate) inter_step_pause: Duration,
 }
 
+/// Backoff action produced by a [`RateLimiter`] when protecting live serving latency from
+/// background work (colocated sanitizer verification, aligned with the daemon's transfer
+/// `RateLimiter` / `Backoff`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backoff {
+    /// Narrow replay token budget and add an inter-step yield pause while live serving is slowed.
+    Yield,
+}
+
+/// Rate-limiting policy deciding when background work must back off for live serving based on
+/// observed step latency against a steady-state baseline.
+///
+/// Mirrors the daemon's `updates::interference::RateLimiter` contract (`evaluate`, `is_throttled`,
+/// `latest_ratio`, `tolerance`) so transfer throttling and colocated sanitizer pacing share one
+/// uniform latency-backoff interface.
+pub(crate) trait RateLimiter: Send {
+    type Source: ?Sized;
+    type Action;
+
+    /// Evaluates newly arrived observation `source`, returning a backoff transition when
+    /// background pacing must change.
+    fn evaluate(&mut self, source: &Self::Source) -> Option<Self::Action>;
+
+    /// Whether background work currently stands throttled / backed off.
+    fn is_throttled(&self) -> bool;
+
+    /// Step-to-baseline ratio from the latest evaluation that had a baseline.
+    fn latest_ratio(&self) -> Option<f64>;
+
+    /// Configured slowdown tolerance fraction above baseline (`1.0 + tolerance`).
+    fn tolerance(&self) -> f64;
+}
+
 /// Tracks steady-state live serving P99 step latency and narrows `replay_tokens` / adds an
 /// inter-step yield pause if colocated sanitizer activity sustains `> 2x live P99` for `> 3 s`.
 #[derive(Debug, Default)]
@@ -89,6 +122,7 @@ pub(crate) struct SanitizerPacer {
     baseline_samples: VecDeque<Duration>,
     spike_since: Option<Instant>,
     escalations: u32,
+    latest_ratio: Option<f64>,
 }
 
 impl SanitizerPacer {
@@ -112,26 +146,6 @@ impl SanitizerPacer {
         sorted.get(idx).copied()
     }
 
-    /// Observes a live serving step duration at `now` while a colocated sanitizer is active.
-    /// Returns `true` when `> 2x live P99` has been sustained for `> 3 s`.
-    pub(crate) fn observe_colocated_step(&mut self, step_duration: Duration, now: Instant) -> bool {
-        let Some(p99) = self.live_p99() else {
-            return false;
-        };
-        let threshold = Duration::from_secs_f64(p99.as_secs_f64() * JITTER_RATIO);
-        if step_duration > threshold {
-            let started = *self.spike_since.get_or_insert(now);
-            if now.saturating_duration_since(started) > JITTER_SUSTAINED {
-                self.escalations = self.escalations.saturating_add(1);
-                self.spike_since = Some(now);
-                return true;
-            }
-        } else {
-            self.spike_since = None;
-        }
-        false
-    }
-
     /// Current escalation count triggered by sustained colocated jitter.
     pub(crate) fn escalations(&self) -> u32 {
         self.escalations
@@ -139,7 +153,7 @@ impl SanitizerPacer {
 
     /// Resolves the [`Pacing`] to apply for the next sanitizer run given `configured_tokens`.
     pub(crate) fn pacing(&self, configured_tokens: usize) -> Pacing {
-        if self.escalations == 0 {
+        if !self.is_throttled() {
             return Pacing {
                 replay_tokens: configured_tokens,
                 inter_step_pause: Duration::ZERO,
@@ -153,6 +167,52 @@ impl SanitizerPacer {
             replay_tokens,
             inter_step_pause: BASE_INTER_STEP_PAUSE.saturating_mul(shift),
         }
+    }
+}
+
+impl RateLimiter for SanitizerPacer {
+    type Source = (Duration, Instant);
+    type Action = (Backoff, f64);
+
+    /// Evaluates a live serving step duration at `now` while a colocated sanitizer is active,
+    /// returning `Some((Backoff::Yield, ratio))` when `> 2x live P99` has been sustained for
+    /// `> 3 s`.
+    fn evaluate(&mut self, &(step_duration, now): &Self::Source) -> Option<Self::Action> {
+        let p99 = self.live_p99()?;
+        let p99_secs = p99.as_secs_f64();
+        let ratio = if p99_secs > 0.0 {
+            step_duration.as_secs_f64() / p99_secs
+        } else if step_duration.is_zero() {
+            1.0
+        } else {
+            f64::INFINITY
+        };
+        self.latest_ratio = Some(ratio);
+
+        let threshold = Duration::from_secs_f64(p99_secs * JITTER_RATIO);
+        if step_duration > threshold {
+            let started = *self.spike_since.get_or_insert(now);
+            if now.saturating_duration_since(started) > JITTER_SUSTAINED {
+                self.escalations = self.escalations.saturating_add(1);
+                self.spike_since = Some(now);
+                return Some((Backoff::Yield, ratio));
+            }
+        } else {
+            self.spike_since = None;
+        }
+        None
+    }
+
+    fn is_throttled(&self) -> bool {
+        self.escalations > 0
+    }
+
+    fn latest_ratio(&self) -> Option<f64> {
+        self.latest_ratio
+    }
+
+    fn tolerance(&self) -> f64 {
+        JITTER_RATIO - 1.0
     }
 }
 
@@ -671,12 +731,14 @@ impl Sanitizer {
         let active = service::lock(&self.core).machine.child_live();
         let mut pacer = service::lock(&self.pacer);
         if active {
-            if pacer.observe_colocated_step(duration, Instant::now()) {
+            if let Some((Backoff::Yield, ratio)) = pacer.evaluate(&(duration, Instant::now())) {
                 let settings = self.settings();
                 let pacing = pacer.pacing(settings.replay_tokens);
                 tracing::warn!(
                     step_ms = duration.as_millis() as u64,
                     live_p99_ms = pacer.live_p99().map(|d| d.as_millis() as u64),
+                    ratio = pacer.latest_ratio().unwrap_or(ratio),
+                    tolerance = pacer.tolerance(),
                     escalations = pacer.escalations(),
                     replay_tokens = pacing.replay_tokens,
                     inter_step_pause_ms = pacing.inter_step_pause.as_millis() as u64,
