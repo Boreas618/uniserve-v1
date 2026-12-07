@@ -1712,3 +1712,98 @@ async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_res
         .expect("leader shutdown")
         .unwrap();
 }
+
+/// When a deployment omits `max_model_len` (`engine.model.max_model_len == 0`, checkpoint default),
+/// `Leader::snapshot_replay_batches` must not set `max_row_tokens = Some(4)` and drop real traffic;
+/// when `max_model_len > 0` is explicit, it enforces `max_model_len + MAX_FOLLOWUP_TOKENS`.
+#[tokio::test]
+async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unset() {
+    use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
+
+    let options = Config {
+        served_model_name: Some(crate::test_support::SERVED_MODEL.to_owned()),
+        ..Config::default()
+    };
+    let epochs = Arc::new(crate::epoch::Epochs::default());
+    let (_engines, link) =
+        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    let processes = crate::supervision::processes::Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        crate::test_support::recorder(),
+    );
+    let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+    let serving = Epoch::of(options.clone()).expect("the configuration resolves");
+    let leader = Leader::new_optional(
+        vec![None],
+        &options,
+        crate::config::ModelKind::Chat,
+        Arc::new(Observer::new(observe_span(&options.update_config))),
+        crate::test_support::recorder(),
+        updater,
+        epochs,
+    )
+    .expect("leader");
+
+    // Record real multi-row traffic (20-token prompts > 4) into the leader's ReplayBuffer.
+    for req_id in 1..=4_u64 {
+        leader.replay_buffer().record_request_step(ReplayRow {
+            request_id: req_id,
+            prefix_tokens: Vec::new(),
+            step_tokens: (0..20).map(|t| 100 + t + req_id as u32).collect(),
+            followup_tokens: Vec::new(),
+            seed: Some(req_id),
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        });
+    }
+    leader.replay_buffer().flush();
+
+    // 1. Unset `max_model_len == 0` (checkpoint default) must return the 4 real 20-token rows
+    //    immediately rather than filtering them out and timing out.
+    let mut unset = serving.engine.clone();
+    unset.model.max_model_len = 0;
+    unset.sanitizer.timeout = Duration::from_millis(50);
+    let encoded = leader
+        .snapshot_replay_batches(&unset, true)
+        .await
+        .expect("unset max_model_len must not filter out real >4-token requests");
+    let batches: Vec<ReplayBatch> = service::msgpack::decode(&encoded).expect("decode batches");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].rows.len(), 4);
+    assert_eq!(batches[0].rows[0].step_tokens.len(), 20);
+
+    // 2. Explicit `max_model_len = 12` (`max_row_tokens = 12 + 4 = 16`) excludes the 20-token
+    //    rows and accepts a 16-token row.
+    let mut bounded = serving.engine.clone();
+    bounded.model.max_model_len = 12;
+    bounded.sanitizer.timeout = Duration::from_millis(30);
+    assert!(
+        leader
+            .snapshot_replay_batches(&bounded, false)
+            .await
+            .expect("non-waiting empty snapshot")
+            .is_empty(),
+        "20-token rows exceed explicit max_model_len (12) + 4 = 16"
+    );
+    leader.replay_buffer().record_request_step(ReplayRow {
+        request_id: 99,
+        prefix_tokens: Vec::new(),
+        step_tokens: (0..16).map(|t| 200 + t).collect(),
+        followup_tokens: Vec::new(),
+        seed: Some(99),
+        kind: ReplayKind::Prefill,
+        has_multimodal: false,
+    });
+    leader.replay_buffer().flush();
+    let encoded_bounded = leader
+        .snapshot_replay_batches(&bounded, true)
+        .await
+        .expect("16-token row fits max_model_len (12) + 4");
+    let bounded_batches: Vec<ReplayBatch> =
+        service::msgpack::decode(&encoded_bounded).expect("decode bounded batches");
+    assert_eq!(bounded_batches.len(), 1);
+    assert_eq!(bounded_batches[0].rows.len(), 1);
+    assert_eq!(bounded_batches[0].rows[0].request_id, 99);
+}

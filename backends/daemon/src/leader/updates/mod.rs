@@ -1413,12 +1413,18 @@ impl Leader {
         engine: &EngineConfig,
         wait_if_empty: bool,
     ) -> Result<Vec<u8>, UpdateError> {
+        // `engine.model.max_model_len == 0` means the deployment omitted `max_model_len` in favor
+        // of the checkpoint default (`proto::config::ModelConfig::max_model_len`). Do not turn `0`
+        // into `Some(MAX_FOLLOWUP_TOKENS)` (4 tokens), which would filter out every real request;
+        // `ReplayBuffer` still windows rows to `max_total_tokens` and the engine-side `Sanitizer`
+        // enforces the checkpoint's resolved `max_captured_row_len()`.
+        let max_row_tokens = (engine.model.max_model_len > 0).then(|| {
+            (engine.model.max_model_len as usize)
+                .saturating_add(crate::leader::replay_buffer::MAX_FOLLOWUP_TOKENS)
+        });
         let filter = proto::replay::ReplayFilter {
             max_total_tokens: engine.sanitizer.replay_tokens.get(),
-            max_row_tokens: Some(
-                (engine.model.max_model_len as usize)
-                    .saturating_add(crate::leader::replay_buffer::MAX_FOLLOWUP_TOKENS),
-            ),
+            max_row_tokens,
             max_batches: 4,
             exclude_multimodal: true,
         };
