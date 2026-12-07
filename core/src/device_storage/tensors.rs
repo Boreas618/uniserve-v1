@@ -1532,6 +1532,235 @@ proof fn lemma_do_allocated_grant(
         }
     }
 
+    /// The copies of `keys` at `at` (every location when empty) currently retained by `ret`,
+    /// each once (`O(|keys| * |locs|)`).
+    pub(crate) fn retained_named(
+        &self,
+        ret: Retainer,
+        keys: &Vec<TensorKey>,
+        at: &Vec<LocationId>,
+    ) -> (res: Vec<TensorId>)
+        requires
+            self.wf_struct(),
+        ensures
+            seq_unique(res@),
+            forall|x: TensorId| #[trigger] res@.contains(x) <==> (
+                named_ids(self.spec_view(), keys@, at@).contains(x)
+                && self.spec_view().tensors[x].retainers.contains(ret)),
+    {
+        let ghost s = self.spec_view();
+        let locs = if at.len() == 0 { clone_vec_u32(&self.locations) } else { unique_u32(at) };
+        proof {
+            assert forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
+                implies locs@.contains(x.1) by {
+                if at@.len() == 0 {
+                    assert(self.locations@.contains(x.1));
+                } else {
+                    assert(at@.to_set().contains(x.1));
+                    assert(locs@.to_set().contains(x.1));
+                }
+            };
+            assert(seq_unique(locs@)) by {
+                if at.len() == 0 {
+                    assert(locs@ =~= self.locations@);
+                }
+            };
+            assert forall|l: LocationId| #[trigger] locs@.contains(l) implies (at@.len() == 0 || at@.contains(l)) by {
+                if at@.len() > 0 {
+                    assert(locs@.to_set().contains(l));
+                }
+            };
+        }
+        let mut seen: DenseMap<TensorKey, ()> = DenseMap::new();
+        let mut found: Vec<TensorId> = Vec::new();
+        let mut i: usize = 0;
+        while i < keys.len()
+            invariant
+                self.wf_struct(),
+                s == self.spec_view(),
+                0 <= i <= keys@.len(),
+                seen.wf(),
+                seen.dom_spec() =~= keys@.subrange(0, i as int).to_set(),
+                seq_unique(locs@),
+                forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
+                    ==> locs@.contains(x.1),
+                forall|l: LocationId| #[trigger] locs@.contains(l) ==> (at@.len() == 0 || at@.contains(l)),
+                seq_unique(found@),
+                forall|x: TensorId| #[trigger] found@.contains(x) <==> (
+                    keys@.subrange(0, i as int).contains(x.0)
+                    && named_ids(s, keys@, at@).contains(x)
+                    && s.tensors[x].retainers.contains(ret)),
+            decreases keys@.len() - i,
+        {
+            let k = keys[i];
+            if !seen.contains_key(&k) {
+                seen.insert(k, ());
+                let mut j: usize = 0;
+                while j < locs.len()
+                    invariant
+                        self.wf_struct(),
+                        s == self.spec_view(),
+                        0 <= i < keys@.len(),
+                        k == keys@[i as int],
+                        !keys@.subrange(0, i as int).contains(k),
+                        0 <= j <= locs@.len(),
+                        seq_unique(locs@),
+                        forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
+                            ==> locs@.contains(x.1),
+                        forall|l: LocationId| #[trigger] locs@.contains(l) ==> (at@.len() == 0 || at@.contains(l)),
+                        seq_unique(found@),
+                        forall|x: TensorId| #[trigger] found@.contains(x) <==> (
+                            (keys@.subrange(0, i as int).contains(x.0)
+                                || (x.0 == k && exists|m: int| 0 <= m < j && locs@[m] == x.1))
+                            && named_ids(s, keys@, at@).contains(x)
+                            && s.tensors[x].retainers.contains(ret)),
+                    decreases locs@.len() - j,
+                {
+                    let x = (k, locs[j]);
+                    proof {
+                        assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
+                    }
+                    match self.tensors.get(&x) {
+                        Some(t) => {
+                            proof {
+                                assert(self.tensors.map_view()[x].wf());
+                            }
+                            if set_ret_contains(&t.retainers, ret) {
+                                proof {
+                                    assert(keys@.contains(k)) by { assert(keys@[i as int] == k); };
+                                    assert(locs@.contains(x.1)) by { assert(locs@[j as int] == x.1); };
+                                    assert(named_ids(s, keys@, at@).contains(x));
+                                    assert(!found@.contains(x)) by {
+                                        if found@.contains(x) {
+                                            if exists|m: int| 0 <= m < j && locs@[m] == x.1 {
+                                                let m = choose|m: int| 0 <= m < j && locs@[m] == x.1;
+                                                assert(locs@[m] == locs@[j as int]);
+                                            }
+                                        }
+                                    };
+                                }
+                                found.push(x);
+                            }
+                        }
+                        None => {}
+                    }
+                    proof {
+                        assert forall|y: TensorId| #[trigger] found@.contains(y) <==> (
+                            (keys@.subrange(0, i as int).contains(y.0)
+                                || (y.0 == k && exists|m: int| 0 <= m < j + 1 && locs@[m] == y.1))
+                            && named_ids(s, keys@, at@).contains(y)
+                            && s.tensors[y].retainers.contains(ret)) by {
+                            if y.0 == k && y.1 == locs@[j as int] && named_ids(s, keys@, at@).contains(y)
+                                && s.tensors[y].retainers.contains(ret)
+                            {
+                                assert(y == x);
+                            }
+                        };
+                    }
+                    j += 1;
+                }
+                proof {
+                    assert(keys@.subrange(0, i + 1) =~= keys@.subrange(0, i as int).push(k));
+                    assert(seen.dom_spec() =~= keys@.subrange(0, i + 1).to_set());
+                    assert forall|y: TensorId| #[trigger] found@.contains(y) <==> (
+                        keys@.subrange(0, i + 1).contains(y.0)
+                        && named_ids(s, keys@, at@).contains(y)
+                        && s.tensors[y].retainers.contains(ret)) by {
+                        if y.0 == k && named_ids(s, keys@, at@).contains(y) && s.tensors[y].retainers.contains(ret) {
+                            assert(locs@.contains(y.1));
+                            let m = choose|m: int| 0 <= m < locs@.len() && locs@[m] == y.1;
+                            assert(0 <= m < j && locs@[m] == y.1);
+                        }
+                    };
+                }
+            } else {
+                proof {
+                    assert(keys@.subrange(0, i as int).contains(k)) by {
+                        assert(keys@.subrange(0, i as int).to_set().contains(k));
+                    };
+                    assert(keys@.subrange(0, i + 1) =~= keys@.subrange(0, i as int).push(k));
+                    assert(seen.dom_spec() =~= keys@.subrange(0, i + 1).to_set());
+                }
+            }
+            i += 1;
+        }
+        proof {
+            assert(keys@.subrange(0, keys@.len() as int) =~= keys@);
+        }
+        found
+    }
+
+    pub(crate) fn do_unretain(&mut self, proc_id: ProcId, keys: &Vec<TensorKey>, at: &Vec<LocationId>)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::Unretain { proc_id, keys: *keys, at: *at }),
+    {
+        if !self.is_connected(proc_id) {
+            self.refuse(Refusal::UnknownProcess);
+            return;
+        }
+        if !self.is_held(proc_id) {
+            self.refuse(Refusal::UnheldEpoch);
+            return;
+        }
+        let ghost pre = old(self).spec_view();
+        let ghost named = named_ids(pre, keys@, at@);
+        let p_idx = match self.find_proc(proc_id) {
+            Some(i) => i,
+            None => {
+                self.refuse(Refusal::UnknownProcess);
+                return;
+            }
+        };
+        let st = &self.procs[p_idx].1;
+        let ret: Retainer = (st.identity.deployment, st.identity.scope, st.epoch);
+        proof {
+            assert(pre.retainer_of(proc_id) == ret);
+        }
+        let targets = self.retained_named(ret, keys, at);
+        let mut released: Vec<StorageId> = Vec::new();
+        proof {
+            assert(released_ok(pre, pre, released@, 0));
+        }
+        let count = self.drop_pairs(ret, &targets, &mut released);
+        let ghost rel = released@;
+        self.answer(Output::Done(Done::Retained { released: count }), released);
+        proof {
+            let post = self.spec_view();
+            assert(spec_dropped(pre.tensors, post.tensors, gone_unretain(ret, named))) by {
+                let p_sub = gone_unretain(ret, targets@.to_set());
+                let p_full = gone_unretain(ret, named);
+                assert forall|id: TensorId, r: Retainer|
+                    pre.tensors.contains_key(id) && pre.tensors[id].retainers.contains(r)
+                implies p_sub(id, pre.tensors[id], r) == p_full(id, pre.tensors[id], r) by {
+                    if r == ret {
+                        assert(targets@.contains(id) <==> (named.contains(id) && pre.tensors[id].retainers.contains(ret)));
+                        assert(targets@.to_set().contains(id) <==> targets@.contains(id));
+                    }
+                };
+                assert forall|id: TensorId| #[trigger] post.tensors.contains_key(id) implies {
+                    &&& pre.tensors.contains_key(id)
+                    &&& post.tensors[id] == SpecTensor { retainers: post.tensors[id].retainers, ..pre.tensors[id] }
+                    &&& post.tensors[id].retainers =~= pre.tensors[id].retainers.filter(|r: Retainer| !p_full(id, pre.tensors[id], r))
+                } by {
+                    assert(post.tensors[id].retainers =~= pre.tensors[id].retainers.filter(|r: Retainer| !p_sub(id, pre.tensors[id], r)));
+                };
+                assert forall|id: TensorId| #[trigger] pre.tensors.contains_key(id) implies {
+                    post.tensors.contains_key(id) <==>
+                        !pre.tensors[id].retainers.filter(|r: Retainer| !p_full(id, pre.tensors[id], r)).is_empty()
+                } by {
+                    assert(pre.tensors[id].retainers.filter(|r: Retainer| !p_sub(id, pre.tensors[id], r))
+                        =~= pre.tensors[id].retainers.filter(|r: Retainer| !p_full(id, pre.tensors[id], r)));
+                };
+            };
+            assert(spec_unretain(pre, post, proc_id, named));
+            lemma_step_unretain_preserves(pre, post, proc_id, named);
+            lemma_effects_released(pre, post, pre, rel, appended(old(self).queued(), self.queued()));
+        }
+    }
+
     pub(crate) fn do_promote(&mut self, proc_id: ProcId, keys: &Vec<TensorKey>)
         requires
             old(self).wf_struct(),

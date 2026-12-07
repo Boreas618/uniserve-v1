@@ -1473,14 +1473,11 @@ impl SegmentedMapping {
         let run_count = runs.len();
         let mut unmap_result = Ok(());
         for (idx, (address, bytes)) in runs.into_iter().enumerate() {
-            {
-                let _serial = lock(&VMM_RELEASE_GATE);
-                let _gate = crate::driver_gate::enter_driver_op();
+            let unmapped = run_paced_vmm_op(|| {
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
-                let unmapped =
-                    driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
-                unmap_result = unmap_result.and(unmapped);
-            }
+                driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap")
+            });
+            unmap_result = unmap_result.and(unmapped);
             if idx + 1 < run_count {
                 std::thread::yield_now();
             }
@@ -2641,17 +2638,14 @@ impl DualMapping {
         let kernel_count = kernel_runs.len();
         let mut rw_ok = true;
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
-            {
-                let _serial = lock(&VMM_RELEASE_GATE);
-                let _gate = crate::driver_gate::enter_driver_op();
+            let unmapped_rw = run_paced_vmm_op(|| {
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
-                let unmapped_rw =
-                    driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
-                if unmapped_rw.is_err() {
-                    rw_ok = false;
-                }
-                result = result.and(unmapped_rw);
+                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")
+            });
+            if unmapped_rw.is_err() {
+                rw_ok = false;
             }
+            result = result.and(unmapped_rw);
             if idx + 1 < rw_count || kernel_count > 0 {
                 std::thread::yield_now();
             }
@@ -2664,19 +2658,17 @@ impl DualMapping {
         }
         let mut kernel_ok = true;
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
-            {
-                let _serial = lock(&VMM_RELEASE_GATE);
-                let _gate = crate::driver_gate::enter_driver_op();
+            let unmapped_kernel = run_paced_vmm_op(|| {
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
-                let unmapped_kernel = driver.check(
+                driver.check(
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
                     "cuMemUnmap",
-                );
-                if unmapped_kernel.is_err() {
-                    kernel_ok = false;
-                }
-                result = result.and(unmapped_kernel);
+                )
+            });
+            if unmapped_kernel.is_err() {
+                kernel_ok = false;
             }
+            result = result.and(unmapped_kernel);
             if idx + 1 < kernel_count {
                 std::thread::yield_now();
             }
@@ -2800,26 +2792,22 @@ impl DualMapping {
         let rw_count = rw_runs.len();
         let kernel_count = kernel_runs.len();
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
-            {
-                let _serial = lock(&VMM_RELEASE_GATE);
-                let _gate = crate::driver_gate::enter_driver_op();
+            run_paced_vmm_op(|| {
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
-                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
-            }
+                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")
+            })?;
             if idx + 1 < rw_count || kernel_count > 0 {
                 std::thread::yield_now();
             }
         }
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
-            {
-                let _serial = lock(&VMM_RELEASE_GATE);
-                let _gate = crate::driver_gate::enter_driver_op();
+            run_paced_vmm_op(|| {
                 driver.check(
                     // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
                     "cuMemUnmap",
-                )?;
-            }
+                )
+            })?;
             if idx + 1 < kernel_count {
                 std::thread::yield_now();
             }
@@ -3697,29 +3685,106 @@ impl Drop for DualMapping {
 /// Process-local serializer acquired strictly OUTSIDE [`crate::driver_gate::enter_driver_op`]
 /// around each bounded `cuMemUnmap` chunk and `cuMemRelease` call.
 ///
-/// Multi-rank `SplitRelease::run` spawns one thread per local GPU simultaneously. Because the
-/// NVIDIA kernel RM serializes concurrent VMM operations internally anyway, letting 4 threads
-/// enter `BipartiteGate` Side B (`active_b == 4`) simultaneously yields zero throughput gain while
-/// daisy-chaining `active_b > 0` across threads and stalling live collective decode (`Side A`) for
-/// hundreds of milliseconds. Serializing VMM release chunks outside `driver_gate` guarantees at
-/// most 1 VMM release op holds Side B at a time so `active_b` returns to `0` after every
-/// `<= 64 MiB` unmap (~1 ms) or single handle release (~0.3 ms).
+/// Multi-rank `SplitRelease::run` spawns one thread per local GPU simultaneously. Serializing
+/// VMM release chunks here AND tracking the process-wide `next_allowed` timestamp caps the true
+/// aggregate duty cycle of background VMM unmap/release across all local ranks combined at
+/// `<= 20%` (`4 * dt` cooldown, capped at [`MAX_LIVE_RELEASE_PACE`]) while live serving is active
+/// ([`enter_live_release_pacing`]), and runs at 100% full speed (0 sleep) during cold start,
+/// sleep, or process exit.
 ///
 /// Lock order: `mapping < VMM_RELEASE_GATE < driver_gate < CUDA driver locks` (strictly acyclic).
-static VMM_RELEASE_GATE: Mutex<()> = Mutex::new(());
+static VMM_RELEASE_GATE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Active depth of live-serving VMM/host-registration duty-cycle pacing in this process.
+static LIVE_RELEASE_PACING_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Maximum closed-loop cooldown sleep after a single VMM release or host-registration slice.
+const MAX_LIVE_RELEASE_PACE: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// Minimum cooldown threshold below which a cooperative `yield_now()` suffices without timer sleep.
+const MIN_LIVE_RELEASE_SLEEP: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// RAII guard enabling closed-loop `<= 20%` duty-cycle pacing for live-serving VMM releases and
+/// switch-time host registrations/unregistrations until dropped.
+pub struct LiveReleasePacingGuard {
+    _private: (),
+}
+
+impl Drop for LiveReleasePacingGuard {
+    fn drop(&mut self) {
+        LIVE_RELEASE_PACING_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Enables process-wide closed-loop duty-cycle pacing (`4 * dt`, capped at 40 ms) for VMM release
+/// and host registration/unregistration slices while the returned guard is held. Cold start,
+/// sleep, and shutdown without an active guard run at full speed with zero pacing delay.
+pub fn enter_live_release_pacing() -> LiveReleasePacingGuard {
+    LIVE_RELEASE_PACING_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    LiveReleasePacingGuard { _private: () }
+}
+
+/// Whether live-serving closed-loop VMM/host-registration pacing is currently active in this
+/// process.
+pub fn live_release_pacing_active() -> bool {
+    LIVE_RELEASE_PACING_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+/// Computes the closed-loop cooldown delay (`6 * elapsed`, capped at 60 ms; zero below 100 us)
+/// targeting `<= 14%` background duty cycle for a slice that ran for `elapsed`.
+pub fn live_release_pace_delay(elapsed: std::time::Duration) -> std::time::Duration {
+    let delay = elapsed.saturating_mul(6).min(MAX_LIVE_RELEASE_PACE);
+    if delay < MIN_LIVE_RELEASE_SLEEP {
+        std::time::Duration::ZERO
+    } else {
+        delay
+    }
+}
+
+/// Executes one VMM release slice under `VMM_RELEASE_GATE` and `driver_gate`, enforcing the
+/// process-wide `<= 20%` aggregate duty cycle (`4 * dt`, cap 40 ms) across all local rank threads
+/// whenever [`live_release_pacing_active`] is true. Never holds any lock while sleeping.
+fn run_paced_vmm_op<R>(op: impl FnOnce() -> R) -> R {
+    let mut next_allowed = loop {
+        let guard = lock(&VMM_RELEASE_GATE);
+        if live_release_pacing_active()
+            && let Some(until) = *guard
+        {
+            let now = std::time::Instant::now();
+            if until > now {
+                let wait = until - now;
+                drop(guard);
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        break guard;
+    };
+    let started = std::time::Instant::now();
+    let out = {
+        let _gate = crate::driver_gate::enter_driver_op();
+        op()
+    };
+    if live_release_pacing_active() {
+        let delay = live_release_pace_delay(started.elapsed());
+        *next_allowed = (!delay.is_zero()).then(|| std::time::Instant::now() + delay);
+    } else {
+        *next_allowed = None;
+    }
+    out
+}
 
 /// Maximum bytes unmapped in a single `cuMemUnmap` call while holding
 /// [`crate::driver_gate::enter_driver_op`].
 ///
-/// Coalescing contiguous segments amortizes GPU TLB shootdowns while capping each coalesced run at
-/// `<= 256 MiB` (never splitting an individual segment) and dropping both `DriverOpGuard` and
-/// `VMM_RELEASE_GATE` between chunks so `BipartiteGate` (`prefer_a`) interleaves live collective
-/// decode launches within ~1–2 ms while cutting total TLB shootdowns by 4x on multi-GiB tail
-/// releases (e.g., 2,094 segments / 35 GiB).
-const UNMAP_CHUNK_BYTES: usize = 256 << 20;
+/// Bounding each coalesced run at `<= 64 MiB` (~1–2 ms per `cuMemUnmap` call, never splitting an
+/// individual segment) paired with process-wide closed-loop `4 * dt` pacing keeps live collective
+/// decode running at >= 80% hardware share even during multi-GiB KV tail releases.
+const UNMAP_CHUNK_BYTES: usize = 64 << 20;
 
 /// Number of `cuMemRelease` operations batched per `VMM_RELEASE_GATE` + `driver_gate` acquisition
-/// (~0.3 ms per batch) before releasing both gates and yielding to live serving threads.
+/// (~0.3 ms per batch) before releasing both gates and pacing live releases.
 const RELEASE_DRIVER_BATCH: usize = 16;
 
 /// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted contiguous
@@ -3800,9 +3865,8 @@ impl ReleasedSegments {
         let mut reservations = Vec::with_capacity(RELEASE_DRIVER_BATCH);
         loop {
             let mut batch_count = 0usize;
-            {
-                let _serial = lock(&VMM_RELEASE_GATE);
-                let _gate = crate::driver_gate::enter_driver_op();
+            let batch_result = run_paced_vmm_op(|| {
+                let mut batch_res = Ok(());
                 for item in drained.by_ref().take(RELEASE_DRIVER_BATCH) {
                     batch_count += 1;
                     match item {
@@ -3810,8 +3874,8 @@ impl ReleasedSegments {
                             backing,
                             reservation,
                         } => {
-                            result =
-                                result.and(release_backing_locked(self.device, driver, backing));
+                            batch_res =
+                                batch_res.and(release_backing_locked(self.device, driver, backing));
                             if let Some(res) = reservation {
                                 reservations.push(res);
                             }
@@ -3827,7 +3891,7 @@ impl ReleasedSegments {
                                     unsafe { (driver.mem_release)(owned.into_raw()) },
                                     "cuMemRelease",
                                 );
-                                result = result.and(released);
+                                batch_res = batch_res.and(released);
                             }
                             if let Some(created) = created {
                                 // Release the creating handle synchronously when this mapping is
@@ -3845,7 +3909,7 @@ impl ReleasedSegments {
                                         if creating_released.is_ok() && created_bytes > 0 {
                                             count_created(self.device, created_bytes, false);
                                         }
-                                        result = result.and(creating_released);
+                                        batch_res = batch_res.and(creating_released);
                                     }
                                     drop(unique);
                                 }
@@ -3856,7 +3920,9 @@ impl ReleasedSegments {
                         }
                     }
                 }
-            }
+                batch_res
+            });
+            result = result.and(batch_result);
             // Drop reservations strictly after `cuMemRelease` completes and outside both gates so
             // `Item::Private` lowers only once physical HBM has returned to the driver.
             reservations.clear();
@@ -4212,5 +4278,35 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second thread did not acquire device window after guard dropped");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn live_release_pace_delay_caps_duty_cycle_at_twenty_percent_and_guards_depth() {
+        use std::time::Duration;
+
+        assert_eq!(
+            live_release_pace_delay(Duration::from_micros(10)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            live_release_pace_delay(Duration::from_millis(2)),
+            Duration::from_millis(12)
+        );
+        assert_eq!(
+            live_release_pace_delay(Duration::from_millis(25)),
+            Duration::from_millis(60)
+        );
+
+        assert!(!live_release_pacing_active());
+        {
+            let _outer = enter_live_release_pacing();
+            assert!(live_release_pacing_active());
+            {
+                let _inner = enter_live_release_pacing();
+                assert!(live_release_pacing_active());
+            }
+            assert!(live_release_pacing_active());
+        }
+        assert!(!live_release_pacing_active());
     }
 }

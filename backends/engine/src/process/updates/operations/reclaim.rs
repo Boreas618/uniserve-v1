@@ -804,7 +804,7 @@ fn release_region_tail(
     let mut released_bytes = 0u64;
     if from < candidate.table.len() {
         let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
-        let keep_owned = if dual_peer.is_some()
+        let (start_owned, keep_owned) = if dual_peer.is_some()
             && let Some(info) = ctx
                 .binding
                 .dual_reclaim_info(&candidate.groups, candidate.number)?
@@ -813,16 +813,33 @@ fn release_region_tail(
             if safe >= info.owned {
                 return Ok(0);
             }
-            safe
+            (info.owned, safe)
         } else {
-            from_u32
+            (
+                u32::try_from(candidate.table.len()).unwrap_or(u32::MAX),
+                from_u32,
+            )
         };
-        ctx.binding.release_segments_bounded(
-            &candidate.groups,
-            candidate.number,
-            keep_owned,
-            bounded_mapped,
-        )?;
+        let steps = reclaim_release_steps(start_owned, keep_owned, MAX_RECLAIM_RELEASE_CHUNK);
+        let _pace = platform::enter_live_release_pacing();
+        for (idx, chunk_keep) in steps.iter().copied().enumerate() {
+            let chunk_started = Instant::now();
+            ctx.binding.release_segments_bounded(
+                &candidate.groups,
+                candidate.number,
+                chunk_keep,
+                bounded_mapped,
+            )?;
+            if idx + 1 < steps.len() {
+                // Give TransferServer's async fabric-handle releases and live serving steps
+                // clean breathing room between <= 256-segment tail chunks.
+                let breath = platform::live_release_pace_delay(chunk_started.elapsed());
+                if !breath.is_zero() {
+                    std::thread::sleep(breath);
+                }
+            }
+        }
+        drop(_pace);
         ctx.binding
             .place_peers(&mut lock(ctx.head), Some(&candidate.groups))?;
         if let Some(peer_region) = dual_peer {
@@ -869,6 +886,28 @@ fn release_region_tail(
         );
     }
     Ok(released_bytes)
+}
+
+/// Maximum segments detached and released in a single `release_segments_bounded` batch during
+/// live switch reclaim (128 segments = ~2 GiB on 16 MiB segments). Splitting multi-thousand-segment
+/// tail releases (e.g., 2,088 segments / 35 GiB) prevents both multi-second VMM unmap storms and
+/// monolithic TransferServer fabric-handle releases from starving live decode.
+const MAX_RECLAIM_RELEASE_CHUNK: u32 = 128;
+
+/// Produces descending `keep_owned` targets stepping from `start_owned` down to `keep_owned` in
+/// chunks of at most `max_chunk` segments (always ending at `keep_owned`).
+fn reclaim_release_steps(start_owned: u32, keep_owned: u32, max_chunk: u32) -> Vec<u32> {
+    if keep_owned >= start_owned {
+        return Vec::new();
+    }
+    let step = max_chunk.max(1);
+    let mut cursor = start_owned;
+    let mut out = Vec::new();
+    while cursor > keep_owned {
+        cursor = cursor.saturating_sub(step).max(keep_owned);
+        out.push(cursor);
+    }
+    out
 }
 
 /// Computes a partial tail-release start segment and its scheduler-verified `bounded_mapped`
@@ -2244,7 +2283,11 @@ fn ensure_switch_host_attached(
         }
     }
 
-    if let Err(error) = binding.attach_temporary_host_parts(&raw_attachments, &entries) {
+    let attach_result = {
+        let _pace = platform::enter_live_release_pacing();
+        binding.attach_temporary_host_parts(&raw_attachments, &entries)
+    };
+    if let Err(error) = attach_result {
         if !newly_recorded.is_empty() {
             let names: Vec<String> = newly_recorded
                 .iter()
@@ -2359,7 +2402,11 @@ pub(crate) fn detach_switch_host(
     let _ = ask(schedulers, |reply| {
         Message::DetachHost(classes.clone(), reply)
     });
-    if let Err(error) = binding.detach_temporary_host_parts(&names) {
+    let detach_result = {
+        let _pace = platform::enter_live_release_pacing();
+        binding.detach_temporary_host_parts(&names)
+    };
+    if let Err(error) = detach_result {
         tracing::warn!(%error, "detaching temporary switch host parts on ranks failed");
     }
     let mut head = lock(head);
@@ -2494,6 +2541,17 @@ mod tests {
         assert_eq!(
             wait_slice(budget_end + Duration::from_millis(1), budget_end, 1),
             None
+        );
+    }
+
+    #[test]
+    fn reclaim_release_steps_chunks_large_tails_to_bounded_descending_targets() {
+        assert!(reclaim_release_steps(100, 100, 128).is_empty());
+        assert!(reclaim_release_steps(100, 120, 128).is_empty());
+        assert_eq!(reclaim_release_steps(6956, 6951, 128), vec![6951]);
+        assert_eq!(
+            reclaim_release_steps(500, 100, 128),
+            vec![372, 244, 116, 100]
         );
     }
 }

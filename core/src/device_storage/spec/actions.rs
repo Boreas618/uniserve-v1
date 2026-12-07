@@ -1496,6 +1496,43 @@ pub open spec fn spec_retain(
     &&& post.sessions == pre.sessions
 }
 
+/// Retainer predicate dropped by `spec_unretain`: `ret`'s retention of every tensor in `dropped`.
+pub open spec fn gone_unretain(
+    ret: Retainer,
+    dropped: Set<(TensorKey, LocationId)>,
+) -> spec_fn((TensorKey, LocationId), SpecTensor, Retainer) -> bool {
+    |id: (TensorKey, LocationId), _rec: SpecTensor, r: Retainer| r == ret && dropped.contains(id)
+}
+
+/// Ends `proc_id`'s scope+epoch retention of `dropped` alone, keeping every other retained tensor
+/// untouched and freeing any tensor left with no retainer and any storage left with no tensor.
+pub open spec fn spec_unretain(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    dropped: Set<(TensorKey, LocationId)>,
+) -> bool {
+    &&& pre.is_connected(proc_id)
+    &&& pre.is_held(proc_id)
+    &&& {
+        let ret = pre.retainer_of(proc_id);
+        &&& spec_dropped(pre.tensors, post.tensors, gone_unretain(ret, dropped))
+        &&& spec_settled(pre.storages, post.tensors, post.storages)
+    }
+    &&& post.heads == pre.heads
+    &&& post.deployments == pre.deployments
+    &&& post.procs == pre.procs
+    &&& post.limits == pre.limits
+    &&& post.lost == pre.lost
+    &&& post.weights_only == pre.weights_only
+    &&& post.ts == pre.ts
+    &&& post.tasks == pre.tasks
+    &&& post.gpu_locations == pre.gpu_locations
+    &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
+    &&& post.sessions == pre.sessions
+}
+
 /// `Fenced(p)` in `DeviceStorage.tla`: a fence's process exited and left every GPU, so it died
 /// and its shoot-down is done, in one step (`Die(p)` then `ShootDone(p)`).
 pub open spec fn spec_fenced(
@@ -2047,6 +2084,7 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
     ||| exists|batch: Map<StorageId, nat>| spec_allocated_batch(pre, post, batch)
     ||| exists|stos: Set<StorageId>| spec_unallocate_batch(pre, post, stos)
     ||| exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_retain(pre, post, p, ks)
+    ||| exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_unretain(pre, post, p, ks)
     ||| exists|p: ProcId| spec_fenced(pre, post, p)
     ||| exists|p: ProcId| spec_shoot_failed(pre, post, p)
     ||| exists|h: HeadId, ts: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>|

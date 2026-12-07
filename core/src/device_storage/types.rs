@@ -363,6 +363,13 @@ pub enum Input {
         keys: Vec<TensorKey>,
         at: Vec<LocationId>,
     },
+    /// End the caller's scope+epoch retention of `keys` at `at` (every location when empty) alone,
+    /// leaving every other tensor retained by the scope in its epoch untouched (`O(|keys|)`).
+    Unretain {
+        proc_id: ProcId,
+        keys: Vec<TensorKey>,
+        at: Vec<LocationId>,
+    },
     Promote {
         proc_id: ProcId,
         keys: Vec<TensorKey>,
