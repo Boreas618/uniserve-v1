@@ -803,10 +803,24 @@ fn release_region_tail(
     };
     let mut released_bytes = 0u64;
     if from < candidate.table.len() {
+        let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+        let keep_owned = if dual_peer.is_some()
+            && let Some(info) = ctx
+                .binding
+                .dual_reclaim_info(&candidate.groups, candidate.number)?
+        {
+            let safe = info.safe_keep_owned(from_u32, bounded_mapped);
+            if safe >= info.owned {
+                return Ok(0);
+            }
+            safe
+        } else {
+            from_u32
+        };
         ctx.binding.release_segments_bounded(
             &candidate.groups,
             candidate.number,
-            u32::try_from(from).unwrap_or(u32::MAX),
+            keep_owned,
             bounded_mapped,
         )?;
         ctx.binding
