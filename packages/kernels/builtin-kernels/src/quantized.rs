@@ -25,16 +25,16 @@
 //! - `dequant_gemm` decodes the weight tile by tile inside a Triton product
 //!   (`linear/dequant`), its tile helpers shared by every weight-only product.
 
-use layers::ops::{
-    DequantGemm, DequantGemmArgs, DynamicScale, DynamicScaleArgs, Fp8Gemm, Fp8GemmArgs,
-    Fp8Quantize, Fp8QuantizeArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, Nvfp4Quantize,
-    Nvfp4QuantizeArgs,
-};
 use hlse::checkpoint::Layout;
 use hlse::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
+use layers::ops::{
+    DequantGemm, DequantGemmArgs, DynamicScale, DynamicScaleArgs, Fp8Gemm, Fp8GemmArgs,
+    Fp8Quantize, Fp8QuantizeArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, Nvfp4Quantize,
+    Nvfp4QuantizeArgs,
+};
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I64_ARG, abi_dtype_name, bound, contiguous_strides,

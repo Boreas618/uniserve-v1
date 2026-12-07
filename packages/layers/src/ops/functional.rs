@@ -118,8 +118,7 @@ impl Op for RotaryFactors {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RotaryFactorsArgs<'a>> {
-        let [positions, inv_freq, sections, interleaved, cos, sin] =
-            listed(Self::NAME, arguments)?;
+        let [positions, inv_freq, sections, interleaved, cos, sin] = listed(Self::NAME, arguments)?;
         Ok(RotaryFactorsArgs {
             positions: positions.read()?,
             inv_freq: inv_freq.read()?,
@@ -470,7 +469,12 @@ impl Op for CausalPad {
         let [x, top, bottom, left, right, front, padding, out] = listed(Self::NAME, arguments)?;
         Ok(CausalPadArgs {
             x: x.read()?,
-            spatial: [top.integer()?, bottom.integer()?, left.integer()?, right.integer()?],
+            spatial: [
+                top.integer()?,
+                bottom.integer()?,
+                left.integer()?,
+                right.integer()?,
+            ],
             front: front.integer()?,
             padding: padding.integer()?,
             out: out.output()?,
@@ -516,15 +520,32 @@ impl Op for FrameNormPad {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<FrameNormPadArgs<'a>> {
-        let [x, weight, bias, groups, eps, top, bottom, left, right, front, padding, out] =
-            listed(Self::NAME, arguments)?;
+        let [
+            x,
+            weight,
+            bias,
+            groups,
+            eps,
+            top,
+            bottom,
+            left,
+            right,
+            front,
+            padding,
+            out,
+        ] = listed(Self::NAME, arguments)?;
         Ok(FrameNormPadArgs {
             x: x.read()?,
             weight: weight.read()?,
             bias: bias.read()?,
             groups: groups.integer()?,
             eps: eps.float()?,
-            spatial: [top.integer()?, bottom.integer()?, left.integer()?, right.integer()?],
+            spatial: [
+                top.integer()?,
+                bottom.integer()?,
+                left.integer()?,
+                right.integer()?,
+            ],
             front: front.integer()?,
             padding: padding.integer()?,
             out: out.output()?,

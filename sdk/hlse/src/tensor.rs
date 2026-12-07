@@ -295,9 +295,8 @@ impl Tensor {
             )));
         }
 
-        base::tensor_host(bytes, shape, dtype).map(|id| {
-            Self::with_metadata(id, Some(shape.to_vec().into_boxed_slice()), Some(dtype))
-        })
+        base::tensor_host(bytes, shape, dtype)
+            .map(|id| Self::with_metadata(id, Some(shape.to_vec().into_boxed_slice()), Some(dtype)))
     }
 
     /// A tensor of the step's workspace. Its storage is made by the first kernel that writes
@@ -376,8 +375,7 @@ impl Tensor {
                 None
             }
         });
-        base::tensor_permute(self.id, dims)
-            .map(|id| Self::with_metadata(id, derived_shape, dtype))
+        base::tensor_permute(self.id, dims).map(|id| Self::with_metadata(id, derived_shape, dtype))
     }
 
     /// The tensor broadcast to `shape`, as a zero-stride view (`Tensor.expand`).

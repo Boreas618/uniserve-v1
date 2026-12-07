@@ -548,8 +548,7 @@ impl Model for Ergo {
                 FeedForward::Routed(routed) => {
                     let combined = routed.router_and_shared_up.forward_as(&input, DType::F32)?;
                     let scores = combined.narrow(1, 0, routed.num_experts)?;
-                    let shared_mid =
-                        combined.narrow(1, routed.num_experts, routed.shared_local)?;
+                    let shared_mid = combined.narrow(1, routed.num_experts, routed.shared_local)?;
                     match (routed.experts.over(), routed.shared_down.over()) {
                         (Some(axis), Some(shared_axis)) if axis == shared_axis => {
                             // Publish `shared_slot` and `fed_slot` directly from `combine_normed`
@@ -644,9 +643,8 @@ impl Model for Ergo {
             }
             false => (chosen, None),
         };
-        let captured = captured_buf.ok_or_else(|| {
-            Error::new("the DSpark drafter requires target layer captures")
-        })?;
+        let captured = captured_buf
+            .ok_or_else(|| Error::new("the DSpark drafter requires target layer captures"))?;
         let context =
             batch.contexts.drafter.as_mut().ok_or_else(|| {
                 Error::new("the DSpark drafter drafts without a lent draft cache")

@@ -496,7 +496,10 @@ fn an_invalidation_asks_a_request_held_for_a_drain_s_lend_nothing() {
         !contains(&out, |o| matches!(o, Output::Next(_))),
         "a held request is asked nothing"
     );
-    assert!(s.candidates().0.is_empty(), "no decision picks a held request");
+    assert!(
+        s.candidates().0.is_empty(),
+        "no decision picks a held request"
+    );
 
     let out = finish(&mut s, launch, &[&[10]]);
     assert!(!contains(&out, |o| matches!(o, Output::Next(_))));

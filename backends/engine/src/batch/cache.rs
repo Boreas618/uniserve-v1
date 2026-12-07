@@ -4,8 +4,8 @@
 //! `Model::state` declares (`Kind::{Append, Overwrite}`, `window`, `by_content`, `after`). Every
 //! context group draws its pages from the same unified unit pool.
 
-use serde::{Deserialize, Serialize};
 use hlse_core::contexts::Kind;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Kind", rename_all = "snake_case")]

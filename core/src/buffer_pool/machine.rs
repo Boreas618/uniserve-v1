@@ -26,7 +26,9 @@ use crate::storage::{
 };
 
 #[cfg(verus_keep_ghost)]
-use super::bridge::{spec_kv_conserved, spec_p2_integrity_except_pins, spec_p2_pins_except_validity};
+use super::bridge::{
+    spec_kv_conserved, spec_p2_integrity_except_pins, spec_p2_pins_except_validity,
+};
 use super::pages::{Allocate, Migrate, Move, Reply};
 use super::spec::SpecPoolState;
 #[cfg(verus_keep_ghost)]

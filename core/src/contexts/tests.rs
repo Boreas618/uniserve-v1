@@ -580,14 +580,37 @@ fn a_commit_hands_the_pool_a_duplicate_once_and_keeps_it_the_requests_own() {
     // refused.
     let key = first.published[0].2.clone();
     let other = first.published[1].2.clone();
-    for (block, key) in [(10, key.clone()), (11, other.clone()), (10, key.clone()), (12, key.clone())] {
+    for (block, key) in [
+        (10, key.clone()),
+        (11, other.clone()),
+        (10, key.clone()),
+        (12, key.clone()),
+    ] {
         let digest = key.digest;
         assert_eq!(
-            take(&mut m, Input::Learned { group: 0, block, key }),
-            vec![Output::Learned { group: 0, block, digest }]
+            take(
+                &mut m,
+                Input::Learned {
+                    group: 0,
+                    block,
+                    key
+                }
+            ),
+            vec![Output::Learned {
+                group: 0,
+                block,
+                digest
+            }]
         );
     }
-    assert!(refused(&take(&mut m, Input::Learned { group: 0, block: 12, key: other })));
+    assert!(refused(&take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: 12,
+            key: other
+        }
+    )));
 }
 
 #[test]
@@ -919,14 +942,18 @@ fn a_discard_before_the_pools_answer_drops_what_only_the_unplaced_reservation_re
 
     let out = take(&mut m, Input::Discard { request: a });
     match out.as_slice() {
-        [Output::Discarded { released, dropped, .. }] => {
+        [
+            Output::Discarded {
+                released, dropped, ..
+            },
+        ] => {
             let mut released = released.clone();
             released.sort();
             let mut dropped = dropped.clone();
             dropped.sort();
             assert_eq!(released, [(0, 0), (0, 1), (0, 2)]);
             assert_eq!(dropped, [(0, 3), (0, 4)]);
-        },
+        }
         other => panic!("expected Discarded, got {other:?}"),
     }
 }
@@ -968,10 +995,14 @@ fn forget_then_add_request_reuses_the_slot() {
     admit_request(&mut m, a);
     pick(&mut m, a, 2);
     match take(&mut m, Input::Discard { request: a }).as_slice() {
-        [Output::Discarded { released, dropped, .. }] => {
+        [
+            Output::Discarded {
+                released, dropped, ..
+            },
+        ] => {
             assert_eq!(released, &[]);
             assert_eq!(dropped, &[(0, 0)]);
-        },
+        }
         other => panic!("expected Discarded, got {other:?}"),
     }
     assert_eq!(m.requests()[a].state, RequestState::Done);

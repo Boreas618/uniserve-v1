@@ -12,9 +12,9 @@
 
 use chat::conversation::{Content, ContentPart, Conversation, Message};
 use chat::{Formats, output::THINK as REASONING};
-use serde_json::Value;
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{Completion, Messages, Piece, Processor, Prompt, Refusal};
+use serde_json::Value;
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -206,7 +206,9 @@ mod tests {
     #[test]
     fn renders_chat_and_thinking_prompts_and_parses_their_completions() {
         let chat = Encoding
-            .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
+            .render(&messages(
+                json!({"messages": [{"role": "user", "content": "hi"}]}),
+            ))
             .unwrap();
         assert_eq!(markup(&chat), format!("{BOS}{USER}hi{ASSISTANT}{THOUGHT}"));
         assert!(!chat.reasoning);

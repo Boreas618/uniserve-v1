@@ -502,7 +502,9 @@ impl Io for Connection {
     /// The test base serves no inbound connection: a listen is refused, as the daemon refuses
     /// a bind it cannot make.
     fn listen(&mut self, address: &str) -> Result<u32> {
-        Err(Error::new(format!("the test base listens on no address: {address}")))
+        Err(Error::new(format!(
+            "the test base listens on no address: {address}"
+        )))
     }
 
     fn accept(&mut self) -> Result<Option<u32>> {

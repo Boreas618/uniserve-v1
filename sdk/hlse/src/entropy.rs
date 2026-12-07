@@ -31,7 +31,9 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     // SAFETY: the caller's obligation.
     let bytes = unsafe { std::slice::from_raw_parts_mut(dest, len) };
     for chunk in bytes.chunks_mut(8) {
-        let mut word = STATE.fetch_add(GAMMA, Ordering::Relaxed).wrapping_add(GAMMA);
+        let mut word = STATE
+            .fetch_add(GAMMA, Ordering::Relaxed)
+            .wrapping_add(GAMMA);
         word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         word ^= word >> 31;

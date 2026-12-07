@@ -107,7 +107,10 @@ pub(super) const ATTEND_SM100: Source = Source::Cuda {
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` HC, RoPE, and quant cubins.
 pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     files: &[
-        hlse::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
+        hlse::kernel_file!(
+            "hc_rope_quant_sm100_build.py",
+            "hc_rope_quant_sm100_build.py"
+        ),
         hlse::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
         hlse::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
         // The fused q-norm `wq_b` the split kernel's `after_query` variant follows, whose release
@@ -146,7 +149,6 @@ pub(super) const HC_ALLREDUCE_LAMPORT_SM100: Source = Source::Cuda {
     ],
     module: "hc_allreduce_lamport_build",
 };
-
 
 /// Multiprocessor count of the active device, queried from its runtime properties.
 ///
@@ -268,7 +270,6 @@ fn pointer(tensor: &Tensor) -> Value {
     }
 }
 
-
 /// One launch argument of a program, in its parameter order, by its parameter's name.
 pub(super) enum Param<'a> {
     Read(&'static str, &'a Tensor),
@@ -336,7 +337,6 @@ pub(super) fn launch(
     let module = compute::module(source, &compiled)?;
     compute::launch(&module, Grid { blocks: grid }, &mut arguments)
 }
-
 
 /// A program's warps.
 pub(super) fn warps(count: i64) -> Constant {

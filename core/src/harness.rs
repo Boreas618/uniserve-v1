@@ -344,7 +344,7 @@ mod tests {
             caught.as_deref(),
             Ok([MutationResult {
                 rule: "drop_bounds_guard",
-..
+                ..
             }])
         ));
     }

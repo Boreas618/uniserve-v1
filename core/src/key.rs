@@ -12,9 +12,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
-use crate::collections::{TableKey, hash_bytes32};
 #[cfg(verus_keep_ghost)]
 use crate::collections::spec_hash_bytes32;
+use crate::collections::{TableKey, hash_bytes32};
 use crate::sha256::Sha256;
 #[cfg(verus_keep_ghost)]
 use crate::sha256::{lemma_absorb_concat, spec_absorb, spec_initial_state, spec_sha256};
@@ -898,12 +898,12 @@ mod tests {
     fn chain(seed: &Key, iso: Option<u64>, pages: &[&[u32]]) -> Vec<Key> {
         let mut parent = page_root(seed, iso);
         pages
-.iter()
-.map(|tokens| {
+            .iter()
+            .map(|tokens| {
                 parent = page_key(&parent, 0, 0, tokens);
                 parent
             })
-.collect()
+            .collect()
     }
 
     #[test]

@@ -4379,7 +4379,11 @@ fn export_contexts_traces() {
         // pool under the same key and stays the request's own.
         [CtxOutput::Committed { published, .. }] => {
             let shared = window.mapped_key(0, 1, 1);
-            assert!(published.iter().any(|(c, k, key)| (*c, *k) == (1, 1) && key.digest == shared));
+            assert!(
+                published
+                    .iter()
+                    .any(|(c, k, key)| (*c, *k) == (1, 1) && key.digest == shared)
+            );
         }
         other => panic!("expected Committed, got {other:?}"),
     }

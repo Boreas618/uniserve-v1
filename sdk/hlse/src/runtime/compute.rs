@@ -8,9 +8,9 @@
 use serde::Serialize;
 
 use crate::Result;
-pub use crate::boundary::Properties;
 use crate::abi::{self, Argument};
 use crate::base;
+pub use crate::boundary::Properties;
 pub use crate::kernel::Arg;
 use crate::model::{Batch, Forward};
 pub use crate::runtime::collective;

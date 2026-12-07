@@ -132,7 +132,10 @@ impl fmt::Display for Fault {
             ),
             Self::BeyondBudget => formatter.write_str("Fault::BeyondBudget"),
             Self::Stalled { request, steps } => {
-                write!(formatter, "Fault::Stalled(request={request}, steps={steps})")
+                write!(
+                    formatter,
+                    "Fault::Stalled(request={request}, steps={steps})"
+                )
             }
             Self::OutOfFuel => formatter.write_str("Fault::OutOfFuel"),
             Self::EpochTimeout => formatter.write_str("Fault::EpochTimeout"),

@@ -657,7 +657,14 @@ impl Hub {
         url.path_segments_mut()
             .map_err(|()| remote("the endpoint cannot hold a path".to_owned()))?
             .pop_if_empty()
-            .extend(["api", "models", owner, name, "revision", asset.revision.as_str()]);
+            .extend([
+                "api",
+                "models",
+                owner,
+                name,
+                "revision",
+                asset.revision.as_str(),
+            ]);
         url.query_pairs_mut().append_pair("blobs", "true");
 
         let response = self
@@ -668,7 +675,10 @@ impl Hub {
             .and_then(reqwest::Response::error_for_status)
             .map_err(|error| remote(format!("listing the revision: {}", error.as_report())))?;
         let body = response.bytes().await.map_err(|error| {
-            remote(format!("reading the revision's listing: {}", error.as_report()))
+            remote(format!(
+                "reading the revision's listing: {}",
+                error.as_report()
+            ))
         })?;
         let listing: Listing = serde_json::from_slice(&body)
             .map_err(|error| remote(format!("the revision's listing does not parse: {error}")))?;
@@ -923,10 +933,7 @@ fn select(asset: &HubAsset, snapshot: Snapshot, selection: Option<&[String]>) ->
     let Some(selection) = selection else {
         return Ok(snapshot);
     };
-    if let Some(missing) = selection
-        .iter()
-        .find(|name| !snapshot.files.contains(name))
-    {
+    if let Some(missing) = selection.iter().find(|name| !snapshot.files.contains(name)) {
         return Err(Error::invalid(format!("{asset} lists no file {missing:?}")));
     }
     Ok(Snapshot {
@@ -1266,7 +1273,12 @@ mod tests {
 
     #[test]
     fn listed_paths_must_be_plain_relative_segments() {
-        for accepted in ["config.json", "a/b/c.safetensors", ".gitattributes", "a/.hidden"] {
+        for accepted in [
+            "config.json",
+            "a/b/c.safetensors",
+            ".gitattributes",
+            "a/.hidden",
+        ] {
             assert!(plain_path(accepted), "{accepted}");
         }
         for refused in [

@@ -22,10 +22,10 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value};
 use hlse::checkpoint::Weights;
 use hlse::{Error, Result};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 
 /// How one projection's weight is stored, and so which product computes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,12 +223,13 @@ impl<'de> Deserialize<'de> for Quantization {
 
 /// The scheme of one algorithm a ModelOpt declaration states for the projections it covers.
 fn algorithm(owner: &str, fields: &Map<String, Value>) -> Result<Scheme> {
-    let group = match fields.get("group_size") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_u64().ok_or_else(|| {
-            Error::new(format!("{owner}.group_size is {value}, not a block size"))
-        })? as usize),
-    };
+    let group =
+        match fields.get("group_size") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                Error::new(format!("{owner}.group_size is {value}, not a block size"))
+            })? as usize),
+        };
 
     let scheme = match text(fields, owner, "quant_algo")? {
         "NVFP4" => Scheme::Nvfp4,
@@ -287,9 +288,18 @@ mod tests {
 
     #[test]
     fn a_declared_module_owns_the_modules_under_it_and_no_sibling() {
-        assert!(owns("model.layers.0.mlp.experts", "model.layers.0.mlp.experts.3.up_proj"));
-        assert!(owns("model.layers.0.mlp.experts", "model.layers.0.mlp.experts"));
-        assert!(!owns("model.layers.0.mlp.experts", "model.layers.0.mlp.experts_gate"));
+        assert!(owns(
+            "model.layers.0.mlp.experts",
+            "model.layers.0.mlp.experts.3.up_proj"
+        ));
+        assert!(owns(
+            "model.layers.0.mlp.experts",
+            "model.layers.0.mlp.experts"
+        ));
+        assert!(!owns(
+            "model.layers.0.mlp.experts",
+            "model.layers.0.mlp.experts_gate"
+        ));
         assert!(owns("", "lm_head"));
     }
 
@@ -297,7 +307,10 @@ mod tests {
     fn each_modelopt_algorithm_states_its_scheme_and_others_are_refused() {
         let entry = |value: Value| object("entry", &value).unwrap();
         let cases = [
-            (serde_json::json!({"quant_algo": "NVFP4", "group_size": 16}), Scheme::Nvfp4),
+            (
+                serde_json::json!({"quant_algo": "NVFP4", "group_size": 16}),
+                Scheme::Nvfp4,
+            ),
             (serde_json::json!({"quant_algo": "FP8"}), Scheme::Fp8),
             (
                 serde_json::json!({"quant_algo": "W4A16_NVFP4", "group_size": 16}),
@@ -311,10 +324,19 @@ mod tests {
         for (stated, scheme) in cases {
             assert_eq!(algorithm("entry", &entry(stated)).unwrap(), scheme);
         }
-        assert!(algorithm("entry", &entry(serde_json::json!({"quant_algo": "W4A8_AWQ"}))).is_err());
         assert!(
-            algorithm("entry", &entry(serde_json::json!({"quant_algo": "NVFP4", "group_size": 32})))
-                .is_err()
+            algorithm(
+                "entry",
+                &entry(serde_json::json!({"quant_algo": "W4A8_AWQ"}))
+            )
+            .is_err()
+        );
+        assert!(
+            algorithm(
+                "entry",
+                &entry(serde_json::json!({"quant_algo": "NVFP4", "group_size": 32}))
+            )
+            .is_err()
         );
     }
 }

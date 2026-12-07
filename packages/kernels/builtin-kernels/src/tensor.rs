@@ -1,10 +1,10 @@
 //! The product of the layer library's tensors (`layers::ops::Matmul`): every other tensor
 //! operation is a primitive call (`layers::ops::TensorExt`, `crate::primitives`).
 
-use layers::ops::{Matmul, MatmulArgs};
 use hlse::kernel::Kernel;
 use hlse::tensor::Tensor;
 use hlse::{Error, Result, register};
+use layers::ops::{Matmul, MatmulArgs};
 
 use crate::triton::launch_gemm;
 

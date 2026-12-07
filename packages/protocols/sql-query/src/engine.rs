@@ -855,9 +855,7 @@ fn exec_select(
                         }
                     }
                     SelectItem::Expr { expr, alias } => {
-                        let name = alias
-                            .clone()
-                            .unwrap_or_else(|| default_col_name(expr, idx));
+                        let name = alias.clone().unwrap_or_else(|| default_col_name(expr, idx));
                         let val = eval_group(expr, &group, &aggregates, tables, now_ns)?;
                         cols.push(val.clone());
                         obj.insert(name, val);
@@ -944,7 +942,10 @@ fn is_ident(expr: &Expr, name: &str) -> bool {
 
 /// Extracts a sound finite superset of string literal values that `column` must equal for `filter`
 /// to hold, or `None` when the predicate does not constrain `column` to string literals.
-pub(crate) fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Option<BTreeSet<String>> {
+pub(crate) fn extract_column_literals(
+    filter: Option<&Expr>,
+    column: &str,
+) -> Option<BTreeSet<String>> {
     let expr = filter?;
     match expr {
         Expr::Binary {

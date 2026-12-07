@@ -82,7 +82,9 @@ impl Mapping {
         if end > self.bytes {
             return None;
         }
-        self.base.checked_add(offset).map(|addr| addr as *mut c_void)
+        self.base
+            .checked_add(offset)
+            .map(|addr| addr as *mut c_void)
     }
 }
 

@@ -11,8 +11,8 @@ use hlse::{Error, Result};
 use serde::{Deserialize, Deserializer};
 
 use super::layers::{Linear, Partial, RowLinear};
-use crate::quantization::Quantization;
 use crate::ops::{GatedDelta, GatedDeltaArgs, MATRICES, WINDOW, axes};
+use crate::quantization::Quantization;
 
 /// Shape and numerics of a gated delta network.
 #[derive(Clone, Copy, Debug)]

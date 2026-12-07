@@ -12,12 +12,12 @@
 //! table among them, so the model computes in FP16 throughout, as a checkpoint served in FP16
 //! is.
 
-use layers::ops::{Gemm, GemmArgs, TensorExt, WeightOrder};
 use hlse::checkpoint::{Load, LoadArgs};
 use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
 use hlse::kernel::Kernel;
 use hlse::tensor::DType;
 use hlse::{Error, Result, register};
+use layers::ops::{Gemm, GemmArgs, TensorExt, WeightOrder};
 
 /// The product's source: the Triton function `_gemm_f16_kernel` of the module `gemm_f16`.
 const SOURCE: Source = Source::Triton {

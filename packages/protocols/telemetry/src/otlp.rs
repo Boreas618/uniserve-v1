@@ -318,7 +318,10 @@ fn encode_log_record(event: &EventRow) -> Vec<u8> {
     write_msg(
         &mut out,
         6,
-        &encode_kv_int("revision", i64::try_from(event.revision).unwrap_or(i64::MAX)),
+        &encode_kv_int(
+            "revision",
+            i64::try_from(event.revision).unwrap_or(i64::MAX),
+        ),
     );
     for (k, v) in &event.fields {
         write_msg(&mut out, 6, &encode_kv_str(k, v));

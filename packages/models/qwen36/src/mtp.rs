@@ -184,13 +184,9 @@ impl Mtp {
         drop(joined);
 
         let mut residual = None;
-        let output = self.layer.forward(
-            Partial::from(stream),
-            &mut residual,
-            rope,
-            context,
-            coords,
-        )?;
+        let output =
+            self.layer
+                .forward(Partial::from(stream), &mut residual, rope, context, coords)?;
         let mut residual =
             residual.ok_or_else(|| Error::new("the drafter's layer opens its residual stream"))?;
         self.norm.add(output, &mut residual)

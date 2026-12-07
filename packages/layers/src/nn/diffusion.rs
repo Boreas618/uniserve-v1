@@ -44,7 +44,13 @@ impl FeedForward {
         (hidden, intermediate): (usize, usize),
         stepwise: bool,
     ) -> Result<Self> {
-        Self::split(weights, quantization, (hidden, intermediate), stepwise, Split::WHOLE)
+        Self::split(
+            weights,
+            quantization,
+            (hidden, intermediate),
+            stepwise,
+            Split::WHOLE,
+        )
     }
 
     pub fn split(
@@ -84,7 +90,13 @@ impl FeedForward {
         };
         Ok(Self {
             inputs,
-            down: RowLinear::new(weights.at("net.2"), quantization, intermediate, hidden, tensor)?,
+            down: RowLinear::new(
+                weights.at("net.2"),
+                quantization,
+                intermediate,
+                hidden,
+                tensor,
+            )?,
             stepwise,
         })
     }
@@ -147,7 +159,13 @@ impl DenseAttention {
     ) -> Result<Self> {
         let inner = heads * head_dim;
         let projection = |name: &str, (input, output): (usize, usize)| {
-            Linear::new(weights.at(name), quantization, input, output, Parallel::None)
+            Linear::new(
+                weights.at(name),
+                quantization,
+                input,
+                output,
+                Parallel::None,
+            )
         };
         Ok(Self {
             query: projection("to_q", (hidden, inner))?,

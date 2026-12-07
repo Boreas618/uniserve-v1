@@ -92,7 +92,10 @@ pub(crate) mod device {
         let name = 40 + number as u8 + if group == "decode" { 10 } else { 0 };
         let storage = publish_device(
             &mut client,
-            vec![whole(tensor(key(name), "kv", 0, 0, Sharing::Private), bytes as u64)],
+            vec![whole(
+                tensor(key(name), "kv", 0, 0, Sharing::Private),
+                bytes as u64,
+            )],
             &[(record(gpu, bytes), &vec![0; bytes])],
         )
         .remove(0);

@@ -48,8 +48,8 @@ use crate::conversation::Tool;
 use serde_json::Value;
 
 use super::{ToolCallDelta, ToolParser, ToolParserOutput, partial_prefix_len, text_before};
-use crate::output::{BoxError, Error, Result};
 use crate::output::ToolCallFormat;
+use crate::output::{BoxError, Error, Result};
 
 /// The format this module parses.
 const FORMAT: ToolCallFormat = ToolCallFormat::Xml;
@@ -380,7 +380,6 @@ impl ToolParser for XmlToolParser {
         output.push_text(&take(&mut self.buffer));
         Ok(output)
     }
-
 }
 
 /// The name of the tag `prefix` the buffer starts with, and the tag's length; `None` while its

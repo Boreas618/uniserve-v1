@@ -111,7 +111,9 @@ impl Parser {
     ) -> Result<Self> {
         let reasoning = match options.reasoning {
             false => None,
-            true => reasoning.map(|format| DelimitedReasoningParser::new(format, starts_in_reasoning)),
+            true => {
+                reasoning.map(|format| DelimitedReasoningParser::new(format, starts_in_reasoning))
+            }
         };
         let tools = match (format, options.tools.as_deref()) {
             (Some(format), Some(tools)) => Some(ToolStage::new(tools::parser(format, tools)?)),

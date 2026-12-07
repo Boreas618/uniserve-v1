@@ -6,10 +6,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::base::{self, RequestField};
-pub use crate::boundary::{
-    AudioDecode, Capacity, Condition, Decode, Media, Role, Span, Vision,
-};
 use crate::boundary::Messages;
+pub use crate::boundary::{AudioDecode, Capacity, Condition, Decode, Media, Role, Span, Vision};
 use crate::time::Instant;
 
 /// A group: one data-parallel copy of the model's ranks.
@@ -810,7 +808,6 @@ mod tests {
                 assert_eq!(decoded, req);
             },
         );
-
     }
 
     /// Serves a request of a fixed prompt whose `computed` and `in_flight` the test moves.

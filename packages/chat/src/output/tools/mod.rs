@@ -47,7 +47,6 @@ pub trait ToolParser: Send {
     ///
     /// Fails with [`Error::ToolCall`] when the text ended inside a call.
     fn finish(&mut self) -> Result<ToolParserOutput>;
-
 }
 
 /// The parser of `format` for a request whose callable tools are `tools`.

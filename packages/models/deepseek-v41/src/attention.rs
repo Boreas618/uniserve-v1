@@ -41,8 +41,7 @@ use crate::kernels::{
     SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
     SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
     SplitQKvNormCommitArgs, start_compress, start_select_candidate_blocks_blkmax,
-    start_select_topk_candidates, start_select_topk_full_blkmax,
-    start_weights_proj,
+    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
 };
 use crate::linear::BlockScaled;
 

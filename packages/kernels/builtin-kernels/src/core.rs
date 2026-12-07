@@ -457,7 +457,11 @@ fn launch_act_and_mul(
         Grid::linear(elements.div_ceil(PACKED_BLOCK)),
         &mut [
             Arg::Read(gate),
-            if gated { Arg::Read(value) } else { Arg::from(0) },
+            if gated {
+                Arg::Read(value)
+            } else {
+                Arg::from(0)
+            },
             Arg::Write(out),
             Arg::from(elements),
             Arg::from(gate_stride),
@@ -1060,7 +1064,8 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
                 (true, true, _, false) => "hlse_gated_residual_norm_shared_w32_bf16",
                 (true, true, _, true) => "hlse_gated_residual_norm_shared_w16c2_bf16",
             };
-            let program = compute::module(RMS_NORM_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            let program =
+                compute::module(RMS_NORM_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
             let opt_read = |tensor, present: bool| match present {
                 true => Arg::Read(tensor),
                 false => Arg::from(0),
@@ -1298,8 +1303,7 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
             None
         };
         let bt_buffer = if buffer.is_some() {
-            ALL_REDUCE_BT_BUFFER
-                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+            ALL_REDUCE_BT_BUFFER.reserve_with(axis, collective::Fill::Bits16(0x8000))?
         } else {
             None
         };
@@ -1389,7 +1393,10 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
         let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
 
         let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?;
-        let bt_buffer = if buffer.as_ref().is_some_and(|b| matches!(b.ranks, 2 | 4 | 8)) {
+        let bt_buffer = if buffer
+            .as_ref()
+            .is_some_and(|b| matches!(b.ranks, 2 | 4 | 8))
+        {
             ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER
                 .reserve_with(axis, collective::Fill::Bits16(0x8000))?
         } else {
@@ -1664,7 +1671,10 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
         } else {
             None
         };
-        let bt_buffer = if buffer.as_ref().is_some_and(|b| matches!(b.ranks, 2 | 4 | 8)) {
+        let bt_buffer = if buffer
+            .as_ref()
+            .is_some_and(|b| matches!(b.ranks, 2 | 4 | 8))
+        {
             ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
                 .reserve_with(axis, collective::Fill::Bits16(0x8000))?
         } else {
@@ -1927,12 +1937,7 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
                         "qk_norm_rope: query_weight must be bound when query is present",
                     ));
                 }
-                (
-                    q_heads,
-                    q_strides[0],
-                    query.dtype(),
-                    a.query_weight.dtype(),
-                )
+                (q_heads, q_strides[0], query.dtype(), a.query_weight.dtype())
             }
             None => (0, 0, a.key.dtype(), a.key_weight.dtype()),
         };

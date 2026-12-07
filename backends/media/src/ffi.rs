@@ -508,7 +508,9 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
     }
     let count = (channels as usize)
         .checked_mul(samples as usize)
-        .ok_or_else(|| Error::Codec("the audio decoder reported an overflowing track extent".to_owned()))?;
+        .ok_or_else(|| {
+            Error::Codec("the audio decoder reported an overflowing track extent".to_owned())
+        })?;
     let values = if planar.is_null() {
         Vec::new()
     } else {

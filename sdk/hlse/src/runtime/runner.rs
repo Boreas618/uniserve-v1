@@ -393,7 +393,9 @@ impl Runner for GraphRunner {
                 .iter()
                 .filter(|bucket| {
                     (functions.is_empty()
-                        || functions.iter().any(|name| *name == bucket.function.as_ref()))
+                        || functions
+                            .iter()
+                            .any(|name| *name == bucket.function.as_ref()))
                         && bucket.requests > 0
                         && bucket.requests <= limits.requests
                         && bucket.tokens <= limits.tokens

@@ -83,7 +83,11 @@ struct Node {
 
 impl Node {
     fn new(from: Option<ClientId>, tiers: &[Holding]) -> Self {
-        let capacity = tiers.iter().map(|holding| holding.keys.len()).max().unwrap_or(0);
+        let capacity = tiers
+            .iter()
+            .map(|holding| holding.keys.len())
+            .max()
+            .unwrap_or(0);
         let mut index: HashMap<Key, u8> = HashMap::with_capacity(capacity);
         for holding in tiers {
             let bit = match holding.tier {

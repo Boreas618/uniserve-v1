@@ -29,18 +29,18 @@ mod tests;
 
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
-use serde_json::{Value, json};
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
     ChatOptions, Completion, Input, Messages, Piece, Prompt, ReasoningParser, Refusal,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use conversation::{Conversation, Tool};
 use output::{Event, Options, Parser};
 pub use output::{ReasoningFormat, ToolCallFormat};
-use template::metadata::{self, TokenizerConfig};
 use template::HfChatRenderer;
+use template::metadata::{self, TokenizerConfig};
 
 /// The file a checkpoint keeps its chat template in, as Jinja source, since `transformers` saves
 /// templates as files of their own.
@@ -145,7 +145,12 @@ impl Chat {
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let tokenizer_config = checkpoint.file(metadata::TOKENIZER_CONFIG).ok();
 
-        Self::new(formats, template, tokenizer_config.as_deref(), checkpoint.chat()?)
+        Self::new(
+            formats,
+            template,
+            tokenizer_config.as_deref(),
+            checkpoint.chat()?,
+        )
     }
 
     /// The processor of a model writing `formats`, over the checkpoint's template file's source
@@ -164,27 +169,36 @@ impl Chat {
     ) -> hlse::Result<Self> {
         // A checkpoint without the file states no special token.
         let (config, declared): (TokenizerConfig, DeclaredTokens) = match tokenizer_config {
-            Some(bytes) => (serde_json::from_slice(bytes)?, serde_json::from_slice(bytes)?),
+            Some(bytes) => (
+                serde_json::from_slice(bytes)?,
+                serde_json::from_slice(bytes)?,
+            ),
             None => Default::default(),
         };
 
         // The deployment's template renders in place of the checkpoint's.
         let (source, origin) = match options.template {
             Some(source) => (Some(source), "the deployment's"),
-            None => (template.or_else(|| config.chat_template.clone()), "the checkpoint's"),
+            None => (
+                template.or_else(|| config.chat_template.clone()),
+                "the checkpoint's",
+            ),
         };
-        let special_tokens = Some(config.special_tokens.clone()).filter(|tokens| !tokens.is_empty());
+        let special_tokens =
+            Some(config.special_tokens.clone()).filter(|tokens| !tokens.is_empty());
         let renderer = match source {
             None => Err("chat template is required but none was found in checkpoint".to_owned()),
-            Some(source) => {
-                HfChatRenderer::new(Some(source), options.template_kwargs, options.content_format)
-                    .map(|renderer| {
-                        renderer.with_special_tokens(special_tokens).with_image_markup(
-                            formats.images.map(|images| images.markup.to_owned()),
-                        )
-                    })
-                    .map_err(|error| format!("invalid {origin} chat template: {error}"))
-            }
+            Some(source) => HfChatRenderer::new(
+                Some(source),
+                options.template_kwargs,
+                options.content_format,
+            )
+            .map(|renderer| {
+                renderer
+                    .with_special_tokens(special_tokens)
+                    .with_image_markup(formats.images.map(|images| images.markup.to_owned()))
+            })
+            .map_err(|error| format!("invalid {origin} chat template: {error}")),
         };
 
         // A deployment that parses no reasoning renders and parses as a model that writes none,
@@ -222,9 +236,10 @@ impl Chat {
 
         // A tag tool call's values are typed by their tool's schema, so a schema the parser
         // cannot compile is refused before the request computes anything.
-        if let (Some(format), Some(tools)) =
-            (self.formats.tool_calls, conversation.render.tools.as_deref())
-        {
+        if let (Some(format), Some(tools)) = (
+            self.formats.tool_calls,
+            conversation.render.tools.as_deref(),
+        ) {
             output::tools::parser(format, tools)
                 .map_err(|error| Refusal::of("tools", error.report()))?;
         }
@@ -396,11 +411,17 @@ impl DeclaredTokens {
     fn specials(self) -> BTreeSet<String> {
         let content = |token: &Value| match token {
             Value::String(text) => Some(text.clone()),
-            Value::Object(token) => token.get("content").and_then(Value::as_str).map(str::to_owned),
+            Value::Object(token) => token
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             _ => None,
         };
         let added = self.added_tokens_decoder.into_values().filter(|token| {
-            token.get("special").and_then(Value::as_bool).unwrap_or(false)
+            token
+                .get("special")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         });
         let extra: Vec<Value> = match self.extra_special_tokens {
             Value::Array(tokens) => tokens,

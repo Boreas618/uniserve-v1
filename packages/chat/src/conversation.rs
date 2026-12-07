@@ -8,9 +8,9 @@
 //! in order.
 
 use base64::Engine as _;
+use hlse::processor::{Messages, Refusal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use hlse::processor::{Messages, Refusal};
 
 /// One chat request to render into its prompt (`render`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -414,7 +414,9 @@ impl RawContent {
         let mut read = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
-                RawContentPart::Text { text } => read.push(ContentPart::Text { text: text.clone() }),
+                RawContentPart::Text { text } => {
+                    read.push(ContentPart::Text { text: text.clone() })
+                }
                 RawContentPart::ImageUrl { image_url } => {
                     if !allow_images {
                         return Err(Refusal::of(
@@ -427,7 +429,9 @@ impl RawContent {
                     {
                         return Err(Refusal::of(
                             "messages",
-                            format!("unsupported image detail {detail:?}; only `auto` is supported"),
+                            format!(
+                                "unsupported image detail {detail:?}; only `auto` is supported"
+                            ),
                         ));
                     }
                     images.push(data_url(&image_url.url)?);
@@ -473,7 +477,9 @@ fn data_url(url: &str) -> Result<Image, Refusal> {
             ))
         })?;
     if bytes.is_empty() {
-        return Err(refused("decoded image payload must not be empty".to_owned()));
+        return Err(refused(
+            "decoded image payload must not be empty".to_owned(),
+        ));
     }
     if bytes.len() > MAX_INLINE_IMAGE_BYTES {
         return Err(refused(format!(

@@ -287,9 +287,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 tokens.push(Token::Ident(input[start..i].to_owned()));
@@ -359,7 +357,9 @@ impl Parser {
                 let table = self.expect_ident()?;
                 Statement::ShowColumns(table)
             } else {
-                return Err("only SHOW TABLES and SHOW COLUMNS FROM <table> are supported".to_owned());
+                return Err(
+                    "only SHOW TABLES and SHOW COLUMNS FROM <table> are supported".to_owned(),
+                );
             }
         } else if self.peek_kw("SELECT") {
             Statement::Select(self.parse_select()?)
@@ -448,9 +448,9 @@ impl Parser {
         }
         let limit = if self.eat_kw("LIMIT") {
             match self.next() {
-                Some(Token::Int(n)) if n >= 0 => Some(
-                    usize::try_from(n).map_err(|_| format!("invalid LIMIT value {n}"))?,
-                ),
+                Some(Token::Int(n)) if n >= 0 => {
+                    Some(usize::try_from(n).map_err(|_| format!("invalid LIMIT value {n}"))?)
+                }
                 Some(Token::Float(n)) if n >= 0.0 => Some(n as usize),
                 other => return Err(format!("invalid LIMIT value {other:?}")),
             }

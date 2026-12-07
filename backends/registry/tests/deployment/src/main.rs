@@ -18,15 +18,15 @@
 
 use std::num::NonZeroU32;
 
-use layers::ops::{Add, AddArgs, Cat, CatArgs};
-use layers::prelude::*;
 use hlse::compute::Arg;
 use hlse::controller::{self, Controller};
-use hlse::options::Options;
-use hlse::time::{Duration, secs};
 use hlse::decision::{Candidates, Pick};
+use hlse::options::Options;
 use hlse::request::Request;
 use hlse::schedule::{self, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::time::{Duration, secs};
+use layers::ops::{Add, AddArgs, Cat, CatArgs};
+use layers::prelude::*;
 
 /// `out = 2 x`, by one of two kernels.
 struct Double;
@@ -140,10 +140,7 @@ impl Model for Toy {
             },
             "write_weight" => {
                 // Attempt to write a read-only weight handle via `all_reduce`.
-                hlse::base::all_reduce(
-                    hlse::mesh::Axis::Tensor,
-                    self.weight.handle(),
-                )?;
+                hlse::base::all_reduce(hlse::mesh::Axis::Tensor, self.weight.handle())?;
                 unreachable!("writing a weight must fault at the handle boundary");
             }
             "write_past" => {

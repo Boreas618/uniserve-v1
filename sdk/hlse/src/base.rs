@@ -1170,7 +1170,10 @@ mod tests {
     #[test]
     fn inline_object_reply_decodes_unit_and_short_payloads_without_colliding_with_failed_or_ptrs() {
         assert_eq!(decode_inline_object_reply(0), Some(vec![0]));
-        assert_eq!(decode_inline_object_reply(i64::from(crate::abi::FAILED)), None);
+        assert_eq!(
+            decode_inline_object_reply(i64::from(crate::abi::FAILED)),
+            None
+        );
         // Any heap pointer below 2 GiB has top bit 0 and must not match the inline range.
         let heap = crate::abi::pack(0x1000, 16) as i64;
         assert_eq!(decode_inline_object_reply(heap), None);

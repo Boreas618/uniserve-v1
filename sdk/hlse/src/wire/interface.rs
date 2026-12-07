@@ -11,9 +11,9 @@
 
 use std::marker::PhantomData;
 
+pub use hlse_core::Access;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-pub use hlse_core::Access;
 
 use crate::decision::{Brand, Pick};
 use crate::{Error, Result, abi, base};
@@ -169,10 +169,7 @@ mod table {
             const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn register<I: Interface + ?Sized + 'static>(
-        key: &str,
-        mut implementation: Box<I>,
-    ) {
+    pub(super) fn register<I: Interface + ?Sized + 'static>(key: &str, mut implementation: Box<I>) {
         let handler: Handler = Box::new(move |method, input| {
             match I::dispatch(implementation.as_mut(), method, input) {
                 Ok(output) => output,

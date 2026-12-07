@@ -56,8 +56,8 @@ mod ops_admit;
 mod ops_basic;
 mod ops_commit;
 mod ops_fault;
-mod ops_move;
 mod ops_forward;
+mod ops_move;
 mod ops_reserve;
 mod ops_tier;
 mod safety;
@@ -66,7 +66,7 @@ mod spec;
 mod tests;
 mod types;
 
+pub use keys::Chained;
 #[cfg(verus_keep_ghost)]
 pub use spec::*;
-pub use keys::Chained;
 pub use types::*;

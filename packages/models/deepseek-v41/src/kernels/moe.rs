@@ -34,7 +34,10 @@ const MOE_DN_SM100: Source = Source::Cuda {
 /// updates.
 const MOE_SHARED_UP_SM100: Source = Source::Cuda {
     files: &[
-        hlse::kernel_file!("moe_shared_up_sm100_build.py", "moe_shared_up_sm100_build.py"),
+        hlse::kernel_file!(
+            "moe_shared_up_sm100_build.py",
+            "moe_shared_up_sm100_build.py"
+        ),
         hlse::kernel_file!("moe_shared_up_sm100.cu", "moe_shared_up_sm100.cu"),
     ],
     module: "moe_shared_up_sm100_build",

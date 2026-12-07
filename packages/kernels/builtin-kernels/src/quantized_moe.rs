@@ -48,10 +48,7 @@ use crate::triton::{
 };
 
 const NVFP4_ALPHAS: Source = Source::Triton {
-    files: &[hlse::kernel_file!(
-        "nvfp4_alphas.py",
-        "moe/nvfp4_alphas.py"
-    )],
+    files: &[hlse::kernel_file!("nvfp4_alphas.py", "moe/nvfp4_alphas.py")],
     module: "nvfp4_alphas",
     kernel: "_nvfp4_alphas_kernel",
 };
@@ -955,10 +952,7 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
 
         let publish = if a.publish_mode != 0 {
             let axis = Axis::of(a.publish_axis as u32).ok_or_else(|| {
-                Error::new(format!(
-                    "{NAME}: unknown publish_axis {}",
-                    a.publish_axis
-                ))
+                Error::new(format!("{NAME}: unknown publish_axis {}", a.publish_axis))
             })?;
             if a.publish_mode != 2 {
                 return Err(Error::new(format!(

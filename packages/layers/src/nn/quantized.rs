@@ -89,7 +89,10 @@ impl Share {
 
     /// The selection of the share's entries.
     fn selection(&self) -> [(usize, &[Range<usize>]); 2] {
-        [(0, self.rows.as_slice()), (1, std::slice::from_ref(&self.columns))]
+        [
+            (0, self.rows.as_slice()),
+            (1, std::slice::from_ref(&self.columns)),
+        ]
     }
 
     /// The share's entries of the tensor at `position`, of `columns` columns a row in this
@@ -179,9 +182,14 @@ impl Weight {
         let scalar = |leaf: &str| tensor_scale(module.at(leaf));
 
         match quantization.scheme(module)? {
-            Scheme::Dense => Ok(Self::Dense(share.read(module.at("weight"), Layout::ROW_MAJOR)?)),
+            Scheme::Dense => Ok(Self::Dense(
+                share.read(module.at("weight"), Layout::ROW_MAJOR)?,
+            )),
             Scheme::Fp8 => Ok(Self::Fp8 {
-                weight: share.read(module.at("weight").with_dtype(DType::Fp8), Layout::ROW_MAJOR)?,
+                weight: share.read(
+                    module.at("weight").with_dtype(DType::Fp8),
+                    Layout::ROW_MAJOR,
+                )?,
                 scale: scalar("weight_scale")?,
                 input: scalar("input_scale")?,
             }),
@@ -224,8 +232,10 @@ impl Weight {
                 // The table holds one scale per block of the matrix; a share's run may end with
                 // the matrix, inside a block.
                 Ok(Self::Dequant {
-                    values: share
-                        .read(module.at("weight").with_dtype(DType::Fp8), Layout::ROW_MAJOR)?,
+                    values: share.read(
+                        module.at("weight").with_dtype(DType::Fp8),
+                        Layout::ROW_MAJOR,
+                    )?,
                     scales: share.blocks((block, block))?.read(
                         module.at("weight_scale").with_dtype(DType::F32),
                         Layout::ROW_MAJOR,

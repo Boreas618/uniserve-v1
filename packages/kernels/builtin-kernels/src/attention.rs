@@ -1764,7 +1764,13 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 coords,
                 a.scale,
             )?;
-            return stage(&staged_out, a.out, coords.queries, (coords.span, width), false);
+            return stage(
+                &staged_out,
+                a.out,
+                coords.queries,
+                (coords.span, width),
+                false,
+            );
         }
         attend(
             NAME,
@@ -1910,7 +1916,11 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && trtllm_matches(
                 capability,
                 (
-                    if query_fp8 { DType::Fp8 } else { a.query.dtype() },
+                    if query_fp8 {
+                        DType::Fp8
+                    } else {
+                        a.query.dtype()
+                    },
                     cache_dtype,
                     a.query.dtype(),
                 ),
@@ -2027,9 +2037,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 (false, true, false, _, 2) => "hlse_rope_kv_stage_128_f32w_bf16kv_v16_w4",
                 (false, true, false, _, 1) => "hlse_rope_kv_stage_128_f32w_bf16kv_w4",
                 (false, true, false, _, _) => "hlse_rope_kv_stage_128_f32w_bf16kv",
-                (false, false, true, true, 2) => {
-                    "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4"
-                }
+                (false, false, true, true, 2) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4",
                 (false, false, true, true, 1) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
                 (false, false, true, true, _) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q",
                 (false, false, true, false, 2) => "hlse_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
@@ -2041,9 +2049,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 (true, true, true, true, 2) => {
                     "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_v16_w4"
                 }
-                (true, true, true, true, 1) => {
-                    "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_w4"
-                }
+                (true, true, true, true, 1) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_w4",
                 (true, true, true, true, _) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q",
                 (true, true, true, false, 2) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_v16_w4",
                 (true, true, true, false, 1) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_w4",
@@ -2054,18 +2060,12 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 (true, false, true, true, 2) => {
                     "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_v16_w4"
                 }
-                (true, false, true, true, 1) => {
-                    "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_w4"
-                }
+                (true, false, true, true, 1) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_w4",
                 (true, false, true, true, _) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q",
-                (true, false, true, false, 2) => {
-                    "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_v16_w4"
-                }
+                (true, false, true, false, 2) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_v16_w4",
                 (true, false, true, false, 1) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_w4",
                 (true, false, true, false, _) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv",
-                (true, false, false, _, 2) => {
-                    "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_v16_w4"
-                }
+                (true, false, false, _, 2) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_v16_w4",
                 (true, false, false, _, 1) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_w4",
                 (true, false, false, _, _) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv",
             };
@@ -2410,8 +2410,7 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
                 a.layers, a.kv_heads
             )));
         }
-        if a.key_weights.shape() != [a.layers, head_dim]
-            || a.key_weights.strides() != [head_dim, 1]
+        if a.key_weights.shape() != [a.layers, head_dim] || a.key_weights.strides() != [head_dim, 1]
         {
             return Err(Error::new(format!(
                 "{NAME}: key_weights is {:?} strides {:?}, contiguous [{}, {head_dim}] expected",
@@ -2511,14 +2510,8 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
             let cache_dtype = key_pages[0].blocks.dtype();
             let cache_strides = key_pages[0].blocks.strides();
             let num_pages = key_pages[0].blocks.shape()[0].min(val_pages[0].blocks.shape()[0]);
-            let unit_fp8 = trtllm_unit_fp8(
-                self.tactic,
-                capability,
-                DType::Bf16,
-                cache_dtype,
-                128,
-                page,
-            );
+            let unit_fp8 =
+                trtllm_unit_fp8(self.tactic, capability, DType::Bf16, cache_dtype, 128, page);
 
             let mut chunk_fast = (cache_kv_heads, cache_dim) == (a.kv_heads, 128)
                 && (cache_dtype == DType::Bf16 || unit_fp8)
@@ -2558,9 +2551,8 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
                 continue;
             }
 
-            let chunk_kv = a
-                .kv
-                .narrow(1, chunk_start * 2 * a.kv_heads, chunk_len * 2 * a.kv_heads)?;
+            let chunk_kv =
+                a.kv.narrow(1, chunk_start * 2 * a.kv_heads, chunk_len * 2 * a.kv_heads)?;
             let chunk_weights = a.key_weights.narrow(0, chunk_start, chunk_len)?;
             let v16_ok = tokens >= 256
                 && kv_stride.is_multiple_of(8)
