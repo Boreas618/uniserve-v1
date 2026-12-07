@@ -2023,8 +2023,15 @@ fn plan_load(
 ) -> Result<LoadPass> {
     let began = std::time::Instant::now();
     let inputs = step::ModelRunner::input_bytes(config, model.as_ref())?;
-    let stream =
-        Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
+    let co_resident = model_runner.launch.predecessor.is_some();
+    // Co-resident epoch replacements plan on the lowest CUDA stream priority so the GPU hardware
+    // scheduler always favors the live predecessor's default-priority decode stream.
+    let stream = if co_resident {
+        Stream::with_least_priority(device)
+    } else {
+        Stream::new(device)
+    }
+    .with_context(|| format!("creating device {}'s stream", device.0))?;
     let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
 
     let member = match union {
@@ -2065,11 +2072,21 @@ fn plan_load(
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
+    // Serialize co-resident `plan_load` walks per bucket across local ranks (no cross-rank
+    // collectives run during `Graphs::plan`) so at most one rank contends for the NVIDIA driver
+    // lock at a time while the predecessor is actively serving on the same GPUs.
+    static CO_RESIDENT_PLAN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
-        let cost = graphs
-            .plan(&runner, bucket, kernels)
-            .with_context(|| format!("planning bucket {bucket} at the rank's load"))?;
+        let cost = {
+            let _gate = co_resident.then(|| service::lock(&CO_RESIDENT_PLAN_GATE));
+            graphs
+                .plan(&runner, bucket, kernels)
+                .with_context(|| format!("planning bucket {bucket} at the rank's load"))?
+        };
+        if co_resident {
+            std::thread::yield_now();
+        }
         // The walk's time holds the plan entries' host work and their runs; the runs' own
         // share is `run_ms`.
         tracing::info!(

@@ -721,6 +721,49 @@ impl WeightBinding {
         self.each_of(None, label, work)
     }
 
+    /// Runs `work` on each local rank sequentially (one rank at a time, yielding between ranks)
+    /// for operations with no cross-rank collectives that contend on the NVIDIA driver lock beside
+    /// a live predecessor (e.g. co-resident `instantiate_here`).
+    fn each_serial<T: Send + 'static>(
+        &self,
+        label: &str,
+        work: impl Fn(usize, &Rank) -> Work<T>,
+    ) -> Result<Vec<T>> {
+        let mut values = Vec::with_capacity(self.ranks.len());
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let (submission, produced) = {
+                let rank = lock(rank);
+                let work = work(index, &rank);
+                let (value, produced) = crossbeam_channel::bounded(1);
+                let submission = rank.worker().and_then(|worker| {
+                    worker.control(
+                        format!("{label} on rank {}", rank.rank),
+                        Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                            let _ = value.send(work(runners)?);
+                            Ok(())
+                        }),
+                    )
+                });
+                (submission, produced)
+            };
+            match submission?.wait() {
+                Status::Success(_) => {
+                    values.push(produced.recv().map_err(|_| {
+                        Error::State("a control operation ended without its value")
+                    })?);
+                }
+                Status::Failed(fault) => return Err(Error::Shared(fault)),
+                Status::Cancelled => {
+                    return Err(Error::State(
+                        "the rank's worker closed before it ran the operation",
+                    ));
+                }
+            }
+            std::thread::yield_now();
+        }
+        Ok(values)
+    }
+
     /// Runs the operation `work` makes for each rank of the worker groups `groups` (every rank
     /// for `None`), given its index among all ranks, as a control operation named `label` on the
     /// rank's worker, and returns each such rank's value in rank order.
@@ -1522,11 +1565,12 @@ impl WeightBinding {
         both(here, expect_unit(responses)).map(drop)
     }
 
-    /// [`Self::instantiate_graphs`] on this process's ranks, each on its worker, all at once:
-    /// every graph not yet instantiated is instantiated once inside its device's exclusive
-    /// measurement window (`Graphs::instantiate`), settling the exact NVML delta with OOM retry.
+    /// [`Self::instantiate_graphs`] on this process's ranks: concurrently on cold starts with
+    /// exclusive GPU ownership, and sequentially rank-by-rank on co-resident replacements
+    /// (`self.defer_cold`) so 4 ranks never hit the NVIDIA RM driver lock simultaneously while the
+    /// predecessor is actively serving.
     fn instantiate_here(&self) -> Result<()> {
-        self.each("instantiating the warm-up's graphs", |_, rank| {
+        let build = |_: usize, rank: &Rank| -> Work<()> {
             let (number, device) = (rank.rank, rank.device);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
                 let before = platform::private::process_bytes(device);
@@ -1547,7 +1591,12 @@ impl WeightBinding {
                 );
                 Ok(())
             })
-        })?;
+        };
+        if self.defer_cold {
+            self.each_serial("instantiating the warm-up's graphs", build)?;
+        } else {
+            self.each("instantiating the warm-up's graphs", build)?;
+        }
         Ok(())
     }
 

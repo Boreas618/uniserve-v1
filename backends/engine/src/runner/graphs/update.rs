@@ -1150,6 +1150,9 @@ impl Graphs {
         {
             if let Some(executable) = graph.executable.as_mut() {
                 executable.refresh_costs(device, &mut graph.costs)?;
+                // Yield between individual `cuGraphInstantiate` calls so a co-resident live
+                // predecessor can acquire the CUDA driver lock without multi-graph queuing.
+                std::thread::yield_now();
             }
         }
         Ok(())
