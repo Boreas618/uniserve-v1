@@ -389,7 +389,9 @@ fn release_region_tail(
     // `credit_freed` never subtracts this release from a fresh residual `Event::Reclaim` emitted
     // by the Storage Server after already accounting for the release.
     let pre_release_gens = lock(ctx.switch_host).snapshot_gens(&candidate.touched_gpus);
-    let (from, withdrawn) = {
+    let (from, withdrawn) = if candidate.unsegmented {
+        (release_from, Ok(()))
+    } else {
         let mut head = lock(ctx.head);
         epoch::withdraw_from_reclaim(&mut head, candidate.index, release_from, candidate.retained)
     };
@@ -583,6 +585,7 @@ struct ReclaimCandidate {
     name: String,
     number: u8,
     retained: bool,
+    unsegmented: bool,
     scheduler: usize,
     reserved: u32,
     part_bytes: u64,
@@ -717,14 +720,16 @@ pub(super) fn reclaim_gpu_with_budgets(
                 device_regs.get(1).or_else(|| device_regs.first()).copied()
             })
             .collect();
+        let dual_mutable = epoch::dual_mutable_regions(open);
         for index in epoch::kv_regions(open) {
-            let (Some(stated), Some(&(number, _)), Some(table)) = (
-                open.regions.get(index),
-                opened.regions.get(index),
-                opened.segments.get(index),
-            ) else {
+            let (Some(stated), Some(&(number, _))) =
+                (open.regions.get(index), opened.regions.get(index))
+            else {
                 continue;
             };
+            let unsegmented = dual_mutable.contains(&index);
+            let groups = epoch::groups_of(open, index);
+            let table = epoch::region_segment_table(open, opened, binding, index, number, &groups)?;
             if table.len() <= 1 {
                 continue;
             }
@@ -743,7 +748,6 @@ pub(super) fn reclaim_gpu_with_budgets(
             if releasable_units == 0 {
                 continue;
             }
-            let groups = epoch::groups_of(open, index);
             let rooms = binding.device_rooms(&groups, number)?;
             // If the binding has ranks (real serving), only touch regions that include `gpu`;
             // in rankless CPU tests (`rooms.is_empty()`), use `stated.part_bytes`.
@@ -762,10 +766,11 @@ pub(super) fn reclaim_gpu_with_budgets(
                 name: stated.name.clone(),
                 number,
                 retained,
+                unsegmented,
                 scheduler,
                 reserved: stated.reserved,
                 part_bytes: stated.part_bytes,
-                table: table.clone(),
+                table,
                 groups,
                 unit_bytes,
                 touched_gpus,

@@ -26,7 +26,10 @@ const QUEUE: (u32, u16) = (CLIENT, 0);
 
 enum QueuedMsg {
     Resized(u64),
-    Upcall { alloc: Option<Allocate>, req_sz: u64 },
+    Upcall {
+        alloc: Option<Allocate>,
+        req_sz: u64,
+    },
 }
 
 struct ResizeRig {
@@ -123,23 +126,35 @@ impl ResizeRig {
         let nums = pool.admit(CLIENT, &open).expect("admit dual arena");
         let rw = nums[0].0;
         let ro = nums[1].0;
-        let rw_segs: Vec<(Segment, u32)> = (0..rw_pages)
-            .map(|o| (Segment { epoch: 1, ordinal: o }, 1))
-            .collect();
+        // Dual-arena `kv_rw` is epoch-private and unsegmented (full `[0, rw_pages)` quota seeded
+        // at `admit` with 0 entries in `BufferPool::segments`); only shared `kv_ro` takes segments.
         let ro_segs: Vec<(Segment, u32)> = (0..ro_limit)
-            .map(|o| (Segment { epoch: 1, ordinal: 100 + o }, 1))
+            .map(|o| {
+                (
+                    Segment {
+                        epoch: 1,
+                        ordinal: 100 + o,
+                    },
+                    1,
+                )
+            })
             .collect();
-        pool.grant_segments(rw, 0, &rw_segs).expect("grant rw");
         pool.grant_segments(ro, 0, &ro_segs).expect("grant ro");
         pool.take(
             QUEUE,
             RequestId(1),
-            Request::Resize { arena: u32::from(rw), bytes: u64::from(rw_pages) * PAGE },
+            Request::Resize {
+                arena: u32::from(rw),
+                bytes: u64::from(rw_pages) * PAGE,
+            },
         );
         pool.take(
             QUEUE,
             RequestId(2),
-            Request::Resize { arena: u32::from(ro), bytes: SCALE * PAGE },
+            Request::Resize {
+                arena: u32::from(ro),
+                bytes: SCALE * PAGE,
+            },
         );
         while pool.next_completion().is_some() {}
         while pool.next_asked().is_some() {}
@@ -185,7 +200,14 @@ impl ResizeRig {
         let ow = self.next_owner;
         self.next_owner += 1;
         let rid = self.next_id();
-        self.pool.take(QUEUE, rid, Request::Attach { owner: OwnerId(ow), group: GroupId(0) });
+        self.pool.take(
+            QUEUE,
+            rid,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+        );
         self.drain_immediate(false);
         let stamp = self.pool.group_completed(CLIENT, GroupId(0)).unwrap() + 1;
         let rid = self.next_id();
@@ -276,7 +298,14 @@ impl ResizeRig {
         let ow = self.next_owner;
         self.next_owner += 1;
         let rid = self.next_id();
-        self.pool.take(QUEUE, rid, Request::Attach { owner: OwnerId(ow), group: GroupId(0) });
+        self.pool.take(
+            QUEUE,
+            rid,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+        );
         self.drain_immediate(true);
         let stamp = self.pool.group_completed(CLIENT, GroupId(0)).unwrap() + 1;
         let rid = self.next_id();

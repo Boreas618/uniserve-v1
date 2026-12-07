@@ -136,28 +136,23 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(opened.regions[kv_ro].1, 0);
     assert_eq!(opened.regions[usize::from(group.slots)].1, SLOTS);
 
-    // The rank creates the segments that cover its physical units across `[kv_rw, kv_ro]`
-    // (conserving exact physical segments: with `units == 1`, `rw = 1, ro = 0`), keyed by its
-    // epoch, and the head grants them.
+    // In dual-arena mode (`[kv_rw, kv_ro]`), `kv_rw` is epoch-private and unsegmented (0 segments
+    // granted to `BufferPool::segments`); only shared `kv_ro` segments are granted (`units == 1`
+    // reserves all physical segments for `MutableArena`, so `ro_segments` is empty here too).
     let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     assert_eq!(created.len(), 2);
     let (region, segments) = &created[0];
     let (ro_region, ro_segments) = &created[1];
     assert_eq!(*region, open.regions[kv].name);
     assert_eq!(*ro_region, open.regions[kv_ro].name);
-    let mut next = 0;
-    for &(segment, first, count) in segments {
-        assert_eq!(segment.epoch, launch.epoch);
-        assert_eq!(first, next);
-        next += count;
-    }
+    assert!(segments.is_empty(), "dual kv_rw must stay unsegmented");
     let mut ro_next = 0;
     for &(segment, first, count) in ro_segments {
         assert_eq!(segment.epoch, launch.epoch);
         assert_eq!(first, ro_next);
         ro_next += count;
     }
-    assert_eq!(next + ro_next, units);
+    assert!(ro_next <= units);
     client.grant(region, segments).unwrap();
     client.grant(ro_region, ro_segments).unwrap();
 
@@ -327,8 +322,9 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let server = StorageServer::start();
     let launch = launch();
 
-    // The lost process's start: its rank creates the three segments partitioned across
-    // `[kv_rw, kv_ro]` (`ro = 2, rw = 1`, total `3 == HELD`), and its head grants both.
+    // The lost process's start: `kv_rw` stays unsegmented (`segments == []`, epoch-private),
+    // while `kv_ro` receives the shared `ImmutableArena` segments (`ro = 2` out of `HELD = 3`),
+    // and its head grants `ro_segments`.
     let mut ranks = loaded(&launch);
     text_rank(&mut ranks).units = NUMBERING;
     text_rank(&mut ranks).first = HELD;
@@ -342,9 +338,10 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     assert_eq!(created.len(), 2);
     let (region, segments) = created[0].clone();
     let (ro_region, ro_segments) = created[1].clone();
-    assert_eq!(segments.len() + ro_segments.len(), HELD as usize);
+    assert!(segments.is_empty(), "dual kv_rw must stay unsegmented");
+    let (expected_ro, _) = crate::memory::pool::initial_dual_seed(NUMBERING, (0, 0), HELD);
+    assert_eq!(ro_segments.len(), expected_ro as usize);
     let ro_held = ro_segments.len() as u32;
-    let rw_held = segments.len() as u32;
     lost.grant(&region, &segments).unwrap();
     lost.grant(&ro_region, &ro_segments).unwrap();
 
@@ -383,8 +380,9 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     assert_eq!(plane_segments_of(&relaunched), given_back);
     head.close().unwrap();
 
-    // A successor epoch of the same layout maps the same three segments and creates the five
-    // past them that its quota holds across `[kv_rw, kv_ro]`, as segments of its own epoch.
+    // A successor epoch of the same layout maps the same shared `ImmutableArena` segments and
+    // creates the remaining `ro` segments past them that its quota holds as segments of its own
+    // epoch, while keeping `kv_rw` unsegmented (epoch-private).
     let mut successor = launch.clone();
     successor.epoch = launch.epoch + 1;
     let mut successors = loaded(&successor);
@@ -394,22 +392,13 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let mut next = engine_head(&server, successor.epoch, successor.engine);
     let _next_pairs = next.open(successor_open.clone()).unwrap();
     let successor_opened = next.session().unwrap().1.clone();
-    assert_eq!(successor_opened.segments[kv], segments);
+    assert!(successor_opened.segments[kv].is_empty());
     assert_eq!(successor_opened.segments[kv_ro], ro_segments);
 
     let created = open_ranks(&mut successors, &successor_open, &successor_opened).unwrap();
     assert_eq!(created.len(), 2);
-    let (target_ro, target_rw) =
-        crate::memory::pool::initial_dual_seed(NUMBERING, (0, 0), NUMBERING);
-    let past_rw: Vec<(u64, u32)> = created[0]
-        .1
-        .iter()
-        .map(|(segment, ..)| (segment.epoch, segment.ordinal))
-        .collect();
-    let own_rw: Vec<(u64, u32)> = (rw_held..target_rw)
-        .map(|ordinal| (successor.epoch, ordinal))
-        .collect();
-    assert_eq!(past_rw, own_rw);
+    let (target_ro, _) = crate::memory::pool::initial_dual_seed(NUMBERING, (0, 0), NUMBERING);
+    assert!(created[0].1.is_empty(), "dual kv_rw must stay unsegmented");
     let past_ro: Vec<(u64, u32)> = created[1]
         .1
         .iter()
@@ -419,7 +408,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
         .map(|ordinal| (successor.epoch, ordinal))
         .collect();
     assert_eq!(past_ro, own_ro);
-    assert_eq!(past_rw.len() + past_ro.len(), (NUMBERING - HELD) as usize);
+    assert_eq!(past_ro.len(), (target_ro - ro_held) as usize);
     next.close().unwrap();
 }
 

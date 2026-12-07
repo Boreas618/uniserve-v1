@@ -109,6 +109,7 @@ pub(crate) struct PageTable {
     pub(crate) ledger: QueueId,
     pub(crate) arena: u8,
     pub(crate) set: usize,
+    pub(crate) writer: ClientId,
     pub(crate) pages: Vec<Location>,
 }
 
@@ -2439,7 +2440,13 @@ impl BufferPool {
     {
         let class = shape.class;
         let pages = &shape.pages;
-        let paged = PageTable { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
+        let paged = PageTable {
+            ledger: shape.ledger,
+            arena: shape.region,
+            set,
+            writer: client,
+            pages: Vec::new(),
+        };
         // The owner's table and the placement each hold the block.
         let encoding = self.representation(client, class);
         let bid = self.alloc_paged_block(class, encoding, valid, paged);
@@ -2682,7 +2689,9 @@ impl BufferPool {
                 return Err(Cause::Class);
             }
         }
+        let prev_client = self.ledgers.val_at(lidx).lessee().0;
         let arenas = self.ledgers.val_at(lidx).arenas();
+        let mut arena_ids: Vec<u32> = Vec::with_capacity(arenas.len());
         let mut a: usize = 0;
         while a < arenas.len()
             invariant
@@ -2690,18 +2699,82 @@ impl BufferPool {
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
-                0 <= a,
+                0 <= a <= arenas@.len(),
             decreases arenas@.len() - a,
         {
             let index = arenas[a].index();
             if index > 255 || !self.maps_arena(queue.0, index as u8) {
                 return Err(Cause::Class);
             }
+            arena_ids.push(index);
             a = a + 1;
         }
         let effects = self.ledger_take(ledger, arena::Input::Lease { lessee: queue });
         self.apply(effects);
+        if prev_client != queue.0 {
+            self.purge_dual_mutable_on_takeover(ledger, arena_ids.as_slice());
+        }
         Ok(Some(Completion::Done))
+    }
+
+    /// On a cross-session `Lease` takeover of `ledger`, evicts any unheld cached blocks still
+    /// residing in an epoch-private dual mutable arena (`kv_rw`), drops queued publish retries for
+    /// `ledger` so the new session never copies uninitialized bytes from its fresh `MutableArena`
+    /// into `ImmutableArena`, and returns due pages immediately. Published blocks in
+    /// `ImmutableArena` (`kv_ro`) remain untouched.
+    pub(crate) fn purge_dual_mutable_on_takeover(
+        &mut self,
+        ledger: QueueId,
+        arenas: &[u32],
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut any_dual = false;
+        let mut a: usize = 0;
+        while a < arenas.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= a <= arenas@.len(),
+            decreases arenas@.len() - a,
+        {
+            let index = arenas[a];
+            if index <= 255 && self.immutable_region_for(index as u8).is_some() {
+                any_dual = true;
+                self.evict_past(index as u8, 0);
+            }
+            a = a + 1;
+        }
+        if any_dual {
+            let mut saved = self.take_unpublished();
+            let mut kept: Vec<UnpublishedItem> = Vec::new();
+            while saved.len() > 0
+                invariant
+                    0 <= saved@.len(),
+                decreases saved@.len(),
+            {
+                let item = saved.remove(0);
+                if item.ledger.0 != ledger.0 || item.ledger.1 != ledger.1 {
+                    kept.push(item);
+                }
+            }
+            self.restore_unpublished(kept);
+            self.return_due();
+        }
     }
 
     /// Spec predicate: page location `loc` lies in `arena` and extends strictly past `bytes`.
@@ -3470,10 +3543,31 @@ impl BufferPool {
         let now = self.regions[region as usize].units();
         if wanted > now {
             let peer_cap = self.active_peer_cap(queue.0, region);
-            let eff_wanted = match peer_cap {
+            let mut eff_wanted = match peer_cap {
                 Some(cap) if cap < wanted => cap,
                 _ => wanted,
             };
+            // Dual-arena partners `[kv_rw, kv_ro]` share one physical segment pool of capacity
+            // `span.1 - span.0`: enforce `units(region) + units(peer) <= span.1 - span.0`.
+            if let Some(peer) = self.dual_peer(region) {
+                let r_idx = region as usize;
+                let p_idx = peer as usize;
+                if p_idx < self.regions.len() {
+                    let r_span = self.regions[r_idx].span();
+                    let p_span = self.regions[p_idx].span();
+                    if r_span.0 == p_span.0
+                        && r_span.1 == p_span.1
+                        && self.regions[r_idx].unit_bytes == self.regions[p_idx].unit_bytes
+                    {
+                        let total_cap = super::util::sat_sub_u32(r_span.1, r_span.0);
+                        let dual_cap =
+                            super::util::sat_sub_u32(total_cap, self.regions[p_idx].units());
+                        if dual_cap < eff_wanted {
+                            eff_wanted = dual_cap;
+                        }
+                    }
+                }
+            }
             let mut grown: u32 = 0;
             if eff_wanted > now {
                 let delta = eff_wanted - now;
@@ -3705,7 +3799,13 @@ impl BufferPool {
         {
             let ghost pre_blocks = blocks@;
             let ghost pre_listed = listed@;
-            let paged = PageTable { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
+            let paged = PageTable {
+            ledger: shape.ledger,
+            arena: shape.region,
+            set,
+            writer: client,
+            pages: Vec::new(),
+        };
             let bid = self.alloc_paged_block(class, encoding, valid, paged);
             // The caller holds the block with no ownership of its own: a copy's write.
             self.disown_block(bid);

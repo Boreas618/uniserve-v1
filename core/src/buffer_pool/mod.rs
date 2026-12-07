@@ -17243,6 +17243,45 @@ impl BufferPool {
         blocks
     }
 
+    /// Whether paged block `bid` holds any page still sitting in an epoch-private dual mutable
+    /// arena (`kv_rw`, where `immutable_region_for(r).is_some()`) written by a different session
+    /// (`paged.writer != client`). Each engine epoch maps its own private `MutableArena`, so
+    /// another session must never pin an unpublished `kv_rw` block; published blocks whose pages
+    /// lie in `ImmutableArena` (`kv_ro`) remain freely shareable across sessions.
+    fn block_in_foreign_dual_mutable(&self, client: ClientId, bid: BlockId) -> bool
+        requires
+            self.inv(),
+    {
+        if bid >= self.blocks.len() {
+            return false;
+        }
+        let paged = match &self.blocks[bid] {
+            Some(block) => match &block.paged {
+                Some(paged) => paged,
+                None => return false,
+            },
+            None => return false,
+        };
+        if paged.writer == client {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            invariant
+                self.inv(),
+                0 <= i <= paged.pages@.len(),
+            decreases paged.pages@.len() - i,
+        {
+            if let crate::storage::Location::Page(p) = paged.pages[i] {
+                if p.arena <= 255 && self.immutable_region_for(p.arena as u8).is_some() {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
     /// The device copy of a key that a group of a session may use.
     pub(crate) fn usable(
         &self,
@@ -17304,6 +17343,7 @@ impl BufferPool {
                 && bytes32_eq(&held.1, &wanted.1)
                 && self.block_valid(bid).meets(memory)
                 && self.visible(maker, client)
+                && !self.block_in_foreign_dual_mutable(client, bid)
             {
                 proof {
                     self.cache.lemma_wf_lens();
