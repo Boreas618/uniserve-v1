@@ -214,6 +214,18 @@ impl Scheduler {
             self.asked_idle.retain(|key| !stale.contains(key));
         }
         self.perform();
+        self.retry_drain_shrink(false);
+        self.respond_to_drain();
+    }
+
+    /// Whether the scheduler tracks any published or pending/kept/aside cached block keys that a
+    /// server-side shrink (`evict_past`) could have evicted without emitting `Completion::Evicted`.
+    pub(in crate::scheduler) fn has_cached_evictables(&self) -> bool {
+        !self.blocks.published().is_empty()
+            || !self.pending_evicts.is_empty()
+            || !self.kept.is_empty()
+            || !self.aside.is_empty()
+            || !self.asked_idle.is_empty()
     }
 
     /// Asks the pool for its catalogue once a bound's shrink took the cached blocks past the

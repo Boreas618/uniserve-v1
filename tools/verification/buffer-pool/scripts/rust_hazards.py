@@ -476,6 +476,51 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             ),
         ),
         shared_hazards.HazardSpec(
+            name="DuplicateCrossLedgerPublishOrphansRo",
+            expected_prop="DualArenaCrossLedgerNoOrphan",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="                self.remove_unpublished_for_block(bid);\n"
+                    "                self.publish_block_if_dual(OwnerId(0), class, 0, bid);",
+                    new="                self.publish_block_if_dual(OwnerId(0), class, 0, bid);",
+                ),
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="                    if self.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {",
+                    new="                    if false && self.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {",
+                ),
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="            self.cancel_external_publish_in(ro_ledger, from);",
+                    new="            let _ = (ro_ledger, from);",
+                ),
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="                if let Location::Page(q) = to {\n"
+                    "                    let mut rel: Vec<Page> = Vec::new();\n"
+                    "                    rel.push(q);\n"
+                    "                    let _ = self.ledger_take(\n"
+                    "                        ro_ledger,\n"
+                    "                        arena::Input::Release { block: set, pages: rel, after: Vec::new() },\n"
+                    "                    );\n"
+                    "                }",
+                    new="                let _ = (ro_ledger, set, to);",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="RetryUnpublishedRacesRwCompaction",
+            expected_prop="DualArenaPublishCompactionExclusion",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/pages.rs",
+                    old="                    if rw_moving {",
+                    new="                    if false && rw_moving {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
             name="LoadSkipsDualPublish",
             expected_prop="HostLoadRelocatesToImmutable",
             mutations=(

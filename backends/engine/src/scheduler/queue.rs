@@ -1351,6 +1351,11 @@ impl Pair {
         }
     }
 
+    /// Whether any pool-initiated move is queued waiting to be mapped onto a worker group.
+    pub(super) fn has_moves(&self) -> bool {
+        !self.moves.is_empty()
+    }
+
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
     /// per group in this step (`worker_config.copy_budget`) for groups where `may_start` allows
     /// starting a new slice: a move larger than the budget starts alone, and a group whose budget

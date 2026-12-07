@@ -114,6 +114,16 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
         "StoreEnd::Skipped => {}",
     ),
     (
+        "DrainShrinkRelistCatalogue",
+        "backends/engine/src/scheduler/mod.rs",
+        "if asked < given && self.draining.is_some() && self.has_cached_evictables() {",
+    ),
+    (
+        "DrainShrinkNoAsideSpin",
+        "backends/engine/src/scheduler/mod.rs",
+        "if !progressed && drain.retry_shrink_at.is_some_and(|at| Instant::now() < at) {",
+    ),
+    (
         "StoreLoop",
         "backends/engine/src/scheduler/serving/mod.rs",
         "if !self.hosted.contains(&class) || self.offered.contains(&key) {",

@@ -2025,6 +2025,323 @@ fn main() {
     }
 
     // =========================================================================
+    // 14b. `DuplicateCrossLedgerPublishOrphansRo` (`DualArenaCrossLedgerNoOrphan`)
+    //      and `RetryUnpublishedRacesRwCompaction` (`DualArenaPublishCompactionExclusion`):
+    //      In dual-arena split-ledger mode (`[kv_rw, kv_ro]`), compacting an
+    //      unpublished block in `kv_rw` (`p1 -> p2`) and subsequently freeing a
+    //      page in `kv_ro` (`retry_unpublished`) must never enqueue a duplicate
+    //      cross-ledger `Publish` or race an in-flight `kv_rw` compaction, so
+    //      `Resize(kv_ro, 0)` always shrinks cleanly to `0` with zero orphaned
+    //      `Hold::Live` pages.
+    // =========================================================================
+    {
+        let make_dual = || {
+            let mut open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions: vec![
+                    OpenRegion {
+                        name: "kv-rw-1".to_owned(),
+                        tier: Medium::Device,
+                        space: "dev-rw-1".to_owned(),
+                        unit_bytes: PAGE,
+                        part_bytes: PAGE,
+                        reserved: 0,
+                        units: 0,
+                        limit: 4,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    OpenRegion {
+                        name: "kv-ro".to_owned(),
+                        tier: Medium::Device,
+                        space: "kv-ro".to_owned(),
+                        unit_bytes: PAGE,
+                        part_bytes: PAGE,
+                        reserved: 0,
+                        units: 0,
+                        limit: 4,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    rows("slots".to_owned(), "slot-space".to_owned(), 2),
+                ],
+                classes: vec![kv_class(None)],
+                trajectory: 0,
+                groups: vec![hlse_core::storage::Group {
+                    id: GroupId(0),
+                    memory: "process a".to_owned(),
+                    slots: 2,
+                    regions: vec![vec![0, 1]],
+                    receives: Vec::new(),
+                    parts: vec![vec![("host".to_owned(), 0)]],
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let mut pool = BufferPool::new((1_000_000, 1_000_000));
+            let nums = pool.admit(1, &open).expect("admit dual epoch");
+            let rw = nums[0].0;
+            let ro = nums[1].0;
+            open.regions[1].units = 1;
+            pool.grant_segments_for(
+                ro,
+                0,
+                &[(Segment { epoch: 1, ordinal: 0 }, 2)],
+                Some(1),
+            )
+            .expect("grant ro 1/0 (2 units)");
+            let q1 = (1u32, 0u16);
+            pool.take(q1, RequestId(1), Request::Resize { arena: u32::from(rw), bytes: 2 * PAGE });
+            let _ = pool.next_completion();
+            pool.take(q1, RequestId(2), Request::Resize { arena: u32::from(ro), bytes: PAGE });
+            let _ = pool.next_completion();
+            pool.take(q1, RequestId(3), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
+            let _ = pool.next_completion();
+            pool.take(
+                q1,
+                RequestId(4),
+                Request::Grow {
+                    group: GroupId(0),
+                    stamp: 1,
+                    items: vec![(OwnerId(1), vec![(0, 2)])],
+                },
+            );
+            let mut alloc = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    alloc = Some(a);
+                }
+            }
+            Machine::take(&mut pool, alloc.expect("grow alloc").answer(vec![Some(0), Some(PAGE)]));
+            let _ = pool.next_completion();
+            // Commit A -> publishes into ro offset 0 (fills ro 1/1, frees rw offset 0).
+            pool.take(
+                q1,
+                RequestId(5),
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 0,
+                    key: Key([11u8; 32]),
+                    tokens: 16,
+                    after: Vec::new(),
+                },
+            );
+            let _ = pool.next_completion();
+            let mut pub_a = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    pub_a = Some(a);
+                }
+            }
+            Machine::take(&mut pool, pub_a.expect("pub A").answer(vec![Some(0)]));
+            let mut mv_a = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Move(m) = out {
+                    mv_a = Some(m);
+                }
+            }
+            Machine::take(&mut pool, mv_a.expect("mv A").finished(true, Vec::new()));
+            while pool.next_asked().is_some() {}
+            // Commit B while ro is full -> parks in `unpublished` at `(rw, PAGE)`.
+            pool.take(
+                q1,
+                RequestId(6),
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 1,
+                    key: Key([12u8; 32]),
+                    tokens: 16,
+                    after: Vec::new(),
+                },
+            );
+            let _ = pool.next_completion();
+            let mut pub_b = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    pub_b = Some(a);
+                }
+            }
+            Machine::take(&mut pool, pub_b.expect("pub B").answer(vec![None]));
+            while pool.next_asked().is_some() {}
+            pool.take(
+                q1,
+                RequestId(7),
+                Request::Detach { owner: OwnerId(1), after: Vec::new() },
+            );
+            let _ = pool.next_completion();
+            (pool, q1, rw, ro)
+        };
+
+        // Sub-case (a): Compaction `p1 -> p2` finishes and publishes `p2`, then `Freed` on `ro`
+        // runs `retry_unpublished(ro)`. No duplicate publish may be queued and `Resize(ro, 0)`
+        // must shrink directly to `0`.
+        {
+            let (mut pool, q1, rw, ro) = make_dual();
+            let p1 = Page { arena: u32::from(rw), offset: PAGE, bytes: PAGE };
+            let p2 = Page { arena: u32::from(rw), offset: 0, bytes: PAGE };
+            pool.advance(1, GroupId(0), 1);
+            let mut mig_rw = None;
+            let mut others = Vec::new();
+            while let Some(out) = pool.next_asked() {
+                if let Output::Migrate(m) = out {
+                    if m.arena() == Some(u32::from(rw)) {
+                        mig_rw = Some(m);
+                    } else {
+                        others.push(m);
+                    }
+                }
+            }
+            for m in others {
+                Machine::take(&mut pool, m.answer(Vec::new()));
+            }
+            Machine::take(&mut pool, mig_rw.expect("rw migrate").answer(vec![(p1, Location::Page(p2))]));
+            let mut cmv = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Move(m) = out {
+                    cmv = Some(m);
+                }
+            }
+            Machine::take(&mut pool, cmv.expect("compact mv").finished(true, Vec::new()));
+            let mut pub1 = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    pub1 = Some(a);
+                }
+            }
+            let pub1 = pub1.expect("repoint publish #1");
+            // Grow `ro` to 2 pages while Publish #1 is open -> triggers `retry_unpublished(ro)`,
+            // and evict A so both offset 0 and offset PAGE are distinct free slots in `ro`.
+            pool.take(q1, RequestId(8), Request::Resize { arena: u32::from(ro), bytes: 2 * PAGE });
+            let _ = pool.next_completion();
+            let mut extra_allocs = Vec::new();
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    extra_allocs.push(a);
+                }
+            }
+            pool.take(q1, RequestId(9), Request::Evict { keys: vec![Key([11u8; 32])] });
+            let _ = pool.next_completion();
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    extra_allocs.push(a);
+                }
+            }
+            // Complete Publish #1 at offset PAGE (distinct from offset 0!).
+            Machine::take(&mut pool, pub1.answer(vec![Some(PAGE)]));
+            let mut mvs = Vec::new();
+            while let Some(out) = pool.next_asked() {
+                match out {
+                    Output::Move(m) => mvs.push(m),
+                    Output::Allocate(a) => extra_allocs.push(a),
+                    _ => {}
+                }
+            }
+            for mv in mvs {
+                Machine::take(&mut pool, mv.finished(true, Vec::new()));
+            }
+            // Drain any duplicate queued Publish #2 (if mutated) at free offset 0 to prove it
+            // orphans `(ro, 0)` as `Hold::Live` forever when the guards are disabled.
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    extra_allocs.push(a);
+                }
+            }
+            for dup in extra_allocs {
+                Machine::take(&mut pool, dup.answer(vec![Some(0)]));
+                let mut dup_mvs = Vec::new();
+                while let Some(out) = pool.next_asked() {
+                    if let Output::Move(m) = out {
+                        dup_mvs.push(m);
+                    }
+                }
+                for mv in dup_mvs {
+                    Machine::take(&mut pool, mv.finished(true, Vec::new()));
+                }
+                while pool.next_asked().is_some() {}
+            }
+            // Shrink `kv_ro` to 0: must return `bytes == 0` with zero orphaned `Hold::Live` pages.
+            pool.take(q1, RequestId(10), Request::Resize { arena: u32::from(ro), bytes: 0 });
+            match pool.next_completion() {
+                Some((_, RequestId(10), Completion::Resized { bytes: 0 })) => {}
+                other => fail(
+                    "DualArenaCrossLedgerNoOrphan",
+                    &format!("DuplicateCrossLedgerPublishOrphansRo: Resize(ro, 0) returned {other:?}"),
+                ),
+            }
+            assert!(pool.check().is_ok());
+        }
+
+        // Sub-case (b): `retry_unpublished(ro)` fires while `rw` compaction `p1 -> p2` is still
+        // in flight: it must defer instead of submitting a competing `Publish(p1)`.
+        {
+            let (mut pool, q1, rw, ro) = make_dual();
+            let p1 = Page { arena: u32::from(rw), offset: PAGE, bytes: PAGE };
+            let p2 = Page { arena: u32::from(rw), offset: 0, bytes: PAGE };
+            pool.advance(1, GroupId(0), 1);
+            let mut mig_rw = None;
+            let mut others = Vec::new();
+            while let Some(out) = pool.next_asked() {
+                if let Output::Migrate(m) = out {
+                    if m.arena() == Some(u32::from(rw)) {
+                        mig_rw = Some(m);
+                    } else {
+                        others.push(m);
+                    }
+                }
+            }
+            for m in others {
+                Machine::take(&mut pool, m.answer(Vec::new()));
+            }
+            Machine::take(&mut pool, mig_rw.expect("rw migrate").answer(vec![(p1, Location::Page(p2))]));
+            let mut cmv = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Move(m) = out {
+                    cmv = Some(m);
+                }
+            }
+            let cmv = cmv.expect("in-flight compact mv");
+            pool.take(q1, RequestId(8), Request::Evict { keys: vec![Key([11u8; 32])] });
+            let _ = pool.next_completion();
+            while let Some(out) = pool.next_asked() {
+                if matches!(out, Output::Allocate(_)) {
+                    fail(
+                        "DualArenaPublishCompactionExclusion",
+                        "RetryUnpublishedRacesRwCompaction: emitted Publish(p1) while p1 -> p2 compaction is in flight",
+                    );
+                }
+            }
+            Machine::take(&mut pool, cmv.finished(true, Vec::new()));
+            let mut pub_after = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    pub_after = Some(a);
+                }
+            }
+            Machine::take(&mut pool, pub_after.expect("publish p2").answer(vec![Some(0)]));
+            let mut mv_after = None;
+            while let Some(out) = pool.next_asked() {
+                if let Output::Move(m) = out {
+                    mv_after = Some(m);
+                }
+            }
+            Machine::take(&mut pool, mv_after.expect("mv p2").finished(true, Vec::new()));
+            while pool.next_asked().is_some() {}
+            pool.take(q1, RequestId(9), Request::Resize { arena: u32::from(ro), bytes: 0 });
+            if pool.next_completion() != Some((q1, RequestId(9), Completion::Resized { bytes: 0 })) {
+                fail(
+                    "DualArenaPublishCompactionExclusion",
+                    "Resize(ro, 0) did not reach 0 after deferred publish",
+                );
+            }
+            assert!(pool.check().is_ok());
+        }
+    }
+
+    // =========================================================================
     // 25. HardFaultPreservesRetainedImmutable:
     //     When the sole serving dual-arena session ends (`pool.end(1)`) while
     //     `kv_ro` still holds retained segments, `BufferPool` preserves `kv_ro`
