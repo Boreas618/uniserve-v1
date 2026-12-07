@@ -2154,3 +2154,240 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
         );
     }
 }
+
+#[test]
+fn cap_fresh_batches_bounds_long_prefixes_for_cross_layout_portability_and_preserves_short_rows() {
+    use super::replay::{PORTABLE_GOLDEN_ROW_TOKENS, cap_fresh_batches};
+
+    // 1. Long prompts (mirroring cross-host `TP4 -> TP8` `c8 x 8192` traffic where 3 x ~2100 tok
+    // fit in TP4's 2 GiB budget but forced TP8 to shrink to 3 x 128 tok, mismatching `batch_digest`)
+    // are bounded upfront to a contiguous real position-0 window of `PORTABLE_GOLDEN_ROW_TOKENS`
+    // while keeping `step_tokens` and `D = 4` real `followup_tokens` intact.
+    let long_batch = ReplayBatch {
+        seq: 209_167,
+        rows: [1_965_usize, 2_122, 2_280]
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let prefix: Vec<u32> = (0..len).map(|t| ((i * 7 + t) % 15 + 1) as u32).collect();
+                sample_row(
+                    i as u64 + 1,
+                    &prefix,
+                    &[9],
+                    &[1, 2, 3, 4],
+                    ReplayKind::Decode,
+                )
+            })
+            .collect(),
+    };
+    let capped = cap_fresh_batches(vec![long_batch.clone()], PORTABLE_GOLDEN_ROW_TOKENS);
+    assert_eq!(capped.len(), 1);
+    assert_eq!(capped[0].seq, long_batch.seq);
+    assert_eq!(capped[0].rows.len(), 3);
+    for (orig, trimmed) in long_batch.rows.iter().zip(&capped[0].rows) {
+        assert_eq!(trimmed.prefix_tokens.len(), PORTABLE_GOLDEN_ROW_TOKENS);
+        assert_eq!(
+            trimmed.prefix_tokens.as_slice(),
+            &orig.prefix_tokens[..PORTABLE_GOLDEN_ROW_TOKENS]
+        );
+        assert_eq!(trimmed.step_tokens.len(), 1);
+        assert_eq!(trimmed.followup_tokens.len(), 4);
+    }
+    // Re-applying the cap is idempotent so a successor reading the published batch gets the exact
+    // same `batch_digest`.
+    let recapped = cap_fresh_batches(capped.clone(), PORTABLE_GOLDEN_ROW_TOKENS);
+    assert_eq!(batch_digest(&recapped[0]), batch_digest(&capped[0]));
+
+    // 2. Short prompts (`<= PORTABLE_GOLDEN_ROW_TOKENS`, e.g. Sanitizer 6/6) are completely
+    // untouched with byte-identical `batch_digest`.
+    let short_batch = ReplayBatch {
+        seq: 1_608,
+        rows: [30_usize, 33, 31, 29]
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let toks: Vec<u32> = (0..len).map(|t| ((i + t) % 15 + 1) as u32).collect();
+                sample_row(i as u64 + 1, &[], &toks, &[5, 6, 7, 8], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let short_capped = cap_fresh_batches(vec![short_batch.clone()], PORTABLE_GOLDEN_ROW_TOKENS);
+    assert_eq!(batch_digest(&short_capped[0]), batch_digest(&short_batch));
+}
+
+#[test]
+fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
+    use super::numeric_gate::{CalibrationBaseline, GateTally, Verdict, evaluate_gate};
+    use super::replay::{ReplayPlan, SuiteOutputs, is_verbatim_row_prefix};
+    use super::worker::project_published_row_prefix;
+
+    // Mirror `TP4 (4 rows) -> TP2 (2 rows)` where the successor keeps verbatim rows `0..2` under
+    // `sanitizer_config.memory_limit = 2GiB`: verify both non-speculative Decode and speculative
+    // (`width = 4`) Prefill+Verify plans.
+    for speculate in [false, true] {
+        let mut shape = test_shape(16);
+        if speculate {
+            shape.decode = std::borrow::Cow::Borrowed("verify");
+            shape.drafts = 3;
+        }
+        let page = 16_u32;
+        let vocab = 6_usize;
+
+        let full_batch = ReplayBatch {
+            seq: 67_753,
+            rows: (0..4_usize)
+                .map(|i| {
+                    let toks: Vec<u32> = (0..64).map(|t| ((i * 5 + t) % 15 + 1) as u32).collect();
+                    if speculate {
+                        sample_row(i as u64 + 1, &[], &toks, &[1, 2, 3, 4], ReplayKind::Prefill)
+                    } else {
+                        sample_row(
+                            i as u64 + 1,
+                            &toks,
+                            &[((i % 15) + 1) as u32],
+                            &[2, 3, 4, 5],
+                            ReplayKind::Decode,
+                        )
+                    }
+                })
+                .collect(),
+        };
+        let narrowed_batch = ReplayBatch {
+            seq: full_batch.seq,
+            rows: full_batch.rows[..2].to_vec(),
+        };
+        assert!(is_verbatim_row_prefix(&narrowed_batch, &full_batch));
+        assert!(!is_verbatim_row_prefix(&full_batch, &full_batch));
+
+        let mut mutated = narrowed_batch.clone();
+        mutated.rows[1].step_tokens[0] ^= 1;
+        assert!(!is_verbatim_row_prefix(&mutated, &full_batch));
+
+        let pred_indices: Vec<usize> = (0..full_batch.rows.len()).collect();
+        let pred_plan =
+            ReplayPlan::build_subset(&full_batch.rows, &pred_indices, &shape, page, false)
+                .expect("build predecessor plan");
+        let target_indices: Vec<usize> = (0..narrowed_batch.rows.len()).collect();
+        let target_plan =
+            ReplayPlan::build_subset(&narrowed_batch.rows, &target_indices, &shape, page, false)
+                .expect("build target plan");
+
+        let synth_outputs = |plan: &ReplayPlan, fault_row: Option<usize>| -> SuiteOutputs {
+            let mut decode_ord = 0_usize;
+            let steps = plan
+                .steps
+                .iter()
+                .map(|step| {
+                    if !step.scored {
+                        return StepOutputs::default();
+                    }
+                    let is_decode = plan.buckets[step.bucket].is_decode();
+                    let ord = if is_decode {
+                        decode_ord += 1;
+                        decode_ord
+                    } else {
+                        0
+                    };
+                    let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                    let mut logits = Vec::with_capacity(step.logical_rows.len() * vocab);
+                    let mut per_row_pos = std::collections::BTreeMap::<usize, usize>::new();
+                    for &full_row in &step.logical_rows {
+                        let pos = per_row_pos.entry(full_row).or_default();
+                        let p = *pos;
+                        *pos += 1;
+                        let peak = (ord + full_row + p) % vocab;
+                        let mut row_logits = vec![-2.0_f32; vocab];
+                        row_logits[peak] = 6.0;
+                        if fault_row == Some(full_row) && ord == 2 && p == 0 {
+                            row_logits[peak] = -6.0;
+                            row_logits[(peak + 1) % vocab] = 6.0;
+                        }
+                        logits.extend_from_slice(&row_logits);
+                        chosen.push(peak as u32);
+                    }
+                    let (futures, lengths) = if speculate {
+                        let futs = step
+                            .columns
+                            .slots
+                            .iter()
+                            .map(|&slot| {
+                                let r = plan.slot_to_full_row[(slot as usize) - 1];
+                                vec![(r + ord + 1) as u32, (r + ord + 2) as u32]
+                            })
+                            .collect();
+                        let lens = step
+                            .columns
+                            .slots
+                            .iter()
+                            .map(|&slot| {
+                                let r = plan.slot_to_full_row[(slot as usize) - 1];
+                                ((r % 3) + 1) as u32
+                            })
+                            .collect();
+                        (futs, lens)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    StepOutputs {
+                        rows: chosen.len(),
+                        chosen,
+                        logits,
+                        futures,
+                        lengths,
+                        scored: true,
+                    }
+                })
+                .collect();
+            SuiteOutputs { steps }
+        };
+
+        let pred_out = synth_outputs(&pred_plan, None);
+        let projected =
+            project_published_row_prefix(&full_batch, &pred_out, &target_plan, &shape, page)
+                .expect("project predecessor outputs onto verbatim row prefix");
+        let target_clean = synth_outputs(&target_plan, None);
+
+        // Clean target matches projected predecessor bit-for-bit across all scored steps.
+        let clean_tally =
+            GateTally::of_refs(&target_plan, &[Some(&projected)], &[Some(&target_clean)]);
+        let cal = CalibrationBaseline {
+            eps_nat_max: 0.005,
+            eps_nat_mean: 0.0005,
+            rows: 40,
+            non_finite_rows: 0,
+        };
+        let clean_metrics = clean_tally.into_metrics(cal, 2.0);
+        assert_eq!(clean_metrics.d_max, 0.0);
+        assert_eq!(clean_metrics.d_mean, 0.0);
+        assert_eq!(clean_metrics.flips, 0);
+        assert!(clean_metrics.rows > 0);
+        assert_eq!(evaluate_gate(&clean_metrics, 2.0), Verdict::Admitted);
+        if speculate {
+            for (proj_step, tgt_step) in projected.steps.iter().zip(&target_clean.steps) {
+                if proj_step.scored {
+                    assert_eq!(proj_step.futures, tgt_step.futures);
+                    assert_eq!(proj_step.lengths, tgt_step.lengths);
+                }
+            }
+        }
+
+        // Fault injected in retained row 1 is cleanly refused by `evaluate_gate` (`tolerance=2.0`).
+        let target_fault = synth_outputs(&target_plan, Some(1));
+        let fault_tally =
+            GateTally::of_refs(&target_plan, &[Some(&projected)], &[Some(&target_fault)]);
+        let fault_metrics = fault_tally.into_metrics(cal, 2.0);
+        assert!(matches!(
+            evaluate_gate(&fault_metrics, 2.0),
+            Verdict::Refused(_)
+        ));
+        assert!(fault_metrics.d_max > 0.25);
+
+        // Truncated/mismatched predecessor outputs are rejected (`None`) instead of mis-indexing.
+        let mut bad_pred = pred_out.clone();
+        bad_pred.steps.pop();
+        assert!(
+            project_published_row_prefix(&full_batch, &bad_pred, &target_plan, &shape, page)
+                .is_none()
+        );
+    }
+}

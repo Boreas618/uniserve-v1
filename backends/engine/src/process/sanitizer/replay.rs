@@ -1036,8 +1036,44 @@ pub(crate) fn trim_row_to_cap(row: &ReplayRow, cap: usize) -> ReplayRow {
     }
 }
 
+/// Per-row real prefix cap applied when selecting a fresh `GoldenRef` batch from `ReplayBuffer`.
+///
+/// Bounding newly-selected long prompts (e.g. 2K–128K traffic) to a contiguous position-0 window
+/// of `128` real tokens (plus exact `step_tokens` and `D = 4` real `followup_tokens`, never
+/// synthesizing tokens) keeps `GoldenRef` portable across cross-layout successors whose per-rank
+/// baseline leaves a tighter `PoisonPool` budget under `sanitizer_config.memory_limit = 2GiB`
+/// (such as cross-host 8-rank `TP4 -> TP8`), while leaving short prompts (`<= 128` tokens/row)
+/// completely untouched.
+pub(crate) const PORTABLE_GOLDEN_ROW_TOKENS: usize = 128;
+
 fn trim_rows_to_cap(rows: &[ReplayRow], cap: usize) -> Vec<ReplayRow> {
     rows.iter().map(|row| trim_row_to_cap(row, cap)).collect()
+}
+
+/// Bounds each row's trimmable real prefix length in newly-selected `ReplayBuffer` batches to at
+/// most `max_row_tokens` while preserving exact `seq`, `step_tokens`, and `D = 4` real
+/// `followup_tokens`. Rows already within `max_row_tokens` are untouched.
+pub(crate) fn cap_fresh_batches(
+    batches: Vec<ReplayBatch>,
+    max_row_tokens: usize,
+) -> Vec<ReplayBatch> {
+    let cap = max_row_tokens.max(1);
+    batches
+        .into_iter()
+        .map(|batch| ReplayBatch {
+            seq: batch.seq,
+            rows: trim_rows_to_cap(&batch.rows, cap),
+        })
+        .collect()
+}
+
+/// Whether `narrowed` is a strict non-empty verbatim row-prefix subset of `full` (same `seq` and
+/// byte-exact rows `0..narrowed.rows.len()`, with zero token modification or synthesis).
+pub(crate) fn is_verbatim_row_prefix(narrowed: &ReplayBatch, full: &ReplayBatch) -> bool {
+    narrowed.seq == full.seq
+        && !narrowed.rows.is_empty()
+        && narrowed.rows.len() < full.rows.len()
+        && narrowed.rows == full.rows[..narrowed.rows.len()]
 }
 
 /// Computes the union of buckets and maximum slot count across all candidate batches, halved row
