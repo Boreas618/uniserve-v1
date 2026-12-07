@@ -551,3 +551,62 @@ async fn an_engine_lost_after_a_rollback_was_decided_starts_only_in_the_image_th
         "the relaunch was taken here"
     );
 }
+
+/// Once the daemon enters shutdown (`begin_stopping`), losing the serving engine during the
+/// drain/teardown window never spawns a replacement engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn engine_loss_during_stopping_does_not_restart_engine() {
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use crate::engine::control::EngineControl;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = service::Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    let client = EngineClient::new(
+        reader,
+        writer,
+        1,
+        crate::test_support::engine_info(),
+        EngineState::Serving,
+        Box::new(|_| {}),
+        EngineProcess {
+            engine: 9,
+            processes: supervision.processes.clone(),
+            control: None,
+        },
+    )
+    .unwrap();
+    let engine = leader_over("stopping-model".into(), vec![Arc::new(client)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    let config = engine.serving_config();
+    let directory = tempfile::tempdir().unwrap();
+    replica.set_control(Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            crate::config::leader_host(&config),
+            crate::test_support::unique_deployment(),
+        )
+        .unwrap(),
+    ));
+    replica.set_served(proto::config::EngineArgs::new(
+        crate::config::engine_config(&config).unwrap(),
+    ));
+
+    engine.begin_stopping();
+    // Simulate SIGTERM terminating the engine before `leader.shutdown()` runs.
+    drop(link);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    assert!(
+        supervision.spawns().is_empty(),
+        "daemon must not spawn a replacement engine while stopping: {:?}",
+        supervision.spawns()
+    );
+    assert!(
+        replica.recover(None).await.is_err(),
+        "recover must be refused once stopping has begun"
+    );
+    engine.shutdown().await.expect("shutdown after engine loss");
+}

@@ -1403,3 +1403,63 @@ async fn lower_fractions_states_the_deployment_share_directly() {
     assert!((stated_share(0.85).await - 0.85).abs() < 1e-12);
     assert!((stated_share(0.95).await - 0.95).abs() < 1e-12);
 }
+
+/// An engine that receives `Shutdown` and hangs without closing its link is force-terminated
+/// through supervision once `shutdown_timeout` elapses, rather than blocking daemon exit forever.
+#[tokio::test]
+async fn shutdown_within_forces_termination_when_engine_ignores_shutdown() {
+    let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stopped_in_handler = Arc::clone(&stopped);
+    let supervision = Supervision::serve(move |engine| {
+        assert_eq!(engine, 11);
+        stopped_in_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let (client, mut engine) = linked(supervised(11, &supervision));
+    let (saw_shutdown, wait_shutdown) = std::sync::mpsc::channel();
+    let (release_engine, wait_release) = std::sync::mpsc::channel();
+    let hung_engine = std::thread::spawn(move || {
+        let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+        assert!(
+            matches!(
+                frame.kind,
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Shutdown(_)),
+                }))
+            ),
+            "expected Shutdown command, got {frame:?}"
+        );
+        saw_shutdown.send(()).unwrap();
+        // Hold the socket open past the shutdown timeout to simulate a deadlocked Engine::close.
+        let _ = wait_release.recv();
+        drop(engine);
+    });
+
+    let started = std::time::Instant::now();
+    let outcome = client
+        .shutdown_within(std::time::Duration::from_millis(80))
+        .await;
+    let elapsed = started.elapsed();
+
+    wait_shutdown
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("engine received Shutdown");
+    assert!(
+        outcome.is_err(),
+        "forced termination after shutdown timeout must report an unclean stop"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "shutdown_within must finish promptly after timeout, took {elapsed:?}"
+    );
+    assert_eq!(
+        stopped.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "supervision must receive exactly one Stop for the hung engine"
+    );
+
+    // Dropping the client after forced termination must not re-block.
+    drop(client);
+    let _ = release_engine.send(());
+    hung_engine.join().unwrap();
+}

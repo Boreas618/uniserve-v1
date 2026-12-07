@@ -18,6 +18,9 @@ pub struct Control {
     /// An eventfd: written when the owner asks, drained by the loop.
     wake: OwnedFd,
     stop: AtomicBool,
+    /// Prevents the server from restarting exited children (TransferServer, connector) while the
+    /// owning daemon is shutting down and draining engines before stopping the server itself.
+    suppress_child_restarts: AtomicBool,
     /// The switchover asked for; taken by the loop.
     switchover: Mutex<Option<crate::server::Switchover>>,
     /// The predecessor whose clients the loop re-binds to this process; taken by the loop.
@@ -41,6 +44,7 @@ impl Control {
         Ok(Self {
             wake,
             stop: AtomicBool::new(false),
+            suppress_child_restarts: AtomicBool::new(false),
             switchover: Mutex::new(None),
             rebind: Mutex::new(None),
             switched: AtomicBool::new(false),
@@ -55,6 +59,11 @@ impl Control {
     /// Whether the owner asked the server to stop.
     pub(crate) fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Whether the owner asked the server not to restart exited children.
+    pub(crate) fn child_restarts_suppressed(&self) -> bool {
+        self.suppress_child_restarts.load(Ordering::Acquire)
     }
 
     /// The switchover the owner asked for since the last call.
@@ -81,6 +90,13 @@ impl Control {
     /// Asks the server to stop.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.notify();
+    }
+
+    /// Suppresses future restarts of exited children (such as the Transfer Server) while keeping
+    /// the storage server itself serving until [`Self::stop`] is called.
+    pub fn suppress_child_restarts(&self) {
+        self.suppress_child_restarts.store(true, Ordering::Release);
         self.notify();
     }
 

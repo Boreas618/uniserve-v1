@@ -1040,6 +1040,14 @@ impl Daemon {
         }
     }
 
+    /// Suppresses child restarts in this node's storage server (e.g., Transfer Server) once the
+    /// daemon enters shutdown, while keeping the storage server itself alive until [`Self::stop`].
+    pub(crate) fn begin_stopping(&self) {
+        if let Some(switchover) = &self.switchover {
+            let _ = switchover.send(service::SwitchoverOp::BeginStopping);
+        }
+    }
+
     /// Notifies connected member daemons that the update committed so they may drop their held
     /// previous-image rollback descriptors.
     pub(crate) fn member_exec_commit(&self) {

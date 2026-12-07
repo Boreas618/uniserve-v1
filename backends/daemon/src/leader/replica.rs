@@ -210,6 +210,9 @@ pub(crate) struct Replica {
     /// The engine was lost, its end proven, while launches were held: the image the rollback
     /// executes again starts it, or this one once its launches are released.
     relaunch: AtomicBool,
+    /// Set once the daemon enters shutdown so [`Self::watch_engine`], [`Self::recover`], and
+    /// [`Self::keep_standby`] never respawn an engine or standby while shutting down.
+    stopping: AtomicBool,
     /// Host-RAM write-ahead log shared across the leader daemon's replicas.
     pub(super) wal: Arc<Wal>,
 }
@@ -326,6 +329,7 @@ impl Replica {
             following: AtomicBool::new(false),
             launches_held: AtomicBool::new(false),
             relaunch: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             wal,
         });
         match client {
@@ -638,6 +642,10 @@ impl Replica {
         self: &Arc<Self>,
         relaunches: Option<Vec<(String, u64)>>,
     ) -> anyhow::Result<Arc<EngineClient>> {
+        anyhow::ensure!(
+            !self.stopping.load(Ordering::SeqCst),
+            "the daemon is shutting down"
+        );
         let control = Arc::clone(
             self.control
                 .get()
@@ -920,6 +928,10 @@ impl Replica {
         if !wanted {
             return Ok(());
         }
+        if self.stopping.load(Ordering::SeqCst) {
+            debug!("no standby: the daemon is shutting down");
+            return Ok(());
+        }
         if self.launches_held.load(Ordering::SeqCst) {
             debug!("no standby: a rollback holds this image's launches");
             return Ok(());
@@ -930,6 +942,10 @@ impl Replica {
             return Ok(());
         };
         let _starting = self.standby_starting.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            debug!("no standby: the daemon entered shutdown");
+            return Ok(());
+        }
         let Some(serving) = self.hold.client() else {
             debug!("no standby: no engine serves the replica");
             return Ok(());
@@ -1061,6 +1077,13 @@ impl Replica {
                 return Err(error);
             }
         };
+        if self.stopping.load(Ordering::SeqCst) {
+            let timeout = self.server_config().shutdown_timeout;
+            if let Err(error) = client.shutdown_within(timeout).await {
+                warn!(%error, "standby started during daemon shutdown did not stop cleanly");
+            }
+            return Ok(());
+        }
         if let Some(standbys) = service::lock(&self.domain).as_mut() {
             for (host, generation) in &generations {
                 standbys.parked(host, *generation);
@@ -1304,19 +1327,27 @@ impl Replica {
         Ok(standby.client)
     }
 
-    /// Ends the parked standby this replica keeps, if it has one.
+    /// Marks this replica as shutting down so engine loss never triggers a respawn or standby
+    /// start during the drain and teardown window.
+    pub(crate) fn begin_stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the parked standby this replica keeps, if it has one, bounded by `shutdown_timeout`.
     pub(crate) async fn end_standby(&self) {
         *service::lock(&self.domain) = None;
         let standby = { service::lock(&self.standby).take() };
-        if let Some(standby) = standby
-            && let Err(error) = tokio::task::spawn_blocking(move || standby.client.shutdown()).await
-        {
-            warn!("the standby's shutdown did not complete: {error}");
+        if let Some(standby) = standby {
+            let timeout = self.server_config().shutdown_timeout;
+            if let Err(error) = standby.client.shutdown_within(timeout).await {
+                warn!("the standby's shutdown did not complete cleanly: {error}");
+            }
         }
     }
 
-    /// Shuts the replica's standby and serving engine down.
+    /// Shuts the replica's standby and serving engine down, bounded by `shutdown_timeout`.
     pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
+        self.begin_stopping();
         self.end_standby().await;
         let client = self.hold.client();
         self.hold
@@ -1324,9 +1355,11 @@ impl Replica {
         let Some(client) = client else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || client.shutdown())
+        let timeout = self.server_config().shutdown_timeout;
+        client
+            .shutdown_within(timeout)
             .await
-            .context("engine shutdown did not complete")
+            .map_err(|error| anyhow::anyhow!("engine shutdown did not complete cleanly: {error}"))
     }
 
     /// Starts a fresh engine on a closed/lost replica using newly submitted `target` config and
@@ -1609,6 +1642,10 @@ impl Replica {
             };
             let reason = self.await_loss(states).await;
             let _replacing = self.replacing.lock().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                tracing::info!(%reason, "the engine ended during daemon shutdown; not restarting");
+                return;
+            }
             let Some(lost_client) = client.upgrade() else {
                 return;
             };
@@ -1634,6 +1671,13 @@ impl Replica {
             }
             let ended = lost_client.terminate().await;
             drop(lost_client);
+            if self.stopping.load(Ordering::SeqCst) {
+                tracing::info!(
+                    %reason,
+                    "daemon shutdown started while terminating lost engine; not restarting"
+                );
+                return;
+            }
             if let Err(unproven) = ended {
                 let reason = format!(
                     "the engine was lost ({reason}) and its end is not proven, so nothing replaces \
@@ -1662,12 +1706,25 @@ impl Replica {
             };
             tracing::error!(%reason, "the engine was lost; starting another");
             match self.recover(relaunches).await {
-                Ok(relaunched) if self.launches_held.load(Ordering::SeqCst) => {
-                    // The rollback was decided while this engine started: it runs from this
-                    // image's environment, so it ends, its end proven, and the previous image
-                    // starts the replica's engine instead.
+                Ok(relaunched)
+                    if self.launches_held.load(Ordering::SeqCst)
+                        || self.stopping.load(Ordering::SeqCst) =>
+                {
+                    let stopping = self.stopping.load(Ordering::SeqCst);
+                    // The rollback or daemon shutdown was decided while this engine started: end
+                    // it cleanly instead of exposing it as serving.
                     let ended = relaunched.terminate().await;
                     drop(relaunched);
+                    if stopping {
+                        if let Err(unproven) = ended {
+                            tracing::warn!(
+                                %unproven,
+                                "the engine relaunched as daemon shutdown started did not end \
+                                 provably"
+                            );
+                        }
+                        return;
+                    }
                     if let Err(unproven) = ended {
                         let reason = format!(
                             "the engine relaunched as the rollback was decided did not end \
@@ -1682,6 +1739,9 @@ impl Replica {
                 }
                 Ok(relaunched) => {
                     client = Arc::downgrade(&relaunched);
+                }
+                Err(_) if self.stopping.load(Ordering::SeqCst) => {
+                    return;
                 }
                 Err(error) => {
                     let reason = format!(

@@ -297,15 +297,32 @@ impl Leader {
         }
     }
 
-    /// Stops every replica and its workers.
+    /// Marks every replica as shutting down so engine loss never triggers a respawn or standby
+    /// start during the drain and teardown window.
+    pub fn begin_stopping(&self) {
+        for replica in self.replicas() {
+            replica.begin_stopping();
+        }
+    }
+
+    /// Stops every replica and its workers, bounded by each replica's `shutdown_timeout`.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
+        self.begin_stopping();
         for replica in self.replicas() {
             replica.close_requests();
         }
+        let mut first_error = None;
         for replica in self.replicas() {
-            replica.shutdown().await?;
+            if let Err(error) = replica.shutdown().await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Whether any serving replica has an engine process running on `host` (`Handover.tla::Moved`).

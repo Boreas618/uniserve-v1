@@ -70,6 +70,12 @@ impl Handle {
     pub fn rebind(&self, predecessor: i32) {
         self.control.rebind(predecessor);
     }
+
+    /// Prevents the server from restarting exited children (such as the Transfer Server) while
+    /// the owning daemon is shutting down.
+    pub fn suppress_child_restarts(&self) {
+        self.control.suppress_child_restarts();
+    }
 }
 
 impl Storage {
@@ -228,6 +234,12 @@ impl Storage {
         Handle {
             control: Arc::clone(&self.control),
         }
+    }
+
+    /// Prevents the server from restarting exited children while the owning daemon is shutting
+    /// down, keeping the storage server itself alive until it is dropped or stopped.
+    pub fn suppress_child_restarts(&self) {
+        self.control.suppress_child_restarts();
     }
 
     /// Settles a switchover the server's [`Handle::switch_to`] told succeeded: waits for the
