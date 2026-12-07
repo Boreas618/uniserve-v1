@@ -581,8 +581,8 @@ impl Thread {
                 self.tables.detach_host_regions(&regions);
                 Ok(done)
             }
-            Job::Capture { warm_sampled } => {
-                self.capture(warm_sampled)?;
+            Job::Capture { profile } => {
+                self.capture(profile)?;
                 Ok(done)
             }
             Job::CaptureCold => {
@@ -1247,8 +1247,9 @@ impl Thread {
 
     /// Warms up: hands the minimal foreground hot startup buckets of each runner to the capture
     /// thread under the serving generation. Remaining cold buckets are queued asynchronously by
-    /// [`Thread::capture_cold`] once warm instantiation and quota reservation complete.
-    fn capture(&mut self, warm_sampled: bool) -> Result<()> {
+    /// [`Thread::capture_cold`] once warm instantiation and quota reservation complete (or, for a
+    /// co-resident replacement, once the predecessor's device storage retires).
+    fn capture(&mut self, profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -1263,7 +1264,7 @@ impl Thread {
         for (index, runner) in self.runners.iter().enumerate() {
             let captured = runner.graphs().buckets();
             let all = runner.buckets();
-            let hot = crate::runner::buckets::hot_startup_buckets(&all, warm_sampled);
+            let hot = crate::runner::buckets::hot_startup_buckets(&all, profile);
             buckets.extend(
                 hot.into_iter()
                     .filter(|bucket| !captured.contains(bucket))
@@ -1271,9 +1272,15 @@ impl Thread {
             );
         }
 
+        // Only cold starts with exclusive GPU ownership fan out across extra parallel capture
+        // threads; co-resident replacements stay single-stream per GPU so they do not multiply
+        // CUDA driver lock contention against the live predecessor.
         const WARMUP_EXTRA_CAPTURERS: usize = 3;
         let mut extra_capturers = BTreeMap::new();
-        if self.device.is_some() && buckets.len() >= 8 {
+        if matches!(profile, crate::runner::buckets::WarmupProfile::Cold)
+            && self.device.is_some()
+            && buckets.len() >= 8
+        {
             for (index, runner) in self.runners.iter().enumerate() {
                 if !runner.groups().is_empty() {
                     continue;
@@ -1349,6 +1356,7 @@ impl Thread {
             force_replan: false,
             resident: BTreeMap::new(),
             cancelled,
+            idle_only_unplanned: true,
         })
     }
 
@@ -1823,6 +1831,7 @@ impl Thread {
             force_replan,
             resident,
             cancelled,
+            idle_only_unplanned: false,
         })
     }
 

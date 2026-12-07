@@ -213,6 +213,10 @@ pub(crate) struct Replica {
     /// Set once the daemon enters shutdown so [`Self::watch_engine`], [`Self::recover`], and
     /// [`Self::keep_standby`] never respawn an engine or standby while shutting down.
     stopping: AtomicBool,
+    /// Whether this replica has admitted any request requiring a sampled or scored step
+    /// (`SamplingParams::requires_sampled_step`), used to decide whether co-resident epoch
+    /// replacements must pre-warm sampled decode and output prefill graphs.
+    sampled_traffic: AtomicBool,
     /// Host-RAM write-ahead log shared across the leader daemon's replicas.
     pub(super) wal: Arc<Wal>,
 }
@@ -330,6 +334,7 @@ impl Replica {
             launches_held: AtomicBool::new(false),
             relaunch: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            sampled_traffic: AtomicBool::new(false),
             wal,
         });
         match client {
@@ -566,6 +571,11 @@ impl Replica {
         scheduler: Option<u32>,
         handoff: Option<Next>,
     ) -> Result<(RequestEvents, Option<u32>), SubmitError> {
+        if let Request::Generation(ref generation) = request
+            && generation.sampling.requires_sampled_step()
+        {
+            self.sampled_traffic.store(true, Ordering::Relaxed);
+        }
         self.migrator.submit(request, scheduler, handoff).await
     }
 
@@ -579,6 +589,11 @@ impl Replica {
         record: Option<Request>,
         continuity: &Continuity,
     ) -> Result<RequestEvents, SubmitError> {
+        if let Some(Request::Generation(ref generation)) = record
+            && generation.sampling.requires_sampled_step()
+        {
+            self.sampled_traffic.store(true, Ordering::Relaxed);
+        }
         let stream = match continuity.migratable {
             Some(_) => None,
             None => {
@@ -590,6 +605,24 @@ impl Replica {
         };
         self.migrator
             .take_over(stream, consumed, record, continuity)
+    }
+
+    /// Whether this replica has observed any request requiring sampled/scored graphs.
+    pub(super) fn uses_sampled_traffic(&self) -> bool {
+        self.sampled_traffic.load(Ordering::Relaxed)
+    }
+
+    /// Active in-flight request count currently served by this replica across its schedulers.
+    pub(super) fn active_rows(&self) -> u32 {
+        let Some(client) = self.hold.client() else {
+            return 0;
+        };
+        let total: usize = client
+            .in_flight_by_scheduler()
+            .into_iter()
+            .map(|count| count as usize)
+            .sum();
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 
     /// Collects scheduler routing slots `(scheduler_index, slot)` from this replica.
@@ -1049,6 +1082,8 @@ impl Replica {
 
         args.predecessor = Some(wire::Predecessor {
             epoch: serving.epoch(),
+            warm_sampled: self.uses_sampled_traffic(),
+            active_rows: self.active_rows(),
             // A standby names no modules of its predecessor's to open (`Predecessor::builtins`).
             ..Default::default()
         });

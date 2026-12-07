@@ -854,8 +854,10 @@ impl MainProcess {
     }
 
     /// Scheduler `scheduler` holds no request (`idle`) or holds one again: forwards idle state to
-    /// the colocated sanitizer (`sanitizer::Sanitizer::serving_idle`).
+    /// the colocated sanitizer (`sanitizer::Sanitizer::serving_idle`) and to every rank's capture
+    /// thread so background unplanned cold bucket planning runs only while serving is idle.
     fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
+        let was_idle = self.serving_idle();
         if let Some(thread) = self
             .engine
             .as_mut()
@@ -863,8 +865,20 @@ impl MainProcess {
         {
             thread.idle = idle;
         }
+        let now_idle = self.serving_idle();
         if let Some(sanitizer) = &self.sanitizer {
-            sanitizer.serving_idle(self.serving_idle());
+            sanitizer.serving_idle(now_idle);
+        }
+        if now_idle != was_idle
+            && let Some(engine) = self.engine.as_ref()
+        {
+            engine.binding.set_serving_idle_local(now_idle);
+            if !engine.remotes.is_empty() {
+                let binding = Arc::clone(&engine.binding);
+                self.dispatch(SilentJob::serial(move || {
+                    binding.set_serving_idle_peers(now_idle);
+                }));
+            }
         }
     }
 

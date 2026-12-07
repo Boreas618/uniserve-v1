@@ -478,7 +478,9 @@ pub(crate) enum Job {
     DetachHostRegions(Vec<u8>),
     /// Hand the foreground hot startup buckets the runners state and have no graph of to the
     /// capture thread, under the serving generation: the blocking warm-up phase.
-    Capture { warm_sampled: bool },
+    Capture {
+        profile: crate::runner::buckets::WarmupProfile,
+    },
     /// Queue remaining uncaptured cold startup buckets asynchronously onto the capture thread
     /// after warm instantiation and quota reservation complete.
     CaptureCold,
@@ -728,6 +730,8 @@ pub struct Worker {
     first: u64,
     /// What the capture thread made ready, which the worker thread states as it installs it.
     readiness: Arc<Readiness>,
+    /// Lock-free serving-idle notification gating unplanned cold bucket planning.
+    idle: Arc<capture::IdleSignal>,
     queue: Arc<Queue>,
     counters: Arc<Counters>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
@@ -802,6 +806,7 @@ impl Worker {
             );
         }
         let readiness = Arc::new(Readiness::default());
+        let (idle, idle_rx) = capture::IdleSignal::new();
         let first = kernels.number();
         let capturer = Capturer::spawn(
             device,
@@ -810,6 +815,7 @@ impl Worker {
             Arc::clone(&queue),
             Arc::clone(&readiness),
             (used, planned),
+            (Arc::clone(&idle), idle_rx),
         )?;
 
         // The communicators the runners issue on, each once: several runners of a rank may share
@@ -872,6 +878,7 @@ impl Worker {
             rank,
             first,
             readiness,
+            idle,
             queue,
             counters,
             fault,
@@ -1031,8 +1038,11 @@ impl Worker {
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn warm_up(&self, warm_sampled: bool) -> Result<Submission> {
-        let capture = self.queue.submit(Job::Capture { warm_sampled })?;
+    pub(crate) fn warm_up(
+        &self,
+        profile: crate::runner::buckets::WarmupProfile,
+    ) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture { profile })?;
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
@@ -1041,6 +1051,13 @@ impl Worker {
     pub(crate) fn warm_up_cold(&self) -> Result<()> {
         let _ = self.queue.submit(Job::CaptureCold)?;
         Ok(())
+    }
+
+    /// Updates whether the deployment's serving schedulers are currently idle, gating background
+    /// unplanned cold bucket planning (`ops::plan`) so live decode steps never stall on
+    /// `driver_gate::enter_driver_op()`.
+    pub(crate) fn set_serving_idle(&self, idle: bool) {
+        self.idle.set_idle(idle);
     }
 
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every

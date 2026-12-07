@@ -126,6 +126,25 @@ impl SamplingParams {
         self.return_prompt_logprobs || self.n_prompt_logprobs > 0
     }
 
+    /// Returns whether this request requires a sampled or scored step (`DECODE_SAMPLED` /
+    /// `PREFILL_OUTPUT` / `PREFILL_SCORED`) rather than a purely greedy argmax bucket.
+    ///
+    /// Matches the scheduler's greedy row predicate: a row can execute in a greedy bucket only
+    /// when its temperature is zero, no penalty or logit bias/ban/allowlist shapes its logits,
+    /// `min_tokens` is zero, and neither generated nor prompt logprobs are requested.
+    pub fn requires_sampled_step(&self) -> bool {
+        self.temperature != 0.0
+            || self.repetition_penalty != 1.0
+            || self.frequency_penalty != 0.0
+            || self.presence_penalty != 0.0
+            || self.generated_logprobs_requested()
+            || self.prompt_logprobs_requested()
+            || !self.logit_bias.is_empty()
+            || self.allowed_token_ids.is_some()
+            || !self.bad_words_ids.is_empty()
+            || self.min_tokens > 0
+    }
+
     /// Validates sampling math inputs before they reach a worker or simulator.
     ///
     /// Callers include the server's sampling lowering,
@@ -244,5 +263,32 @@ mod tests {
         assert_eq!(sp.top_p, 1.0);
         assert_eq!(sp.repetition_penalty, 1.0);
         assert_eq!(sp.top_k, 0);
+        assert!(!sp.requires_sampled_step());
+    }
+
+    #[test]
+    fn requires_sampled_step_detects_non_greedy_and_logprobs() {
+        let base = SamplingParams::default();
+        assert!(!base.requires_sampled_step());
+
+        let mut temp = base.clone();
+        temp.temperature = 0.7;
+        assert!(temp.requires_sampled_step());
+
+        let mut logprobs = base.clone();
+        logprobs.return_logprobs = true;
+        assert!(logprobs.requires_sampled_step());
+
+        let mut prompt_lp = base.clone();
+        prompt_lp.n_prompt_logprobs = 2;
+        assert!(prompt_lp.requires_sampled_step());
+
+        let mut penalty = base.clone();
+        penalty.repetition_penalty = 1.1;
+        assert!(penalty.requires_sampled_step());
+
+        let mut bias = base;
+        bias.logit_bias.push((42, -1.0));
+        assert!(bias.requires_sampled_step());
     }
 }

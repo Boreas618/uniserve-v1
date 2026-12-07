@@ -315,6 +315,8 @@ pub(crate) fn predecessor_serving(
     config: &Config,
     served_build: Option<&str>,
     abi_identity: Option<&str>,
+    warm_sampled: bool,
+    active_rows: u32,
 ) -> proto::request::wire::Predecessor {
     let builtins = config.builtins.clone().unwrap_or_default();
     let abi_identity = match abi_identity {
@@ -338,6 +340,8 @@ pub(crate) fn predecessor_serving(
             .map(|package| package.digest.clone())
             .unwrap_or_default(),
         abi_identity,
+        warm_sampled,
+        active_rows,
     }
 }
 
@@ -1097,6 +1101,15 @@ impl Leader {
         // Each target succeeds the engine of the replica it replaces, or the serving epoch where
         // it replaces none, and names the modules that engine serves: the requests it drains to
         // the target name the processor of those modules, which the target opens before it parks.
+        // Observed sampling mode and active concurrency travel alongside so co-resident targets
+        // warm only the foreground buckets needed for live traffic across the switch.
+        let any_sampled = replicas
+            .iter()
+            .any(|replica| replica.uses_sampled_traffic());
+        let total_active = replicas.iter().fold(0u32, |acc, replica| {
+            acc.saturating_add(replica.active_rows())
+        });
+        let same_replica_count = target_count == replicas.len();
         let predecessors: Vec<proto::request::wire::Predecessor> = starting
             .iter()
             .map(|(index, _)| {
@@ -1109,7 +1122,22 @@ impl Leader {
                 let served_build = served.as_ref().map(|s| s.engine_config.executable.as_str());
                 let client = predecessor.client();
                 let abi_identity = client.as_ref().and_then(|c| c.abi_identity());
-                predecessor_serving(epoch, &predecessor.config(), served_build, abi_identity)
+                let (warm_sampled, active_rows) = if same_replica_count {
+                    (
+                        predecessor.uses_sampled_traffic(),
+                        predecessor.active_rows(),
+                    )
+                } else {
+                    (any_sampled, total_active)
+                };
+                predecessor_serving(
+                    epoch,
+                    &predecessor.config(),
+                    served_build,
+                    abi_identity,
+                    warm_sampled,
+                    active_rows,
+                )
             })
             .collect();
         let launches: Vec<_> = starting.into_iter().map(|(_, args)| args).collect();

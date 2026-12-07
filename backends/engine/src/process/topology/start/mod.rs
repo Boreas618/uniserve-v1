@@ -934,9 +934,9 @@ pub(crate) fn start(
     let closing = crate::worker::Closing::new(&workers);
 
     // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
-    // collectives together. Only an epoch replacement (`launch.predecessor.is_some()`) pre-warms
-    // sampled decode and small prefill buckets so cold starts keep greedy KV headroom.
-    warm_up(&workers, launch.predecessor.is_some())?;
+    // collectives together. Both head and peers derive the exact same foreground warmup profile
+    // from `launch.predecessor`.
+    warm_up(&workers, warmup_profile(launch))?;
 
     // What every peer's ranks hold, once they are warm: their segments are granted with these
     // ranks', and where their units lie is stated at this host's buffer pool for them.
@@ -1228,7 +1228,7 @@ fn start_peer(
     // Until the engine holds the workers, a failure of the start closes all their queues before
     // any worker is joined: an expert union's workers end together (`Closing`).
     let closing = crate::worker::Closing::new(&workers);
-    warm_up(&workers, launch.predecessor.is_some())?;
+    warm_up(&workers, warmup_profile(launch))?;
 
     let streams: Vec<(&'static str, platform::Stream)> = ranks
         .iter()
@@ -1346,6 +1346,20 @@ fn start_peer(
     })
 }
 
+/// Derives the foreground startup warmup profile from `launch`: cold starts warm greedy tiers
+/// with parallel capture threads, while co-resident replacements bound decode/verify tiers to the
+/// predecessor's observed concurrency and warm sampled/output graphs only when the predecessor
+/// served sampled or logprobs traffic.
+fn warmup_profile(launch: &EngineArgs) -> crate::runner::buckets::WarmupProfile {
+    match &launch.predecessor {
+        None => crate::runner::buckets::WarmupProfile::Cold,
+        Some(predecessor) => crate::runner::buckets::WarmupProfile::Replace {
+            warm_sampled: predecessor.warm_sampled,
+            active_rows: predecessor.active_rows,
+        },
+    }
+}
+
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, and
 /// waits for each. Every bucket was planned by its rank's load before any worker started
 /// (`crate::process::ranks::load`): a first use of a kernel, and a plan a native module builds
@@ -1363,7 +1377,7 @@ fn start_peer(
 /// # Errors
 ///
 /// The first worker whose warm-up failed or was cancelled.
-fn warm_up(workers: &[Arc<Worker>], warm_sampled: bool) -> Result<()> {
+fn warm_up(workers: &[Arc<Worker>], profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
     // What each worker's device has free as the warm-up begins: the room its growth has.
     let free: Vec<Option<(i32, u64)>> = workers
         .iter()
@@ -1376,7 +1390,7 @@ fn warm_up(workers: &[Arc<Worker>], warm_sampled: bool) -> Result<()> {
     let began = std::time::Instant::now();
     let submissions: Vec<_> = workers
         .iter()
-        .map(|worker| worker.warm_up(warm_sampled))
+        .map(|worker| worker.warm_up(profile))
         .collect();
 
     for (index, submission) in submissions.into_iter().enumerate() {
@@ -1420,7 +1434,9 @@ fn weight_binding(
     }
 
     let target = LoadTarget::of(&launch.engine_config, model_runner.experts());
-    Ok(Arc::new(WeightBinding::new(served, target, remotes)))
+    Ok(Arc::new(
+        WeightBinding::new(served, target, remotes).defer_cold_warmup(launch.predecessor.is_some()),
+    ))
 }
 
 /// Installs the probe points of the devices `model_runner` serves, after setting the NVTX

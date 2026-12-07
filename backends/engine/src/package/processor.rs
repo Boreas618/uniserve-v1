@@ -635,6 +635,7 @@ mod tests {
             package: Some(deployment.directory.clone()),
             package_digest: deployment.digest.clone(),
             abi_identity: hlse::abi::IDENTITY.to_owned(),
+            ..Default::default()
         };
         assert_eq!(
             Modules::classify_predecessor(&predecessor),
