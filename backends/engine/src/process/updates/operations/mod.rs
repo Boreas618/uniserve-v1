@@ -254,7 +254,8 @@ pub(crate) fn shrink_for_limits(
             let peer_inbox = schedulers
                 .get(peer_scheduler)
                 .ok_or_else(|| stopped(peer_scheduler))?;
-            let target_peer_segs = info.peer_mapped.saturating_sub(info.peer_borrowed);
+            let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
+            let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
             let target_peer_units = target_peer_segs
                 .saturating_mul(info.seg_units)
                 .saturating_sub(peer_reserved);
@@ -275,7 +276,9 @@ pub(crate) fn shrink_for_limits(
             })?;
             match peer_bounded.first() {
                 Some(Bounded::Reached(_)) | None => {
-                    binding.park_dual_segments(&groups, info.peer_region, info.peer_borrowed)?;
+                    if park_count > 0 {
+                        binding.park_dual_segments(&groups, info.peer_region, park_count)?;
+                    }
                     binding.place_peers(&mut lock(head), Some(&groups))?;
                     dual_info = binding.dual_reclaim_info(&groups, number)?;
                 }

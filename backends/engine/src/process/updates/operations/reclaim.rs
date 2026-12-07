@@ -447,18 +447,28 @@ enum PeerReturn {
     /// Either not a dual-arena region (`None`), or all peer-borrowed handles have been parked
     /// (`peer_borrowed == 0`).
     Ready(Option<DualReclaimInfo>),
-    /// Running requests on the borrowing peer subregion still hold borrowed handles past the wait
-    /// deadline; callers must NOT detach while `peer_borrowed > 0`.
+    /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles past
+    /// the wait deadline; callers may defer into Pass 2 (where `kv_ro` compacts via
+    /// `evacuate_tail`), but must NOT detach while `peer_borrowed > 0`.
     Held,
+    /// Writable peer subregion (`kv_rw`) holds borrowed handles at or below its live
+    /// `running_reach`: `NoStarveWriteArena` forbids bounding writable `kv_rw` below
+    /// `running_reach` in Pass 1 or Pass 2. Callers report `exhausted = false` promptly without
+    /// starving active decode or blocking the serial operations thread.
+    HeldWritable,
     /// The active bound was cancelled by a drain or `Event::LiftReclaim`.
     Cancelled,
 }
 
 /// Bounds and parks any handles owned by `candidate` that are currently borrowed by its opposite
 /// dual-arena subregion (`info.peer_borrowed > 0`), without preempting running requests (`yields =
-/// false`). Parking moves those handles back into `DualPool::free_slots` in exact ordinal order so
-/// subsequent `Detach` releases the highest Storage Server ordinals with zero ordinal hole and zero
-/// live mapped unmap.
+/// false`) and without starving writable `kv_rw` (`NoStarveWriteArena`).
+///
+/// Uses `info.peer_borrowed_floor` to clear buried borrowed handles in a single pass, and when
+/// writable `kv_rw` had its own handles stacked above buried `kv_ro` handles, immediately restores
+/// those `kv_rw`-owned handles from `free_slots` (via owner-first `map_free_segments`) so active
+/// decode keeps full writable headroom while the returned `kv_ro` handles remain parked for
+/// zero-eviction release.
 fn return_peer_borrowed_segments(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
@@ -466,6 +476,7 @@ fn return_peer_borrowed_segments(
     gpu: [u8; 16],
     candidate: &ReclaimCandidate,
     deadline: Instant,
+    fast_wait: Duration,
 ) -> Result<PeerReturn> {
     let Some(info) = binding.dual_reclaim_info(&candidate.groups, candidate.number)? else {
         return Ok(PeerReturn::Ready(None));
@@ -474,63 +485,159 @@ fn return_peer_borrowed_segments(
         return Ok(PeerReturn::Ready(Some(info)));
     }
 
-    let (peer_scheduler, peer_reserved) = {
+    let (peer_scheduler, peer_reserved, peer_part_bytes, peer_retained) = {
         let head = lock(head);
         let (open, opened) = epoch::session(&head)?;
         let peer_sched =
             epoch::scheduler_of(open, opened, info.peer_region).unwrap_or(candidate.scheduler);
-        let peer_res = opened
+        let dual_mutable = epoch::dual_mutable_regions(open);
+        let peer_idx = opened
             .regions
             .iter()
-            .position(|&(num, _)| num == info.peer_region)
+            .position(|&(num, _)| num == info.peer_region);
+        let (peer_res, peer_part) = peer_idx
             .and_then(|idx| open.regions.get(idx))
-            .map_or(0, |region| region.reserved);
-        (peer_sched, peer_res)
+            .map_or((0, candidate.part_bytes), |region| {
+                (region.reserved, region.part_bytes)
+            });
+        let peer_ret = peer_idx.map_or(!candidate.retained, |idx| !dual_mutable.contains(&idx));
+        (peer_sched, peer_res, peer_part.max(1), peer_ret)
     };
     let peer_inbox = schedulers
         .get(peer_scheduler)
         .ok_or_else(|| stopped(peer_scheduler))?;
-    let target_peer_segs = info.peer_mapped.saturating_sub(info.peer_borrowed);
+    let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
+    let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
+    if park_count == 0 {
+        return Ok(PeerReturn::Ready(Some(info)));
+    }
     let target_peer_units = target_peer_segs
         .saturating_mul(info.seg_units)
         .saturating_sub(peer_reserved);
 
-    let wait_started = Instant::now();
-    let outcome = ask(std::slice::from_ref(peer_inbox), |reply| {
-        Message::Bound(info.peer_region, target_peer_units, deadline, false, reply)
+    // Enforce `NoStarveWriteArena` BEFORE issuing `Message::Bound` on a writable peer (`kv_rw`):
+    // never cap writable `kv_rw` at or below its active `running_reach` while requests run, or
+    // active decode freezes with zero free slots and deadlocks the serial operations thread.
+    let peer_tail = ask(std::slice::from_ref(peer_inbox), |reply| {
+        Message::InspectTail(info.peer_region, target_peer_units, Vec::new(), reply)
     })?
     .into_iter()
     .next();
-    let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
-
-    match outcome {
-        Some(Bounded::Reached(_)) | None => {
-            binding.park_dual_segments(&candidate.groups, info.peer_region, info.peer_borrowed)?;
-            binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
-            sync_dual_pool_capacity(binding, peer_inbox, candidate, info.peer_region)?;
-            let updated = binding.dual_reclaim_info(&candidate.groups, candidate.number)?;
+    if let Some(ref tail) = peer_tail {
+        let peer_running_reach_bytes =
+            u64::from(tail.running_reach).saturating_mul(peer_part_bytes);
+        let target_peer_bytes = u64::from(target_peer_units).saturating_mul(peer_part_bytes);
+        if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
+            peer_retained,
+            false,
+            peer_running_reach_bytes,
+            target_peer_bytes,
+        ) {
             tracing::info!(
                 gpu = %platform::DeviceUuid(gpu),
                 region = candidate.number,
                 peer_region = info.peer_region,
-                parked = info.peer_borrowed,
+                peer_borrowed = info.peer_borrowed,
+                peer_borrowed_floor = target_peer_segs,
+                running_reach = tail.running_reach,
+                target_peer_units,
+                "deferring peer-borrowed return without bounding writable workspace below running_reach"
+            );
+            return Ok(PeerReturn::HeldWritable);
+        }
+    }
+
+    let wait_started = Instant::now();
+    // Never hold a long Pass 2 bound on writable `kv_rw`: cap to `fast_wait` so even a
+    // microsecond race between `InspectTail` and `Bound` settles quickly without starving decode.
+    let peer_deadline = if peer_retained {
+        deadline
+    } else {
+        deadline.min(wait_started + fast_wait)
+    };
+    let outcome = ask(std::slice::from_ref(peer_inbox), |reply| {
+        Message::Bound(
+            info.peer_region,
+            target_peer_units,
+            peer_deadline,
+            false,
+            reply,
+        )
+    })?
+    .into_iter()
+    .next();
+    let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
+    let held_status = if peer_retained {
+        PeerReturn::Held
+    } else {
+        PeerReturn::HeldWritable
+    };
+
+    match outcome {
+        Some(Bounded::Reached(_)) | None => {
+            binding.park_dual_segments(&candidate.groups, info.peer_region, park_count)?;
+            let mut updated = binding.dual_reclaim_info(&candidate.groups, candidate.number)?;
+            let mut restored_peer_owned = 0_u32;
+            // If writable `kv_rw` had its own handles stacked above buried `kv_ro` handles,
+            // immediately re-map those `kv_rw`-owned handles back via owner-first `map_free` so
+            // decode keeps full writable headroom while returned `kv_ro` handles stay parked.
+            if !peer_retained
+                && let Some(u) = updated
+                && u.peer_borrowed == 0
+            {
+                let extra_peer_owned = park_count.saturating_sub(info.peer_borrowed);
+                let restore_segs = extra_peer_owned.min(u.peer_parked_owned);
+                if restore_segs > 0
+                    && let Some((new_ro, new_rw, _, _)) = binding.map_free_segments(
+                        &candidate.groups,
+                        info.peer_region,
+                        restore_segs,
+                    )?
+                {
+                    restored_peer_owned = restore_segs;
+                    binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                    let restored_units = (if candidate.unsegmented {
+                        new_ro
+                    } else {
+                        new_rw
+                    })
+                    .saturating_sub(peer_reserved);
+                    let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
+                        Message::Resize(info.peer_region, restored_units, reply)
+                    })?;
+                    updated = binding.dual_reclaim_info(&candidate.groups, candidate.number)?;
+                }
+            }
+            if restored_peer_owned == 0 {
+                binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+            }
+            sync_dual_pool_capacity(binding, peer_inbox, candidate, info.peer_region)?;
+            tracing::info!(
+                gpu = %platform::DeviceUuid(gpu),
+                region = candidate.number,
+                peer_region = info.peer_region,
+                parked = park_count,
+                peer_borrowed = info.peer_borrowed,
+                restored_peer_owned,
                 wait_ms,
                 "parked peer-borrowed dual-arena handles before switch reclaim detach"
             );
             if updated.is_some_and(|u| u.peer_borrowed > 0) {
-                Ok(PeerReturn::Held)
+                Ok(held_status)
             } else {
                 Ok(PeerReturn::Ready(updated))
             }
         }
         Some(Bounded::Held { units, reach, .. }) => {
-            // Park any already-drained borrowed tail above `reach` so Pass 2 starts closer to
-            // `peer_borrowed == 0`, but refuse to detach while any borrowed handle remains mapped.
+            // Park any already-drained tail above `reach` when the peer is retained (`kv_ro`) or
+            // when `keep_segs <= target_peer_segs` can actually finish clearing `peer_borrowed`.
+            // Never shrink writable `kv_rw` down to `reach` with zero free headroom if borrowed
+            // handles still sit pinned below `reach`.
             let keep_segs = peer_reserved
                 .saturating_add(reach)
                 .div_ceil(info.seg_units)
                 .max(target_peer_segs);
-            if keep_segs < info.peer_mapped {
+            if keep_segs < info.peer_mapped && (peer_retained || keep_segs <= target_peer_segs) {
                 let partial_kept = keep_segs
                     .saturating_mul(info.seg_units)
                     .saturating_sub(peer_reserved);
@@ -548,10 +655,7 @@ fn return_peer_borrowed_segments(
                     .saturating_add(actual_units.max(partial_kept))
                     .div_ceil(info.seg_units)
                     .max(target_peer_segs);
-                let parkable = info
-                    .peer_mapped
-                    .saturating_sub(actual_segs)
-                    .min(info.peer_borrowed);
+                let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
                 if parkable > 0 {
                     binding.park_dual_segments(&candidate.groups, info.peer_region, parkable)?;
                     binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
@@ -571,10 +675,10 @@ fn return_peer_borrowed_segments(
                 wait_ms,
                 "peer dual-arena subregion still holds borrowed handles; deferring detach"
             );
-            Ok(PeerReturn::Held)
+            Ok(held_status)
         }
         Some(Bounded::Ended(_)) => Ok(PeerReturn::Cancelled),
-        Some(Bounded::Unkept { .. }) => Ok(PeerReturn::Held),
+        Some(Bounded::Unkept { .. }) => Ok(held_status),
     }
 }
 
@@ -962,6 +1066,7 @@ pub(super) fn reclaim_gpu_with_budgets(
     fast_wait: Duration,
     wait_budget: Duration,
 ) -> Result<()> {
+    let reclaim_started = Instant::now();
     // First determine whether this engine actually touches `gpu` (via its KV regions' rank rooms
     // across local and peer ranks, falling back to `serves_gpu_or_rankless` if the session has no
     // KV regions). A sibling replica of the same `(deployment, epoch)` placed exclusively on other
@@ -1263,11 +1368,16 @@ pub(super) fn reclaim_gpu_with_budgets(
             gpu,
             &candidate,
             Instant::now() + fast_wait,
+            fast_wait,
         )? {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
                 held_by_running = true;
                 deferred.push(candidate);
+                continue;
+            }
+            PeerReturn::HeldWritable => {
+                held_by_running = true;
                 continue;
             }
             PeerReturn::Cancelled => {
@@ -1729,10 +1839,10 @@ pub(super) fn reclaim_gpu_with_budgets(
                 .ok_or_else(|| stopped(candidate.scheduler))?;
 
             let dual_info = match return_peer_borrowed_segments(
-                schedulers, head, binding, gpu, &candidate, deadline,
+                schedulers, head, binding, gpu, &candidate, deadline, fast_wait,
             )? {
                 PeerReturn::Ready(info) => info,
-                PeerReturn::Held => {
+                PeerReturn::Held | PeerReturn::HeldWritable => {
                     held_by_running = true;
                     continue;
                 }
@@ -1868,6 +1978,18 @@ pub(super) fn reclaim_gpu_with_budgets(
         // `ExpirePending`. When no unshared segments exist on any candidate at all, report
         // `exhausted = true` immediately so the Storage Server does not loop indefinitely.
         let exhausted = freed_bytes == 0 && (!held_by_running || !any_unshared);
+        // When every unshared candidate was deferred without waiting (for instance, writable
+        // `kv_rw` holding borrowed handles inside `running_reach` under `NoStarveWriteArena`),
+        // pace the non-exhausted report briefly so the Storage Server's `renotify_remaining_shortfall`
+        // does not spin `Event::Reclaim` in a tight IPC loop while active decode completes.
+        if freed_bytes == 0 && !exhausted {
+            let pace = fast_wait.min(Duration::from_millis(50));
+            if let Some(remaining_pace) = pace.checked_sub(reclaim_started.elapsed())
+                && !remaining_pace.is_zero()
+            {
+                std::thread::sleep(remaining_pace);
+            }
+        }
         report_reclaimed(head, binding, gpu, exhausted)?;
         // Also report `Reclaimed(peer_gpu, false)` for every peer GPU whose pre-release queued
         // demand was cleared by our shared TP segment release so the Storage Server immediately

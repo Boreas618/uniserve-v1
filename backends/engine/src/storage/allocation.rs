@@ -435,12 +435,13 @@ impl Storage {
         }
     }
 
-    /// Maps `count` parked physical handles from the [`DualMapping`] shared free pool into
-    /// unmapped contiguous segments `[start, start + count)` in one batched VMM call.
-    pub(crate) fn map_parked_range(&self, start: usize, count: usize, front: bool) -> Result<()> {
+    /// Maps parked physical handles at `parked_indices` (pre-operation indices into the
+    /// [`DualMapping`] shared free pool, in exact mapping order) into unmapped contiguous segments
+    /// `[start, start + parked_indices.len())` in one batched VMM call.
+    pub(crate) fn map_parked_indices(&self, start: usize, parked_indices: &[usize]) -> Result<()> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).map_parked_range(start, count, front)?)
+                Ok(lock(mapping).map_parked_indices(start, parked_indices)?)
             }
             _ => Err(Error::Invariant(
                 "free-pool mapping requires a dual-segmented storage".into(),
