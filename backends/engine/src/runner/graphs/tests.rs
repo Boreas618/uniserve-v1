@@ -1306,3 +1306,88 @@ fn diagnostic_bytes_for_returns_exact_peak_of_requested_buckets() {
     );
     assert_eq!(profiles.diagnostic_bytes_for(&[]), 0);
 }
+
+#[test]
+fn union_launch_barrier_keys_by_agreed_round_and_ignores_pre_agreement_batch_aborts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::LaunchBarrier;
+
+    let kernels = Arc::new(crate::modules::kernels::generation(1));
+    let barrier = Arc::new(LaunchBarrier::new(2));
+
+    // Dedicated attention rank (group 0) and dedicated expert rank (group 1) share one union
+    // launch barrier keyed by agreed union round rather than each scheduler's `batch.id`.
+    let attention = Graphs::meta(Arc::clone(&kernels), 64);
+    let experts = Graphs::meta(kernels, 64);
+    attention.set_union_launch_barrier(Arc::clone(&barrier));
+    experts.set_union_launch_barrier(Arc::clone(&barrier));
+
+    // A batch that fails on the attention rank BEFORE union agreement must not poison round 0
+    // or the failed batch's own id.
+    attention.mark_step(0);
+    assert_eq!(attention.state.borrow().align_step, None);
+    attention.abort_pending_launch(Some(0));
+
+    // Round 0: attention rank runs with scheduler batch id 101 while expert rank joins with
+    // batch id 0. The fast expert rank enters the union barrier first (without holding
+    // `driver_gate`), while the attention rank simulates lazy cold-bucket instantiation
+    // (`cuGraphInstantiateWithFlags` under `driver_gate::enter_driver_op`) before entering.
+    attention.mark_step(101);
+    experts.mark_step(0);
+    attention.set_align_step(0);
+    experts.set_align_step(0);
+
+    let instantiated = Arc::new(AtomicBool::new(false));
+    let expert_barrier = experts.launch_barrier().expect("union barrier attached");
+    let expert_step = experts.state.borrow_mut().align_step.take().unwrap();
+    let expert_saw_instantiated = Arc::clone(&instantiated);
+    let expert_thread = std::thread::spawn(move || {
+        let _permit = expert_barrier
+            .enter(expert_step)
+            .expect("expert rank aligned with attention rank on round 0");
+        expert_saw_instantiated.load(Ordering::Acquire)
+    });
+
+    // Give the fast expert rank time to park at the barrier, then run a driver op on the
+    // attention rank: this would deadlock if the expert rank already held `driver_gate`.
+    std::thread::sleep(Duration::from_millis(5));
+    {
+        let _instantiate = platform::driver_gate::enter_driver_op();
+        instantiated.store(true, Ordering::Release);
+    }
+    let attn_barrier = attention.launch_barrier().expect("union barrier attached");
+    let attn_step = attention.state.borrow_mut().align_step.take().unwrap();
+    let permit = attn_barrier
+        .enter(attn_step)
+        .expect("attention rank aligned with expert rank on round 0");
+    drop(permit);
+    assert!(
+        expert_thread.join().unwrap(),
+        "expert rank must not enter launch before attention rank finished lazy instantiation"
+    );
+
+    // Round 1: attention rank agrees round 1, then fails before reaching `cuGraphLaunch` (e.g.
+    // instantiation OOM). `abort_pending_launch` must wake the waiting expert rank immediately
+    // without poisoning round 2.
+    attention.set_align_step(1);
+    experts.set_align_step(1);
+    let expert_barrier = experts.launch_barrier().unwrap();
+    let expert_step = experts.state.borrow_mut().align_step.take().unwrap();
+    let expert_aborted = std::thread::spawn(move || expert_barrier.enter(expert_step).is_err());
+
+    std::thread::sleep(Duration::from_millis(2));
+    attention.abort_pending_launch(Some(102));
+    assert!(
+        expert_aborted.join().unwrap(),
+        "post-agreement failure must wake waiting union peer on agreed round 1"
+    );
+
+    // Round 2 still succeeds cleanly across both ranks.
+    let b0 = Arc::clone(&barrier);
+    let b1 = Arc::clone(&barrier);
+    let t = std::thread::spawn(move || b1.enter(2).is_ok());
+    assert!(b0.enter(2).is_ok());
+    assert!(t.join().unwrap());
+}

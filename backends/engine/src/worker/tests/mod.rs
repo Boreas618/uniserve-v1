@@ -136,10 +136,15 @@ struct LoggingRunner {
     /// (`runner::step::plan::page_work`), when the test gives the runner one; `None` for a
     /// runner that maps no arena and refuses every move.
     page_work: Option<PageWorkHook>,
+    /// Optional hook run when the runner drops inside `Thread::retire`, to verify teardown order.
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Drop for LoggingRunner {
     fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
         if let Some(meets) = &self.meets {
             meets.wait();
         }
@@ -170,6 +175,7 @@ impl LoggingRunner {
             writes: None,
             meets: None,
             page_work: None,
+            on_drop: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -233,6 +239,7 @@ impl Runner for LoggingRunner {
             writes: None,
             meets: None,
             page_work: None,
+            on_drop: None,
         }))
     }
 
@@ -1329,6 +1336,100 @@ fn retarget_map_accepts_consistent_module_swap_and_rejects_partial_or_fingerprin
         ..swapped
     };
     assert!(super::extract_retarget_map(&kept, &diff_prints).is_none());
+}
+
+#[test]
+fn closing_a_worker_drains_stashed_graphs_before_teardown_and_cancels_waiters() {
+    use std::sync::atomic::AtomicUsize;
+
+    let log = Log::default();
+    let base_kernels = serving();
+    let stashed_kernels = replacing(&base_kernels, 2, "elementwise_binary");
+    let stashed_during_drop = Arc::new(AtomicUsize::new(usize::MAX));
+    let observed = Arc::clone(&stashed_during_drop);
+    let watched = Arc::clone(&stashed_kernels);
+
+    // Capture both test graphs on a temporary runner so the serving runner's `preparing` context
+    // does not retain extra `Arc<Generation>` references to `stashed_kernels` or `closed_kernels`.
+    let capture_runner = LoggingRunner::new("capture", "decode", Arc::clone(&base_kernels), &log);
+    let stashed_graph = capture_runner
+        .graphs
+        .capture(&capture_runner, &Bucket::decode(2, true), &stashed_kernels)
+        .unwrap();
+    let closed_kernels = replacing(&base_kernels, 3, "elementwise_binary");
+    let closed_graph = capture_runner
+        .graphs
+        .capture(&capture_runner, &Bucket::decode(4, true), &closed_kernels)
+        .unwrap();
+    drop(capture_runner);
+
+    // Build a runner whose drop observes how many strong references to `stashed_kernels` remain
+    // when `Thread::retire` drops the serving runners (ahead of transport/communicator teardown).
+    let mut runner = LoggingRunner::new("retire", "decode", Arc::clone(&base_kernels), &log);
+    runner.on_drop = Some(Box::new(move || {
+        observed.store(Arc::strong_count(&watched), Ordering::Release);
+    }));
+
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &base_kernels,
+        &watermark,
+        0,
+        &[DEVICE],
+    );
+
+    // Keep an external `Arc<Readiness>` clone, matching `Engine::close` where main-thread `Worker`
+    // retains `Arc<Readiness>` until `worker.close()` finishes joining the worker thread.
+    let shared_readiness = Arc::clone(&worker.readiness);
+    let bucket = Bucket::decode(2, true);
+    shared_readiness.begin(2, vec![(0, bucket.clone())], 1, 1);
+    let waiter = shared_readiness.wait(2, None);
+    assert!(shared_readiness.finish_bg_capture(2, &(0, bucket), Ok(Some(stashed_graph))));
+    assert_eq!(
+        Arc::strong_count(&stashed_kernels),
+        3,
+        "test handle + on_drop observer + stashed graph in Readiness"
+    );
+
+    // Simulate a background capture finishing right after `Queue::close()` (the sequence-parallel
+    // shutdown race): `deliver_captured` must immediately drop the stashed graph rather than
+    // stranding it inside `Readiness`.
+    assert_eq!(Arc::strong_count(&closed_kernels), 2);
+    let closed_queue = super::queue::Queue::new(vec!["decode".to_owned()]);
+    closed_queue.close();
+    let race_readiness = super::capture::Readiness::default();
+    assert!(super::capture::deliver_captured(
+        &race_readiness,
+        &closed_queue,
+        3,
+        (0, Bucket::decode(4, true)),
+        Ok(Some(closed_graph)),
+    ));
+    assert_eq!(
+        Arc::strong_count(&closed_kernels),
+        1,
+        "a graph delivered after Queue::close must not remain stashed in Readiness"
+    );
+
+    worker.close_queue();
+    worker.close().unwrap();
+
+    // Pending readiness waiters wake as Cancelled rather than hanging on shutdown.
+    assert!(matches!(waiter.wait_timeout(LONG), Some(Status::Cancelled)));
+    // Every stashed graph dropped BEFORE `runners` dropped in `Thread::retire()`, even while
+    // `shared_readiness` is still alive on the caller's thread.
+    assert_eq!(
+        stashed_during_drop.load(Ordering::Acquire),
+        2,
+        "stashed graph must drop before runners/communicators tear down (leaving only test + observer)"
+    );
+    assert_eq!(
+        Arc::strong_count(&stashed_kernels),
+        1,
+        "stashed graph must remain gone while main thread still holds Arc<Readiness>"
+    );
+    drop(shared_readiness);
 }
 
 mod group;

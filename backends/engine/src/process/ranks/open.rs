@@ -932,6 +932,19 @@ pub(crate) fn spawn(
         }
     }
 
+    // One launch barrier spanning every local member of an expert union (even when each member is
+    // a 1-rank `GroupId`, such as dedicated attention + expert groups or DP+EP), so every rank
+    // finishes lazy `cuGraphInstantiateWithFlags` and enters `cuGraphLaunch` together under
+    // `platform::driver_gate` instead of stranding a peer inside a spinning DeepEP/AllToAll kernel.
+    let union_local = ranks
+        .iter()
+        .filter(|rank| {
+            let Loaded::Text(text) = &rank.loaded;
+            text.union.is_some()
+        })
+        .count();
+    let union_barrier = (union_local > 1).then(|| Arc::new(LaunchBarrier::new(union_local as u32)));
+
     let mut workers = Vec::with_capacity(ranks.len());
     for (rank, (id, place)) in ranks.iter_mut().zip(&placed) {
         let device = rank.pool.as_ref().and_then(|_| rank.model_runner.device());
@@ -950,7 +963,10 @@ pub(crate) fn spawn(
                     let runner = text.runner.take().context(
                         "the rank's runner was spawned already, or the rank was never opened",
                     )?;
-                    if let Some(barrier) = barriers.get(id) {
+                    if let Some(barrier) = union_barrier.as_ref().filter(|_| text.union.is_some()) {
+                        crate::runner::Forward::graphs(&runner)
+                            .set_union_launch_barrier(Arc::clone(barrier));
+                    } else if let Some(barrier) = barriers.get(id) {
                         crate::runner::Forward::graphs(&runner)
                             .set_launch_barrier(Arc::clone(barrier));
                     }

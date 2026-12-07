@@ -395,6 +395,7 @@ impl Capturer {
 
 impl Drop for Capturer {
     fn drop(&mut self) {
+        self.readiness.shutdown();
         drop(self.priority.take());
         drop(self.work.take());
         if let Some(thread) = self.thread.take()
@@ -402,12 +403,14 @@ impl Drop for Capturer {
         {
             tracing::error!("a capture thread panicked");
         }
+        // Drain any capture that raced with the initial cancellation before the thread joined.
+        self.readiness.shutdown();
     }
 }
 
 /// Records a completed background capture in `CaptureCoordinator` and its handle map, dropping it
 /// immediately if cancelled and otherwise submitting a lightweight `Job::Captured` notification.
-fn deliver_captured(
+pub(super) fn deliver_captured(
     readiness: &Readiness,
     queue: &Queue,
     generation: u64,
@@ -419,7 +422,13 @@ fn deliver_captured(
         return true;
     }
     let job = Job::Captured { generation, key };
-    queue.submit(job).is_err() || failed
+    if queue.submit(job).is_err() {
+        // The worker's queue closed permanently: cancel remaining background captures and drop
+        // stashed graphs at once so none survive in `Readiness` into communicator teardown.
+        readiness.shutdown();
+        return true;
+    }
+    failed
 }
 
 /// Handles one priority request on the capture thread. `DrainGeneration` requests whose target
@@ -1127,6 +1136,35 @@ impl Readiness {
             .or_default()
             .push(cancelled);
         true
+    }
+
+    /// Cancels every active or queued background capture, drops every stashed graph outside the
+    /// lock, and settles any pending readiness waiters as cancelled.
+    ///
+    /// Called during orderly worker retirement (before joining the capture thread and flushing
+    /// deferred CUDA releases) and if background capture observes a closed worker queue, so no
+    /// stashed `CUgraph` survives in `Worker`'s shared `Arc<Readiness>` into `ncclCommDestroy`.
+    pub(crate) fn shutdown(&self) {
+        let (dropped_handles, cancelled_waiters) = {
+            let mut inner = lock(&self.inner);
+            inner.coord.cancel_background_older_than(u64::MAX);
+            for flags in std::mem::take(&mut inner.cancel_flags).into_values() {
+                for flag in flags {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            let dropped_handles = std::mem::take(&mut inner.handles);
+            let cancelled_waiters: Vec<Arc<SubmissionState>> = std::mem::take(&mut inner.waiters)
+                .into_values()
+                .flatten()
+                .map(|(_, state)| state)
+                .collect();
+            (dropped_handles, cancelled_waiters)
+        };
+        drop(dropped_handles);
+        for state in cancelled_waiters {
+            state.finish(Status::Cancelled);
+        }
     }
 
     /// Cancels background work and stashed captures for all generations strictly older than `next`.

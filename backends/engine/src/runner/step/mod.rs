@@ -1483,38 +1483,49 @@ impl ModelRunner {
         batch: &ScheduleOutput,
         started: Instant,
     ) -> Result<Event<Completed, BatchOutput>> {
-        let member = self.union.as_mut().ok_or_else(|| {
-            Error::Invalid(format!(
-                "batch {} asks a runner outside an expert union to join a step",
-                batch.id.0
-            ))
-        })?;
-        let Some(agreed) = member.join(batch)? else {
+        let Some(agreed) = self
+            .union
+            .as_mut()
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "batch {} asks a runner outside an expert union to join a step",
+                    batch.id.0
+                ))
+            })?
+            .join(batch)?
+        else {
             // The member took part in the step already, and issues nothing for it.
             return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         };
+        // Key the union's collective launch barrier on `agreed.round` so this rank waits for
+        // sibling union members to finish lazy graph instantiation before calling `cuGraphLaunch`.
+        self.graphs.set_align_step(agreed.round);
 
-        let join_bucket = self
-            .buckets
-            .iter()
-            .find(|bucket| bucket.is_expert_join())
-            .cloned()
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "batch {} asks a runner without a join bucket to join a step",
-                    batch.id.0
-                ))
-            })?;
-        let bucket = at_capacity(&self.graphs, &join_bucket, agreed)?;
-        if let Some(stream) = &self.stream {
-            member.write(agreed.capacity, stream)?;
-        }
+        let launched = (|| -> Result<Instant> {
+            let join_bucket = self
+                .buckets
+                .iter()
+                .find(|bucket| bucket.is_expert_join())
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "batch {} asks a runner without a join bucket to join a step",
+                        batch.id.0
+                    ))
+                })?;
+            let bucket = at_capacity(&self.graphs, &join_bucket, agreed)?;
+            if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
+                member.write(agreed.capacity, stream)?;
+            }
 
-        self.graphs
-            .prepare_inputs(&*self, &bucket, |columns| self.join_inputs(columns))?;
+            self.graphs
+                .prepare_inputs(&*self, &bucket, |columns| self.join_inputs(columns))?;
 
-        let launched = Instant::now();
-        self.graphs.replay(&bucket)?;
+            let launched = Instant::now();
+            self.graphs.replay(&bucket)?;
+            Ok(launched)
+        })()
+        .inspect_err(|_| self.graphs.abort_pending_launch(None))?;
         let end = self.graphs.observe()?;
 
         Ok(end.map(|()| BatchOutput {
