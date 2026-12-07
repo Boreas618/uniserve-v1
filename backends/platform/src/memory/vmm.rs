@@ -3711,15 +3711,16 @@ static VMM_RELEASE_GATE: Mutex<()> = Mutex::new(());
 /// Maximum bytes unmapped in a single `cuMemUnmap` call while holding
 /// [`crate::driver_gate::enter_driver_op`].
 ///
-/// Coalescing contiguous segments avoids per-segment TLB shootdowns while capping each coalesced
-/// run at `<= 64 MiB` (never splitting an individual segment) and dropping both `DriverOpGuard`
-/// and `VMM_RELEASE_GATE` between chunks so `BipartiteGate` (`prefer_a`) interleaves live
-/// collective decode launches within ~1–2 ms even during multi-GiB KV tail releases.
-const UNMAP_CHUNK_BYTES: usize = 64 << 20;
+/// Coalescing contiguous segments amortizes GPU TLB shootdowns while capping each coalesced run at
+/// `<= 256 MiB` (never splitting an individual segment) and dropping both `DriverOpGuard` and
+/// `VMM_RELEASE_GATE` between chunks so `BipartiteGate` (`prefer_a`) interleaves live collective
+/// decode launches within ~1–2 ms while cutting total TLB shootdowns by 4x on multi-GiB tail
+/// releases (e.g., 2,094 segments / 35 GiB).
+const UNMAP_CHUNK_BYTES: usize = 256 << 20;
 
-/// Number of `cuMemRelease` operations between cooperative `std::thread::yield_now()` hints so a
-/// multi-thousand-segment free never starves live serving threads on the CUDA driver gate.
-const RELEASE_YIELD_BATCH: usize = 4;
+/// Number of `cuMemRelease` operations batched per `VMM_RELEASE_GATE` + `driver_gate` acquisition
+/// (~0.3 ms per batch) before releasing both gates and yielding to live serving threads.
+const RELEASE_DRIVER_BATCH: usize = 16;
 
 /// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted contiguous
 /// runs capped at `max_run_bytes` (without ever splitting an individual span) so `cuMemUnmap`
@@ -3778,16 +3779,16 @@ impl ReleasedSegments {
         }
     }
 
-    /// Runs `cuMemRelease` on every detached handle (yielding cooperatively every
-    /// [`RELEASE_YIELD_BATCH`] handles) and drops each private reservation only after its handle
-    /// returns to the driver.
+    /// Runs `cuMemRelease` on every detached handle in batches of [`RELEASE_DRIVER_BATCH`] per
+    /// `VMM_RELEASE_GATE` + `driver_gate` entry (yielding cooperatively between batches) and drops
+    /// each private reservation only after its handle returns to the driver.
     pub fn release(mut self) -> Result<()> {
         self.release_in_place()
     }
 
     fn release_in_place(&mut self) -> Result<()> {
         let mut result = std::mem::replace(&mut self.unmap_result, Ok(()));
-        let items = std::mem::take(&mut self.items);
+        let mut items = std::mem::take(&mut self.items);
         if items.is_empty() {
             return result;
         }
@@ -3795,58 +3796,74 @@ impl ReleasedSegments {
             Ok(driver) => driver,
             Err(error) => return result.and(Err(error)),
         };
-        for (idx, item) in items.into_iter().enumerate() {
-            match item {
-                ReleasedItem::Dual {
-                    backing,
-                    reservation,
-                } => {
-                    result = result.and(release_backing(self.device, driver, backing, reservation));
-                }
-                ReleasedItem::Single {
-                    handle,
-                    created,
-                    reservation,
-                } => {
-                    {
-                        let _serial = lock(&VMM_RELEASE_GATE);
-                        let _gate = crate::driver_gate::enter_driver_op();
-                        if let Some(owned) = Arc::into_inner(handle) {
-                            // SAFETY: this was the last segment referencing the imported handle.
-                            let released = driver.check(
-                                unsafe { (driver.mem_release)(owned.into_raw()) },
-                                "cuMemRelease",
-                            );
-                            result = result.and(released);
+        let mut drained = items.drain(..);
+        let mut reservations = Vec::with_capacity(RELEASE_DRIVER_BATCH);
+        loop {
+            let mut batch_count = 0usize;
+            {
+                let _serial = lock(&VMM_RELEASE_GATE);
+                let _gate = crate::driver_gate::enter_driver_op();
+                for item in drained.by_ref().take(RELEASE_DRIVER_BATCH) {
+                    batch_count += 1;
+                    match item {
+                        ReleasedItem::Dual {
+                            backing,
+                            reservation,
+                        } => {
+                            result =
+                                result.and(release_backing_locked(self.device, driver, backing));
+                            if let Some(res) = reservation {
+                                reservations.push(res);
+                            }
                         }
-                        if let Some(created) = created {
-                            // Release the creating handle synchronously when this mapping is its
-                            // last owner, avoiding a flood of per-segment reclaimer closures.
-                            if let Some(mut unique) = Arc::into_inner(created) {
-                                let (creating, created_bytes) = unique.take_created();
-                                if let Some(creating) = creating {
-                                    // SAFETY: `unique` was the sole owner of the creating handle.
-                                    let creating_released = driver.check(
-                                        unsafe { (driver.mem_release)(creating) },
-                                        "cuMemRelease",
-                                    );
-                                    if creating_released.is_ok() && created_bytes > 0 {
-                                        count_created(self.device, created_bytes, false);
+                        ReleasedItem::Single {
+                            handle,
+                            created,
+                            reservation,
+                        } => {
+                            if let Some(owned) = Arc::into_inner(handle) {
+                                // SAFETY: this was the last segment referencing the imported handle.
+                                let released = driver.check(
+                                    unsafe { (driver.mem_release)(owned.into_raw()) },
+                                    "cuMemRelease",
+                                );
+                                result = result.and(released);
+                            }
+                            if let Some(created) = created {
+                                // Release the creating handle synchronously when this mapping is
+                                // its last owner, avoiding a flood of per-segment reclaimer
+                                // closures.
+                                if let Some(mut unique) = Arc::into_inner(created) {
+                                    let (creating, created_bytes) = unique.take_created();
+                                    if let Some(creating) = creating {
+                                        // SAFETY: `unique` was the sole owner of the creating
+                                        // handle.
+                                        let creating_released = driver.check(
+                                            unsafe { (driver.mem_release)(creating) },
+                                            "cuMemRelease",
+                                        );
+                                        if creating_released.is_ok() && created_bytes > 0 {
+                                            count_created(self.device, created_bytes, false);
+                                        }
+                                        result = result.and(creating_released);
                                     }
-                                    result = result.and(creating_released);
+                                    drop(unique);
                                 }
-                                drop(unique);
+                            }
+                            if let Some(res) = reservation {
+                                reservations.push(res);
                             }
                         }
                     }
-                    // Drop reservation after `cuMemRelease` completes so `Item::Private` lowers
-                    // after HBM returns to the driver.
-                    drop(reservation);
                 }
             }
-            if (idx + 1).is_multiple_of(RELEASE_YIELD_BATCH) {
-                std::thread::yield_now();
+            // Drop reservations strictly after `cuMemRelease` completes and outside both gates so
+            // `Item::Private` lowers only once physical HBM has returned to the driver.
+            reservations.clear();
+            if batch_count < RELEASE_DRIVER_BATCH {
+                break;
             }
+            std::thread::yield_now();
         }
         result
     }
@@ -3861,52 +3878,45 @@ impl Drop for ReleasedSegments {
 }
 
 /// Immediately releases an already-unmapped physical handle (`cuMemRelease` + `count_created`)
-/// and drops its [`crate::private::PrivateReservation`] afterwards.
-fn release_backing(
+/// while the caller already holds `VMM_RELEASE_GATE` and `driver_gate`.
+fn release_backing_locked(
     device: DeviceId,
     driver: &Driver,
     backing: SegmentBacking,
-    reservation: Option<crate::private::PrivateReservation>,
 ) -> Result<()> {
-    let result = {
-        let _serial = lock(&VMM_RELEASE_GATE);
-        let _gate = crate::driver_gate::enter_driver_op();
-        match backing {
-            SegmentBacking::Owned(handle) => {
-                if let Some(owned) = Arc::into_inner(handle) {
-                    // SAFETY: last owner of this physical handle after all aliases unmapped.
-                    driver.check(
-                        unsafe { (driver.mem_release)(owned.into_raw()) },
-                        "cuMemRelease",
-                    )
-                } else {
-                    Ok(())
-                }
-            }
-            SegmentBacking::Created(created) => {
-                if let Some(mut unique) = Arc::into_inner(created) {
-                    let (creating, created_bytes) = unique.take_created();
-                    let res = if let Some(creating) = creating {
-                        // SAFETY: sole owner of creating handle after all aliases unmapped.
-                        let released =
-                            driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
-                        if released.is_ok() && created_bytes > 0 {
-                            count_created(device, created_bytes, false);
-                        }
-                        released
-                    } else {
-                        Ok(())
-                    };
-                    drop(unique);
-                    res
-                } else {
-                    Ok(())
-                }
+    match backing {
+        SegmentBacking::Owned(handle) => {
+            if let Some(owned) = Arc::into_inner(handle) {
+                // SAFETY: last owner of this physical handle after all aliases unmapped.
+                driver.check(
+                    unsafe { (driver.mem_release)(owned.into_raw()) },
+                    "cuMemRelease",
+                )
+            } else {
+                Ok(())
             }
         }
-    };
-    drop(reservation);
-    result
+        SegmentBacking::Created(created) => {
+            if let Some(mut unique) = Arc::into_inner(created) {
+                let (creating, created_bytes) = unique.take_created();
+                let res = if let Some(creating) = creating {
+                    // SAFETY: sole owner of creating handle after all aliases unmapped.
+                    let released =
+                        driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                    if released.is_ok() && created_bytes > 0 {
+                        count_created(device, created_bytes, false);
+                    }
+                    released
+                } else {
+                    Ok(())
+                };
+                drop(unique);
+                res
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Defers release of a physical handle and its private reservation onto `range`.

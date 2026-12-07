@@ -258,8 +258,10 @@ use crate::runtime::{Open, Opened};
 /// past what a still-open peer maps.
 /// In version 55 [`Request::Tail`] / [`Response::Tail`] reports the authoritative arena reach,
 /// pinned running reach, and unheld cached keys strictly past `bound_bytes` from the buffer pool.
+/// In version 56 a worker may release retention of specific keys directly without resending every
+/// still-retained key over the wire ([`Request::Unretain`]).
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 55);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 56);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -326,6 +328,11 @@ pub enum Request {
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
     Retain { keys: Vec<Key>, at: Vec<Location> },
+    /// Release the caller's scope+epoch retention of `keys` (version 56), keeping every other
+    /// tensor the scope retains in its epoch at `at` (every location when `at` is empty).
+    /// Semantically equivalent to [`Request::Retain`] over the complement of `keys`, without
+    /// serializing every retained key over the wire on each give-back. Responded with `Retained`.
+    Unretain { keys: Vec<Key>, at: Vec<Location> },
     /// Epochs in the head's deployment retain their weights and the exact
     /// `cache_keys` holding completed rollback copies. Their retention of
     /// every other exclusive tensor ends. A tensor no other epoch retains

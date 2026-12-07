@@ -735,6 +735,24 @@ impl StorageClient {
             return Ok(());
         }
 
+        let at = state.locations();
+        // Protocol v56+ supports `Request::Unretain`, sending only the dropped keys (~150 B)
+        // rather than resending every still-retained key (~1 MB of MessagePack arrays) or
+        // listing the entire Storage Server on the first give-back.
+        if state.client.version() >= 56 {
+            let dropped: Vec<Key> = keys.iter().copied().collect();
+            state
+                .client
+                .unretain(dropped, at)
+                .map_err(|error| storage_error(doing, error))?;
+            if state.retained_synced {
+                for key in keys {
+                    state.retained.remove(key);
+                }
+            }
+            return Ok(());
+        }
+
         let keep: Vec<Key> = if state.retained_synced {
             for key in keys {
                 state.retained.remove(key);
@@ -756,7 +774,6 @@ impl StorageClient {
             state.retained.iter().copied().collect()
         };
 
-        let at = state.locations();
         state
             .client
             .retain(keep, at)

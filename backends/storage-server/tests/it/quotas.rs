@@ -3765,3 +3765,97 @@ fn retain_drops_subset_of_segments_with_exact_quota_accounting() {
     assert_eq!(q.usage(), initial_usage - u64::from(n) * seg_bytes);
     assert_eq!(reserved(&q, StorageTag::CacheSegment, &[2]), 0);
 }
+
+#[test]
+fn unretain_drops_subset_of_segments_with_exact_quota_accounting() {
+    use ::storage::protocol::{Location, StorageTag};
+
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut ep1 = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut ep2 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    assert!(ep1.version() >= 56);
+    ep1.reserve(GPU, 1 << 30, Some(1 << 29), Vec::new())
+        .unwrap();
+
+    let n = 16u32;
+    let seg_bytes = 4000u64;
+    let mut keys = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let k = key((i + 1) as u8);
+        let fd = memfd(&[1; 4]);
+        publish(
+            &mut ep1,
+            vec![tensor(k, &format!("kv#{i}"), 0, 0, Sharing::Private)],
+            &[(device(seg_bytes, segment(1, i)), fd.as_fd())],
+        )
+        .unwrap();
+        keys.push(k);
+    }
+
+    // Epoch 2 maps the first half in standby (shared between epoch 1 and epoch 2).
+    let half = (n / 2) as usize;
+    ep2.get(keys[..half].to_vec(), Mode::Standby, Vec::new())
+        .unwrap();
+
+    let q = quota_of(&mut daemon);
+    let initial_usage = q.usage();
+
+    // Epoch 1 unretains 2 unshared tail segments by naming only the 2 dropped keys.
+    let released = ep1
+        .unretain(
+            vec![keys[n as usize - 1], keys[n as usize - 2]],
+            vec![Location::Device { gpu: GPU }],
+        )
+        .unwrap();
+    assert_eq!(released, 2);
+    let q = quota_of(&mut daemon);
+    assert_eq!(q.usage(), initial_usage - 2 * seg_bytes);
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1, 2]),
+        (half as u64) * seg_bytes
+    );
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1]),
+        ((half - 2) as u64) * seg_bytes
+    );
+
+    // Repeating unretain on already-dropped keys is an exact no-op.
+    let noop = ep1
+        .unretain(
+            vec![keys[n as usize - 1]],
+            vec![Location::Device { gpu: GPU }],
+        )
+        .unwrap();
+    assert_eq!(noop, 0);
+
+    // Epoch 1 unretains 1 shared segment: memory stays live under epoch 2 alone.
+    let shared_rel = ep1
+        .unretain(vec![keys[0]], vec![Location::Device { gpu: GPU }])
+        .unwrap();
+    assert_eq!(shared_rel, 0);
+    let q = quota_of(&mut daemon);
+    assert_eq!(q.usage(), initial_usage - 2 * seg_bytes);
+    assert_eq!(
+        reserved(&q, StorageTag::CacheSegment, &[1, 2]),
+        ((half - 1) as u64) * seg_bytes
+    );
+    assert_eq!(reserved(&q, StorageTag::CacheSegment, &[2]), seg_bytes);
+
+    // Epoch 2 unretains keys[0]: now neither epoch retains it and its storage frees cleanly.
+    let freed = ep2
+        .unretain(vec![keys[0]], vec![Location::Device { gpu: GPU }])
+        .unwrap();
+    assert_eq!(freed, 1);
+    let q = quota_of(&mut daemon);
+    assert_eq!(q.usage(), initial_usage - 3 * seg_bytes);
+    assert_eq!(reserved(&q, StorageTag::CacheSegment, &[2]), 0);
+}

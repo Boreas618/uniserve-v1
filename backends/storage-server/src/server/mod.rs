@@ -1521,6 +1521,7 @@ impl Server {
                 }
                 match request {
                     Request::Retain { keys, at } => self.retain(id, keys, at),
+                    Request::Unretain { keys, at } => self.unretain(id, keys, at),
                     Request::Get { keys, mode, at } => self.get(id, keys, *mode, at),
                     Request::Allocate {
                         location,

@@ -519,6 +519,22 @@ impl Client {
         }
     }
 
+    /// See [`Request::Unretain`] (version 56): end the caller's scope+epoch retention of `keys`,
+    /// keeping every other retained key at `at` (every location when empty). Returns how many
+    /// tensors were released.
+    pub fn unretain(&mut self, keys: Vec<Key>, at: Vec<Location>) -> Result<u64> {
+        if self.version < 56 {
+            return Err(Error::Protocol(format!(
+                "unretain requires protocol version 56 (agreed version {})",
+                self.version
+            )));
+        }
+        match self.request(&Request::Unretain { keys, at }, &[])?.0 {
+            Response::Retained { released } => Ok(released),
+            other => Err(unexpected("unretain", &other)),
+        }
+    }
+
     /// See [`Request::Get`]: the copies of `keys` at the locations `at`
     /// (every copy when empty), with one descriptor per storage of the
     /// response, in order.
