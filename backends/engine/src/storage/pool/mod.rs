@@ -1760,6 +1760,15 @@ impl KvStorage {
             .map(|device| (device, self.host.is_none()))
     }
 
+    /// Whether temporary switch-time host region `region_number` is already installed in this
+    /// rank's host tier (pure prefix growth needs only `HostPart::register_through` and can skip
+    /// re-locking `KvStorage` and re-submitting `worker.attach_host_regions`).
+    pub(crate) fn has_temporary_host_region(&self, region_number: u8) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.has_temporary_region(region_number))
+    }
+
     /// Installs already-mapped temporary switch-time host parts into this rank's host tier
     /// without performing any I/O or CUDA registration while holding the cache mutex.
     pub(crate) fn install_temporary_host_parts(

@@ -137,10 +137,24 @@ impl Scheduler {
 
         let unheld_set: HashSet<Key> = unheld_keys.iter().copied().collect();
         let mut tail_by_class: Vec<u32> = Vec::new();
+        let mut hosted_by_class: Vec<u32> = Vec::new();
         let mut resident_by_class: Vec<u32> = Vec::new();
         let mut seen_resident: HashSet<Key> = HashSet::new();
         let mut seen_tail: HashSet<Key> = HashSet::new();
+        let mut hosted_set: HashSet<Key> = HashSet::new();
         let contexts = self.serving.contexts();
+        for (digest, shared) in contexts.tier_blocks() {
+            let key = Key(digest.0);
+            if hosted_set.insert(key)
+                && let Some(&class) = self.contexts.get(shared.ctx)
+            {
+                let idx = usize::from(class);
+                if hosted_by_class.len() <= idx {
+                    hosted_by_class.resize(idx + 1, 0);
+                }
+                hosted_by_class[idx] = hosted_by_class[idx].saturating_add(1);
+            }
+        }
         for group in 0..self.groups.len() {
             for (digest, shared) in contexts.shared_blocks(group) {
                 if shared.id.is_none() {
@@ -158,6 +172,7 @@ impl Scheduler {
                     resident_by_class[idx] = resident_by_class[idx].saturating_add(1);
                 }
                 if unheld_set.contains(&key)
+                    && !hosted_set.contains(&key)
                     && contexts.holder_count(group, &digest) == 0
                     && seen_tail.insert(key)
                 {
@@ -174,6 +189,7 @@ impl Scheduler {
             past_unowned,
             past_running: past_running.len(),
             tail_by_class,
+            hosted_by_class,
             resident_by_class,
         });
     }

@@ -535,6 +535,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         past_unowned: 0,
         past_running,
         tail_by_class: Vec::new(),
+        hosted_by_class: Vec::new(),
         resident_by_class: Vec::new(),
     };
 
@@ -771,6 +772,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
                             past_unowned: usize::from(kept < KV_UNITS - 1),
                             past_running: usize::from(kept < 2 * SEGMENT_UNITS - 1),
                             tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
                             resident_by_class: Vec::new(),
                         }
                     } else {
@@ -780,6 +782,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
                             past_unowned: 0,
                             past_running: 0,
                             tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
                             resident_by_class: Vec::new(),
                         }
                     };
@@ -1396,6 +1399,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                         past_unowned: 0,
                         past_running: 0,
                         tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
                     });
                 }
@@ -2070,6 +2074,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                         past_unowned: 0,
                         past_running,
                         tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
                     });
                 }
@@ -2504,6 +2509,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                         past_unowned: 0,
                         past_running: 0,
                         tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
                     });
                 }
@@ -2621,5 +2627,48 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
             } if *region == rw_num
         )),
         "expected immediate MapFreeSegments(kv_rw, 2) to restore RW headroom, got {ops:?}"
+    );
+}
+
+#[test]
+fn switch_reclaim_pass1_target_coalesces_retained_unpinned_tail_only() {
+    let quantum: u64 = 2 << 30;
+    let gib: u64 = 1 << 30;
+    let mib: u64 = 1 << 20;
+
+    // Large retained kv_ro with abundant unpinned tail expands small demand to 2 GiB quantum.
+    assert_eq!(
+        super::reclaim::switch_reclaim_pass1_target(16 * mib, true, 12 * gib, 40 * gib, quantum),
+        2 * gib
+    );
+
+    // Strictly capped by unpinned_tail_bytes so Pass 1 never crosses into running_reach.
+    assert_eq!(
+        super::reclaim::switch_reclaim_pass1_target(16 * mib, true, 512 * mib, 40 * gib, quantum),
+        512 * mib
+    );
+
+    // When unpinned tail is smaller than required demand, preserves exact required demand.
+    assert_eq!(
+        super::reclaim::switch_reclaim_pass1_target(900 * mib, true, 512 * mib, 40 * gib, quantum),
+        900 * mib
+    );
+
+    // Non-retained kv_rw never expands beyond exact required demand.
+    assert_eq!(
+        super::reclaim::switch_reclaim_pass1_target(16 * mib, false, 12 * gib, 40 * gib, quantum),
+        16 * mib
+    );
+
+    // Small pools (< 4 * quantum releasable) never expand beyond exact required demand.
+    assert_eq!(
+        super::reclaim::switch_reclaim_pass1_target(16 * mib, true, 4 * gib, 6 * gib, quantum),
+        16 * mib
+    );
+
+    // Large demand exceeding quantum passes through unchanged.
+    assert_eq!(
+        super::reclaim::switch_reclaim_pass1_target(5 * gib, true, 12 * gib, 40 * gib, quantum),
+        5 * gib
     );
 }

@@ -919,15 +919,28 @@ impl WeightBinding {
             let worker = rank.worker.upgrade();
             let client = Arc::clone(&rank.client);
             drop(rank);
-            let (info, part, placement) = {
+            let (info, part, placement, all_installed) = {
                 let cache = lock(&cache);
                 let info = cache.temporary_host_attach_info();
                 let placement = cache.placement().cloned();
                 let part = placement.as_ref().map_or(0, |placement| placement.part);
-                (info, part, placement)
+                let all_installed = info.is_some_and(|(_, needs_stream)| !needs_stream)
+                    && entries.iter().all(|&(_, _, _, region_number)| {
+                        cache.has_temporary_host_region(region_number)
+                    });
+                (info, part, placement, all_installed)
             };
             if let Some((device, needs_stream)) = info {
-                targets.push((device, client, cache, worker, part, placement, needs_stream));
+                targets.push((
+                    device,
+                    client,
+                    cache,
+                    worker,
+                    part,
+                    placement,
+                    needs_stream,
+                    all_installed,
+                ));
             }
         }
 
@@ -954,7 +967,16 @@ impl WeightBinding {
             let handles: Vec<_> = targets
                 .into_iter()
                 .map(
-                    |(device, client, cache, worker, part, placement, needs_stream)| {
+                    |(
+                        device,
+                        client,
+                        cache,
+                        worker,
+                        part,
+                        placement,
+                        needs_stream,
+                        all_installed,
+                    )| {
                         scope.spawn(move || -> Result<()> {
                             let mapped = crate::storage::pool::HostCache::map_temporary(
                                 (host_parts, &client),
@@ -965,6 +987,14 @@ impl WeightBinding {
                             .map_err(|error| {
                                 Error::Invariant(format!("attaching temporary host parts: {error}"))
                             })?;
+                            // Pure prefix growth on already-attached regions only extends
+                            // page-locked CUDA registration inside `HostParts::map_prefix`; the
+                            // region numbers, `KvStorage` maps, worker `PageTable` entries, and
+                            // Storage Server placement are already live, so skipping re-install
+                            // and `worker.attach_host_regions` avoids stalling decode workers.
+                            if all_installed {
+                                return Ok(());
+                            }
                             let stream = if needs_stream {
                                 Some(platform::Stream::new(device).map_err(|error| {
                                     Error::Invariant(format!(

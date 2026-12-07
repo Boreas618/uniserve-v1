@@ -217,10 +217,14 @@ pub struct TailState {
     /// Number of running requests holding pages strictly past the proposed unit bound.
     pub past_running: usize,
     /// Exact count of unheld published blocks per context class strictly past the proposed unit
-    /// bound on this region, used to size incremental temporary switch host registration and
-    /// `DemoteUnheld` transfers strictly to the reclaim tail without over-registering the entire
-    /// arena.
+    /// bound on this region that are NOT yet stored in the host tier, used to size incremental
+    /// temporary switch host registration and `DemoteUnheld` transfers strictly to the reclaim
+    /// tail without over-registering already-hosted blocks or the entire arena.
     pub tail_by_class: Vec<u32>,
+    /// Exact count of blocks per context class currently stored in the host tier
+    /// (`Contexts::tier_blocks`, deduplicated by digest), replacing monotonic cumulative counters
+    /// so incremental host growth reflects authoritative live host occupancy.
+    pub hosted_by_class: Vec<u32>,
     /// Exact count of currently published blocks per context class across all groups of this
     /// scheduler (deduplicated by digest), used only as the virtual address ceiling (`limit`) of
     /// sparse temporary switch host memfds.
