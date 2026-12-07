@@ -481,9 +481,17 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/pages.rs",
-                    old="                self.remove_unpublished_for_block(bid);\n"
-                    "                self.publish_block_if_dual(OwnerId(0), class, 0, bid);",
-                    new="                self.publish_block_if_dual(OwnerId(0), class, 0, bid);",
+                    old="                            if self.refresh_unpublished_after_compaction(\n"
+                    "                                bid,\n"
+                    "                                dst as u32,\n"
+                    "                                &moved_indices,\n"
+                    "                                q,\n"
+                    "                            ) {\n"
+                    "                                refreshed_in_place = true;\n"
+                    "                            } else {\n"
+                    "                                self.remove_unpublished_for_block_pages(bid, dst as u32, num_pages);\n"
+                    "                            }",
+                    new="                            let _ = (bid, dst, &moved_indices, q, num_pages);",
                 ),
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/pages.rs",

@@ -30,6 +30,14 @@ pub(crate) struct Outstanding {
     moves: BTreeMap<(QueueId, u64), Move>,
 }
 
+/// Classification of a consumed reply token for per-kind polling latency accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyKind {
+    Answered,
+    Migrated,
+    Moved,
+}
+
 impl Outstanding {
     /// Takes an output the pool gave for a queue pair's allocator and returns the completion
     /// that states it to that queue pair, under request number 0: a question or a move, whose
@@ -84,18 +92,29 @@ impl Outstanding {
     /// An answer gives the token's question what it asks for: `offsets` to `allocate`, `moves`
     /// to `migrate`.
     pub(crate) fn reply(&mut self, queue: QueueId, request: Request) -> Option<Input> {
+        self.reply_with_kind(queue, request).map(|(_, input)| input)
+    }
+
+    /// Like [`Self::reply`], also returning the consumed token's [`ReplyKind`] for latency
+    /// accounting.
+    pub(crate) fn reply_with_kind(
+        &mut self,
+        queue: QueueId,
+        request: Request,
+    ) -> Option<(ReplyKind, Input)> {
         match request {
             Request::Reply {
                 question,
                 offsets,
                 moves,
             } => match self.questions.remove(&(queue, question))? {
-                Question::Allocate(asked) => Some(asked.answer(offsets)),
-                Question::Migrate(asked) => Some(asked.answer(moves)),
+                Question::Allocate(asked) => Some((ReplyKind::Answered, asked.answer(offsets))),
+                Question::Migrate(asked) => Some((ReplyKind::Migrated, asked.answer(moves))),
             },
-            Request::Moved { id, ok, after } => {
-                Some(self.moves.remove(&(queue, id))?.finished(ok, after))
-            }
+            Request::Moved { id, ok, after } => Some((
+                ReplyKind::Moved,
+                self.moves.remove(&(queue, id))?.finished(ok, after),
+            )),
             _ => None,
         }
     }

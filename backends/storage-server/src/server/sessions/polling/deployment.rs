@@ -22,7 +22,7 @@ use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
 use super::super::{PoolTask, Session};
 use crate::buffer_pool::log::Log;
-use crate::buffer_pool::outstanding::Outstanding;
+use crate::buffer_pool::outstanding::{Outstanding, ReplyKind};
 use crate::buffer_pool::trace::Input;
 #[cfg(feature = "verification")]
 use crate::buffer_pool::trace::Trace;
@@ -196,8 +196,14 @@ struct Ledger {
     completed: u64,
     /// Clock ticks (`BufferPool::tick`), one a turn.
     ticks: u64,
-    /// Host nanoseconds of the three, in the same order.
-    nanos: [u64; 3],
+    /// Allocator `Allocate` answers (`ReplyKind::Answered`).
+    answered: u64,
+    /// Allocator `Migrate` answers (`ReplyKind::Migrated`).
+    migrated: u64,
+    /// Move completion notices (`ReplyKind::Moved`).
+    moved: u64,
+    /// Host nanoseconds of the six input kinds, in the same order.
+    nanos: [u64; 6],
     /// The start of the period the account covers.
     since: Instant,
 }
@@ -208,30 +214,37 @@ impl Ledger {
             requests: 0,
             completed: 0,
             ticks: 0,
-            nanos: [0; 3],
+            answered: 0,
+            migrated: 0,
+            moved: 0,
+            nanos: [0; 6],
             since: Instant::now(),
         }
     }
 
-    /// Adds the time since `started` to the input kind `kind` (0 request, 1 completed, 2 tick).
+    /// Adds the time since `started` to the input kind `kind` (0 request, 1 completed, 2 tick,
+    /// 3 answered, 4 migrated, 5 moved).
     fn add(&mut self, kind: usize, started: Instant) {
         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.nanos[kind] = self.nanos[kind].saturating_add(nanos);
         match kind {
             0 => self.requests += 1,
             1 => self.completed += 1,
-            _ => self.ticks += 1,
+            2 => self.ticks += 1,
+            3 => self.answered += 1,
+            4 => self.migrated += 1,
+            _ => self.moved += 1,
         }
     }
 
     /// Logs the period's account once it has lasted [`LEDGER_PERIOD`], and starts the next; a
-    /// period in which the pool took no request or `completed` word is not logged.
+    /// period in which the pool took no request, reply, or `completed` word is not logged.
     fn report(&mut self, deployment: &str) {
         let period = self.since.elapsed();
         if period < LEDGER_PERIOD {
             return;
         }
-        if self.requests + self.completed > 0 {
+        if self.requests + self.completed + self.answered + self.migrated + self.moved > 0 {
             let micros = |nanos: u64| nanos / 1_000;
             tracing::info!(
                 deployment,
@@ -239,9 +252,15 @@ impl Ledger {
                 requests = self.requests,
                 completed = self.completed,
                 ticks = self.ticks,
+                answered = self.answered,
+                migrated = self.migrated,
+                moved = self.moved,
                 request_us = micros(self.nanos[0]),
                 completed_us = micros(self.nanos[1]),
                 tick_us = micros(self.nanos[2]),
+                answered_us = micros(self.nanos[3]),
+                migrated_us = micros(self.nanos[4]),
+                moved_us = micros(self.nanos[5]),
                 "the buffer pool's ledger"
             );
         }
@@ -574,6 +593,7 @@ impl Deployment {
             cap_lifts: Vec::new(),
             ledger: &mut self.ledger,
             timing: None,
+            reply_kind: None,
         };
         run(&mut self.pool, &mut turn);
         turn.account();
@@ -806,6 +826,8 @@ struct Turn<'a> {
     /// ([`Ledger::add`]) and when the turn handed it over.
     ledger: &'a mut Ledger,
     timing: Option<(usize, Instant)>,
+    /// Kind of the reply returned by [`Turn::request`] for [`Turn::wait`] timing attribution.
+    reply_kind: Option<ReplyKind>,
 }
 
 impl Turn<'_> {
@@ -977,7 +999,8 @@ impl Turn<'_> {
                         let question = service::span::pool_id(id.0, *question);
                         service::span::end(service::span::Stage::Question, question);
                     }
-                    if let Some(input) = self.to.outstanding.reply(id, request) {
+                    if let Some((kind, input)) = self.to.outstanding.reply_with_kind(id, request) {
+                        self.reply_kind = Some(kind);
                         return Some(input);
                     }
                     *self.to.refused = self.to.refused.saturating_add(1);
@@ -1051,11 +1074,17 @@ impl Backend<BufferPool> for Turn<'_> {
     fn wait(&mut self) -> Option<PoolInput> {
         self.account();
         let input = self.next_input();
-        // The account's kinds: a request, a `completed` word, the clock.
+        // The account's kinds: request, `completed` word, clock, and reply kinds
+        // (`Answered` / `Migrated` / `Moved`).
         let kind = match &input {
             Some(PoolInput::Request { .. }) => Some(0),
             Some(PoolInput::Advance { .. }) => Some(1),
             Some(PoolInput::Tick(_)) => Some(2),
+            Some(PoolInput::Reply(_)) => self.reply_kind.take().map(|rk| match rk {
+                ReplyKind::Answered => 3,
+                ReplyKind::Migrated => 4,
+                ReplyKind::Moved => 5,
+            }),
             _ => None,
         };
         self.timing = kind.map(|kind| (kind, Instant::now()));

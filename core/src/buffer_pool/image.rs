@@ -1739,7 +1739,7 @@ impl BufferPool {
             next_set: raw_next_set,
             dual_borrowed: raw_dual_borrowed,
             mapped,
-            unpublished: Vec::new(),
+            unpublished: DenseMap::new(),
             asked: FifoQueue::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
