@@ -1466,9 +1466,10 @@ impl Scheduler {
                     } else {
                         proto::request::MigrationCause::Handoff
                     };
-                    // The root of the keys the request's blocks were published under: an importer
-                    // of another root publishes nothing the request commits.
-                    let root = self.homes.get(&id).map(|&home| self.key_root(home));
+                    // The root of the keys and class representations the request's blocks were
+                    // computed under: an importer of another root publishes nothing the request
+                    // commits.
+                    let root = self.homes.get(&id).map(|&home| self.lend_root(home));
                     if let Some(entry) = self.cache.get_mut(&id) {
                         let lent = proto::request::Lend {
                             endpoint: self.config.storage.clone(),

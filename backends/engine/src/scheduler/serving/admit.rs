@@ -392,13 +392,14 @@ impl Scheduler {
             return Entering::Waits;
         };
         self.unqueue(id);
-        // A lend of a scheduler whose keys have another root (other weights, another layout's
-        // pages or other kernels) holds KV this scheduler's kernels did not compute: KV computed
-        // by another build never serves this scheduler's other requests, so the continuation
-        // publishes nothing it commits, its own later blocks included, which depend on it.
+        // A lend of a scheduler whose keys or class representations have another root (other
+        // weights, another layout/encoding/TP degree, or other kernels) holds KV this scheduler's
+        // kernels did not compute: KV computed by another build or representation never serves
+        // this scheduler's other requests, so the continuation publishes nothing it commits, its
+        // own later blocks included, which depend on it.
         let same_root = lend
             .as_ref()
-            .is_none_or(|lend| lend.root == Some(self.key_root(home)));
+            .is_none_or(|lend| lend.root == Some(self.lend_root(home)));
         // The machine admits a request as it arrives and maps its cached prefix at once
         // (`Map` before `Admit`): its owner is attached to its home group first, so the
         // map's `Pin` names it and lands ahead of its first `Grow`.
@@ -513,6 +514,25 @@ impl Scheduler {
         }
         // A group that states no seed is still keyed by the numerics alone.
         root.bytes(&self.numerics.0.0);
+        root.finish()
+    }
+
+    /// The root of a lent continuation's numerical and representation compatibility
+    /// (`proto::request::Lend::root`): combines [`Self::key_root`] with each context class's
+    /// `(tensors, encoding)` representation (`layout_classes`), so a continuation lent by another
+    /// representation (such as E4M3 <-> BF16 or TP4 <-> TP8 on single-head KV models) neither
+    /// publishes cross-representation KV into this scheduler's prefix cache nor commits blocks
+    /// mounted `Held::Shared` by cross-representation `BufferPool::imported_sources` deduplication.
+    pub(super) fn lend_root(&self, index: usize) -> [u8; 32] {
+        let mut root = storage::key::Digest::new(b"hlse-lend-root");
+        root.bytes(&self.key_root(index));
+        root.number(self.contexts.len() as u64);
+        for &class in &self.contexts {
+            if let Some(shape) = self.layout_classes.get(usize::from(class)) {
+                root.bytes(&shape.tensors);
+                root.bytes(&shape.encoding);
+            }
+        }
         root.finish()
     }
 

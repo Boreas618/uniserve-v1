@@ -155,6 +155,11 @@ pub(crate) struct Deployment {
     weights: &'static str,
     /// The numerics the scheduler starts with (`None`: `testkit::numerics()`).
     numerics: Option<engine::batch::Numerics>,
+    /// Optional replica namespace suffix for device regions and memories (so two replicas opened
+    /// via `Harness::beside` address separate device arenas/GPUs, mirroring same-host P/D).
+    replica: Option<&'static str>,
+    /// The class encoding digest (`storage::runtime::Class::encoding`) stated for each cache class.
+    encoding: [u8; 32],
 }
 
 impl Deployment {
@@ -195,6 +200,8 @@ impl Deployment {
             encoder_identity: String::new(),
             weights: "testkit-weights",
             numerics: None,
+            replica: None,
+            encoding: [0; 32],
         }
     }
 
@@ -327,6 +334,19 @@ impl Deployment {
     /// The numerics the scheduler starts keying its blocks by (default: `testkit::numerics()`).
     pub(crate) fn numerics(mut self, numerics: engine::batch::Numerics) -> Self {
         self.numerics = Some(numerics);
+        self
+    }
+
+    /// Namespaces device regions and device memory with `name` so a replica opened beside another
+    /// on the same buffer pool addresses distinct arenas and GPUs (same-host P/D disaggregation).
+    pub(crate) fn replica(mut self, name: &'static str) -> Self {
+        self.replica = Some(name);
+        self
+    }
+
+    /// States `encoding` as each cache class's representation digest (`Class::encoding`).
+    pub(crate) fn encoding(mut self, encoding: [u8; 32]) -> Self {
+        self.encoding = encoding;
         self
     }
 
@@ -541,7 +561,7 @@ impl Deployment {
             steps: 0,
             epoch,
             arenas: (0..self.groups.len())
-                .map(|index| (format!("kv-{index}"), self.kv_units))
+                .map(|index| (self.region_name("kv", index), self.kv_units))
                 .collect(),
             ring_bytes: self.ring_bytes,
             parked: None,
@@ -552,6 +572,14 @@ impl Deployment {
         harness.step();
         harness.step();
         harness
+    }
+
+    /// Namespaced device region or memory name for group `index`.
+    fn region_name(&self, prefix: &str, index: usize) -> String {
+        match self.replica {
+            Some(replica) => format!("{prefix}-{replica}-{index}"),
+            None => format!("{prefix}-{index}"),
+        }
     }
 
     /// The session's layout ([`Harness`]'s module documentation states it).
@@ -573,7 +601,7 @@ impl Deployment {
         for group_index in 0..self.groups.len() {
             let kv_idx = index(regions.len());
             let mut kv = region(
-                format!("kv-{group_index}"),
+                self.region_name("kv", group_index),
                 Medium::Device,
                 KV_UNIT,
                 // A page's offset counts from the arena's first byte: an arena reserves no unit.
@@ -584,7 +612,7 @@ impl Deployment {
             regions.push(kv);
             let slots_idx = index(regions.len());
             regions.push(region(
-                format!("slots-{group_index}"),
+                self.region_name("slots", group_index),
                 Medium::Device,
                 1,
                 1,
@@ -593,7 +621,7 @@ impl Deployment {
             let ro_idx = self.dual_ro_units.map(|ro_units| {
                 let r = index(regions.len());
                 let mut ro = region(
-                    format!("kv-{group_index}-ro"),
+                    format!("{}-ro", self.region_name("kv", group_index)),
                     Medium::Device,
                     KV_UNIT,
                     0,
@@ -639,7 +667,7 @@ impl Deployment {
                     .filter(|_| !policy.is_overwrite())
                     .map(|host| (host, 1)),
                 tensors: [0; 32],
-                encoding: [0; 32],
+                encoding: self.encoding,
                 context: Some(if policy.is_overwrite() {
                     Context::Overwritten
                 } else {
@@ -681,7 +709,7 @@ impl Deployment {
                 });
                 runtime::Group {
                     id: group_id(at),
-                    memory: format!("gpu-{at}"),
+                    memory: self.region_name("gpu", at),
                     slots,
                     regions: per_class.collect(),
                     receives: Vec::new(),

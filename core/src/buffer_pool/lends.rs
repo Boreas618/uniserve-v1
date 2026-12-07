@@ -1834,6 +1834,21 @@ impl BufferPool {
             decreases wanted@.len() - swi,
         {
             let (class, at, count, region, size) = wanted[swi];
+            // Session-scoped cross-layout dedup applies only to cross-session imports whose class
+            // representation (`tensors`, `encoding`) differs from the lender's (e.g., TP4 <-> TP2,
+            // TP4 <-> TP8, BF16 <-> E4M3). Same-representation cross-session imports (same-host
+            // P/D replicas, same-layout region switches) and same-session group moves (`MoveGroup`)
+            // keep `Held::Private` copies so the destination can `Commit` them into `self.cache`
+            // (and relocate them to `kv_ro` under dual-arena) without leaving un-evictable entries
+            // in `imported_sources` on long-lived P/D sessions.
+            let cross_repr = if lender.endpoint.is_none() && lender.session != client {
+                let wanted_repr = self.representation(client, class);
+                let lender_repr = self.representation(lender.session, class);
+                !bytes32_eq(&wanted_repr.0, &lender_repr.0)
+                    || !bytes32_eq(&wanted_repr.1, &lender_repr.1)
+            } else {
+                false
+            };
             let mut offset: u32 = 0;
             while offset < count
                 invariant
@@ -1859,11 +1874,7 @@ impl BufferPool {
                 decreases count - offset,
             {
                 let pos = sat_add_u32(at, offset);
-                // Session-scoped cross-layout dedup applies only to cross-session imports
-                // (`lender.session != client`); same-session group moves (`MoveGroup`) keep
-                // `Held::Private` copies so the destination group can `Commit` them to `cache`.
-                let dedup_key: Option<ImportSourceKey> =
-                    if lender.endpoint.is_none() && lender.session != client {
+                let dedup_key: Option<ImportSourceKey> = if cross_repr {
                     match Self::find_lent_block(reads.as_slice(), class, pos) {
                         Some((src_bid, true)) => {
                             let src_uid = self.block_uid(src_bid);

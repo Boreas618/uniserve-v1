@@ -623,6 +623,172 @@ fn check_cross_layout_import_dedup_no_cache_pollution() {
     assert!(mp.pool.check().is_ok());
 }
 
+/// `SameReprImportCommit`: same-representation cross-session P/D import (identical `(tensors,
+/// encoding)`, distinct device arenas) must mount copied full blocks `Held::Private` (not in
+/// `imported_sources`) so `Request::Commit` succeeds without `Cause::Position` and without
+/// leaking un-evictable entries in `imported_sources`.
+fn check_same_representation_pd_import_commits_private() {
+    let mut mp = MiniPool::new(4);
+    let open2 = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: "kv-decode".to_owned(),
+                tier: Medium::Device,
+                space: "dev-decode".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 5,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: "slots-decode".to_owned(),
+                tier: Medium::Device,
+                space: "slot-decode".to_owned(),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        // Identical `(tensors, encoding)` to session 1 (`[0u8; 32]`, `[0u8; 32]`).
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0u8; 32],
+            encoding: [0u8; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "m1".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![Vec::new()],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let nums2 = mp.pool.admit(2, &open2).expect("admit decode replica");
+    let kv2 = nums2[0].0;
+    let offsets2: BTreeSet<u64> = (1..=4u64).map(|p| p * PAGE).collect();
+    mp.free.insert(u32::from(kv2), offsets2);
+
+    // Prefill replica (session 1) commits and lends owner 1.
+    mp.attach_and_grow(1);
+    assert_eq!(
+        mp.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: Key([9u8; 32]),
+            tokens: 1,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+    assert_eq!(
+        mp.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 1_000,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+
+    // Decode replica (session 2) attaches owner 10 and imports owner 1's committed block.
+    let q2 = (2u32, 0u16);
+    mp.seq += 1;
+    mp.pool.take(
+        q2,
+        RequestId(mp.seq),
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    mp.answer();
+    while mp.pool.next_completion().is_some() {}
+
+    mp.seq += 1;
+    let imp_id = RequestId(mp.seq);
+    mp.pool.take(
+        q2,
+        imp_id,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: CLIENT,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    mp.answer();
+    assert_eq!(mp.pool.next_started(), Some((q2, imp_id)));
+    mp.pool.ended((q2, imp_id), true);
+    mp.answer();
+    while mp.pool.next_completion().is_some() {}
+
+    if mp.pool.imported_sources_for(2) != 0 {
+        violate(
+            "SameReprImportCommit",
+            "same-representation P/D import entered imported_sources",
+        );
+    }
+
+    mp.seq += 1;
+    let commit_id = RequestId(mp.seq);
+    mp.pool.take(
+        q2,
+        commit_id,
+        Request::Commit {
+            owner: OwnerId(10),
+            class: 0,
+            at: 0,
+            key: Key([9u8; 32]),
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
+    mp.answer();
+    let mut committed = false;
+    while let Some((_, rid, comp)) = mp.pool.next_completion() {
+        if rid == commit_id {
+            if comp == Completion::Committed {
+                committed = true;
+            } else {
+                violate(
+                    "SameReprImportCommit",
+                    &format!("same-representation P/D commit failed: {comp:?}"),
+                );
+            }
+        }
+    }
+    if !committed {
+        violate(
+            "SameReprImportCommit",
+            "same-representation P/D commit produced no completion",
+        );
+    }
+    assert!(mp.pool.check().is_ok());
+}
+
 fn main() {
     check_content_keys();
     check_unfenced_borrow_revocation();
@@ -630,4 +796,5 @@ fn main() {
     check_borrow_requires_standing_lend();
     check_stale_carried_after_lease();
     check_cross_layout_import_dedup_no_cache_pollution();
+    check_same_representation_pd_import_commits_private();
 }
