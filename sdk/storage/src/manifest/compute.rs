@@ -1165,6 +1165,16 @@ struct RankOutput<'r> {
     missing: Vec<Missing>,
 }
 
+/// Target byte span shared by one or more fields in an encoded group, paired with the source
+/// spans that satisfy every field sharing it.
+struct EncodedSpan {
+    storage: u32,
+    start: u64,
+    end: u64,
+    fields: Vec<FieldRef>,
+    candidates: Candidates,
+}
+
 /// Per-rank scratch builder for region matching (borrows `Overlaps` only while building).
 struct RankDraft<'c, 'o, 'r> {
     context: &'c Context<'r>,
@@ -1532,29 +1542,90 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
             .collect()
     }
 
+    /// Deduplicates `fields` by target `(storage, start, end)` byte span and intersects each
+    /// span's stored-form source candidates by source `(rank, storage, start, end)` byte span.
+    ///
+    /// Multiple logical fields of an encoded group (such as fused projections or widened weights)
+    /// share the same stored bytes; emitting one `Block::Bytes` cell per target byte span avoids
+    /// overlapping writes and duplicate transfers while guaranteeing the chosen source span holds
+    /// every field that shares that target span.
+    fn encoded_stored_spans(&self, fields: &[FieldRef]) -> Vec<EncodedSpan> {
+        let context = self.context;
+        let mut by_span: BTreeMap<(u32, u64, u64), Vec<FieldRef>> = BTreeMap::new();
+        for &at in fields {
+            let bytes = context.field(Side::Target, at).bytes();
+            by_span
+                .entry((at.storage, bytes.start, bytes.end))
+                .or_default()
+                .push(at);
+        }
+
+        let source_span = |source: FieldRef| {
+            let bytes = context.field(Side::Source, source).bytes();
+            (source.rank, source.storage, bytes.start, bytes.end)
+        };
+
+        by_span
+            .into_iter()
+            .map(|((storage, start, end), group_fields)| {
+                let mut candidates = self.same_sources(group_fields[0]);
+                let mut seen_sources = BTreeSet::new();
+                candidates.retain(|&(source, _)| seen_sources.insert(source_span(source)));
+
+                for &other in &group_fields[1..] {
+                    if candidates.is_empty() {
+                        break;
+                    }
+                    let matching: BTreeSet<(u32, u32, u64, u64)> = self
+                        .same_sources(other)
+                        .into_iter()
+                        .map(|(source, _)| source_span(source))
+                        .collect();
+                    candidates.retain(|&(source, _)| matching.contains(&source_span(source)));
+                }
+
+                EncodedSpan {
+                    storage,
+                    start,
+                    end,
+                    fields: group_fields,
+                    candidates,
+                }
+            })
+            .collect()
+    }
+
     fn encoded_group(&mut self, rank: u32, group: &'r str, needed: &[FieldRef]) -> Result<()> {
         let context = self.context;
-        let same: Option<Vec<(FieldRef, Candidates)>> = needed
+        let spans = self.encoded_stored_spans(needed);
+        let disjoint = spans
             .iter()
-            .map(|&at| {
-                let same = self.same_sources(at);
-                (!same.is_empty()).then_some((at, same))
+            .try_fold(None::<(u32, u64)>, |prev, span| {
+                if let Some((prev_storage, prev_end)) = prev
+                    && prev_storage == span.storage
+                    && span.start < prev_end
+                {
+                    None
+                } else {
+                    Some(Some((span.storage, span.end)))
+                }
             })
-            .collect();
-        if let Some(same) = same {
-            for (at, candidates) in same {
-                let bytes = context.field(Side::Target, at).bytes();
+            .is_some();
+
+        if disjoint && spans.iter().all(|span| !span.candidates.is_empty()) {
+            for span in spans {
                 self.cells.push(Cell {
-                    target: at,
+                    target: span.fields[0],
                     form: Form::Stored,
-                    bytes: bytes.end - bytes.start,
-                    what: Block::Bytes(0..bytes.end - bytes.start),
-                    candidates,
+                    bytes: span.end - span.start,
+                    what: Block::Bytes(0..span.end - span.start),
+                    candidates: span.candidates,
                     chosen: None,
                 });
             }
             return Ok(());
         }
+
         let members = context.group_fields(Side::Target, rank, group);
         let convertible = members.iter().all(|&at| {
             matches!(
@@ -1566,28 +1637,35 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
             )
         });
         if !convertible {
-            for &at in needed {
-                let field = context.field(Side::Target, at);
-                let candidates = self.same_sources(at);
-                if candidates.is_empty() {
-                    for logical in product_spans(&field.logical) {
-                        self.missing.push(Missing {
-                            rank,
-                            storage: at.storage,
-                            tensor: field.tensor.clone(),
-                            logical,
-                            reason: Reason::Absent,
-                        });
+            let mut last_written: Option<(u32, u64)> = None;
+            for span in spans {
+                let overlaps_prior = matches!(
+                    last_written,
+                    Some((prev_storage, prev_end))
+                        if prev_storage == span.storage && span.start < prev_end
+                );
+                if span.candidates.is_empty() || overlaps_prior {
+                    for &at in &span.fields {
+                        let field = context.field(Side::Target, at);
+                        for logical in product_spans(&field.logical) {
+                            self.missing.push(Missing {
+                                rank,
+                                storage: at.storage,
+                                tensor: field.tensor.clone(),
+                                logical,
+                                reason: Reason::Absent,
+                            });
+                        }
                     }
                     continue;
                 }
-                let bytes = field.bytes();
+                last_written = Some((span.storage, span.end));
                 self.cells.push(Cell {
-                    target: at,
+                    target: span.fields[0],
                     form: Form::Stored,
-                    bytes: bytes.end - bytes.start,
-                    what: Block::Bytes(0..bytes.end - bytes.start),
-                    candidates,
+                    bytes: span.end - span.start,
+                    what: Block::Bytes(0..span.end - span.start),
+                    candidates: span.candidates,
                     chosen: None,
                 });
             }
