@@ -89,15 +89,14 @@ where
         if depth >= max_depth {
             continue;
         }
-        let mut base_machine = Some(rebuild(&pre, &path));
-        let inputs = alphabet(base_machine.as_ref().expect("rebuilt machine present"));
+        let base_machine = rebuild(&pre, &path);
+        let inputs = alphabet(&base_machine);
+        let mut base_machine = Some(base_machine);
         let last_idx = inputs.len().saturating_sub(1);
 
         for (idx, input) in inputs.into_iter().enumerate() {
             let mut next_machine = if idx == last_idx {
-                base_machine
-                    .take()
-                    .expect("base machine reused on last input")
+                base_machine.take().unwrap_or_else(|| rebuild(&pre, &path))
             } else {
                 rebuild(&pre, &path)
             };
