@@ -99,6 +99,7 @@ impl Scheduler {
         if relist && listing {
             self.forget_unlisted(group as usize, &held_keys);
         }
+        self.clear_evict_retries(&held_keys);
         self.take(list.listed(blocks, tiered));
         self.perform();
         relist
@@ -128,6 +129,7 @@ impl Scheduler {
             if forget {
                 self.forget_unlisted(index, &held_keys);
             }
+            self.clear_evict_retries(&held_keys);
             learned += blocks.len() + tiered.len();
             self.take(Catalogue::learned(group, blocks, tiered));
         }

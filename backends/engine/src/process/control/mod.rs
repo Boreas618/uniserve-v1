@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
@@ -510,8 +510,10 @@ pub(crate) struct MainProcess {
     /// serial operations queue.
     pub(in crate::process) grow_in_flight: bool,
     /// Whether another `Grow` command arrived while `grow_in_flight` was active and should start a
-    /// fresh round-1 pass once the current chain yields/ends.
-    pub(in crate::process) grow_retrigger: bool,
+    /// fresh round-1 pass once the current chain yields/ends. Shared with the active
+    /// `GrowRoundJob` so a pending retrigger continues directly without transiently clearing
+    /// `Message::Growing` on the schedulers.
+    pub(in crate::process) grow_retrigger: Arc<AtomicBool>,
     /// Last idle-gate value pushed to workers' background cold-capture threads (`None` before the
     /// first sync once `engine` is installed).
     pub(in crate::process) cold_capture_allowed: Option<bool>,
@@ -695,7 +697,7 @@ impl MainProcess {
             warmed: false,
             grow: false,
             grow_in_flight: false,
-            grow_retrigger: false,
+            grow_retrigger: Arc::new(AtomicBool::new(false)),
             cold_capture_allowed: None,
             relist_predecessor: Arc::new(std::sync::Mutex::new(None)),
             promoted: None,

@@ -241,6 +241,13 @@ impl PrefixPin {
     }
 }
 
+/// Target-rooted commits and overwritten-snapshot anchors emitted for one seeded prefix.
+#[derive(Default)]
+struct TargetCommits {
+    commits: Vec<(u8, u32, Key)>,
+    snapshot_anchors: Vec<(Key, Key)>,
+}
+
 /// Lifecycle phase of one temporary `seed_owner` on the target scheduler.
 enum SeedOwnerPhase {
     Importing,
@@ -952,12 +959,17 @@ impl Scheduler {
             }
             (
                 runtime::Request::Commit {
-                    owner, class, at, ..
+                    owner,
+                    class,
+                    at,
+                    key,
+                    ..
                 },
                 completion,
             ) if seed.owners.contains_key(owner) => {
+                let committed = matches!(completion, Completion::Committed | Completion::Duplicate);
                 if let Some(state) = seed.owners.get_mut(owner) {
-                    if matches!(completion, Completion::Committed | Completion::Duplicate) {
+                    if committed {
                         state.committed_blocks += 1;
                     } else {
                         tracing::info!(
@@ -976,6 +988,9 @@ impl Scheduler {
                             detach_owner = Some((state.owner, state.home));
                         }
                     }
+                }
+                if committed {
+                    self.clear_evict_retry_key(key);
                 }
                 true
             }
@@ -1024,11 +1039,17 @@ impl Scheduler {
             let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
             let mut seen_commits: HashSet<(usize, u8, Key)> = HashSet::new();
             for (owner, home, prefix) in imported_owners {
-                let commits: Vec<(u8, u32, Key)> = self
-                    .build_target_commits(home, &prefix)
+                let TargetCommits {
+                    commits: raw_commits,
+                    snapshot_anchors,
+                } = self.build_target_commits(home, &prefix);
+                let commits: Vec<(u8, u32, Key)> = raw_commits
                     .into_iter()
                     .filter(|&(class, _, key)| seen_commits.insert((home, class, key)))
                     .collect();
+                for (snap_key, app_key) in snapshot_anchors {
+                    self.blocks.anchor_snapshot(snap_key, app_key);
+                }
                 if commits.is_empty() {
                     if let Some(seed) = self.prefix_seed.as_mut()
                         && let Some(state) = seed.owners.get_mut(&owner)
@@ -1134,13 +1155,16 @@ impl Scheduler {
         });
     }
 
-    /// Builds target-rooted `(class, at, target_key)` commits for every block held by `seed_owner`
-    /// after `Completion::Imported`.
-    fn build_target_commits(
-        &self,
-        home: usize,
-        prefix: &PinnedSharedPrefix,
-    ) -> Vec<(u8, u32, Key)> {
+    /// Builds target-rooted `(class, at, target_key)` commits and `(snapshot_key, appended_key)`
+    /// branch anchors for every block held by `seed_owner` after `Completion::Imported`.
+    ///
+    /// Appended blocks are emitted in descending block-position order (`at + count - 1` down to
+    /// `at`) so leaf blocks enter `BufferPool::cache`, `list_catalogue`, and `Blocks::unheld` at
+    /// the oldest LRU end ahead of block 0, preserving prefix roots under future steady-state
+    /// eviction (matching `Scheduler::forget`). Overwritten boundary snapshots are anchored to the
+    /// first appended context's final prefix block so `Blocks::is_shared_prefix_snapshot` protects
+    /// them behind private blocks.
+    fn build_target_commits(&self, home: usize, prefix: &PinnedSharedPrefix) -> TargetCommits {
         let ver = self.serving.contexts().version();
         let decls = self.serving.contexts().decls();
         let root = self.prefix_key_root(home);
@@ -1153,11 +1177,22 @@ impl Scheduler {
             ver,
             decls,
         ) else {
-            return Vec::new();
+            return TargetCommits::default();
         };
 
         let block_digests = chained.block_digests();
+        let anchor_app_key = self
+            .first_appended()
+            .and_then(|ctx| block_digests.get(ctx))
+            .and_then(|digests| {
+                prefix
+                    .blocks
+                    .checked_sub(1)
+                    .and_then(|idx| digests.get(idx))
+            })
+            .map(|digest| Key(digest.0));
         let mut commits = Vec::new();
+        let mut snapshot_anchors = Vec::new();
         for &(class, at, count) in &prefix.tables {
             let Some(ctx) = self.contexts.iter().position(|&c| c == class) else {
                 continue;
@@ -1166,10 +1201,14 @@ impl Scheduler {
                 if count == 1
                     && let Some(digest) = chained.snapshot_digest(ver, ctx, prefix.blocks)
                 {
-                    commits.push((class, at, Key(digest.0)));
+                    let snap_key = Key(digest.0);
+                    commits.push((class, at, snap_key));
+                    if let Some(app_key) = anchor_app_key {
+                        snapshot_anchors.push((snap_key, app_key));
+                    }
                 }
             } else if let Some(digests) = block_digests.get(ctx) {
-                for offset in 0..count {
+                for offset in (0..count).rev() {
                     let pos = at.saturating_add(offset);
                     if let Some(digest) = digests.get(pos as usize) {
                         commits.push((class, pos, Key(digest.0)));
@@ -1177,7 +1216,10 @@ impl Scheduler {
                 }
             }
         }
-        commits
+        TargetCommits {
+            commits,
+            snapshot_anchors,
+        }
     }
 
     /// Extracts up to [`MAX_SEED_PREFIXES`] deduplicated hot shared prefixes from active running
@@ -2153,6 +2195,8 @@ mod tests {
         let commit_reqs = drain_requests(&mut target_pool);
         assert_eq!(commit_reqs.len(), 7);
         let mut committed_keys = BTreeSet::new();
+        let mut class0_order = Vec::new();
+        let mut class2_order = Vec::new();
         let mut target_catalogue = Vec::new();
         for (id, req) in commit_reqs {
             match req {
@@ -2167,6 +2211,11 @@ mod tests {
                     assert_eq!(owner, seed_owner);
                     assert_eq!(tokens, 4);
                     assert!(after.is_empty(), "imported commit must carry empty `after`");
+                    if class == 0 {
+                        class0_order.push(at);
+                    } else if class == 2 {
+                        class2_order.push(at);
+                    }
                     committed_keys.insert((class, at, key));
                     target_catalogue.push((key, class, tokens, 0u8, 1u64, 0u64));
                     push_completion(&mut target_pool, id, Completion::Committed);
@@ -2174,6 +2223,16 @@ mod tests {
                 other => panic!("expected Commit, got {other:?}"),
             }
         }
+        assert_eq!(
+            class0_order,
+            vec![2, 1, 0],
+            "seeded appended KV blocks must commit leaf-first so block 0 lands at the newest LRU end"
+        );
+        assert_eq!(
+            class2_order,
+            vec![2, 1, 0],
+            "seeded appended MTP blocks must commit leaf-first so block 0 lands at the newest LRU end"
+        );
         for i in 0..3 {
             assert!(committed_keys.contains(&(
                 0,
@@ -2263,6 +2322,44 @@ mod tests {
                 Some(&KeyForm::Prefix)
             );
         }
+
+        // Verify the seeded overwritten snapshot is anchored to the final appended prefix block
+        // (`index = 2`) and that LRU eviction order gives up leaf block `2` ahead of root block `0`.
+        let snap_id = target
+            .blocks
+            .id_of(&Key(target_snap.0))
+            .expect("target tracks seeded snapshot identity");
+        let last_app_key = Key(target_chain.block_digests()[0][2].0);
+        assert!(
+            target
+                .blocks
+                .is_shared_prefix_snapshot(snap_id, |k| usize::from(*k == last_app_key) * 2),
+            "seeded overwritten snapshot must be anchored to final appended prefix block"
+        );
+        let root_id = target
+            .blocks
+            .id_of(&Key(target_chain.block_digests()[0][0].0))
+            .expect("target tracks root block 0");
+        let leaf_id = target
+            .blocks
+            .id_of(&last_app_key)
+            .expect("target tracks leaf block 2");
+        let oldest_class0: Vec<usize> = target
+            .blocks
+            .oldest_unheld(0, 3, |_| 0)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            oldest_class0.first().copied(),
+            Some(leaf_id),
+            "leaf block 2 must sit at the oldest LRU end ahead of root block 0"
+        );
+        assert_eq!(
+            oldest_class0.last().copied(),
+            Some(root_id),
+            "root block 0 must sit at the newest LRU end behind leaf block 2"
+        );
 
         // 3. Unpin stamps and detaches predecessor helper owner cleanly.
         pred.apply(Message::UnpinSharedPrefixes(vec![helper_owner]));

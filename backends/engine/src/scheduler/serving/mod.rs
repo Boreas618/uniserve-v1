@@ -924,6 +924,42 @@ impl Scheduler {
         self.submit_evicts(keys);
     }
 
+    /// Removes keys that `Serving` just learned or committed as live cached blocks from every
+    /// pending eviction retry queue (`pending_evicts`, `kept`, `aside`, `asked_idle`), preventing
+    /// stale `Request::Evict` retries from spamming `BufferPool` or evicting newly re-learned
+    /// blocks.
+    pub(super) fn clear_evict_retries(&mut self, keys: &HashSet<storage::Key>) {
+        if keys.is_empty()
+            || (self.pending_evicts.is_empty()
+                && self.kept.is_empty()
+                && self.aside.is_empty()
+                && self.asked_idle.is_empty())
+        {
+            return;
+        }
+        self.pending_evicts.retain(|key| !keys.contains(key));
+        self.kept.retain(|key| !keys.contains(key));
+        self.aside.retain(|key| !keys.contains(key));
+        self.asked_idle.retain(|key| !keys.contains(key));
+    }
+
+    /// Single-key variant of [`Self::clear_evict_retries`] for `Completion::Committed` and
+    /// `Completion::Duplicate`.
+    pub(super) fn clear_evict_retry_key(&mut self, key: &storage::Key) {
+        if !self.pending_evicts.is_empty() {
+            self.pending_evicts.retain(|k| k != key);
+        }
+        if !self.kept.is_empty() {
+            self.kept.retain(|k| k != key);
+        }
+        if !self.aside.is_empty() {
+            self.aside.retain(|k| k != key);
+        }
+        if !self.asked_idle.is_empty() {
+            self.asked_idle.remove(key);
+        }
+    }
+
     /// Ends the load at `position` of [`Scheduler::loading`], every block of which the pool
     /// answered: the machine learns the identities of the blocks loaded, in the load's order up
     /// to the first not loaded (`Load::loaded`), and admits the request, whose map finds those

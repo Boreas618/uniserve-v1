@@ -9,6 +9,7 @@ pub(in crate::process) mod operations;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -1778,7 +1779,7 @@ impl MainProcess {
             return;
         }
         if self.grow_in_flight {
-            self.grow_retrigger = true;
+            self.grow_retrigger.store(true, Ordering::Release);
             return;
         }
         let (schedulers, head, binding) = match self.segment_parts() {
@@ -1789,9 +1790,10 @@ impl MainProcess {
             }
         };
         self.grow_in_flight = true;
-        self.grow_retrigger = false;
+        self.grow_retrigger.store(false, Ordering::Release);
         let relist = Arc::clone(&self.relist_predecessor);
         let switch_host = Arc::clone(&self.switch_host);
+        let grow_retrigger = Arc::clone(&self.grow_retrigger);
         let transfers = self
             .engine
             .as_ref()
@@ -1802,6 +1804,7 @@ impl MainProcess {
             binding,
             relist,
             switch_host,
+            grow_retrigger,
             transfers,
             round: 1,
             first_round: true,
@@ -2629,6 +2632,7 @@ struct GrowRoundJob {
     binding: Arc<binding::WeightBinding>,
     relist: Arc<std::sync::Mutex<Option<u64>>>,
     switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
+    grow_retrigger: Arc<AtomicBool>,
     transfers: Option<Arc<std::sync::Mutex<Option<epoch::Transfers>>>>,
     round: u32,
     first_round: bool,
@@ -2687,6 +2691,20 @@ impl Job for GrowRoundJob {
 
         match result {
             Ok((0, _)) => {
+                // Close two post-switch seams before clearing `Message::Growing`:
+                // 1. Another `Grow` arrived while this round was running (`grow_retrigger`);
+                // 2. The co-resident predecessor retired during this round, releasing GPU quota
+                //    after `grow_round` already returned `created == 0`.
+                // In either case, continue immediately from round 1 while keeping `self.growth`
+                // continuously asserted so `kv_ro` never flickers into steady-state eviction.
+                let retriggered = self.grow_retrigger.swap(false, Ordering::AcqRel);
+                let predecessor_retired =
+                    settle_retired_predecessor(&self.schedulers, &self.binding, &self.relist);
+                if retriggered || predecessor_retired {
+                    self.round = 1;
+                    self.first_round = true;
+                    return GrowRoundOutcome::Continue(Box::new(self));
+                }
                 if let Err(error) =
                     epoch::state_growth(&self.schedulers, &self.head, &self.binding, false)
                 {
@@ -2741,14 +2759,14 @@ impl Job for GrowRoundJob {
                     let _ = epoch::state_growth(&schedulers, &head, &binding, false);
                 }));
                 proc.grow_in_flight = false;
-                proc.grow_retrigger = false;
+                proc.grow_retrigger.store(false, Ordering::Release);
                 if proc.lifecycle == Lifecycle::Serving && !update_steady {
                     proc.grow = true;
                 }
             }
             GrowRoundOutcome::Done => {
                 proc.grow_in_flight = false;
-                if std::mem::take(&mut proc.grow_retrigger) {
+                if proc.grow_retrigger.swap(false, Ordering::AcqRel) {
                     proc.grow();
                 }
             }

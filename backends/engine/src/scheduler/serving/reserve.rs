@@ -536,7 +536,9 @@ impl Scheduler {
                 continue;
             }
             let ro_bounded = active_bounds.iter().any(|&(a, _)| a == ro);
-            if !ro_bounded && self.free_pool_bytes(rw, ro) > 0 {
+            if !ro_bounded
+                && (self.free_pool_bytes(rw, ro) > 0 || self.immutable_awaiting_growth(ro))
+            {
                 continue;
             }
             // Step 2 (steady state `free_pool == 0`, or active shrinking bound on `ro`): recycle
@@ -617,6 +619,14 @@ impl Scheduler {
         has_free_seg || has_unheld
     }
 
+    /// Whether immutable arena `ro` is still waiting on initial or post-switch segment growth
+    /// (`ro` currently maps zero bytes or carries outstanding `Message::Growing` growth), so
+    /// proactive or reactive immutable-arena relief must wait for growth instead of evicting
+    /// freshly seeded or active prefix-cache blocks from `Serving`.
+    fn immutable_awaiting_growth(&self, ro: u32) -> bool {
+        self.allocator.bytes(ro) == 0 || self.growth.contains_key(&ro)
+    }
+
     /// Whether immutable arena `ro` on group `index` still has cold unheld cached blocks or
     /// already-dispatched evictions returning to `ro` (so `ro` must recycle in place instead of
     /// stealing physical segments from `rw`).
@@ -645,9 +655,14 @@ impl Scheduler {
             return;
         }
         let ro_bounded = self.active_bounds().iter().any(|&(a, _)| a == ro);
-        if !ro_bounded && self.free_pool_bytes(rw, ro) > 0 {
-            self.request_arena_expansion(ro, missing_bytes, false, 0);
-            return;
+        if !ro_bounded {
+            if self.free_pool_bytes(rw, ro) > 0 {
+                self.request_arena_expansion(ro, missing_bytes, false, 0);
+                return;
+            }
+            if self.immutable_awaiting_growth(ro) {
+                return;
+            }
         }
         self.blocks.seed();
         let mut total_evicted: u64 = 0;
