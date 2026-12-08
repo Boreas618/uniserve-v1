@@ -684,7 +684,12 @@ impl ModelRunner {
             &architecture,
             (&opened, mesh, (&self.member.blocks, &unread), experts),
             &loader,
-            &crate::probes::module_functions(builtins, package),
+            &crate::probes::Probing::module_functions_for(
+                builtins,
+                package,
+                &Arc::new(crate::stats::Store::new()),
+                &(Arc::new(registry::Unreachable) as Arc<dyn registry::Egress>),
+            ),
             load_format,
             (drafts, &acceptance),
         )?)

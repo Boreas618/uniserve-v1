@@ -486,6 +486,21 @@ impl Graphs {
         values: u64,
         slots: usize,
     ) -> Result<Self> {
+        Self::new_with_markers(stream, kernels, region, inputs, values, slots, None)
+    }
+
+    /// Graphs that capture and replay on `stream` with `kernels`, wired to the slot's range
+    /// `markers` (when present) and unregistering `stream` from `markers` when the final owner of
+    /// this serving stream drops.
+    pub(crate) fn new_with_markers(
+        stream: Stream,
+        kernels: Arc<Generation>,
+        region: Lease,
+        inputs: u64,
+        values: u64,
+        slots: usize,
+        markers: Option<Arc<crate::profiling::markers::Markers>>,
+    ) -> Result<Self> {
         let device = stream.device();
         let ordinal = usize::try_from(device.0)
             .map_err(|_| Error::Invalid(format!("{device} names no GPU ordinal")))?;
@@ -493,11 +508,20 @@ impl Graphs {
 
         let buffer = InputBuffer::pinned(device, inputs, values, slots)?;
         let preparing = Context::meta(Some(addresses(&allocator)));
+        let stream_owner = markers.as_ref().map(|m| {
+            Arc::new(update::StreamGuard::new(
+                Arc::clone(m),
+                device,
+                stream.raw(),
+            ))
+        });
         let cuda = Self::build_cuda(
             Context::new(ordinal, stream.clone(), Arc::clone(&kernels), allocator),
             stream.clone(),
             stream,
             region,
+            markers,
+            stream_owner,
         );
 
         Ok(Self {
@@ -553,6 +577,8 @@ impl Graphs {
                 stream,
                 cuda.replays_on.clone(),
                 cuda.region.clone(),
+                cuda.markers.clone(),
+                None,
             )),
             profile: Context::meta(None),
             preparing: Context::meta(Some(addresses(&allocator))),
@@ -609,6 +635,8 @@ impl Graphs {
             stream,
             cuda.replays_on.clone(),
             cuda.region.clone(),
+            cuda.markers.clone(),
+            None,
         );
         *planning.planning.borrow_mut() = Some(memory);
         let graphs = Self {
@@ -726,6 +754,8 @@ impl Graphs {
             stream.clone(),
             stream,
             region.lease(),
+            None,
+            None,
         );
         cuda.load_planning = true;
         *cuda.planning.borrow_mut() = Some(region);
@@ -880,6 +910,8 @@ impl Graphs {
             cuda.stream.clone(),
             cuda.replays_on.clone(),
             region,
+            cuda.markers.clone(),
+            cuda.stream_owner.clone(),
         );
         *device.planning.borrow_mut() = standing;
 
@@ -1157,7 +1189,7 @@ impl Graphs {
         let Some(cuda) = &self.device else {
             return run();
         };
-        let result = bracket(&cuda.stream, step, run)?;
+        let result = bracket(&cuda.stream, cuda.markers.as_deref(), step, run)?;
         if step.is_some() {
             cuda.done.record(&cuda.stream)?;
         }
@@ -1547,7 +1579,7 @@ impl Graphs {
         // until the host call returns.
         let mut held = self.launch_leases(cuda)?;
         held.join(copied)?;
-        let outputs = bracket(&cuda.stream, step, || {
+        let outputs = bracket(&cuda.stream, cuda.markers.as_deref(), step, || {
             computing(Some(&cuda.launching), runner.packages(), || {
                 runner.forward(bucket)
             })
@@ -1637,7 +1669,14 @@ impl Graphs {
     }
 
     /// Constructs the CUDA launching side over `region` with fresh completion and load cells.
-    fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
+    fn build_cuda(
+        launching: Context,
+        stream: Stream,
+        replays_on: Stream,
+        region: Lease,
+        markers: Option<Arc<crate::profiling::markers::Markers>>,
+        stream_owner: Option<Arc<update::StreamGuard>>,
+    ) -> Cuda {
         // The graphs' recordings give back their leases only after their last replay (`ops`),
         // so the trace's lease of the region returns behind the graphs' stream.
         let lease = platform::trace::TraceId::grant(platform::trace::Range::Address(
@@ -1648,6 +1687,8 @@ impl Graphs {
             launching,
             stream,
             replays_on,
+            markers,
+            stream_owner,
             lease,
             region,
             done: CudaEvent::new(EventFlags::default()),
@@ -1737,7 +1778,13 @@ impl Graphs {
                 "a forward of the generation needs more than the runner's region holds",
             ));
         }
-        Ok(needs_generation_capture(&profiled, held, serving, next))
+        Ok(needs_generation_capture(
+            &profiled,
+            held,
+            serving,
+            next,
+            self.device.as_ref().and_then(|c| c.markers.as_deref()),
+        ))
     }
 
     /// Re-profiles `bucket` against `runner` when no profile is held or the held profile
@@ -1976,11 +2023,9 @@ impl Graphs {
                 // probes of the kernels its generation places, which every replay then runs; the
                 // process's markers are a profiler only while the stream captures.
                 cuda.launching
-                    .set_profiler(crate::profiling::markers::profiler(
-                        &cuda.stream,
-                        &cuda.replays_on,
-                        kernels.number(),
-                    ));
+                    .set_profiler(cuda.markers.as_ref().and_then(|markers| {
+                        markers.profiler(&cuda.stream, &cuda.replays_on, kernels.number())
+                    }));
                 runner.forward(bucket)
             })
         });

@@ -25,7 +25,11 @@ pub(crate) use self::model::{
     ModelRunner, beside, drafter_identity, graph_buckets, host_threads, members, read_checkpoint,
     standby,
 };
-pub(crate) use self::open::{Place, Placing, bind, capacities, open_ranks, served, spawn};
+pub(crate) use self::open::{
+    Place, Placing, bind, capacities, open_ranks_with, served, spawn_with,
+};
+#[cfg(test)]
+pub(crate) use self::open::{open_ranks, spawn};
 pub(crate) use self::text::Keys;
 
 #[cfg(test)]

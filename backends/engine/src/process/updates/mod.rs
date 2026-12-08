@@ -126,6 +126,8 @@ fn open_controllers<'slot>(
     slot: &'slot mut Option<controllers::ControllerHost>,
     builtins: &proto::config::Package,
     package: Option<&proto::config::Package>,
+    store: &Arc<crate::stats::Store>,
+    egress: &Arc<dyn registry::Egress>,
 ) -> Result<&'slot mut controllers::ControllerHost> {
     if slot.is_none() {
         let built = crate::package::module(builtins)
@@ -135,7 +137,8 @@ fn open_controllers<'slot>(
             .transpose()
             .map_err(|error| anyhow::anyhow!("building deployment module: {error}"))?;
         let host =
-            controllers::ControllerHost::open(&built, pkg.as_ref()).map_err(anyhow::Error::msg)?;
+            controllers::ControllerHost::open_with(&built, pkg.as_ref(), store, Arc::clone(egress))
+                .map_err(anyhow::Error::msg)?;
         *slot = Some(host);
     }
     slot.as_mut()
@@ -309,6 +312,7 @@ impl MainProcess {
             }
         }
         let early_sanitized = engine.early_sanitizer.take();
+        self.handlers.set_probing(engine.probing.clone());
         self.engine = Some(engine);
         self.sync_cold_capture_idle();
         // The start formed every communicator of the epoch, those the packages open included.
@@ -944,6 +948,11 @@ impl MainProcess {
             .flatten();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
+        let probing = engine.probing.clone();
+        let markers = engine.markers.clone();
+        let store = Arc::clone(&self.store);
+        let egress: Arc<dyn registry::Egress> =
+            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
         let control = self.jobs.control();
         // A process of one device and no peer computes no collective: nothing it launches waits
         // on another device, so a module loads into its context while it serves, and serving
@@ -991,6 +1000,10 @@ impl MainProcess {
             alone,
             bound,
             replay_batches,
+            store,
+            egress,
+            probing,
+            markers,
         });
     }
 
@@ -1087,7 +1100,13 @@ impl MainProcess {
         );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
-        crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
+        if let Some(probing) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.probing.as_ref())
+        {
+            probing.serve(&self.options.builtins, self.options.package.as_ref());
+        }
         *service::lock(&self.controller) = None;
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
         // When the reply left: the daemon's `program` phase ends once its updater takes it.
@@ -1102,9 +1121,12 @@ impl MainProcess {
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
+        let store = Arc::clone(&self.store);
+        let egress: Arc<dyn registry::Egress> =
+            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
             let mut guard = service::lock(&slot);
-            let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
+            let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
             let target_lost = match host.target_lost() {
                 hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
                 hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
@@ -1129,6 +1151,9 @@ impl MainProcess {
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
+        let store = Arc::clone(&self.store);
+        let egress: Arc<dyn registry::Egress> =
+            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
             let options: hlse::options::Options = hlse::abi::decode(&req.options)
                 .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
@@ -1157,7 +1182,7 @@ impl MainProcess {
                 ..controllers::ControllerContext::default()
             };
             let mut guard = service::lock(&slot);
-            let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
+            let host = open_controllers(&mut guard, &builtins, package.as_ref(), &store, &egress)?;
             // A daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
             // call and reads the first options one returned.
             let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
@@ -1362,7 +1387,9 @@ impl MainProcess {
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
             // The probes, handlers, and routing schedule of the packages that serve from now on.
-            crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
+            if let Some(probing) = engine.probing.as_ref() {
+                probing.serve(&self.options.builtins, self.options.package.as_ref());
+            }
             self.handlers.reset();
             service::lock(&self.router).clear();
         }
@@ -1479,7 +1506,11 @@ impl MainProcess {
         self.kept = None;
         self.kept_options = None;
         self.kept_numerics = None;
-        if let Some(markers) = crate::profiling::markers::Markers::installed() {
+        if let Some(markers) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.markers.as_ref())
+        {
             markers.retire_before(generation);
         }
         // Every generation made from now on keys its packages' kernels by the committed sources.
@@ -1655,7 +1686,9 @@ impl MainProcess {
         if let (Some(kept), Some(engine)) = (self.kept_options.take(), self.engine.as_mut()) {
             self.options = kept.options;
             engine.set_bounds(kept.bounds);
-            crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
+            if let Some(probing) = engine.probing.as_ref() {
+                probing.serve(&self.options.builtins, self.options.package.as_ref());
+            }
             self.handlers.reset();
             service::lock(&self.router).clear();
         }
@@ -2020,6 +2053,10 @@ struct PrepareJob {
     alone: bool,
     bound: Duration,
     replay_batches: Vec<proto::replay::ReplayBatch>,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+    probing: Option<Arc<crate::probes::Probing>>,
+    markers: Option<Arc<crate::profiling::markers::Markers>>,
 }
 
 impl Job for PrepareJob {
@@ -2051,6 +2088,10 @@ impl Job for PrepareJob {
             alone,
             bound,
             replay_batches,
+            store,
+            egress,
+            probing,
+            markers,
         } = self;
 
         // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
@@ -2089,16 +2130,20 @@ impl Job for PrepareJob {
         };
         let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
         let mut shaped = shaped.map(|(_, shaped)| shaped);
-        let next_probes = crate::probes::device(&builtins, package.as_ref());
-        if let Some(markers) = crate::profiling::markers::Markers::installed() {
+        let device_probes = |builtins, pkg| {
+            probing.as_ref().map_or_else(
+                || crate::probes::Probing::device_points(builtins, pkg, &store, &egress),
+                |probing| probing.device(builtins, pkg),
+            )
+        };
+        let next_probes = device_probes(&builtins, package.as_ref());
+        if let Some(markers) = markers.as_ref() {
             markers.place(generation, Arc::clone(&next_probes));
         }
         let mut resolve = || -> Result<Verification> {
             if let Some(options) = options.as_mut() {
-                let serving_probes = crate::probes::device(
-                    &serving_options.builtins,
-                    serving_options.package.as_ref(),
-                );
+                let serving_probes =
+                    device_probes(&serving_options.builtins, serving_options.package.as_ref());
                 options.recapture = next_probes != serving_probes;
             }
             // The generation is verified in the sanitizer before anything of it reaches the
@@ -2109,6 +2154,7 @@ impl Job for PrepareJob {
                 replay_batches.clone(),
                 bound,
                 (&serving_options, &engine_config),
+                (probing.as_deref(), &store, &egress),
             )
         };
         let Verification {
@@ -2133,6 +2179,7 @@ impl Job for PrepareJob {
             (generation, options.as_ref()),
             &binding,
             peer_modules.as_ref(),
+            markers.as_deref(),
             &boundary,
         )
         .and_then(|sources| {
@@ -2906,6 +2953,11 @@ fn verify(
     replay_batches: Vec<proto::replay::ReplayBatch>,
     bound: Duration,
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
+    (probing, store, egress): (
+        Option<&crate::probes::Probing>,
+        &Arc<crate::stats::Store>,
+        &Arc<dyn registry::Egress>,
+    ),
 ) -> Result<Verification> {
     let Some(options) = options else {
         return Ok(Verification::default());
@@ -2966,7 +3018,7 @@ fn verify(
         forward_ms = outcome.forward_ms,
         "the sanitizer evaluated the candidate generation on real ReplayBuffer traffic"
     );
-    agreement(&outcome);
+    agreement(probing, &outcome);
 
     if let sanitizer::Verdict::Refused(reason) = &outcome.verdict {
         sanitizer.discard(generation);
@@ -3000,7 +3052,7 @@ fn verify(
             metrics.non_finite_rows
         );
     }
-    if let Err(error) = judge(serving, config, &outcome) {
+    if let Err(error) = judge(serving, config, &outcome, store, egress) {
         sanitizer.discard(generation);
         return Err(error);
     }
@@ -3102,6 +3154,8 @@ fn judge(
     serving: &proto::config::GraphOptions,
     config: &proto::config::EngineConfig,
     outcome: &sanitizer::VerifyOutcome,
+    store: &Arc<crate::stats::Store>,
+    egress: &Arc<dyn registry::Egress>,
 ) -> Result<()> {
     let built = crate::package::module(&serving.builtins)
         .map_err(|error| anyhow::anyhow!("building builtins for controller: {error}"))?;
@@ -3112,7 +3166,8 @@ fn judge(
         .transpose()
         .map_err(|error| anyhow::anyhow!("building package for controller: {error}"))?;
     let mut host =
-        controllers::ControllerHost::open(&built, package.as_ref()).map_err(anyhow::Error::msg)?;
+        controllers::ControllerHost::open_with(&built, package.as_ref(), store, Arc::clone(egress))
+            .map_err(anyhow::Error::msg)?;
     let target = controllers::engine_options(config);
     let mut kept = target.clone();
     kept.extra
@@ -3182,9 +3237,12 @@ fn comparison_series(outcome: &sanitizer::VerifyOutcome) -> [(&'static str, f64)
 /// Closes a `Model::forward` probe span of each side of a verified generation, when a probe
 /// attaches to it: the tokens the candidate chose at each probe row, with the reference the
 /// serving generation chose, which the probe compares (`agreement`).
-fn agreement(outcome: &sanitizer::VerifyOutcome) {
+fn agreement(probing: Option<&crate::probes::Probing>, outcome: &sanitizer::VerifyOutcome) {
     const MODEL_FORWARD: &str = "Model::forward";
-    if !crate::probes::attached(MODEL_FORWARD) {
+    let Some(probing) = probing else {
+        return;
+    };
+    if !probing.attached(MODEL_FORWARD) {
         return;
     }
     let end = registry::clock::now();
@@ -3198,7 +3256,7 @@ fn agreement(outcome: &sanitizer::VerifyOutcome) {
     candidate.tokens = outcome.chosen.clone();
     candidate.candidates = outcome.candidates.clone();
     candidate.reference = Some(Box::new(reference));
-    crate::probes::close(candidate);
+    probing.close(candidate);
 }
 
 #[cfg(test)]

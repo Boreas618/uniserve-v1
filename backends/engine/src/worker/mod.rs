@@ -767,6 +767,33 @@ impl Worker {
         watermark: Arc<Watermark>,
         rank: usize,
     ) -> Result<Self> {
+        Self::spawn_with(
+            device,
+            runners,
+            kernels,
+            tables,
+            watermark,
+            rank,
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// Starts a worker wired to the slot's range `markers` and live `nvtx_ranges` switch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adds explicit per-slot markers and nvtx_ranges handles without a wrapper bag"
+    )]
+    pub(crate) fn spawn_with(
+        device: Option<DeviceId>,
+        runners: Vec<Box<dyn Runner>>,
+        kernels: Arc<Generation>,
+        tables: PageTable,
+        watermark: Arc<Watermark>,
+        rank: usize,
+        markers: Option<Arc<crate::profiling::markers::Markers>>,
+        nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
         let group = tables.group();
         if watermark.group() != group || rank >= watermark.ranks() {
             return Err(Error::Invalid(format!(
@@ -874,6 +901,8 @@ impl Worker {
             tables,
             watermark,
             rank,
+            markers,
+            nvtx_ranges,
         );
         let name = match device {
             Some(device) => format!("worker-{}", device.0),

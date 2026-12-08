@@ -331,15 +331,11 @@ fn monotonic_now_ns() -> u64 {
     elapsed.saturating_add(1)
 }
 
-/// The process's default store of deployment series and buffered samples.
-pub(crate) fn store() -> &'static Arc<Store> {
+/// The process's fallback store of deployment series and buffered samples, retained solely for
+/// out-of-scope callers in `package/host/{backends,shape}.rs` and `runner/policy.rs`.
+fn store() -> &'static Arc<Store> {
     static STORE: OnceLock<Arc<Store>> = OnceLock::new();
     STORE.get_or_init(|| Arc::new(Store::new()))
-}
-
-/// Takes the buckets the leader daemon handed the process (`EngineCommand::series`).
-pub(crate) fn feed(series: wire::Series) {
-    store().feed(series, registry::clock::now());
 }
 
 /// Default thresholds (`us`) for GPU 3-stage slow-step warnings (`HLSE_STALL_GPU_*_US`).
@@ -362,25 +358,6 @@ fn gpu_threshold_us(var: &str, default: u64) -> u64 {
 #[inline]
 fn is_active_inter_step_gap(gap_s: f64, is_progress: bool) -> bool {
     gap_s.is_finite() && gap_s >= 0.0 && (is_progress || gap_s < IDLE_INTER_STEP_GAP_S)
-}
-
-/// Records one landed batch's per-step GPU 3-stage timings (`queue_delay`, `gpu_exec`,
-/// `inter_step_gap`) into the process-default store as Prometheus histograms and emits a
-/// rate-limited warning if any stage breaches its stall threshold.
-pub(crate) fn record_gpu_step(
-    queue_delay_s: f64,
-    gpu_exec_s: f64,
-    inter_step_gap_s: Option<f64>,
-    is_progress: bool,
-    batch_id: u64,
-) {
-    store().record_gpu_step(
-        queue_delay_s,
-        gpu_exec_s,
-        inter_step_gap_s,
-        is_progress,
-        batch_id,
-    );
 }
 
 fn gpu_step_samples(
@@ -416,12 +393,6 @@ fn gpu_step_samples(
         });
     }
     samples
-}
-
-/// The metric values the process's packages wrote since the last take, with what the process
-/// dropped of its observations since then ([`Dropped`]), as counters.
-pub(crate) fn take() -> Vec<Sample> {
-    store().take()
 }
 
 /// How long the log goes without a line about a kind of drop: one line states every drop of its
@@ -493,35 +464,24 @@ impl Dropped {
     }
 }
 
-/// The sink of every host of the process using the process-default store.
-pub(crate) struct Written;
-
-impl registry::Sink for Written {
-    fn write(&self, sample: Sample) {
-        store().write([sample]);
-    }
-}
-
-/// The process's egress, once its control thread started ([`install_egress`]).
+/// The process's fallback egress, retained solely for `crate::stats::objects()` callers in
+/// `package/host/{backends,shape}.rs` and `runner/policy.rs`.
 static EGRESS: OnceLock<Arc<dyn registry::Egress>> = OnceLock::new();
 
-/// What the hosts of this process dial through: the relay of its process interface, or, in a
-/// process no daemon link serves (a worker, a test), the egress that dials nothing.
-pub(crate) fn egress() -> Arc<dyn registry::Egress> {
+fn egress() -> Arc<dyn registry::Egress> {
     EGRESS
         .get()
         .cloned()
         .unwrap_or_else(|| Arc::new(registry::Unreachable))
 }
 
-/// Makes `relay` the egress of every host this process builds from now on.
+/// Makes `relay` the fallback egress of [`objects`].
 pub(crate) fn install_egress(relay: Arc<dyn registry::Egress>) {
     let _ = EGRESS.set(relay);
 }
 
-/// The object table every host of the process builds on ([`Store::objects`]): its packages read
-/// the series of [`store`], write their metrics for the next report, and dial through the
-/// process's link to its daemon ([`egress`]).
+/// Fallback object table retained solely for the four out-of-scope callers in
+/// `package/host/{backends,shape}.rs` and `runner/policy.rs`.
 pub(crate) fn objects() -> Objects {
     store().objects(egress())
 }

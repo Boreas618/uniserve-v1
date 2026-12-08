@@ -54,17 +54,35 @@ pub(in crate::process) struct HandlerPool {
     /// Each key whose deployment handler faulted in an instance of the current epoch, with the
     /// deployment module of that instance.
     disabled: std::sync::Mutex<Vec<(registry::Module, String)>>,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+    probing: std::sync::Mutex<Option<Arc<crate::probes::Probing>>>,
 }
 
 impl HandlerPool {
-    pub(in crate::process) fn new() -> Self {
+    pub(in crate::process) fn new(
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Self {
         Self {
             pool: std::sync::Mutex::new(Vec::new()),
             queries: std::sync::Mutex::new(Vec::new()),
             admin: std::sync::Mutex::new(None),
             epoch: AtomicU64::new(0),
             disabled: std::sync::Mutex::new(Vec::new()),
+            store,
+            egress,
+            probing: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(in crate::process) fn set_probing(&self, probing: Option<Arc<crate::probes::Probing>>) {
+        *service::lock(&self.probing) = probing;
+        self.reset();
+    }
+
+    fn probing(&self) -> Option<Arc<crate::probes::Probing>> {
+        service::lock(&self.probing).clone()
     }
 
     /// Invalidates all cached handler instances (inference, query, and admin) after a package or
@@ -134,6 +152,7 @@ impl HandlerPool {
     }
 
     fn build(
+        &self,
         builtins: &proto::config::Package,
         package: Option<&proto::config::Package>,
         context: handlers::HandlerContext,
@@ -143,8 +162,16 @@ impl HandlerPool {
             .map(crate::package::module)
             .transpose()
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        handlers::HandlerHost::new(&built, module.as_ref(), "/", context)
-            .map_err(|err| anyhow::anyhow!("{err}"))
+        handlers::HandlerHost::with_observability(
+            &built,
+            module.as_ref(),
+            "/",
+            context,
+            Arc::clone(&self.store),
+            Arc::clone(&self.egress),
+            self.probing(),
+        )
+        .map_err(|err| anyhow::anyhow!("{err}"))
     }
 
     /// Checks out a pooled inference `HandlerHost` (creating one on demand if none are idle).
@@ -190,7 +217,7 @@ impl HandlerPool {
                 host.set_context(context);
                 host
             }
-            None => Self::build(builtins, package, context)?,
+            None => self.build(builtins, package, context)?,
         };
         self.disable_faulted(&mut host);
         Ok(PooledHandler {
@@ -216,7 +243,7 @@ impl HandlerPool {
         if let Some(host) = guard.as_ref() {
             host.set_context(context);
         } else {
-            *guard = Some(Self::build(builtins, package, context)?);
+            *guard = Some(self.build(builtins, package, context)?);
         }
         let host = guard
             .as_mut()
@@ -1201,6 +1228,10 @@ impl MainProcess {
         let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
         let incompatible_predecessor = self.incompatible_predecessor.clone();
         let chat = Arc::clone(&self.chat);
+        let probing = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.probing.clone());
 
         self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
             let mut session = match service::msgpack::decode::<FormatSession>(&req.session)
@@ -1253,7 +1284,13 @@ impl MainProcess {
                 }
             };
             let formatted = chat
-                .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
+                .format_events(
+                    &mut session,
+                    Some(&fallback_modules),
+                    probing.as_deref(),
+                    respond_fn,
+                    decoded,
+                )
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
             // A response that was not streamed writes its head now.
             let response =
@@ -1470,9 +1507,13 @@ mod tests {
     /// query Wasm instances.
     #[test]
     fn handler_pool_install_clears_cached_query_instances() {
-        let pool = HandlerPool::new();
+        let pool = HandlerPool::new(
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        );
         let builtins = testkit::serving::launch().engine_config.builtins;
-        let query_host = HandlerPool::build(&builtins, None, handlers::HandlerContext::default())
+        let query_host = pool
+            .build(&builtins, None, handlers::HandlerContext::default())
             .expect("building builtins handler host");
         service::lock(&pool.queries).push(query_host);
         assert_eq!(service::lock(&pool.queries).len(), 1);

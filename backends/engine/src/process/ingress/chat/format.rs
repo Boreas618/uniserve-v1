@@ -602,6 +602,7 @@ impl ChatEngine {
         &self,
         session: &mut ChatFormatSession,
         fallback: Option<&Modules>,
+        probing: Option<&crate::probes::Probing>,
         mut respond_fn: F,
         events: Vec<(u32, u64, Event)>,
     ) -> Result<FormattedBatch, String>
@@ -645,13 +646,13 @@ impl ChatEngine {
             // The run's tokens decoded and parsed into the choice's outputs.
             let detokenize = span::request(Stage::Detokenize, session.trace);
             let calls = match choice {
-                0 => self.format_choice(session, fallback, run, &mut batch)?,
+                0 => self.format_choice(session, fallback, probing, run, &mut batch)?,
                 choice => {
                     let index = usize::try_from(choice - 1).unwrap_or(usize::MAX);
                     let sub = others
                         .get_mut(index)
                         .ok_or_else(|| format!("the request has no choice {choice}"))?;
-                    self.format_choice(sub, fallback, run, &mut batch)?
+                    self.format_choice(sub, fallback, probing, run, &mut batch)?
                 }
             };
             drop(detokenize);
@@ -724,6 +725,7 @@ impl ChatEngine {
         &self,
         session: &mut ChatFormatSession,
         fallback: Option<&Modules>,
+        probing: Option<&crate::probes::Probing>,
         events: Vec<(u64, Event)>,
         batch: &mut FormattedBatch,
     ) -> Result<Vec<Vec<Output>>, String> {
@@ -831,6 +833,7 @@ impl ChatEngine {
                         let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
                         let generated = u32::try_from(session.total_tokens()).unwrap_or(u32::MAX);
                         crate::process::ingress::handlers::close_respond_span_async(
+                            probing,
                             crate::process::ingress::handlers::RespondSpan {
                                 request_id: session.probe_request_id,
                                 priority: session.priority,
@@ -898,6 +901,7 @@ impl ChatEngine {
 
                     let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
                     let end_samples = crate::process::ingress::handlers::close_respond_span_sync(
+                        probing,
                         crate::process::ingress::handlers::RespondSpan {
                             request_id: session.probe_request_id,
                             priority: session.priority,

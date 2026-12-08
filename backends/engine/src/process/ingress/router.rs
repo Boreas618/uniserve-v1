@@ -168,11 +168,14 @@ impl hlse::objects::Scheduler for Host {
     }
 }
 
-/// The object table of a routing schedule's instance: what every host lends
-/// (`crate::stats::objects`), with the one request being routed and the slots' options and
-/// prefix hits (`Scheduler`).
-pub(in crate::process) fn objects(host: &Host) -> registry::Objects {
-    let mut objects = crate::stats::objects();
+/// The object table of a routing schedule's instance: `store` and `egress`, with the one request
+/// being routed and the slots' options and prefix hits (`Scheduler`).
+pub(in crate::process) fn objects(
+    host: &Host,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> registry::Objects {
+    let mut objects = store.objects(egress);
     objects.register_service::<dyn hlse::objects::Scheduler>(
         Box::new(host.clone()),
         registry::Access::Read,
@@ -210,9 +213,16 @@ impl Served {
         host: Host,
         packages: (Package, Option<Package>),
         (built, module): (&Module, Option<&Module>),
+        store: &Arc<crate::stats::Store>,
+        egress: &Arc<dyn registry::Egress>,
     ) -> Result<Self, String> {
-        let registry = Registry::with_builtins(built, module, objects(&host), Fuel::DAEMON)
-            .map_err(|err| err.to_string())?;
+        let registry = Registry::with_builtins(
+            built,
+            module,
+            objects(&host, store, Arc::clone(egress)),
+            Fuel::DAEMON,
+        )
+        .map_err(|err| err.to_string())?;
         Ok(Self {
             packages,
             host,
@@ -220,13 +230,23 @@ impl Served {
         })
     }
 
-    fn build(packages: &(Package, Option<Package>)) -> Result<Self, String> {
+    fn build(
+        packages: &(Package, Option<Package>),
+        store: &Arc<crate::stats::Store>,
+        egress: &Arc<dyn registry::Egress>,
+    ) -> Result<Self, String> {
         let built: Module = crate::package::module(&packages.0).map_err(|err| err.to_string())?;
         let module: Option<Module> = match &packages.1 {
             None => None,
             Some(pkg) => Some(crate::package::module(pkg).map_err(|err| err.to_string())?),
         };
-        Self::prepare(Host::default(), packages.clone(), (&built, module.as_ref()))
+        Self::prepare(
+            Host::default(),
+            packages.clone(),
+            (&built, module.as_ref()),
+            store,
+            egress,
+        )
     }
 }
 
@@ -254,7 +274,6 @@ struct SchedulePool {
 
 /// Concurrent routing core shared via `Arc` so `WorkPool` threads execute prefix lookups and Wasm
 /// `Schedule::pick` in parallel without serializing on a single `Mutex<Router>`.
-#[derive(Default)]
 pub(super) struct RouterCore {
     pool: Mutex<SchedulePool>,
     prefixes: RwLock<HashMap<(u32, u32), (Prefixes, u64)>>,
@@ -263,6 +282,31 @@ pub(super) struct RouterCore {
     waits: Mutex<HashMap<u64, Wait>>,
     /// The routing answers the interface refused since [`Router::take_refusals`] last took them.
     refusals: AtomicU64,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+}
+
+impl Default for RouterCore {
+    fn default() -> Self {
+        Self::new(
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
+    }
+}
+
+impl RouterCore {
+    fn new(store: Arc<crate::stats::Store>, egress: Arc<dyn registry::Egress>) -> Self {
+        Self {
+            pool: Mutex::new(SchedulePool::default()),
+            prefixes: RwLock::new(HashMap::new()),
+            route_seq: AtomicU64::new(0),
+            waits: Mutex::new(HashMap::new()),
+            refusals: AtomicU64::new(0),
+            store,
+            egress,
+        }
+    }
 }
 
 /// Engine-hosted replica router running the deployment's `Schedule::pick` over serving slots.
@@ -272,6 +316,14 @@ pub(in crate::process) struct Router {
 }
 
 impl Router {
+    pub(in crate::process) fn new(
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Self {
+        Self {
+            core: Arc::new(RouterCore::new(store, egress)),
+        }
+    }
     /// Returns a lock-free handle to the concurrent routing core so `WorkPool` threads release
     /// any outer `Mutex<Router>` immediately before running prefix lookup and Wasm routing.
     pub(super) fn core(&self) -> Arc<RouterCore> {
@@ -361,7 +413,7 @@ impl RouterCore {
         };
         let mut served = match existing {
             Some(served) => served,
-            None => Served::build(&wanted)?,
+            None => Served::build(&wanted, &self.store, &self.egress)?,
         };
         if taken_down && served.registry.resolves_in_deployment(INTERFACE, KEY) {
             let _ = served.registry.unregister(INTERFACE, KEY);
