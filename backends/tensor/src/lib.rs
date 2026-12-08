@@ -27,8 +27,8 @@
 //!
 //! ## Storage access
 //!
-//! [`Tensor::from_storage`], [`Tensor::storage_and_layout`] and
-//! [`Tensor::storage_mut_and_layout`] give a backend access to the storage under a tensor.
+//! [`Tensor::from_storage`], [`Tensor::from_layout`] and [`Tensor::storage_and_layout`] give a
+//! backend access to the storage under a tensor.
 //!
 //! ## Origin
 //!
@@ -37,69 +37,22 @@
 
 pub mod backend;
 pub mod conv;
-pub mod cpu;
-pub mod cpu_backend;
+mod cpu_backend;
 mod display;
 mod dtype;
-pub mod layout;
+mod error;
+mod layout;
 pub mod nditer;
 pub mod op;
 pub mod scalar;
 mod storage;
 mod tensor;
-mod tensor_extra;
 mod tensor_ops;
 
-pub mod error {
-    pub use crate::layout::{Context, Error, MatMulUnexpectedStriding, Result};
-}
-
-pub mod shape {
-    pub use crate::layout::{
-        D, Dim, Dims, SCALAR, Shape, ShapeWithOneHole, dims0, dims1, dims2, dims3, dims4, dims5,
-    };
-}
-
 pub use cpu_backend::{CpuStorage, NdArray};
-pub use dtype::{DType, DTypeParseError, DeviceLocation};
-pub use layout::{Context, D, Error, Layout, Result, Shape, StridedBlocks, StridedIndex};
-pub use nditer::NdIter;
+pub use dtype::{DType, DeviceLocation};
+pub use error::{Context, Error, Result};
+pub use layout::{D, Dim, Dims, Layout, Shape, ShapeWithOneHole};
 pub use scalar::{IntDType, WithDType};
-pub use storage::{Device, Storage, StorageMutRef, StorageRef};
-pub use tensor::{IndexOp, Tensor, TensorId, TensorIndexer};
-
-pub trait ToUsize2 {
-    fn to_usize2(self) -> (usize, usize);
-}
-
-impl ToUsize2 for usize {
-    fn to_usize2(self) -> (usize, usize) {
-        (self, self)
-    }
-}
-
-impl ToUsize2 for (usize, usize) {
-    fn to_usize2(self) -> (usize, usize) {
-        self
-    }
-}
-
-/// Defining a module with forward method using a single argument.
-pub trait Module {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor>;
-}
-
-impl<T: Fn(&Tensor) -> Result<Tensor>> Module for T {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self(xs)
-    }
-}
-
-impl<M: Module> Module for Option<&M> {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        match self {
-            None => Ok(xs.clone()),
-            Some(m) => m.forward(xs),
-        }
-    }
-}
+pub use storage::{Device, Storage, StorageRef};
+pub use tensor::{IndexOp, Tensor, TensorIndexer};

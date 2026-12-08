@@ -1,8 +1,8 @@
-#![allow(clippy::redundant_closure_call)]
-//! TensorScalar Enum and Trait
-//!
+//! Scalar enum and host element type traits.
+
+use crate::cpu_backend::CpuStorage;
 use crate::dtype::DType;
-use crate::layout::{Error, Result};
+use crate::error::{Error, Result};
 use float8::F8E4M3 as f8e4m3;
 use half::{bf16, f16, slice::HalfFloatSliceExt, vec::HalfFloatVecExt};
 
@@ -89,21 +89,6 @@ impl Scalar {
             Scalar::F8E4M3(_) => DType::F8E4M3,
         }
     }
-
-    pub fn to_f64(&self) -> f64 {
-        match self {
-            Scalar::U8(v) => *v as f64,
-            Scalar::U32(v) => *v as f64,
-            Scalar::I16(v) => *v as f64,
-            Scalar::I32(v) => *v as f64,
-            Scalar::I64(v) => *v as f64,
-            Scalar::BF16(v) => v.to_f64(),
-            Scalar::F16(v) => v.to_f64(),
-            Scalar::F32(v) => *v as f64,
-            Scalar::F64(v) => *v,
-            Scalar::F8E4M3(v) => v.to_f64(),
-        }
-    }
 }
 
 pub trait WithDType:
@@ -115,14 +100,18 @@ pub trait WithDType:
     + 'static
     + Send
     + Sync
-    + std::any::Any
-    + crate::cpu::kernels::VecOps
 {
     const DTYPE: DType;
 
     fn from_f64(v: f64) -> Self;
     fn to_f64(self) -> f64;
     fn to_scalar(self) -> Scalar;
+
+    /// Wraps an owned element buffer as [`CpuStorage`].
+    fn into_cpu_storage(data: Vec<Self>) -> CpuStorage;
+
+    /// Borrows `storage` as a slice of `Self`, returning `UnexpectedDType` on mismatch.
+    fn cpu_storage_slice(storage: &CpuStorage) -> Result<&[Self]>;
 
     /// Widens a 16-bit float slice to `f32` for exact accumulation; `None` for other types.
     fn widen_f32(_slice: &[Self]) -> Option<Vec<f32>> {
@@ -136,30 +125,47 @@ pub trait WithDType:
 }
 
 macro_rules! with_dtype {
-    ($ty:ty, $dtype:ident, $from_f64:expr, $to_f64:expr) => {
+    ($ty:ty, $dtype:ident, |$fv:ident| $from_f64:expr, |$tv:ident| $to_f64:expr) => {
         impl WithDType for $ty {
             const DTYPE: DType = DType::$dtype;
 
-            fn from_f64(v: f64) -> Self {
-                $from_f64(v)
+            fn from_f64($fv: f64) -> Self {
+                $from_f64
             }
 
             fn to_f64(self) -> f64 {
-                $to_f64(self)
+                let $tv = self;
+                $to_f64
             }
 
             fn to_scalar(self) -> Scalar {
                 Scalar::$dtype(self)
             }
+
+            fn into_cpu_storage(data: Vec<Self>) -> CpuStorage {
+                CpuStorage::$dtype(data)
+            }
+
+            fn cpu_storage_slice(storage: &CpuStorage) -> Result<&[Self]> {
+                match storage {
+                    CpuStorage::$dtype(slice) => Ok(slice),
+                    other => Err(Error::UnexpectedDType {
+                        expected: Self::DTYPE,
+                        got: other.dtype(),
+                        msg: "unexpected dtype",
+                    }
+                    .bt()),
+                }
+            }
         }
     };
 }
 
-with_dtype!(u8, U8, |v: f64| v as u8, |v: u8| v as f64);
-with_dtype!(u32, U32, |v: f64| v as u32, |v: u32| v as f64);
-with_dtype!(i16, I16, |v: f64| v as i16, |v: i16| v as f64);
-with_dtype!(i32, I32, |v: f64| v as i32, |v: i32| v as f64);
-with_dtype!(i64, I64, |v: f64| v as i64, |v: i64| v as f64);
+with_dtype!(u8, U8, |v| v as u8, |v| v as f64);
+with_dtype!(u32, U32, |v| v as u32, |v| v as f64);
+with_dtype!(i16, I16, |v| v as i16, |v| v as f64);
+with_dtype!(i32, I32, |v| v as i32, |v| v as f64);
+with_dtype!(i64, I64, |v| v as i64, |v| v as f64);
 impl WithDType for f16 {
     const DTYPE: DType = DType::F16;
     fn from_f64(v: f64) -> Self {
@@ -170,6 +176,20 @@ impl WithDType for f16 {
     }
     fn to_scalar(self) -> Scalar {
         Scalar::F16(self)
+    }
+    fn into_cpu_storage(data: Vec<Self>) -> CpuStorage {
+        CpuStorage::F16(data)
+    }
+    fn cpu_storage_slice(storage: &CpuStorage) -> Result<&[Self]> {
+        match storage {
+            CpuStorage::F16(slice) => Ok(slice),
+            other => Err(Error::UnexpectedDType {
+                expected: Self::DTYPE,
+                got: other.dtype(),
+                msg: "unexpected dtype",
+            }
+            .bt()),
+        }
     }
     fn widen_f32(slice: &[Self]) -> Option<Vec<f32>> {
         Some(slice.to_f32_vec())
@@ -189,6 +209,20 @@ impl WithDType for bf16 {
     fn to_scalar(self) -> Scalar {
         Scalar::BF16(self)
     }
+    fn into_cpu_storage(data: Vec<Self>) -> CpuStorage {
+        CpuStorage::BF16(data)
+    }
+    fn cpu_storage_slice(storage: &CpuStorage) -> Result<&[Self]> {
+        match storage {
+            CpuStorage::BF16(slice) => Ok(slice),
+            other => Err(Error::UnexpectedDType {
+                expected: Self::DTYPE,
+                got: other.dtype(),
+                msg: "unexpected dtype",
+            }
+            .bt()),
+        }
+    }
     fn widen_f32(slice: &[Self]) -> Option<Vec<f32>> {
         Some(slice.to_f32_vec())
     }
@@ -196,9 +230,11 @@ impl WithDType for bf16 {
         Some(Vec::from_f32_slice(slice))
     }
 }
-with_dtype!(f32, F32, |v: f64| v as f32, |v: f32| v as f64);
-with_dtype!(f64, F64, |v: f64| v, |v: f64| v);
-with_dtype!(f8e4m3, F8E4M3, f8e4m3::from_f64, |v: f8e4m3| v.to_f64());
+with_dtype!(f32, F32, |v| v as f32, |v| v as f64);
+with_dtype!(f64, F64, |v| v, |v| v);
+with_dtype!(f8e4m3, F8E4M3, |v| f8e4m3::from_f64(v), |v| f8e4m3::to_f64(
+    &v
+));
 
 pub trait IntDType: WithDType + num_traits::Bounded {
     fn is_true(&self) -> bool;

@@ -12,8 +12,7 @@
 use std::any::Any;
 use std::sync::Arc;
 use tensor::backend::{BackendDevice, BackendStorage};
-use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
-use tensor::cpu_backend::CpuDevice;
+use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D};
 use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Result, Shape, Tensor, bail};
@@ -136,16 +135,13 @@ impl BackendDevice for HostDevice {
     }
 
     fn zeros(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>> {
-        let storage = CpuDevice.zeros(shape, dtype)?;
+        let storage = CpuStorage::zeros(shape, dtype)?;
         Ok(self.storage(storage))
     }
 
-    unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>> {
-        // SAFETY: the caller writes every element before it reads one, as this method requires.
-        unsafe {
-            let storage = CpuDevice.alloc_uninit(shape, dtype)?;
-            Ok(self.storage(storage))
-        }
+    fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>> {
+        let storage = CpuStorage::zeros(shape, dtype)?;
+        Ok(self.storage(storage))
     }
 
     fn storage_from_cpu_storage(&self, storage: &CpuStorage) -> Result<Box<dyn BackendStorage>> {
@@ -199,16 +195,6 @@ impl BackendStorage for HostStorage {
 
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Box<dyn BackendStorage>> {
         let storage = self.storage.affine(layout, mul, add)?;
-        Ok(self.on_same_device(storage))
-    }
-
-    fn powf(&self, layout: &Layout, exponent: f64) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.powf(layout, exponent)?;
-        Ok(self.on_same_device(storage))
-    }
-
-    fn elu(&self, layout: &Layout, alpha: f64) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.elu(layout, alpha)?;
         Ok(self.on_same_device(storage))
     }
 
@@ -331,32 +317,6 @@ impl BackendStorage for HostStorage {
         Ok(self.on_same_device(storage))
     }
 
-    fn scatter_set(
-        &mut self,
-        layout: &Layout,
-        ids: &dyn BackendStorage,
-        ids_layout: &Layout,
-        src: &dyn BackendStorage,
-        src_layout: &Layout,
-        dim: usize,
-    ) -> Result<()> {
-        self.storage
-            .scatter_set(layout, cpu(ids)?, ids_layout, cpu(src)?, src_layout, dim)
-    }
-
-    fn scatter_add_set(
-        &mut self,
-        layout: &Layout,
-        ids: &dyn BackendStorage,
-        ids_layout: &Layout,
-        src: &dyn BackendStorage,
-        src_layout: &Layout,
-        dim: usize,
-    ) -> Result<()> {
-        self.storage
-            .scatter_add_set(layout, cpu(ids)?, ids_layout, cpu(src)?, src_layout, dim)
-    }
-
     fn copy_strided_src(
         &self,
         dst: &mut dyn BackendStorage,
@@ -432,19 +392,6 @@ impl BackendStorage for HostStorage {
         Ok(self.on_same_device(storage))
     }
 
-    fn conv_transpose2d(
-        &self,
-        layout: &Layout,
-        kernel: &dyn BackendStorage,
-        kernel_layout: &Layout,
-        params: &ParamsConvTranspose2D,
-    ) -> Result<Box<dyn BackendStorage>> {
-        let storage = self
-            .storage
-            .conv_transpose2d(layout, cpu(kernel)?, kernel_layout, params)?;
-        Ok(self.on_same_device(storage))
-    }
-
     fn avg_pool2d(
         &self,
         layout: &Layout,
@@ -465,11 +412,6 @@ impl BackendStorage for HostStorage {
         Ok(self.on_same_device(storage))
     }
 
-    fn upsample_nearest1d(&self, layout: &Layout, size: usize) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.upsample_nearest1d(layout, size)?;
-        Ok(self.on_same_device(storage))
-    }
-
     fn upsample_nearest2d(
         &self,
         layout: &Layout,
@@ -477,26 +419,6 @@ impl BackendStorage for HostStorage {
         width: usize,
     ) -> Result<Box<dyn BackendStorage>> {
         let storage = self.storage.upsample_nearest2d(layout, height, width)?;
-        Ok(self.on_same_device(storage))
-    }
-
-    fn upsample_bilinear2d(
-        &self,
-        layout: &Layout,
-        height: usize,
-        width: usize,
-        align_corners: bool,
-        scale_h: Option<f64>,
-        scale_w: Option<f64>,
-    ) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.upsample_bilinear2d(
-            layout,
-            height,
-            width,
-            align_corners,
-            scale_h,
-            scale_w,
-        )?;
         Ok(self.on_same_device(storage))
     }
 }
@@ -514,7 +436,7 @@ pub(crate) fn assert_tensor_eq(t1: &Tensor, t2: &Tensor) -> Result<()> {
 /// The F32 scalar `t` rounded to `digits` decimal digits.
 pub(crate) fn to_vec0_round(t: &Tensor, digits: i32) -> Result<f32> {
     let b = 10f32.powi(digits);
-    let t = t.to_vec0::<f32>()?;
+    let t = t.to_scalar::<f32>()?;
     Ok(f32::round(t * b) / b)
 }
 

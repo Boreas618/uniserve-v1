@@ -4,9 +4,9 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use platform::{CaptureStatus, Lease, Stream};
+use platform::{CaptureStatus, Lease};
 use tensor::backend::{BackendDevice, BackendStorage, Recording};
-use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
+use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D};
 use tensor::nditer::MAX_DIMS;
 use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
@@ -116,11 +116,7 @@ impl BackendDevice for OpsDevice {
         Ok(Box::new(storage))
     }
 
-    unsafe fn alloc_uninit(
-        &self,
-        shape: &Shape,
-        dtype: DType,
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
+    fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> tensor::Result<Box<dyn BackendStorage>> {
         let storage = CudaStorage::of_elements(shape.elem_count(), dtype, self.gpu)?;
         Ok(Box::new(storage))
     }
@@ -190,39 +186,13 @@ impl BackendDevice for OpsDevice {
 ///
 /// As [`CudaStorage::allocate`] and [`input::copy_to_device`].
 fn from_host(storage: &CpuStorage, asked: Option<usize>) -> Result<CudaStorage> {
-    let bytes = host_bytes(storage);
+    let bytes = storage.to_le_bytes();
     let device = CudaStorage::allocate_unused(bytes.len() as u64, storage.dtype(), asked)?;
 
     // The block was just allocated for exactly these bytes; the copy reaches it through the
     // block's lease.
-    context::copy_to_device(device.address(), device.lease(), bytes)?;
+    context::copy_to_device(device.address(), device.lease(), &bytes)?;
     Ok(device)
-}
-
-/// The elements of a host storage as the bytes the device holds them in.
-fn host_bytes(storage: &CpuStorage) -> &[u8] {
-    /// The memory of `values`. Every element type of a host storage is plain data without
-    /// padding, so each of its bytes is initialized.
-    fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
-        // SAFETY: the slice's memory is `size_of_val(values)` initialized bytes, borrowed for
-        // the slice's lifetime.
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
-    }
-
-    match storage {
-        CpuStorage::U8(values) => bytes_of(values),
-        CpuStorage::U32(values) => bytes_of(values),
-        CpuStorage::I16(values) => bytes_of(values),
-        CpuStorage::I32(values) => bytes_of(values),
-        CpuStorage::I64(values) => bytes_of(values),
-        CpuStorage::BF16(values) => bytes_of(values),
-        CpuStorage::F16(values) => bytes_of(values),
-        CpuStorage::F32(values) => bytes_of(values),
-        CpuStorage::F64(values) => bytes_of(values),
-        CpuStorage::F8E4M3(values) => bytes_of(values),
-        // F4, I8 and E8M0 are held on the host as their bytes.
-        CpuStorage::F4(values) | CpuStorage::I8(values) | CpuStorage::F8E8M0(values) => values,
-    }
 }
 
 /// Waits for everything issued on the stream of the thread's context. A meta context issued
@@ -453,6 +423,12 @@ impl CudaStorage {
     /// packed tensor that starts inside a byte; [`Error::MetaOperand`] for a meta storage while
     /// a context that launches is installed.
     pub(crate) fn operand(&self, layout: &Layout) -> Result<Operand> {
+        self.operand_as(layout, self.dtype)
+    }
+
+    /// As [`Self::operand`], interpreting the storage elements as `dtype` (used when a
+    /// [`Tensor::view`] aliases this storage under another whole-byte element type).
+    pub(crate) fn operand_as(&self, layout: &Layout, dtype: DType) -> Result<Operand> {
         let rank = layout.dims().len();
         if rank > MAX_DIMS {
             return Err(Error::Rank {
@@ -469,16 +445,24 @@ impl CudaStorage {
         }
 
         let offset = layout.start_offset() as u64;
-        let address = match self.dtype.size_in_bytes() {
+        let address = match dtype.size_in_bytes() {
             None if offset == 0 => self.address,
             None => {
                 return Err(Error::ElementType {
                     operation: "a kernel operand",
-                    dtype: self.dtype,
+                    dtype,
                     reason: "a view into a packed tensor starts inside a byte",
                 });
             }
-            Some(size) => self.address + offset * size as u64,
+            Some(size) => offset
+                .checked_mul(size as u64)
+                .and_then(|byte_offset| self.address.checked_add(byte_offset))
+                .ok_or_else(|| {
+                    Error::Shape(format!(
+                        "operand offset {offset} of {} elements overflows address space",
+                        crate::abi::name(dtype)
+                    ))
+                })?,
         };
 
         // A device operand carries its memory's lease, and a capture in progress holds it.
@@ -486,14 +470,14 @@ impl CudaStorage {
         if let Some(lease) = &lease {
             crate::base::hold(lease);
         }
-        let operand = Operand::with_layout(lease, address, self.dtype, layout);
+        let operand = Operand::with_layout(lease, address, dtype, layout);
         // A kernel's operand is what its launch reads or writes, whether it reaches the launch
         // as an argument or inside a native call's structure: it folds into the fingerprint of
         // the call recorded (`crate::fingerprint`).
         context::fold_installed(|folder| {
             folder.word(10);
             folder.address(address);
-            folder.text(crate::abi::name(self.dtype));
+            folder.text(crate::abi::name(dtype));
             for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
                 folder.word(*dim as u64);
                 folder.word(*stride as u64);
@@ -525,63 +509,24 @@ impl CudaStorage {
             return Err(Error::CapturedRead);
         }
 
-        // SAFETY: every element type below is plain data of which any bit pattern is a value.
-        let storage = unsafe {
-            match self.dtype {
-                DType::U8 => CpuStorage::U8(self.read_as(stream)?),
-                DType::U32 => CpuStorage::U32(self.read_as(stream)?),
-                DType::I16 => CpuStorage::I16(self.read_as(stream)?),
-                DType::I32 => CpuStorage::I32(self.read_as(stream)?),
-                DType::I64 => CpuStorage::I64(self.read_as(stream)?),
-                DType::BF16 => CpuStorage::BF16(self.read_as(stream)?),
-                DType::F16 => CpuStorage::F16(self.read_as(stream)?),
-                DType::F32 => CpuStorage::F32(self.read_as(stream)?),
-                DType::F64 => CpuStorage::F64(self.read_as(stream)?),
-                DType::F8E4M3 => CpuStorage::F8E4M3(self.read_as(stream)?),
-                // The packed types are held on the host as their bytes.
-                DType::F4 => CpuStorage::F4(self.read_as(stream)?),
-                DType::I8 => CpuStorage::I8(self.read_as(stream)?),
-                DType::F8E8M0 => CpuStorage::F8E8M0(self.read_as(stream)?),
-                dtype => {
-                    return Err(Error::ElementType {
-                        operation: "a device-to-host read",
-                        dtype,
-                        reason: "the host storage of the element type is unknown to this backend",
-                    });
-                }
-            }
+        let total_bytes = usize::try_from(self.bytes).map_err(|_| Error::TooLarge {
+            elements: self.bytes,
+            dtype: self.dtype,
+        })?;
+        let copy_bytes = match self.dtype.size_in_bytes() {
+            Some(size) => (total_bytes / size) * size,
+            None => total_bytes,
         };
-        Ok(storage)
-    }
-
-    /// The storage's bytes as a vector of `T`, copied on `stream` and waited for.
-    ///
-    /// # Safety
-    ///
-    /// Any bit pattern is a value of `T`.
-    unsafe fn read_as<T: Copy>(&self, stream: &Stream) -> Result<Vec<T>> {
-        let count = self.bytes as usize / size_of::<T>();
         let source = self
             .lease()
             .ok_or(Error::Unleased {
                 address: self.address,
             })?
-            .narrow(self.address, (count * size_of::<T>()) as u64)?;
-
-        let mut values = Vec::<T>::with_capacity(count);
-        // SAFETY: the buffer holds `count` elements of `T`; zeroing them first makes each a value
-        // of `T` (any bit pattern is one, as the caller states) and its bytes initialized.
-        unsafe {
-            std::ptr::write_bytes(values.as_mut_ptr(), 0, count);
-            values.set_len(count);
-        }
-        // SAFETY: the vector's elements are `count * size_of::<T>()` initialized bytes, borrowed
-        // mutably for the copy, which completes before `copy_to_host` returns.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), size_of_val(&*values))
-        };
-        platform::copy_to_host(bytes, &source, stream)?;
-        Ok(values)
+            .narrow(self.address, copy_bytes as u64)?;
+        let mut bytes = vec![0u8; copy_bytes];
+        platform::copy_to_host(&mut bytes, &source, stream)?;
+        CpuStorage::from_le_bytes(self.dtype, &bytes)
+            .map_err(|error| Error::Shape(error.to_string()))
     }
 }
 
@@ -900,7 +845,9 @@ pub fn operand(tensor: &Tensor) -> Result<Operand> {
     let (storage, layout) = tensor.storage_and_layout();
 
     match &*storage {
-        Storage::Backend(storage) => CudaStorage::of(storage.as_ref())?.operand(layout),
+        Storage::Backend(storage) => {
+            CudaStorage::of(storage.as_ref())?.operand_as(layout, tensor.dtype())
+        }
         Storage::Cpu(_) => Err(Error::ForeignTensor {
             operation: "a kernel operand",
             location: tensor.device().location(),
@@ -1469,14 +1416,6 @@ impl BackendStorage for CudaStorage {
         Ok(Box::new(self.map(Unary::Affine, [mul, add], layout)?))
     }
 
-    fn powf(&self, layout: &Layout, exponent: f64) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(Unary::Powf, [exponent, 0.0], layout)?))
-    }
-
-    fn elu(&self, layout: &Layout, alpha: f64) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(Unary::Elu, [alpha, 0.0], layout)?))
-    }
-
     fn unary(&self, op: UnaryOp, layout: &Layout) -> tensor::Result<Box<dyn BackendStorage>> {
         let function = match op {
             UnaryOp::Exp => Unary::Exp,
@@ -1596,6 +1535,10 @@ impl BackendStorage for CudaStorage {
         Ok(Box::new(self.converted(layout, dtype)?))
     }
 
+    fn view_aliases(&self) -> bool {
+        true
+    }
+
     fn view(&self, dtype: DType) -> tensor::Result<Box<dyn BackendStorage>> {
         Ok(Box::new(self.reinterpreted(dtype)?))
     }
@@ -1663,50 +1606,6 @@ impl BackendStorage for CudaStorage {
             Self::scatter(Indexing::ScatterAdd, source, indices, destination, dim)?;
         }
         Ok(Box::new(result))
-    }
-
-    fn scatter_set(
-        &mut self,
-        layout: &Layout,
-        ids: &dyn BackendStorage,
-        ids_layout: &Layout,
-        src: &dyn BackendStorage,
-        src_layout: &Layout,
-        dim: usize,
-    ) -> tensor::Result<()> {
-        let source = Self::of(src)?.operand(src_layout)?;
-        let indices = Self::of(ids)?.operand(ids_layout)?;
-        let destination = self.operand(layout)?;
-
-        Ok(Self::scatter(
-            Indexing::ScatterSet,
-            source,
-            indices,
-            destination,
-            dim,
-        )?)
-    }
-
-    fn scatter_add_set(
-        &mut self,
-        layout: &Layout,
-        ids: &dyn BackendStorage,
-        ids_layout: &Layout,
-        src: &dyn BackendStorage,
-        src_layout: &Layout,
-        dim: usize,
-    ) -> tensor::Result<()> {
-        let source = Self::of(src)?.operand(src_layout)?;
-        let indices = Self::of(ids)?.operand(ids_layout)?;
-        let destination = self.operand(layout)?;
-
-        Ok(Self::scatter(
-            Indexing::ScatterAdd,
-            source,
-            indices,
-            destination,
-            dim,
-        )?)
     }
 
     fn copy_strided_src(
@@ -1851,20 +1750,6 @@ impl BackendStorage for CudaStorage {
         )?))
     }
 
-    fn conv_transpose2d(
-        &self,
-        _layout: &Layout,
-        _kernel: &dyn BackendStorage,
-        _kernel_layout: &Layout,
-        _params: &ParamsConvTranspose2D,
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Err(unsupported(
-            "conv_transpose2d",
-            "the transposed convolution operator is one-dimensional",
-        )
-        .into())
-    }
-
     fn avg_pool2d(
         &self,
         _layout: &Layout,
@@ -1883,14 +1768,6 @@ impl BackendStorage for CudaStorage {
         Err(unsupported("max_pool2d", "no operator pools a window").into())
     }
 
-    fn upsample_nearest1d(
-        &self,
-        _layout: &Layout,
-        _size: usize,
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Err(unsupported("upsample_nearest1d", "no operator resamples a tensor").into())
-    }
-
     fn upsample_nearest2d(
         &self,
         _layout: &Layout,
@@ -1898,18 +1775,6 @@ impl BackendStorage for CudaStorage {
         _width: usize,
     ) -> tensor::Result<Box<dyn BackendStorage>> {
         Err(unsupported("upsample_nearest2d", "no operator resamples a tensor").into())
-    }
-
-    fn upsample_bilinear2d(
-        &self,
-        _layout: &Layout,
-        _height: usize,
-        _width: usize,
-        _align_corners: bool,
-        _scale_h: Option<f64>,
-        _scale_w: Option<f64>,
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Err(unsupported("upsample_bilinear2d", "no operator resamples a tensor").into())
     }
 }
 

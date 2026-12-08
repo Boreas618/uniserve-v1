@@ -1,6 +1,5 @@
 //! Tensor Operation Enums and Traits
-//!
-#![allow(clippy::redundant_closure_call)]
+
 use float8::F8E4M3 as f8e4m3;
 use half::{bf16, f16};
 use num_traits::float::Float;
@@ -157,7 +156,7 @@ impl UnaryOp {
 /// An operation whose result on an integer is an integer of the same type implements
 /// [`IntUnaryOpT`] as well; the CPU backend refuses any other one on an integer tensor, as no
 /// operation changes the element type.
-pub trait UnaryOpT {
+pub(crate) trait UnaryOpT {
     const NAME: &'static str;
     fn bf16(v1: bf16) -> bf16;
     fn f16(v1: f16) -> f16;
@@ -185,7 +184,7 @@ pub trait UnaryOpT {
 
 /// A [`UnaryOpT`] whose result on each integer element type is an integer of that type: `abs`
 /// of the smallest signed value wraps to itself, as the integer arithmetic wraps.
-pub trait IntUnaryOpT: UnaryOpT {
+pub(crate) trait IntUnaryOpT: UnaryOpT {
     fn u8(v1: u8) -> u8;
     fn u32(v1: u32) -> u32;
     fn i16(v1: i16) -> i16;
@@ -193,7 +192,7 @@ pub trait IntUnaryOpT: UnaryOpT {
     fn i64(v1: i64) -> i64;
 }
 
-pub trait BinaryOpT {
+pub(crate) trait BinaryOpT {
     const NAME: &'static str;
     fn bf16(v1: bf16, v2: bf16) -> bf16;
     fn f16(v1: f16, v2: f16) -> f16;
@@ -329,123 +328,92 @@ pub trait BinaryOpT {
     }
 }
 
-pub struct Add;
-pub struct Div;
-pub struct Mul;
-pub struct Sub;
-pub struct Maximum;
-pub struct Minimum;
-pub struct Exp;
-pub struct Log;
-pub struct Sin;
-pub struct Cos;
-pub struct Abs;
-pub struct Neg;
-pub struct Recip;
-pub struct Sqr;
-pub struct Sqrt;
-pub struct Gelu;
-pub struct GeluErf;
-pub struct Erf;
-pub struct Relu;
-pub struct Silu;
-pub struct Sigmoid;
-pub struct Tanh;
-pub struct Floor;
-pub struct Ceil;
-pub struct Round;
-pub struct Sign;
+pub(crate) struct Add;
+pub(crate) struct Div;
+pub(crate) struct Mul;
+pub(crate) struct Sub;
+pub(crate) struct Maximum;
+pub(crate) struct Minimum;
+pub(crate) struct Exp;
+pub(crate) struct Log;
+pub(crate) struct Sin;
+pub(crate) struct Cos;
+pub(crate) struct Abs;
+pub(crate) struct Neg;
+pub(crate) struct Recip;
+pub(crate) struct Sqr;
+pub(crate) struct Sqrt;
+pub(crate) struct Gelu;
+pub(crate) struct GeluErf;
+pub(crate) struct Erf;
+pub(crate) struct Relu;
+pub(crate) struct Silu;
+pub(crate) struct Sigmoid;
+pub(crate) struct Tanh;
+pub(crate) struct Floor;
+pub(crate) struct Ceil;
+pub(crate) struct Round;
+pub(crate) struct Sign;
 
 // `$name` is an ident; stringify! derives the NAME string.
 // `$e` is the operation on a float element and `$int`, over the operands `$a` and `$b`, the one
 // on an integer element, whose arithmetic wraps.
-// The optional `$vec_op` and `$scalar_op` name methods of `crate::cpu::kernels::VecOps` that
-// override the float slice loops with SIMD implementations.
 macro_rules! bin_op {
     (
         $op:ident,
         $name:ident,
-        $e:expr,
+        |$fa:ident, $fb:ident| $e:expr,
         |$a:ident, $b:ident| $int:expr
-        $(, $vec_op:ident, $scalar_op:ident)?
     ) => {
         impl BinaryOpT for $op {
             const NAME: &'static str = stringify!($name);
             #[inline(always)]
-            fn bf16(v1: bf16, v2: bf16) -> bf16 { $e(v1, v2) }
+            fn bf16($fa: bf16, $fb: bf16) -> bf16 {
+                $e
+            }
             #[inline(always)]
-            fn f16(v1: f16, v2: f16) -> f16 { $e(v1, v2) }
+            fn f16($fa: f16, $fb: f16) -> f16 {
+                $e
+            }
             #[inline(always)]
-            fn f32(v1: f32, v2: f32) -> f32 { $e(v1, v2) }
+            fn f32($fa: f32, $fb: f32) -> f32 {
+                $e
+            }
             #[inline(always)]
-            fn f64(v1: f64, v2: f64) -> f64 { $e(v1, v2) }
+            fn f64($fa: f64, $fb: f64) -> f64 {
+                $e
+            }
             #[inline(always)]
-            fn u8($a: u8, $b: u8) -> u8 { $int }
+            fn u8($a: u8, $b: u8) -> u8 {
+                $int
+            }
             #[inline(always)]
-            fn u32($a: u32, $b: u32) -> u32 { $int }
+            fn u32($a: u32, $b: u32) -> u32 {
+                $int
+            }
             #[inline(always)]
-            fn i16($a: i16, $b: i16) -> i16 { $int }
+            fn i16($a: i16, $b: i16) -> i16 {
+                $int
+            }
             #[inline(always)]
-            fn i32($a: i32, $b: i32) -> i32 { $int }
+            fn i32($a: i32, $b: i32) -> i32 {
+                $int
+            }
             #[inline(always)]
-            fn i64($a: i64, $b: i64) -> i64 { $int }
+            fn i64($a: i64, $b: i64) -> i64 {
+                $int
+            }
             #[inline(always)]
-            fn f8e4m3(v1: f8e4m3, v2: f8e4m3) -> f8e4m3 { $e(v1, v2) }
-            $(
-                #[inline(always)]
-                fn f32_vec(lhs: &[f32], rhs: &[f32], res: &mut [f32]) {
-                    <f32 as crate::cpu::kernels::VecOps>::$vec_op(lhs, rhs, res)
-                }
-                #[inline(always)]
-                fn f64_vec(lhs: &[f64], rhs: &[f64], res: &mut [f64]) {
-                    <f64 as crate::cpu::kernels::VecOps>::$vec_op(lhs, rhs, res)
-                }
-                #[inline(always)]
-                fn bf16_vec(lhs: &[bf16], rhs: &[bf16], res: &mut [bf16]) {
-                    <bf16 as crate::cpu::kernels::VecOps>::$vec_op(lhs, rhs, res)
-                }
-                #[inline(always)]
-                fn f16_vec(lhs: &[f16], rhs: &[f16], res: &mut [f16]) {
-                    <f16 as crate::cpu::kernels::VecOps>::$vec_op(lhs, rhs, res)
-                }
-                #[inline(always)]
-                fn bf16_scalar_vec(scalar: bf16, xs: &[bf16], ys: &mut [bf16]) {
-                    <bf16 as crate::cpu::kernels::VecOps>::$scalar_op(scalar, xs, ys)
-                }
-                #[inline(always)]
-                fn f16_scalar_vec(scalar: f16, xs: &[f16], ys: &mut [f16]) {
-                    <f16 as crate::cpu::kernels::VecOps>::$scalar_op(scalar, xs, ys)
-                }
-                #[inline(always)]
-                fn f32_scalar_vec(scalar: f32, xs: &[f32], ys: &mut [f32]) {
-                    <f32 as crate::cpu::kernels::VecOps>::$scalar_op(scalar, xs, ys)
-                }
-                #[inline(always)]
-                fn f64_scalar_vec(scalar: f64, xs: &[f64], ys: &mut [f64]) {
-                    <f64 as crate::cpu::kernels::VecOps>::$scalar_op(scalar, xs, ys)
-                }
-            )?
+            fn f8e4m3($fa: f8e4m3, $fb: f8e4m3) -> f8e4m3 {
+                $e
+            }
         }
     };
 }
 
-bin_op!(
-    Add,
-    add,
-    |v1, v2| v1 + v2,
-    |v1, v2| v1.wrapping_add(v2),
-    vec_add,
-    scalar_add
-);
+bin_op!(Add, add, |v1, v2| v1 + v2, |v1, v2| v1.wrapping_add(v2));
 bin_op!(Sub, sub, |v1, v2| v1 - v2, |v1, v2| v1.wrapping_sub(v2));
-bin_op!(
-    Mul,
-    mul,
-    |v1, v2| v1 * v2,
-    |v1, v2| v1.wrapping_mul(v2),
-    vec_mul,
-    scalar_mul
-);
+bin_op!(Mul, mul, |v1, v2| v1 * v2, |v1, v2| v1.wrapping_mul(v2));
 // The integer quotient truncates toward zero; the CPU backend refuses a zero divisor before it
 // divides.
 bin_op!(Div, div, |v1, v2| v1 / v2, |v1, v2| v1.wrapping_div(v2));
@@ -492,7 +460,6 @@ pub(crate) fn shift_count<T: num_traits::PrimInt>(count: T) -> u32 {
     count.to_u32().unwrap_or(0)
 }
 
-#[allow(clippy::redundant_closure_call)]
 macro_rules! unary_op {
     ($op: ident, $name: literal, $a: ident, $e: expr) => {
         impl UnaryOpT for $op {
@@ -600,11 +567,11 @@ impl UnaryOpT for Erf {
     }
     #[inline(always)]
     fn f32(v: f32) -> f32 {
-        crate::cpu::erf::erf_f32(v)
+        libm::erff(v)
     }
     #[inline(always)]
     fn f64(v: f64) -> f64 {
-        crate::cpu::erf::erf_f64(v)
+        libm::erf(v)
     }
     #[inline(always)]
     fn f8e4m3(v: f8e4m3) -> f8e4m3 {
@@ -868,11 +835,11 @@ impl UnaryOpT for GeluErf {
     // accuracy, so a strongly negative input keeps its tail of tiny values.
     #[inline(always)]
     fn f32(v: f32) -> f32 {
-        0.5 * v * crate::cpu::erf::erfc_f32(-v * std::f32::consts::FRAC_1_SQRT_2)
+        0.5 * v * libm::erfcf(-v * std::f32::consts::FRAC_1_SQRT_2)
     }
     #[inline(always)]
     fn f64(v: f64) -> f64 {
-        0.5 * v * crate::cpu::erf::erfc_f64(-v * std::f64::consts::FRAC_1_SQRT_2)
+        0.5 * v * libm::erfc(-v * std::f64::consts::FRAC_1_SQRT_2)
     }
     #[inline(always)]
     fn f8e4m3(v: f8e4m3) -> f8e4m3 {

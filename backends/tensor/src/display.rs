@@ -372,11 +372,17 @@ pub(crate) fn format_debug(
     location: DeviceLocation,
     f: &mut std::fmt::Formatter,
 ) -> std::fmt::Result {
+    let device_str = device_suffix(location);
     if dtype == DType::F4 {
-        return write!(f, "Tensor[{:?}; dtype={}]", layout.shape(), dtype.as_str());
+        return write!(
+            f,
+            "Tensor[{:?}; dtype={}{}]",
+            layout.shape(),
+            dtype.as_str(),
+            device_str
+        );
     }
     let Some(storage) = storage else {
-        let device_str = device_suffix(location);
         write!(f, "Tensor[dims ")?;
         for (i, d) in layout.dims().iter().enumerate() {
             if i > 0 {
@@ -397,9 +403,13 @@ pub(crate) fn format_debug(
         CpuStorage::F32(s) => fmt_debug_typed(s, layout, dtype, location, f),
         CpuStorage::F64(s) => fmt_debug_typed(s, layout, dtype, location, f),
         CpuStorage::F8E4M3(s) => fmt_debug_typed(s, layout, dtype, location, f),
-        CpuStorage::F4(_) | CpuStorage::I8(_) | CpuStorage::F8E8M0(_) => {
-            write!(f, "Tensor[{:?}; dtype={}]", layout.shape(), dtype.as_str())
-        }
+        CpuStorage::F4(_) | CpuStorage::I8(_) | CpuStorage::F8E8M0(_) => write!(
+            f,
+            "Tensor[{:?}; dtype={}{}]",
+            layout.shape(),
+            dtype.as_str(),
+            device_str
+        ),
     }
 }
 
@@ -452,9 +462,7 @@ pub(crate) fn format_display(
 ) -> std::fmt::Result {
     let po = PRINT_OPTIONS;
     let summarize = dtype != DType::F4 && layout.shape().elem_count() > po.threshold;
-    if dtype == DType::F4 {
-        writeln!(f, "[packed {} elements]", dtype.as_str())?;
-    } else if let Some(storage) = storage {
+    if let Some(storage) = storage {
         match storage {
             CpuStorage::U8(s) => fmt_display_int(s, layout, summarize, &po, f)?,
             CpuStorage::U32(s) => fmt_display_int(s, layout, summarize, &po, f)?,
@@ -469,6 +477,8 @@ pub(crate) fn format_display(
             CpuStorage::F4(_) => writeln!(f, "[packed {} elements]", dtype.as_str())?,
             CpuStorage::I8(_) | CpuStorage::F8E8M0(_) => writeln!(f, "[{} bytes]", dtype.as_str())?,
         }
+    } else if dtype == DType::F4 {
+        writeln!(f, "[packed {} elements]", dtype.as_str())?;
     }
     let device_str = device_suffix(location);
     write!(

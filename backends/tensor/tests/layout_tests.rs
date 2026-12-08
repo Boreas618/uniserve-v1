@@ -58,91 +58,17 @@ fn contiguous(device: &Device) -> Result<()> {
 test_device!(contiguous);
 
 #[test]
-fn strided_blocks() -> Result<()> {
-    use tensor::Device::Cpu;
-    let tensor = Tensor::arange(0u32, 24u32, &Cpu)?.reshape((2, 3, 4))?;
-    match tensor.strided_blocks() {
-        tensor::StridedBlocks::SingleBlock { start_offset, len } => {
-            assert_eq!(start_offset, 0);
-            assert_eq!(len, 24);
-        }
-        other => panic!("unexpected block structure {other:?}"),
+fn narrow_overflow_and_transpose_rank_errors() -> Result<()> {
+    let layout = tensor::Layout::contiguous((2, 3));
+    assert!(layout.narrow(0, usize::MAX, 1).is_err());
+
+    let err = layout.transpose(0, 5).unwrap_err();
+    assert!(err.to_string().contains("rank") || err.to_string().contains("expected"));
+
+    let shape_err = tensor::Error::ShapeMismatch {
+        buffer_size: 4,
+        shape: tensor::Shape::from((2, 3)),
     };
-    let tensor = Tensor::arange(0u32, 26u32, &Cpu)?
-        .i(2..)?
-        .reshape((2, 3, 4))?;
-    match tensor.strided_blocks() {
-        tensor::StridedBlocks::SingleBlock { start_offset, len } => {
-            assert_eq!(start_offset, 2);
-            assert_eq!(len, 24);
-        }
-        other => panic!("unexpected block structure {other:?}"),
-    };
-    let tensor = Tensor::arange(0u32, 24u32, &Cpu)?.reshape((2, 3, 4))?;
-    let tensor = tensor.i(1)?;
-    match tensor.strided_blocks() {
-        tensor::StridedBlocks::SingleBlock { start_offset, len } => {
-            assert_eq!(start_offset, 12);
-            assert_eq!(len, 12);
-        }
-        other => panic!("unexpected block structure {other:?}"),
-    };
-    let tensor = Tensor::arange(0u32, 24u32, &Cpu)?.reshape((2, 3, 4))?;
-    let tensor = tensor.i((.., 1))?.contiguous()?;
-    match tensor.strided_blocks() {
-        tensor::StridedBlocks::SingleBlock { start_offset, len } => {
-            assert_eq!(start_offset, 0);
-            assert_eq!(len, 8);
-            assert_eq!(tensor.to_vec2::<u32>()?, &[[4, 5, 6, 7], [16, 17, 18, 19]]);
-        }
-        other => panic!("unexpected block structure {other:?}"),
-    };
-    let tensor = Tensor::arange(0u32, 24u32, &Cpu)?.reshape((2, 3, 4))?;
-    let tensor = tensor.i((.., 1))?;
-    match tensor.strided_blocks() {
-        tensor::StridedBlocks::UniformBlocks {
-            start_offset,
-            block_len,
-            count,
-            src_stride,
-        } => {
-            assert_eq!(start_offset, 4);
-            assert_eq!(block_len, 4);
-            assert_eq!(count, 2);
-            assert_eq!(src_stride, 12);
-        }
-        other => panic!("unexpected block structure {other:?}"),
-    };
-    let tensor = Tensor::arange(0u32, 24u32, &Cpu)?.reshape((2, 3, 4))?;
-    match tensor.t()?.strided_blocks() {
-        tensor::StridedBlocks::MultipleBlocks {
-            block_start_index,
-            block_len,
-        } => {
-            assert_eq!(block_len, 1);
-            assert_eq!(
-                block_start_index.collect::<Vec<_>>(),
-                &[
-                    0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 12, 16, 20, 13, 17, 21, 14, 18, 22, 15,
-                    19, 23
-                ]
-            )
-        }
-        other => panic!("unexpected block structure {other:?}"),
-    };
-    let tensor = Tensor::arange(0u32, 24u32, &Cpu)?.reshape((2, 3, 4))?;
-    match tensor.transpose(0, 1)?.strided_blocks() {
-        tensor::StridedBlocks::MultipleBlocks {
-            block_start_index,
-            block_len,
-        } => {
-            assert_eq!(block_len, 4);
-            assert_eq!(
-                block_start_index.collect::<Vec<_>>(),
-                &[0, 12, 4, 16, 8, 20]
-            )
-        }
-        other => panic!("unexpected block structure {other:?}"),
-    };
+    assert!(shape_err.to_string().contains("incompatible"));
     Ok(())
 }

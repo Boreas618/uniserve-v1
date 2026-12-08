@@ -1,30 +1,20 @@
+//! Safe host 2D convolution kernels.
+
 use std::borrow::Cow;
 
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use crate::conv::ParamsConv2D;
+use crate::cpu_backend::kernels::{Im2Col, MatMul, copy_strided_src_};
+use crate::cpu_backend::utils::{Map1, Map2};
+use crate::layout::dims4;
+use crate::{Layout, Result, WithDType};
 
-use crate::{
-    Layout, Result, WithDType,
-    conv::ParamsConv2D,
-    cpu_backend::kernels::{Im2Col, MatMul, copy_strided_src_},
-    cpu_backend::utils::{Map1, Map2},
-    shape::dims4,
-};
-
-pub(super) struct Conv2D<'a>(pub(super) &'a crate::conv::ParamsConv2D);
+pub(super) struct Conv2D<'a>(pub(super) &'a ParamsConv2D);
 
 impl Map2 for Conv2D<'_> {
     const OP: &'static str = "conv2d";
-    fn f<T: WithDType + num_traits::Num + Copy + 'static>(
-        &self,
-        inp: &[T],
-        inp_l: &Layout,
-        k: &[T],
-        k_l: &Layout,
-    ) -> Result<Vec<T>> {
+    fn f<T: WithDType>(&self, inp: &[T], inp_l: &Layout, k: &[T], k_l: &Layout) -> Result<Vec<T>> {
         let p = self.0;
 
-        // Specialization: pick the best algorithm based on parameters.
-        // 1x1 convolutions with stride=1, padding=0, dilation=1
         if p.k_h == 1 && p.k_w == 1 && p.stride == 1 && p.padding == 0 && p.dilation == 1 {
             return conv2d_1x1(p, inp, inp_l, k, k_l);
         } else if p.k_h == 1 && p.k_w == 1 {
@@ -35,9 +25,9 @@ impl Map2 for Conv2D<'_> {
     }
 }
 
-/// Fast kernel for 1x1 convolutions with stride=1, padding=0, dilation=1
-/// These are just matrix multiplications: [c_out, c_in] @ [c_in, b*h*w] -> [c_out, b*h*w].
-fn conv2d_1x1<T: WithDType + num_traits::Num + Copy + 'static>(
+/// Fast kernel for 1x1 convolutions with stride=1, padding=0, dilation=1:
+/// `[c_out, c_in] @ [c_in, h * w] -> [c_out, h * w]` per batch item.
+fn conv2d_1x1<T: WithDType>(
     p: &ParamsConv2D,
     inp: &[T],
     inp_l: &Layout,
@@ -54,27 +44,30 @@ fn conv2d_1x1<T: WithDType + num_traits::Num + Copy + 'static>(
     let (out_h, out_w) = (p.out_h(), p.out_w());
 
     let spatial_size = out_h * out_w;
-    let dst = vec![T::zero(); p.b_size * p.c_out * spatial_size];
+    let out_batch_elems = p.c_out * spatial_size;
+    let mut dst = vec![T::zero(); p.b_size * out_batch_elems];
     let k_reshaped: Cow<[T]> = if k_s0 == p.c_in && k_s1 == 1 {
-        // Already contiguous, use slice directly
         Cow::Borrowed(&k[..p.c_out * p.c_in])
     } else {
-        // Reshape kernel to [c_out, c_in]
         let mut k_reshaped = Vec::with_capacity(p.c_out * p.c_in);
-        (0..p.c_out).for_each(|c_out_idx| {
-            (0..p.c_in).for_each(|c_in_idx| {
-                let k_idx = c_out_idx * k_s0 + c_in_idx * k_s1;
-                k_reshaped.push(k[k_idx]);
-            });
-        });
+        for c_out_idx in 0..p.c_out {
+            for c_in_idx in 0..p.c_in {
+                k_reshaped.push(k[c_out_idx * k_s0 + c_in_idx * k_s1]);
+            }
+        }
         Cow::Owned(k_reshaped)
     };
     let k_layout = Layout::contiguous((p.c_out, p.c_in));
+    let inp_layout = Layout::contiguous((p.c_in, spatial_size));
+    let matmul = MatMul((1, p.c_out, spatial_size, p.c_in));
 
-    // Process each batch
-    (0..p.b_size).into_par_iter().try_for_each(|b_idx| {
-        // Reshape input to [c_in, h*w] for this batch
-        let mut inp_reshaped = Vec::with_capacity(p.c_in * spatial_size);
+    if out_batch_elems == 0 {
+        return Ok(dst);
+    }
+
+    let mut inp_reshaped = Vec::with_capacity(p.c_in * spatial_size);
+    for (b_idx, dst_batch) in dst.chunks_exact_mut(out_batch_elems).enumerate() {
+        inp_reshaped.clear();
         for c_in_idx in 0..p.c_in {
             for h_idx in 0..p.i_h {
                 for w_idx in 0..p.i_w {
@@ -84,33 +77,15 @@ fn conv2d_1x1<T: WithDType + num_traits::Num + Copy + 'static>(
                 }
             }
         }
-        let inp_layout = Layout::contiguous((p.c_in, spatial_size));
-
-        // Perform matmul: [c_out, c_in] @ [c_in, spatial_size] -> [c_out, spatial_size]
-        let matmul = MatMul((1, p.c_out, spatial_size, p.c_in));
         let result = matmul.f(&k_reshaped, &k_layout, &inp_reshaped, &inp_layout)?;
-
-        // Copy result to output
-        let out_offset = b_idx * p.c_out * spatial_size;
-        for (i, r) in result.iter().enumerate() {
-            // SAFETY: `dst` holds `b_size * c_out * spatial_size` elements and `result` `c_out *
-            // spatial_size`, so the write is in bounds; the task of batch item `b_idx` alone writes
-            // these elements.
-            unsafe {
-                let ptr = dst.as_ptr().add(out_offset + i) as *mut T;
-                *ptr = *r;
-            }
-        }
-        Ok::<(), crate::Error>(())
-    })?;
+        dst_batch.copy_from_slice(&result);
+    }
 
     Ok(dst)
 }
 
-/// General tiled convolution implementation using gemm.
-///
-/// Similar to full im2col, but instead of materializing the full matrix, we process input/output in tiles, in parallel.
-fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
+/// Tiled im2col + matmul 2D convolution using safe disjoint batch slices.
+fn conv2d_tiled<T: WithDType>(
     p: &ParamsConv2D,
     inp: &[T],
     inp_l: &Layout,
@@ -123,8 +98,12 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
     let (k_s0, k_s1, k_s2, k_s3) = dims4(k_l.stride())?;
     let (out_h, out_w) = (p.out_h(), p.out_w());
 
-    // Output shape: [b_size, c_out, out_h, out_w].
-    let dst = vec![T::zero(); p.b_size * p.c_out * out_h * out_w];
+    let total_out_pixels = out_h * out_w;
+    let out_batch_elems = p.c_out * total_out_pixels;
+    let mut dst = vec![T::zero(); p.b_size * out_batch_elems];
+    if out_batch_elems == 0 {
+        return Ok(dst);
+    }
 
     // Convert NCHW input to NHWC layout for tiled im2col.
     let cont_s0 = p.i_h * p.i_w * p.c_in;
@@ -137,16 +116,13 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
                 for c_idx in 0..p.c_in {
                     let src_idx = b_idx * inp_s0 + c_idx * inp_s1 + h_idx * inp_s2 + w_idx * inp_s3;
                     let dst_idx = b_idx * cont_s0 + h_idx * cont_s1 + w_idx * cont_s2 + c_idx;
-                    inp_cont[dst_idx] = inp[src_idx]
+                    inp_cont[dst_idx] = inp[src_idx];
                 }
             }
         }
     }
 
-    // shape of k: [c_out, c_in, k_h, k_w]
-    // strides of k: [k_s0, k_s1, k_s2, k_s3]
-    // For matmul, we need flattened k in shape [c_out, k_h * k_w * c_in]
-    // with stride [k_h * k_w * c_in, 1]
+    // Flatten kernel `[c_out, c_in, k_h, k_w]` into `[c_out, k_h * k_w * c_in]`.
     let k_size = p.c_in * p.k_h * p.k_w;
     let mut k_flat = Vec::with_capacity(p.c_out * k_size);
     for dst_c_idx in 0..p.c_out {
@@ -159,116 +135,73 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
             }
         }
     }
-    // k_layout: [c_out, k_size] with stride [k_size, 1]
     let k_layout = Layout::contiguous((p.c_out, k_size));
 
-    // TILE_SIZE is number of output pixels (out_h * out_w) per tile.
-    // Higher tile size can be faster due to better usage of gemm,
-    // but lower tile sizes enable bigger parallelism across tiles.
-    // This parameter is impactful and may be dynamic or even runtime tunable in the future.
     const TILE_SIZE: usize = 512;
+    let num_tiles = total_out_pixels.div_ceil(TILE_SIZE);
 
-    let total_out_pixels = out_h * out_w;
-
-    // Process batches and tiles in parallel using rayon.
-    (0..p.b_size).into_par_iter().try_for_each(|b_idx| {
+    for (b_idx, dst_batch) in dst.chunks_exact_mut(out_batch_elems).enumerate() {
         let inp_offset = b_idx * cont_s0;
-        let out_batch_offset = b_idx * (p.c_out * out_h * out_w);
 
-        let num_tiles = total_out_pixels.div_ceil(TILE_SIZE);
-        (0..num_tiles).into_par_iter().try_for_each(|tile_idx| {
-            // Determine actual tile size (may be smaller at the end) {
+        for tile_idx in 0..num_tiles {
             let tile_start = tile_idx * TILE_SIZE;
             let tile_end = (tile_start + TILE_SIZE).min(total_out_pixels);
             let tile_size = tile_end - tile_start;
 
-            // Precompute output coordinates.
-            // Used in both im2col extraction and writing output.
             let out_coords: Vec<_> = (tile_start..tile_end)
                 .map(|idx| (idx / out_w, idx % out_w))
                 .collect();
 
-            // Build im2col tile: [k_size, tile_size]
-            // This represents the input patches needed for this tile of outputs
             let mut col_tile = vec![T::zero(); k_size * tile_size];
-
-            for (tile_idx, (out_y, out_x)) in out_coords.iter().enumerate() {
-                // Extract the im2col patch for this output position
+            for (local_idx, &(out_y, out_x)) in out_coords.iter().enumerate() {
                 for c_in in 0..p.c_in {
                     let mut patch_offset = c_in;
                     for kh in 0..p.k_h {
                         let in_y =
                             (out_y * p.stride + kh * p.dilation) as isize - p.padding as isize;
                         if in_y < 0 || in_y >= p.i_h as isize {
-                            // Padding: already zero
                             patch_offset += p.c_in * p.k_w;
                             continue;
                         }
                         for kw in 0..p.k_w {
                             let in_x =
                                 (out_x * p.stride + kw * p.dilation) as isize - p.padding as isize;
-
                             if in_x >= 0 && in_x < p.i_w as isize {
-                                let in_y = in_y as usize;
-                                let in_x = in_x as usize;
-                                let inp_idx = inp_offset + in_y * cont_s1 + in_x * cont_s2 + c_in;
-                                let col_idx = patch_offset * tile_size + tile_idx;
-                                col_tile[col_idx] = inp_cont[inp_idx];
+                                let inp_idx = inp_offset
+                                    + (in_y as usize) * cont_s1
+                                    + (in_x as usize) * cont_s2
+                                    + c_in;
+                                col_tile[patch_offset * tile_size + local_idx] = inp_cont[inp_idx];
                             }
-                            // Move to next position (skip c_in channels)
                             patch_offset += p.c_in;
                         }
                     }
                 }
             }
 
-            // Now perform matmul: k_cache [c_out, k_size] @ col_tile [k_size, tile_size]
-            let matmul = MatMul((1, p.c_out, tile_size, k_size));
-
-            // Layouts for matmul
-            // k_flat layout: [c_out, k_size] with stride [k_size, 1]
-            // col_tile layout: [k_size, tile_size] with stride [tile_size, 1]
             let col_layout = Layout::contiguous((k_size, tile_size));
+            let result = MatMul((1, p.c_out, tile_size, k_size)).f(
+                &k_flat,
+                &k_layout,
+                &col_tile,
+                &col_layout,
+            )?;
 
-            // Perform matmul
-            let result = matmul.f(&k_flat, &k_layout, &col_tile, &col_layout)?;
-
-            // Copy results to output: result is [c_out, tile_size]
-            for (tile_idx, (out_y, out_x)) in out_coords.iter().enumerate() {
-                let dst_base = out_batch_offset + out_y * out_w + out_x;
-
+            for (local_idx, &(out_y, out_x)) in out_coords.iter().enumerate() {
+                let dst_base = out_y * out_w + out_x;
                 for c_out_idx in 0..p.c_out {
-                    let dst_idx = dst_base + c_out_idx * (out_h * out_w);
-                    let result_idx = c_out_idx * tile_size + tile_idx;
-                    // SAFETY: Each batch processes a distinct region of the output buffer.
-                    // Within each batch, tiles process non-overlapping output positions.
-                    // Therefore, no two threads will write to the same dst_idx.
-                    unsafe {
-                        let ptr = dst.as_ptr().add(dst_idx) as *mut T;
-                        *ptr = result[result_idx];
-                    }
+                    dst_batch[dst_base + c_out_idx * total_out_pixels] =
+                        result[c_out_idx * tile_size + local_idx];
                 }
             }
-            Ok::<(), crate::Error>(())
-        })
-    })?;
+        }
+    }
 
     Ok(dst)
 }
 
-#[allow(clippy::uninit_vec)]
-fn alloc_uninit_vec<T: WithDType + Copy + 'static>(size: usize) -> Vec<T> {
-    let mut v = Vec::with_capacity(size);
-    // SAFETY: the capacity is `size` elements of `T`, a plain numeric type for which any bits are a
-    // value; every caller writes each element before it reads one.
-    unsafe { v.set_len(size) };
-    v
-}
-
-/// Full im2col + gemm convolution implementation.
-///
-/// For large inputs im2col and copy_strided_src for output gets expensive.
-fn conv2d_im2col_gemm<T: WithDType + num_traits::Num + Copy + 'static>(
+/// Full im2col + matmul convolution implementation for 1x1 convolutions with non-unit stride/padding.
+fn conv2d_im2col_gemm<T: WithDType>(
     p: &ParamsConv2D,
     inp: &[T],
     inp_l: &Layout,
@@ -295,9 +228,7 @@ fn conv2d_im2col_gemm<T: WithDType + num_traits::Num + Copy + 'static>(
             .broadcast_as((b, k, n))?;
         MatMul((b, m, n, k)).f(&col, &col_l, kernel, &kernel_l)?
     } else {
-        // copy_strided_src_ materializes the kernel into kernel_c starting at index 0, so the
-        // matmul layout must use offset 0, not the original (strided) kernel's start offset.
-        let mut kernel_c = alloc_uninit_vec(kernel_l.shape().elem_count());
+        let mut kernel_c = vec![T::zero(); kernel_l.shape().elem_count()];
         copy_strided_src_(kernel, &mut kernel_c, 0, kernel_l);
         let kernel_l = Layout::contiguous_with_offset((1, n, k), 0)
             .transpose(1, 2)?
@@ -307,7 +238,7 @@ fn conv2d_im2col_gemm<T: WithDType + num_traits::Num + Copy + 'static>(
     let res_l = Layout::contiguous((b, h_out, w_out, p.c_out))
         .transpose(1, 2)?
         .transpose(1, 3)?;
-    let mut res_t = alloc_uninit_vec(res_l.shape().elem_count());
+    let mut res_t = vec![T::zero(); res_l.shape().elem_count()];
     copy_strided_src_(&res, &mut res_t, 0, &res_l);
     Ok(res_t)
 }

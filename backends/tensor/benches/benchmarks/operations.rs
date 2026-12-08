@@ -1,10 +1,7 @@
 //! The CPU backend's benchmarks as one table: each operation, for each element type and each
 //! shape or layout it is measured at.
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group};
-use half::{bf16, f16};
-use std::hint::black_box;
-use tensor::cpu::kernels::VecOps;
+use criterion::{Criterion, Throughput, criterion_group};
 use tensor::{DType, Device, Tensor};
 
 use super::{Case, Run, bytes_of, measure, uniform};
@@ -46,9 +43,6 @@ const CAUSAL_SHAPE: (usize, usize, usize, usize) = (1, 4, 512, 512);
 /// The narrowed innermost axis of `where_cond`: `[batch, seq, padded]` narrowed to `inner`.
 const NARROW_SHAPE: (usize, usize, usize) = (256, 512, 8);
 const NARROW_INNER: usize = 3;
-
-/// The lengths of the vector dot products.
-const DOT_LENGTHS: [usize; 4] = [64, 128, 256, 512];
 
 /// `0, 1, ..` as `dtype` in `shape`.
 fn arange(count: usize, shape: &[usize], dtype: DType, device: &Device) -> Tensor {
@@ -98,15 +92,6 @@ fn floating_cases(dtype: DType, device: &Device, cases: &mut Vec<Case>) {
         name("broadcast_scalar_add"),
         vec![ones(&[1, 256, 64]), ones(&[1])],
         broadcast_add,
-    ));
-
-    cases.push(Case::tensors(
-        name("conv_transpose2d"),
-        vec![
-            arange(10000, &[1, 4, 50, 50], dtype, device),
-            arange(100, &[4, 1, 5, 5], dtype, device),
-        ],
-        |t| t[0].conv_transpose2d(&t[1], 1, 0, 1, 2).unwrap(),
     ));
 
     // Along the last axis of a contiguous tensor, and of its transpose.
@@ -271,7 +256,7 @@ fn cases(device: &Device) -> Vec<Case> {
     let (batch, seq, head) = KV_SHAPE;
     let kv = Tensor::zeros(KV_SHAPE, DType::F32, device).unwrap();
     cases.push(Case::tensors("contiguous", vec![kv.clone()], |t| {
-        t[0].force_contiguous().unwrap()
+        t[0].copy().unwrap()
     }));
     let padded = Tensor::zeros((batch, seq + KV_PAD, head), DType::F32, device).unwrap();
     cases.push(Case::tensors(
@@ -318,39 +303,7 @@ fn cases(device: &Device) -> Vec<Case> {
     cases
 }
 
-/// The dot product kernel of `T` over vectors of `k` elements, counted in elements.
-fn vec_dot<T: VecOps + From<u8>>(c: &mut Criterion, dtype: DType, k: usize) {
-    let a: Vec<T> = (0..k).map(|i| T::from((i % 7) as u8)).collect();
-    let b: Vec<T> = (0..k).map(|i| T::from((i % 5) as u8)).collect();
-
-    let mut group = c.benchmark_group(format!("cpu_vec_dot_{}_k{k}", dtype.as_str()));
-    group.throughput(Throughput::Elements(k as u64));
-    group.bench_function("iter", |bench| {
-        bench.iter_batched(
-            T::zero,
-            // SAFETY: `a` and `b` hold `k` elements each, and `out` is one element.
-            |mut out| unsafe {
-                T::vec_dot(
-                    black_box(a.as_ptr()),
-                    black_box(b.as_ptr()),
-                    &mut out,
-                    black_box(k),
-                );
-                out
-            },
-            BatchSize::SmallInput,
-        )
-    });
-    group.finish();
-}
-
 fn criterion_benchmark(c: &mut Criterion) {
-    for k in DOT_LENGTHS {
-        vec_dot::<f32>(c, DType::F32, k);
-        vec_dot::<f16>(c, DType::F16, k);
-        vec_dot::<bf16>(c, DType::BF16, k);
-    }
-
     let device = Device::Cpu;
     for case in cases(&device) {
         measure(c, &device, case);
