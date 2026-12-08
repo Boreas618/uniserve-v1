@@ -4504,4 +4504,415 @@ mod drain_tests {
             "Import must copy only the dirty tail after unioning precopy holder and in-place Take"
         );
     }
+
+    /// Regression for cross-layout post-switch `prefix_seed` self-eviction (`#1015`/`#1016`):
+    /// while a dual-arena immutable partner (`kv_ro`) maps zero bytes or carries outstanding
+    /// `Message::Growing` post-switch growth with `free_pool == 0`, neither proactive
+    /// `refill_immutable` nor reactive `relieve_immutable_publish` (triggered via `Upcall`) may
+    /// evict seeded appended KV blocks or overwritten recurrent snapshots from `Serving`. Once
+    /// `Message::Growing(ro, None)` clears growth with `bytes(ro) > 0`, steady-state LRU eviction
+    /// in `kv_ro` resumes normally.
+    #[test]
+    fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes() {
+        // Use slab-granularity (`2 MiB`) units/pages so the built-in `slab` allocator models
+        // real whole-slab room on `kv-rw` and `kv-ro`.
+        const SEG: u64 = 2 << 20;
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 3,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: SEG,
+                    part_bytes: SEG,
+                    reserved: 0,
+                    units: 32,
+                    limit: 8192,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: SEG,
+                    part_bytes: SEG,
+                    reserved: 0,
+                    units: 0,
+                    limit: 8192,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots 1".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots 1".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(SEG, 64)],
+                },
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [1; 32],
+                    encoding: [1; 32],
+                    context: Some(Context::Overwritten),
+                    pages: vec![(SEG, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 2,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0, 1], vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 32), (1, 0), (2, 4)],
+            segments: vec![
+                Segments::default(),
+                Segments::default(),
+                Segments::default(),
+            ],
+            limits: vec![8192, 8192, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.kv_cache = Some(proto::config::KvCacheConfig {
+            block_size: std::num::NonZeroU32::new(16),
+            host_tier: false,
+            ..proto::config::KvCacheConfig::default()
+        });
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::decode(16, true),
+            Shape::decode(16, false),
+        ]);
+        cap.cache_groups = vec![
+            (crate::batch::cache::ContextPolicy::append(), 16),
+            (crate::batch::cache::ContextPolicy::overwrite(), 16),
+        ];
+        cap.seeds = vec![Key([0x11; 32]), Key([0x22; 32])];
+
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            2,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let mut sched = Scheduler::new(
+            SchedulerConfig {
+                max_running_requests: 16,
+                ..Default::default()
+            },
+            GenerationLimits::default(),
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(RecordingExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("build dual-arena hybrid test scheduler");
+
+        // Seed 2 appended KV blocks (class 0) + 1 overwritten GDN snapshot (class 1) into
+        // `Serving`.
+        let kv0 = Key([0xa1; 32]);
+        let kv1 = Key([0xa2; 32]);
+        let gdn_snap = Key([0xb1; 32]);
+        finish_initial_listing(
+            &mut sched,
+            &mut pool,
+            vec![
+                (kv1, 0, 16, 0, 1, 0),
+                (kv0, 0, 16, 0, 1, 0),
+                (gdn_snap, 1, 16, 0, 1, 0),
+            ],
+        );
+        assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 3);
+
+        // (1) Before `Message::Growing` is even registered, `kv_ro` maps zero bytes (`ro == 0`):
+        //     admit a running request so `refill_group` has non-empty class demand and enters
+        //     `refill_immutable`. Neither proactive `refill_immutable` nor reactive `Upcall`
+        //     (`relieve_immutable_publish`) may evict the seeded blocks while `ro == 0`.
+        let req = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(1),
+            trace: 0,
+            prompt_token_ids: vec![7; 32],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 4,
+            priority: 0,
+            cache: proto::request::CachePolicy {
+                read: false,
+                write: false,
+                ..Default::default()
+            },
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.step();
+        assert_eq!(sched.allocator.bytes(1), 0);
+        let evicts_at_zero: Vec<_> = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+            .collect();
+        assert!(
+            evicts_at_zero.is_empty(),
+            "ro == 0 must never trigger self-eviction of seeded prefix cache: {evicts_at_zero:?}"
+        );
+        assert_eq!(
+            sched.serving.contexts().shared_blocks(0).len(),
+            3,
+            "all 3 seeded blocks (KV + GDN snapshot) must survive while ro == 0"
+        );
+
+        let ro_publish_demand = storage::runtime::Demand {
+            owner: OwnerId(1),
+            context: 0,
+            position: 0,
+            arena: 1,
+            bytes: SEG,
+            align: 64,
+            optional: false,
+            copy_of: None,
+        };
+
+        // Reactive `Upcall` with unplaced publish demand in `kv_ro == 0`: must not evict.
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: vec![ro_publish_demand],
+                held: Some(Vec::new()),
+            },
+        );
+        sched.step();
+        let evicts_upcall_zero: Vec<_> = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+            .collect();
+        assert!(
+            evicts_upcall_zero.is_empty(),
+            "Upcall publish miss while ro == 0 must not evict seeded blocks: {evicts_upcall_zero:?}"
+        );
+        assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 3);
+
+        // (2) Partial post-switch growth arrives (`kv_ro` grows to 1 full segment, still below
+        //     target with `Message::Growing(1, Some(16))` active): occupy that 1 segment and send
+        //     an unplaced `Upcall` (reproducing `retry_unpublished` on first segment grant) ->
+        //     neither `refill_immutable` nor `relieve_immutable_publish` may evict seeded blocks!
+        sched.apply(Message::Growing(1, Some(16)));
+        let (rx_tx, _rx_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(1, 1, rx_tx));
+        sched.step();
+        for (id, r) in drain_requests(&mut pool) {
+            if matches!(r, Request::Resize { arena: 1, .. }) {
+                push_completion(&mut pool, id, Completion::Resized { bytes: SEG });
+            }
+        }
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert_eq!(sched.allocator.bytes(1), SEG);
+
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: false,
+                arena: Some(1),
+                demands: vec![ro_publish_demand],
+                held: Some(vec![Page {
+                    arena: 1,
+                    offset: 0,
+                    bytes: SEG,
+                }]),
+            },
+        );
+        sched.step();
+        assert_eq!(sched.allocator.usage(1), (SEG, SEG));
+        let evicts_while_growing: Vec<_> = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+            .collect();
+        assert!(
+            evicts_while_growing.is_empty(),
+            "active Message::Growing on kv_ro must suppress self-eviction during retry_unpublished: {evicts_while_growing:?}"
+        );
+        assert_eq!(
+            sched.serving.contexts().shared_blocks(0).len(),
+            3,
+            "all 3 seeded blocks (KV + GDN snapshot) must survive partial post-switch kv_ro growth"
+        );
+
+        // (3) Post-switch growth completes (`Message::Growing(1, None)`): steady-state LRU
+        //     eviction in full `kv_ro` resumes normally on the next step.
+        sched.apply(Message::Growing(1, None));
+        sched.step();
+        let steady_evicts: Vec<_> = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+            .collect();
+        assert!(
+            !steady_evicts.is_empty(),
+            "once growth completes and kv_ro is full, steady-state LRU eviction must resume"
+        );
+        assert!(
+            sched.serving.contexts().shared_blocks(0).len() < 3,
+            "steady-state eviction must reclaim at least one seeded block once growth completes"
+        );
+    }
+
+    /// Regression for stale eviction retry cleanup (`#1015`/`#1016`): re-learning a previously
+    /// kept/set-aside key via `Message::Relist` (`catalogued`) or re-committing it via
+    /// `Completion::Committed` / `Completion::Duplicate` must clear it from `pending_evicts`,
+    /// `kept`, `aside`, and `asked_idle`, preventing subsequent `Completion::Freed` from spamming
+    /// `Request::Evict` for an actively cached block.
+    #[test]
+    fn relearning_or_committing_clears_stale_eviction_retries() {
+        let (mut sched, mut pool, _, _) = make_scheduler();
+        let key_relist = Key([0x51; 32]);
+        let key_commit = Key([0x52; 32]);
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        // Populate every eviction retry container with both keys, simulating keys previously
+        // reclaimed by `Serving` while `BufferPool` kept them due to live holders.
+        for key in [key_relist, key_commit] {
+            sched.pending_evicts.push(key);
+            sched.kept.push(key);
+            sched.aside.push(key);
+            sched.asked_idle.insert(key);
+        }
+
+        // (1) `Message::Relist` -> `catalogued()` learns `key_relist`: must purge `key_relist`
+        //     from all 4 eviction retry structures while leaving `key_commit` untouched.
+        sched.apply(Message::Relist);
+        sched.step();
+        let list_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, r)| matches!(r, Request::List).then_some(id))
+            .expect("Relist submits Request::List");
+        push_completion(
+            &mut pool,
+            list_id,
+            Completion::Listing {
+                keys: vec![(key_relist, 0, 16, 0, 1, 0)],
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert!(!sched.pending_evicts.contains(&key_relist));
+        assert!(!sched.kept.contains(&key_relist));
+        assert!(!sched.aside.contains(&key_relist));
+        assert!(!sched.asked_idle.contains(&key_relist));
+        assert!(sched.aside.contains(&key_commit));
+
+        // (2) `Completion::Duplicate` for `Request::Commit { key: key_commit }`: must purge
+        //     `key_commit` from all 4 eviction retry structures as well.
+        sched.pair.submit_unstamped_commit(Request::Commit {
+            owner: OwnerId(9),
+            class: 0,
+            at: 0,
+            key: key_commit,
+            tokens: 16,
+            after: Vec::new(),
+        });
+        sched.pair.flush(sched.executor.as_ref());
+        sched.pair.post().expect("post commit");
+        let commit_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, r)| matches!(r, Request::Commit { .. }).then_some(id))
+            .expect("submitted Request::Commit");
+        push_completion(&mut pool, commit_id, Completion::Duplicate);
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert!(!sched.pending_evicts.contains(&key_commit));
+        assert!(!sched.kept.contains(&key_commit));
+        assert!(!sched.aside.contains(&key_commit));
+        assert!(!sched.asked_idle.contains(&key_commit));
+
+        // (3) Subsequent `Completion::Freed` must submit ZERO `Request::Evict` for either key.
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Freed {
+                pages: vec![Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                }],
+            },
+        );
+        sched.step();
+        let evicts: Vec<_> = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+            .collect();
+        assert!(
+            evicts.is_empty(),
+            "freed places must not re-evict keys cleared by catalogued/committed: {evicts:?}"
+        );
+    }
 }

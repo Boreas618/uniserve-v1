@@ -205,6 +205,9 @@ impl Scheduler {
             return;
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
+        if published {
+            self.clear_evict_retry_key(key);
+        }
         let identity = published.then(|| self.blocks.identity(*key, *class));
         if let Some(block) = identity {
             if usize::from(*tokens) < self.block_size {
@@ -798,7 +801,7 @@ impl Scheduler {
     }
 
     /// The index of the first appended context, whose blocks' events the scheduler states.
-    pub(super) fn first_appended(&self) -> Option<usize> {
+    pub(in crate::scheduler) fn first_appended(&self) -> Option<usize> {
         self.contexts
             .iter()
             .position(|class| !self.overwritten.contains(class))
