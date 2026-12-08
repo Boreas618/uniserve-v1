@@ -107,7 +107,7 @@ fn scope(rank: u32) -> Vec<Scope> {
 
 // =============================================================================
 // 1. Generation convergence environment (`Convergence.tla` C2) driven by real `Updater`
-//    Mirrors `backends/engine/src/process/generation/mod.rs`, `executor/route.rs`,
+//    Mirrors `backends/engine/src/process/updates/mod.rs`, `executor/route.rs`,
 //    and `runner/graphs/update.rs`.
 // =============================================================================
 
@@ -1463,7 +1463,7 @@ fn check_epoch_and_replicas_scenarios() {
 
 // =============================================================================
 // 3. Revisions state directory (`Revisions.tla` C1), mirroring
-//    `backends/daemon/src/package/revision.rs` and `backends/daemon/src/node/serve.rs`.
+//    `backends/daemon/src/package/revision.rs` and `backends/daemon/src/supervision/service/mod.rs`.
 // =============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

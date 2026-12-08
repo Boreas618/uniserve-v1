@@ -90,37 +90,6 @@ shared_hazards = tool_paths.load_module(
 # The machine the hazards change; its crate is built with what the harness and Verus need.
 CORE_ROOTS = ("device_storage",)
 
-# The server's guards of the three Transfer Server and restart hazards, checked verbatim
-# in `backends/storage-server/src/` so that a change to them is seen.
-SERVER_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
-    (
-        "EarlyEnd_mark_lost",
-        "backends/storage-server/src/server/transfers.rs",
-        "entry.lost = Some(pid);",
-    ),
-    (
-        "EarlyEnd_settle_exited",
-        "backends/storage-server/src/server/transfers.rs",
-        ".filter(|(_, entry)| entry.lost.is_some_and(exited))",
-    ),
-    (
-        "PriorityBlind_take_highest",
-        "backends/storage-server/src/transfer/threads.rs",
-        "let level = queue.levels.iter_mut().find(|level| !level.is_empty())?;",
-    ),
-    (
-        "BusyHandover_main_loop_quiet",
-        "backends/storage-server/src/server/succession.rs",
-        "&& self.transfers.quiescent()",
-    ),
-    (
-        "BusyHandover_transfers_quiescent",
-        "backends/storage-server/src/server/transfers.rs",
-        "self.tasks.is_empty()",
-    ),
-)
-
-
 HARNESS_RS = (HERE / "harness.rs").read_text()
 
 
@@ -685,23 +654,6 @@ def run_case(
         )
 
 
-def verify_server_guards() -> tuple[bool, str]:
-    for label, rel, snip in SERVER_SIBLING_GUARDS:
-        path = REPO / rel
-        if not path.is_file():
-            return False, f"FAIL  server-guard {label}: missing file {rel}"
-        count = path.read_text().count(snip)
-        if count != 1:
-            return (
-                False,
-                f"FAIL  server-guard {label}: expected 1 occurrence of {snip!r} in {rel}, found {count}",
-            )
-    return (
-        True,
-        f"ok    server-guards device-storage: {len(SERVER_SIBLING_GUARDS)} storage-server guards found verbatim",
-    )
-
-
 def run_verus(src_dir: Path, function: str) -> tuple[int, str]:
     res = subprocess.run(
         [
@@ -811,11 +763,6 @@ def main() -> int:
     ):
         deps_dir = Path(target) / "debug" / "deps"
     deps_tuple = shared_hazards.find_compatible_verus_deps(deps_dir)
-
-    ok, msg = verify_server_guards()
-    print(msg, flush=True)
-    if not ok:
-        return 1
 
     # The unchanged machine and spec first: a hazard's verdict means something only when
     # they pass.

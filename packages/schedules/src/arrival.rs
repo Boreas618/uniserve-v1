@@ -40,6 +40,8 @@ use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use serde::{Deserialize, Serialize};
 
+use crate::class::DECODE_INTERLEAVE_PREFILL_TOKENS;
+
 /// First come first served.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Arrival {
@@ -93,23 +95,32 @@ impl Schedule for Arrival {
             .collect();
         let decodes_waiting = running.iter().any(|running| running.decodes);
         let prompts_waiting = running.iter().any(|running| !running.decodes);
-        // A step that has both computes one of them, the two in turn.
-        let (decodes, most) = match (decodes_waiting, prompts_waiting) {
+        // A step that has both computes one of them, the two in turn. When active decodes are
+        // waiting, cap the prompt turn's total prefill tokens so multi-thousand-token suffixes
+        // interleave cleanly with decode steps without freezing decode ITL; pure-prefill steps
+        // (no active decodes) keep the full `chunked_prefill_size`.
+        let (decodes, most, mut step_cap) = match (decodes_waiting, prompts_waiting) {
             (true, true) => {
                 self.prompts_first = !self.prompts_first;
-                let most = if self.prompts_first {
-                    chunk.get()
+                if self.prompts_first {
+                    let cap = chunk.get().min(DECODE_INTERLEAVE_PREFILL_TOKENS);
+                    (false, cap, cap)
                 } else {
-                    u32::MAX
-                };
-                (!self.prompts_first, most)
+                    (true, u32::MAX, u32::MAX)
+                }
             }
-            (false, _) => (false, chunk.get()),
-            (true, false) => (true, u32::MAX),
+            (false, _) => (false, chunk.get(), u32::MAX),
+            (true, false) => (true, u32::MAX, u32::MAX),
         };
         running.retain(|running| running.decodes == decodes);
         for running in running {
-            step.place(running.index, running.pick, running.pending.min(most));
+            if step_cap == 0 {
+                break;
+            }
+            let wanted = running.pending.min(most).min(step_cap);
+            if let Some(placed) = step.place(running.index, running.pick, wanted) {
+                step_cap = step_cap.saturating_sub(placed.get());
+            }
         }
 
         // Then the admissions, each with its first chunk and out of the step's budget: an
@@ -226,6 +237,31 @@ mod tests {
 
         assert_eq!(first, [(0, 1, 256), (0, 3, 100)]);
         assert_eq!(second, [(0, 2, 1), (0, 3, 100)]);
+    }
+
+    #[test]
+    fn long_prompts_interleave_in_small_chunks_beside_decodes_and_run_full_chunk_alone() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 8192;
+        base.record(1, running(1, 4096, 0));
+        base.record(2, running(2, 4096, 0));
+        base.record(3, running(3, 1, 5));
+        let mut schedule = Arrival::default();
+
+        // Active decode present: prompt turn caps total prefill tokens to 256 across all
+        // running prefills, then yields to decode on the next step.
+        let first = base.pick(&mut schedule, &[16384], budget(8192, 16));
+        let second = base.pick(&mut schedule, &[16384], budget(8192, 16));
+        assert_eq!(first, [(0, 1, 256)]);
+        assert_eq!(second, [(0, 3, 1)]);
+
+        // Without active decodes, pure prefill uses the full configured `chunked_prefill_size`.
+        let mut pure_prefill = Base::default();
+        pure_prefill.options_mut().chunked_prefill_size = 8192;
+        pure_prefill.record(1, running(1, 4096, 0));
+        pure_prefill.record(2, running(2, 4096, 0));
+        let work = pure_prefill.pick(&mut Arrival::default(), &[16384], budget(8192, 16));
+        assert_eq!(work, [(0, 1, 4096), (0, 2, 4096)]);
     }
 
     #[test]

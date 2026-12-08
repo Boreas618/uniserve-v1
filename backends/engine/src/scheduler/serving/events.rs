@@ -312,6 +312,7 @@ impl Scheduler {
             }),
             // A drain evicted the request: it may continue elsewhere from the tokens it was sent.
             (None, End::Evicted) => {
+                self.stats_dirty = true;
                 let cause = self
                     .draining
                     .as_ref()
@@ -330,6 +331,7 @@ impl Scheduler {
             // The request's positions were lent to the replica that continues it, which the
             // migratable event names, for the cause the lend stated (a P/D handoff, or a drain).
             (None, End::Handed) => {
+                self.stats_dirty = true;
                 let (lend, cause) = match &entry.lent {
                     Some((lend, cause)) => (Some(lend.clone()), *cause),
                     None => (None, proto::request::MigrationCause::Handoff),

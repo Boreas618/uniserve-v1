@@ -2,19 +2,8 @@
 # Verifies the shipped `Contexts` state machine in place (`core/src/contexts/`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
-
 source "$(dirname "$0")/../../scripts/env.sh"
-VERUS=$(resolve_verus)
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/context-layer}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-contexts.log"
-
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
+verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/context-layer}/verus-contexts.log" \
     --verify-module contexts::types \
     --verify-module contexts::keys \
     --verify-module contexts::spec \
@@ -30,7 +19,4 @@ LOG="$LOGS/verus-contexts.log"
     --verify-module contexts::ops_fault \
     --verify-module contexts::ops_move \
     --verify-module contexts::ops_tier \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+    "$@"

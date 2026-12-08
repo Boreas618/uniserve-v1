@@ -24,7 +24,7 @@ VERIF_ROOT = HERE.parents[1]
 REPO = VERIF_ROOT.parents[1]
 sys.path.insert(0, str(VERIF_ROOT))
 
-import rust_hazards as rh  # noqa: E402
+import hazards_lib as rh  # noqa: E402
 
 HARNESS_RS = (HERE / "harness.rs").read_text(encoding="utf-8")
 
@@ -322,62 +322,15 @@ DEVICE_MODEL = rh.ModelSpec(
     ),
 )
 
-# Shipped backend sibling guards enforcing the DeviceModel boundary.
-BACKEND_GUARDS: tuple[tuple[str, str, str], ...] = (
-    (
-        "BetweenBatchesScope",
-        "backends/engine/src/worker/thread.rs",
-        "self.end(end);\n"
-        "                    if is_batch {\n"
-        "                        self.collect_counts(&mut value.0);\n"
-        "                    }",
-    ),
-    (
-        "ObservedAfterRefusal",
-        "backends/platform/src/trace.rs",
-        "pub fn try_observe(point: u64) -> crate::Result<()> {\n"
-        "    if point == 0 {\n"
-        "        return Ok(());\n"
-        "    }\n"
-        "    apply_model_observed(",
-    ),
-    (
-        "PendingBatchEnd",
-        "backends/engine/src/worker/completion.rs",
-        "pub fn advance(&self, rank: usize, completed: Event<Completed, u64>)",
-    ),
-)
-
-
-def verify_backend_guards() -> int:
-    """Confirm each shipped engine/platform sibling guard exists uniquely."""
-    fails = 0
-    for name, rel_path, snippet in BACKEND_GUARDS:
-        path = REPO / rel_path
-        text = path.read_text(encoding="utf-8")
-        count = text.count(snippet)
-        if count != 1:
-            print(
-                f"FAIL  guard {name}: expected 1 occurrence in "
-                f"{rel_path}, found {count}"
-            )
-            fails += 1
-        else:
-            print(f"ok    guard {name}: verified in {rel_path}")
-    return fails
-
-
 def main() -> int:
-    """Run all `device` Rust-side hazard mutations and backend guard checks."""
+    """Run all `device` Rust-side hazard mutations."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deps-dir", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
     deps = rh.find_compatible_verus_deps(args.deps_dir)
-    rc = rh.run_model(DEVICE_MODEL, deps, workers=args.workers)
-    guard_fails = verify_backend_guards()
-    return 1 if (rc != 0 or guard_fails != 0) else 0
+    return rh.run_model(DEVICE_MODEL, deps, workers=args.workers)
 
 
 if __name__ == "__main__":

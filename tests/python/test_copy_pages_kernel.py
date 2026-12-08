@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.kernels import i64
 
 torch = pytest.importorskip("torch")
 
@@ -71,11 +72,6 @@ def kernel(tmp_path_factory):
     function = _checked(driver.cuModuleGetFunction(module, b"copy_pages"))
     yield function
     _checked(driver.cuModuleUnload(module))
-
-
-def i64(values: list[int]) -> torch.Tensor:
-    """An I64 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int64).cuda()
 
 
 def reference(

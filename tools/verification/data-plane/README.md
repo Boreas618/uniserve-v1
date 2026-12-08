@@ -44,7 +44,7 @@ tools/verification/data-plane/scripts/trace.py --forge OUT HOST=VIEWS...   # a s
 
 ```bash
 tools/verification/data-plane/scripts/prove.sh                     # the TLAPS proof, every module
-tools/verification/data-plane/scripts/apalache.sh --init=IndInit --inv=Safety --length=0 --cinit=ConstInit
+tools/verification/scripts/apalache.sh tools/verification/data-plane --init=IndInit --inv=Safety --length=0 --cinit=ConstInit
 CINIT=ConstInitTwo tools/verification/data-plane/scripts/apalache_step.sh OUT
 ```
 

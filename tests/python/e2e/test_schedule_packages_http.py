@@ -76,6 +76,7 @@ from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import Deployments
 from hlse_testing.packages import merged
 from hlse_testing.servers import Server
+from hlse_testing.updates import Stream
 
 pytestmark = [
     pytest.mark.e2e,
@@ -150,68 +151,20 @@ def ask(
     )
 
 
-class Stream:
-    """A streamed greedy response read on a thread: the monotonic time each
-    of its tokens arrived.
-    """  # noqa: D205
-
-    def __init__(self, base_url: str, prompt: str, max_tokens: int) -> None:
-        self.arrivals: list[float] = []
-        self.usage: dict[str, Any] | None = None
-        self.failure: str | None = None
-        self.sent = time.monotonic()
-        self._first = threading.Event()
-        request = chat.stream_options(
-            chat.body(
-                NAME,
-                prompt,
-                max_tokens,
-                **chat.GREEDY,
-                **chat.NO_THINKING,
-                ignore_eos=True,
-                logprobs=True,
-            )
+def _stream(base_url: str, prompt: str, max_tokens: int) -> Stream:
+    """Start a streamed greedy request using the shared ``Stream`` client."""
+    request = chat.stream_options(
+        chat.body(
+            NAME,
+            prompt,
+            max_tokens,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            ignore_eos=True,
+            logprobs=True,
         )
-        self._thread = threading.Thread(
-            target=self._read, args=(base_url, request), daemon=True
-        )
-        self._thread.start()
-
-    def _read(self, base_url: str, request: dict[str, Any]) -> None:
-        try:
-            with httpx.stream(
-                "POST",
-                f"{base_url}/v1/chat/completions",
-                json=request,
-                timeout=chat.COMPLETION_S,
-            ) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    tokens, usage, done = chat.stream_tokens(line)
-                    now = time.monotonic()
-                    self.arrivals.extend(now for _ in tokens)
-                    if tokens:
-                        self._first.set()
-                    if usage is not None:
-                        self.usage = usage
-                    if done:
-                        break
-        except httpx.HTTPError as error:
-            self.failure = repr(error)
-        finally:
-            self._first.set()
-
-    def first_token(self) -> float:
-        """When the first token arrived, once it did."""
-        self._first.wait(chat.COMPLETION_S)
-        assert self.failure is None, self.failure
-        assert self.arrivals, "the stream ended with no token"
-        return self.arrivals[0]
-
-    def join(self) -> None:
-        """Wait for the response's end."""
-        self._thread.join(chat.COMPLETION_S)
-        assert self.failure is None, self.failure
+    )
+    return Stream(base_url, request)
 
 
 def responded_in_order(
@@ -255,7 +208,7 @@ def holding(base_url: str) -> Stream:
     """A request that generates for several seconds, once it generates: the
     request that runs while others arrive and wait.
     """  # noqa: D205
-    stream = Stream(
+    stream = _stream(
         base_url, "Count from one upwards, one number per line.", 256
     )
     stream.first_token()
@@ -340,7 +293,7 @@ def test_deadline_rejects_a_waiting_request_past_its_deadline(
         config, name="deadline", **crate(repository, "deadline")
     ) as server:
         # Several seconds of decoding, which the others wait behind.
-        holder = Stream(
+        holder = _stream(
             server.base_url,
             "Count from one upwards, one number per line.",
             1024,
@@ -404,7 +357,7 @@ def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
     `records` records (:func:`hlse_testing.chat.long_prompt`) waited for
     its first token, and the prompt's length in tokens.
     """  # noqa: D205
-    decoding = Stream(
+    decoding = _stream(
         server.base_url, "Count from one upwards, one number per line.", 2048
     )
     decoding.first_token()
@@ -412,7 +365,7 @@ def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
     while len(decoding.arrivals) < 8:
         time.sleep(0.05)
 
-    prompt = Stream(server.base_url, chat.long_prompt(records), 4)
+    prompt = _stream(server.base_url, chat.long_prompt(records), 4)
     sent = prompt.sent
     first = prompt.first_token()
     prompt.join()

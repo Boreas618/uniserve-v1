@@ -1,9 +1,9 @@
-//! Standalone Rust safety harness for `hlse_core::serving::Serving` rolling-wave
-//! lending drain (`DrainWave.tla`).
+//! Standalone Rust safety harness for `hlse_core::serving::Serving` single-wave
+//! full-concurrency lending drain (`DrainWave.tla`).
 //!
 //! Driven by `tools/verification/scheduler/scripts/rust_hazards.py` against both
 //! the unmutated shipped `core/src/serving/` (exiting 0) and single-guard mutations
-//! (`DoubleLend`, `WaveExceedsBound`, `ExpandDuringDrain`, `NoDeadlineFallback`),
+//! (`DoubleLend`, `SingleWaveCapped`, `ExpandDuringDrain`, `NoDeadlineFallback`),
 //! each printing `VIOLATED:<PropertyName>` and exiting non-zero.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,9 +133,9 @@ fn setup_four_idle() -> Serving {
     s
 }
 
-/// Checks `NoExpandDuringDrain`, `WaveWidthBound`, `LendAtMostOnce`, and peer decoding
-/// across Waves 1 -> 2 -> 3.
-fn check_rolling_waves() {
+/// Checks `NoExpandDuringDrain`, single-wave full concurrency (`wave_limit: Some(usize::MAX)`),
+/// `LendAtMostOnce`, and `LendReturned` accounting.
+fn check_single_wave_drain() {
     let mut s = setup_four_idle();
     if !s.allows_arena_expansion() {
         violate("UncordonRestores", "uncordoned serving forbade expansion");
@@ -145,7 +145,7 @@ fn check_rolling_waves() {
         deadline: Some(0),
         lend: true,
         fallback: Some(100),
-        wave_limit: None,
+        wave_limit: Some(usize::MAX),
     });
     if s.allows_arena_expansion() {
         violate(
@@ -166,82 +166,78 @@ fn check_rolling_waves() {
             wave1.push(l);
         }
     }
-    if s.wave_active().len() > 1 || wave1.len() != 1 {
+    if wave1.len() != 4 || s.wave_active().len() != 4 || s.wave_limit() != usize::MAX {
         violate(
-            "WaveWidthBound",
+            "SingleWaveFull",
             &format!(
-                "Wave 1 exceeded seed width 1: wave_active={:?}, lends={}",
+                "single-wave full drain expected 4 lends and usize::MAX cap, got lends={} active={:?} limit={}",
+                wave1.len(),
                 s.wave_active(),
-                wave1.len()
+                s.wave_limit(),
             ),
         );
     }
-    let seed = wave1.pop().unwrap();
-    let seed_id = seed.request();
 
-    // Calling Tick while Wave 1 is still active must NEVER double-lend `seed_id`
-    // or widen Wave 1 beyond 1.
+    // Calling Tick while Wave 1 is still active must NEVER double-lend any request.
     s.take(Input::Tick { now: 10 });
     for o in drain(&mut s) {
         if let Output::Lend(l) = o {
             if !lent_once.insert(l.request()) {
-                violate("LendAtMostOnce", "Tick re-lent an already-lent Wave 1 request");
+                violate("LendAtMostOnce", "Tick re-lent an already-lent request");
             }
-            violate("WaveWidthBound", "Tick emitted extra lend while Wave 1 full");
-        }
-    }
-    if s.wave_active().len() > 1 {
-        violate("WaveWidthBound", "Wave 1 exceeded bound 1 after Tick");
-    }
-
-    // Complete Wave 1 lend and return it -> Wave 2 widens to at most 2.
-    s.take(seed.taken());
-    for o in drain(&mut s) {
-        if let Output::Lend(l) = o {
-            if !lent_once.insert(l.request()) {
-                violate("LendAtMostOnce", "request lent twice after taken()");
-            }
-            violate("WaveWidthBound", "Wave 2 started before LendReturned");
+            violate("LendAtMostOnce", "Tick emitted unexpected lend after full wave");
         }
     }
 
-    s.take(Input::LendReturned { request: seed_id });
-    let mut wave2 = Vec::new();
-    for o in drain(&mut s) {
-        if let Output::Lend(l) = o {
-            let r = l.request();
-            if !lent_once.insert(r) {
-                violate("LendAtMostOnce", "request lent twice in Wave 2");
-            }
-            wave2.push(l);
-        }
-    }
-    if s.wave_active().len() > 2 || wave2.len() != 2 {
-        violate(
-            "WaveWidthBound",
-            &format!(
-                "Wave 2 exceeded steady width 2: wave_active={:?}, lends={}",
-                s.wave_active(),
-                wave2.len()
-            ),
-        );
-    }
     // Check uniqueness in `wave_active` (DoubleLend guard).
     let unique_active: BTreeSet<u64> = s.wave_active().iter().copied().collect();
     if unique_active.len() != s.wave_active().len() {
         violate("LendAtMostOnce", "duplicate request id inside wave_active");
     }
+
+    // Acknowledge and return every single-wave lend -> wave_active empties and wave_done == 4.
+    let ids: Vec<u64> = wave1.iter().map(|l| l.request()).collect();
+    for l in wave1 {
+        s.take(l.taken());
+        for o in drain(&mut s) {
+            if let Output::Lend(dup) = o {
+                if !lent_once.insert(dup.request()) {
+                    violate("LendAtMostOnce", "request lent twice after taken()");
+                }
+            }
+        }
+    }
+    for id in ids {
+        s.take(Input::LendReturned { request: id });
+        for o in drain(&mut s) {
+            if let Output::Lend(dup) = o {
+                if !lent_once.insert(dup.request()) {
+                    violate("LendAtMostOnce", "request lent twice after LendReturned");
+                }
+            }
+        }
+    }
+    if !s.wave_active().is_empty() || s.wave_done() != 4 {
+        violate(
+            "SingleWaveFull",
+            &format!(
+                "expected empty wave_active and wave_done == 4, got active={:?} done={}",
+                s.wave_active(),
+                s.wave_done(),
+            ),
+        );
+    }
 }
 
 /// Checks `DeadlineFallbackSafe` / `DrainFinality`: once `now >= fallback`, every
-/// remaining running request is lent immediately even if Wave 1 never returns.
+/// remaining running request is lent immediately even when a bounded wave stalled.
 fn check_hard_fallback() {
     let mut s = setup_four_idle();
     s.take(Input::Drain {
         deadline: Some(0),
         lend: true,
         fallback: Some(50),
-        wave_limit: None,
+        wave_limit: Some(1),
     });
     let mut lent = BTreeSet::new();
     for o in drain(&mut s) {
@@ -256,7 +252,7 @@ fn check_hard_fallback() {
     }
     assert_eq!(lent.len(), 1);
 
-    // Advance clock to hard fallback without returning Wave 1.
+    // Advance clock to hard fallback without returning the stalled lend.
     s.take(Input::Tick { now: 50 });
     for o in drain(&mut s) {
         if let Output::Lend(l) = o {
@@ -288,11 +284,11 @@ fn check_uncordon_restores() {
         deadline: Some(0),
         lend: true,
         fallback: Some(100),
-        wave_limit: None,
+        wave_limit: Some(usize::MAX),
     });
     let _ = drain(&mut s);
-    if s.wave_active() != [4] {
-        violate("WaveWidthBound", "expected request 4 held in Wave 1");
+    if !s.wave_active().contains(&4) {
+        violate("SingleWaveFull", "expected request 4 held in single wave");
     }
 
     s.take(Input::Uncordon);
@@ -308,7 +304,7 @@ fn check_uncordon_restores() {
 }
 
 fn main() {
-    check_rolling_waves();
+    check_single_wave_drain();
     check_hard_fallback();
     check_uncordon_restores();
 }

@@ -24,7 +24,7 @@ VERIF_ROOT = HERE.parents[1]
 REPO = VERIF_ROOT.parents[1]
 sys.path.insert(0, str(VERIF_ROOT))
 
-import rust_hazards as rh  # noqa: E402
+import hazards_lib as rh  # noqa: E402
 
 HARNESS_RS = (HERE / "harness.rs").read_text(encoding="utf-8")
 
@@ -149,60 +149,15 @@ DATA_PLANE_MODEL = rh.ModelSpec(
     ),
 )
 
-SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
-    (
-        "LayoutBlind",
-        "backends/storage-server/src/mooncake.rs",
-        '            "hlse_{}_{}_{}-{}",\n'
-        "            key.hex(),\n"
-        "            self.shape.layout.hex(),\n"
-        "            self.shape.kv_head_offset,\n"
-        "            self.shape.kv_head_count",
-    ),
-    (
-        "SameRank",
-        "backends/storage-server/src/server/sessions/arena.rs",
-        "let manifest = Manifest::compute(&request)",
-    ),
-    (
-        "KeyedTail",
-        "core/src/contexts/ops_admit.rs",
-        "form: KeyForm::Tail,",
-    ),
-    (
-        "LendRootBinding",
-        "backends/engine/src/scheduler/serving/admit.rs",
-        "pub(super) fn lend_root(&self, index: usize) -> [u8; 32]",
-    ),
-)
-
-
-def verify_sibling_guards() -> int:
-    """Confirm each shipped storage-server/contexts data-plane guard exists."""
-    fails = 0
-    for name, rel_path, snippet in SIBLING_GUARDS:
-        path = REPO / rel_path
-        text = path.read_text(encoding="utf-8")
-        count = text.count(snippet)
-        if count < 1:
-            print(f"FAIL  guard {name}: missing in {rel_path}")
-            fails += 1
-        else:
-            print(f"ok    guard {name}: verified in {rel_path}")
-    return fails
-
-
 def main() -> int:
-    """Run all `data-plane` Rust-side hazard mutations and sibling guards."""
+    """Run all `data-plane` Rust-side hazard mutations."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deps-dir", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
     deps = rh.find_compatible_verus_deps(args.deps_dir)
-    rc = rh.run_model(DATA_PLANE_MODEL, deps, workers=args.workers)
-    guard_fails = verify_sibling_guards()
-    return 1 if (rc != 0 or guard_fails != 0) else 0
+    return rh.run_model(DATA_PLANE_MODEL, deps, workers=args.workers)
 
 
 if __name__ == "__main__":

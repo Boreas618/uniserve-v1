@@ -44,7 +44,8 @@
 /// assert!(running.into_iter().map(ended).next().is_none());
 /// ```
 ///
-/// The serving path does not run this machine yet: the engine launches its own batches.
+/// The serving path (`backends/engine/src/scheduler/serving/`) runs [`Serving`] and launches
+/// batches only from the [`Launch`] permits it emits.
 ///
 /// [`Serving`]: hlse_core::serving::Serving
 /// [`Launch`]: hlse_core::serving::Launch
@@ -159,8 +160,8 @@ pub mod u12 {}
 /// }
 /// ```
 ///
-/// The serving path does not run this machine yet: the engine's own tables publish what the
-/// engine states.
+/// The serving path (`backends/engine/src/scheduler/serving/blocks.rs`) runs [`Serving`] and
+/// commits prefix blocks only from the [`Publish`] permits it emits.
 ///
 /// [`Publish`]: hlse_core::serving::Publish
 pub mod u07 {}

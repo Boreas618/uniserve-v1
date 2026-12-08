@@ -464,15 +464,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deployment-qwen36-mock"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "mock",
- "qwen36",
-]
-
-[[package]]
 name = "deployment-qwen36-trap"
 version = "2.0.0"
 dependencies = [

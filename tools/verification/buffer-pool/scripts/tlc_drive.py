@@ -46,7 +46,7 @@ PROPERTIES_DIR = HERE.parent / "properties"
 PROOF_DIR = HERE.parent / "proof"
 
 sys.path.insert(0, str(VERIF_ROOT))
-import rust_hazards as shared_hazards  # noqa: E402
+import hazards_lib as shared_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ VERIF_DIR = HERE.parents[1]
 if str(VERIF_DIR) not in sys.path:
     sys.path.insert(0, str(VERIF_DIR))
 
-import rust_hazards  # noqa: E402
+import hazards_lib as rust_hazards  # noqa: E402
 import tlc_drive  # noqa: E402
 
 DRIVER_RS = (HERE / "driver.rs").read_text(encoding="utf-8")
