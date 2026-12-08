@@ -1,4 +1,4 @@
-"""Build module for native sm_100a CUDA causal_conv1d kernels."""
+"""Build module for native CUDA causal_conv1d kernels."""
 
 from hlse_compile import cuda
 
@@ -81,6 +81,9 @@ def compile(request):
             warps=warps,
             signature=signature,
             shared=0,
-            pdl=(kernel_name == "causal_conv1d_short"),
+            pdl=(
+                kernel_name == "causal_conv1d_short"
+                and request.target.dependent_launch
+            ),
         ),
     )

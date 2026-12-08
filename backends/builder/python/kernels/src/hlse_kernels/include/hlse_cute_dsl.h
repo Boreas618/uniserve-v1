@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// What every CuTe DSL module's C entries share: the exported module loaded once,
-// the refusal written into the call's error buffer, the C boundary that turns an
-// exception into a refusal, and the plan entry that loads the module before any
-// capture.
+// What every CuTe DSL module's C entries share: the exported module loaded once
+// and unloaded on `hlse_unload` / module teardown, the refusal written into the
+// call's error buffer, the C boundary that turns an exception into a refusal,
+// and the plan entry that loads the module before any capture.
 //
 // A CuTe DSL package's entry unit (`src/entry.cpp`) includes the header the
-// export generates (`<name>.h`, which declares the module handle, its loader and
-// the launcher), its operator's call structure and then this header, which the
-// compile environment's CuTe DSL driver puts on the include path from the
-// built-in kernel package's shared sources (`hlse_kernels`). Everything
-// here has internal linkage: each module is one translation unit and exports
-// only its C entries.
+// export generates (`<name>.h`, which declares the module handle, its loader,
+// its unloader and the launcher), its operator's call structure and then this
+// header, which the compile environment's CuTe DSL driver puts on the include
+// path from the built-in kernel package's shared sources (`hlse_kernels`).
+// Everything here has internal linkage: each module is one translation unit and
+// exports only its C entries.
 
 #pragma once
+
+#include <cuda_runtime.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -24,13 +26,53 @@ namespace {
 
 // The exported module, holding the kernel's cubin and its host launcher. The
 // module is loaded into this process's devices once, by the export's `Load`, on
-// the first plan or launch; captured graphs keep referencing it.
-template <typename Module, void (*Load)(Module*)>
+// the first plan or launch, and released by `Unload` (`cudaLibraryUnload`) on
+// `hlse_unload` or library teardown while the CUDA runtime is still alive.
+template <typename Module, void (*Load)(Module*), void (*Unload)(Module*)>
+struct CuteDslModuleState {
+  std::mutex mutex;
+  Module handle{};
+  bool loaded = false;
+
+  ~CuteDslModuleState() { unload(); }
+
+  Module& get() {
+    std::lock_guard<std::mutex> held(mutex);
+    if (!loaded) {
+      Load(&handle);
+      loaded = true;
+    }
+    return handle;
+  }
+
+  void unload() {
+    std::lock_guard<std::mutex> held(mutex);
+    if (!loaded) {
+      return;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      Unload(&handle);
+    }
+    handle = Module{};
+    loaded = false;
+  }
+};
+
+template <typename Module, void (*Load)(Module*), void (*Unload)(Module*)>
+CuteDslModuleState<Module, Load, Unload>& cute_dsl_state() {
+  static CuteDslModuleState<Module, Load, Unload> state;
+  return state;
+}
+
+template <typename Module, void (*Load)(Module*), void (*Unload)(Module*)>
 Module& cute_dsl_module() {
-  static Module handle{};
-  static std::once_flag loaded;
-  std::call_once(loaded, [] { Load(&handle); });
-  return handle;
+  return cute_dsl_state<Module, Load, Unload>().get();
+}
+
+template <typename Module, void (*Load)(Module*), void (*Unload)(Module*)>
+void cute_dsl_unload() {
+  cute_dsl_state<Module, Load, Unload>().unload();
 }
 
 // The message an entry writes before it returns a nonzero status: the call
@@ -72,9 +114,9 @@ int32_t cute_dsl_entry(const Call* call, void* stream) {
 // capture can deadlock against. The export's launcher then only packs its
 // arguments and calls `cudaLaunchKernelEx` on the kernel `Load` found, so a plan
 // enqueues nothing.
-template <typename Module, void (*Load)(Module*)>
+template <typename Module, void (*Load)(Module*), void (*Unload)(Module*)>
 int32_t cute_dsl_plan() {
-  cute_dsl_module<Module, Load>();
+  cute_dsl_module<Module, Load, Unload>();
   return 0;
 }
 

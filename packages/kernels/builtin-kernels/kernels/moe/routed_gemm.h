@@ -11,12 +11,13 @@
 // The routed products (the BF16 first product, `gate_up.cu`, and second, `down.cu`, and their
 // NVFP4 forms, `nvfp4_gate_up.cu` and `nvfp4_down.cu`) differ only in their runner, the element
 // type they write, the rows the runner sizes its tactics by, what the call's counts must satisfy
-// and the operands the runner takes. An entry unit includes its call structure's header, then
-// this one, states those differences as a `Product` (`using Runner`, `kOutput`, `runner()`,
+// An entry unit includes its call structure's header, then
+// this one, states those differences as a `Product` (`using Runner`, `kOutput`, `make_runner()`,
 // `rows(call)`, `counts(call)`, `out_bytes(rows)`, `run(...)`, and `out_scale_bytes(rows)` when
 // the call has an `out_scale`) and defines its C entries as
-// `hlse::trtllm::routed::entry<Product>(call, stream)` and
-// `hlse::trtllm::routed::plan_entry<Product>(call, plan, stream)`.
+// `hlse::trtllm::routed::entry<Product>(call, stream)`,
+// `hlse::trtllm::routed::plan_entry<Product>(call, plan, stream)` and
+// `hlse::trtllm::routed::unload<Product>()`.
 //
 // The plan entry (`hlse_plan`, `hlse_planning.h`) makes, before any capture, the host work of a
 // call's first launch: the runner's construction and its tactic choice, and the load of the chosen
@@ -25,7 +26,7 @@
 // tactic once per device, with the routing counts zeroed so every CTA exits before reading an
 // operand (`plan`).
 //
-// The build states the shape as definitions (`hlse_compile.trtllm.shape_definitions`).
+// The build states the shape as definitions (`routed_gemm_build.shape_definitions`).
 
 #pragma once
 
@@ -37,6 +38,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -139,11 +141,27 @@ int refuse_shape(Call* call) {
 
 // `TrtllmGenBatchedGemmRunner::run` reads and inserts into a module-global
 // `globalTrtllmGenBatchedGemmModuleCache` (`std::unordered_map`) without
-// internal locking. Serialize `Product::run` across ranks of the same process
-// so the plan entries and launches of concurrent device threads cannot corrupt the table.
+// internal locking. Serialize `Product::run` and runner lifetime across ranks
+// of the same process so concurrent device threads cannot corrupt the table.
 std::mutex& runner_mutex() {
   static std::mutex mutex;
   return mutex;
+}
+
+template <typename Product>
+std::unique_ptr<typename Product::Runner>& runner_slot() {
+  static std::unique_ptr<typename Product::Runner> slot;
+  return slot;
+}
+
+template <typename Product>
+typename Product::Runner& runner_of() {
+  std::lock_guard<std::mutex> held(runner_mutex());
+  auto& slot = runner_slot<Product>();
+  if (!slot) {
+    slot = Product::make_runner();
+  }
+  return *slot;
 }
 
 // Every check of the call the entries make before they choose a tactic: the output's element
@@ -191,6 +209,17 @@ Problem problem_of(Call const* call) {
   };
 }
 
+template <typename Config>
+bool same_tile_and_scheduler(Config const& candidate, Config const& baseline) {
+  return candidate.mOptions.mTileM == baseline.mOptions.mTileM &&
+         candidate.mOptions.mTileN == baseline.mOptions.mTileN &&
+         candidate.mOptions.mTileK == baseline.mOptions.mTileK &&
+         candidate.mOptions.mClusterDimX == baseline.mOptions.mClusterDimX &&
+         candidate.mOptions.mClusterDimY == baseline.mOptions.mClusterDimY &&
+         candidate.mOptions.mTileScheduler == baseline.mOptions.mTileScheduler &&
+         candidate.mOptions.mNumSlicesForSplitK == baseline.mOptions.mNumSlicesForSplitK;
+}
+
 // The tactic (the runner's config index) the entries run for `problem`, or a negative index when
 // no compiled tactic serves it. The choice is host work over the runner's table alone, so the
 // plan entry and a launch of one problem choose the same tactic.
@@ -232,13 +261,7 @@ int32_t tactic(typename Product::Runner& runner, Problem const& problem) {
         if (c.mSharedMemSize >= best_smem) {
           continue;
         }
-        if (c.mOptions.mTileM == def.mOptions.mTileM &&
-            c.mOptions.mTileN == def.mOptions.mTileN &&
-            c.mOptions.mTileK == def.mOptions.mTileK &&
-            c.mOptions.mClusterDimX == def.mOptions.mClusterDimX &&
-            c.mOptions.mClusterDimY == def.mOptions.mClusterDimY &&
-            c.mOptions.mTileScheduler == def.mOptions.mTileScheduler &&
-            c.mOptions.mNumSlicesForSplitK == def.mOptions.mNumSlicesForSplitK &&
+        if (same_tile_and_scheduler(c, def) &&
             c.mOptions.mUseUnrollLoop2xForMma == def.mOptions.mUseUnrollLoop2xForMma &&
             runner.isValidConfigIndex(cand, problem.top, problem.hidden, problem.intermediate,
                                       problem.experts, problem.rows)) {
@@ -257,13 +280,7 @@ int32_t tactic(typename Product::Runner& runner, Problem const& problem) {
         if (c.mOptions.mUseUnrollLoop2xForMma || c.mSharedMemSize <= best_smem) {
           continue;
         }
-        if (c.mOptions.mTileM == def.mOptions.mTileM &&
-            c.mOptions.mTileN == def.mOptions.mTileN &&
-            c.mOptions.mTileK == def.mOptions.mTileK &&
-            c.mOptions.mClusterDimX == def.mOptions.mClusterDimX &&
-            c.mOptions.mClusterDimY == def.mOptions.mClusterDimY &&
-            c.mOptions.mTileScheduler == def.mOptions.mTileScheduler &&
-            c.mOptions.mNumSlicesForSplitK == def.mOptions.mNumSlicesForSplitK &&
+        if (same_tile_and_scheduler(c, def) &&
             runner.isValidConfigIndex(cand, problem.top, problem.hidden, problem.intermediate,
                                       problem.experts, problem.rows)) {
           best_smem = c.mSharedMemSize;
@@ -307,7 +324,7 @@ int launch(Call* call, void* stream) {
     return refused;
   }
   Problem const problem = problem_of<Product>(call);
-  auto& runner = Product::runner();
+  auto& runner = runner_of<Product>();
   int32_t const config = tactic<Product>(runner, problem);
   if (config < 0) {
     return refuse(call, "no compiled tactic serves this problem's shape");
@@ -396,7 +413,7 @@ int plan(Call* call, hlse_plan* plan, void* stream) {
     return refused;
   }
   Problem const problem = problem_of<Product>(call);
-  auto& runner = Product::runner();
+  auto& runner = runner_of<Product>();
   int32_t const config = tactic<Product>(runner, problem);
   if (config < 0) {
     return refuse(call, "no compiled tactic serves this problem's shape");
@@ -476,6 +493,15 @@ int plan_entry(Call* call, hlse_plan* plan_record, void* stream) {
   } catch (...) {
     return refuse(call, "the library's plan failed without stating why");
   }
+}
+
+template <typename Product>
+void unload() {
+  {
+    std::lock_guard<std::mutex> held(runner_mutex());
+    runner_slot<Product>().reset();
+  }
+  planned_tactics().clear();
 }
 
 }  // namespace

@@ -85,11 +85,13 @@ struct hlse_frame_norm_pad_call {
   int32_t reflect;
   /// The [`Normalization`] the kernel takes, by its number.
   int32_t normalization;
+  /// Samples in the batch.
+  int64_t batch;
   /// The entry's NUL-terminated error message.
   char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(hlse_frame_norm_pad_call) == 728, "the launch's packing of hlse_frame_norm_pad_call");
+static_assert(sizeof(hlse_frame_norm_pad_call) == 736, "the launch's packing of hlse_frame_norm_pad_call");
 static_assert(offsetof(hlse_frame_norm_pad_call, values) == 0, "the launch's packing of hlse_frame_norm_pad_call");
 static_assert(offsetof(hlse_frame_norm_pad_call, values_batch) == 8, "the launch's packing of hlse_frame_norm_pad_call");
 static_assert(offsetof(hlse_frame_norm_pad_call, values_channel) == 16, "the launch's packing of hlse_frame_norm_pad_call");
@@ -118,4 +120,5 @@ static_assert(offsetof(hlse_frame_norm_pad_call, left) == 192, "the launch's pac
 static_assert(offsetof(hlse_frame_norm_pad_call, front) == 200, "the launch's packing of hlse_frame_norm_pad_call");
 static_assert(offsetof(hlse_frame_norm_pad_call, reflect) == 208, "the launch's packing of hlse_frame_norm_pad_call");
 static_assert(offsetof(hlse_frame_norm_pad_call, normalization) == 212, "the launch's packing of hlse_frame_norm_pad_call");
-static_assert(offsetof(hlse_frame_norm_pad_call, error) == 216, "the launch's packing of hlse_frame_norm_pad_call");
+static_assert(offsetof(hlse_frame_norm_pad_call, batch) == 216, "the launch's packing of hlse_frame_norm_pad_call");
+static_assert(offsetof(hlse_frame_norm_pad_call, error) == 224, "the launch's packing of hlse_frame_norm_pad_call");

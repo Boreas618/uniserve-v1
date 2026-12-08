@@ -43,6 +43,7 @@
 
 #include "flashinfer/trtllm/fmha/fmhaRunner.cuh"
 
+#include <hlse_device.h>
 #include <hlse_planning.h>
 #include <hlse_trtllm/cubins.h>
 
@@ -117,21 +118,29 @@ TllmGenFmhaRunner& runner_of(Data_type query, Data_type key_value, Data_type out
 }
 
 // The multi-processor count the kernel's scheduler is sized by.
-int32_t multiprocessor_count() {
-  static std::mutex mutex;
-  static std::unordered_map<int, int32_t> counts;
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
-    return 0;
+hlse::SmCountCache& sm_counts() {
+  static hlse::SmCountCache cache;
+  return cache;
+}
+
+int32_t multiprocessor_count() { return sm_counts().current(); }
+
+// When 1 wave yields 3-4 splits covering < 90% of SMs (e.g. 32 x 4 = 128 / 148 SMs),
+// halving the reported SM count triggers a 2-wave split (`4 * (sm/2) / base_ctas`, e.g.
+// 32 x 9 = 288 CTAs = 97.3% SM util) that still fits inside the 16-CTA CGA cluster limit.
+int32_t two_wave_sm_count(int32_t sm_count, int64_t base_ctas, int64_t effective_max_kv) {
+  if (base_ctas <= 0) {
+    return sm_count;
   }
-  std::lock_guard<std::mutex> held(mutex);
-  auto found = counts.find(device);
-  if (found == counts.end()) {
-    int32_t value = 0;
-    cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, device);
-    found = counts.emplace(device, value).first;
+  const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
+  const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
+  if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
+      base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
+      two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
+      effective_max_kv >= two_wave_splits * 256) {
+    return sm_count / 2;
   }
-  return found->second;
+  return sm_count;
 }
 
 // The bytes the decode path's multi-CTA KV counter needs, rounded to whole
@@ -417,18 +426,8 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
     prepared->multi_wave = multi_wave;
     if (!windowed && base_ctas == 1 && call->head_dim < 512) {
       params.mMultiProcessorCount = std::min(sm_count, 64);
-    } else if (multi_wave && base_ctas > 0) {
-      // When 1 wave yields 3-4 splits covering < 90% of SMs (e.g. 32 x 4 = 128 / 148 SMs),
-      // halving the reported SM count triggers a 2-wave split (`4 * (sm/2) / base_ctas`, e.g.
-      // 32 x 9 = 288 CTAs = 97.3% SM util) that still fits inside the 16-CTA CGA cluster limit.
-      const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
-      const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
-      if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
-          base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
-          two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
-          call->max_kv_len >= two_wave_splits * 256) {
-        params.mMultiProcessorCount = sm_count / 2;
-      }
+    } else if (multi_wave) {
+      params.mMultiProcessorCount = two_wave_sm_count(sm_count, base_ctas, call->max_kv_len);
     }
     // Allow multi-wave KV splitting for unwindowed BF16-Q long-context attention; keep
     // sliding-window layers and native FP8-Q (`QkvE4m3OBfloat16`, Kv256 tiles) on FlashInfer's
@@ -502,15 +501,9 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
       prepared->multi_wave = multi_wave;
       prepared->split_kv_prefill = true;
 
-      if (multi_wave && split_kv_base_ctas > 0) {
-        const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / split_kv_base_ctas;
-        const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / split_kv_base_ctas;
-        if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
-            split_kv_base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
-            two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
-            effective_max_kv >= two_wave_splits * 256) {
-          params.mMultiProcessorCount = sm_count / 2;
-        }
+      if (multi_wave) {
+        params.mMultiProcessorCount =
+            two_wave_sm_count(sm_count, split_kv_base_ctas, effective_max_kv);
       }
 
       params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
@@ -767,4 +760,13 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   plan->runs += 1;
   configurations().insert(device, configuration);
   return 0;
+}
+
+extern "C" void hlse_unload() {
+  {
+    std::lock_guard<std::mutex> held(runner_mutex());
+    runners().clear();
+  }
+  configurations().clear();
+  sm_counts().clear();
 }

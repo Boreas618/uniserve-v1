@@ -19,8 +19,8 @@ struct SecondMatrixNvfp4 {
   using Call = hlse_route_gemm_nvfp4_call;
   static constexpr int64_t kOutput = HLSE_DTYPE_BF16;
 
-  static Runner& runner() {
-    static Runner one(
+  static std::unique_ptr<Runner> make_runner() {
+    return std::make_unique<Runner>(
         /*dtypeAct=*/routed::btg::Dtype::E2m1,
         /*dtypeWeights=*/routed::btg::Dtype::E2m1,
         /*dtypeOutput=*/routed::btg::Dtype::Bfloat16,
@@ -30,7 +30,6 @@ struct SecondMatrixNvfp4 {
         /*weight_layout=*/routed::kWeightLayout,
         /*usePerTokenScaling=*/false,
         /*usePerChannelScaling=*/false);
-    return one;
   }
 
   // The second product's tactics and grid are sized by the tokens whose routes it reads: the
@@ -68,3 +67,5 @@ extern "C" int hlse_launch(hlse_route_gemm_nvfp4_call* call, void* stream) {
 extern "C" int hlse_plan(hlse_route_gemm_nvfp4_call* call, struct hlse_plan* plan, void* stream) {
   return routed::plan_entry<SecondMatrixNvfp4>(call, plan, stream);
 }
+
+extern "C" void hlse_unload() { routed::unload<SecondMatrixNvfp4>(); }

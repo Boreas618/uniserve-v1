@@ -1,4 +1,7 @@
-"""Build module for the sm_100a chunked Gated Delta Rule of packed steps.
+"""Build module for the chunked Gated Delta Rule of packed steps.
+
+Requires a target with Hopper+ thread-block clusters and dependent launch
+(``request.target.capability >= 90`` and ``request.target.dependent_launch``).
 
 ``KERNEL`` names the module's kernel: ``gdn_chunk_kernel`` (the outputs, of
 every row or, with ``SPLIT``, of every segment of a split step),
@@ -203,11 +206,21 @@ KERNELS = {
 
 
 def compile(request):
+    if request.target.capability < 90 or not request.target.dependent_launch:
+        raise SystemExit(
+            "gdn_chunk requires compute capability >= 90 with dependent "
+            f"launch, not {request.target.name}"
+        )
     name = str(request.field("KERNEL"))
     if name not in KERNELS:
         raise SystemExit(f"unknown gdn_chunk kernel {name!r}")
     kernel_pass, build = KERNELS[name]
     definitions, kernel = build(request)
+    if kernel.shared > request.target.shared_memory:
+        raise SystemExit(
+            f"{name} requires {kernel.shared} bytes of shared memory, "
+            f"exceeding {request.target.name}'s {request.target.shared_memory}"
+        )
     definitions["HLSE_PASS"] = kernel_pass
     unit = cuda.Unit(
         source=request.package / "gdn_chunk.cu",

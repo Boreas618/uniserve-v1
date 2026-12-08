@@ -41,11 +41,13 @@ struct hlse_frame_moments_call {
   uint64_t mean;
   /// The reciprocal standard deviation buffer's address, the same shape.
   uint64_t rstd;
+  /// Samples in the batch.
+  int64_t batch;
   /// The entry's NUL-terminated error message.
   char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(hlse_frame_moments_call) == 608, "the launch's packing of hlse_frame_moments_call");
+static_assert(sizeof(hlse_frame_moments_call) == 616, "the launch's packing of hlse_frame_moments_call");
 static_assert(offsetof(hlse_frame_moments_call, values) == 0, "the launch's packing of hlse_frame_moments_call");
 static_assert(offsetof(hlse_frame_moments_call, values_batch) == 8, "the launch's packing of hlse_frame_moments_call");
 static_assert(offsetof(hlse_frame_moments_call, values_channel) == 16, "the launch's packing of hlse_frame_moments_call");
@@ -58,4 +60,5 @@ static_assert(offsetof(hlse_frame_moments_call, groups) == 64, "the launch's pac
 static_assert(offsetof(hlse_frame_moments_call, epsilon) == 72, "the launch's packing of hlse_frame_moments_call");
 static_assert(offsetof(hlse_frame_moments_call, mean) == 80, "the launch's packing of hlse_frame_moments_call");
 static_assert(offsetof(hlse_frame_moments_call, rstd) == 88, "the launch's packing of hlse_frame_moments_call");
-static_assert(offsetof(hlse_frame_moments_call, error) == 96, "the launch's packing of hlse_frame_moments_call");
+static_assert(offsetof(hlse_frame_moments_call, batch) == 96, "the launch's packing of hlse_frame_moments_call");
+static_assert(offsetof(hlse_frame_moments_call, error) == 104, "the launch's packing of hlse_frame_moments_call");

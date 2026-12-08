@@ -74,6 +74,14 @@ class SmCountCache {
     return of(device);
   }
 
+  void clear() {
+    for (size_t index = 0; index < counts_.count(); ++index) {
+      if (std::atomic<int>* slot = counts_.of(static_cast<int>(index))) {
+        slot->store(0, std::memory_order_relaxed);
+      }
+    }
+  }
+
  private:
   static int query_uncached(int device) {
     int multiprocessors = 0;
@@ -99,6 +107,14 @@ class OncePerDevice {
   void mark_set(int device) {
     if (std::atomic<bool>* slot = flags_.of(device)) {
       slot->store(true, std::memory_order_release);
+    }
+  }
+
+  void clear() {
+    for (size_t index = 0; index < flags_.count(); ++index) {
+      if (std::atomic<bool>* slot = flags_.of(static_cast<int>(index))) {
+        slot->store(false, std::memory_order_release);
+      }
     }
   }
 

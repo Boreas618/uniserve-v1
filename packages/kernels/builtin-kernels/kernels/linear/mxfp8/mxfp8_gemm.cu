@@ -1143,5 +1143,6 @@ extern "C" void hlse_unload() {
       state->clear();
     }
   }
+  loaded().clear();
   selection_table.store(nullptr, std::memory_order_release);
 }

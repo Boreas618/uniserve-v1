@@ -1,4 +1,4 @@
-"""Build module for distributed local-top-1 argmax sm_100a CUDA kernels."""
+"""Build module for distributed local-top-1 argmax CUDA kernels."""
 
 from hlse_compile import cuda
 
@@ -57,6 +57,10 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=warps, signature=signature, shared=0, pdl=True
+            name=name,
+            warps=warps,
+            signature=signature,
+            shared=0,
+            pdl=request.target.dependent_launch,
         ),
     )
