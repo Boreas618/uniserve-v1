@@ -166,10 +166,11 @@ pub(crate) fn kernels(
     (generation, options): (u64, Option<&Options>),
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
+    markers: Option<&crate::profiling::markers::Markers>,
     boundary: &dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>,
 ) -> Result<Option<Arc<ops::compute::Sources>>> {
     let began = Instant::now();
-    let staged = stage_kernels(workers, (generation, options), binding);
+    let staged = stage_kernels(workers, (generation, options), binding, markers);
     let staged_at = began.elapsed();
     let staged = match staged {
         Ok(staged) => staged,
@@ -384,6 +385,7 @@ fn stage_kernels(
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &WeightBinding,
+    markers: Option<&crate::profiling::markers::Markers>,
 ) -> Result<Option<Staged>> {
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
@@ -400,8 +402,7 @@ fn stage_kernels(
     // A generation that places the probes elsewhere captures every bucket again, whatever
     // kernels it replaces.
     let moved = held.first().is_some_and(|serving| {
-        crate::profiling::markers::Markers::installed()
-            .is_some_and(|markers| markers.moved(serving.number(), generation))
+        markers.is_some_and(|markers| markers.moved(serving.number(), generation))
     });
     // The kernel sources of the generation's packages, each file read by its digest unless the
     // serving generation holds it at the same digest.

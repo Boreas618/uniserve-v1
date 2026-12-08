@@ -54,6 +54,7 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -77,7 +78,8 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 use super::binding::{Target as LoadTarget, WeightBinding};
 use super::ranks::{
     Backing, FIRST_GENERATION, LoadedRank, Meeting, ModelRunner, Place, Placing, beside, bind,
-    capacities, group_numbers, layout, load_ranks_with_hook, open_ranks, served, spawn, standby,
+    capacities, group_numbers, layout, load_ranks_with_hook, open_ranks_with, served, spawn_with,
+    standby,
 };
 use super::shapes::{lowered, step_budget};
 use crate::executor::{Executor, WorkerExecutor};
@@ -169,6 +171,15 @@ pub struct Engine {
         Arc<crate::process::sanitizer::Sanitizer>,
         crate::process::sanitizer::Succession,
     )>,
+    /// Epoch-owned probe runtime for host and device probes (`None` on meta starts without
+    /// instrumentation).
+    pub(crate) probing: Option<Arc<crate::probes::Probing>>,
+    /// Epoch-owned GPU range-marker runtime (`None` on meta starts or when markers are disabled).
+    pub(crate) markers: Option<Arc<crate::profiling::markers::Markers>>,
+    /// Epoch-owned CUPTI kernel-records controller updated on `Tune`.
+    pub(crate) kernel_records: Arc<crate::profiling::kernel_records::KernelRecords>,
+    /// Epoch-owned NVTX range switch read by workers and updated on `Tune`.
+    pub(crate) nvtx_ranges: Arc<AtomicBool>,
 }
 
 /// Overlapped epoch-update sanitizer thread spawned once all local ranks have published target
@@ -326,8 +337,47 @@ impl Engine {
             (registry::Module, Option<registry::Module>, Numerics),
             Option<Arc<weights::Checkpoint>>,
         ),
+        executor_of: impl FnMut(usize, &[GroupId], Sender<Message>) -> Result<Box<dyn Executor>>,
+        session: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<Self> {
+        Self::new_with_observability(
+            launch,
+            open,
+            opened,
+            pairs,
+            capacities,
+            ((builtins, module, numerics), model),
+            executor_of,
+            session,
+            (
+                Arc::new(crate::stats::Store::new()),
+                Arc::new(registry::Unreachable),
+                None,
+            ),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adds epoch-owned observability handles alongside Engine::new's five owners"
+    )]
+    pub(crate) fn new_with_observability(
+        launch: &EngineArgs,
+        open: &Open,
+        opened: &Opened,
+        pairs: Vec<QueuePair>,
+        capacities: Vec<(GroupId, Capacity)>,
+        ((builtins, module, numerics), model): (
+            (registry::Module, Option<registry::Module>, Numerics),
+            Option<Arc<weights::Checkpoint>>,
+        ),
         mut executor_of: impl FnMut(usize, &[GroupId], Sender<Message>) -> Result<Box<dyn Executor>>,
         session: Box<dyn FnOnce() -> Result<()> + Send>,
+        (store, egress, probing): (
+            Arc<crate::stats::Store>,
+            Arc<dyn registry::Egress>,
+            Option<Arc<crate::probes::Probing>>,
+        ),
     ) -> Result<Self> {
         let config = &launch.engine_config;
         if pairs.len() != open.schedulers.len() {
@@ -401,7 +451,7 @@ impl Engine {
             let (output, outputs) = crossbeam_channel::unbounded();
             let executor = executor_of(index, listed, inbox.clone())?;
 
-            let mut scheduler = Scheduler::new(
+            let mut scheduler = Scheduler::new_with_observability(
                 scheduling.clone(),
                 limits.clone(),
                 open,
@@ -414,6 +464,7 @@ impl Engine {
                 output,
                 Arc::clone(&served),
                 Arc::clone(&tuning),
+                (Arc::clone(&store), Arc::clone(&egress), probing.clone()),
             )
             .with_context(|| format!("starting scheduler {index}"))?;
             // Scheduler `index` of replica `launch.replica` is the deployment's scheduler
@@ -495,6 +546,10 @@ impl Engine {
             relist_predecessor: Arc::new(Mutex::new(None)),
             transfers: Arc::new(Mutex::new(None)),
             early_sanitizer: None,
+            probing,
+            markers: None,
+            kernel_records: Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
+            nvtx_ranges: Arc::new(AtomicBool::new(config.profiling.nvtx_ranges)),
         })
     }
 
@@ -545,6 +600,7 @@ impl Engine {
             session,
             counters,
             streams,
+            markers,
             peer_modules,
             sanitizer_member,
             // What holds no device state: bounds, step values, stamps and descriptions.
@@ -560,6 +616,9 @@ impl Engine {
             relist_predecessor: _,
             transfers: _,
             early_sanitizer,
+            probing: _,
+            kernel_records: _,
+            nvtx_ranges: _,
         } = self;
         let mut result: Result<()> = Ok(());
 
@@ -628,6 +687,9 @@ impl Engine {
             upstream.close();
         }
         drop((remotes, liveness, peer_modules));
+        // Release GPU marker buffers and loaded marker images once workers have dropped their
+        // `Graphs` / `StreamGuard`s and before primary contexts are flushed or reset.
+        drop(markers);
 
         // When running under `EngineHost` (`has_runtime()`), sibling epoch slots may still own
         // active device streams and pooled slabs on the shared `DeviceRuntime`, so only standalone
@@ -708,6 +770,7 @@ pub(crate) fn start(
     storage: &crate::storage::client::StorageLaunch,
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
+    (store, egress): (Arc<crate::stats::Store>, Arc<dyn registry::Egress>),
 ) -> Result<Engine> {
     // Standalone tests calling `start` outside `EngineHost` enter an isolated `SourceScope` here
     // so `modules::kernels::{serve, start}` never touch a process-global fallback.
@@ -902,6 +965,8 @@ pub(crate) fn start(
         drafter = ?drafter.as_ref().map(storage::Key::hex),
         "the numerics the schedulers bind their blocks' keys to"
     );
+    let nvtx_ranges = Arc::new(AtomicBool::new(launch.engine_config.profiling.nvtx_ranges));
+    let kernel_records = Arc::new(crate::profiling::kernel_records::KernelRecords::new());
     if let Some(channel) = upstream {
         return start_peer(
             launch,
@@ -909,6 +974,7 @@ pub(crate) fn start(
             (&model_runner, ranks),
             (channel, numerics),
             liveness,
+            (store, egress, nvtx_ranges, kernel_records),
         );
     }
 
@@ -945,18 +1011,28 @@ pub(crate) fn start(
     // A region another epoch created segments of is that epoch's, which this one maps: the
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
+    // Range markers and the tracing mode of a graph's launch attach to what each rank's `Graphs`
+    // captures and instantiates, so instrument before opening ranks and spawning workers.
+    let (probing, markers) = if !meta {
+        let (probing, markers) =
+            instrument(launch, &model_runner, compiler.as_deref(), &store, &egress)?;
+        (Some(probing), markers)
+    } else {
+        (None, None)
+    };
     let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
-    let mut created = open_ranks(&mut ranks, &open, &opened)?;
+    let mut created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
     bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 
-    // Range markers and the tracing mode of a graph's launch attach to what a graph captures and
-    // instantiates, so they precede the warm-up's captures, whose executables are current at the
-    // tracing mode's renewal count of their instantiation.
-    if !meta {
-        instrument(launch, &model_runner, compiler.as_deref())?;
-    }
     let registers = |group: GroupId| head.completed_registers(group, &pairs);
-    let (route, workers) = spawn(&mut ranks, (&open, &opened), &registers, remotes.clone())?;
+    let (route, workers) = spawn_with(
+        &mut ranks,
+        (&open, &opened),
+        &registers,
+        remotes.clone(),
+        markers.clone(),
+        Arc::clone(&nvtx_ranges),
+    )?;
     // Until the engine holds the workers, a failure of the start closes all their queues before
     // any worker is joined: an expert union's workers end together (`Closing`).
     let closing = crate::worker::Closing::new(&workers);
@@ -1071,7 +1147,7 @@ pub(crate) fn start(
         Counters::start(&streams)
     };
     // The kernels' records, which the counters' kernel record carries, once the counters run.
-    crate::profiling::kernel_records::set(launch.engine_config.profiling.kernel_records.as_deref());
+    kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
 
     let peers = binding.served_by_peers()?;
     let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
@@ -1099,7 +1175,7 @@ pub(crate) fn start(
     let mut lending = launch.clone();
     lending.engine_config.scheduler.storage = storage.tcp.clone();
     let (builtins, module) = schedule;
-    let mut engine = Engine::new(
+    let mut engine = Engine::new_with_observability(
         &lending,
         &open,
         &opened,
@@ -1114,6 +1190,7 @@ pub(crate) fn start(
             Ok(Box::new(groups) as Box<dyn Executor>)
         },
         session,
+        (store, egress, probing),
     )?;
 
     closing.release();
@@ -1127,6 +1204,9 @@ pub(crate) fn start(
     engine.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
     engine.transfers = Arc::new(Mutex::new(transfers));
     engine.early_sanitizer = early_sanitized;
+    engine.markers = markers;
+    engine.kernel_records = kernel_records;
+    engine.nvtx_ranges = nvtx_ranges;
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
     }
@@ -1233,6 +1313,12 @@ fn start_peer(
     (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
     (mut channel, numerics): (service::Connection, Numerics),
     liveness: Arc<Liveness>,
+    (store, egress, nvtx_ranges, kernel_records): (
+        Arc<crate::stats::Store>,
+        Arc<dyn registry::Egress>,
+        Arc<AtomicBool>,
+        Arc<crate::profiling::kernel_records::KernelRecords>,
+    ),
 ) -> Result<Engine> {
     let (id, open, opened) = crate::executor::peers::session(&mut channel)?;
 
@@ -1247,8 +1333,22 @@ fn start_peer(
     )?;
     hosts.open_hosts(&open)?;
 
+    // What attaches to the graphs precedes opening ranks and spawning workers, as on the scheduler
+    // node.
+    let (probing, markers) = if launch.engine_config.device.device != DeviceKind::Meta {
+        let (probing, markers) = instrument(
+            launch,
+            model_runner,
+            crate::modules::kernels::compiler(),
+            &store,
+            &egress,
+        )?;
+        (Some(probing), markers)
+    } else {
+        (None, None)
+    };
     let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
-    let created = open_ranks(&mut ranks, &open, &opened)?;
+    let created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
     // The scheduler node states where the ranks keep their units at its own host's buffer pool,
     // naming this host's Storage Server.
     let endpoint = storage.tcp.clone().unwrap_or_default();
@@ -1260,16 +1360,14 @@ fn start_peer(
         &host_parts,
     )?;
 
-    // What attaches to the graphs precedes the workers and the warm-up, as on the scheduler node.
-    if launch.engine_config.device.device != DeviceKind::Meta {
-        instrument(launch, model_runner, crate::modules::kernels::compiler())?;
-    }
     // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
-    let (route, workers) = spawn(
+    let (route, workers) = spawn_with(
         &mut ranks,
         (&open, &opened),
         &|_| Ok(Vec::new()),
         Vec::new(),
+        markers.clone(),
+        Arc::clone(&nvtx_ranges),
     )?;
     // Until the engine holds the workers, a failure of the start closes all their queues before
     // any worker is joined: an expert union's workers end together (`Closing`).
@@ -1286,7 +1384,7 @@ fn start_peer(
         Counters::start(&streams)
     };
     // The kernels' records, which the counters' kernel record carries, once the counters run.
-    crate::profiling::kernel_records::set(launch.engine_config.profiling.kernel_records.as_deref());
+    kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
 
     let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
     served(&mut capacities, (&ranks, &workers), &open)?;
@@ -1342,6 +1440,11 @@ fn start_peer(
             hosts.clone(),
         ),
         Arc::clone(&tuning),
+        (
+            Arc::clone(&nvtx_ranges),
+            Arc::clone(&kernel_records),
+            probing.clone(),
+        ),
         launch.engine_config.builder.timeout,
     );
     let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
@@ -1395,6 +1498,10 @@ fn start_peer(
         liveness: Some(liveness),
         counters: Arc::new(Mutex::new(counters)),
         streams: Arc::new(streams),
+        probing,
+        markers,
+        kernel_records,
+        nvtx_ranges,
     })
 }
 
@@ -1512,30 +1619,44 @@ fn instrument(
     launch: &EngineArgs,
     model_runner: &ModelRunner,
     compiler: Option<&crate::modules::kernels::Compiler>,
-) -> Result<()> {
-    let profiling = &launch.engine_config.profiling;
-    crate::profiling::ranges::set_enabled(profiling.nvtx_ranges);
+    store: &Arc<crate::stats::Store>,
+    egress: &Arc<dyn registry::Egress>,
+) -> Result<(
+    Arc<crate::probes::Probing>,
+    Option<Arc<crate::profiling::markers::Markers>>,
+)> {
     let (builtins, package) = (
         &launch.engine_config.builtins,
         launch.engine_config.package.as_ref(),
     );
-    crate::probes::start(builtins, package);
+    let probing = Arc::new(crate::probes::Probing::start(
+        builtins,
+        package,
+        Arc::clone(store),
+        Arc::clone(egress),
+    ));
 
     // A start of no device places no stamp, so its graphs carry none.
-    if let Some(compiler) = compiler
+    let markers = if let Some(compiler) = compiler
         && let Some(kernels) = model_runner.compile_range_markers(
             compiler,
             &crate::modules::sources(builtins, package, None)
                 .context("reading the range markers' kernel sources")?,
-        )?
-    {
-        let markers = crate::profiling::markers::Markers::install(kernels, crate::probes::close)
-            .context("installing the range markers")?;
-        markers.place(0, crate::probes::device(builtins, package));
-    }
+        )? {
+        let sink_probing = Arc::clone(&probing);
+        let markers = crate::profiling::markers::Markers::new(
+            kernels,
+            Arc::new(move |closed| sink_probing.close(closed)),
+        )
+        .context("installing the range markers")?;
+        markers.place(0, probing.device(builtins, package));
+        Some(markers)
+    } else {
+        None
+    };
 
     crate::profiling::counters::record_whole_graphs();
-    Ok(())
+    Ok((probing, markers))
 }
 
 /// The session's numbers of the worker groups `groups` (numbered as `numbers`) that hold a rank on

@@ -60,21 +60,34 @@ impl Instances {
         ),
         packages: (&proto::config::Package, Option<&proto::config::Package>),
         modules: (&registry::Module, Option<&registry::Module>),
+        (store, egress, probing): (
+            &Arc<crate::stats::Store>,
+            &Arc<dyn registry::Egress>,
+            Option<&Arc<crate::probes::Probing>>,
+        ),
     ) -> Result<Self> {
         let schedule = (modules.0.clone(), modules.1.cloned());
         let schedules = generation::prepare_schedules(schedulers, &schedule)
             .map_err(|error| anyhow::anyhow!("the program's schedule: {error:#}"))?;
         let host = service::lock(router).preparation();
-        let router =
-            router::Served::prepare(host, (packages.0.clone(), packages.1.cloned()), modules)
-                .map_err(|error| anyhow::anyhow!("the program's router: {error}"))?;
+        let router = router::Served::prepare(
+            host,
+            (packages.0.clone(), packages.1.cloned()),
+            modules,
+            store,
+            egress,
+        )
+        .map_err(|error| anyhow::anyhow!("the program's router: {error}"))?;
         let handlers = (0..handlers.max(1))
             .map(|_| {
-                handlers::HandlerHost::new(
+                handlers::HandlerHost::with_observability(
                     modules.0,
                     modules.1,
                     "/",
                     handlers::HandlerContext::default(),
+                    Arc::clone(store),
+                    Arc::clone(egress),
+                    probing.cloned(),
                 )
                 .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))
             })
@@ -118,6 +131,10 @@ impl MainProcess {
         };
         let binding = Arc::clone(&engine.binding);
         let schedulers = engine.inboxes();
+        let probing = engine.probing.clone();
+        let store = Arc::clone(&self.store);
+        let egress: Arc<dyn registry::Egress> =
+            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
         let router = Arc::clone(&self.router);
         let pooled = self.handlers.idle();
         let chat = Arc::clone(&self.chat);
@@ -158,6 +175,9 @@ impl MainProcess {
             serving,
             target,
             handed,
+            store,
+            egress,
+            probing,
         });
     }
 
@@ -175,6 +195,10 @@ impl MainProcess {
             return;
         };
         let schedulers = engine.inboxes();
+        let probing = engine.probing.clone();
+        let store = Arc::clone(&self.store);
+        let egress: Arc<dyn registry::Egress> =
+            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
         let router = Arc::clone(&self.router);
         let pooled = self.handlers.idle();
         self.dispatch(KeepProgramJob {
@@ -183,6 +207,9 @@ impl MainProcess {
             schedulers,
             router,
             pooled,
+            store,
+            egress,
+            probing,
         });
     }
 }
@@ -200,6 +227,9 @@ struct PrepareProgramJob {
     serving: (proto::config::Package, Option<proto::config::Package>),
     target: (proto::config::Package, Option<proto::config::Package>),
     handed: (Option<crate::modules::Built>, Option<crate::modules::Built>),
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+    probing: Option<Arc<crate::probes::Probing>>,
 }
 
 impl Job for PrepareProgramJob {
@@ -221,6 +251,9 @@ impl Job for PrepareProgramJob {
             serving,
             target,
             handed,
+            store,
+            egress,
+            probing,
         } = self;
         let prepared = (|| -> Result<Program> {
             let installing = std::time::Instant::now();
@@ -231,9 +264,15 @@ impl Job for PrepareProgramJob {
                 .map(|package| crate::modules::installed(package, handed.1.as_ref()))
                 .transpose()?;
             service::logging::phase("install", installing);
+            let device_probes = |builtins, pkg| {
+                probing.as_ref().map_or_else(
+                    || crate::probes::Probing::device_points(builtins, pkg, &store, &egress),
+                    |probing| probing.device(builtins, pkg),
+                )
+            };
             let alike = service::logging::timed("alike", || -> weights::Result<bool> {
-                if crate::probes::device(&serving.0, serving.1.as_ref())
-                    != crate::probes::device(&target.0, target.1.as_ref())
+                if device_probes(&serving.0, serving.1.as_ref())
+                    != device_probes(&target.0, target.1.as_ref())
                 {
                     return Ok(false);
                 }
@@ -273,6 +312,7 @@ impl Job for PrepareProgramJob {
                 (&schedulers, &router, pooled),
                 (&target.0, target.1.as_ref()),
                 (&builtins, module.as_ref()),
+                (&store, &egress, probing.as_ref()),
             )?;
             chat.check_processor(&builtins, module.as_ref())
                 .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
@@ -313,6 +353,9 @@ struct KeepProgramJob {
     schedulers: Vec<Sender<Message>>,
     router: Arc<Mutex<router::Router>>,
     pooled: usize,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+    probing: Option<Arc<crate::probes::Probing>>,
 }
 
 impl Job for KeepProgramJob {
@@ -329,6 +372,9 @@ impl Job for KeepProgramJob {
             schedulers,
             router,
             pooled,
+            store,
+            egress,
+            probing,
         } = self;
         let kept = (|| -> Result<ProgramReady> {
             let builtins = crate::modules::module(&replaced.0)?;
@@ -345,6 +391,7 @@ impl Job for KeepProgramJob {
                 (&schedulers, &router, pooled),
                 (&replaced.0, replaced.1.as_ref()),
                 (&builtins, module.as_ref()),
+                (&store, &egress, probing.as_ref()),
             )?;
             Ok(ProgramReady {
                 target: replaced,

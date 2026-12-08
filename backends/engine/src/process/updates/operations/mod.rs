@@ -512,12 +512,18 @@ pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
     (peer_modules, sanitizer, hosts): (Arc<PeerModules>, Arc<SanitizerMember>, StorageClient),
     tuning: Arc<ArcSwap<Tuning>>,
+    (nvtx_ranges, kernel_records, probing): (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<crate::profiling::kernel_records::KernelRecords>,
+        Option<Arc<crate::probes::Probing>>,
+    ),
     module_wait: Duration,
 ) -> Operate {
     Box::new(move |operation| {
         operate(
             (&binding, &workers),
             (&peer_modules, &sanitizer, &hosts, &*tuning, module_wait),
+            (&nvtx_ranges, &kernel_records, probing.as_deref()),
             operation,
         )
         .map_err(|error| format!("{error:#}"))
@@ -538,6 +544,11 @@ fn operate(
         &StorageClient,
         &ArcSwap<Tuning>,
         Duration,
+    ),
+    (nvtx_ranges, kernel_records, probing): (
+        &std::sync::atomic::AtomicBool,
+        &crate::profiling::kernel_records::KernelRecords,
+        Option<&crate::probes::Probing>,
     ),
     operation: DataOperation,
 ) -> Result<OperatedReply> {
@@ -571,8 +582,8 @@ fn operate(
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).
         Operation::Rank(RankOperation::Tune(values)) => {
-            crate::profiling::ranges::set_enabled(values.nvtx_ranges);
-            crate::profiling::kernel_records::set(values.kernel_records.as_deref());
+            nvtx_ranges.store(values.nvtx_ranges, std::sync::atomic::Ordering::Release);
+            kernel_records.set(values.kernel_records.as_deref());
             tuning.store(Arc::new(*values));
             OperatedReply::Rank(RankReports::None)
         }
@@ -585,7 +596,9 @@ fn operate(
             if let Some(package) = package.as_ref() {
                 crate::modules::installed(package, built.1.as_ref())?;
             }
-            crate::probes::serve(&builtins, package.as_ref());
+            if let Some(probing) = probing {
+                probing.serve(&builtins, package.as_ref());
+            }
             OperatedReply::Rank(RankReports::None)
         }
         Operation::AttachHost {

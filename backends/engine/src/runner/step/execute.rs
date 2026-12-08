@@ -39,7 +39,7 @@ impl ModelRunner {
         let readback = self.readback.as_ref().ok_or(Error::State(
             "the runner's graphs hold no device to read a step from",
         ))?;
-        land(readback, batch, flight)
+        land(readback, &self.store, batch, flight)
     }
 
     /// Whether the step of `batch` may land after the runner launched the next one
@@ -1191,6 +1191,7 @@ impl Runner for ModelRunner {
             batch: Arc::clone(batch),
             copies: copies.take(),
             readback,
+            store: Arc::clone(&self.store),
             landed: Arc::clone(&landed),
             resume,
         };
@@ -1203,7 +1204,7 @@ impl Runner for ModelRunner {
         // and the batch fails.
         if let Err(mut landing) = watched {
             *copies = landing.copies.take();
-            let _ = land(&landing.readback, batch, landing.flight);
+            let _ = land(&landing.readback, &landing.store, batch, landing.flight);
             return Err(Error::State("a runner's lander thread has stopped"));
         }
         self.flights.push_back((batch.id, landed));

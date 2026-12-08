@@ -386,6 +386,8 @@ pub struct ModelRunner {
     /// bucket the generation holds), until the generation commits or serves it again on a
     /// rollback ([`Runner::switch_model`]).
     kept_model: Option<(u64, Box<ModelRunner>)>,
+    /// Slot-owned metrics store recording per-step GPU queue/exec/gap timings.
+    store: Arc<crate::stats::Store>,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -463,6 +465,7 @@ struct Landing {
     /// thread rather than on the worker thread, which issues the next steps meanwhile.
     copies: Option<Event<platform::Pending>>,
     readback: Arc<Mutex<Readback>>,
+    store: Arc<crate::stats::Store>,
     landed: Arc<Landed>,
     resume: Waker,
 }
@@ -473,7 +476,7 @@ impl Landing {
     /// wakes the worker. Both device waits and host decoding run completely lock-free so the
     /// worker thread never contends on `self.readback` while issuing subsequent steps.
     fn land(self) {
-        let landed_output = land(&self.readback, &self.batch, self.flight);
+        let landed_output = land(&self.readback, &self.store, &self.batch, self.flight);
         let copied = self
             .copies
             .unwrap_or_else(Event::empty)
@@ -495,6 +498,7 @@ impl Landing {
 /// Returns the outputs with the observed end of the step.
 fn land(
     readback: &Mutex<Readback>,
+    store: &crate::stats::Store,
     batch: &ScheduleOutput,
     flight: Flight,
 ) -> Result<Event<Completed, BatchOutput>> {
@@ -520,7 +524,7 @@ fn land(
         lock(readback).complete_timing(start_ev, end_ev, launch_done, landed)
     });
     if let Some((queue_delay_s, gpu_exec_s, inter_step_gap_s)) = gpu_timing {
-        crate::profiling::stats::record_gpu_step(
+        store.record_gpu_step(
             queue_delay_s,
             gpu_exec_s,
             inter_step_gap_s,
@@ -550,6 +554,11 @@ fn land(
 }
 
 impl ModelRunner {
+    /// Attaches the slot-owned stats store so landed steps record GPU timing histograms there.
+    pub(crate) fn set_store(&mut self, store: Arc<crate::stats::Store>) {
+        self.store = store;
+    }
+
     /// Partitions the forwards of each function of a model of blocks along its block's axes
     /// (`process::ranks::blocks::partitionings`), which each forward of the function binds
     /// before it computes.
@@ -795,6 +804,7 @@ impl ModelRunner {
             kept: None,
             next_model: None,
             kept_model: None,
+            store: Arc::new(crate::stats::Store::new()),
         };
 
         // Every input tensor lies inside the block the graphs were made for.
@@ -1148,6 +1158,7 @@ impl ModelRunner {
             kept: None,
             next_model: None,
             kept_model: None,
+            store: Arc::clone(&self.store),
         }
     }
 

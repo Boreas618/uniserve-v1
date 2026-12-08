@@ -239,11 +239,14 @@ impl Metrics for SharedState {
 
 /// The series a controller reads: the readings its call lends of the update it judges, by name,
 /// and the deployment's series over the window asked for every other name.
-struct CallSeries(SharedState);
+struct CallSeries {
+    shared: SharedState,
+    store: Arc<crate::stats::Store>,
+}
 
 impl CallSeries {
     fn lent(&self, name: &str) -> Option<SeriesReadings> {
-        self.0.ctx.load().series.get(name).copied()
+        self.shared.ctx.load().series.get(name).copied()
     }
 }
 
@@ -252,32 +255,28 @@ impl registry::Series for CallSeries {
         match self.lent(name) {
             Some(lent) if quantile >= 0.9 => lent.p99,
             Some(lent) => lent.p50,
-            None => crate::stats::store().quantile(name, window, quantile),
+            None => self.store.quantile(name, window, quantile),
         }
     }
 
     fn rate(&self, name: &str, window: std::time::Duration) -> f64 {
-        self.lent(name).map_or_else(
-            || crate::stats::store().rate(name, window),
-            |lent| lent.rate,
-        )
+        self.lent(name)
+            .map_or_else(|| self.store.rate(name, window), |lent| lent.rate)
     }
 
     fn sum(&self, name: &str, window: std::time::Duration) -> f64 {
         self.lent(name)
-            .map_or_else(|| crate::stats::store().sum(name, window), |lent| lent.sum)
+            .map_or_else(|| self.store.sum(name, window), |lent| lent.sum)
     }
 
     fn max(&self, name: &str, window: std::time::Duration) -> f64 {
         self.lent(name)
-            .map_or_else(|| crate::stats::store().max(name, window), |lent| lent.max)
+            .map_or_else(|| self.store.max(name, window), |lent| lent.max)
     }
 
     fn count(&self, name: &str, window: std::time::Duration) -> u64 {
-        self.lent(name).map_or_else(
-            || crate::stats::store().count(name, window),
-            |lent| lent.count,
-        )
+        self.lent(name)
+            .map_or_else(|| self.store.count(name, window), |lent| lent.count)
     }
 }
 
@@ -342,14 +341,21 @@ impl Tuned {
     }
 }
 
-/// The object table of a controller's instance: what every host lends
-/// (`crate::stats::objects`), its series read through the call ([`CallSeries`]), with the update
-/// it judges and the lifecycle events it is lent (`ControllerHost`).
-pub(in crate::process) fn objects(shared: &SharedState) -> Objects {
+/// The object table of a controller's instance: `store` and `egress`, its series read through the
+/// call ([`CallSeries`]), with the update it judges and the lifecycle events it is lent
+/// (`ControllerHost`).
+pub(in crate::process) fn objects(
+    shared: &SharedState,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> Objects {
     let mut objects = Objects::new(
-        Arc::new(CallSeries(shared.clone())),
-        Arc::new(crate::stats::Written),
-        crate::stats::egress(),
+        Arc::new(CallSeries {
+            shared: shared.clone(),
+            store: Arc::clone(store),
+        }),
+        store.sink(),
+        egress,
     );
     objects.register_service::<dyn Scheduler>(Box::new(shared.clone()), Access::Read);
     objects.set_observation(Box::new(shared.clone()));
@@ -367,10 +373,31 @@ pub(crate) struct ControllerHost {
 
 impl ControllerHost {
     /// Opens a controller runtime layered over `builtins` and an optional deployment `package`.
+    #[cfg(test)]
     pub(crate) fn open(builtins: &Module, package: Option<&Module>) -> Result<Self, String> {
+        Self::open_with(
+            builtins,
+            package,
+            &Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
+    }
+
+    /// Opens a controller runtime wired to the slot-owned `store` and `egress`.
+    pub(crate) fn open_with(
+        builtins: &Module,
+        package: Option<&Module>,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Result<Self, String> {
         let shared = SharedState::new(ControllerContext::default());
-        let registry = Registry::with_builtins(builtins, package, objects(&shared), Budget::MODEL)
-            .map_err(|error| format!("opening controller host registry: {error}"))?;
+        let registry = Registry::with_builtins(
+            builtins,
+            package,
+            objects(&shared, store, egress),
+            Budget::MODEL,
+        )
+        .map_err(|error| format!("opening controller host registry: {error}"))?;
         Ok(Self {
             registry,
             shared,
@@ -781,7 +808,8 @@ mod tests {
             SeriesReadings::from_samples(&[42.0]),
         );
         let shared = SharedState::new(ctx);
-        let mut table = objects(&shared);
+        let store = Arc::new(crate::stats::Store::new());
+        let mut table = objects(&shared, &store, Arc::new(registry::Unreachable));
         let inst = table.instantiate().expect("controller instance opens");
         table.enter(inst);
         let metrics = table.startup(METRICS).expect("Metrics service lent");

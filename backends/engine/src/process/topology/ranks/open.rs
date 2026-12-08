@@ -60,10 +60,23 @@ use crate::worker::{Watermark, Worker};
 ///
 /// A rank of a serving group the session does not state, ranks of one region that created
 /// different segments, or the first rank's failure.
+#[cfg(test)]
 pub(crate) fn open_ranks(
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
+) -> Result<Vec<(String, Segments)>> {
+    let store = Arc::new(crate::stats::Store::new());
+    open_ranks_with(ranks, layout, opened, None, &store)
+}
+
+/// [`open_ranks`] with explicit epoch-owned range `markers` and metric `store`.
+pub(crate) fn open_ranks_with(
+    ranks: &mut [LoadedRank],
+    layout: &Open,
+    opened: &Opened,
+    markers: Option<&Arc<crate::profiling::markers::Markers>>,
+    store: &Arc<crate::stats::Store>,
 ) -> Result<Vec<(String, Segments)>> {
     let tables = &opened.segments;
     // A region's name, its numbering and its table.
@@ -101,7 +114,7 @@ pub(crate) fn open_ranks(
                 .name(format!("rank-open-{index}"))
                 .spawn_scoped(scope, move || {
                     let _ctx = ctx.enter();
-                    open_rank(rank, spec)
+                    open_rank(rank, spec, markers, store)
                 })
                 .context("starting a rank's opening")?;
             handles.push(handle);
@@ -150,6 +163,8 @@ type RankRegionSpec<'a> = (RegionTable<'a>, Option<RegionTable<'a>>);
 fn open_rank(
     rank: &mut LoadedRank,
     region: Option<RankRegionSpec<'_>>,
+    markers: Option<&Arc<crate::profiling::markers::Markers>>,
+    store: &Arc<crate::stats::Store>,
 ) -> Result<(Segments, Option<Segments>)> {
     let device = rank.device()?;
     let began = std::time::Instant::now();
@@ -354,6 +369,7 @@ fn open_rank(
             member,
             kernels,
         )?;
+        runner.set_store(Arc::clone(store));
         if rank.has_content {
             runner.set_content()?;
         }
@@ -436,13 +452,14 @@ fn open_rank(
             region.narrow(start, held)?,
         );
         let calls = region.narrow(start + held, region.bytes() - held)?;
-        let graphs = Graphs::new(
+        let graphs = Graphs::new_with_markers(
             stream.clone(),
             Arc::clone(kernels),
             calls,
             0,
             rank.peaks.inputs,
             2,
+            markers.cloned(),
         )?;
         let mut runner = media_runner(
             model_runner,
@@ -474,13 +491,14 @@ fn open_rank(
 
     // Steps 21-22: the serving runner in its region of the graph pool, with the launch tables of
     // the rank's one profile pass, which its captures are checked against.
-    let graphs = Graphs::new(
+    let graphs = Graphs::new_with_markers(
         stream.clone(),
         Arc::clone(kernels),
         pool.region(RunnerId(0))?,
         inputs,
         rank.peaks.inputs,
         2,
+        markers.cloned(),
     )?;
     // The planning region the rank's load planning pass grew is the runner's from here on, and
     // what the pass planned seeds its worker's capture thread, so the warm-up only captures.
@@ -497,6 +515,7 @@ fn open_rank(
         member,
         kernels,
     )?;
+    runner.set_store(Arc::clone(store));
     if rank.has_content {
         runner.set_content()?;
     }
@@ -910,11 +929,31 @@ fn session_group(rank: &LoadedRank, layout: &Open) -> Result<GroupId> {
 ///
 /// A rank whose runner was taken, registers that cannot be mapped, or a worker that cannot
 /// start.
+#[cfg(test)]
 pub(crate) fn spawn(
     ranks: &mut [LoadedRank],
     (layout, opened): (&Open, &Opened),
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
+    spawn_with(
+        ranks,
+        (layout, opened),
+        registers,
+        remotes,
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+}
+
+/// [`spawn`] with explicit epoch-owned range `markers` and `nvtx_ranges` flag.
+pub(crate) fn spawn_with(
+    ranks: &mut [LoadedRank],
+    (layout, opened): (&Open, &Opened),
+    registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
+    remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    markers: Option<Arc<crate::profiling::markers::Markers>>,
+    nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(Arc<Route>, Vec<Arc<Worker>>)> {
     // The pages of one block of each class: a context class's shapes, and none stated for a
     // class of units, whose block is a page on each rank that backs it.
@@ -1034,13 +1073,15 @@ pub(crate) fn spawn(
             .iter()
             .find(|group| group.group() == *id)
             .context("every placed group has a watermark")?;
-        let worker = Worker::spawn(
+        let worker = Worker::spawn_with(
             device,
             runners,
             Arc::clone(&rank.kernels),
             tables,
             Arc::clone(group_watermark),
             *place,
+            markers.clone(),
+            Arc::clone(&nvtx_ranges),
         )?;
         workers.push(Arc::new(worker));
     }

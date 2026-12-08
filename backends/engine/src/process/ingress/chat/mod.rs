@@ -172,14 +172,20 @@ impl ChatEngine {
     /// The chat engine of the deployment `config` states: its checkpoint and the base release
     /// it continues, whether it serves video, its context length and its chat options
     /// ([`Self::load`]). Every engine loads it before it starts serving, its tokenizer read once.
-    pub(in crate::process) fn of(config: &proto::config::EngineConfig) -> Self {
+    pub(in crate::process) fn of(
+        config: &proto::config::EngineConfig,
+        store: std::sync::Arc<crate::stats::Store>,
+        egress: std::sync::Arc<dyn registry::Egress>,
+    ) -> Self {
         let model = &config.model;
-        Self::load(
+        Self::load_with_store(
             Path::new(&model.model),
             model.base.as_deref().map(Path::new),
             crate::process::ingress::video::serves(config),
             model.max_model_len,
             &config.chat,
+            store,
+            egress,
         )
     }
 
@@ -193,12 +199,33 @@ impl ChatEngine {
     /// recorded and surfaced to text-tokenizing callers. A deployment that serves `video` lends
     /// its processors the checkpoint's vocabulary ([`Processors::new`]), and every processor
     /// renders and parses as the deployment's `chat` options state.
+    #[cfg(test)]
     pub(super) fn load(
         checkpoint_dir: &Path,
         base: Option<&Path>,
         video: bool,
         configured_max_model_len: u32,
         chat: &hlse::processor::ChatOptions,
+    ) -> Self {
+        Self::load_with_store(
+            checkpoint_dir,
+            base,
+            video,
+            configured_max_model_len,
+            chat,
+            std::sync::Arc::new(crate::stats::Store::new()),
+            std::sync::Arc::new(registry::Unreachable),
+        )
+    }
+
+    fn load_with_store(
+        checkpoint_dir: &Path,
+        base: Option<&Path>,
+        video: bool,
+        configured_max_model_len: u32,
+        chat: &hlse::processor::ChatOptions,
+        store: std::sync::Arc<crate::stats::Store>,
+        egress: std::sync::Arc<dyn registry::Egress>,
     ) -> Self {
         let config_text = read_optional(checkpoint_dir, CONFIG);
         let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
@@ -247,7 +274,7 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            processors: Processors::new(checkpoint_dir, base, video, chat),
+            processors: Processors::with_store(checkpoint_dir, base, video, chat, store, egress),
             generation_config,
             max_model_len,
             max_token_id,
