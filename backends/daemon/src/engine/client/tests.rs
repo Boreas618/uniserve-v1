@@ -18,6 +18,7 @@ fn request(max_tokens: usize) -> Request {
         adapter: 0,
         transfer: false,
         lend: None,
+        extras: Default::default(),
     }
     .into()
 }

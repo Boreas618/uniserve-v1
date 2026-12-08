@@ -23,6 +23,7 @@ fn text_request() -> Request {
         adapter: 0,
         transfer: false,
         lend: None,
+        extras: Default::default(),
     }
     .into()
 }
