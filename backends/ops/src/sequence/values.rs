@@ -29,7 +29,17 @@ use crate::{Error, Result};
 /// For a type other than F32, BF16 or F16: a packed or integer type has no rounding from a real
 /// number that a host producer may choose for it.
 pub fn encode(dtype: DType, values: &[f32]) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
+    let width = match dtype {
+        DType::F32 => 4,
+        DType::BF16 | DType::F16 => 2,
+        other => {
+            return Err(Error::Shape(format!(
+                "real numbers are encoded as f32, bf16 or f16, not {}",
+                abi::name(other)
+            )));
+        }
+    };
+    let mut bytes = Vec::with_capacity(values.len() * width);
     match dtype {
         DType::F32 => values
             .iter()
@@ -40,12 +50,7 @@ pub fn encode(dtype: DType, values: &[f32]) -> Result<Vec<u8>> {
         DType::F16 => values
             .iter()
             .for_each(|value| bytes.extend_from_slice(&f16::from_f32(*value).to_le_bytes())),
-        other => {
-            return Err(Error::Shape(format!(
-                "real numbers are encoded as f32, bf16 or f16, not {}",
-                abi::name(other)
-            )));
-        }
+        _ => unreachable!(),
     }
     Ok(bytes)
 }

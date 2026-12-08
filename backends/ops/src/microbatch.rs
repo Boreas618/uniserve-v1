@@ -73,7 +73,10 @@ pub fn interleave<T, E: From<Error>>(
     mut part: impl FnMut(usize) -> std::result::Result<T, E>,
 ) -> std::result::Result<Vec<T>, E> {
     let context = context::current("a cut step")?;
-    if parts <= 1 {
+    if parts == 0 {
+        return Ok(Vec::new());
+    }
+    if parts == 1 {
         return Ok(vec![part(0)?]);
     }
 
@@ -85,40 +88,45 @@ pub fn interleave<T, E: From<Error>>(
         _ => None,
     };
     {
-        let mut state = context.state();
-        if state.order.is_some() {
+        let mut order = context.order();
+        if order.is_some() {
             return Err(E::from(Error::Unsupported {
                 operation: "a cut step",
                 reason: "a part of a cut step is cut again".to_owned(),
             }));
         }
-        state.order = Some(Box::new(Order::new(parts, stream.as_ref())?));
+        *order = Some(Order::new(parts, stream.as_ref())?);
+    }
+
+    struct Cleanup<'a> {
+        context: &'a context::Context,
+    }
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.context.allocator().end_parts();
+            *self.context.order() = None;
+        }
     }
 
     let allocator = context.allocator();
     allocator.begin_parts(parts);
-    let computed = (|| {
-        let mut outputs = Vec::with_capacity(parts);
-        for index in 0..parts {
-            allocator.enter_part(index);
-            with_order(|order| order.begin(index))?;
+    let _cleanup = Cleanup { context: &context };
+    let mut outputs = Vec::with_capacity(parts);
+    for index in 0..parts {
+        allocator.enter_part(index);
+        with_order(|order| order.begin(index))?;
 
-            outputs.push(part(index)?);
-            with_order(Order::end)?;
-        }
-        with_order(Order::finish)?;
-        Ok(outputs)
-    })();
-
-    allocator.end_parts();
-    context.state().order = None;
-    computed
+        outputs.push(part(index)?);
+        with_order(Order::end)?;
+    }
+    with_order(Order::finish)?;
+    Ok(outputs)
 }
 
 /// Runs `launch`, a collective, as the `collective` unit of the part being computed when a cut
 /// step's parts compute (module documentation), and as it is otherwise.
 pub(crate) fn ordered<T>(collective: Collective, launch: impl FnOnce() -> Result<T>) -> Result<T> {
-    let active = context::installed().is_some_and(|context| context.state().order.is_some());
+    let active = context::installed().is_some_and(|context| context.order().is_some());
     if !active {
         return launch();
     }
@@ -132,7 +140,7 @@ pub(crate) fn ordered<T>(collective: Collective, launch: impl FnOnce() -> Result
 /// Refuses `collective`, one started beside the stream, inside a cut step's parts: the group's
 /// side stream orders its collectives as they are issued, which the parts' rotation does not.
 pub(crate) fn refuse_started(collective: &'static str) -> Result<()> {
-    let active = context::installed().is_some_and(|context| context.state().order.is_some());
+    let active = context::installed().is_some_and(|context| context.order().is_some());
     if !active {
         return Ok(());
     }
@@ -143,24 +151,19 @@ pub(crate) fn refuse_started(collective: &'static str) -> Result<()> {
     })
 }
 
-/// Runs `step` on the order of the context installed on the thread, holding its state's lock for
-/// that alone.
+/// Runs `step` on the order of the context installed on the thread, holding its order lock alone.
 fn with_order<T>(step: impl FnOnce(&mut Order) -> Result<T>) -> Result<T> {
     let context = context::current("a cut step")?;
-    let mut state = context.state();
-    let order = state
-        .order
-        .as_mut()
-        .and_then(|order| order.downcast_mut::<Order>())
-        .ok_or_else(|| Error::Collective {
-            collective: "interleave",
-            problem: "no cut step's parts are being computed".to_owned(),
-        })?;
+    let mut slot = context.order();
+    let order = slot.as_mut().ok_or_else(|| Error::Collective {
+        collective: "interleave",
+        problem: "no cut step's parts are being computed".to_owned(),
+    })?;
     step(order)
 }
 
 /// The order of a cut step's parts while they compute (module documentation).
-struct Order {
+pub(crate) struct Order {
     /// The parts of the step.
     parts: usize,
     /// The part whose forward is being computed.
@@ -360,5 +363,37 @@ impl Order {
             collective: "interleave",
             problem: format!("part {} of {}: {problem}", self.current, self.parts),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interleave;
+    use crate::{Context, Result};
+
+    #[test]
+    fn interleave_zero_parts_returns_empty_and_panic_cleans_up_order() {
+        let context = Context::meta(None);
+        let _guard = context.enter();
+
+        let empty: Vec<usize> = interleave(0, |_| -> Result<usize> {
+            panic!("part callback must not run for 0 parts");
+        })
+        .unwrap();
+        assert!(empty.is_empty());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = interleave(2, |idx| -> Result<usize> {
+                if idx == 1 {
+                    panic!("simulated part failure");
+                }
+                Ok(idx)
+            });
+        }));
+        assert!(panicked.is_err());
+
+        // Order and allocator parts must be cleaned up on unwind so subsequent interleave works.
+        let recovered: Vec<usize> = interleave(2, |idx| -> Result<usize> { Ok(idx + 10) }).unwrap();
+        assert_eq!(recovered, [10, 11]);
     }
 }

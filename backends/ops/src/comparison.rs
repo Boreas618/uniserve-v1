@@ -36,11 +36,57 @@ use platform::{Lease, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::allocator::ALIGNMENT;
-pub(crate) use crate::kernel::DIFFERENCES_AREA;
-pub use crate::kernel::shadow_bytes as bytes;
-use crate::kernel::{DIFFERENCE_BYTES, PENDING_PAIRS, Packages, whole_bytes};
+use crate::kernel::Packages;
 use crate::{Error, Result, context};
 use crate::{Extents, Operand, Span};
+
+/// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the
+/// reference's largest magnitude (`difference`).
+const DIFFERENCE_BYTES: u64 = 8;
+
+/// The pairs whose differences a comparison's region holds at its start until they are read.
+const PENDING_PAIRS: u64 = 4096;
+
+/// The bytes at the start of a comparison's region its pending differences take
+/// ([`PENDING_PAIRS`]); a call's shadow outputs are carved after them.
+pub(crate) const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
+
+/// Whole-byte extent of `real` for shadow output allocation.
+pub(crate) fn whole_bytes(real: &Operand) -> Result<u64> {
+    let width = crate::abi::bytes(real.dtype).ok_or_else(|| {
+        Error::Shape(format!(
+            "{} elements have no whole-byte size; a shadow output cannot address them",
+            crate::abi::name(real.dtype)
+        ))
+    })?;
+    real.numel()
+        .checked_mul(width)
+        .ok_or_else(|| Error::Shape("shadow output byte length overflows u64".to_owned()))
+}
+
+/// The bytes a comparison's region takes for one call that writes `written`, each tensor's bytes
+/// and the bound of what the call writes of it: the differences area its pending differences
+/// take (`PENDING_PAIRS`), then the shadow outputs of the tensors, each from an [`ALIGNMENT`]
+/// boundary: what a profile run records of every call, which sizes the region. A tensor the call
+/// writes whole (no bound) takes its bytes once, the shadow output its candidate writes; a tensor
+/// the call writes part of, at most the bytes its bound states ([`crate::Extents::bounds`]),
+/// takes that bound twice, the parts it kept before the call (and the reference's after it) and
+/// the candidate's ([`Comparison::lend`]). A tensor of elements of no whole-byte size is never
+/// lent, and its caller states none.
+pub fn bytes(written: impl IntoIterator<Item = (u64, Option<u64>)>) -> u64 {
+    let areas = written.into_iter().flat_map(|(whole, bound)| match bound {
+        None => [Some(whole), None],
+        Some(bound) => [Some(whole.min(bound)); 2],
+    });
+    let areas = areas.flatten();
+    let (end, areas) = areas.fold((0_u64, 0_u64), |(end, areas), bytes| {
+        (end.next_multiple_of(ALIGNMENT) + bytes, areas + 1)
+    });
+    match areas {
+        0 => 0,
+        _ => DIFFERENCES_AREA + end,
+    }
+}
 
 /// What a diagnostic forward compared: its compared calls, the largest difference among them,
 /// and the function whose call differed most (`NaN` and that function when a call's output was
@@ -527,8 +573,14 @@ impl Comparison {
                 available: DIFFERENCES_AREA.min(self.capacity()),
             });
         }
-        if self.pending_pairs + count > PENDING_PAIRS {
-            self.read_pending(stream)?;
+        if self.pending_pairs + count > PENDING_PAIRS
+            && let Err(error) = self.read_pending(stream)
+        {
+            // Defer refusal until `Comparison::finish` so peer TP ranks complete every collective
+            // before aborting the diagnostic forward.
+            self.tally.exit_call();
+            self.tally.record_refusal(error);
+            return Ok(None);
         }
         let first = self.pending_pairs;
         let differences = self
@@ -560,9 +612,9 @@ impl Comparison {
     /// A page-locked buffer that cannot be allocated, or a copy or wait the driver refuses; the
     /// pending calls are then dropped unrecorded.
     fn read_pending(&mut self, stream: &Stream) -> Result<()> {
-        let pending = std::mem::take(&mut self.pending);
-        let bytes = (DIFFERENCE_BYTES * std::mem::take(&mut self.pending_pairs)) as usize;
+        let bytes = (DIFFERENCE_BYTES * self.pending_pairs) as usize;
         if bytes == 0 {
+            self.pending.clear();
             return Ok(());
         }
         let held = self.host.as_ref().map_or(0, |host| host.len());
@@ -584,6 +636,10 @@ impl Comparison {
             stream,
         )?
         .wait()?;
+
+        // Drain `pending` only once the device-to-host copy has succeeded.
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_pairs = 0;
 
         // SAFETY: the buffer is this comparison's own page-locked memory, read once the copy
         // into it completed.
@@ -761,9 +817,23 @@ pub fn compare(
     };
 
     let launched = {
+        struct RestoreKernels<'a> {
+            context: &'a context::Context,
+            paired: Option<Arc<crate::Generation>>,
+        }
+        impl Drop for RestoreKernels<'_> {
+            fn drop(&mut self) {
+                self.context.state().kernels = self.paired.take();
+            }
+        }
+
         let paired = context.state().kernels.replace(Arc::clone(&measured.kept));
+        let _restore = RestoreKernels {
+            context: &context,
+            paired,
+        };
         let _judge = crate::kernel::enter(Arc::clone(&measured.judge));
-        let launched = measured
+        measured
             .pairs
             .iter()
             .enumerate()
@@ -777,9 +847,7 @@ pub fn compare(
                     candidate: output.clone(),
                     out: Operand::leased(&out, DType::F32, &[2])?,
                 })
-            });
-        context.state().kernels = paired;
-        launched
+            })
     };
 
     lock(comparison).finish_call(key, reference, &measured, launched);
@@ -939,8 +1007,7 @@ impl context::Context {
     /// The comparison of an update's two sides the forwards under this context compute, or
     /// `None` outside a diagnostic forward ([`crate::comparison`]).
     pub fn set_comparison(&self, comparison: Option<Arc<Mutex<Comparison>>>) {
-        self.state().comparison =
-            comparison.map(|comparison| comparison as Arc<dyn std::any::Any + Send + Sync>);
+        self.state().comparison = comparison;
     }
 }
 
@@ -949,7 +1016,6 @@ impl context::Context {
 pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     let context = context::installed()?;
     let comparison = context.state().comparison.clone()?;
-    let comparison = Arc::downcast::<Mutex<Comparison>>(comparison).ok()?;
     let stream = context.stream()?.clone();
     Some((comparison, stream))
 }
@@ -968,14 +1034,9 @@ pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
 /// kept generation.
 pub fn keep(kept: bool) -> Result<()> {
     let context = context::current("a reference")?;
-    let comparison = context
-        .state()
-        .comparison
-        .clone()
-        .and_then(|comparison| Arc::downcast::<Mutex<Comparison>>(comparison).ok())
-        .ok_or(Error::NoContext {
-            operation: "a reference outside a diagnostic forward",
-        })?;
+    let comparison = context.state().comparison.clone().ok_or(Error::NoContext {
+        operation: "a reference outside a diagnostic forward",
+    })?;
     let mut comparison = lock(&comparison);
     let mut state = context.state();
     comparison.switch_generation(&mut state.kernels, kept)
@@ -988,7 +1049,6 @@ pub fn lock(comparison: &Mutex<Comparison>) -> std::sync::MutexGuard<'_, Compari
     comparison.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The bytes of `real`'s elements.
 /// A comparison's refusal of a call.
 fn refused(reason: String) -> Error {
     Error::Unsupported {

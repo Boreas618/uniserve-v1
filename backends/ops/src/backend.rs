@@ -12,20 +12,19 @@ use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Shape, Storage, Tensor};
 
-use crate::arange::Arange;
 use crate::base::{ALIGNMENT, Allocation};
 use crate::cast::Cast;
 use crate::context::{self, CudaRecording, MetaRecording};
 use crate::conv::Conv;
 use crate::copy_strided::CopyStrided;
-use crate::elementwise::{
+use crate::element::elementwise::{
     BinaryArgs, ElementwiseBinary, ElementwiseUnary, ElementwiseWhere, UnaryArgs, WhereArgs,
 };
 use crate::fill::Fill;
 use crate::gemm::{Gemm, WeightOrder};
 use crate::index::Index;
 use crate::reduce::Reduce;
-use crate::{Error, Op, Operand, Result, call, cast, conv, copy_strided, gemm, index, reduce};
+use crate::{Error, Operand, Result, call, cast, conv, copy_strided, gemm, index, reduce};
 use hlse::primitives::{Binary, Indexing, Reduction, Unary};
 
 // ---------------------------------------------------------------------------
@@ -468,20 +467,14 @@ impl CudaStorage {
         // A device operand carries its memory's lease, and a capture in progress holds it.
         let lease = self.lease().cloned();
         if let Some(lease) = &lease {
-            crate::base::hold(lease);
+            crate::base::hold(lease)?;
         }
         let operand = Operand::with_layout(lease, address, dtype, layout);
         // A kernel's operand is what its launch reads or writes, whether it reaches the launch
         // as an argument or inside a native call's structure: it folds into the fingerprint of
         // the call recorded (`crate::fingerprint`).
         context::fold_installed(|folder| {
-            folder.word(10);
-            folder.address(address);
-            folder.text(crate::abi::name(dtype));
-            for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
-                folder.word(*dim as u64);
-                folder.word(*stride as u64);
-            }
+            folder.materialized_operand(address, dtype, operand.dims(), operand.strides());
         });
         Ok(operand)
     }
@@ -740,11 +733,12 @@ pub fn meta_strided_at(
     ))
 }
 
-/// The elements a view of `shape` at `strides` reaches: the last element's offset plus one.
+/// The elements a view of `shape` at `strides` reaches: the last element's offset plus one, or
+/// zero for any empty view.
 ///
 /// # Errors
 ///
-/// [`Error::Shape`] for `strides` of another rank than `shape`.
+/// [`Error::Shape`] for `strides` of another rank than `shape` or overflowing stride arithmetic.
 fn strided_span(shape: &Shape, strides: &[usize]) -> Result<usize> {
     if strides.len() != shape.rank() {
         return Err(Error::Shape(format!(
@@ -752,13 +746,20 @@ fn strided_span(shape: &Shape, strides: &[usize]) -> Result<usize> {
             shape.dims()
         )));
     }
-    Ok(shape
-        .dims()
-        .iter()
-        .zip(strides)
-        .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
-        .sum::<usize>()
-        + usize::from(shape.elem_count() > 0))
+    if shape.elem_count() == 0 {
+        return Ok(0);
+    }
+    let mut last = 0_usize;
+    for (&extent, &stride) in shape.dims().iter().zip(strides) {
+        let term = (extent - 1)
+            .checked_mul(stride)
+            .ok_or_else(|| Error::Shape(format!("stride span for {:?} overflows", shape.dims())))?;
+        last = last
+            .checked_add(term)
+            .ok_or_else(|| Error::Shape(format!("stride span for {:?} overflows", shape.dims())))?;
+    }
+    last.checked_add(1)
+        .ok_or_else(|| Error::Shape(format!("element span for {:?} overflows", shape.dims())))
 }
 
 /// The GPU of `device`, which a tensor over lent memory is on.
@@ -858,22 +859,6 @@ pub fn operand(tensor: &Tensor) -> Result<Operand> {
 // ---------------------------------------------------------------------------
 // Tensor-library primitives
 // ---------------------------------------------------------------------------
-
-/// The operators only the primitives launch: the generic elementwise, conversion, copy, fill,
-/// position, gather and reduction operators of the module's table. A product and a convolution are
-/// primitives too, and their operators (`gemm`, the convolutions) are also the fused operators a
-/// layer launches itself.
-pub const GENERIC_OPERATORS: [&str; 9] = [
-    Arange::NAME,
-    Cast::NAME,
-    CopyStrided::NAME,
-    ElementwiseBinary::NAME,
-    ElementwiseUnary::NAME,
-    ElementwiseWhere::NAME,
-    Fill::NAME,
-    Index::NAME,
-    Reduce::NAME,
-];
 
 /// A new contiguous storage of `shape` elements of `dtype` from the thread's context, with its
 /// kernel argument.
@@ -1024,7 +1009,7 @@ impl CudaStorage {
         let rhs = Self::of(rhs)?.operand(rhs_layout)?;
         let (storage, out) = output(
             lhs_layout.shape(),
-            crate::elementwise::output(function, self.dtype()),
+            crate::element::elementwise::output(function, self.dtype()),
         )?;
 
         if out.numel() > 0 {
@@ -1819,5 +1804,19 @@ mod device_tests {
                 ordinal: 0
             }
         );
+    }
+
+    #[test]
+    fn meta_view_aliases_storage_and_operand_respects_view_dtype() {
+        let context = crate::Context::meta(None);
+        let _guard = context.enter();
+        let base = crate::meta_tensor((4, 8), tensor::DType::U8).unwrap();
+        let viewed = base.view(tensor::DType::F32).unwrap();
+        assert!(base.same_storage(&viewed));
+        assert_eq!(viewed.dims(), &[4, 2]);
+        assert_eq!(viewed.dtype(), tensor::DType::F32);
+        let op = crate::operand(&viewed).unwrap();
+        assert_eq!(op.dtype, tensor::DType::F32);
+        assert_eq!(op.address(), crate::operand(&base).unwrap().address());
     }
 }

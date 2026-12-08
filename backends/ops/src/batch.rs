@@ -352,6 +352,57 @@ impl ForwardBatch {
             ));
         }
 
+        if let Some(parents) = &self.parents
+            && (parents.elem_count() != tokens || parents.dtype() != DType::I32)
+        {
+            return Err(Error::shape(
+                OWNER,
+                format!(
+                    "parents is {} {} elements, {tokens} i32 expected",
+                    parents.elem_count(),
+                    crate::abi::name(parents.dtype())
+                ),
+            ));
+        }
+
+        if let Some(draws) = &self.draws
+            && (!matches!(draws.dims(), &[rows_drawn, cols] if rows_drawn >= 2 && cols == tokens)
+                || draws.dtype() != DType::F32)
+        {
+            return Err(Error::shape(
+                OWNER,
+                format!(
+                    "draws is {} {:?}, f32 [>=2, {tokens}] expected",
+                    crate::abi::name(draws.dtype()),
+                    draws.dims()
+                ),
+            ));
+        }
+
+        if let Some(content) = &self.content {
+            if content.marks.dims() != [tokens, 1] || content.marks.dtype() != DType::U8 {
+                return Err(Error::shape(
+                    OWNER,
+                    format!(
+                        "content.marks is {} {:?}, u8 [{tokens}, 1] expected",
+                        crate::abi::name(content.marks.dtype()),
+                        content.marks.dims()
+                    ),
+                ));
+            }
+            for (name, field) in &content.fields {
+                if field.dims().first().copied() != Some(tokens) {
+                    return Err(Error::shape(
+                        OWNER,
+                        format!(
+                            "content field `{name}` is {:?}, leading axis {tokens} expected",
+                            field.dims()
+                        ),
+                    ));
+                }
+            }
+        }
+
         self.check_state()?;
 
         match (&self.token_ids, &self.token_history) {
@@ -461,6 +512,16 @@ impl ForwardBatch {
                 .transpose()
         };
 
+        let token_history = match &self.token_history {
+            None => None,
+            // Verification batches may supply `[tokens, width]` (one history row per packed token)
+            // instead of `[rows, width]`; slice along the matching granularity.
+            Some(history) if history.dims().first().copied() == Some(self.tokens()) => {
+                Some(history.narrow(0, start, tokens)?)
+            }
+            Some(history) => Some(history.narrow(0, first, count)?),
+        };
+
         Ok(Self {
             positions: self.positions.narrow(0, start, tokens)?,
             seq_lens: self.seq_lens.narrow(0, first, count)?,
@@ -484,7 +545,7 @@ impl ForwardBatch {
                 })
                 .transpose()?,
             token_ids: by_token(&self.token_ids)?,
-            token_history: by_row(&self.token_history)?,
+            token_history,
             state_offsets: self.state_offsets.as_ref().map(offsets).transpose()?,
             state_lens: by_row(&self.state_lens)?,
             state_pages: pages(&self.state_pages, (first, count))?,
@@ -496,7 +557,7 @@ impl ForwardBatch {
             // The table the rows' tokens name rows of is the batch's whole.
             draft: self.draft.clone(),
             draft_rows: by_token(&self.draft_rows)?,
-            // `[2, tokens]`: each draw's row, its part's tokens laid out whole.
+            // `[2 + drafts, tokens]`: each draw's row, its part's tokens laid out whole.
             draws: self
                 .draws
                 .as_ref()
@@ -758,7 +819,6 @@ impl ExpertExchange {
     }
 }
 
-/// The patch rows of a vision tower, as the processor lays them out.
 #[cfg(test)]
 mod tests {
     use tensor::{DType, Device, Tensor};
@@ -859,5 +919,48 @@ mod tests {
         let mut empty = batch(4);
         empty.num_tokens = 0;
         assert!(empty.check().is_err());
+
+        // Parents, draws, and content layouts are checked against `tokens`.
+        let mut bad_parents = batch(4);
+        bad_parents.parents = Some(column(DType::U32, 4));
+        assert!(bad_parents.check().is_err());
+
+        let mut bad_draws = batch(4);
+        bad_draws.draws = Some(Tensor::zeros((1, 4), DType::F32, &Device::Cpu).unwrap());
+        assert!(bad_draws.check().is_err());
+
+        let mut ok_draws = batch(4);
+        ok_draws.draws = Some(Tensor::zeros((3, 4), DType::F32, &Device::Cpu).unwrap());
+        ok_draws.check().expect("[2 + drafts, tokens] f32 passes");
+
+        let mut bad_content = batch(4);
+        bad_content.content = Some(ContentBatch {
+            fields: vec![(
+                "vision".to_owned(),
+                Tensor::zeros((3, 8), DType::F32, &Device::Cpu).unwrap(),
+            )],
+            marks: Tensor::zeros((4, 1), DType::U8, &Device::Cpu).unwrap(),
+        });
+        assert!(bad_content.check().is_err());
+    }
+
+    #[test]
+    fn part_slices_per_token_history_by_token_range_in_verification_steps() {
+        let mut verify = batch(4);
+        verify.num_tokens = 12;
+        verify.positions = column(DType::I32, 12);
+        verify.logits_rows = column(DType::U32, 12);
+        verify.token_ids = Some(column(DType::U32, 12));
+        // Verification step with `[tokens, width]` history: row i holds value i.
+        let data: Vec<u32> = (0_u32..24).collect();
+        verify.token_history = Some(Tensor::from_vec(data, (12, 2), &Device::Cpu).unwrap());
+        verify.check().unwrap();
+
+        let second_half = verify.part(2..4).unwrap();
+        let hist = second_half.token_history.unwrap();
+        assert_eq!(hist.dims(), &[6, 2]);
+        // Rows 2..4 with span 3 correspond to tokens 6..12 (values 12..24).
+        let values: Vec<u32> = hist.flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(values, (12_u32..24).collect::<Vec<_>>());
     }
 }

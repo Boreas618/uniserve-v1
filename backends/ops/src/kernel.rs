@@ -34,7 +34,8 @@ mod interface;
 mod tests;
 
 pub use interface::{
-    Args, Argument, Entered, Extents, Listed, Op, Operand, PACKAGE, Packages, Span, elements, enter,
+    Args, Argument, Entered, Extents, Listed, Op, Operand, PACKAGE, Packages, Span, Written,
+    elements, enter,
 };
 pub(crate) use interface::{current_packages, join};
 
@@ -380,22 +381,14 @@ pub struct Arguments {
     operator: &'static str,
     /// The words in the order the operator packed them.
     stated: Vec<Word>,
-    // One allocation per parameter on purpose: the driver's parameter array points into these
-    // words, so their addresses must not change when a later parameter is written.
-    #[expect(
-        clippy::vec_box,
-        reason = "the driver reads the words through pointers, so each word keeps its address"
-    )]
-    words: Vec<Box<u64>>,
+    /// Single contiguous backing buffer populated completely (declared words plus trailing global
+    /// and profile scratch slots) before `parameters` pointers are built into it.
+    words: Vec<u64>,
     /// The global scratch address, for a kernel whose metadata asks for one.
     scratch: Option<u64>,
-    /// The word the scratch address is read from at launch.
-    scratch_slot: Box<u64>,
-    /// The word the profile scratch address is read from at launch.
-    profile_slot: Box<u64>,
     parameters: Vec<*mut c_void>,
     /// The address of the first view of no lease packed while a capture is in progress, which
-    /// the launch refuses ([`crate::context::hold_operand`]).
+    /// the launch refuses ([`hold_operand`]).
     unleased: Option<u64>,
 }
 
@@ -528,8 +521,6 @@ impl Arguments {
             stated: Vec::new(),
             words: Vec::new(),
             scratch: None,
-            scratch_slot: Box::new(0),
-            profile_slot: Box::new(0),
             parameters: Vec::new(),
             unleased: None,
         }
@@ -639,25 +630,24 @@ impl Arguments {
         }
 
         let words = self.check(metadata)?;
+        // Populate the entire word buffer (declared parameters + global scratch + profile scratch)
+        // in one contiguous allocation before taking raw pointers into its elements.
         self.words.clear();
-        self.words.extend(words.into_iter().map(Box::new));
+        self.words.reserve(words.len() + 2);
+        self.words.extend(words);
+        // A cubin module takes two parameters after its own signature, which the compiler's
+        // launcher appends and its PTX declares whatever their size is: the global scratch address
+        // and the profile scratch address.
+        self.words.push(self.scratch.unwrap_or(0));
+        self.words.push(0);
+
         self.parameters.clear();
+        self.parameters.reserve(self.words.len());
         self.parameters.extend(
             self.words
                 .iter_mut()
-                .map(|word| word.as_mut() as *mut u64 as *mut c_void),
+                .map(|word| std::ptr::from_mut(word).cast::<c_void>()),
         );
-        // A cubin module takes two parameters after its own signature, which the compiler's
-        // launcher appends and its PTX declares whatever their size is: the global scratch address
-        // and the profile scratch address. They are values the driver reads at launch, exactly like
-        // the packed words above, so they are passed through slots of their own that outlive this
-        // call.
-        *self.scratch_slot = self.scratch.unwrap_or(0);
-        *self.profile_slot = 0;
-        self.parameters
-            .push(self.scratch_slot.as_mut() as *mut u64 as *mut c_void);
-        self.parameters
-            .push(self.profile_slot.as_mut() as *mut u64 as *mut c_void);
         Ok(&mut self.parameters)
     }
 
@@ -775,8 +765,9 @@ impl Arguments {
     }
 }
 
-/// Packed C-aligned native call bytes and the optional `(offset, len)` span of its error buffer.
-pub(crate) type PackedNativeCall = (Vec<u8>, Option<(usize, usize)>);
+/// Packed 8-byte-aligned C native call storage and the optional `(offset, len)` span of its error
+/// buffer.
+pub(crate) type PackedNativeCall = (Vec<u64>, Option<(usize, usize)>);
 
 /// Launch signature metadata written beside a native library (`metadata.json` beside `module.so`),
 /// enabling positional [`crate::compute::Arg`] packing into the C entry's `#[repr(C)]` call
@@ -935,9 +926,6 @@ impl NativeMetadata {
                 // `bias = None` in `gemm`). Non-zero integers remain refused so packages cannot
                 // forge arbitrary device addresses.
                 (Reads::Address { .. }, Value::Integer(0)) => Some(0),
-                // WASM launches pass `f32` scalars; widening `f32` into `double` (`fp64`) fields
-                // such as `hlse_dense_attention_call::scale` is lossless.
-                (Reads::F64, Value::F32(v)) => Some(f64::from(v).to_bits()),
                 _ => reads.encode(value),
             };
             let Some(word) = word else {
@@ -964,8 +952,34 @@ impl NativeMetadata {
         };
         let tail_pad = (max_align - (buffer.len() % max_align)) % max_align;
         buffer.resize(buffer.len() + tail_pad, 0);
-        Ok((buffer, error_span))
+        // Copy into 8-byte aligned `Vec<u64>` so C++ entries dereferencing 8-byte aligned pointer
+        // or `int64_t` fields never observe unaligned addresses.
+        let word_count = buffer.len().div_ceil(8);
+        let mut words = Vec::with_capacity(word_count);
+        for chunk in buffer.chunks(8) {
+            let mut lane = [0_u8; 8];
+            lane[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_ne_bytes(lane));
+        }
+        Ok((words, error_span))
     }
+}
+
+/// Reads a NUL-terminated error message from an 8-byte-aligned packed native call buffer.
+fn read_packed_error(words: &[u64], offset: usize, len: usize) -> Option<String> {
+    let end = offset.checked_add(len)?;
+    if end > words.len().checked_mul(8)? {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len);
+    for idx in offset..end {
+        let byte = words[idx / 8].to_ne_bytes()[idx % 8];
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parses an inline fixed-size byte array declaration such as `"char[512]"`.
@@ -1063,7 +1077,11 @@ impl Image {
     /// opting in (the device's `MaxSharedMemoryPerBlock`) has its function's limit raised here,
     /// once, before any launch: the launch path never sets an attribute, so nothing an operator
     /// does can surprise a capture.
-    pub fn load_cubin(device: &Device, image: &[u8], metadata: CubinMetadata) -> Result<Self> {
+    pub(crate) fn load_cubin(
+        device: &Device,
+        image: &[u8],
+        metadata: CubinMetadata,
+    ) -> Result<Self> {
         let library = Library::load(device, image)?;
         let function = library.kernel(&metadata.name)?;
         let default_limit = device
@@ -1128,7 +1146,7 @@ impl Image {
     }
 
     /// Wraps a native library with optional [`NativeMetadata`] for unified positional `launch`.
-    pub fn load_native_with_metadata(
+    pub(crate) fn load_native_with_metadata(
         library: NativeLibrary,
         entry: &str,
         metadata: Option<NativeMetadata>,
@@ -1164,7 +1182,7 @@ impl Image {
     /// [`Error::KernelForm`] for a cubin kernel, [`Error::Platform`] when the library does not
     /// export `entry`, [`Error::Metadata`] for a directory that is not a C string, and
     /// [`Error::Native`] with the entry's message when it refuses the directory.
-    pub fn load_directory(&self, entry: &str, directory: &std::path::Path) -> Result<()> {
+    pub(crate) fn load_directory(&self, entry: &str, directory: &std::path::Path) -> Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
 
         let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
@@ -1337,7 +1355,7 @@ impl Image {
     /// Calls this native module's entry with positional [`crate::compute::Arg`] values packed into
     /// its C call struct according to [`NativeMetadata`], on `stream` (or null stream in host-only
     /// unit tests).
-    pub fn native_positional(
+    pub(crate) fn native_positional(
         &self,
         arguments: &[crate::compute::Arg<'_>],
         stream: Option<&Stream>,
@@ -1365,8 +1383,8 @@ impl Image {
         let status = match stream {
             Some(stream) => stream
                 .with_context(|| {
-                    // SAFETY: `ptr` points to a C-aligned buffer matching the module's declared
-                    // `NativeMetadata` signature for the duration of this synchronous FFI call.
+                    // SAFETY: `ptr` points to an 8-byte-aligned C buffer matching the module's
+                    // declared `NativeMetadata` signature for the duration of this FFI call.
                     unsafe { (entry.function)(ptr.cast_const(), stream_handle(stream)) }
                 })
                 .map_err(Error::Platform)?,
@@ -1379,14 +1397,7 @@ impl Image {
         if status == 0 {
             return Ok(());
         }
-        let message = error_span.and_then(|(offset, len)| {
-            let slice = buffer.get(offset..offset + len)?;
-            let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            if nul == 0 {
-                return None;
-            }
-            Some(String::from_utf8_lossy(&slice[..nul]).into_owned())
-        });
+        let message = error_span.and_then(|(offset, len)| read_packed_error(&buffer, offset, len));
         Err(Error::Native {
             entry: entry.name().to_owned(),
             status,
@@ -1457,17 +1468,27 @@ impl Image {
                         entry.name()
                     ))
                 })?;
-                let (mut buffer, error_span) = meta.pack_positional(positional)?;
-                let pointer = buffer.as_mut_ptr().cast::<c_void>();
+                let (words, error_span) = meta.pack_positional(positional)?;
+                // `Cell<u64>` preserves 8-byte alignment and interior-mutability provenance so
+                // `message` reads written error bytes safely without raw slice reconstruction.
+                let cells: Vec<std::cell::Cell<u64>> =
+                    words.into_iter().map(std::cell::Cell::new).collect();
+                let pointer = cells.as_ptr().cast::<c_void>().cast_mut();
                 let message = || {
                     let (offset, len) = error_span?;
-                    // SAFETY: the entry returned before this reads the buffer it wrote, which
-                    // `pack_positional` sized past the error span.
-                    let bytes =
-                        unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), offset + len) };
-                    let slice = bytes.get(offset..)?;
-                    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-                    (nul > 0).then(|| String::from_utf8_lossy(&slice[..nul]).into_owned())
+                    let end = offset.checked_add(len)?;
+                    if end > cells.len().checked_mul(8)? {
+                        return None;
+                    }
+                    let mut bytes = Vec::with_capacity(len);
+                    for idx in offset..end {
+                        let byte = cells[idx / 8].get().to_ne_bytes()[idx % 8];
+                        if byte == 0 {
+                            break;
+                        }
+                        bytes.push(byte);
+                    }
+                    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
                 };
                 body(pointer, &message).map(Some)
             }
@@ -1525,10 +1546,7 @@ pub(crate) fn hold_operand(operand: &Operand) -> Result<()> {
         return Ok(());
     }
     match operand.lease() {
-        Some(lease) => {
-            crate::base::hold(lease);
-            Ok(())
-        }
+        Some(lease) => crate::base::hold(lease),
         None if operand.address() == 0 => Ok(()),
         None => Err(Error::Unleased {
             address: operand.address(),
@@ -1536,58 +1554,9 @@ pub(crate) fn hold_operand(operand: &Operand) -> Result<()> {
     }
 }
 
-/// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the
-/// reference's largest magnitude (`difference`).
-pub(crate) const DIFFERENCE_BYTES: u64 = 8;
-
-/// The pairs whose differences a comparison's region holds at its start until they are read.
-pub(crate) const PENDING_PAIRS: u64 = 4096;
-
-/// The bytes at the start of a comparison's region its pending differences take
-/// ([`PENDING_PAIRS`]); a call's shadow outputs are carved after them.
-pub(crate) const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
-
-/// Whole-byte extent of `real` for shadow output allocation.
-pub(crate) fn whole_bytes(real: &Operand) -> Result<u64> {
-    let width = crate::abi::bytes(real.dtype).ok_or_else(|| {
-        Error::Shape(format!(
-            "{} elements have no whole-byte size; a shadow output cannot address them",
-            crate::abi::name(real.dtype)
-        ))
-    })?;
-    Ok(real.numel() * width)
-}
-
-/// The bytes a comparison's region takes for one call that writes `written`, each tensor's bytes
-/// and the bound of what the call writes of it: the differences area its pending differences
-/// take ([`PENDING_PAIRS`]), then the shadow outputs of the tensors, each from an
-/// [`crate::base::ALIGNMENT`] boundary: what a profile run records of every call, which sizes the
-/// region. A tensor the call writes whole (no bound) takes its bytes once, the shadow output its
-/// candidate writes; a tensor the call writes part of, at most the bytes its bound states
-/// ([`crate::Extents::bounds`]), takes that bound twice, the parts it kept before the call (and
-/// the reference's after it) and the candidate's ([`crate::Comparison::lend`]). A tensor of
-/// elements of no whole-byte size is never lent, and its caller states none.
-pub fn shadow_bytes(written: impl IntoIterator<Item = (u64, Option<u64>)>) -> u64 {
-    let areas = written.into_iter().flat_map(|(whole, bound)| match bound {
-        None => [Some(whole), None],
-        Some(bound) => [Some(whole.min(bound)); 2],
-    });
-    let areas = areas.flatten();
-    let (end, areas) = areas.fold((0_u64, 0_u64), |(end, areas), bytes| {
-        (
-            end.next_multiple_of(crate::base::ALIGNMENT) + bytes,
-            areas + 1,
-        )
-    });
-    match areas {
-        0 => 0,
-        _ => DIFFERENCES_AREA + end,
-    }
-}
-
 /// How a call a package's module makes itself of an operator the base knows the arguments of
 /// states what it writes of its tensors, for the operator at `key`: the call's [`Extents`] made
-/// from its arguments as the operator's kernel takes them ([`Args::list`](crate::Args::list)),
+/// from its arguments as the operator's kernel takes them ([`Args::list`]),
 /// for an operator whose call writes part of its tensors (`copy_pages`, and the shared layers'
 /// `index_put`); `None` for every other, whose call may write every element of each. The made
 /// extents fail for a call of other arguments than the operator's.

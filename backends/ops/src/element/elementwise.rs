@@ -70,7 +70,7 @@ crate::listed_enumerations!(Unary, Binary);
 /// The arguments of one `elementwise_unary`.
 #[derive(Clone, crate::Args)]
 #[listed]
-pub struct UnaryArgs {
+pub(crate) struct UnaryArgs {
     /// The values, at any strides.
     pub x: Operand,
     /// The result: the shape of `x`, contiguous, in its element type.
@@ -85,7 +85,7 @@ pub struct UnaryArgs {
 }
 
 /// `out[i] = f(x[i])` over a strided input.
-pub struct ElementwiseUnary;
+pub(crate) struct ElementwiseUnary;
 
 impl Op for ElementwiseUnary {
     const NAME: &'static str = "elementwise_unary";
@@ -95,7 +95,7 @@ impl Op for ElementwiseUnary {
 
 /// The element type `function` writes over inputs of `dtype`: `u8` for a comparison, the inputs'
 /// own otherwise.
-pub fn output(function: Binary, dtype: DType) -> DType {
+pub(crate) fn output(function: Binary, dtype: DType) -> DType {
     if function.compares() {
         DType::U8
     } else {
@@ -106,7 +106,7 @@ pub fn output(function: Binary, dtype: DType) -> DType {
 /// The arguments of one `elementwise_binary`.
 #[derive(Clone, crate::Args)]
 #[listed]
-pub struct BinaryArgs {
+pub(crate) struct BinaryArgs {
     /// The left operand, at any strides; a zero stride repeats an axis.
     pub lhs: Operand,
     /// The right operand, in the shape of `lhs`, at any strides.
@@ -119,7 +119,7 @@ pub struct BinaryArgs {
 }
 
 /// `out[i] = lhs[i] ∘ rhs[i]` over two strided inputs.
-pub struct ElementwiseBinary;
+pub(crate) struct ElementwiseBinary;
 
 impl Op for ElementwiseBinary {
     const NAME: &'static str = "elementwise_binary";
@@ -130,7 +130,7 @@ impl Op for ElementwiseBinary {
 /// The arguments of one `elementwise_where`.
 #[derive(Clone, crate::Args)]
 #[listed]
-pub struct WhereArgs {
+pub(crate) struct WhereArgs {
     /// The condition, at any strides, of `u8`, `u32` or `i64` elements: an element is taken from
     /// `on_true` where it is not zero.
     pub condition: Operand,
@@ -144,7 +144,7 @@ pub struct WhereArgs {
 }
 
 /// `out[i] = condition[i] ≠ 0 ? on_true[i] : on_false[i]` over three strided inputs.
-pub struct ElementwiseWhere;
+pub(crate) struct ElementwiseWhere;
 
 impl Op for ElementwiseWhere {
     const NAME: &'static str = "elementwise_where";
