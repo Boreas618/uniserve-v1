@@ -247,6 +247,23 @@ struct MatmulKeyHash {
 /// One cuBLASLt handle per device, created when the device is first used.
 class Handles {
  public:
+  ~Handles() { clear(); }
+
+  void clear() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    int device = 0;
+    const bool cuda_alive = cudaGetDevice(&device) == cudaSuccess;
+    if (cuda_alive) {
+      for (auto& [dev, handle] : handles_) {
+        (void)dev;
+        if (handle != nullptr) {
+          cublasLtDestroy(handle);
+        }
+      }
+    }
+    handles_.clear();
+  }
+
   cublasLtHandle_t of(int device, cublasStatus_t* status) {
     std::lock_guard<std::mutex> guard(mutex_);
     auto found = handles_.find(device);
@@ -275,6 +292,11 @@ Handles& handles() {
 /// The matmul cache: one matmul per shape and device, reused by every launch of it.
 class MatmulCache {
  public:
+  void clear() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    matmuls_.clear();
+  }
+
   Matmul* of(const MatmulKey& key, cublasLtHandle_t handle, std::string* error) {
     std::lock_guard<std::mutex> guard(mutex_);
     auto found = matmuls_.find(key);
@@ -982,4 +1004,9 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_f32_call* call, struct hlse_pl
     loaded().insert(scheduled.device, runs[at].key);
   }
   return 0;
+}
+
+extern "C" void hlse_unload() {
+  matmuls().clear();
+  handles().clear();
 }

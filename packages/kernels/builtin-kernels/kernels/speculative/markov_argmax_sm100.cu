@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <mutex>
 
+#include "hlse_device.h"
+#include "hlse_device_ops.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
@@ -55,7 +57,6 @@ static_assert(offsetof(hlse_dspark_markov_call, error) == 112,
 
 namespace {
 
-static constexpr int kMaxDevices = 16;
 static constexpr int kNumKernelSlots = 8;  // 4 single-tile + 4 multi-tile for BM in {8,16,32,64}
 
 struct DeviceState {
@@ -69,9 +70,9 @@ struct DeviceState {
   }
 };
 
-DeviceState& device_state(int device) {
-  static DeviceState states[kMaxDevices];
-  return states[device];
+DeviceState* device_state(int device) {
+  static hlse::PerDevice<DeviceState> states;
+  return states.of(device);
 }
 
 template <typename KernelFn>
@@ -187,29 +188,10 @@ __device__ __forceinline__ bool elect_one() {
   return pred != 0;
 }
 
-__device__ __forceinline__ void mbar_init(uint32_t addr, uint32_t count) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(addr), "r"(count) : "memory");
-}
-
-__device__ __forceinline__ void mbar_arrive(uint32_t addr) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(addr) : "memory");
-}
-
-__device__ __forceinline__ void mbar_expect_tx(uint32_t addr, uint32_t tx_bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-               :
-               : "r"(addr), "r"(tx_bytes)
-               : "memory");
-}
-
-__device__ __forceinline__ void mbar_wait(uint32_t addr, uint32_t phase) {
-  asm volatile(
-      "{ .reg .pred q; L_%=: mbarrier.try_wait.parity.shared::cta.b64 q, [%0], %1; "
-      "@!q bra.uni L_%=; }"
-      :
-      : "r"(addr), "r"(phase)
-      : "memory");
-}
+using hlse::mbar_arrive;
+using hlse::mbar_expect_tx;
+using hlse::mbar_init;
+using hlse::mbar_wait;
 
 __device__ __forceinline__ void tma_load_2d_hint(
     uint32_t dst_smem, const CUtensorMap* tmap, int c0, int c1, uint32_t mbar_smem, uint64_t hint) {
@@ -810,10 +792,14 @@ int32_t use_markov(hlse_dspark_markov_call* call, cudaStream_t stream) {
     return 0;
   }
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (cudaGetDevice(&device) != cudaSuccess) {
     return fail_markov(call, "markov_argmax: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
+  DeviceState* state_ptr = device_state(device);
+  if (state_ptr == nullptr) {
+    return fail_markov(call, "markov_argmax: invalid CUDA device");
+  }
+  DeviceState& state = *state_ptr;
 
   if (call->markov_embed_ptr == nullptr || call->prev_ids_ptr == nullptr ||
       call->markov_weight_ptr == nullptr || call->local_base_ptr == nullptr ||

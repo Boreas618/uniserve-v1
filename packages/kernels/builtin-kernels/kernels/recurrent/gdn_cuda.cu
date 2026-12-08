@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+#include "hlse_device_ops.cuh"
 #include "hlse_pdl.h"
 
 #ifndef HLSE_DTYPE
@@ -189,13 +190,7 @@ __device__ __forceinline__ void decay_and_step(
   beta = 1.0f / (1.0f + expf(-b));
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int d = 16; d >= 1; d >>= 1) {
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, d);
-  }
-  return v;
-}
+__device__ __forceinline__ float warp_sum(float v) { return hlse::warp_reduce_sum(v); }
 
 [[maybe_unused]] __device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

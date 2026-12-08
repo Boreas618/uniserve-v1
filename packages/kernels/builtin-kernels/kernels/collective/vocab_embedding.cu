@@ -24,6 +24,7 @@
 #include <exception>
 
 #include "vocab_embedding.h"
+#include "hlse_device.h"
 #include "hlse_plan.h"
 #include "hlse_pdl.h"
 
@@ -652,22 +653,12 @@ int32_t refuse(hlse_vocab_embedding_call* call, const char* message) {
 bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; }
 
 int ctas() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  static hlse::SmCountCache cache;
+  const int multiprocessors = cache.current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
 }
 
 template <typename... Args>

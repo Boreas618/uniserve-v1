@@ -18,6 +18,8 @@
 #include <exception>
 
 #include "all_gather_rms_norm.h"
+#include "hlse_device.h"
+#include "hlse_device_ops.cuh"
 #include "hlse_plan.h"
 #include "hlse_pdl.h"
 
@@ -218,27 +220,14 @@ __device__ __forceinline__ void gpu_mc_barrier_all(
   __syncthreads();
 }
 
-__device__ __forceinline__ float warp_reduce_sum_f32(float val) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    val += __shfl_xor_sync(0xffffffffu, val, offset);
-  }
-  return val;
-}
-
 __device__ __forceinline__ float block_reduce_sum_w32(
     float val, float* slot, int32_t warp, int32_t lane) {
-  const float w = warp_reduce_sum_f32(val);
+  const float w = hlse::warp_reduce_sum(val);
   if (lane == 0) {
     slot[warp] = w;
   }
   __syncthreads();
-  float total = slot[lane];
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    total += __shfl_xor_sync(0xffffffffu, total, offset);
-  }
-  return total;
+  return hlse::warp_reduce_sum(slot[lane]);
 }
 
 __device__ __forceinline__ uint32_t norm_scale_bf16x2(
@@ -611,22 +600,12 @@ int32_t refuse(hlse_all_gather_rms_norm_call* call, const char* message) {
 bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; }
 
 int ctas() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  static hlse::SmCountCache cache;
+  const int multiprocessors = cache.current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
 }
 
 template <typename... Args>
