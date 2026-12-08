@@ -1348,6 +1348,33 @@ pub(crate) struct Entry {
     pub(crate) import_top: usize,
 }
 
+impl Entry {
+    /// The request's progress past its committed positions is gone (it was preempted, a fault
+    /// of its group dropped its steps, or it ended): no question about it is open, the model is
+    /// asked again whatever it was asked before, and neither a shortage park, the demand that
+    /// park saved nor a submission of a pending import outlives it.
+    pub(crate) fn restart(&mut self)
+        ensures
+            final(self).id == old(self).id,
+            final(self).group == old(self).group,
+            final(self).prompt == old(self).prompt,
+            final(self).ended == old(self).ended,
+            final(self).reserved == old(self).reserved,
+            final(self).rows == old(self).rows,
+            final(self).handoff == old(self).handoff,
+            final(self).unanswered == old(self).unanswered,
+            final(self).lend_due == old(self).lend_due,
+            final(self).question is None,
+            !final(self).shortage_wait,
+    {
+        self.question = None;
+        self.asked_at = (usize::MAX, usize::MAX);
+        self.shortage_wait = false;
+        self.deferred_pending = 0;
+        self.import_submitted = false;
+    }
+}
+
 /// A withdrawn reservation whose [`Grow`] the pool has not answered. The pool holds the blocks
 /// of a `Grow` in the request's table from the moment it takes it, and gives them up if it
 /// answers short: the cells only that reservation reserved are released once the answer states

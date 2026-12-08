@@ -202,7 +202,7 @@ impl Serving {
     /// and mounts its record, which reaches that prefix with no step; the backend learns it is
     /// admitted ([`Admit`]) and the model is asked for its first step. A
     /// request of a number served already, an empty prompt or one no shorter than the length
-    /// limit, or a group that does not exist, is refused.
+    /// limit, a group that does not exist, or a stop that allows no token, is refused.
     pub(super) fn arrive(&mut self, arrival: Arrival)
         requires
             old(self).spec_inv(),
@@ -229,8 +229,10 @@ impl Serving {
             Some(through) => through <= prompt.len(),
             None => true,
         };
+        // A request that may generate no token has nothing to compute (`Requests` refuses it).
         if self.cordoned || self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
             || home as usize >= self.contexts.shared.len() || !inputs_within(&inputs, prompt.len()) || !imports_within
+            || stop.max_tokens == 0
         {
             self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
             proof {
@@ -472,6 +474,7 @@ impl Serving {
             old(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
             old(self).contexts.reqs@[slot as int].rec@ == prompt@,
             prompt@.len() > 0,
+            stop.max_tokens >= 1,
         ensures
             final(self).spec_inv(),
     {
