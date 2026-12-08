@@ -85,6 +85,18 @@ impl Request {
         self.field("requested_output_len").as_u64().unwrap_or(0)
     }
 
+    /// Time to first token from the client's HTTP send (`first_s - send_s`),
+    /// matching [`crate::record::Record::ttft`].
+    pub(crate) fn service_ttft_s(&self) -> Option<f64> {
+        Some(self.first_s? - self.send_s)
+    }
+
+    /// Time to first token from client arrival (`first_s - submit_s`),
+    /// including any wait for a client concurrency slot.
+    pub(crate) fn arrival_ttft_s(&self) -> Option<f64> {
+        Some(self.first_s? - self.submit_s)
+    }
+
     /// The token ids of the candidates at a position.
     fn candidates(&self, position: usize) -> Vec<&Value> {
         self.field("top_logprobs")
@@ -249,12 +261,27 @@ pub(crate) fn request_fault(record: &Request) -> Option<String> {
     ))
 }
 
+/// The classifiers of a request whose connection closed before its stream
+/// ended.
+pub(crate) const CLOSED: &[&str] = &["transport_failure", "response_missing_terminal"];
+
+/// How a request's connection closed before its stream ended, if it did.
+pub(crate) fn closed_fault(record: &Request) -> Option<String> {
+    CLOSED.contains(&record.classifier()).then(|| {
+        format!(
+            "{}: {}",
+            record.classifier(),
+            display(record.field("error"))
+        )
+    })
+}
+
 /// A JSON value as Python renders it in text: `None` for null.
 pub(crate) fn display(value: &Value) -> String {
-    match value {
-        Value::Null => "None".into(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+    if value.is_null() {
+        "None".into()
+    } else {
+        crate::record::text_of(value)
     }
 }
 
@@ -275,6 +302,26 @@ pub fn near_tie_mismatch(first: &Request, second: &Request) -> Option<usize> {
     None
 }
 
+/// How a request's tokens disagree with every reference in `references`;
+/// `None` when it agrees with at least one.
+pub(crate) fn token_disagreement(
+    record: &Request,
+    references: &[(String, &BTreeMap<String, Request>)],
+) -> Option<String> {
+    let mut faults = Vec::new();
+    for (label, outputs) in references {
+        match outputs.get(&record.row) {
+            None => faults.push(format!("{label} has no output of its row")),
+            Some(reference) => {
+                // Agreeing with one reference is no fault: `?` returns `None`.
+                let position = near_tie_mismatch(record, reference)?;
+                faults.push(format!("disagrees with {label} at token {position}"));
+            }
+        }
+    }
+    Some(faults.join("; "))
+}
+
 /// How a request's tokens fail every one of `references`: it must stream
 /// exactly its requested tokens, which must agree with its row's output in one.
 fn token_fault(
@@ -285,18 +332,7 @@ fn token_fault(
     if count != wanted {
         return Some(format!("{count} tokens streamed of {wanted}"));
     }
-    let mut faults = Vec::new();
-    for (label, outputs) in references {
-        match outputs.get(&record.row) {
-            None => faults.push(format!("{label} has no output of its row")),
-            Some(reference) => {
-                // Agreeing with one reference is no fault: `None` returns then.
-                let position = near_tie_mismatch(record, reference)?;
-                faults.push(format!("disagrees with {label} at token {position}"));
-            }
-        }
-    }
-    Some(faults.join("; "))
+    token_disagreement(record, references)
 }
 
 /// Each row's first successful output that carried tokens.
@@ -379,7 +415,7 @@ pub(crate) fn control_label(configuration: Option<&str>) -> String {
 }
 
 /// A metric's total over its series in one reading of a store's totals
-/// ([`crate::telemetry::totals`]), 0 when it has none; `None` when the
+/// ([`crate::runtime::telemetry::totals`]), 0 when it has none; `None` when the
 /// reading is unavailable.
 fn metric_total(totals: &Value, name: &str) -> Option<f64> {
     Some(
@@ -517,7 +553,7 @@ fn measures(records: &[&Request], (start, end): (f64, f64)) -> Value {
         .collect();
     let ttfts: Vec<f64> = submitted
         .iter()
-        .filter_map(|record| Some(record.first_s? - record.send_s))
+        .filter_map(|record| record.service_ttft_s())
         .collect();
     json!({
         "max_gap_ms": gaps.iter().copied().fold(0.0, f64::max) * 1000.0,
@@ -581,17 +617,7 @@ pub fn change_report(
     );
     items.insert(
         "no_closed_connection".into(),
-        Value::Object(item(&requests, |record| {
-            ["transport_failure", "response_missing_terminal"]
-                .contains(&record.classifier())
-                .then(|| {
-                    format!(
-                        "{}: {}",
-                        record.classifier(),
-                        display(record.field("error"))
-                    )
-                })
-        })),
+        Value::Object(item(&requests, closed_fault)),
     );
     // Per configuration (`None` for the run's own), each row's reference.
     let mut references: BTreeMap<Option<String>, BTreeMap<String, Request>> = BTreeMap::new();
@@ -622,7 +648,7 @@ pub fn change_report(
     let ttfts: Vec<f64> = controls
         .iter()
         .filter(|record| record.success())
-        .filter_map(|record| Some(record.first_s? - record.send_s))
+        .filter_map(Request::service_ttft_s)
         .collect();
     let deadline = end + percentile(&ttfts, 99.0);
     let submitted: Vec<&Request> = requests
@@ -734,7 +760,7 @@ pub(crate) fn verdict(pass: bool) -> &'static str {
 }
 
 /// The table of a report's items, in the order of `titles`.
-fn item_rows(items: &Value, titles: &[(&str, &str)]) -> Vec<String> {
+pub(crate) fn item_rows(items: &Value, titles: &[(&str, &str)]) -> Vec<String> {
     let mut lines = vec![
         "| Item | Verdict | Detail |".to_owned(),
         "| --- | --- | --- |".to_owned(),
@@ -744,11 +770,15 @@ fn item_rows(items: &Value, titles: &[(&str, &str)]) -> Vec<String> {
             continue;
         };
         let mut detail = if *key == "invariants_hold" {
-            format!(
-                "check failures {}; replay {}",
-                item["check_failures"],
-                display(&item["replay"])
-            )
+            if let Some(replay) = item.get("replay") {
+                format!(
+                    "check failures {}; replay {}",
+                    item["check_failures"],
+                    display(replay)
+                )
+            } else {
+                format!("check failures {}", item["check_failures"])
+            }
         } else {
             let mut detail = format!("{} of {} requests fail", item["count"], item["of"]);
             if let Some(first) = item["first"].as_str().filter(|first| !first.is_empty()) {

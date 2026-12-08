@@ -174,7 +174,12 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
             }
             // Persisting the streams may fail again when persisting them was the
             // failure: that second error is recorded, and the first propagates.
-            let persisted = (|| -> Result<()> {
+            let persisted = async {
+                if let Some(spool) = collected.spool {
+                    tokio::task::spawn_blocking(move || spool.finish())
+                        .await
+                        .context("joining spool finalization")??;
+                }
                 bundle.write_jsonl("gpu_samples.jsonl", &collected.gpu_samples)?;
                 write_records(
                     &bundle,
@@ -206,8 +211,9 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
                 if !collected.buckets.is_empty() {
                     bundle.write_jsonl("stats.jsonl", &collected.buckets)?;
                 }
-                Ok(())
-            })();
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
             if let Err(artifact) = persisted {
                 failure["artifact_error"] =
                     json!({"type": error_type(&artifact), "message": format!("{artifact:#}")});
@@ -236,6 +242,7 @@ fn error_type(error: &anyhow::Error) -> &'static str {
 #[derive(Default)]
 struct Collection {
     selected: Option<Value>,
+    spool: Option<Spool>,
     warmup: Arc<Mutex<Vec<Record>>>,
     priming: Arc<Mutex<Vec<Record>>>,
     measured: Arc<Mutex<Vec<Record>>>,
@@ -293,7 +300,28 @@ fn manifest_rows(point: &Point, path: Option<&str>) -> Result<Option<Vec<Example
     Ok(Some(crate::dataset::load(&excluded)?))
 }
 
-#[expect(clippy::too_many_lines, reason = "one run's stages, in order")]
+/// Inputs prepared before the measured window opens.
+struct PreparedRun {
+    timeout: Duration,
+    origins: Vec<String>,
+    task: Arc<Task>,
+    rows: Vec<Example>,
+    warmup_rows: Option<Vec<Example>>,
+    priming_rows: Option<Vec<Example>>,
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    requests: Arc<Prepared>,
+    selected: Value,
+}
+
+/// Outputs of the active load stage handed to finalization.
+struct ExecutedRun {
+    client: reqwest::Client,
+    stores: Vec<(String, Option<PathBuf>)>,
+    metrics_before: Map<String, Value>,
+    measurement: load::Measurement,
+    sampler: telemetry::GpuSampler,
+}
+
 async fn measure(
     point: &Point,
     target: &Target<'_>,
@@ -301,6 +329,23 @@ async fn measure(
     started_at: f64,
     collected: &Arc<Mutex<Collection>>,
 ) -> Result<Value> {
+    let prepared = prepare_run(point, target, bundle, started_at, collected)?;
+    let executed = execute_load(point, target, bundle, &prepared, collected).await?;
+    finalize_run(
+        point, target, bundle, started_at, &prepared, executed, collected,
+    )
+    .await
+}
+
+/// Validates origins, loads the tokenizer and corpus once, pre-builds any video
+/// requests, and writes the pre-run bundle metadata.
+fn prepare_run(
+    point: &Point,
+    target: &Target<'_>,
+    bundle: &Bundle,
+    started_at: f64,
+    collected: &Arc<Mutex<Collection>>,
+) -> Result<PreparedRun> {
     let timeout = target
         .timeout
         .unwrap_or(Duration::from_secs_f64(point.load.request_timeout_s));
@@ -313,11 +358,23 @@ async fn measure(
         !origins.is_empty(),
         "a deployment requires at least one origin"
     );
-    let router = Arc::new(Router::new(origins.clone()));
+
+    // Load the tokenizer once and share it between dataset construction and metrics.
+    let tokenizer = if DatasetKind::of(&point.dataset)?.requires_tokenizer() {
+        Some(Arc::new(crate::dataset::tokenizer(
+            point
+                .tokenizer
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&point.model),
+        )?))
+    } else {
+        None
+    };
 
     // The task and the rows are fixed before the measured window opens.
-    let task = Task::new(point);
-    let rows = crate::dataset::load(point)?;
+    let task = Arc::new(Task::new(point.clone()));
+    let rows = crate::dataset::load_with_tokenizer(point, tokenizer.as_deref())?;
     let mut ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -327,18 +384,7 @@ async fn measure(
     );
     let warmup_rows = manifest_rows(point, point.load.warmup_manifest.as_deref())?;
     let priming_rows = manifest_rows(point, point.load.priming_manifest.as_deref())?;
-    let tokenizer = match DatasetKind::of(&point.dataset)? {
-        DatasetKind::ShareGpt | DatasetKind::FixedLength => {
-            Some(Arc::new(crate::dataset::tokenizer(
-                point
-                    .tokenizer
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(&point.model),
-            )?))
-        }
-        _ => None,
-    };
+
     // A video row's request reads its media now, outside every slot. Each phase
     // keeps the requests of its own rows: a warm-up without a manifest sends
     // the first row of the load it precedes (the priming's, else the measured
@@ -388,6 +434,28 @@ async fn measure(
             None,
         ),
     )?;
+    Ok(PreparedRun {
+        timeout,
+        origins,
+        task,
+        rows,
+        warmup_rows,
+        priming_rows,
+        tokenizer,
+        requests: Arc::new(requests),
+        selected,
+    })
+}
+
+/// Runs warm-up, optional priming, and the measured load under GPU sampling.
+async fn execute_load(
+    point: &Point,
+    target: &Target<'_>,
+    bundle: &Bundle,
+    prepared: &PreparedRun,
+    collected: &Arc<Mutex<Collection>>,
+) -> Result<ExecutedRun> {
+    let router = Arc::new(Router::new(prepared.origins.clone()));
 
     // One client, an unbounded pool: the only client-side limit on requests in
     // flight is the load's max_concurrency. An idle connection is dropped after
@@ -412,51 +480,38 @@ async fn measure(
             Arc::clone(&collected.measured),
         )
     };
-    let priming_phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A timeline load of text writes each measured record to `requests.jsonl`
     // as its request ends and keeps only what the metrics read, so the
     // driver's memory stays bounded over a run of hours.
     let spool: Option<Spool> = spooled(point)
         .then(|| bundle.spool("requests.jsonl"))
         .transpose()?;
-    let shared_point = Arc::new(point.clone());
-    let shared_requests = Arc::new(requests);
-    let submit: load::Submit = {
-        let (client, router, point, requests) = (
+    lock(collected).spool = spool.clone();
+
+    let make_submit = |measured_phase: Phase| -> load::Submit {
+        let (client, router, task, requests) = (
             client.clone(),
             Arc::clone(&router),
-            Arc::clone(&shared_point),
-            Arc::clone(&shared_requests),
+            Arc::clone(&prepared.task),
+            Arc::clone(&prepared.requests),
         );
-        let (warmup_records, priming_records, measured_records, priming_phase) = (
-            Arc::clone(&warmup_records),
-            Arc::clone(&priming_records),
-            Arc::clone(&measured_records),
-            Arc::clone(&priming_phase),
-        );
-        let spool = spool.clone();
+        let spool = (measured_phase == Phase::Measured)
+            .then(|| spool.clone())
+            .flatten();
+        let timeout = prepared.timeout;
         Arc::new(move |example: Example, scheduled: Option<f64>| {
             let spool = spool.clone();
-            let (client, router, point, requests) = (
+            let (client, router, task, requests) = (
                 client.clone(),
                 Arc::clone(&router),
-                Arc::clone(&point),
+                Arc::clone(&task),
                 Arc::clone(&requests),
             );
-            let (warmup_records, priming_records, measured_records, priming_phase) = (
-                Arc::clone(&warmup_records),
-                Arc::clone(&priming_records),
-                Arc::clone(&measured_records),
-                Arc::clone(&priming_phase),
-            );
             Box::pin(async move {
-                let task = Task::new(&point);
                 let phase = if scheduled.is_none() {
                     Phase::Warmup
-                } else if priming_phase.load(std::sync::atomic::Ordering::SeqCst) {
-                    Phase::Priming
                 } else {
-                    Phase::Measured
+                    measured_phase
                 };
                 let request = match requests.get(phase, &example) {
                     Some(request) => Ok(request.clone()),
@@ -473,9 +528,9 @@ async fn measure(
                                 clock: &clock,
                                 base_url: &base_url,
                                 example: &example,
-                                task: point.task.as_str(),
+                                task: task.point.task.as_str(),
                                 prompt_len: example.prompt_len.unwrap_or(0),
-                                output_len: requested_output_len(&point, &example),
+                                output_len: requested_output_len(&task.point, &example),
                                 scheduled_time: scheduled,
                                 timeout,
                             },
@@ -486,13 +541,13 @@ async fn measure(
                     Err(error) => {
                         let mut record = Record::start(
                             &example,
-                            point.task.as_str(),
+                            task.point.task.as_str(),
                             &clock,
-                            &point.endpoint,
+                            &task.point.endpoint,
                             &base_url,
                             scheduled,
                             0,
-                            requested_output_len(&point, &example),
+                            requested_output_len(&task.point, &example),
                             None,
                         );
                         record.mark_transport_failure(&clock, &error);
@@ -500,48 +555,39 @@ async fn measure(
                     }
                 };
                 router.release(index);
-                // Records are kept as they finish, so a failed load leaves them.
-                let stream = if phase == Phase::Warmup {
-                    &warmup_records
-                } else if phase == Phase::Priming {
-                    &priming_records
-                } else {
-                    if let Some(spool) = &spool {
-                        spool.write(&record.to_value());
-                        return record.spooled();
-                    }
-                    &measured_records
-                };
-                lock(stream).push(record.clone());
+                if phase == Phase::Measured
+                    && let Some(spool) = &spool
+                {
+                    spool.write(&record.to_value());
+                    return record.spooled();
+                }
                 record
             })
         })
     };
     let cancelled: Arc<dyn Fn(Example, f64) -> Record + Send + Sync> = {
-        let (point, measured_records) = (Arc::clone(&shared_point), Arc::clone(&measured_records));
+        let task = Arc::clone(&prepared.task);
         let spool = spool.clone();
         Arc::new(move |example: Example, submitted: f64| {
             let record = Record::cancelled(
                 &example,
-                point.task.as_str(),
-                &point.endpoint,
+                task.point.task.as_str(),
+                &task.point.endpoint,
                 submitted,
-                requested_output_len(&point, &example),
+                requested_output_len(&task.point, &example),
                 &clock,
             );
             if let Some(spool) = &spool {
                 spool.write(&record.to_value());
                 return record.spooled();
             }
-            lock(&measured_records).push(record.clone());
             record
         })
     };
     let inspect: load::Inspect = {
-        let point = Arc::clone(&shared_point);
+        let task = Arc::clone(&prepared.task);
         Box::new(move |records: &mut [Record]| {
-            if point.task == TaskName::Video {
-                let task = Task::new(&point);
+            if task.point.task == TaskName::Video {
                 for record in records {
                     task.inspect_output(record);
                 }
@@ -552,7 +598,8 @@ async fn measure(
     // Each origin's store: its counters' totals just before the measured
     // window, and, for a timeline load, the wall clock its rows are kept from.
     // A reading that fails ends the load before its window opens.
-    let stores: Vec<(String, Option<PathBuf>)> = origins
+    let stores: Vec<(String, Option<PathBuf>)> = prepared
+        .origins
         .iter()
         .cloned()
         .zip(target.admin_sockets.iter().cloned())
@@ -566,6 +613,7 @@ async fn measure(
             Arc::clone(&metrics_before),
             Arc::clone(&measured_from),
         );
+        let timeout = prepared.timeout;
         async move {
             let totals = server_totals(&client, &stores, timeout).await?;
             *lock(&metrics_before) = totals;
@@ -574,13 +622,13 @@ async fn measure(
         }
     };
 
-    // Sampling spans the excluded requests and the measured window.
-    let mut sampler = telemetry::GpuSampler::start();
+    // Sampling spans the excluded requests and the measured window, narrowed to
+    // the GPUs the deployment selected when known.
+    let mut sampler = telemetry::GpuSampler::start(launch_gpu_selectors(&target.launch));
     let mut arrivals = Random::numpy(u32::try_from(point.load.seed).context("a 32-bit load seed")?);
     let measurement: Result<load::Measurement> = async {
-        let mut warmup_corpus = warmup_rows.clone();
-        if let Some(priming) = &priming_rows {
-            priming_phase.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut warmup_corpus = prepared.warmup_rows.clone();
+        if let Some(priming) = &prepared.priming_rows {
             // The shape warm-up precedes the queue priming; priming has no pause
             // after it, and its inspection waits for the measurement.
             let primed = load::run(
@@ -590,7 +638,7 @@ async fn measure(
                         request_rate: f64::INFINITY,
                         ..point.load.clone()
                     },
-                    submit: Arc::clone(&submit),
+                    submit: make_submit(Phase::Priming),
                     clock,
                     arrivals: Random::numpy(0),
                     warmup_requests: point.load.warmup_requests,
@@ -601,22 +649,21 @@ async fn measure(
                 async { Ok(()) },
             )
             .await?;
-            priming_phase.store(false, std::sync::atomic::Ordering::SeqCst);
             *lock(&warmup_records) = primed.warmup;
+            let priming_failed = !primed.measured.iter().all(Record::is_success);
+            let failure_records = priming_failed.then(|| primed.measured.clone());
             *lock(&priming_records) = primed.measured;
-            if !lock(&priming_records).iter().all(Record::is_success) {
-                bail!(load::WarmupFailure {
-                    records: lock(&priming_records).clone()
-                });
+            if let Some(records) = failure_records {
+                bail!(load::WarmupFailure { records });
             }
             warmup_corpus = Some(Vec::new());
         }
         let context = load::Driver {
             load: &point.load,
-            submit: Arc::clone(&submit),
+            submit: make_submit(Phase::Measured),
             clock,
             arrivals: std::mem::replace(&mut arrivals, Random::numpy(0)),
-            warmup_requests: if priming_rows.is_some() {
+            warmup_requests: if prepared.priming_rows.is_some() {
                 0
             } else {
                 point.load.warmup_requests
@@ -627,7 +674,7 @@ async fn measure(
         if point.load.timeline() {
             let timeline = Arc::clone(&lock(collected).timeline);
             load::timeline(
-                &rows,
+                &prepared.rows,
                 context,
                 &point.changes,
                 target.deployment.clone(),
@@ -637,7 +684,7 @@ async fn measure(
             )
             .await
         } else {
-            load::run(&rows, context, snapshot).await
+            load::run(&prepared.rows, context, snapshot).await
         }
     }
     .await;
@@ -650,7 +697,7 @@ async fn measure(
     let bucketed = if point.load.timeline() && opened {
         let from = (*lock(&measured_from) * 1e9) as i64;
         let from = from - from.rem_euclid(1_000_000_000);
-        server_buckets(&stores, from, timeout)
+        server_buckets(&stores, from, prepared.timeout)
             .await
             .map(|rows| lock(collected).buckets = rows)
     } else {
@@ -661,26 +708,85 @@ async fn measure(
         collected.gpu_samples = sampler.records();
         collected.gpu_summary = sampler.summary();
     }
-    let measurement = measurement?;
-    bucketed?;
-
-    // The load's records, in submission order, replace those collected as
-    // they finished.
-    if priming_rows.is_none() {
-        *lock(&warmup_records) = measurement.warmup;
-    }
-    let mut records = measurement.measured;
-    {
-        let task = Task::new(point);
-        if point.task == TaskName::Video {
-            for record in records.iter_mut().chain(lock(&priming_records).iter_mut()) {
-                task.inspect_output(record);
+    let measurement = match measurement {
+        Ok(measurement) => measurement,
+        Err(error) => {
+            if let Some(failure) = error.downcast_ref::<load::WarmupFailure>() {
+                let mut warmup = lock(&warmup_records);
+                if warmup.is_empty() && lock(&priming_records).is_empty() {
+                    *warmup = failure.records.clone();
+                }
             }
+            return Err(error);
+        }
+    };
+    if let Err(error) = bucketed {
+        if prepared.priming_rows.is_none() {
+            *lock(&warmup_records) = measurement.warmup;
+        }
+        if !spooled(point) {
+            *lock(&measured_records) = measurement.measured;
+        }
+        return Err(error);
+    }
+    let metrics_before = std::mem::take(&mut *lock(&metrics_before));
+    Ok(ExecutedRun {
+        client,
+        stores,
+        metrics_before,
+        measurement,
+        sampler,
+    })
+}
+
+/// Inspects video outputs, computes summary/validation, and writes all bundle
+/// artifacts ending with `run.json`.
+async fn finalize_run(
+    point: &Point,
+    target: &Target<'_>,
+    bundle: &Bundle,
+    started_at: f64,
+    prepared: &PreparedRun,
+    executed: ExecutedRun,
+    collected: &Arc<Mutex<Collection>>,
+) -> Result<Value> {
+    let ExecutedRun {
+        client,
+        stores,
+        metrics_before,
+        mut measurement,
+        sampler,
+    } = executed;
+    let (warmup_records, priming_records, measured_records) = {
+        let collected = lock(collected);
+        (
+            Arc::clone(&collected.warmup),
+            Arc::clone(&collected.priming),
+            Arc::clone(&collected.measured),
+        )
+    };
+    if prepared.priming_rows.is_none() {
+        *lock(&warmup_records) = std::mem::take(&mut measurement.warmup);
+    }
+    let mut records = std::mem::take(&mut measurement.measured);
+    if point.task == TaskName::Video {
+        for record in records.iter_mut().chain(lock(&priming_records).iter_mut()) {
+            prepared.task.inspect_output(record);
         }
     }
-    // Counters and provenance after the window.
-    let metrics_after = server_totals(&client, &stores, timeout).await?;
-    let server_version = version(&client, &origins[0]).await;
+    // Counters and provenance after the window. If a post-window read fails,
+    // move `records` into `collected.measured` so `run_point`'s failure handler
+    // persists them without ever cloning on the happy path.
+    let metrics_after = match server_totals(&client, &stores, prepared.timeout).await {
+        Ok(after) => after,
+        Err(error) => {
+            if !spooled(point) {
+                *lock(&measured_records) = records;
+            }
+            return Err(error);
+        }
+    };
+    let server_version = version(&client, &prepared.origins[0]).await;
 
     // A request a cancel change disconnected is the change's doing: counted
     // apart, left out of the metrics and the validation.
@@ -688,52 +794,54 @@ async fn measure(
         .iter()
         .filter(|record| !record.is_cancelled())
         .collect();
-    let mut summary = build_summary(
-        point,
-        &origins,
-        &served,
-        measurement.duration_s,
-        &task,
-        &selected,
-        tokenizer.as_deref(),
-        server_version.as_ref(),
-        &target.launch,
-    )?;
-    if !point.changes.is_empty() {
-        summary["cancelled_count"] = (records.len() - served.len()).into();
-    }
     let mut timeline = lock(&lock(collected).timeline).clone();
     // Whether each change that tests an update's phase acted inside it, as the
     // trace's own times show.
     let in_phase = load::phase_order(&mut timeline);
+    let mut extra_checks: Vec<(&'static str, bool)> = Vec::new();
     {
-        let checks = summary["validation"]["checks"]
-            .as_object_mut()
-            .context("the summary's checks")?;
         let priming = lock(&priming_records);
         if !priming.is_empty() {
-            checks.insert(
-                "priming_valid".into(),
-                priming.iter().all(Record::is_success).into(),
-            );
+            extra_checks.push(("priming_valid", priming.iter().all(Record::is_success)));
         }
-        // A run of changes that did not all apply is not a run of its point.
-        if !point.changes.is_empty() {
-            let applied = timeline
-                .get("changes")
-                .and_then(Value::as_array)
-                .is_some_and(|changes| {
-                    changes.iter().all(|entry| {
-                        entry.get("issued_s").is_some() && entry.get("error").is_none()
-                    })
-                });
-            checks.insert("changes_applied".into(), applied.into());
-            if let Some(in_phase) = in_phase {
-                checks.insert("changes_in_phase".into(), in_phase.into());
+    }
+    // A run of changes that did not all apply is not a run of its point.
+    if !point.changes.is_empty() {
+        let applied = timeline
+            .get("changes")
+            .and_then(Value::as_array)
+            .is_some_and(|changes| {
+                changes
+                    .iter()
+                    .all(|entry| entry.get("issued_s").is_some() && entry.get("error").is_none())
+            });
+        extra_checks.push(("changes_applied", applied));
+        if let Some(in_phase) = in_phase {
+            extra_checks.push(("changes_in_phase", in_phase));
+        }
+    }
+    let mut summary = match build_summary(
+        point,
+        &prepared.origins,
+        &served,
+        measurement.duration_s,
+        &prepared.task,
+        &prepared.selected,
+        prepared.tokenizer.as_deref(),
+        server_version.as_ref(),
+        &target.launch,
+        &extra_checks,
+    ) {
+        Ok(summary) => summary,
+        Err(error) => {
+            if !spooled(point) {
+                *lock(&measured_records) = records;
             }
+            return Err(error);
         }
-        let valid = checks.values().all(|ok| ok.as_bool() == Some(true));
-        summary["validation"]["valid"] = valid.into();
+    };
+    if !point.changes.is_empty() {
+        summary["cancelled_count"] = (records.len() - served.len()).into();
     }
     if let Some(gpu) = sampler.summary() {
         summary["gpu_storage"] = gpu;
@@ -754,15 +862,15 @@ async fn measure(
             launch_gpus(&target.launch).as_deref(),
         )
         .unwrap_or(Value::Null);
-    let before = lock(&metrics_before).clone();
     summary["server_metrics"] = Value::Object(
-        origins
+        prepared
+            .origins
             .iter()
             .map(|origin| {
                 (
                     origin.clone(),
                     telemetry::window_summary(
-                        before.get(origin).and_then(Value::as_object),
+                        metrics_before.get(origin).and_then(Value::as_object),
                         metrics_after.get(origin).and_then(Value::as_object),
                     ),
                 )
@@ -783,8 +891,13 @@ async fn measure(
         &mut lock(&priming_records),
         None,
     )?;
-    match &spool {
-        Some(spool) => spool.finish()?,
+    let spool = lock(collected).spool.take();
+    match spool {
+        Some(spool) => {
+            tokio::task::spawn_blocking(move || spool.finish())
+                .await
+                .context("joining spool finalization")??;
+        }
         None => write_records(
             bundle,
             "requests.jsonl",
@@ -795,7 +908,7 @@ async fn measure(
     bundle.write_jsonl("gpu_samples.jsonl", &sampler.records())?;
     bundle.write_json(
         "server_metrics.json",
-        &json!({"before": before, "after": metrics_after}),
+        &json!({"before": metrics_before, "after": metrics_after}),
     )?;
     if point.load.timeline() {
         bundle.write_json("timeline.json", &Value::Object(timeline))?;
@@ -812,7 +925,7 @@ async fn measure(
             point,
             started_at,
             &target.launch,
-            Some(&selected),
+            Some(&prepared.selected),
             Some((wall(), valid)),
         ),
     )?;
@@ -882,19 +995,44 @@ fn peak_rss() -> u64 {
     u64::try_from(usage.ru_maxrss).unwrap_or(0) * 1024
 }
 
-/// The GPU indices a launch selected with `CUDA_VISIBLE_DEVICES`: `None` for a
-/// UUID selector or none, which selects every sampled GPU.
-fn launch_gpus(launch: &Value) -> Option<Vec<u32>> {
-    let selector = launch
-        .get("environment")?
-        .get("CUDA_VISIBLE_DEVICES")?
-        .as_str()?;
-    if selector.trim().is_empty() {
-        return None;
+/// The GPU selectors (`CUDA_VISIBLE_DEVICES` entries) across a launch and any
+/// replicas: `None` when any replica leaves `CUDA_VISIBLE_DEVICES` unset or
+/// empty (meaning all host GPUs are visible).
+fn launch_gpu_selectors(launch: &Value) -> Option<Vec<String>> {
+    let entries: Vec<&Value> = match launch.get("replicas").and_then(Value::as_array) {
+        Some(replicas) if !replicas.is_empty() => replicas.iter().collect(),
+        _ => vec![launch],
+    };
+    let mut selectors = Vec::new();
+    for entry in entries {
+        let raw = entry
+            .get("environment")?
+            .get("CUDA_VISIBLE_DEVICES")?
+            .as_str()?;
+        let items: Vec<&str> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        for item in items {
+            if !selectors.iter().any(|seen| seen == item) {
+                selectors.push(item.to_owned());
+            }
+        }
     }
-    selector
-        .split(',')
-        .map(|item| item.trim().parse().ok())
+    (!selectors.is_empty()).then_some(selectors)
+}
+
+/// The GPU indices a launch selected with `CUDA_VISIBLE_DEVICES` across all
+/// replicas: `None` for a UUID selector or none, which selects every sampled
+/// GPU.
+fn launch_gpus(launch: &Value) -> Option<Vec<u32>> {
+    launch_gpu_selectors(launch)?
+        .into_iter()
+        .map(|item| item.parse().ok())
         .collect()
 }
 
@@ -982,11 +1120,12 @@ pub fn build_summary(
     base_urls: &[String],
     records: &[&Record],
     duration_s: f64,
-    task: &Task<'_>,
+    task: &Task,
     selected: &Value,
     tokenizer: Option<&tokenizers::Tokenizer>,
     server_version: Option<&Value>,
     launch: &Value,
+    extra_checks: &[(&str, bool)],
 ) -> Result<Value> {
     let mut metrics = crate::metrics::summarize(records, duration_s, tokenizer);
     metrics.extend(task.summary_metrics(records));
@@ -998,14 +1137,12 @@ pub fn build_summary(
             metric_value(&metrics, metric).is_some(),
         );
     }
-    let validation = task.validate(records)?.merged(checks)?;
-    // Request warnings deduplicated and sorted, then the provenance warnings.
-    let mut warnings: Vec<String> = Vec::new();
-    for record in records {
-        record.extend_warnings(&mut warnings);
+    for (name, ok) in extra_checks {
+        checks.add_check(*name, *ok);
     }
-    warnings.sort();
-    warnings.dedup();
+    let validation = task.validate(records)?.merged(checks)?;
+    // Provenance warnings recorded alongside the run's summary.
+    let mut warnings: Vec<String> = Vec::new();
     if server_version.is_none() {
         warnings.push("server_version_unavailable".into());
     }
@@ -1129,7 +1266,7 @@ mod tests {
     fn request(prompt: &str) -> TaskRequest {
         let mut payload = Map::new();
         payload.insert("prompt".into(), json!(prompt));
-        TaskRequest::new("/v1/videos/sync", payload, false)
+        TaskRequest::chat("/v1/videos/sync", payload, false)
     }
 
     /// A measured row and a warm-up row that share an ID each send their own
@@ -1146,12 +1283,50 @@ mod tests {
         let sent = |phase, example: &Example| {
             prepared
                 .get(phase, example)
-                .map(|request| request.payload["prompt"].clone())
+                .map(|request| request.payload()["prompt"].clone())
         };
         assert_eq!(sent(Phase::Measured, &measured), Some(json!("measured")));
         assert_eq!(sent(Phase::Warmup, &warmup), Some(json!("warm-up")));
         assert_eq!(sent(Phase::Priming, &warmup), Some(json!("warm-up")));
         assert_eq!(sent(Phase::Measured, &warmup), None);
         assert_eq!(sent(Phase::Warmup, &measured), None);
+    }
+
+    #[test]
+    fn launch_gpus_collects_across_replicas_and_commas() {
+        let single = json!({
+            "environment": { "CUDA_VISIBLE_DEVICES": "0, 2" }
+        });
+        assert_eq!(
+            super::launch_gpu_selectors(&single),
+            Some(vec!["0".to_owned(), "2".to_owned()])
+        );
+        assert_eq!(super::launch_gpus(&single), Some(vec![0, 2]));
+
+        let multi = json!({
+            "environment": { "CUDA_VISIBLE_DEVICES": "0" },
+            "replicas": [
+                { "environment": { "CUDA_VISIBLE_DEVICES": "0,1" } },
+                { "environment": { "CUDA_VISIBLE_DEVICES": "1, 2" } }
+            ]
+        });
+        assert_eq!(super::launch_gpus(&multi), Some(vec![0, 1, 2]));
+
+        let uuid = json!({
+            "environment": { "CUDA_VISIBLE_DEVICES": "GPU-abc,GPU-def" }
+        });
+        assert_eq!(
+            super::launch_gpu_selectors(&uuid),
+            Some(vec!["GPU-abc".to_owned(), "GPU-def".to_owned()])
+        );
+        assert_eq!(super::launch_gpus(&uuid), None);
+
+        let unbounded_replica = json!({
+            "replicas": [
+                { "environment": { "CUDA_VISIBLE_DEVICES": "0" } },
+                { "environment": {} }
+            ]
+        });
+        assert_eq!(super::launch_gpu_selectors(&unbounded_replica), None);
     }
 }

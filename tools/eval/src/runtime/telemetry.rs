@@ -13,22 +13,22 @@
 //! routed-token series per layer and expert, tens of thousands of rows a second)
 //! exceeds the package's budget within a minute of load. A timeline load also
 //! keeps every counter and gauge row the store bucketed from its start on, read
-//! through the admin socket with `/admin/query` ([`crate::admin`]). Each read
+//! through the admin socket with `/admin/query` ([`crate::runtime::admin`]). Each read
 //! waits at most as long as the point waits for any response of the server, and
 //! a server with an admin socket whose read fails or does not respond within it
 //! fails the point.
-//! The GPUs are sampled through `nvidia-smi`, which reports every GPU it sees and
-//! device-wide memory, so its readings include processes other than the server
-//! under test: memory in MiB, utilization in percent.
+//! The GPUs are sampled through `nvidia-smi`, scoped to the launch's target
+//! devices (`--id`) when specified, and otherwise reporting every visible GPU:
+//! memory in MiB, utilization in percent.
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
-use service::lock;
+use service::{lock, wait_timeout};
 
 /// The rows of `sql` over the store at `socket`, within `within`.
 ///
@@ -229,9 +229,14 @@ struct Reading {
     utilization_gpu_pct: u64,
 }
 
-/// One reading per GPU, in `nvidia-smi`'s order; none when it fails.
-fn read_gpus() -> Vec<Reading> {
-    let Ok(output) = std::process::Command::new("nvidia-smi")
+/// One reading per GPU (scoped to `gpu_ids` when provided), in `nvidia-smi`'s
+/// order; none when `nvidia-smi` fails or is unavailable.
+fn read_gpus(gpu_ids: Option<&str>) -> Vec<Reading> {
+    let mut command = std::process::Command::new("nvidia-smi");
+    if let Some(ids) = gpu_ids.filter(|ids| !ids.is_empty()) {
+        command.arg(format!("--id={ids}"));
+    }
+    let Ok(output) = command
         .args([
             "--query-gpu=index,memory.used,utilization.gpu",
             "--format=csv,noheader,nounits",
@@ -262,10 +267,11 @@ fn read_gpus() -> Vec<Reading> {
 /// The samples taken: each one's wall-clock time and every GPU's reading.
 type Samples = Arc<Mutex<Vec<(f64, Vec<Reading>)>>>;
 
-/// Samples the GPUs every half second on a thread of its own until stopped.
+/// Samples the target GPUs every half second on a thread of its own until
+/// stopped, waking immediately via a condition variable on shutdown.
 pub struct GpuSampler {
     samples: Samples,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -273,19 +279,30 @@ pub struct GpuSampler {
 const GPU_INTERVAL_S: f64 = 0.5;
 
 impl GpuSampler {
-    /// Starts sampling; without `nvidia-smi` it samples nothing.
-    pub fn start() -> Self {
+    /// Starts sampling the target GPU IDs (`None` samples every visible GPU);
+    /// without `nvidia-smi` it samples nothing.
+    pub fn start(gpu_ids: Option<Vec<String>>) -> Self {
         let samples = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let id_filter = gpu_ids
+            .map(|ids| ids.join(","))
+            .filter(|csv| !csv.is_empty());
         let thread = {
             let (samples, stop) = (Arc::clone(&samples), Arc::clone(&stop));
             std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let readings = read_gpus();
+                let (stopped, wake) = &*stop;
+                let mut guard = lock(stopped);
+                while !*guard {
+                    drop(guard);
+                    let readings = read_gpus(id_filter.as_deref());
                     if !readings.is_empty() {
                         lock(&samples).push((crate::record::wall(), readings));
                     }
-                    std::thread::sleep(Duration::from_secs_f64(GPU_INTERVAL_S));
+                    guard = lock(stopped);
+                    if *guard {
+                        break;
+                    }
+                    (guard, _) = wait_timeout(wake, guard, Duration::from_secs_f64(GPU_INTERVAL_S));
                 }
             })
         };
@@ -296,9 +313,11 @@ impl GpuSampler {
         }
     }
 
-    /// Stops sampling and joins the thread.
+    /// Stops sampling immediately and joins the thread.
     pub fn stop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (stopped, wake) = &*self.stop;
+        *lock(stopped) = true;
+        wake.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

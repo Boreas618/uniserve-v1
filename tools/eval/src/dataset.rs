@@ -8,6 +8,8 @@
 //! ([`crate::pyrandom`]), so a protocol's sample set is the same under every
 //! implementation of the harness.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +18,7 @@ use base64::Engine;
 use serde_json::{Map, Value};
 
 use crate::pyrandom::Random;
-use crate::record::Example;
+use crate::record::{Example, text_of};
 use crate::spec::{DatasetKind as Kind, Point};
 
 /// The question an i2t row asks when the point states none.
@@ -29,6 +31,20 @@ pub const DEFAULT_I2T_QUESTION: &str = "Describe this image in detail.";
 /// When the source cannot be read, a row does not fit its format, or the
 /// source yields another count.
 pub fn load(point: &Point) -> Result<Vec<Example>> {
+    load_with_tokenizer(point, None)
+}
+
+/// The point's rows using a pre-loaded `tokenizer` when supplied (avoiding
+/// loading the same tokenizer twice when the pipeline also retokenizes outputs).
+///
+/// # Errors
+///
+/// When the source cannot be read, a row does not fit its format, or the
+/// source yields another count.
+pub fn load_with_tokenizer(
+    point: &Point,
+    provided_tokenizer: Option<&tokenizers::Tokenizer>,
+) -> Result<Vec<Example>> {
     let kind = Kind::of(&point.dataset)?;
     let path = point
         .dataset_path
@@ -40,7 +56,7 @@ pub fn load(point: &Point) -> Result<Vec<Example>> {
         "dataset {:?} requires dataset_path",
         point.dataset
     );
-    let tokenizer = if kind.requires_tokenizer() {
+    let owned_tokenizer = if kind.requires_tokenizer() && provided_tokenizer.is_none() {
         Some(tokenizer(
             point
                 .tokenizer
@@ -51,6 +67,7 @@ pub fn load(point: &Point) -> Result<Vec<Example>> {
     } else {
         None
     };
+    let active_tokenizer = provided_tokenizer.or(owned_tokenizer.as_ref());
     let seed = point.load.seed;
     let count = point.load.num_prompts;
     let revision = point.dataset_revision.as_deref();
@@ -61,18 +78,18 @@ pub fn load(point: &Point) -> Result<Vec<Example>> {
             revision,
             seed,
             count,
-            tokenizer.as_ref().context("a tokenizer")?,
+            active_tokenizer.context("a tokenizer")?,
         )?,
         Kind::Gsm8k => gsm8k(path, revision, count)?,
         Kind::Mjhq => mjhq(path, revision, seed, count)?,
-        Kind::PieBench => pie_bench(path, seed, count)?,
+        Kind::PieBench => pie_bench(path, revision, seed, count)?,
         Kind::Beans => beans(path, revision, seed, count, point.question.as_deref())?,
         Kind::Ueval => ueval(path, revision, seed, count)?,
         Kind::FixedLength => fixed_length(
             path.as_deref().unwrap_or(Path::new("")),
             point.video.prompt_tokens,
             count,
-            tokenizer.as_ref().context("a tokenizer")?,
+            active_tokenizer.context("a tokenizer")?,
         )?,
     };
     ensure!(
@@ -190,14 +207,6 @@ fn jsonl(path: &Path, count: usize) -> Result<Vec<Example>> {
         );
     }
     Ok(rows)
-}
-
-/// A JSON value as Python's `str` renders a string or a number.
-fn text_of(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
 }
 
 /// ShareGPT's conversations with two turns or more, as `(prompt, completion)`
@@ -377,7 +386,12 @@ const PIE_BENCH_MAPPINGS: &[&str] = &["mapping_file.json", "mapping_file_ti2i_be
 /// PIE-Bench's entries with an image, seeded before images and instructions are
 /// checked, so an entry whose image or instruction is missing is skipped and the
 /// next shuffled entry takes its place. Each image is sent as RGB PNG.
-fn pie_bench(path: Option<PathBuf>, seed: u64, count: usize) -> Result<Vec<Example>> {
+fn pie_bench(
+    path: Option<PathBuf>,
+    revision: Option<&str>,
+    seed: u64,
+    count: usize,
+) -> Result<Vec<Example>> {
     let (mapping, images) = match path {
         Some(base) if base.is_file() => {
             let parent = base.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -390,7 +404,7 @@ fn pie_bench(path: Option<PathBuf>, seed: u64, count: usize) -> Result<Vec<Examp
             (mapping, base)
         }
         None => {
-            let snapshot = snapshot("UB-CVML-Group/PIE_Bench_pp")?;
+            let snapshot = snapshot("UB-CVML-Group/PIE_Bench_pp", revision)?;
             let mapping = find_mapping(&snapshot).with_context(|| {
                 format!(
                     "no PIE-Bench mapping file found in snapshot {}",
@@ -410,14 +424,15 @@ fn pie_bench(path: Option<PathBuf>, seed: u64, count: usize) -> Result<Vec<Examp
         })
         .collect();
     Random::new(seed).shuffle(&mut entries);
-    let brackets = regex::Regex::new(r"[\[\]]")?;
+    // Lazily indexed once across all PIE-Bench entries for O(1) basename fallback.
+    let mut name_index: Option<HashMap<OsString, PathBuf>> = None;
     let mut rows = Vec::new();
     for (key, value) in entries {
         if rows.len() >= count {
             break;
         }
         let relative = text_of(&value["image_path"]);
-        let Some(image) = image_file(&images, &relative) else {
+        let Some(image) = image_file(&images, &relative, &mut name_index) else {
             continue;
         };
         // A non-empty editing_instruction wins as written; else editing_prompt
@@ -428,7 +443,7 @@ fn pie_bench(path: Option<PathBuf>, seed: u64, count: usize) -> Result<Vec<Examp
                 .get("editing_prompt")
                 .filter(|item| truthy(item))
                 .or_else(|| value.get("target_prompt").filter(|item| truthy(item)))
-                .map(|target| brackets.replace_all(&text_of(target), "").trim().to_owned())
+                .map(|target| text_of(target).replace(['[', ']'], "").trim().to_owned())
                 .unwrap_or_default(),
         };
         if instruction.is_empty() {
@@ -469,8 +484,12 @@ fn find_mapping(root: &Path) -> Option<PathBuf> {
 
 /// An entry's image across the snapshot layouts: under the root and its parent,
 /// each with and without `annotation_images`, else the first file below the root
-/// of the same base name.
-fn image_file(root: &Path, relative: &str) -> Option<PathBuf> {
+/// of the same base name (indexed once into `name_index` for O(1) lookup).
+fn image_file(
+    root: &Path,
+    relative: &str,
+    name_index: &mut Option<HashMap<OsString, PathBuf>>,
+) -> Option<PathBuf> {
     let parent = root.parent().unwrap_or(root);
     let candidates = [
         root.join(relative),
@@ -482,9 +501,16 @@ fn image_file(root: &Path, relative: &str) -> Option<PathBuf> {
         return Some(found);
     }
     let name = Path::new(relative).file_name()?;
-    files_below(root)
-        .into_iter()
-        .find(|path| path.file_name() == Some(name))
+    let index = name_index.get_or_insert_with(|| {
+        let mut map = HashMap::new();
+        for path in files_below(root) {
+            if let Some(file_name) = path.file_name() {
+                map.entry(file_name.to_os_string()).or_insert(path);
+            }
+        }
+        map
+    });
+    index.get(name).cloned()
 }
 
 /// Every file below `root`, directories in name order.
@@ -783,9 +809,10 @@ fn hub_parquet(
         .collect()
 }
 
-/// Every file of a Hub dataset at its default revision, in a local snapshot.
-fn snapshot(repository: &str) -> Result<PathBuf> {
-    let repo = hub(repository, "dataset", None)?;
+/// Every file of a Hub dataset at `revision` (or default revision when `None`),
+/// in a local snapshot.
+fn snapshot(repository: &str, revision: Option<&str>) -> Result<PathBuf> {
+    let repo = hub(repository, "dataset", revision)?;
     let info = repo
         .info()
         .with_context(|| format!("listing the dataset {repository}"))?;

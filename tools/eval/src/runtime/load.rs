@@ -18,12 +18,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 use service::lock;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::pyrandom::Random;
 use crate::record::{Clock, Example, Record, wall};
-use crate::spec::{Change, Load, SIGNALS};
+use crate::spec::{Action, CancelOrder, Change, Load, SIGNALS, Trigger};
 
 /// Sends one row's request; `scheduled` is its arrival, `None` for warm-up.
 pub type Submit =
@@ -280,9 +280,8 @@ pub struct Deployment {
 /// what it observed): `load_start`, the run's clock at t = 0; `clock_offset`,
 /// the wall clock less it; `issue_end_s`; per change its declaration,
 /// `issued_s`, `ended_s` and what responded to it (and, for a change that tests
-/// an update's phase, `phase_at_s`, `phase_update` and `in_phase`, [`apply`]
-/// and [`phase_order`]); and every event of the
-/// deployment's log, process and revision events ([`EVENTS`]) with
+/// an update's phase, `phase_at_s`, `phase_update` and `in_phase`, checked by
+/// [`phase_order`]); and every deployment log, process and revision event with
 /// `received_s` and, from its own time, `at_s`. Times ending in `_s` are
 /// seconds from t = 0.
 pub type Timeline = Arc<Mutex<Map<String, Value>>>;
@@ -334,12 +333,18 @@ pub async fn timeline(
     // Before t = 0, so that the search is no part of the measured load.
     let targets: BTreeMap<String, Option<(u32, String)>> = changes
         .iter()
-        .filter(|change| change.is_local_signal())
-        .map(|change| {
-            let target = deployment
-                .as_deref()
-                .and_then(|deployment| signal_target(change, deployment).ok());
-            (change.name.clone(), target)
+        .filter_map(|change| match &change.action {
+            Action::Signal {
+                process,
+                host: None,
+                ..
+            } => {
+                let target = deployment
+                    .as_deref()
+                    .and_then(|deployment| signal_target(process, deployment).ok());
+                Some((change.name.clone(), target))
+            }
+            _ => None,
         })
         .collect();
     let clock = context.clock;
@@ -354,7 +359,7 @@ pub async fn timeline(
         let entries: Vec<Value> = changes
             .iter()
             .map(|change| {
-                let declared = serde_json::to_value(change).unwrap_or(Value::Null);
+                let declared = serde_json::to_value(change)?;
                 let mut entry = Map::new();
                 for (key, value) in declared.as_object().into_iter().flatten() {
                     let empty = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
@@ -362,33 +367,21 @@ pub async fn timeline(
                         entry.insert(key.clone(), value.clone());
                     }
                 }
-                Value::Object(entry)
+                Ok(Value::Object(entry))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         timeline.insert("changes".into(), Value::Array(entries));
         timeline.insert("events".into(), Value::Array(Vec::new()));
     }
 
-    let state = Arc::new(State {
-        pending: Mutex::new(changes.len()),
-        last_end: Mutex::new(0.0),
-        finished: changes
-            .iter()
-            .map(|change| (change.name.clone(), Arc::new(Notify::new())))
-            .collect(),
-        done: Mutex::new(BTreeSet::new()),
-        issued: Mutex::new(BTreeSet::new()),
-        progress: Notify::new(),
-        flight: Mutex::new(BTreeMap::new()),
-        disconnected: Mutex::new(BTreeSet::new()),
-        aborted: Mutex::new(BTreeSet::new()),
-    });
+    let state = Arc::new(State::new(changes.len()));
     let issuing = {
         let state = Arc::clone(&state);
         let settle = load.settle_s;
         move || {
             let now = since();
-            now < duration || *lock(&state.pending) > 0 || now < *lock(&state.last_end) + settle
+            let inner = lock(&state.inner);
+            now < duration || inner.pending > 0 || now < inner.last_end + settle
         }
     };
 
@@ -426,14 +419,13 @@ pub async fn timeline(
                     entry.insert("ended_s".into(), ended.into());
                 }
             }
-            *lock(&state.pending) -= 1;
             {
-                let mut last = lock(&state.last_end);
-                *last = last.max(ended);
+                let mut inner = lock(&state.inner);
+                inner.pending -= 1;
+                inner.last_end = inner.last_end.max(ended);
+                inner.done.insert(change.name.clone());
             }
-            lock(&state.done).insert(change.name.clone());
-            state.finished[&change.name].notify_waiters();
-            state.progress.notify_waiters();
+            state.notify();
         }));
     }
     if let Some(socket) = deployment
@@ -471,24 +463,36 @@ pub async fn timeline(
                         let row = rows[index % rows.len()].clone();
                         let submitted = clock.now();
                         let request = tokio::spawn(submit(row.clone(), Some(submitted)));
-                        lock(&state.flight).insert(index, request.abort_handle());
+                        lock(&state.inner)
+                            .flight
+                            .insert(index, request.abort_handle());
                         let output = match request.await {
-                            Ok(record) => record,
+                            Ok(record) => {
+                                lock(&state.inner).flight.remove(&index);
+                                state.notify();
+                                record
+                            }
                             // A request a cancel change disconnected ends with
                             // its cancelled record, and the stream goes on.
-                            Err(error)
-                                if error.is_cancelled()
-                                    && lock(&state.disconnected).contains(&index) =>
-                            {
-                                lock(&state.aborted).insert(index);
-                                cancelled(row, submitted)
-                            }
-                            Err(_) => {
-                                lock(&state.flight).remove(&index);
-                                return;
+                            Err(error) => {
+                                let was_disconnected = {
+                                    let mut inner = lock(&state.inner);
+                                    inner.flight.remove(&index);
+                                    if error.is_cancelled() && inner.disconnected.contains(&index) {
+                                        inner.aborted.insert(index);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                state.notify();
+                                if was_disconnected {
+                                    cancelled(row, submitted)
+                                } else {
+                                    return;
+                                }
                             }
                         };
-                        lock(&state.flight).remove(&index);
                         let failed = !output.is_success() && !output.is_cancelled();
                         lock(&outputs).insert(index, output);
                         if failed {
@@ -535,7 +539,7 @@ pub async fn timeline(
     }
     result?;
     quiet(&record, load.quiet_s).await;
-    let last_end = *lock(&state.last_end);
+    let last_end = lock(&state.inner).last_end;
     lock(&record).insert(
         "issue_end_s".into(),
         duration.max(last_end + load.settle_s).into(),
@@ -685,24 +689,53 @@ fn end_mix(record: &Timeline, at: f64) {
     }
 }
 
-/// What the timeline's tasks share.
-struct State {
-    pending: Mutex<usize>,
-    last_end: Mutex<f64>,
-    finished: BTreeMap<String, Arc<Notify>>,
-    done: Mutex<BTreeSet<String>>,
+/// Mutable coordination state shared across timeline tasks under one mutex.
+struct Bookkeeping {
+    pending: usize,
+    last_end: f64,
+    done: BTreeSet<String>,
     /// The changes whose action has been issued.
-    issued: Mutex<BTreeSet<String>>,
-    /// Signalled when the deployment's events arrive and when a change is
-    /// issued or ends.
-    progress: Notify,
+    issued: BTreeSet<String>,
     /// A closed loop's requests in flight, by issue index.
-    flight: Mutex<BTreeMap<usize, tokio::task::AbortHandle>>,
+    flight: BTreeMap<usize, tokio::task::AbortHandle>,
     /// The issue indices a cancel change disconnected.
-    disconnected: Mutex<BTreeSet<usize>>,
+    disconnected: BTreeSet<usize>,
     /// The disconnected indices whose requests the cancellation ended (a request
     /// may end on its own before its abort lands).
-    aborted: Mutex<BTreeSet<usize>>,
+    aborted: BTreeSet<usize>,
+}
+
+/// What the timeline's tasks share: one mutex over mutable state and one
+/// monotonic revision channel whose receivers never miss a transition.
+struct State {
+    inner: Mutex<Bookkeeping>,
+    updates: watch::Sender<u64>,
+}
+
+impl State {
+    fn new(pending: usize) -> Self {
+        let (updates, _) = watch::channel(0);
+        Self {
+            inner: Mutex::new(Bookkeeping {
+                pending,
+                last_end: 0.0,
+                done: BTreeSet::new(),
+                issued: BTreeSet::new(),
+                flight: BTreeMap::new(),
+                disconnected: BTreeSet::new(),
+                aborted: BTreeSet::new(),
+            }),
+            updates,
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.updates.subscribe()
+    }
+
+    fn notify(&self) {
+        self.updates.send_modify(|revision| *revision += 1);
+    }
 }
 
 fn entry(timeline: &mut Map<String, Value>, index: usize) -> Option<&mut Map<String, Value>> {
@@ -742,54 +775,66 @@ async fn apply(
         .position(|name| name == &change.name)
         .context("the change among the timeline's")?;
     let mut active: Option<(String, Phase)> = None;
-    let at = match (&change.at_s, &change.after) {
-        (Some(at), _) => *at,
-        (None, Some(after)) => {
+    let at = match &change.trigger {
+        Trigger::At { at_s } => *at_s,
+        Trigger::After {
+            after,
+            phase: None,
+            delay_s,
+        } => {
             let position = names
                 .iter()
                 .position(|name| name == after)
                 .context("an earlier change")?;
-            match &change.phase {
-                None => {
-                    let notified = state.finished[after].notified();
-                    if !lock(&state.done).contains(after) {
-                        notified.await;
-                    }
-                    let reference = entry(&mut lock(record), position)
-                        .cloned()
-                        .unwrap_or_default();
-                    ensure!(!reference.contains_key("error"), "change {after} failed");
-                    reference
-                        .get("ended_s")
-                        .and_then(Value::as_f64)
-                        .unwrap_or_default()
-                        + change.delay_s
+            let mut updates = state.subscribe();
+            loop {
+                updates.borrow_and_update();
+                if lock(&state.inner).done.contains(after) {
+                    break;
                 }
-                Some(phase) => {
-                    ensure!(
-                        deployment.is_some_and(|deployment| deployment.admin_socket.is_some()),
-                        "no admin socket reports the update's phases"
-                    );
-                    // The event may never come; the wait is bounded as a request.
-                    let reached = tokio::time::timeout(
-                        Duration::from_secs_f64(timeout_s),
-                        phase_reached(phase, after, position, state, record),
-                    )
-                    .await
-                    .map_err(|_| {
-                        anyhow!("no event reported the phase {phase} within {timeout_s}s")
-                    })??;
-                    if let Some(entry) = entry(&mut lock(record), index) {
-                        entry.insert("phase_at_s".into(), reached.at_s.into());
-                        entry.insert("phase_update".into(), reached.update.clone());
-                    }
-                    let at = reached.at_s + change.delay_s;
-                    active = Some((after.clone(), reached));
-                    at
-                }
+                ensure!(
+                    updates.changed().await.is_ok(),
+                    "timeline state closed while waiting for change {after}"
+                );
             }
+            let reference = entry(&mut lock(record), position)
+                .cloned()
+                .unwrap_or_default();
+            ensure!(!reference.contains_key("error"), "change {after} failed");
+            reference
+                .get("ended_s")
+                .and_then(Value::as_f64)
+                .unwrap_or_default()
+                + delay_s
         }
-        (None, None) => bail!("a change states at_s or after"),
+        Trigger::After {
+            after,
+            phase: Some(phase),
+            delay_s,
+        } => {
+            let position = names
+                .iter()
+                .position(|name| name == after)
+                .context("an earlier change")?;
+            ensure!(
+                deployment.is_some_and(|deployment| deployment.admin_socket.is_some()),
+                "no admin socket reports the update's phases"
+            );
+            // The event may never come; the wait is bounded as a request.
+            let reached = tokio::time::timeout(
+                Duration::from_secs_f64(timeout_s),
+                phase_reached(phase, after, position, state, record),
+            )
+            .await
+            .map_err(|_| anyhow!("no event reported the phase {phase} within {timeout_s}s"))??;
+            if let Some(entry) = entry(&mut lock(record), index) {
+                entry.insert("phase_at_s".into(), reached.at_s.into());
+                entry.insert("phase_update".into(), reached.update.clone());
+            }
+            let at = reached.at_s + delay_s;
+            active = Some((after.clone(), reached));
+            at
+        }
     };
     tokio::time::sleep(Duration::from_secs_f64((at - since()).max(0.0))).await;
     if let Some((after, phase)) = &active {
@@ -799,12 +844,12 @@ async fn apply(
     if let Some(entry) = entry(&mut lock(record), index) {
         entry.insert("issued_s".into(), issued.into());
     }
-    lock(&state.issued).insert(change.name.clone());
-    state.progress.notify_waiters();
-    if let Some(count) = change.cancel {
-        return disconnect(count, &change.cancel_order, state).await;
+    lock(&state.inner).issued.insert(change.name.clone());
+    state.notify();
+    if let Action::Cancel { count, order } = change.action {
+        return disconnect(count, order, state).await;
     }
-    act(change, deployment, timeout_s, target).await
+    act(&change.action, deployment, timeout_s, target).await
 }
 
 /// The update phase an event reports: the `phase` of a `log` event of source
@@ -858,10 +903,14 @@ async fn phase_reached(
     state: &State,
     record: &Timeline,
 ) -> Result<Phase> {
+    let mut updates = state.subscribe();
     loop {
-        let progress = state.progress.notified();
-        if lock(&state.issued).contains(after) {
-            let ended = lock(&state.done).contains(after);
+        updates.borrow_and_update();
+        let (is_issued, ended) = {
+            let inner = lock(&state.inner);
+            (inner.issued.contains(after), inner.done.contains(after))
+        };
+        if is_issued {
             let timeline = lock(record);
             let reference = timeline
                 .get("changes")
@@ -896,7 +945,10 @@ async fn phase_reached(
                 "change {after} ended before its update reported {phase}"
             );
         }
-        progress.await;
+        ensure!(
+            updates.changed().await.is_ok(),
+            "timeline state closed while waiting for phase {phase}"
+        );
     }
 }
 
@@ -904,7 +956,7 @@ async fn phase_reached(
 /// has ended, or the update has reported a later phase.
 fn still_active(phase: &Phase, after: &str, state: &State, record: &Timeline) -> Result<()> {
     ensure!(
-        !lock(&state.done).contains(after),
+        !lock(&state.inner).done.contains(after),
         "change {after} ended before the change's time in its phase {}",
         phase.name
     );
@@ -970,10 +1022,13 @@ pub fn phase_order(timeline: &mut Map<String, Value>) -> Option<bool> {
 /// Cancels `count` requests in flight at once, by issue order: aborting a
 /// request's task closes its connection mid-stream, as a client that goes away
 /// does.
-async fn disconnect(count: usize, order: &str, state: &State) -> Result<Map<String, Value>> {
-    let chosen: Vec<usize> = {
-        let flight = lock(&state.flight);
-        let live: Vec<usize> = flight
+async fn disconnect(count: usize, order: CancelOrder, state: &State) -> Result<Map<String, Value>> {
+    // Select live requests, mark them disconnected, and take their abort
+    // handles atomically under one lock to avoid TOCTOU races.
+    let (chosen, handles) = {
+        let mut inner = lock(&state.inner);
+        let live: Vec<usize> = inner
+            .flight
             .iter()
             .filter(|(_, task)| !task.is_finished())
             .map(|(index, _)| *index)
@@ -983,37 +1038,43 @@ async fn disconnect(count: usize, order: &str, state: &State) -> Result<Map<Stri
             "{} streams are in flight, fewer than {count}",
             live.len()
         );
-        if order == "oldest" {
-            live[..count].to_vec()
-        } else {
-            live[live.len() - count..].to_vec()
-        }
-    };
-    lock(&state.disconnected).extend(chosen.iter().copied());
-    let handles: Vec<(usize, tokio::task::AbortHandle)> = {
-        let flight = lock(&state.flight);
-        chosen
+        let chosen: Vec<usize> = match order {
+            CancelOrder::Oldest => live[..count].to_vec(),
+            CancelOrder::Newest => live[live.len() - count..].to_vec(),
+        };
+        inner.disconnected.extend(chosen.iter().copied());
+        let handles: Vec<tokio::task::AbortHandle> = chosen
             .iter()
-            .filter_map(|index| Some((*index, flight.get(index)?.clone())))
-            .collect()
+            .filter_map(|index| inner.flight.get(index).cloned())
+            .collect();
+        (chosen, handles)
     };
-    for (_, handle) in &handles {
+    let mut updates = state.subscribe();
+    for handle in &handles {
         handle.abort();
     }
-    // The change ends once every one of them ended and its stream took its end.
-    while handles.iter().any(|(_, handle)| !handle.is_finished())
-        || chosen
-            .iter()
-            .any(|index| lock(&state.flight).contains_key(index))
-    {
-        tokio::time::sleep(Duration::from_millis(1)).await;
+    // The change ends once every stream has observed its request's exit and
+    // removed it from `flight`.
+    loop {
+        updates.borrow_and_update();
+        let finished = {
+            let inner = lock(&state.inner);
+            !chosen.iter().any(|index| inner.flight.contains_key(index))
+        };
+        if finished {
+            break;
+        }
+        ensure!(
+            updates.changed().await.is_ok(),
+            "timeline state closed while waiting for cancelled streams"
+        );
     }
     let ended: Vec<usize> = {
-        let aborted = lock(&state.aborted);
+        let inner = lock(&state.inner);
         chosen
             .iter()
             .copied()
-            .filter(|index| aborted.contains(index))
+            .filter(|index| inner.aborted.contains(index))
             .collect()
     };
     let mut response = Map::new();
@@ -1033,46 +1094,61 @@ async fn disconnect(count: usize, order: &str, state: &State) -> Result<Map<Stri
 
 /// A change's action: a policy package applied, a signal, or a command.
 async fn act(
-    change: &Change,
+    action: &Action,
     deployment: Option<&Deployment>,
     timeout_s: f64,
     target: Option<(u32, String)>,
 ) -> Result<Map<String, Value>> {
-    if let Some(host) = &change.host {
-        return signal_on_host(change, host, timeout_s).await;
+    match action {
+        Action::Signal {
+            signal,
+            process,
+            host: Some(host),
+        } => signal_on_host(signal, process, host, timeout_s).await,
+        Action::Package(package) => {
+            let deployment = deployment.context("no deployment to change")?;
+            // The update is the deployment's command run again on the next package: it ends once
+            // the change converged (status 0), was refused or rolled back.
+            let executable = deployment
+                .executable
+                .as_ref()
+                .context("the deployment states no executable to run again")?;
+            let command = vec![
+                executable.to_string_lossy().into_owned(),
+                "serve".to_owned(),
+                package.clone(),
+            ];
+            run_command(&command, deployment, timeout_s).await
+        }
+        Action::Signal {
+            signal,
+            process,
+            host: None,
+        } => {
+            let deployment = deployment.context("no deployment to change")?;
+            let target = match target {
+                Some((pid, line)) if command_line(pid).as_deref() == Some(line.as_str()) => {
+                    (pid, line)
+                }
+                _ => signal_target(process, deployment)?,
+            };
+            let number = SIGNALS
+                .iter()
+                .find(|(name, _)| name == signal)
+                .map(|(_, number)| *number)
+                .context("a known signal")?;
+            send_signal(target.0, number)?;
+            let mut response = Map::new();
+            response.insert("pid".into(), target.0.into());
+            response.insert("cmdline".into(), target.1.into());
+            Ok(response)
+        }
+        Action::Command(command) => {
+            let deployment = deployment.context("no deployment to change")?;
+            run_command(command, deployment, timeout_s).await
+        }
+        Action::Cancel { .. } => unreachable!("cancel actions are handled in apply"),
     }
-    let deployment = deployment.context("no deployment to change")?;
-    if let Some(package) = &change.package {
-        // The update is the deployment's command run again on the next package: it ends once
-        // the change converged (status 0), was refused or rolled back.
-        let executable = deployment
-            .executable
-            .as_ref()
-            .context("the deployment states no executable to run again")?;
-        let command = vec![
-            executable.to_string_lossy().into_owned(),
-            "serve".to_owned(),
-            package.clone(),
-        ];
-        return run_command(&command, deployment, timeout_s).await;
-    }
-    if let Some(signal) = &change.signal {
-        let target = match target {
-            Some((pid, line)) if command_line(pid).as_deref() == Some(line.as_str()) => (pid, line),
-            _ => signal_target(change, deployment)?,
-        };
-        let number = SIGNALS
-            .iter()
-            .find(|(name, _)| name == signal)
-            .map(|(_, number)| *number)
-            .context("a known signal")?;
-        send_signal(target.0, number)?;
-        let mut response = Map::new();
-        response.insert("pid".into(), target.0.into());
-        response.insert("cmdline".into(), target.1.into());
-        return Ok(response);
-    }
-    run_command(&change.command, deployment, timeout_s).await
 }
 
 /// Runs `argv` as the deployment's processes run, in their directory and with their
@@ -1111,7 +1187,7 @@ async fn run_command(
 }
 
 /// Sends a signal to a process.
-fn send_signal(pid: u32, signal: i32) -> Result<()> {
+pub(crate) fn send_signal(pid: u32, signal: i32) -> Result<()> {
     let pid = i32::try_from(pid)?;
     // SAFETY: kill(2) takes a pid and a signal number and touches no memory of
     // this process.
@@ -1128,7 +1204,12 @@ fn send_signal(pid: u32, signal: i32) -> Result<()> {
 /// through this program on that host (`hlse-eval signal-process`) over ssh in
 /// batch mode, which never prompts. The pattern travels on its standard input, so
 /// no command line on that host carries it.
-async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<Map<String, Value>> {
+async fn signal_on_host(
+    signal: &str,
+    process: &str,
+    host: &str,
+    timeout_s: f64,
+) -> Result<Map<String, Value>> {
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new("ssh")
         .args([
@@ -1145,7 +1226,7 @@ async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<M
         .kill_on_drop(true)
         .spawn()
         .context("starting ssh")?;
-    let request = serde_json::to_vec(&json!({"process": change.process, "signal": change.signal}))?;
+    let request = serde_json::to_vec(&json!({"process": process, "signal": signal}))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(&request).await?;
     }
@@ -1161,9 +1242,8 @@ async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<M
     let matches: Vec<(u32, String)> = serde_json::from_slice(&output.stdout)?;
     ensure!(
         matches.len() == 1,
-        "{} processes on {host} match {:?}: {matches:?}",
-        matches.len(),
-        change.process
+        "{} processes on {host} match {process:?}: {matches:?}",
+        matches.len()
     );
     let mut response = Map::new();
     response.insert("host".into(), host.into());
@@ -1198,8 +1278,8 @@ pub fn signal_process() -> Result<()> {
         .map(|(_, number)| *number)
         .context("a known signal")?;
     let own = std::process::id();
-    // SAFETY: getppid(2) and getuid(2) take no argument and cannot fail.
-    let (parent, user) = unsafe { (libc::getppid() as u32, libc::getuid()) };
+    let parent = std::os::unix::process::parent_id();
+    let user = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?);
     let mut matches: Vec<(u32, String)> = Vec::new();
     for entry in std::fs::read_dir("/proc")?.flatten() {
         let Some(pid) = entry
@@ -1247,8 +1327,8 @@ fn command_line(pid: u32) -> Option<String> {
 }
 
 /// The one process of the deployment a signal's pattern matches.
-fn signal_target(change: &Change, deployment: &Deployment) -> Result<(u32, String)> {
-    let pattern = regex::Regex::new(change.process.as_deref().context("a process pattern")?)?;
+fn signal_target(process: &str, deployment: &Deployment) -> Result<(u32, String)> {
+    let pattern = regex::Regex::new(process)?;
     let matches: Vec<(u32, String)> = (deployment.pids)()
         .into_iter()
         .filter_map(|pid| Some((pid, command_line(pid)?)))
@@ -1256,9 +1336,8 @@ fn signal_target(change: &Change, deployment: &Deployment) -> Result<(u32, Strin
         .collect();
     ensure!(
         matches.len() == 1,
-        "{} processes of the deployment match {:?}: {matches:?}",
-        matches.len(),
-        change.process
+        "{} processes of the deployment match {process:?}: {matches:?}",
+        matches.len()
     );
     matches.into_iter().next().context("one match")
 }
@@ -1302,7 +1381,7 @@ async fn read_events(
                                 events.push(Value::Object(event));
                             }
                         }
-                        state.progress.notify_waiters();
+                        state.notify();
                     }
                     Ok(None) => break anyhow!("the event subscription ended"),
                     Err(error) => break error,
@@ -1318,5 +1397,76 @@ async fn read_events(
         }
         failing = true;
         tokio::time::sleep(Duration::from_secs_f64(EVENT_RETRY_S)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn state_wakeup_never_misses_transition_before_wait() {
+        let state = Arc::new(State::new(1));
+        let mut updates = state.subscribe();
+
+        // Mark change "first" done and notify BEFORE the waiter calls `changed()`.
+        {
+            let mut inner = lock(&state.inner);
+            inner.pending -= 1;
+            inner.done.insert("first".to_owned());
+        }
+        state.notify();
+
+        // A waiter that checks locked state after `borrow_and_update()` observes
+        // the transition immediately without blocking.
+        updates.borrow_and_update();
+        assert!(lock(&state.inner).done.contains("first"));
+
+        // A waiter whose `borrow_and_update()` ran before a later notification
+        // wakes immediately on `changed()`.
+        let mut later = state.subscribe();
+        later.borrow_and_update();
+        lock(&state.inner).done.insert("second".to_owned());
+        state.notify();
+        tokio::time::timeout(Duration::from_secs(1), later.changed())
+            .await
+            .expect("watch notification must not be lost")
+            .expect("sender stays alive");
+        assert!(lock(&state.inner).done.contains("second"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_atomically_and_wakes_without_polling() {
+        let state = Arc::new(State::new(1));
+        let request = tokio::spawn(std::future::pending::<()>());
+        lock(&state.inner).flight.insert(0, request.abort_handle());
+
+        let watcher = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let err = request.await.expect_err("request must be aborted");
+                assert!(err.is_cancelled());
+                {
+                    let mut inner = lock(&state.inner);
+                    inner.flight.remove(&0);
+                    if inner.disconnected.contains(&0) {
+                        inner.aborted.insert(0);
+                    }
+                }
+                state.notify();
+            })
+        };
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            disconnect(1, CancelOrder::Oldest, &state),
+        )
+        .await
+        .expect("disconnect must wake via watch notification")
+        .expect("disconnect succeeds");
+        watcher.await.expect("watcher completes");
+
+        assert_eq!(response.get("cancelled"), Some(&json!([0])));
+        assert!(response.get("error").is_none());
     }
 }

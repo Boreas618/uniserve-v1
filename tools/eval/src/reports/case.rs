@@ -17,7 +17,7 @@
 //!    `ignore_eos` it ended at `length` with exactly its requested tokens;
 //! 4. agreement with the control: each request's token ids agree with its row's
 //!    first successful output in the control of a configuration it may have
-//!    ended on, by vLLM's near-tie rule ([`crate::check::near_tie_mismatch`]);
+//!    ended on, by vLLM's near-tie rule ([`crate::reports::check::near_tie_mismatch`]);
 //! 5. with a check metric named: the buffer pool's check-failure total reads 0
 //!    in every server's store after the run.
 //!
@@ -43,18 +43,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
 use super::check::{
-    Request, bundle, change_list, changes_of, control_label, display, ended_on, first_outputs,
-    invariants, item, moves, near_tie_mismatch, number,
+    CLOSED, Request, bundle, change_list, changes_of, closed_fault, control_label, display,
+    ended_on, first_outputs, invariants, item, item_rows, moves, number, token_disagreement,
 };
 use crate::metrics::percentile;
 use crate::record::CANCELLED;
 
 /// The finish reasons with which the chat API ends a complete stream.
 const COMPLETE: &[&str] = &["stop", "length", "tool_calls"];
-
-/// The classifiers of a request whose connection closed before its stream
-/// ended.
-const CLOSED: &[&str] = &["transport_failure", "response_missing_terminal"];
 
 /// What `check-case` reads beside the run.
 #[derive(Debug, Clone, Default)]
@@ -96,16 +92,6 @@ fn failure(record: &Request) -> Option<String> {
     ))
 }
 
-fn closed(record: &Request) -> Option<String> {
-    CLOSED.contains(&record.classifier()).then(|| {
-        format!(
-            "{}: {}",
-            record.classifier(),
-            display(record.field("error"))
-        )
-    })
-}
-
 /// How a successful request's stream was cut short. `fixed` is the run's
 /// `ignore_eos`: every stream then ends at its requested limit.
 fn truncation(record: &Request, fixed: bool) -> Option<String> {
@@ -138,7 +124,7 @@ fn truncation(record: &Request, fixed: bool) -> Option<String> {
 }
 
 /// How a request's tokens disagree with every control it may have ended on;
-/// `None` when it agrees with one of them.
+/// `None` when it failed or agrees with one of them.
 fn disagreement(
     record: &Request,
     references: &[(String, &BTreeMap<String, Request>)],
@@ -146,18 +132,7 @@ fn disagreement(
     if !record.success() {
         return None;
     }
-    let mut faults = Vec::new();
-    for (label, outputs) in references {
-        match outputs.get(&record.row) {
-            None => faults.push(format!("{label} has no output of its row")),
-            Some(reference) => {
-                // Agreeing with one control is no disagreement: `?` returns then.
-                let position = near_tie_mismatch(record, reference)?;
-                faults.push(format!("disagrees with {label} at token {position}"));
-            }
-        }
-    }
-    Some(faults.join("; "))
+    token_disagreement(record, references)
 }
 
 /// The longest gap between two consecutive tokens of a stream, in seconds; 0
@@ -250,10 +225,10 @@ fn mix_windows(timeline: &Map<String, Value>) -> Vec<Window> {
 /// concurrency included, as it waits in any queue of the system), and its mean
 /// time per output token after the first.
 fn on_target(record: &Request, ttft_ms: f64, tpot_ms: f64) -> bool {
-    let Some(first) = record.first_s else {
+    let (Some(first), Some(ttft_s)) = (record.first_s, record.arrival_ttft_s()) else {
         return false;
     };
-    let ttft = (first - record.submit_s) * 1000.0;
+    let ttft = ttft_s * 1000.0;
     let tokens = record.token_s.len();
     let tpot = if tokens > 1 {
         (record.end_s - first) / (tokens - 1) as f64 * 1000.0
@@ -281,7 +256,7 @@ fn window_measures(
         .collect();
     let ttfts: Vec<f64> = submitted
         .iter()
-        .filter_map(|record| Some((record.first_s? - record.submit_s) * 1000.0))
+        .filter_map(|record| Some(record.arrival_ttft_s()? * 1000.0))
         .collect();
     let mut gap = 0.0f64;
     for record in requests {
@@ -296,7 +271,7 @@ fn window_measures(
             .iter()
             .filter(|record| {
                 failure(record).is_some()
-                    || closed(record).is_some()
+                    || closed_fault(record).is_some()
                     || truncation(record, fixed).is_some()
             })
             .count()
@@ -341,12 +316,10 @@ fn window_measures(
 /// a control.
 pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
     // A plain load has no timeline: its requests are timed from the run's clock.
-    let (all, timeline) = match bundle(run) {
-        Ok(loaded) => loaded,
-        Err(_) if !run.join("timeline.json").exists() => {
-            (super::check::records(run, 0.0)?, Map::new())
-        }
-        Err(error) => return Err(error),
+    let (all, timeline) = if run.join("timeline.json").exists() {
+        bundle(run)?
+    } else {
+        (super::check::records(run, 0.0)?, Map::new())
     };
     let state: Value = serde_json::from_slice(&std::fs::read(run.join("run.json"))?)?;
     let fixed = state["workload"]["sampling"]["ignore_eos"] == true;
@@ -366,7 +339,7 @@ pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
     );
     items.insert(
         "no_closed_connection".into(),
-        Value::Object(item(&requests, closed)),
+        Value::Object(item(&requests, closed_fault)),
     );
     items.insert(
         "no_truncated_request".into(),
@@ -481,12 +454,13 @@ pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
 }
 
 /// A bundle's records, of a timeline load or not: a control may be a plain
-/// load of its prompt set.
+/// load of its prompt set. A corrupt `timeline.json` fails instead of silently
+/// falling back to `start = 0.0`.
 fn bundle_records(path: &Path) -> Result<Vec<Request>> {
-    match bundle(path) {
-        Ok((records, _)) => Ok(records),
-        Err(_) => super::check::records(path, 0.0),
+    if path.join("timeline.json").exists() {
+        return Ok(bundle(path)?.0);
     }
+    super::check::records(path, 0.0)
 }
 
 fn milliseconds(value: &Value) -> String {
@@ -574,41 +548,23 @@ pub fn render(report: &Value) -> String {
             targets["ttft"], targets["tpot"]
         ));
     }
-    lines.extend([
-        String::new(),
-        "| Item | Verdict | Detail |".to_owned(),
-        "| --- | --- | --- |".to_owned(),
-    ]);
-    for (key, title) in [
-        ("no_failed_request", "1. No failed request"),
-        ("no_closed_connection", "2. No closed connection"),
-        ("no_truncated_request", "3. No truncated request"),
-        (
-            "agrees_with_control",
-            "4. Agreement with the control (near-tie rule)",
-        ),
-        (
-            "invariants_hold",
-            "5. The buffer pool's check reports no failure",
-        ),
-    ] {
-        let Some(item) = report["items"].get(key) else {
-            continue;
-        };
-        let detail = if key == "invariants_hold" {
-            format!("check failures {}", item["check_failures"])
-        } else {
-            let mut detail = format!("{} of {} requests fail", item["count"], item["of"]);
-            if let Some(first) = item["first"].as_str().filter(|first| !first.is_empty()) {
-                detail.push_str(&format!("; first: {first}"));
-            }
-            detail
-        };
-        lines.push(format!(
-            "| {title} | {} | {detail} |",
-            super::check::verdict(item["pass"].as_bool() == Some(true))
-        ));
-    }
+    lines.push(String::new());
+    lines.extend(item_rows(
+        &report["items"],
+        &[
+            ("no_failed_request", "1. No failed request"),
+            ("no_closed_connection", "2. No closed connection"),
+            ("no_truncated_request", "3. No truncated request"),
+            (
+                "agrees_with_control",
+                "4. Agreement with the control (near-tie rule)",
+            ),
+            (
+                "invariants_hold",
+                "5. The buffer pool's check reports no failure",
+            ),
+        ],
+    ));
     let goodput = report["targets_ms"].is_object();
     let longest = &report["longest_gap"];
     lines.extend([

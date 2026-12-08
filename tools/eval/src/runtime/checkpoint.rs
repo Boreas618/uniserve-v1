@@ -8,13 +8,12 @@
 //!
 //! The checkpoint is the one the server's HLSE command states: `serve
 //! <package>` reads `model` or `model_dir` from the package's `Cargo.toml`
-//! (`[package.metadata.hlse]`), and `serve --config FILE`, the command of a
-//! tree that predates packages, from the file's top level. `model_dir` and a
-//! `model` that names a directory are read in place; any other `model` is a
-//! Hugging Face locator (`<owner>/<name>[@<revision>][/<folder>]`), resolved as
-//! the server resolves it, through the same cache lookup, under the server's
-//! environment (`HF_HUB_CACHE`, `HF_HOME`), to the snapshot the server
-//! downloaded before it served.
+//! (`[package.metadata.hlse]`). `model_dir` and a `model` that names a
+//! directory are read in place; any other `model` is a Hugging Face locator
+//! (`<owner>/<name>[@<revision>][/<folder>]`), resolved as the server resolves
+//! it, through the same cache lookup, under the server's environment
+//! (`HF_HUB_CACHE`, `HF_HOME`), to the snapshot the server downloaded before
+//! it served.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -69,48 +68,74 @@ pub fn identity(launch: &Launch) -> Result<Value> {
     }))
 }
 
-/// The configuration key (`model` or `model_dir`) and its value that the
-/// command's package or configuration file states.
-fn locator(launch: &Launch) -> Result<(String, String)> {
-    let command = &launch.command;
+/// Options accepted by `hlse serve` (and global `hlse` options) that take a
+/// separate value argument when not written as `--option=value`.
+const SERVE_VALUE_OPTIONS: &[&str] = &[
+    "--node",
+    "--ready-fd",
+    "--succeed",
+    "--shell",
+    "--log-level",
+    "--log-level-connections",
+];
+
+/// Extracts the positional `<package>` argument following `serve`, skipping
+/// known value-taking options and `--option=value` flags.
+fn package_argument(command: &[String]) -> Result<&str> {
     let serve = command
         .iter()
         .position(|word| word == "serve")
         .context("the server's command runs no `serve`")?;
-    let named = command[serve + 1..]
-        .iter()
-        .find(|word| !word.starts_with('-'))
-        .context("the server's `serve` names no package or configuration")?;
-    let named = launch.working_directory.join(named);
-    let (file, table) = if named.is_dir() {
-        let manifest = named.join("Cargo.toml");
-        let text = std::fs::read_to_string(&manifest)
-            .with_context(|| format!("reading {}", manifest.display()))?;
-        let parsed: toml::Table = text
-            .parse()
-            .with_context(|| format!("parsing {}", manifest.display()))?;
-        let options = parsed
-            .get("package")
-            .and_then(|package| package.get("metadata"))
-            .and_then(|metadata| metadata.get("hlse"))
-            .and_then(toml::Value::as_table)
-            .cloned()
-            .with_context(|| format!("{} states no [package.metadata.hlse]", manifest.display()))?;
-        (named, options)
-    } else {
-        let text = std::fs::read_to_string(&named)
-            .with_context(|| format!("reading {}", named.display()))?;
-        let parsed: toml::Table = text
-            .parse()
-            .with_context(|| format!("parsing {}", named.display()))?;
-        (named, parsed)
-    };
+    let mut args = command[serve + 1..].iter();
+    while let Some(word) = args.next() {
+        if word == "--" {
+            return args
+                .next()
+                .map(String::as_str)
+                .context("the server's `serve` names no package");
+        }
+        if SERVE_VALUE_OPTIONS.contains(&word.as_str()) {
+            args.next()
+                .with_context(|| format!("the server's `serve` option {word} requires a value"))?;
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        return Ok(word.as_str());
+    }
+    bail!("the server's `serve` names no package")
+}
+
+/// The configuration key (`model` or `model_dir`) and its value that the
+/// command's deployment package states.
+fn locator(launch: &Launch) -> Result<(String, String)> {
+    let package = launch
+        .working_directory
+        .join(package_argument(&launch.command)?);
+    anyhow::ensure!(
+        package.is_dir(),
+        "{} is not a deployment package directory",
+        package.display()
+    );
+    let manifest = package.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("reading {}", manifest.display()))?;
+    let parsed: toml::Table = text
+        .parse()
+        .with_context(|| format!("parsing {}", manifest.display()))?;
+    let table = parsed
+        .get("package")
+        .and_then(|package| package.get("metadata"))
+        .and_then(|metadata| metadata.get("hlse"))
+        .and_then(toml::Value::as_table)
+        .with_context(|| format!("{} states no [package.metadata.hlse]", manifest.display()))?;
     for key in ["model_dir", "model"] {
         if let Some(value) = table.get(key).and_then(toml::Value::as_str) {
             return Ok((key.to_owned(), value.to_owned()));
         }
     }
-    bail!("{} states neither model nor model_dir", file.display())
+    bail!("{} states neither model nor model_dir", package.display())
 }
 
 /// The directory the checkpoint resolves to, and its Hub commit for a Hub
@@ -224,4 +249,58 @@ fn file_digest(path: &Path) -> Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hex(&hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn package_argument_skips_serve_flags_and_options() {
+        assert_eq!(
+            package_argument(&args(&["hlse", "serve", "--node", "host-0", "./pkg"])).unwrap(),
+            "./pkg"
+        );
+        assert_eq!(
+            package_argument(&args(&[
+                "hlse",
+                "--log-level",
+                "debug",
+                "serve",
+                "--node=host-0",
+                "--ready-fd",
+                "5",
+                "./pkg"
+            ]))
+            .unwrap(),
+            "./pkg"
+        );
+        assert_eq!(
+            package_argument(&args(&["hlse", "serve", "--", "-pkg"])).unwrap(),
+            "-pkg"
+        );
+        assert!(package_argument(&args(&["hlse", "serve", "--node", "host-0"])).is_err());
+        assert!(package_argument(&args(&["hlse", "status"])).is_err());
+    }
+
+    #[test]
+    fn locator_requires_deployment_package_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_file = dir.path().join("legacy.toml");
+        std::fs::write(&plain_file, "model = \"/tmp/model\"\n").unwrap();
+        let launch = Launch {
+            command: args(&["hlse", "serve", &plain_file.display().to_string()]),
+            published_command: Vec::new(),
+            working_directory: dir.path().to_path_buf(),
+            environment: BTreeMap::new(),
+            inherited: BTreeMap::new(),
+            published: std::collections::BTreeSet::new(),
+        };
+        let err = locator(&launch).expect_err("non-directory serve argument must fail");
+        assert!(err.to_string().contains("deployment package directory"));
+    }
 }
