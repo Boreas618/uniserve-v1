@@ -2279,9 +2279,11 @@ impl Drop for WeightStore {
             let client = Arc::clone(&self.client);
             crate::reaper::run(move || {
                 let _ = platform::reclaim::flush();
-                let _ = client.call("freeing unpublished candidate weight storages", |client| {
-                    client.put(freed_ephemeral.clone(), Vec::new())
-                });
+                let _ = client.put(
+                    "freeing unpublished candidate weight storages",
+                    freed_ephemeral,
+                    Vec::new(),
+                );
             });
         }
     }
