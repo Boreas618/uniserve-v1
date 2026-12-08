@@ -44,431 +44,305 @@ pub(super) enum WaiterOutcome {
     RetryLater { quota_refused: bool },
 }
 
-/// Polymorphic pending request suspended in [`ReclaimQueue`] while its client is [`Handling::Held`].
-pub(super) trait Waiter: Send {
+/// Pending request suspended in [`ReclaimQueue`] while its client is [`Handling::Held`].
+pub(super) enum Waiter {
+    /// Pending device storage allocation (`Request::Allocate`).
+    Allocate {
+        location: LocationId,
+        gpu: [u8; 16],
+        bytes: u64,
+        segment: Option<Segment>,
+        settlement_retries: u8,
+    },
+    /// Pending atomic batch device allocation (`Request::AllocateBatch`).
+    AllocateBatch {
+        location: LocationId,
+        gpu: [u8; 16],
+        sizes: Vec<u64>,
+        total_bytes: u64,
+        settlement_retries: u8,
+    },
+    /// Pending quota reservation (`Request::Quota`).
+    Quota {
+        reserver: Reserver,
+        gpu: [u8; 16],
+        location: LocationId,
+        total: u64,
+        limit: Option<u64>,
+        outside_limit: Option<u64>,
+        tags: Vec<(StorageTag, u64)>,
+    },
+    /// Pending explicit OOM reclaim request (`Request::RequestReclaim`).
+    Reclaim {
+        location: LocationId,
+        bytes: u64,
+        baseline: u64,
+        is_transfer: bool,
+    },
+    /// Pending multi-GPU tensor derivation (`Request::Derive`).
+    Derive {
+        location: LocationId,
+        deployment: String,
+        tensors: Vec<(Location, TensorRecord)>,
+        spans: Vec<Span>,
+        rounds: Rounds,
+        needed_bytes: u64,
+    },
+    /// Pending host-to-GPU weight restore (`Request::Restore`).
+    Restore {
+        location: LocationId,
+        deployment: String,
+        epoch: u64,
+        needed_bytes: u64,
+    },
+}
+
+impl Waiter {
     /// GPU location this waiter is queued on.
-    fn location(&self) -> LocationId;
+    fn location(&self) -> LocationId {
+        match *self {
+            Self::Allocate { location, .. }
+            | Self::AllocateBatch { location, .. }
+            | Self::Quota { location, .. }
+            | Self::Reclaim { location, .. }
+            | Self::Derive { location, .. }
+            | Self::Restore { location, .. } => location,
+        }
+    }
 
     /// Whether this waiter belongs to the Transfer Server (dropped on Transfer Server exit).
     fn is_transfer_server(&self) -> bool {
-        false
+        match self {
+            Self::Quota { reserver, .. } => matches!(reserver, Reserver::Transfer),
+            Self::Reclaim { is_transfer, .. } => *is_transfer,
+            Self::Allocate { .. }
+            | Self::AllocateBatch { .. }
+            | Self::Derive { .. }
+            | Self::Restore { .. } => false,
+        }
     }
 
     /// Caller's `(deployment, epoch)` for reclaim target filtering (`None` for Transfer Server).
     fn caller_dep_epoch(&self, server: &Server, client: ClientId) -> Option<(DeploymentId, u64)> {
-        server.proc_dep_epoch(client)
+        match self {
+            Self::Quota {
+                reserver: Reserver::Transfer,
+                ..
+            } => None,
+            Self::Restore { deployment, .. } => {
+                server.names.find_deployment(deployment).map(|dep| (dep, 0))
+            }
+            Self::Allocate { .. }
+            | Self::AllocateBatch { .. }
+            | Self::Quota {
+                reserver: Reserver::Worker { .. },
+                ..
+            }
+            | Self::Reclaim { .. }
+            | Self::Derive { .. } => server.proc_dep_epoch(client),
+        }
     }
 
     /// Exact additional bytes and whether they count inside deployment quota, used when promoting
     /// a zero-shortfall FIFO head waiter in place (`ReclaimInput::Promote`).
-    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
-        None
+    fn promotion_need(&self, server: &Server, client: ClientId) -> Option<(u64, bool)> {
+        match self {
+            Self::Allocate { bytes, .. } => Some((*bytes, true)),
+            Self::AllocateBatch { total_bytes, .. } => Some((*total_bytes, true)),
+            Self::Quota {
+                reserver,
+                location,
+                tags,
+                ..
+            } => {
+                let (add, in_quota) =
+                    server.reservation_raise_delta(client, reserver, *location, tags);
+                (add > 0).then_some((add, in_quota))
+            }
+            Self::Derive { needed_bytes, .. } | Self::Restore { needed_bytes, .. } => {
+                Some((*needed_bytes, true))
+            }
+            Self::Reclaim { .. } => None,
+        }
     }
 
-    /// Optional proposed quota limit carried by a reservation waiter (e.g. `QuotaWaiter`).
+    /// Optional proposed quota limit carried by a reservation waiter.
     fn proposed_limit(&self) -> Option<u64> {
-        None
+        match *self {
+            Self::Quota { limit, .. } => limit,
+            _ => None,
+        }
     }
 
     /// Attempts to complete this waiter immediately against [`Server`] without re-enqueuing.
     fn try_complete(
-        &mut self,
+        &self,
         server: &mut Server,
         client: ClientId,
         request_id: u64,
-    ) -> WaiterOutcome;
+    ) -> WaiterOutcome {
+        match self {
+            Self::Allocate {
+                location,
+                gpu,
+                bytes,
+                segment,
+                settlement_retries,
+            } => {
+                let caller = server.proc_dep_epoch(client);
+                if server.compute_shortfall(caller, *location, *bytes, true, None) > 0 {
+                    return WaiterOutcome::RetryLater {
+                        quota_refused: true,
+                    };
+                }
+                let result = server.try_allocate_immediate(
+                    (client, request_id),
+                    Location::Device { gpu: *gpu },
+                    *bytes,
+                    *segment,
+                    *settlement_retries,
+                );
+                server.settle_waiter_handling(client, request_id, result, true)
+            }
+            Self::AllocateBatch {
+                location,
+                gpu,
+                sizes,
+                total_bytes,
+                settlement_retries,
+            } => {
+                let caller = server.proc_dep_epoch(client);
+                if server.compute_shortfall(caller, *location, *total_bytes, true, None) > 0 {
+                    return WaiterOutcome::RetryLater {
+                        quota_refused: true,
+                    };
+                }
+                let result = server.try_allocate_batch_immediate(
+                    (client, request_id),
+                    Location::Device { gpu: *gpu },
+                    sizes,
+                    *settlement_retries,
+                );
+                server.settle_waiter_handling(client, request_id, result, true)
+            }
+            Self::Quota {
+                reserver,
+                gpu,
+                total,
+                limit,
+                outside_limit,
+                tags,
+                ..
+            } => {
+                let mapped = server
+                    .try_reserve_immediate(
+                        client,
+                        reserver.clone(),
+                        *gpu,
+                        (*total, *limit, *outside_limit),
+                        tags,
+                    )
+                    .map_err(|err| match err {
+                        ReserveError::Reclaimable(e) | ReserveError::Immediate(e) => e,
+                    });
+                server.settle_waiter_handling(client, request_id, mapped, true)
+            }
+            Self::Reclaim {
+                location,
+                bytes,
+                baseline,
+                ..
+            } => {
+                let freed = baseline.saturating_sub(server.device_total_usage(*location));
+                if freed >= *bytes {
+                    server.clear_client_held(client);
+                    server.respond(client, request_id, Response::ReclaimSettled { freed }, &[]);
+                    WaiterOutcome::Replied(client)
+                } else {
+                    WaiterOutcome::RetryLater {
+                        quota_refused: false,
+                    }
+                }
+            }
+            Self::Derive {
+                location,
+                deployment,
+                tensors,
+                spans,
+                rounds,
+                needed_bytes,
+            } => {
+                let caller = server.proc_dep_epoch(client);
+                if server.compute_shortfall(caller, *location, *needed_bytes, true, None) > 0 {
+                    return WaiterOutcome::RetryLater {
+                        quota_refused: true,
+                    };
+                }
+                let result = server.begin_derive_inner(
+                    (client, request_id),
+                    deployment,
+                    tensors,
+                    (spans, rounds),
+                    Some(*location),
+                );
+                server.settle_waiter_handling(client, request_id, result, false)
+            }
+            Self::Restore {
+                location,
+                deployment,
+                epoch,
+                needed_bytes,
+            } => {
+                let caller = server.names.find_deployment(deployment).map(|dep| (dep, 0));
+                if server.compute_shortfall(caller, *location, *needed_bytes, true, None) > 0 {
+                    return WaiterOutcome::RetryLater {
+                        quota_refused: true,
+                    };
+                }
+                let result = server.begin_move_inner(
+                    (client, request_id),
+                    deployment,
+                    *epoch,
+                    false,
+                    Some(*location),
+                );
+                server.settle_waiter_handling(client, request_id, result, false)
+            }
+        }
+    }
 
     /// Builds the refusal (or partial reclaim) reply when [`ReclaimQueue`] drops this waiter.
-    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response;
-}
-
-/// Pending device storage allocation (`Request::Allocate`) waiting in [`ReclaimQueue`].
-pub(super) struct AllocateWaiter {
-    pub(super) location: LocationId,
-    pub(super) gpu: [u8; 16],
-    pub(super) bytes: u64,
-    pub(super) segment: Option<Segment>,
-    pub(super) settlement_retries: u8,
-}
-
-impl Waiter for AllocateWaiter {
-    fn location(&self) -> LocationId {
-        self.location
-    }
-
-    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
-        Some((self.bytes, true))
-    }
-
-    fn try_complete(
-        &mut self,
-        server: &mut Server,
-        client: ClientId,
-        request_id: u64,
-    ) -> WaiterOutcome {
-        let caller = server.proc_dep_epoch(client);
-        if server.compute_shortfall(caller, self.location, self.bytes, true, None) > 0 {
-            return WaiterOutcome::RetryLater {
-                quota_refused: true,
-            };
-        }
-        match server.try_allocate_immediate(
-            (client, request_id),
-            Location::Device { gpu: self.gpu },
-            self.bytes,
-            self.segment,
-            self.settlement_retries,
-        ) {
-            Ok(Handling::Held) => WaiterOutcome::HandedOff,
-            Ok(Handling::Response(reply, attachments)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, reply, &attachments);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
-                quota_refused: false,
-            },
-            Err((ErrorKind::Quota, _)) => WaiterOutcome::RetryLater {
-                quota_refused: true,
-            },
-            Err((kind, message)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, Response::Error { kind, message }, &[]);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(_) => WaiterOutcome::Replied(client),
-        }
-    }
-
     fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
-        let what = format!("allocating {} bytes of storage ({reason_str})", self.bytes);
-        let (kind, message) = server.device_refusal(self.location, &what);
-        Response::Error { kind, message }
-    }
-}
-
-/// Pending atomic batch device allocation (`Request::AllocateBatch`) waiting in [`ReclaimQueue`].
-pub(super) struct AllocateBatchWaiter {
-    pub(super) location: LocationId,
-    pub(super) gpu: [u8; 16],
-    pub(super) sizes: Vec<u64>,
-    pub(super) total_bytes: u64,
-    pub(super) settlement_retries: u8,
-}
-
-impl Waiter for AllocateBatchWaiter {
-    fn location(&self) -> LocationId {
-        self.location
-    }
-
-    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
-        Some((self.total_bytes, true))
-    }
-
-    fn try_complete(
-        &mut self,
-        server: &mut Server,
-        client: ClientId,
-        request_id: u64,
-    ) -> WaiterOutcome {
-        let caller = server.proc_dep_epoch(client);
-        if server.compute_shortfall(caller, self.location, self.total_bytes, true, None) > 0 {
-            return WaiterOutcome::RetryLater {
-                quota_refused: true,
-            };
+        if let Self::Reclaim {
+            location, baseline, ..
+        } = *self
+        {
+            let freed = baseline.saturating_sub(server.device_total_usage(location));
+            return Response::ReclaimSettled { freed };
         }
-        match server.try_allocate_batch_immediate(
-            (client, request_id),
-            Location::Device { gpu: self.gpu },
-            &self.sizes,
-            self.settlement_retries,
-        ) {
-            Ok(Handling::Held) => WaiterOutcome::HandedOff,
-            Ok(Handling::Response(reply, attachments)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, reply, &attachments);
-                WaiterOutcome::Replied(client)
+        let what = match self {
+            Self::Allocate { bytes, .. } => {
+                format!("allocating {bytes} bytes of storage ({reason_str})")
             }
-            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
-                quota_refused: false,
-            },
-            Err((ErrorKind::Quota, _)) => WaiterOutcome::RetryLater {
-                quota_refused: true,
-            },
-            Err((kind, message)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, Response::Error { kind, message }, &[]);
-                WaiterOutcome::Replied(client)
+            Self::AllocateBatch {
+                sizes, total_bytes, ..
+            } => format!(
+                "allocating batch of {} storages ({total_bytes} bytes) ({reason_str})",
+                sizes.len()
+            ),
+            Self::Quota { gpu, .. } => format!(
+                "reserving on GPU {} ({reason_str})",
+                ::storage::protocol::gpu_name(gpu)
+            ),
+            Self::Derive { tensors, .. } => {
+                format!("deriving {} tensors ({reason_str})", tensors.len())
             }
-            Ok(_) => WaiterOutcome::Replied(client),
-        }
-    }
-
-    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
-        let what = format!(
-            "allocating batch of {} storages ({} bytes) ({reason_str})",
-            self.sizes.len(),
-            self.total_bytes
-        );
-        let (kind, message) = server.device_refusal(self.location, &what);
-        Response::Error { kind, message }
-    }
-}
-
-/// Pending quota reservation (`Request::Quota`) waiting in [`ReclaimQueue`].
-pub(super) struct QuotaWaiter {
-    pub(super) reserver: Reserver,
-    pub(super) gpu: [u8; 16],
-    pub(super) location: LocationId,
-    pub(super) total: u64,
-    pub(super) limit: Option<u64>,
-    pub(super) outside_limit: Option<u64>,
-    pub(super) tags: Vec<(StorageTag, u64)>,
-}
-
-impl Waiter for QuotaWaiter {
-    fn location(&self) -> LocationId {
-        self.location
-    }
-
-    fn is_transfer_server(&self) -> bool {
-        matches!(self.reserver, Reserver::Transfer)
-    }
-
-    fn caller_dep_epoch(&self, server: &Server, client: ClientId) -> Option<(DeploymentId, u64)> {
-        match self.reserver {
-            Reserver::Worker { .. } => server.proc_dep_epoch(client),
-            Reserver::Transfer => None,
-        }
-    }
-
-    fn promotion_need(&self, server: &Server, client: ClientId) -> Option<(u64, bool)> {
-        let (add, in_quota) =
-            server.reservation_raise_delta(client, &self.reserver, self.location, &self.tags);
-        (add > 0).then_some((add, in_quota))
-    }
-
-    fn proposed_limit(&self) -> Option<u64> {
-        self.limit
-    }
-
-    fn try_complete(
-        &mut self,
-        server: &mut Server,
-        client: ClientId,
-        request_id: u64,
-    ) -> WaiterOutcome {
-        match server.try_reserve_immediate(
-            client,
-            self.reserver.clone(),
-            self.gpu,
-            (self.total, self.limit, self.outside_limit),
-            &self.tags,
-        ) {
-            Ok(Handling::Response(reply, attachments)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, reply, &attachments);
-                WaiterOutcome::Replied(client)
-            }
-            Err(ReserveError::Reclaimable((ErrorKind::Quota, _))) => WaiterOutcome::RetryLater {
-                quota_refused: true,
-            },
-            Err(
-                ReserveError::Reclaimable((kind, message))
-                | ReserveError::Immediate((kind, message)),
-            ) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, Response::Error { kind, message }, &[]);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(_) => WaiterOutcome::Replied(client),
-        }
-    }
-
-    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
-        let what = format!(
-            "reserving on GPU {} ({reason_str})",
-            ::storage::protocol::gpu_name(&self.gpu)
-        );
-        let (kind, message) = server.device_refusal(self.location, &what);
-        Response::Error { kind, message }
-    }
-}
-
-/// Pending explicit OOM reclaim request (`Request::RequestReclaim`) waiting in [`ReclaimQueue`].
-struct ReclaimWaiter {
-    location: LocationId,
-    bytes: u64,
-    baseline: u64,
-    is_transfer: bool,
-}
-
-impl Waiter for ReclaimWaiter {
-    fn location(&self) -> LocationId {
-        self.location
-    }
-
-    fn is_transfer_server(&self) -> bool {
-        self.is_transfer
-    }
-
-    fn try_complete(
-        &mut self,
-        server: &mut Server,
-        client: ClientId,
-        request_id: u64,
-    ) -> WaiterOutcome {
-        let current = server.device_total_usage(self.location);
-        let freed = self.baseline.saturating_sub(current);
-        if freed >= self.bytes {
-            server.clear_client_held(client);
-            server.respond(client, request_id, Response::ReclaimSettled { freed }, &[]);
-            WaiterOutcome::Replied(client)
-        } else {
-            WaiterOutcome::RetryLater {
-                quota_refused: false,
-            }
-        }
-    }
-
-    fn refuse_response(&self, server: &Server, _reason_str: &str) -> Response {
-        let freed = self
-            .baseline
-            .saturating_sub(server.device_total_usage(self.location));
-        Response::ReclaimSettled { freed }
-    }
-}
-
-/// Pending multi-GPU tensor derivation (`Request::Derive`) waiting in [`ReclaimQueue`].
-pub(super) struct DeriveWaiter {
-    pub(super) location: LocationId,
-    pub(super) deployment: String,
-    pub(super) tensors: Vec<(Location, TensorRecord)>,
-    pub(super) spans: Vec<Span>,
-    pub(super) rounds: Rounds,
-    pub(super) needed_bytes: u64,
-}
-
-impl Waiter for DeriveWaiter {
-    fn location(&self) -> LocationId {
-        self.location
-    }
-
-    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
-        Some((self.needed_bytes, true))
-    }
-
-    fn try_complete(
-        &mut self,
-        server: &mut Server,
-        client: ClientId,
-        request_id: u64,
-    ) -> WaiterOutcome {
-        let caller = server.proc_dep_epoch(client);
-        if server.compute_shortfall(caller, self.location, self.needed_bytes, true, None) > 0 {
-            return WaiterOutcome::RetryLater {
-                quota_refused: true,
-            };
-        }
-        match server.begin_derive_inner(
-            (client, request_id),
-            &self.deployment,
-            &self.tensors,
-            (&self.spans, &self.rounds),
-            Some(self.location),
-        ) {
-            Ok(Handling::Held) => WaiterOutcome::HandedOff,
-            Ok(Handling::Response(reply, attachments)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, reply, &attachments);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
-                quota_refused: false,
-            },
-            Err((kind, message)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, Response::Error { kind, message }, &[]);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(_) => WaiterOutcome::Replied(client),
-        }
-    }
-
-    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
-        let what = format!("deriving {} tensors ({reason_str})", self.tensors.len());
-        let (kind, message) = server.device_refusal(self.location, &what);
-        Response::Error { kind, message }
-    }
-}
-
-/// Pending host-to-GPU weight restore (`Request::Restore`) waiting in [`ReclaimQueue`].
-pub(super) struct RestoreWaiter {
-    pub(super) location: LocationId,
-    pub(super) deployment: String,
-    pub(super) epoch: u64,
-    pub(super) needed_bytes: u64,
-}
-
-impl Waiter for RestoreWaiter {
-    fn location(&self) -> LocationId {
-        self.location
-    }
-
-    fn caller_dep_epoch(&self, server: &Server, _client: ClientId) -> Option<(DeploymentId, u64)> {
-        server
-            .names
-            .find_deployment(&self.deployment)
-            .map(|dep| (dep, 0))
-    }
-
-    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
-        Some((self.needed_bytes, true))
-    }
-
-    fn try_complete(
-        &mut self,
-        server: &mut Server,
-        client: ClientId,
-        request_id: u64,
-    ) -> WaiterOutcome {
-        let caller = self.caller_dep_epoch(server, client);
-        if server.compute_shortfall(caller, self.location, self.needed_bytes, true, None) > 0 {
-            return WaiterOutcome::RetryLater {
-                quota_refused: true,
-            };
-        }
-        match server.begin_move_inner(
-            (client, request_id),
-            &self.deployment,
-            self.epoch,
-            false,
-            Some(self.location),
-        ) {
-            Ok(Handling::Held) => WaiterOutcome::HandedOff,
-            Ok(Handling::Response(reply, attachments)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, reply, &attachments);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
-                quota_refused: false,
-            },
-            Err((kind, message)) => {
-                server.clear_client_held(client);
-                server.respond(client, request_id, Response::Error { kind, message }, &[]);
-                WaiterOutcome::Replied(client)
-            }
-            Ok(_) => WaiterOutcome::Replied(client),
-        }
-    }
-
-    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
-        let what = format!(
-            "restoring epoch {}'s weights of {} ({reason_str})",
-            self.epoch, self.deployment
-        );
-        let (kind, message) = server.device_refusal(self.location, &what);
+            Self::Restore {
+                deployment, epoch, ..
+            } => format!("restoring epoch {epoch}'s weights of {deployment} ({reason_str})"),
+            Self::Reclaim { .. } => unreachable!(),
+        };
+        let (kind, message) = server.device_refusal(self.location(), &what);
         Response::Error { kind, message }
     }
 }
@@ -478,7 +352,7 @@ struct PendingPayload {
     client: ClientId,
     request_id: u64,
     deadline: Instant,
-    waiter: Box<dyn Waiter>,
+    waiter: Waiter,
 }
 
 /// Thin RPC and timer shell owning [`ReclaimQueue`], suspended [`Waiter`] payloads, and the
@@ -567,6 +441,37 @@ impl Server {
     pub(super) fn clear_client_held(&mut self, client: ClientId) {
         if let Some(c) = self.clients.get_mut(&client) {
             c.held = false;
+        }
+    }
+
+    /// Maps an immediate request execution result into a [`WaiterOutcome`], replying and clearing
+    /// `client.held` when the request settled synchronously.
+    fn settle_waiter_handling(
+        &mut self,
+        client: ClientId,
+        request_id: u64,
+        result: Result<Handling, (ErrorKind, String)>,
+        retry_quota_error: bool,
+    ) -> WaiterOutcome {
+        match result {
+            Ok(Handling::Held) => WaiterOutcome::HandedOff,
+            Ok(Handling::Response(reply, attachments)) => {
+                self.clear_client_held(client);
+                self.respond(client, request_id, reply, &attachments);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
+                quota_refused: false,
+            },
+            Err((ErrorKind::Quota, _)) if retry_quota_error => WaiterOutcome::RetryLater {
+                quota_refused: true,
+            },
+            Err((kind, message)) => {
+                self.clear_client_held(client);
+                self.respond(client, request_id, Response::Error { kind, message }, &[]);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(_) => WaiterOutcome::Replied(client),
         }
     }
 
@@ -930,12 +835,12 @@ impl Server {
             return Ok(Handling::ok(Response::ReclaimSettled { freed: 0 }));
         }
         let baseline = self.device_total_usage(location);
-        let waiter = Box::new(ReclaimWaiter {
+        let waiter = Waiter::Reclaim {
             location,
             bytes,
             baseline,
             is_transfer: owner == WindowOwner::TransferServer,
-        });
+        };
         match self.enqueue_pending(
             (id, request_id),
             owner,
@@ -1027,18 +932,17 @@ impl Server {
             .clients
             .iter()
             .filter(|(_, client)| {
-                client.version >= 51
-                    && matches!(
-                        &client.role,
-                        Some(Role::Head {
-                            deployment,
-                            epoch,
-                            generation,
-                            ..
-                        }) if deployment == deployment_name
-                            && *epoch == *target_epoch
-                            && *generation == *target_generation
-                    )
+                matches!(
+                    &client.role,
+                    Some(Role::Head {
+                        deployment,
+                        epoch,
+                        generation,
+                        ..
+                    }) if deployment == deployment_name
+                        && *epoch == *target_epoch
+                        && *generation == *target_generation
+                )
             })
             .map(|(&cid, _)| cid)
             .collect();
@@ -1085,7 +989,7 @@ impl Server {
         caller_dep_epoch: Option<(DeploymentId, u64)>,
         location: LocationId,
         (add_bytes, in_quota): (u64, bool),
-        waiter: Box<dyn Waiter>,
+        waiter: Waiter,
     ) -> Option<Handling> {
         // Prevent circular wait: never enqueue a caller whose own epoch is already targeted by an
         // active reclaim demand on `location`.
@@ -1170,7 +1074,7 @@ impl Server {
         gpu: LocationId,
         targets: Vec<(DeploymentId, u64)>,
         bytes: u64,
-        waiter: Box<dyn Waiter>,
+        waiter: Waiter,
     ) -> Option<Handling> {
         let id = self.reclaim.next_req;
         self.reclaim.next_req += 1;
@@ -1529,22 +1433,20 @@ impl Server {
         avail
     }
 
-    /// Connected engine head client IDs (`Role::Head` with `epoch > 0` and protocol `>= 51`) for
-    /// `(deployment, epoch)`.
+    /// Connected engine head client IDs (`Role::Head` with `epoch > 0`) for `(deployment, epoch)`.
     fn connected_engine_heads(&self, dep: DeploymentId, epoch: u64) -> Vec<ClientId> {
         let dep_name = self.names.deployment(dep);
         self.clients
             .iter()
             .filter(|(_, client)| {
-                client.version >= 51
-                    && matches!(
-                        &client.role,
-                        Some(Role::Head {
-                            deployment,
-                            epoch: head_epoch,
-                            ..
-                        }) if *head_epoch == epoch && *head_epoch > 0 && deployment == dep_name
-                    )
+                matches!(
+                    &client.role,
+                    Some(Role::Head {
+                        deployment,
+                        epoch: head_epoch,
+                        ..
+                    }) if *head_epoch == epoch && *head_epoch > 0 && deployment == dep_name
+                )
             })
             .map(|(&cid, _)| cid)
             .collect()
@@ -1644,7 +1546,7 @@ impl Server {
         else {
             return false;
         };
-        if *epoch == 0 || client.version < 51 {
+        if *epoch == 0 {
             return false;
         }
         let Some(dep) = self.names.find_deployment(deployment) else {
@@ -1843,7 +1745,7 @@ impl Server {
                 }
                 return;
             }
-            let Some(mut payload) = self.reclaim.pending.remove(&head_id) else {
+            let Some(payload) = self.reclaim.pending.remove(&head_id) else {
                 self.step_reclaim(ReclaimInput::Resolve {
                     id: head_id,
                     granted: true,

@@ -300,8 +300,7 @@ fn reap_child(process: &Spawned, timeout: Duration) -> bool {
         if remaining.is_zero() {
             break;
         }
-        let slice = remaining.min(Duration::from_millis(50));
-        let spec = Timespec::try_from(slice).unwrap_or_default();
+        let spec = Timespec::try_from(remaining).unwrap_or_default();
         let mut fds = [PollFd::new(&*process.pidfd, PollFlags::IN)];
         let _ = poll(&mut fds, Some(&spec));
     }
@@ -626,7 +625,6 @@ impl Process {
     }
 
     /// Whether the running process said hello on its channel.
-    #[cfg(feature = "verification")]
     pub(super) fn has_connected(&self) -> bool {
         self.connected_at.is_some()
     }
