@@ -21,6 +21,15 @@ use hlse::time::Instant;
 /// Wire tag identifying soft state serialized by [`Compose`].
 const COMPOSE_STATE: u32 = 0x436d_7031;
 
+/// Maximum prefill tokens scheduled in a single step when active decodes are also running.
+///
+/// Slicing long unique-suffix prefills into 256-token chunks when decodes are in flight bounds
+/// decode inter-token latency spikes (`Arrival` alternates 256-token prompt chunks with decode
+/// batches; `ChunkedPrefill` caps prefill work attached to a decode step), aligns with captured
+/// prefill buckets, KV page sizes, and recurrent checkpoint intervals, and leaves pure-prefill
+/// steps (no active decodes) at the full `chunked_prefill_size`.
+pub(crate) const DECODE_INTERLEAVE_PREFILL_TOKENS: u32 = 256;
+
 /// Outcome of a [`SchedClass`] choosing a group for a waiting request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -65,6 +74,12 @@ pub trait SchedClass: hlse::Checkpointable {
     /// Returning `0` stops admission for the remainder of the step.
     fn cap_waiting(&self, _request: &Request, _budget: &Budget, allowed: u32) -> u32 {
         allowed
+    }
+
+    /// Upper bound on total prefill tokens scheduled in a step that also runs decodes (`None`
+    /// imposes no bound beyond `chunked_prefill_size` and `budget.tokens`).
+    fn decode_interleave_prefill_tokens(&self) -> Option<u32> {
+        None
     }
 
     /// Invoked after `request` receives `tokens` in the current step so per-step token shares
@@ -140,6 +155,16 @@ impl<A: SchedClass, B: SchedClass> SchedClass for Compose<A, B> {
     fn cap_waiting(&self, request: &Request, budget: &Budget, allowed: u32) -> u32 {
         let first = self.0.cap_waiting(request, budget, allowed);
         self.1.cap_waiting(request, budget, first)
+    }
+
+    fn decode_interleave_prefill_tokens(&self) -> Option<u32> {
+        match (
+            self.0.decode_interleave_prefill_tokens(),
+            self.1.decode_interleave_prefill_tokens(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn on_scheduled(&mut self, request: &Request, tokens: NonZeroU32) {
@@ -224,17 +249,30 @@ pub fn pick_class<'s, C: SchedClass>(
     let mut step = Packing::new(groups, &budget);
     let (running, waiting) = requests.partition(|request| request.group().is_some());
 
+    let mut prefill_remaining: Option<u32> = None;
     if class.decodes_first() {
         let (decodes, prefills) = running.partition(|request| request.generated() > 0);
+        let mut has_decodes = false;
         for (pick, request) in decodes.split() {
             let wanted = class.cap_running(&request, &budget, u32::MAX);
             if let Some(taken) = step.run(pick, &request, wanted) {
+                has_decodes = true;
                 class.on_scheduled(&request, taken);
             }
         }
+        if has_decodes {
+            prefill_remaining = class.decode_interleave_prefill_tokens();
+        }
         for (pick, request) in prefills.split() {
-            let wanted = class.cap_running(&request, &budget, chunk.get());
+            let cap = prefill_remaining.map_or(chunk.get(), |rem| chunk.get().min(rem));
+            if cap == 0 {
+                break;
+            }
+            let wanted = class.cap_running(&request, &budget, cap);
             if let Some(taken) = step.run(pick, &request, wanted) {
+                if let Some(rem) = &mut prefill_remaining {
+                    *rem = rem.saturating_sub(taken.get());
+                }
                 class.on_scheduled(&request, taken);
             }
         }
@@ -262,7 +300,13 @@ pub fn pick_class<'s, C: SchedClass>(
         if step.room().is_none() {
             break;
         }
-        let wanted = class.cap_waiting(&request, &budget, pending.min(chunk).get());
+        let cap = prefill_remaining.map_or(pending.min(chunk).get(), |rem| {
+            pending.min(chunk).get().min(rem)
+        });
+        if cap == 0 {
+            break;
+        }
+        let wanted = class.cap_waiting(&request, &budget, cap);
         if wanted == 0 {
             break;
         }
@@ -277,6 +321,9 @@ pub fn pick_class<'s, C: SchedClass>(
             }
         };
         if let Some(taken) = step.admit(group, pick, wanted, reserved) {
+            if let Some(rem) = &mut prefill_remaining {
+                *rem = rem.saturating_sub(taken.get());
+            }
             class.on_scheduled(&request, taken);
         }
     }

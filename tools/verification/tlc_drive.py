@@ -24,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import rust_hazards  # noqa: E402
+import hazards_lib as rust_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
 
 REPO = HERE.parents[1]

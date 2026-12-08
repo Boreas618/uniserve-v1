@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 from hlse_testing.devices import check_cuda as _checked
-from hlse_testing.kernels import u32
+from hlse_testing.kernels import i64, u32
 from hlse_testing.packages import load_module as _load
 
 torch = pytest.importorskip("torch")
@@ -208,10 +208,6 @@ def arena():
     held = Arena(units=4)
     yield held
     held.close()
-
-
-def i64(values: list[int]) -> torch.Tensor:
-    return torch.tensor(values, dtype=torch.int64).cuda()
 
 
 def as_int(tensor: torch.Tensor) -> list[int]:

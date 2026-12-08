@@ -1379,6 +1379,20 @@ def test_an_epoch_update_refuses_a_previous_epoch_that_does_not_exit(
         )
 
 
+def _wait_for_host_store(server: Server, before_copy: float) -> None:
+    """Wait until the copy stream counter advances past `before_copy`,
+    signaling that asynchronous host-tier block stores have run.
+    """  # noqa: D205
+    server.wait_until(
+        lambda: (
+            admin.counter(server, "hlse_stream_seconds_total", stream="copy")
+            > before_copy
+        ),
+        STORE_S,
+        "host-tier copy stream did not advance",
+    )
+
+
 def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
     deployments: Deployments,
 ):
@@ -1392,8 +1406,11 @@ def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
     name = "qwen3-live-copies-alone"
     prompt = " ".join(f"entry {index} of the table" for index in range(800))
     with _serve(deployments, name) as server:
+        before_copy = admin.counter(
+            server, "hlse_stream_seconds_total", stream="copy"
+        )
         _ask(server.base_url, name, prompt, tokens=1)
-        time.sleep(server.scaled(STORE_S))
+        _wait_for_host_store(server, before_copy)
         _flush(server)
         # The device holds none of the prompt's blocks after the flush, so
         # what the admission finds cached it loads from the host tier.
@@ -1426,9 +1443,12 @@ def test_host_hits_beyond_the_device_cache_all_finish(
     ]
     tail = " ".join(f"tail-{word}" for word in range(300))
     with _serve(deployments, name) as server:
+        before_copy = admin.counter(
+            server, "hlse_stream_seconds_total", stream="copy"
+        )
         for prompt in prompts:
             _ask(server.base_url, name, prompt, tokens=1)
-        time.sleep(server.scaled(STORE_S))
+        _wait_for_host_store(server, before_copy)
         _flush(server)
         found: list[int] = []
         errors: list[BaseException] = []
@@ -1486,8 +1506,11 @@ def test_a_process_of_two_devices_keeps_the_host_kv_cache(
     name = f"qwen3-live-host-{kind}"
     prompt = " ".join(f"item {index} of the list" for index in range(800))
     with _serve(deployments, name, options=merged(OPTIONS, options)) as server:
+        before_copy = admin.counter(
+            server, "hlse_stream_seconds_total", stream="copy"
+        )
         response = _ask(server.base_url, name, prompt, tokens=16)
-        time.sleep(server.scaled(STORE_S))
+        _wait_for_host_store(server, before_copy)
         _flush(server)
         # The device holds none of the prompt's blocks after the flush, so
         # what the admission finds cached it loads from the host tier.
@@ -1581,8 +1604,11 @@ def test_a_weight_update_leaves_the_blocks_of_the_old_weights_unread(
         return _cached(server.base_url, name, prompt, tokens=16)
 
     with _serve(deployments, name) as server:
+        before_copy = admin.counter(
+            server, "hlse_stream_seconds_total", stream="copy"
+        )
         first = _ask(server.base_url, name, prompt, tokens=16)
-        time.sleep(server.scaled(STORE_S))
+        _wait_for_host_store(server, before_copy)
         old_weights = found_in_the_host_cache(server)
         print("host tokens of the first weights:", old_weights)
         assert old_weights > 0, old_weights
@@ -1590,12 +1616,15 @@ def test_a_weight_update_leaves_the_blocks_of_the_old_weights_unread(
         assert updated["effect"] == "epoch", updated
         print("updated:", json.dumps(updated)[:400])
         # The blocks of the old weights are found in no tier.
+        before_new_copy = admin.counter(
+            server, "hlse_stream_seconds_total", stream="copy"
+        )
         second = chat.complete(server.base_url, _request(name, prompt, 16))
         stale = cached_tokens(second)
         print("cached tokens after the update:", stale)
         assert stale == 0, second["usage"]
         assert chat.content(second) == first
-        time.sleep(server.scaled(STORE_S))
+        _wait_for_host_store(server, before_new_copy)
         new_weights = found_in_the_host_cache(server)
         print("host tokens of the new weights:", new_weights)
         assert new_weights > 0, new_weights

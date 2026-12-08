@@ -1,5 +1,5 @@
 // The cell of an arena and the run of a page size (`span_of`, `cell_of` of
-// `packages/allocators/slab/src/lib.rs`): the waste bound S2.
+// `packages/allocators/src/slab/mod.rs`): the waste bound S2.
 
 use vstd::prelude::*;
 

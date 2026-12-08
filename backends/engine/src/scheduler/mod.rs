@@ -807,6 +807,10 @@ pub struct Scheduler {
     committed: stats::Committed,
     /// When `stats` started counting.
     published: Instant,
+    /// Whether a cross-epoch handoff occupancy transition (`Admit` of a lent request or
+    /// `End::Handed`) occurred since the last `Output::Stats` report and should flush immediately
+    /// at the end of the current step rather than waiting for `report_period`.
+    stats_dirty: bool,
     /// The kernel and schedule generations batches are stamped with.
     generations: Arc<Generations>,
     /// The numerics the batches compute with, which every key the machine names covers: a
@@ -1231,6 +1235,7 @@ impl Scheduler {
             stats: stats::empty(),
             committed: stats::Committed::default(),
             published: Instant::now(),
+            stats_dirty: false,
             generations,
             numerics,
             paused: false,
@@ -1904,7 +1909,11 @@ impl Scheduler {
         if now >= self.stats_due() && self.block_events_observed() {
             self.close_block_event(&BlockEvent::Flush);
         }
-        self.publish_stats(now);
+        if self.stats_dirty {
+            self.publish_stats_now(now);
+        } else {
+            self.publish_stats(now);
+        }
         formed
     }
 
@@ -2144,6 +2153,9 @@ impl Scheduler {
             }
         }
         if let Some(drain) = self.draining.take() {
+            if self.stats_dirty {
+                self.publish_stats_now(Instant::now());
+            }
             self.expand_take(ExpandInput::SetDraining { draining: false });
             self.paused = true;
             let _ = drain.reply.send(());
@@ -6543,6 +6555,138 @@ mod drain_tests {
                 .iter()
                 .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner2)),
             "deferred lend must flush once DRAIN_PROMOTION_FLUSH_CAP elapses"
+        );
+    }
+
+    #[test]
+    fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
+        let (mut sched, mut pool, out_rx, stamped) = make_dual_scheduler_stamped(64, 64);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        sched.config.report_period = Duration::from_secs(60);
+        sched.published = Instant::now();
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        let drain_stats = |rx: &crossbeam_channel::Receiver<Output>| -> Vec<u64> {
+            let mut running = Vec::new();
+            while let Ok(out) = rx.try_recv() {
+                if let Output::Stats(stats) = out {
+                    running.push(stats.num_running_reqs);
+                }
+            }
+            running
+        };
+        let _ = drain_stats(&out_rx);
+
+        // Steady idle step within the 60 s report_period emits no `Output::Stats`.
+        sched.step();
+        assert!(drain_stats(&out_rx).is_empty());
+
+        // 1. Admitting a handed-off request (`lend: Some(..)`) flushes `Output::Stats` immediately
+        //    with `num_running_reqs == 1`, without waiting for `report_period`.
+        let handed_in = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(42),
+            trace: 0,
+            prompt_token_ids: vec![7; 32],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 99,
+                tokens: 16,
+                stored: 0,
+                root: None,
+            }),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(handed_in)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let mut admit_stats = Vec::new();
+        for _ in 0..8 {
+            sched.step();
+            flush_stamped(&mut sched, &stamped);
+            admit_stats.extend(drain_stats(&out_rx));
+            let reqs = drain_requests(&mut pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    Request::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                    }
+                    Request::Take { .. } => {
+                        push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                    }
+                    Request::Import { .. } => {
+                        // Pause before completing the import so `RecordingExecutor` does not keep
+                        // a follow-up prefill batch perpetually in flight ahead of the lend drain.
+                        sched.paused = true;
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Imported {
+                                pages: vec![Page {
+                                    arena: 0,
+                                    offset: 0,
+                                    bytes: PAGE,
+                                }],
+                            },
+                        );
+                    }
+                    Request::Commit { .. } => {
+                        push_completion(&mut pool, id, Completion::Committed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            admit_stats.contains(&1),
+            "handoff admission must flush Output::Stats immediately with running=1, got {admit_stats:?}"
+        );
+
+        // 2. Draining with `lend = true` hands the request off (`End::Handed`) and immediately
+        //    flushes `Output::Stats` with `num_running_reqs == 0` within the same 60 s window.
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Drain(
+            MigrationCause::Handoff,
+            Some(Instant::now()),
+            false,
+            true,
+            reply_tx,
+        ));
+        let mut saw_lend = false;
+        let mut lend_stats = Vec::new();
+        for _ in 0..8 {
+            sched.step();
+            flush_stamped(&mut sched, &stamped);
+            lend_stats.extend(drain_stats(&out_rx));
+            let reqs = drain_requests(&mut pool);
+            if reqs.is_empty() && saw_lend {
+                break;
+            }
+            for (id, req) in reqs {
+                if matches!(req, Request::Lend { .. }) {
+                    saw_lend = true;
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+            }
+        }
+        assert!(saw_lend, "drain with lend=true must issue Request::Lend");
+        assert!(
+            lend_stats.contains(&0),
+            "End::Handed must flush Output::Stats immediately with running=0, got {lend_stats:?}"
         );
     }
 }

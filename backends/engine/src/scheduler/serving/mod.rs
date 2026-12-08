@@ -201,9 +201,13 @@ impl Scheduler {
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
+        let handoff = entry.input.lend.is_some();
         entry.admitted = Some(now);
         super::spans::admission_ends(entry);
         self.count_admitted(id, now);
+        if handoff {
+            self.stats_dirty = true;
+        }
     }
 
     /// `Next`: the model's answer over the request's view, the function interned in the function

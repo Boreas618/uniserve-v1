@@ -79,6 +79,59 @@ def processes(runtime: str) -> list[int]:
     return found
 
 
+def engine_processes(runtime: str) -> list[int]:
+    """Engine main processes (`engine --launch`) running under `runtime`,
+    ordered oldest-first by kernel process start time (`/proc/<pid>/stat`
+    field 22).
+    """  # noqa: D205
+    dated: list[tuple[int, int]] = []
+    for pid in processes(runtime):
+        try:
+            cmdline = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+            stat = (Path("/proc") / str(pid) / "stat").read_text()
+        except OSError:
+            continue
+        args = cmdline.split(b"\0")
+        if b"engine" not in args or b"--launch" not in args:
+            continue
+        # Field 22 (`starttime`) is index 19 after the closing `)` of comm.
+        after_comm = stat.rsplit(")", 1)[-1].split()
+        if len(after_comm) <= 19:
+            continue
+        dated.append((int(after_comm[19]), pid))
+    dated.sort()
+    return [pid for _, pid in dated]
+
+
+def kill_oldest_engine(runtime: str) -> int:
+    """Send SIGKILL to the oldest serving engine main process under `runtime`
+    and return its PID.
+
+    Raises:
+        RuntimeError: When no engine main process runs under `runtime`.
+    """  # noqa: D205
+    engines = engine_processes(runtime)
+    if not engines:
+        raise RuntimeError(f"no engine main process runs under {runtime}")
+    target = engines[0]
+    os.kill(target, signal.SIGKILL)
+    return target
+
+
+def _probe_claim_slot(fd: int, start: int) -> tuple[int, str]:
+    """Query one daemon GPU-claim slot via non-blocking ``F_GETLK`` and read
+    its holder text.
+    """  # noqa: D205
+    query = Flock(fcntl.F_WRLCK, os.SEEK_SET, start, SLOT, 0)
+    answer = Flock.from_buffer_copy(
+        fcntl.fcntl(fd, fcntl.F_GETLK, bytes(query))
+    )
+    if answer.l_type == fcntl.F_UNLCK:
+        return answer.l_type, ""
+    name = os.pread(fd, SLOT, start).rstrip(b"\0").decode(errors="replace")
+    return answer.l_type, name
+
+
 def claims(daemons: Iterable[int]) -> list[str]:
     """The GPU claims of this host that the daemon processes `daemons` still
     hold, as their slots name them: each slot of :data:`CLAIMS` that is locked
@@ -98,17 +151,9 @@ def claims(daemons: Iterable[int]) -> list[str]:
     with file:
         size = os.fstat(file.fileno()).st_size
         for start in range(0, size, SLOT):
-            query = Flock(fcntl.F_WRLCK, os.SEEK_SET, start, SLOT, 0)
-            answer = Flock.from_buffer_copy(
-                fcntl.fcntl(file.fileno(), fcntl.F_GETLK, bytes(query))
-            )
-            if answer.l_type == fcntl.F_UNLCK:
+            lock_type, name = _probe_claim_slot(file.fileno(), start)
+            if lock_type == fcntl.F_UNLCK:
                 continue
-            name = (
-                os.pread(file.fileno(), SLOT, start)
-                .rstrip(b"\0")
-                .decode(errors="replace")
-            )
             if any(name.endswith(holder) for holder in holders):
                 held.append(f"GPU {start // SLOT}: {name}")
     return held
@@ -166,10 +211,20 @@ def retire(
 
 
 def main(argv: list[str]) -> int:
-    """``retire.py RUNTIME BOUND_S``: :func:`retire` on this host, printing
-    the processes that were still running; status 1, with the reason, when
-    the host could not be retired.
+    """CLI entry point for remote host process control:
+    - ``retire.py RUNTIME BOUND_S``: :func:`retire` on this host, printing
+      the processes that were still running;
+    - ``retire.py --kill-oldest-engine RUNTIME``: :func:`kill_oldest_engine`,
+      printing the killed engine PID.
     """  # noqa: D205
+    if len(argv) == 2 and argv[0] == "--kill-oldest-engine":
+        try:
+            pid = kill_oldest_engine(argv[1])
+        except RuntimeError as error:
+            print(error, file=sys.stderr)
+            return 1
+        print(pid)
+        return 0
     runtime, bound_s = argv
     try:
         running = retire(runtime, bound_s=float(bound_s))

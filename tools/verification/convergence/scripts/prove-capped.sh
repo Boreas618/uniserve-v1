@@ -5,9 +5,10 @@
 # A large module's tlapm grows to tens of gigabytes, so tlapm and every prover it starts run in
 # their own session, and every 3 s the watchdog sums that session's resident memory. It kills the
 # whole session when the sum exceeds CAP_GB (default 160), when the host's MemAvailable falls below
-# FLOOR_GB (default 320) or when the root disk has less than 250 GB available: a proof never takes
-# the host down. It refuses to start unless MemAvailable covers the floor plus half the cap and the
-# root disk has 300 GB available.
+# FLOOR_GB (default 320) or when the root disk has less than DISK_FLOOR_GB (default 10) GB
+# available: a proof never takes the host down. It refuses to start unless MemAvailable covers the
+# floor plus half the cap and the root disk has DISK_START_GB (default DISK_FLOOR_GB + 5) GB
+# available.
 #
 # THREADS (default 16), STRETCH (default 4) and Z3_MEMORY_MB (default 8000) set tlapm's threads,
 # its timeout factor and each z3's cap. Writes, under TLAPS_LOGS (default
@@ -27,6 +28,10 @@ ulimit -c 0
 
 cap_kb=$(( ${CAP_GB:-160} * 1024 * 1024 ))
 floor_kb=$(( ${FLOOR_GB:-320} * 1024 * 1024 ))
+disk_floor_gb=${DISK_FLOOR_GB:-10}
+disk_start_gb=${DISK_START_GB:-$(( disk_floor_gb + 5 ))}
+disk_floor_kb=$(( disk_floor_gb * 1024 * 1024 ))
+disk_start_kb=$(( disk_start_gb * 1024 * 1024 ))
 logs=${TLAPS_LOGS:-$REPO_ROOT/artifacts/verification/convergence/tlaps}
 tag=$module${from:+-$from-$to}-$(hostname)-$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$logs"
@@ -41,8 +46,8 @@ if (( $(avail_kb) < floor_kb + cap_kb / 2 )); then
     echo "refused: MemAvailable $(avail_kb) kB" | tee "$status"
     exit 2
 fi
-if (( $(disk_kb) < 300 * 1024 * 1024 )); then
-    echo "refused: root disk has $(disk_kb) kB available" | tee "$status"
+if (( $(disk_kb) < disk_start_kb )); then
+    echo "refused: root disk has $(disk_kb) kB available (need ${disk_start_gb} GB)" | tee "$status"
     exit 2
 fi
 export TMPDIR=${TLAPS_TMPDIR:-$logs/tmp}
@@ -56,7 +61,7 @@ fi
 
 cd "$here/proof"
 setsid tlapm -I ../model -I ../properties --threads "${THREADS:-16}" --stretch "${STRETCH:-4}" \
-    --smt-logic ALL "${range[@]}" --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" \
+    --smt-logic ALL "${range[@]}" --solver "$VERIFICATION_SCRIPTS/z3-capped.sh \"\$file\"" "$module.tla" \
     > "$log" 2>&1 &
 pid=$!
 echo "$tag pid $pid" >&2
@@ -81,8 +86,8 @@ while kill -0 "$pid" 2>/dev/null; do
         reason="session RSS $total kB over the cap"
     elif (( $(avail_kb) < floor_kb )); then
         reason="MemAvailable $(avail_kb) kB under the floor"
-    elif (( $(disk_kb) < 250 * 1024 * 1024 )); then
-        reason="root disk available $(disk_kb) kB under 250 GB"
+    elif (( $(disk_kb) < disk_floor_kb )); then
+        reason="root disk available $(disk_kb) kB under ${disk_floor_gb} GB"
     fi
     if [ -n "$reason" ]; then
         pkill -KILL -s "$pid"

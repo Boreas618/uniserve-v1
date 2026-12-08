@@ -68,10 +68,14 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
 
     The decode is the generation kernels, which take a causal mask whatever
     the call's: with one query token per request, a dense and a causal mask
-    cover the same keys, and the entry hands them a causal one. The prefill's
-    mask is the call's. For a BF16 query and output over a unit-scale E4M3
-    cache on decode, the entry selects ``Bf16QFp8KvTransformMode::SeparateKv``
-    so multi-token verification groups tokens and heads per CTA.
+    cover the same keys, and the entry hands them a causal one. A causal or
+    windowed prefill publishes both the context kernels (for large bulk
+    prefills) and the VarSeq generation kernels so small-Q long-KV prefills
+    can split KV across multiple CTAs (`entry.cu`); a dense prefill publishes
+    the context kernels alone. For a BF16 query and output over a unit-scale
+    E4M3 cache on decode, the entry selects
+    ``Bf16QFp8KvTransformMode::SeparateKv`` so multi-token verification groups
+    tokens and heads per CTA.
 
     A windowed module's kernels are the sliding-window ones
     (``SlidingOrChunkedCausal``) in both phases: a causal mask bounded on the
@@ -109,7 +113,15 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
                 "FmhaKernelType::KeepsMmaAbForGeneration",
             ]
             if decode
-            else "FmhaKernelType::Context"
+            else (
+                [
+                    "FmhaKernelType::Context",
+                    "FmhaKernelType::SwapsMmaAbForGeneration",
+                    "FmhaKernelType::KeepsMmaAbForGeneration",
+                ]
+                if causal or fields["windowed"]
+                else "FmhaKernelType::Context"
+            )
         ),
         "mSkipsSoftmaxWhenPossible": False,
         "mSparseAttn": "TrtllmGenSparseMlaType::None",

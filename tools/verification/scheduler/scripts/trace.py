@@ -42,7 +42,7 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 sys.path.append(str(HERE))
 import core_rs  # noqa: E402
-import rust_hazards  # noqa: E402
+import hazards_lib as rust_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 

@@ -24,7 +24,7 @@ sys.path = [str(VERIF_DIR)] + [
     p for p in sys.path if Path(p or ".").resolve() != HERE
 ]
 
-import rust_hazards as shared_rust_hazards  # noqa: E402
+import hazards_lib as shared_rust_hazards  # noqa: E402
 
 CONNECTIONS_HARNESS_RS = (HERE / "harness.rs").read_text()
 
