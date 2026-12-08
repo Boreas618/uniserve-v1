@@ -1,12 +1,8 @@
-"""Writes the tiny Qwen3-MoE fixture (`qwen3_moe`) the engine's tests load.
+"""Writes the tiny Qwen3-MoE BF16 fixture (`qwen3_moe/bf16`) for tests.
 
 The fixture is a random checkpoint of transformers' `Qwen3MoeForCausalLM`,
-saved with one module per expert as the released Qwen3-30B-A3B stores them:
-
-- `model/`: `config.json` and `model.safetensors` in FP32;
-- `bf16/`: the same checkpoint rounded to BF16, which the engine serves;
-- `reference.safetensors`: the hidden states and logits transformers computes
-  from the FP32 checkpoint on the CPU for two rows of text.
+rounded to BF16 and saved with one module per expert as the released
+Qwen3-30B-A3B stores them (`bf16/config.json` and `bf16/model.safetensors`).
 
 Its widths are the smallest the routed products' layout holds: trtllm-gen's
 `BlockMajorK` arrangement of a BF16 expert stack shuffles rows within
@@ -20,8 +16,8 @@ Run from the repository root with the repository's interpreter:
 
     .venv/bin/python tests/crates/testkit/data/qwen3/generate_qwen3_moe.py
 
-The script is deterministic: every weight and input is drawn from a seeded
-generator, so a rerun on the same PyTorch build writes the same bytes.
+The script is deterministic: every weight is drawn from a seeded generator, so
+a rerun on the same PyTorch build writes the same bytes.
 """
 
 import json
@@ -39,10 +35,6 @@ DATA = (
     if len(sys.argv) > 1
     else pathlib.Path(__file__).parent / "qwen3_moe"
 )
-
-# The tokens of the two text rows of the reference: one that crosses a
-# 64-token cache page, and a short one.
-ROWS = (70, 7)
 
 CONFIG = {
     "vocab_size": 32,
@@ -101,13 +93,6 @@ def randomize(model: nn.Module, seed: int) -> None:
                 parameter.copy_(value)
 
 
-def token_ids(count: int, seed: int) -> torch.Tensor:
-    """`count` token ids of the vocabulary, as `[1, count]`."""
-    generator = torch.Generator().manual_seed(seed)
-    vocabulary = CONFIG["vocab_size"]
-    return torch.randint(0, vocabulary, (1, count), generator=generator)
-
-
 def checkpoint(model: nn.Module) -> dict[str, torch.Tensor]:
     """The model's tensors as the released checkpoints store them.
 
@@ -136,28 +121,13 @@ def main() -> None:
     randomize(model, 1)
     weights = checkpoint(model)
 
-    reference = {}
-    with torch.no_grad():
-        for row, count in enumerate(ROWS):
-            ids = token_ids(count, 10 + row)
-            hidden = model.model(input_ids=ids).last_hidden_state[0]
-            reference[f"rows.{row}.ids"] = ids[0].to(torch.int32)
-            reference[f"rows.{row}.hidden"] = hidden
-            reference[f"rows.{row}.logits"] = model.lm_head(hidden)
-
     config = CONFIG | {"architectures": ["Qwen3MoeForCausalLM"]}
-    stored = [("model", torch.float32), ("bf16", torch.bfloat16)]
-    for directory, dtype in stored:
-        target = DATA / directory
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-        save_file(
-            {key: value.to(dtype) for key, value in weights.items()},
-            target / "model.safetensors",
-        )
+    target = DATA / "bf16"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     save_file(
-        {key: value.contiguous() for key, value in reference.items()},
-        DATA / "reference.safetensors",
+        {key: value.to(torch.bfloat16) for key, value in weights.items()},
+        target / "model.safetensors",
     )
 
 
