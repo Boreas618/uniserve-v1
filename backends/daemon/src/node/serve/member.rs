@@ -767,6 +767,7 @@ pub(super) async fn recover_handing(
                     &deployment_owned,
                     revision,
                     Duration::from_secs(2),
+                    proto::ENGINE_INTERFACE,
                 )
                 && status.revision == revision
                 && status.known

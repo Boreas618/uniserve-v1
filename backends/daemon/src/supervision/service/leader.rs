@@ -94,7 +94,8 @@ impl LeaderService {
         // Nodes joining the running deployment: an engine that connects
         // from now on learns them, so the next epoch may run ranks there.
         if let Some(joins) = &mut self.joins {
-            for member in joins.admit(&self.members)? {
+            let window = self.local.supervisor.window();
+            for member in joins.admit(&self.members, window)? {
                 self.check_rejoin_switchover(&member);
                 self.nodes.push(member.node());
                 self.nodes.sort_by_key(|node| node.node_rank);
@@ -283,7 +284,7 @@ impl LeaderService {
     /// Responds connection `connection`'s hello: it takes the role the hello states, or is
     /// refused. Returns whether it stays.
     fn greet(&mut self, connection: u64, hello: &Hello) -> bool {
-        let agreed = Role::of_hello(hello, &self.links);
+        let agreed = Role::of_hello(hello, &self.links, self.local.supervisor.window());
         let welcome = Welcome {
             build: proto::BUILD.to_owned(),
             refusal: agreed.as_ref().err().cloned(),

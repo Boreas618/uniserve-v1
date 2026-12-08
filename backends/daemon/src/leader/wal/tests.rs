@@ -1415,3 +1415,136 @@ async fn simultaneous_shared_host_loss_recovers_all_in_flight_requests_losslessl
         }
     ));
 }
+
+/// Regression test (`S4-002`): a stream actively awaiting `events.recv()` on an idle or stalled
+/// trial engine must wake immediately when `Wal::plan_soft_fault_recovery` terminates it, without
+/// waiting for another frame from the engine.
+#[tokio::test]
+async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame() {
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+    let reader = Connection::new(daemon_sock.try_clone().unwrap()).unwrap();
+    let writer = Connection::new(daemon_sock).unwrap();
+    let mut engine_end = Connection::new(engine_sock).unwrap();
+    let client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            reader,
+            writer,
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 1,
+                processes: crate::engine::ProcessSocket::new(
+                    service::Endpoint::unix(Path::new("/nonexistent/test.sock")),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let (leader, _hold) = deployment(Arc::clone(&client));
+    let wal = leader.wal();
+
+    // Fake engine accepts submission, emits Scheduled + 2 tokens (one clean, one during trial),
+    // then goes completely silent while holding the socket open.
+    let (trial_ready_tx, trial_ready_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let engine_thread = std::thread::spawn(move || {
+        let msg: wire::ToEngine = engine_end.recv_next().unwrap();
+        let req_id = match msg.kind {
+            Some(to_engine::Kind::Submit(sub)) => sub.requests[0].id,
+            other => panic!("expected Submit, got {other:?}"),
+        };
+        engine_end
+            .deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                    request: req_id,
+                    scheduler: 0,
+                    engine_request: req_id,
+                })),
+            })
+            .unwrap();
+        let send_ev = |conn: &mut Connection, ev: Event| {
+            let (wire_ev, _) = ev.to_wire(RequestId(req_id));
+            conn.deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::Events(wire::Events {
+                    events: vec![wire_ev],
+                })),
+            })
+            .unwrap();
+        };
+        send_ev(
+            &mut engine_end,
+            Event::Scheduled {
+                queued_at: 0.0,
+                scheduled_at: 0.0,
+                cached_tokens: 0,
+            },
+        );
+        send_ev(
+            &mut engine_end,
+            Event::TextToken {
+                id: 11,
+                logprob: None,
+            },
+        );
+        // Wait until the caller entered trial before sending the trial-tainted token.
+        let _ = trial_ready_rx.blocking_recv();
+        send_ev(
+            &mut engine_end,
+            Event::TextToken {
+                id: 12,
+                logprob: None,
+            },
+        );
+        // Hold the socket open without sending anything else until test ends.
+        let _ = done_rx.recv();
+    });
+
+    let (mut events, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(request(4))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(events.recv().await, Some(Event::Scheduled { .. })));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 11, .. })
+    ));
+    wal.enter_trial(7);
+    let _ = trial_ready_tx.send(());
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 12, .. })
+    ));
+
+    // Park `events.recv()` before triggering rollback from another task; engine sends nothing.
+    let wal_clone = Arc::clone(wal);
+    let trigger = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        wal_clone.plan_soft_fault_recovery("trial NaN while stream idle")
+    });
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("blocked stream must wake immediately on soft-fault recovery");
+    match event {
+        Some(Event::Error { message }) => {
+            assert!(message.contains("emitted past cursor"), "{message}");
+        }
+        other => panic!("expected terminal Event::Error, got {other:?}"),
+    }
+    let plan = trigger.await.unwrap();
+    assert_eq!(plan.terminated_count(), 1);
+    assert_eq!(wal.active_count(), 0);
+
+    let _ = done_tx.send(());
+    client.detach();
+    let _ = engine_thread.join();
+}
