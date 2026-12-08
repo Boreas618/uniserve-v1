@@ -1,6 +1,6 @@
 //! Shared error, completion, and runner-identifier primitives of the engine.
 //!
-//! Lower layers (`parallel`, `profiling`, `memory`, `runner`) fail with [`Error`] and coordinate
+//! Lower layers (`parallel`, `profiling`, `storage`, `runner`) fail with [`Error`] and coordinate
 //! asynchronous host work through [`Completion`] and [`Status`] without depending on the worker
 //! thread (`crate::worker`). `crate::worker` re-exports [`Error`], [`Result`] and [`Status`] at
 //! their public paths; `crate::runner` re-exports [`RunnerId`].
@@ -56,8 +56,6 @@ pub enum Error {
     Resource(&'static str),
     #[error("{0}")]
     Unsupported(String),
-    #[error("asynchronous transfer ticket capacity is exhausted")]
-    ReadBackpressure { returns: u64 },
     #[error("{0}")]
     Invariant(String),
     /// A library, module or value does not satisfy the interface it is used

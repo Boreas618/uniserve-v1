@@ -1,16 +1,11 @@
-use std::ffi::c_void;
-
 use ::storage::Key;
-use platform::{Device, LaunchConfig, Library};
+use platform::{DeviceId, Stream};
 use tensor::DType;
 
-use super::storage::{
-    DeltaHistory, GatheredUpdates, MAX_HISTORY_ENTRIES, SCATTER_U32_PTX, STEP_DESC_ALIGN,
-    coalesce_writes,
-};
+use super::storage::{SCATTER_U32_PTX, WordWrite, coalesce_writes};
 use super::*;
 use crate::storage::context::{ContextLayout, StateField};
-use crate::storage::pool::layout::Class;
+use crate::storage::pool::layout::{CacheLayout, Class};
 
 const GROUP: GroupId = GroupId(0);
 const ARENA: u8 = 0;
@@ -76,7 +71,7 @@ fn keys(count: u8) -> Vec<Key> {
     (0..count).map(|byte| Key([byte; 32])).collect()
 }
 
-fn attach<B: PageTableStorage>(tables: &mut PageTable<B>, owner: u64, slot: u32) {
+fn attach(tables: &mut PageTable, owner: u64, slot: u32) {
     let request = Request::Attach {
         owner: OwnerId(owner),
         group: GROUP,
@@ -91,8 +86,8 @@ fn attach<B: PageTableStorage>(tables: &mut PageTable<B>, owner: u64, slot: u32)
         .expect("an owner is attached");
 }
 
-fn place<B: PageTableStorage>(
-    tables: &mut PageTable<B>,
+fn place(
+    tables: &mut PageTable,
     (owner, slot): (u64, u32),
     blocks: Vec<(u8, u32, Vec<Page>)>,
 ) -> Result<()> {
@@ -713,38 +708,74 @@ fn page(offset: u64, bytes: u64) -> Page {
     }
 }
 
-/// Direct single-`PageTable<MetaTableStorage>` flow: buffer-pool completions update host
-/// authority and `flush(None)` populates the dense mirror without any intermediate `Change` queue.
+/// Failed `Finish { ok: true }` responses (e.g. `Completion::Denied`) drop pending `destinations`
+/// so they never leak until `Detach`, and `attached_slots` tracks slot reuse cleanly.
 #[test]
-fn single_page_table_flushes_host_authority_directly_to_dense_mirror() {
-    let layout = layout();
-    let mut table = PageTable::<MetaTableStorage>::meta(&layout, 2, 3)
-        .unwrap()
-        .with_authority(GROUP, &[(ARENA, 1 << 20)], &[1, 1]);
-    attach(&mut table, 1, 2);
-    place(
-        &mut table,
-        (1, 2),
-        vec![
-            (0, 1, vec![page(8 << 10, 8192)]),
-            (1, 0, vec![page(1536, 512)]),
-        ],
-    )
-    .unwrap();
-    assert!(table.has_pending());
+fn failed_finish_drops_pending_destination_and_detach_releases_slot_index() {
+    let mut tables = host_tables();
+    attach(&mut tables, 1, 2);
 
-    table.flush(None).unwrap();
-    assert!(!table.has_pending());
-    let pages = table.host_pages(0);
-    assert_eq!((pages[3 + 1], pages[9 + 3 + 1]), (2, 3));
-    assert_eq!(table.mirror.appended[0].writable[3 + 1], 1);
-    assert_eq!(table.host_state()[4], 3);
+    // Owner 2 cannot claim slot 2 while owner 1 holds it.
+    let bad_attach = Request::Attach {
+        owner: OwnerId(2),
+        group: GROUP,
+    };
+    assert!(
+        tables
+            .map(
+                2,
+                RequestId(10),
+                Some(&bad_attach),
+                &Completion::Attached { slot: 2 }
+            )
+            .is_err()
+    );
+
+    // Queue a `Load` destination for owner 1, start the copy, mark `Finish { ok: true }`, then
+    // respond with `Completion::Failed`: `destinations` must be cleaned up immediately.
+    let load = Request::Load {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: keys(1),
+    };
+    let copy = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: kv_block(HOST, 0),
+        to: kv_block(ARENA, 0),
+        encodings: None,
+        parts: vec![],
+    };
+    tables.map(2, RequestId(20), Some(&load), &copy).unwrap();
+    assert!(tables.destinations.contains_key(&RequestId(20)));
+    tables.start_copy().unwrap();
+
+    let fin = finish(20, true);
+    tables.apply_request(&fin).unwrap();
+    tables
+        .map(2, RequestId(21), Some(&fin), &Completion::Failed)
+        .unwrap();
+    assert!(
+        !tables.destinations.contains_key(&RequestId(20)),
+        "non-fill Finish completion must remove pending destination"
+    );
+
+    // Detaching owner 1 frees slot 2 in `attached_slots` so owner 2 can attach to slot 2.
+    tables
+        .apply_request(&Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        })
+        .unwrap();
+    attach(&mut tables, 2, 2);
+    assert_eq!(tables.slot(OwnerId(2)), Some(2));
 }
 
 #[test]
 fn a_change_states_each_layer_s_page_index_and_the_block_s_writable_bit() {
     let layout = layout();
-    let mut tables = PageTable::<MetaTableStorage>::meta(&layout, 2, 3).unwrap();
+    let mut tables = DeviceTables::meta(&layout, 2, 3).unwrap();
     let entry = |class, position, page: Option<Page>| TableEntry {
         slot: 2,
         class,
@@ -764,17 +795,17 @@ fn a_change_states_each_layer_s_page_index_and_the_block_s_writable_bit() {
         .unwrap();
     let pages = tables.host_pages(0);
     assert_eq!((pages[3 + 1], pages[9 + 3 + 1]), (2, 3));
-    assert_eq!(tables.mirror.appended[0].writable[3 + 1], 1);
+    assert_eq!(tables.appended[0].writable[3 + 1], 1);
     assert_eq!(tables.host_state()[4], 3);
 
     tables.apply_entries(&[entry(0, 1, None)], None).unwrap();
     assert_eq!(tables.host_pages(0)[3 + 1], NO_PAGE);
-    assert_eq!(tables.mirror.appended[0].writable[3 + 1], 0);
+    assert_eq!(tables.appended[0].writable[3 + 1], 0);
 }
 
 #[test]
 fn a_change_the_tables_cannot_address_changes_nothing() {
-    let mut tables = PageTable::<MetaTableStorage>::meta(&layout(), 2, 3).unwrap();
+    let mut tables = DeviceTables::meta(&layout(), 2, 3).unwrap();
     let entry = |position, page| TableEntry {
         slot: 1,
         class: 0,
@@ -786,7 +817,8 @@ fn a_change_the_tables_cannot_address_changes_nothing() {
     let misaligned = entry(0, page(512, 8192));
     let short = entry(0, page(0, 4096));
     let past = entry(3, page(0, 8192));
-    for refused in [misaligned, short, past] {
+    let overflow = entry(0, page(u64::MAX - 1024, 8192));
+    for refused in [misaligned, short, past, overflow] {
         assert!(tables.apply_entries(&[refused], None).is_err());
     }
     assert!(tables.host_pages(0).iter().all(|&entry| entry == NO_PAGE));
@@ -837,82 +869,22 @@ fn coalesce_writes_keeps_last_value_per_offset_in_sorted_order() {
 }
 
 #[test]
-fn step_desc_layout_aligns_and_packs_all_ten_fields() {
-    let layout = layout();
-    let shape = StepDescShape {
-        max_rows: 4,
-        max_tokens: 16,
-    };
-    let desc = StepDescLayout::new(&layout, 3, shape).unwrap();
-    assert_eq!(desc.appended.len(), 1);
-    assert!(desc.total_bytes() > 0);
-    assert_eq!(desc.total_bytes() % STEP_DESC_ALIGN, 0);
-    for off in [
-        desc.appended[0].tables,
-        desc.appended[0].slots,
-        desc.appended[0].writable,
-        desc.offsets,
-        desc.lengths,
-        desc.queries,
-        desc.checkpoints,
-        desc.pages,
-        desc.checkpoint_pages,
-        desc.token_pages,
-    ] {
-        assert_eq!(off % STEP_DESC_ALIGN, 0);
-    }
-
-    let high_slot: i64 = 4_295_000_064;
-    let app_data = [AppendedStepData {
-        class: 0,
-        tables: &[10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25],
-        slots: &[1, 2, high_slot, -1, 5, 6, high_slot + 1, -1],
-        writable: &[1, 0, 1, 0, 1, 0],
-    }];
-    let data = StepDescData {
-        rows: 2,
-        tokens: 4,
-        appended: &app_data,
-        offsets: &[0, 2, 4],
-        lengths: &[10, 20],
-        queries: &[2, 2],
-        pages: &[1024, 2048],
-        checkpoints: &[16, 0],
-        checkpoint_pages: &[4096, 8192],
-        token_pages: &[512, 1024, 1536, 2048],
-    };
-    let mut packed = vec![0_u8; desc.total_bytes()];
-    desc.pack_into(&data, &mut packed).unwrap();
-    assert_eq!(packed.len(), desc.total_bytes());
-    assert_eq!(
-        bytemuck::cast_slice::<u8, i64>(
-            &packed[desc.appended[0].slots..desc.appended[0].slots + 8 * 8]
-        ),
-        app_data[0].slots
-    );
-    assert_eq!(
-        bytemuck::cast_slice::<u8, u32>(&packed[desc.offsets..desc.offsets + 12]),
-        &[0, 2, 4]
-    );
-    assert_eq!(
-        bytemuck::cast_slice::<u8, i64>(&packed[desc.token_pages..desc.token_pages + 32]),
-        &[512, 1024, 1536, 2048]
-    );
-
-    let bad = StepDescData { rows: 5, ..data };
-    assert!(desc.pack_into(&bad, &mut packed).is_err());
-}
-
-#[test]
-fn table_ring_exact_mapped_bytes_uses_granularity_and_queue_depth_plus_one() {
+fn protected_table_bytes_rounds_single_slot_to_granularity() {
     let g = 2 << 20;
-    assert_eq!(TableRing::exact_mapped_bytes(4096, 0, 2, g), 3 * g);
-    assert_eq!(TableRing::exact_mapped_bytes(4096, 1024, 0, g), 2 * g);
-    assert_eq!(TableRing::exact_mapped_bytes(g + 4096, 0, 3, g), 4 * 2 * g);
+    let layout = layout();
+    assert_eq!(DeviceTables::protected_bytes(&layout, 4, 4, g), g);
+    let large_slots = 4096;
+    let large_width = 512;
+    let logical = DeviceTables::logical_bytes(&layout, large_slots, large_width);
+    assert!(logical > g);
+    assert_eq!(
+        DeviceTables::protected_bytes(&layout, large_slots, large_width, g),
+        logical.next_multiple_of(g)
+    );
 }
 
 fn addresses(layout: &CacheLayout, at: u64) -> Vec<Vec<u64>> {
-    let mut tables = PageTable::<MetaTableStorage>::meta(layout, 1, 1).unwrap();
+    let mut tables = DeviceTables::meta(layout, 1, 1).unwrap();
     let entries: Vec<TableEntry> = layout
         .classes
         .iter()
@@ -1040,64 +1012,6 @@ fn a_kernel_reads_each_page_of_a_block_at_its_place_in_the_block() {
     }
 }
 
-/// Delta history stays bounded by `MAX_HISTORY_ENTRIES` and `total_words / 2` even when
-/// `min_gen` stays pinned at 0 (idle non-rotating `TableRing` slots).
-#[test]
-fn history_is_bounded_by_entries_and_words() {
-    let mut history = DeltaHistory::default();
-    let large_table_words = 10_000;
-
-    for generation in 1..=(MAX_HISTORY_ENTRIES as u64 + 40) {
-        history.record(
-            generation,
-            vec![WordWrite {
-                offset: (generation as u32) % 16,
-                value: generation as u32,
-            }],
-        );
-        history.prune(0, large_table_words);
-        assert!(history.entries.len() <= MAX_HISTORY_ENTRIES);
-        assert_eq!(
-            history.words,
-            history.entries.iter().map(|(_, b)| b.len()).sum::<usize>()
-        );
-    }
-    assert_eq!(history.entries.len(), MAX_HISTORY_ENTRIES);
-    assert_eq!(history.entries.front().unwrap().0, 41);
-
-    // Recent slot at gen 103 hits the zero-copy single-generation fast path in place.
-    let mut gathered = Vec::new();
-    let last_gen = MAX_HISTORY_ENTRIES as u64 + 40;
-    match history.gather_replay(last_gen - 1, large_table_words, &mut gathered) {
-        GatheredUpdates::Single(idx) => {
-            let batch = &history.entries[idx].1;
-            assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].value, last_gen as u32);
-        }
-        other => panic!(
-            "expected zero-copy Single fast path, got {}",
-            match other {
-                GatheredUpdates::Snapshot => "Snapshot",
-                GatheredUpdates::Scratch => "Scratch",
-                GatheredUpdates::Single(_) => unreachable!(),
-            }
-        ),
-    }
-
-    // Multi-generation slot at gen 102 coalesces deltas into `gathered`.
-    assert!(matches!(
-        history.gather_replay(last_gen - 2, large_table_words, &mut gathered),
-        GatheredUpdates::Scratch
-    ));
-    assert_eq!(gathered.len(), 2);
-
-    // Word-budget overflow clears retained deltas and reports overflow so `TableRingModel`
-    // transitions lagging slots to `TableSync::FullRebuild`.
-    assert!(history.prune(0, 20));
-    assert!(history.entries.is_empty());
-    assert_eq!(history.words, 0);
-}
-
 /// Overwritten checkpoint columns (`position >= 1`) in the device state table are write targets
 /// for recurrent kernels: read-only checkpoints (`writable: false`, such as pinned prefix
 /// checkpoints or published checkpoints in `ImmutableArena`) must remain `NO_PAGE` so no kernel
@@ -1107,7 +1021,7 @@ fn history_is_bounded_by_entries_and_words() {
 fn non_writable_overwritten_checkpoints_are_cleared_while_writable_and_live_pages_remain() {
     let layout = layout();
     // 1 slot -> 2 rows, width 2 -> 3 columns (live 0, checkpoints 1 and 2), 1 state field.
-    let mut tables = PageTable::<MetaTableStorage>::meta(&layout, 1, 2).unwrap();
+    let mut tables = DeviceTables::meta(&layout, 1, 2).unwrap();
     let state_entry = |position, offset, writable| TableEntry {
         slot: 1,
         class: 1,
@@ -1147,106 +1061,6 @@ fn scatter_u32_ptx_declares_expected_entry() {
     assert!(ptx.contains(".visible .entry scatter_u32("));
 }
 
-const PROBE_PTX: &[u8] = b"\
-.version 7.0
-.target sm_80
-.address_size 64
-
-.visible .entry write_u32(.param .u64 p_dst, .param .u32 p_val)
-{
-    .reg .b64 %rd0;
-    .reg .b32 %r0;
-    ld.param.u64 %rd0, [p_dst];
-    ld.param.u32 %r0, [p_val];
-    st.global.u32 [%rd0], %r0;
-    ret;
-}
-
-.visible .entry read_u32(.param .u64 p_src, .param .u64 p_dst)
-{
-    .reg .b64 %rd0, %rd1;
-    .reg .b32 %r0;
-    ld.param.u64 %rd0, [p_src];
-    ld.param.u64 %rd1, [p_dst];
-    ld.global.u32 %r0, [%rd0];
-    st.global.u32 [%rd1], %r0;
-    ret;
-}
-";
-
-fn launch_write_u32(
-    device: DeviceId,
-    stream: &Stream,
-    mut addr: u64,
-    mut val: u32,
-) -> platform::Result<()> {
-    let handle = Device::new(device)?;
-    let lib = Library::load(&handle, PROBE_PTX)?;
-    let kernel = lib.kernel("write_u32")?;
-    let mut params: [*mut c_void; 2] = [
-        std::ptr::from_mut(&mut addr).cast(),
-        std::ptr::from_mut(&mut val).cast(),
-    ];
-    // SAFETY: `params` matches `write_u32(u64, u32)`.
-    unsafe {
-        kernel.launch_ex(
-            stream,
-            &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
-            &mut params,
-        )
-    }?;
-    stream.synchronize()
-}
-
-fn launch_read_u32(
-    device: DeviceId,
-    stream: &Stream,
-    mut src: u64,
-    mut dst: u64,
-) -> platform::Result<()> {
-    let handle = Device::new(device)?;
-    let lib = Library::load(&handle, PROBE_PTX)?;
-    let kernel = lib.kernel("read_u32")?;
-    let mut params: [*mut c_void; 2] = [
-        std::ptr::from_mut(&mut src).cast(),
-        std::ptr::from_mut(&mut dst).cast(),
-    ];
-    // SAFETY: `params` matches `read_u32(u64, u64)`.
-    unsafe {
-        kernel.launch_ex(
-            stream,
-            &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
-            &mut params,
-        )
-    }?;
-    stream.synchronize()
-}
-
-fn assert_illegal_address(err: platform::Error, label: &str) {
-    match err {
-        platform::Error::Driver { code: 700, .. } => {}
-        other => panic!("{label}: expected CUDA_ERROR_ILLEGAL_ADDRESS (700), got {other:?}"),
-    }
-}
-
-fn run_in_child_process(test_name: &str, mode_env: &str, mode: &str) {
-    let exe = std::env::current_exe().expect("current test binary");
-    let output = std::process::Command::new(exe)
-        .arg("--exact")
-        .arg(test_name)
-        .arg("--ignored")
-        .arg("--nocapture")
-        .env(mode_env, mode)
-        .output()
-        .expect("spawn child test process");
-    assert!(
-        output.status.success(),
-        "child {test_name} ({mode}) failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-}
-
 #[test]
 #[ignore = "requires a CUDA device"]
 fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring() {
@@ -1269,8 +1083,7 @@ fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring()
     let device = DeviceId(0);
     let stream = Stream::with_least_priority(device).unwrap();
     let mut tables =
-        PageTable::<TableRingStorage>::open(&layout, (slots, width), (device, &stream), 512)
-            .unwrap();
+        DeviceTables::open_protected(&layout, (slots, width), (device, &stream), 512).unwrap();
 
     let (Class::Appended(kv), Class::Overwritten(state)) = (&layout.classes[0], &layout.classes[1])
     else {
@@ -1311,9 +1124,9 @@ fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring()
     }
     stream.synchronize().unwrap();
 
-    let words = PageTable::bytes(&layout, slots, width) as usize / 4;
+    let words = DeviceTables::logical_bytes(&layout, slots, width) as usize / 4;
     let mut device_words = vec![0_u32; words];
-    let ro = tables.storage.ring.ro_lease(tables.active_slot()).unwrap();
+    let ro = tables.ro_lease().unwrap();
     platform::copy_to_host(
         bytemuck::cast_slice_mut(&mut device_words),
         &ro.slice(0, (words * 4) as u64).unwrap(),
@@ -1321,27 +1134,27 @@ fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring()
     )
     .unwrap();
 
-    let pages = &tables.mirror.appended[0].pages;
-    let writable = &tables.mirror.appended[0].writable;
-    let state_at = tables.mirror.state_offset() / 4;
+    let pages = &tables.appended[0].pages;
+    let writable = &tables.appended[0].writable;
+    let state_at = tables.state_offset() / 4;
     assert_eq!(&device_words[..pages.len()], &pages[..]);
     assert_eq!(
         &device_words[pages.len()..pages.len() + writable.len()],
         &writable[..]
     );
     assert_eq!(
-        &device_words[state_at..state_at + tables.mirror.state.len()],
-        &tables.mirror.state[..]
+        &device_words[state_at..state_at + tables.state.len()],
+        &tables.state[..]
     );
-    let fields = tables.mirror.aligns.len();
-    let row = (slots as usize - 1) * tables.mirror.columns * fields;
+    let fields = tables.aligns.len();
+    let row = (slots as usize - 1) * tables.columns * fields;
     assert!(
-        tables.mirror.state[row + fields..row + 2 * fields]
+        tables.state[row + fields..row + 2 * fields]
             .iter()
             .all(|&entry| entry != NO_PAGE)
     );
 
-    let pages_len = tables.mirror.appended[0].pages.len();
+    let pages_len = tables.appended[0].pages.len();
     let final_kv = place(kv_bytes);
     let final_state = place(state_bytes);
     let duplicate = vec![
@@ -1354,278 +1167,61 @@ fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring()
     stream.synchronize().unwrap();
 
     let mut after_dup = vec![0_u32; words];
-    let ro = tables.storage.ring.ro_lease(tables.active_slot()).unwrap();
+    let ro = tables.ro_lease().unwrap();
     platform::copy_to_host(
         bytemuck::cast_slice_mut(&mut after_dup),
         &ro.slice(0, (words * 4) as u64).unwrap(),
         &stream,
     )
     .unwrap();
+    assert_eq!(&after_dup[..pages_len], &tables.appended[0].pages[..]);
     assert_eq!(
-        &after_dup[..pages_len],
-        &tables.mirror.appended[0].pages[..]
-    );
-    assert_eq!(
-        &after_dup[state_at..state_at + tables.mirror.state.len()],
-        &tables.mirror.state[..]
+        &after_dup[state_at..state_at + tables.state.len()],
+        &tables.state[..]
     );
 }
 
 #[test]
 #[ignore = "requires a CUDA device"]
-fn table_ring_rotates_with_behind_leases_catches_up_deltas_and_stages_step_desc() {
-    let layout = layout();
-    let (slots, width) = (4_u32, 3_u32);
-    let device = DeviceId(0);
-    let stream = Stream::with_least_priority(device).unwrap();
-    let shape = StepDescShape {
-        max_rows: 4,
-        max_tokens: 8,
-    };
-    let mut tables = PageTable::<TableRingStorage>::open_ring(
-        &layout,
-        (slots, width),
-        shape,
-        2,
-        (device, &stream),
-        64 << 10,
-    )
-    .unwrap();
-    assert_eq!(tables.ring_depth(), 3);
-    assert_eq!(tables.active_slot(), 0);
+fn protected_table_hardware_fault_isolation() {
+    use crate::storage::pool::fault_probe;
 
-    let entry = |slot, class, position, offset, bytes| TableEntry {
-        slot,
-        class,
-        position,
-        page: Some(page(offset, bytes)),
-        writable: true,
-    };
-
-    tables
-        .apply_entries(
-            &[entry(1, 0, 0, 8 << 10, 8192), entry(1, 1, 0, 512, 512)],
-            Some(&stream),
-        )
-        .unwrap();
-    let app0 = [AppendedStepData {
-        class: 0,
-        tables: &[2, NO_PAGE, NO_PAGE, 3, NO_PAGE, NO_PAGE],
-        slots: &[32, 33, 4_295_000_064, -1],
-        writable: &[1, 0, 0],
-    }];
-    let step0 = StepDescData {
-        rows: 1,
-        tokens: 2,
-        appended: &app0,
-        offsets: &[0, 2],
-        lengths: &[2],
-        queries: &[2],
-        pages: &[512],
-        checkpoints: &[16],
-        checkpoint_pages: &[1024],
-        token_pages: &[2048, 2560],
-    };
-    let view0 = tables.stage_step(&step0, &stream).unwrap();
-    assert_eq!(view0.slot, 0);
-    tables.record_read(0, &stream).unwrap();
-
-    let s1 = tables
-        .advance_slot(&[entry(2, 0, 1, 16 << 10, 8192)], &stream)
-        .unwrap();
-    assert_eq!(s1, 1);
-    tables.record_read(1, &stream).unwrap();
-
-    let s2 = tables
-        .advance_slot(&[entry(1, 0, 0, 24 << 10, 8192)], &stream)
-        .unwrap();
-    assert_eq!(s2, 2);
-    tables.record_read(2, &stream).unwrap();
-
-    let s3 = tables.advance_slot(&[], &stream).unwrap();
-    assert_eq!(s3, 0);
-    stream.synchronize().unwrap();
-    assert!(!tables.slot_busy(0).unwrap());
-
-    let words = PageTable::bytes(&layout, slots, width) as usize / 4;
-    let mut device_words = vec![0_u32; words];
-    let ro0 = tables.storage.ring.ro_lease(0).unwrap();
-    platform::copy_to_host(
-        bytemuck::cast_slice_mut(&mut device_words),
-        &ro0.slice(0, (words * 4) as u64).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(device_words, tables.host_snapshot_words());
-
-    let view3 = tables.stage_step(&step0, &stream).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(view3.slot, 0);
-    assert_eq!(view3.appended.len(), 1);
-
-    let read_u32 = |t: &Tensor, len: usize| -> Vec<u32> {
-        let op = ops::operand(t).unwrap();
-        let lease = op.lease().unwrap();
-        let mut out = vec![0_u32; len];
-        platform::copy_to_host(
-            bytemuck::cast_slice_mut(&mut out),
-            &lease.slice(0, (len * 4) as u64).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        out
-    };
-    let read_i64 = |t: &Tensor, len: usize| -> Vec<i64> {
-        let op = ops::operand(t).unwrap();
-        let lease = op.lease().unwrap();
-        let mut out = vec![0_i64; len];
-        platform::copy_to_host(
-            bytemuck::cast_slice_mut(&mut out),
-            &lease.slice(0, (len * 8) as u64).unwrap(),
-            &stream,
-        )
-        .unwrap();
-        out
-    };
-
-    assert_eq!(read_u32(&view3.appended[0].tables, 6), app0[0].tables);
-    assert_eq!(read_i64(&view3.appended[0].slots, 4), app0[0].slots);
-    assert_eq!(read_u32(&view3.appended[0].writable, 3), app0[0].writable);
-    assert_eq!(read_u32(&view3.offsets, 2), step0.offsets);
-    assert_eq!(read_u32(&view3.lengths, 1), step0.lengths);
-    assert_eq!(read_u32(&view3.queries, 1), step0.queries);
-    assert_eq!(read_u32(&view3.checkpoints, 1), step0.checkpoints);
-    assert_eq!(read_i64(view3.pages.as_ref().unwrap(), 1), step0.pages);
-    assert_eq!(
-        read_i64(view3.checkpoint_pages.as_ref().unwrap(), 1),
-        step0.checkpoint_pages
-    );
-    assert_eq!(
-        read_i64(view3.token_pages.as_ref().unwrap(), 2),
-        step0.token_pages
-    );
-}
-
-#[test]
-#[ignore = "requires a CUDA device"]
-fn table_ring_hardware_fault_isolation() {
-    const MODE_ENV: &str = "HLSE_TABLE_RING_FAULT_MODE";
-    const TEST_NAME: &str = "storage::pool::tables::tests::table_ring_hardware_fault_isolation";
+    const MODE_ENV: &str = "HLSE_PROTECTED_TABLE_FAULT_MODE";
+    const TEST_NAME: &str =
+        "storage::pool::tables::tests::protected_table_hardware_fault_isolation";
     if let Ok(mode) = std::env::var(MODE_ENV) {
         let layout = layout();
         let device = DeviceId(0);
         let stream = Stream::with_least_priority(device).unwrap();
-        let shape = StepDescShape {
-            max_rows: 2,
-            max_tokens: 4,
-        };
-        let tables = PageTable::<TableRingStorage>::open_ring(
-            &layout,
-            (2, 3),
-            shape,
-            2,
-            (device, &stream),
-            64 << 10,
-        )
-        .unwrap();
-        let ring = &tables.storage.ring;
-        let ro0 = ring.ro_lease(0).unwrap();
+        let tables =
+            DeviceTables::open_protected(&layout, (2, 3), (device, &stream), 64 << 10).unwrap();
+        let ro = tables.ro_lease().unwrap();
         let err = match mode.as_str() {
-            "write_table_ro" => launch_write_u32(device, &stream, ro0.address(), 0xDEAD_BEEF)
+            "write_table_ro" => fault_probe::write_u32(device, &stream, ro.address(), 0xDEAD_BEEF)
                 .expect_err("write to table_ro must fault"),
-            "write_step_desc_ro" => launch_write_u32(
-                device,
-                &stream,
-                ro0.address() + ring.step_desc_offset as u64,
-                0xDEAD_BEEF,
-            )
-            .expect_err("write to StepDesc table_ro must fault"),
             "write_guard_before" => {
-                launch_write_u32(device, &stream, ring.guard_before_address(1), 0x1234)
+                fault_probe::write_u32(device, &stream, tables.guard_before_address(), 0x1234)
                     .expect_err("write to leading GuardPage must fault")
             }
             "read_guard_after" => {
                 let scratch = platform::DeviceAllocation::linear(device, 64).unwrap();
-                launch_read_u32(
+                fault_probe::read_u32(
                     device,
                     &stream,
-                    ring.guard_after_address(1),
+                    tables.guard_after_address(),
                     scratch.address(),
                 )
                 .expect_err("read from trailing GuardPage must fault")
             }
             other => panic!("unexpected mode {other}"),
         };
-        assert_illegal_address(err, &mode);
+        fault_probe::assert_illegal_address(err, &mode);
         return;
     }
 
-    for mode in [
-        "write_table_ro",
-        "write_step_desc_ro",
-        "write_guard_before",
-        "read_guard_after",
-    ] {
-        run_in_child_process(TEST_NAME, MODE_ENV, mode);
+    for mode in ["write_table_ro", "write_guard_before", "read_guard_after"] {
+        fault_probe::run_child(TEST_NAME, MODE_ENV, mode);
     }
-}
-
-#[test]
-#[ignore = "requires a CUDA device"]
-fn table_ring_bounded_history_catches_up_lagged_slot_on_gpu() {
-    let layout = layout();
-    let block = layout.appended().next().unwrap().1.block_bytes();
-    let device = DeviceId(0);
-    let stream = Stream::with_least_priority(device).unwrap();
-    let mut tables = PageTable::<TableRingStorage>::open_ring(
-        &layout,
-        (2, 4),
-        StepDescShape::default(),
-        2,
-        (device, &stream),
-        64 << 10,
-    )
-    .unwrap();
-
-    let steps = (MAX_HISTORY_ENTRIES as u64) + 32;
-    for step in 0..steps {
-        let pos = (step % 4) as u32;
-        let page_idx = (step % 7) + 1;
-        tables
-            .apply_entries(
-                &[TableEntry {
-                    slot: 1,
-                    class: 0,
-                    position: pos,
-                    page: Some(Page {
-                        arena: 0,
-                        offset: page_idx * block,
-                        bytes: block,
-                    }),
-                    writable: step % 2 == 0,
-                }],
-                Some(&stream),
-            )
-            .unwrap();
-        assert!(tables.storage.history.entries.len() <= MAX_HISTORY_ENTRIES);
-    }
-
-    let slot1 = tables.advance_slot(&[], &stream).unwrap();
-    assert_eq!(slot1, 1);
-    stream.synchronize().unwrap();
-
-    let dev_pages = tables.pages_tensor(0).unwrap();
-    let op = ops::operand(&dev_pages).unwrap();
-    let lease = op.lease().unwrap();
-    let expected = tables.host_pages(0);
-    let mut got = vec![0_u32; expected.len()];
-    platform::copy_to_host(
-        bytemuck::cast_slice_mut(&mut got),
-        &lease.slice(0, (expected.len() * 4) as u64).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(got, expected);
 }
 
 #[test]

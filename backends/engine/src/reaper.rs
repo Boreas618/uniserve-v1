@@ -1,20 +1,72 @@
-//! The reaper of what an update replaced: the instances of a program no serving path reaches any
-//! longer (a schedule, a router's registry, handler and processor instances), dropped on a thread
-//! of their own.
+//! Bounded background reaper worker for deferred teardowns and C-heap purges.
 //!
-//! Dropping an instance tears down its WebAssembly store, whose linear memory and machine code
-//! are unmapped, for a few milliseconds each. An update swaps its instances in under the locks
-//! the serving path takes (a scheduler's thread between two steps, the router's lock of every
-//! request, the handler pool of every response), so the replaced ones are taken out under the
-//! lock and handed here, and no serving thread waits for their teardown.
+//! Dropping a replaced WebAssembly store, purging jemalloc's capture arena, or finalizing an
+//! abnormal-drop cleanup can unmap memory or run slow teardown work that must not stall a serving
+//! or lock-holding thread. All such tasks funnel into one bounded resident worker channel
+//! (`CAPACITY`), eliminating unbounded per-call OS thread creation while falling back to the
+//! calling thread only if the worker cannot start or the bounded queue is full.
 
-/// Drops `ended`, which nothing else holds, on a thread of its own; when no thread starts, the
-/// closure that owns it drops it on the calling thread.
-pub(crate) fn reap<T: Send + 'static>(ended: T) {
-    let spawned = std::thread::Builder::new()
-        .name("reaper".to_owned())
-        .spawn(move || drop(ended));
-    if let Err(error) = spawned {
-        tracing::warn!("the replaced instances are dropped on the serving thread: {error}");
+use std::sync::OnceLock;
+
+use crossbeam_channel::{Sender, TrySendError};
+
+type Task = Box<dyn FnOnce() + Send + 'static>;
+
+/// Maximum queued background teardown/purge tasks before applying backpressure on the caller.
+const CAPACITY: usize = 256;
+
+static WORKER: OnceLock<Option<Sender<Task>>> = OnceLock::new();
+
+fn worker() -> Option<&'static Sender<Task>> {
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = crossbeam_channel::bounded::<Task>(CAPACITY);
+            match std::thread::Builder::new()
+                .name("reaper".to_owned())
+                .spawn(move || {
+                    for task in rx {
+                        task();
+                    }
+                }) {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    tracing::warn!(
+                        "the background reaper thread did not start; teardowns run inline: {error}"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Runs `task` on the bounded background reaper thread, falling back to the calling thread if the
+/// worker could not start or its queue is full.
+pub(crate) fn run(task: impl FnOnce() + Send + 'static) {
+    let task: Task = Box::new(task);
+    let Some(tx) = worker() else {
+        task();
+        return;
+    };
+    if let Err(error) = tx.try_send(task) {
+        let task = match error {
+            TrySendError::Full(task) => {
+                tracing::warn!(
+                    capacity = CAPACITY,
+                    "reaper queue full; running teardown inline"
+                );
+                task
+            }
+            TrySendError::Disconnected(task) => {
+                tracing::warn!("reaper worker exited; running teardown inline");
+                task
+            }
+        };
+        task();
     }
+}
+
+/// Drops `ended`, which nothing else holds, on the bounded background reaper thread.
+pub(crate) fn reap<T: Send + 'static>(ended: T) {
+    run(move || drop(ended));
 }

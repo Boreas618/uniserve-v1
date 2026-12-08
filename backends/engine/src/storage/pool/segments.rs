@@ -46,11 +46,8 @@ pub(crate) fn segment_units(plane_bytes: u64, granularity: u64) -> Option<u32> {
         return None;
     }
 
-    let (mut a, mut b) = (plane_bytes, granularity);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    u32::try_from(granularity / a).ok()
+    let divisor = crate::storage::allocation::gcd_u64(plane_bytes, granularity);
+    u32::try_from(granularity / divisor).ok()
 }
 
 /// How a cache of `num_units` units splits its planes into segments ([`segment_units`]): the

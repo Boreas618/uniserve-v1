@@ -282,6 +282,8 @@ pub struct Reload<'a> {
     published: usize,
     /// How many stacks the device rearranged without reading the checkpoint.
     rearranged: Cell<usize>,
+    /// Next non-overlapping meta address handed out to writable tables.
+    next_table: Cell<u64>,
 }
 
 impl<'a> Reload<'a> {
@@ -304,6 +306,7 @@ impl<'a> Reload<'a> {
             serving,
             published: store.published(),
             rearranged: Cell::new(0),
+            next_table: Cell::new(META_BASE),
         })
     }
 
@@ -377,7 +380,16 @@ impl RetainedWeights for Reload<'_> {
     fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
         self.store.note_table(key);
 
-        Ok(ops::meta_at(META_BASE, shape.clone(), key.dtype)?)
+        let bytes = key
+            .dtype
+            .storage_bytes(shape.elem_count())
+            .map_or(1u64, |n| (n as u64).max(1));
+        let address = self.next_table.get();
+        let stride = bytes
+            .div_ceil(ops::allocator::ALIGNMENT)
+            .saturating_mul(ops::allocator::ALIGNMENT);
+        self.next_table.set(address.saturating_add(stride));
+        Ok(ops::meta_at(address, shape.clone(), key.dtype)?)
     }
 
     fn derive(

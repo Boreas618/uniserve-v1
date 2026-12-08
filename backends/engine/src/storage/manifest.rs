@@ -219,8 +219,8 @@ pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
 /// to F32, as the fields of one group in [`WIDENED`]: each field's stored bytes are the whole
 /// weight's, and its canonical place is its region's row-major place among the BF16 values.
 fn widened(bytes: u64, placed: Vec<Field>) -> Vec<Field> {
-    const F32: u64 = 4;
-    const BF16: u64 = 2;
+    let f32_bytes = ops::abi::bytes(weights::DType::F32).unwrap_or(4);
+    let bf16_bytes = ops::abi::bytes(weights::DType::BF16).unwrap_or(2);
 
     // The group is named by what it holds, as an encoded matrix is: two weights holding the same
     // regions of the same values are one group, which a copy moves as stored.
@@ -237,17 +237,17 @@ fn widened(bytes: u64, placed: Vec<Field>) -> Vec<Field> {
         .into_iter()
         .map(|field| {
             let canonical = Canonical {
-                offset: field.offset / F32 * BF16,
+                offset: field.offset / f32_bytes * bf16_bytes,
                 shape: field.shape.clone(),
                 strides: field.strides.clone(),
                 logical: field.logical.clone(),
                 dtype: ops::abi::name(weights::DType::BF16).to_owned(),
-                element: BF16,
+                element: bf16_bytes,
                 parameters: serde_json::Value::Null,
             };
             Field {
                 offset: 0,
-                shape: vec![bytes / F32],
+                shape: vec![bytes / f32_bytes],
                 strides: vec![1],
                 encoding: Encoding::Encoded {
                     name: WIDENED.to_owned(),

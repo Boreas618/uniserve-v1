@@ -119,23 +119,26 @@ pub(crate) fn bind() {
 }
 
 /// Runs `work` with the calling thread bound to the capture arena, and binds the thread back to
-/// the arena it allocated in before: for graph instantiation that runs on a worker's own thread
-/// (the warm-up's, which precedes serving).
+/// the arena it allocated in before (including on unwind via a RAII guard): for graph
+/// instantiation that runs on a worker's own thread (the warm-up's, which precedes serving).
 pub(crate) fn on_capture_side<T>(work: impl FnOnce() -> T) -> T {
-    let previous = arena().and_then(|arena| {
+    struct RestoreArena(u32);
+
+    impl Drop for RestoreArena {
+        fn drop(&mut self) {
+            if let Err(error) = write(c"thread.arena", self.0) {
+                tracing::warn!(error, "a worker could not be bound back to its own arena");
+            }
+        }
+    }
+
+    let _restore = arena().and_then(|arena| {
         let previous: u32 = read(c"thread.arena").ok()?;
         write(c"thread.arena", arena.index).ok()?;
-        Some(previous)
+        Some(RestoreArena(previous))
     });
 
-    let done = work();
-
-    if let Some(previous) = previous
-        && let Err(error) = write(c"thread.arena", previous)
-    {
-        tracing::warn!(error, "a worker could not be bound back to its own arena");
-    }
-    done
+    work()
 }
 
 /// Returns the capture arena's free pages to the system, on the calling thread, which must be a
@@ -164,23 +167,15 @@ pub(crate) fn purge() {
     purge_arena(arena);
 }
 
-/// Returns the capture arena's free pages to the system on a thread of its own, so that neither
-/// the caller (a generation boundary, whose pause it would lengthen) nor any serving thread does
-/// the work. Call it once the boundary's releases ran (`platform::reclaim::flush`).
+/// Returns the capture arena's free pages to the system on the bounded background reaper thread,
+/// so that neither the caller (a generation boundary, whose pause it would lengthen) nor any
+/// serving thread does the work. Call it once the boundary's releases ran
+/// (`platform::reclaim::flush`).
 pub(crate) fn release() {
     let Some(arena) = arena() else {
         return;
     };
-    let spawned = std::thread::Builder::new()
-        .name("heap-release".to_owned())
-        .spawn(move || purge_arena(arena));
-    if let Err(error) = spawned {
-        tracing::warn!(
-            %error,
-            "the capture arena keeps its free pages until a capture thread purges it: the thread \
-             that releases them did not start"
-        );
-    }
+    crate::reaper::run(move || purge_arena(arena));
 }
 
 /// Purges every free page of `arena` (`MADV_DONTNEED`), holding the arena's own locks only.

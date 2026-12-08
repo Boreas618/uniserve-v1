@@ -77,16 +77,20 @@ impl TransferSessionGuard {
 
 impl Drop for TransferSessionGuard {
     fn drop(&mut self) {
-        if let Err(error) = self.client.close_transfer_session(
-            "closing the weight migration transfer session",
-            self.session,
-        ) {
-            tracing::debug!(
-                session = self.session,
-                error = %crate::error::report(&error),
-                "closing weight migration transfer session"
-            );
-        }
+        let client = Arc::clone(&self.client);
+        let session = self.session;
+        crate::reaper::run(move || {
+            if let Err(error) = client.close_transfer_session(
+                "closing the weight migration transfer session",
+                session,
+            ) {
+                tracing::debug!(
+                    session,
+                    error = %crate::error::report(&error),
+                    "closing weight migration transfer session"
+                );
+            }
+        });
     }
 }
 
@@ -134,9 +138,11 @@ impl Drop for WaveLender {
             .flat_map(|keys| keys.iter().copied())
             .collect();
         if !remaining.is_empty() {
-            let _ = self
-                .driver_client
-                .end_retention(&remaining, "releasing uncollected conversion staging keys");
+            let client = Arc::clone(&self.driver_client);
+            crate::reaper::run(move || {
+                let _ = client
+                    .end_retention(&remaining, "releasing uncollected conversion staging keys");
+            });
         }
     }
 }
@@ -626,10 +632,31 @@ impl HostShare {
 
         if let Some(mut all) = all {
             all.sort_by_key(|stated| stated.member);
+            // RAII panic guard: if `compute()` unwinds, wake every sibling rank
+            // waiting on `plan.ready` with an error instead of deadlocking the process.
+            struct PanicGuard<'a> {
+                plan: &'a HostPlan,
+                armed: bool,
+            }
+            impl Drop for PanicGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.plan.end(Err(
+                            "the host weight derivation planner panicked while computing the plan"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            let mut panic_guard = PanicGuard {
+                plan: &plan,
+                armed: true,
+            };
             let outcome = match compute(&all, &Lend(&plan)) {
                 Ok(computed) => Ok(computed.map(Arc::new)),
                 Err(error) => Err(crate::error::report(&error)),
             };
+            panic_guard.armed = false;
             plan.end(outcome.clone());
             return plan.read(member, &outcome);
         }
@@ -756,6 +783,36 @@ mod tests {
             handle.join().unwrap()
         });
         assert!(outcome.is_err());
+    }
+
+    /// A panic inside the lender's `compute` closure wakes waiting sibling ranks with an error
+    /// instead of leaving them blocked forever on the host meeting condvar.
+    #[test]
+    fn host_share_panic_in_compute_wakes_sibling_ranks_with_error() {
+        let mut shares = HostPlan::shares(2);
+        let first = shares.pop().unwrap();
+        let second = shares.pop().unwrap();
+        let (first_res, second_res) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    first.state(Some(stated(0)), |_, _| panic!("synthetic compute panic"))
+                }))
+            });
+            let h2 = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    second.state(Some(stated(1)), |_, _| panic!("synthetic compute panic"))
+                }))
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        let panicked = usize::from(first_res.is_err()) + usize::from(second_res.is_err());
+        let errored = usize::from(matches!(first_res, Ok(Err(_))))
+            + usize::from(matches!(second_res, Ok(Err(_))));
+        assert_eq!(panicked, 1, "exactly the lender thread should unwind");
+        assert_eq!(
+            errored, 1,
+            "the waiting sibling rank should wake with an error instead of deadlocking"
+        );
     }
 
     /// Every converting rank agrees before Wave 0: all-`Some` returns the full map, whereas any
