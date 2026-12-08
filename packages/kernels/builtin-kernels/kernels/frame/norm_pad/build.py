@@ -54,6 +54,7 @@ def compile(request: Request) -> None:
             "front": "i64",
             "reflect": "i32",
             "normalization": "i32",
+            "batch": "i64",
         },
         "error_bytes": 512,
     }

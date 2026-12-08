@@ -22,10 +22,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <map>
 #include <mutex>
-#include <utility>
 
+#include "hlse_device.h"
 #include "hlse_plan.h"
 #include "norm_pad.h"
 
@@ -229,9 +228,9 @@ int32_t check(const hlse_frame_norm_pad_call* call) {
   if (call->values == 0 || call->mean == 0 || call->rstd == 0 || call->out == 0) {
     return refuse(call, "frame_norm_pad needs the values, both statistics and the output");
   }
-  if (call->channels <= 0 || call->frames < 0 || call->height <= 0 || call->width <= 0 ||
-      call->out_frames <= 0 || call->out_rows <= 0 || call->out_columns <= 0) {
-    return refuse(call, "frame_norm_pad needs positive source and output extents");
+  if (call->batch < 0 || call->channels <= 0 || call->frames < 0 || call->height <= 0 ||
+      call->width <= 0 || call->out_frames <= 0 || call->out_rows <= 0 || call->out_columns <= 0) {
+    return refuse(call, "frame_norm_pad needs non-negative batch/frames and positive extents");
   }
   if (call->channels_per_group <= 0 || call->groups <= 0) {
     return refuse(call, "frame_norm_pad needs positive channels per group and groups");
@@ -242,11 +241,18 @@ int32_t check(const hlse_frame_norm_pad_call* call) {
     return refuse(call, "frame_norm_pad was given no normalization branch it knows");
   }
   const int64_t widest = std::numeric_limits<int>::max();
-  for (int64_t extent : {call->channels, call->frames, call->height, call->width, call->out_frames,
-                         call->out_rows, call->out_columns}) {
+  for (int64_t extent : {call->batch, call->channels, call->frames, call->height, call->width,
+                         call->out_frames, call->out_rows, call->out_columns}) {
     if (extent > widest) {
       return refuse(call, "frame_norm_pad addresses frames, rows and columns with 32-bit indices");
     }
+  }
+  if (call->batch > 0 && call->out_frames > widest / call->batch) {
+    return refuse(call, "frame_norm_pad batch * out_frames exceeds 32-bit index limit");
+  }
+  const int64_t batched_frames = call->batch * call->out_frames;
+  if (batched_frames > 0 && call->out_rows > widest / batched_frames) {
+    return refuse(call, "frame_norm_pad batch * out_frames * out_rows exceeds 32-bit index limit");
   }
   return 0;
 }
@@ -265,58 +271,81 @@ size_t parameter_bytes_of(const hlse_frame_norm_pad_call* call) {
   return 2 * static_cast<size_t>(call->channels) * sizeof(float);
 }
 
-// The shared memory limits the module has read and raised. A block takes more dynamic shared
-// memory than the device's default per-block limit only once its kernel opts in to the larger
-// size, an attribute of the kernel on each device. The limit a kernel holds only grows, so a
-// block of a size admitted once is admitted thereafter.
+// Per-device dynamic shared memory limits read and raised for `frame_norm_pad_kernel`.
+// A block takes more dynamic shared memory than the device's default per-block limit only once
+// its kernel opts in to the larger size, an attribute of the kernel on each device.
+struct DeviceLimits {
+  std::mutex mutex;
+  size_t default_limit = 0;
+  size_t raised[2] = {0, 0};
+};
+
 class SharedLimits {
  public:
   // Makes the kernel variant's limit on the current device admit `bytes`: reads the device's
   // default limit the first time, and raises the kernel's limit when `bytes` exceeds both it and
-  // the largest limit raised before. Plans and launches of different devices' threads call it
-  // at once; the lock is held for the attribute calls, which take only host time.
+  // the largest limit raised before. Each device owns its own lock.
   cudaError_t admit(bool channels_last, size_t bytes) {
     int device = 0;
     if (const cudaError_t current = cudaGetDevice(&device); current != cudaSuccess) {
       return current;
     }
-    std::lock_guard<std::mutex> held(mutex_);
-    auto found = defaults_.find(device);
-    if (found == defaults_.end()) {
+    const int variant = channels_last ? 1 : 0;
+    DeviceLimits* entry = devices_.of(device);
+    if (entry == nullptr) {
       int limit = 0;
-      const cudaError_t read =
-          cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlock, device);
-      if (read != cudaSuccess) {
+      if (const cudaError_t read =
+              cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlock, device);
+          read != cudaSuccess) {
         return read;
       }
-      found = defaults_.emplace(device, static_cast<size_t>(limit)).first;
+      if (bytes <= static_cast<size_t>(limit)) {
+        return cudaSuccess;
+      }
+      return set_limit(channels_last, bytes);
     }
-    if (bytes <= found->second) {
+    std::lock_guard<std::mutex> held(entry->mutex);
+    if (entry->default_limit == 0) {
+      int limit = 0;
+      if (const cudaError_t read =
+              cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlock, device);
+          read != cudaSuccess) {
+        return read;
+      }
+      entry->default_limit = static_cast<size_t>(limit);
+    }
+    if (bytes <= entry->default_limit || bytes <= entry->raised[variant]) {
       return cudaSuccess;
     }
-    size_t& raised = raised_[std::make_pair(device, channels_last)];
-    if (bytes <= raised) {
-      return cudaSuccess;
-    }
-    const cudaError_t attribute =
-        channels_last ? cudaFuncSetAttribute(frame_norm_pad_kernel<true>,
-                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             static_cast<int>(bytes))
-                      : cudaFuncSetAttribute(frame_norm_pad_kernel<false>,
-                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             static_cast<int>(bytes));
+    const cudaError_t attribute = set_limit(channels_last, bytes);
     if (attribute == cudaSuccess) {
-      raised = bytes;
+      entry->raised[variant] = bytes;
     }
     return attribute;
   }
 
+  void clear() {
+    for (size_t index = 0; index < devices_.count(); ++index) {
+      if (DeviceLimits* entry = devices_.of(static_cast<int>(index))) {
+        std::lock_guard<std::mutex> held(entry->mutex);
+        entry->default_limit = 0;
+        entry->raised[0] = 0;
+        entry->raised[1] = 0;
+      }
+    }
+  }
+
  private:
-  std::mutex mutex_;
-  // The default per-block limit of each device, in bytes.
-  std::map<int, size_t> defaults_;
-  // The largest limit raised for each (device, channels-last variant), in bytes.
-  std::map<std::pair<int, bool>, size_t> raised_;
+  static cudaError_t set_limit(bool channels_last, size_t bytes) {
+    return channels_last ? cudaFuncSetAttribute(frame_norm_pad_kernel<true>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(bytes))
+                         : cudaFuncSetAttribute(frame_norm_pad_kernel<false>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(bytes));
+  }
+
+  hlse::PerDevice<DeviceLimits> devices_;
 };
 
 SharedLimits& shared_limits() {
@@ -342,11 +371,9 @@ extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* strea
     return refused;
   }
   const bool channels_last = channels_last_of(call);
-  // The call structure carries no sample count, so the grid covers one sample's rows.
-  // The operator's caller runs one video sample per call; a call that batched several
-  // would need the count in the structure.
-  const dim3 grid(static_cast<unsigned int>(call->out_frames * call->out_rows),
-                  static_cast<unsigned int>((call->out_columns + kPixels - 1) / kPixels));
+  const dim3 grid(
+      static_cast<unsigned int>(call->batch * call->out_frames * call->out_rows),
+      static_cast<unsigned int>((call->out_columns + kPixels - 1) / kPixels));
   const dim3 block(32, kRows);
   if (grid.x == 0 || grid.y == 0) {
     return 0;
@@ -400,3 +427,5 @@ extern "C" int32_t hlse_plan(const hlse_frame_norm_pad_call* call, struct hlse_p
   }
   return 0;
 }
+
+extern "C" void hlse_unload() { shared_limits().clear(); }

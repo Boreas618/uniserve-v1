@@ -125,9 +125,9 @@ extern "C" int32_t hlse_launch(const hlse_frame_moments_call* call, void* stream
   if (call->values == 0 || call->mean == 0 || call->rstd == 0) {
     return refuse(call, "frame_moments needs the values and both statistic buffers");
   }
-  if (call->frames < 0 || call->pixels <= 0 || call->channels_per_group <= 0 ||
-      call->groups <= 0) {
-    return refuse(call, "frame_moments needs positive pixels, channels per group and groups");
+  if (call->batch < 0 || call->frames < 0 || call->pixels <= 0 ||
+      call->channels_per_group <= 0 || call->groups <= 0) {
+    return refuse(call, "frame_moments needs non-negative batch/frames and positive pixels, channels per group and groups");
   }
   // A frame must span at least one channel's pixels of the group: the kernel traverses a frame by
   // `channels_per_group` steps of `stride_channel` and reads `pixels` of each, so a frame that is
@@ -148,10 +148,7 @@ extern "C" int32_t hlse_launch(const hlse_frame_moments_call* call, void* stream
   // warp already spans, its 512-thread block otherwise.
   const int64_t threads =
       row_length < kCUDABlockReduceNumThreads ? C10_WARP_SIZE : kCUDABlockReduceNumThreads;
-  // The call structure carries no sample count, so the grid is one sample's rows. The
-  // operator's caller runs one video sample per call; a call that batched several would
-  // need the count in the structure.
-  const int64_t blocks = call->frames * call->groups;
+  const int64_t blocks = call->batch * call->frames * call->groups;
   const auto mean = reinterpret_cast<float*>(call->mean);
   const auto rstd = reinterpret_cast<float*>(call->rstd);
   if (blocks > 0) {

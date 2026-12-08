@@ -33,7 +33,17 @@ def _snake_beta(value, alpha, beta, beta_floor):
     return value + (angle * angle) / (tl.exp(beta) + beta_floor)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "channels",
+        "kernel",
+        "ratio",
+        "length",
+        "out_length",
+        "block",
+        "batch_stride",
+    ]
+)
 def _activation1d_kernel(
     values_ptr,
     alpha_ptr,
@@ -47,18 +57,24 @@ def _activation1d_kernel(
     length,
     out_length,
     block,
+    batch_stride,
     KERNEL: tl.constexpr,
     RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Store one channel's block of the fused activation.
+    """Store one (batch, channel) block of the fused activation.
 
-    Grid: ``(channels, ceil(length / BLOCK))``. Both lengths are launch words — an audio length
-    follows the request's duration — while the tap count, the ratio and the block width are the
+    Grid: ``(channels, ceil(length / BLOCK), batch)``. Both lengths and
+    ``batch_stride`` are launch words — an audio length follows the request's
+    duration — while the tap count, the ratio and the block width are the
     compilation.
     """
     channel = tl.program_id(0).to(tl.int64)
-    samples = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    samples = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(
+        tl.int64
+    )
+    sample = tl.program_id(2).to(tl.int64)
+    channels_of = channels.to(tl.int64)
     length_of = length.to(tl.int64)
     out_length_of = out_length.to(tl.int64)
     live = samples < out_length_of
@@ -70,7 +86,8 @@ def _activation1d_kernel(
 
     alpha = tl.load(alpha_ptr + channel).to(tl.float32)
     beta = tl.load(beta_ptr + channel).to(tl.float32)
-    plane = channel * length_of
+    plane = sample * batch_stride.to(tl.int64) + channel * length_of
+    out_plane = (sample * channels_of + channel) * out_length_of
     upsampled = length_of * RATIO
     last_input = length_of - 1
     last_upsampled = upsampled - 1
@@ -104,7 +121,7 @@ def _activation1d_kernel(
         accumulate += activated * tl.load(filter_down_ptr + tap).to(tl.float32)
 
     tl.store(
-        out_ptr + channel * out_length_of + samples,
+        out_ptr + out_plane + samples,
         accumulate.to(out_ptr.dtype.element_ty, fp_downcast_rounding="rtne"),
         mask=live,
     )

@@ -555,8 +555,26 @@ impl Kernel<Activation1d> for BuiltinActivation1d {
         };
         let dtype = a.x.dtype();
         let mut out = Tensor::temporary(&out_shape, dtype);
-        if channels > 0 && length > 0 && batch.unwrap_or(1) > 0 {
-            let constants: [Constant; 16] = [
+        let batch_count = batch.unwrap_or(1);
+        if channels > 0 && length > 0 && batch_count > 0 {
+            let x_strides = a.x.strides();
+            let (batch_stride, inner_ok) = match *x_strides.as_slice() {
+                [s_c, s_l] => (
+                    0usize,
+                    (length <= 1 || s_l == 1) && (channels <= 1 || s_c == length),
+                ),
+                [s_b, s_c, s_l] => (
+                    s_b,
+                    (length <= 1 || s_l == 1) && (channels <= 1 || s_c == length),
+                ),
+                _ => (0usize, false),
+            };
+            if !inner_ok {
+                return Err(Error::new(format!(
+                    "activation1d expects contiguous [channels, length] inner planes, got strides {x_strides:?}"
+                )));
+            }
+            let constants: [Constant; 17] = [
                 ("values_ptr", ptr(dtype)),
                 ("alpha_ptr", F32_PTR_UNALIGNED),
                 ("beta_ptr", F32_PTR_UNALIGNED),
@@ -573,55 +591,29 @@ impl Kernel<Activation1d> for BuiltinActivation1d {
                 ("length", I32_ARG),
                 ("out_length", I32_ARG),
                 ("block", I32_ARG),
+                ("batch_stride", I64_ARG),
             ];
             let program = compute::module(ACTIVATION1D_SOURCE, &constants)?;
-            let grid = Grid::new([channels, length.div_ceil(BLOCK), 1]);
-            match batch {
-                None => {
-                    compute::launch(
-                        &program,
-                        grid,
-                        &mut [
-                            Arg::Read(a.x),
-                            Arg::Read(a.alpha),
-                            Arg::Read(a.beta),
-                            Arg::Read(a.filter_up),
-                            Arg::Read(a.filter_down),
-                            Arg::Write(&mut out),
-                            Arg::from(channels),
-                            Arg::from(taps),
-                            Arg::from(ratio),
-                            Arg::from(length),
-                            Arg::from(out_length),
-                            Arg::from(BLOCK),
-                        ],
-                    )?;
-                }
-                Some(b_count) => {
-                    for b in 0..b_count {
-                        let x_b = a.x.narrow(0, b, 1)?.reshape(&[channels, length])?;
-                        let mut o_b = out.narrow(0, b, 1)?.reshape(&[channels, out_length])?;
-                        compute::launch(
-                            &program,
-                            grid,
-                            &mut [
-                                Arg::Read(&x_b),
-                                Arg::Read(a.alpha),
-                                Arg::Read(a.beta),
-                                Arg::Read(a.filter_up),
-                                Arg::Read(a.filter_down),
-                                Arg::Write(&mut o_b),
-                                Arg::from(channels),
-                                Arg::from(taps),
-                                Arg::from(ratio),
-                                Arg::from(length),
-                                Arg::from(out_length),
-                                Arg::from(BLOCK),
-                            ],
-                        )?;
-                    }
-                }
-            }
+            let grid = Grid::new([channels, length.div_ceil(BLOCK), batch_count]);
+            compute::launch(
+                &program,
+                grid,
+                &mut [
+                    Arg::Read(a.x),
+                    Arg::Read(a.alpha),
+                    Arg::Read(a.beta),
+                    Arg::Read(a.filter_up),
+                    Arg::Read(a.filter_down),
+                    Arg::Write(&mut out),
+                    Arg::from(channels),
+                    Arg::from(taps),
+                    Arg::from(ratio),
+                    Arg::from(length),
+                    Arg::from(out_length),
+                    Arg::from(BLOCK),
+                    Arg::from(batch_stride),
+                ],
+            )?;
         }
         *a.out = out;
         Ok(())
@@ -862,7 +854,7 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
         let out_rows = height + top + bottom;
         let out_columns = width + left + right;
         let out_shape = [batch, channels, out_frames, out_rows, out_columns];
-        let out = Tensor::temporary(&out_shape, a.x.dtype());
+        let mut out = Tensor::temporary(&out_shape, a.x.dtype());
         if batch > 0 && frames > 0 && channels > 0 {
             let in_s = a.x.strides();
             let out_s = out.strides();
@@ -893,74 +885,70 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
             };
             let reflect = usize::from(a.padding == padding::REFLECT);
 
-            let mean = Tensor::temporary(&[batch * frames, a.groups], DType::F32);
-            let rstd = Tensor::temporary(&[batch * frames, a.groups], DType::F32);
+            let mut mean = Tensor::temporary(&[batch * frames, a.groups], DType::F32);
+            let mut rstd = Tensor::temporary(&[batch * frames, a.groups], DType::F32);
             let moments_prog = compute::module(FRAME_MOMENTS_SOURCE, &[])?;
             let norm_pad_prog = compute::module(FRAME_NORM_PAD_SOURCE, &[])?;
 
-            for sample in 0..batch {
-                let x_s = a.x.narrow(0, sample, 1)?;
-                let mut mean_s = mean.narrow(0, sample * frames, frames)?;
-                let mut rstd_s = rstd.narrow(0, sample * frames, frames)?;
-                compute::launch(
-                    &moments_prog,
-                    Grid::linear(1),
-                    &mut [
-                        Arg::Read(&x_s),
-                        Arg::from(in_s[0]),
-                        Arg::from(in_s[1]),
-                        Arg::from(in_s[2]),
-                        Arg::from(pixel_stride),
-                        Arg::from(frames),
-                        Arg::from(pixels),
-                        Arg::from(channels_per_group),
-                        Arg::from(a.groups),
-                        Arg::from(a.eps),
-                        Arg::Write(&mut mean_s),
-                        Arg::Write(&mut rstd_s),
-                    ],
-                )?;
-
-                let mut out_s_view = out.narrow(0, sample, 1)?;
-                let mut norm_args = vec![
-                    Arg::Read(&x_s),
+            compute::launch(
+                &moments_prog,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.x),
                     Arg::from(in_s[0]),
                     Arg::from(in_s[1]),
                     Arg::from(in_s[2]),
-                    Arg::Read(&mean_s),
-                    Arg::Read(&rstd_s),
-                ];
-                if has_affine {
-                    norm_args.push(Arg::Read(a.weight));
-                    norm_args.push(Arg::Read(a.bias));
-                } else {
-                    norm_args.push(Arg::from(0));
-                    norm_args.push(Arg::from(0));
-                }
-                norm_args.extend([
-                    Arg::Write(&mut out_s_view),
-                    Arg::from(out_s[0]),
-                    Arg::from(out_s[1]),
-                    Arg::from(out_s[2]),
-                    Arg::from(out_s[3]),
-                    Arg::from(out_s[4]),
-                    Arg::from(channels),
+                    Arg::from(pixel_stride),
                     Arg::from(frames),
-                    Arg::from(height),
-                    Arg::from(width),
-                    Arg::from(out_frames),
-                    Arg::from(out_rows),
-                    Arg::from(out_columns),
+                    Arg::from(pixels),
                     Arg::from(channels_per_group),
                     Arg::from(a.groups),
-                    Arg::from(top),
-                    Arg::from(left),
-                    Arg::from(a.front),
-                    Arg::from(reflect),
-                    Arg::from(normalization),
-                ]);
-                compute::launch(&norm_pad_prog, Grid::linear(1), &mut norm_args)?;
+                    Arg::from(a.eps),
+                    Arg::Write(&mut mean),
+                    Arg::Write(&mut rstd),
+                    Arg::from(batch),
+                ],
+            )?;
+
+            let mut norm_args = vec![
+                Arg::Read(a.x),
+                Arg::from(in_s[0]),
+                Arg::from(in_s[1]),
+                Arg::from(in_s[2]),
+                Arg::Read(&mean),
+                Arg::Read(&rstd),
+            ];
+            if has_affine {
+                norm_args.push(Arg::Read(a.weight));
+                norm_args.push(Arg::Read(a.bias));
+            } else {
+                norm_args.push(Arg::from(0));
+                norm_args.push(Arg::from(0));
             }
+            norm_args.extend([
+                Arg::Write(&mut out),
+                Arg::from(out_s[0]),
+                Arg::from(out_s[1]),
+                Arg::from(out_s[2]),
+                Arg::from(out_s[3]),
+                Arg::from(out_s[4]),
+                Arg::from(channels),
+                Arg::from(frames),
+                Arg::from(height),
+                Arg::from(width),
+                Arg::from(out_frames),
+                Arg::from(out_rows),
+                Arg::from(out_columns),
+                Arg::from(channels_per_group),
+                Arg::from(a.groups),
+                Arg::from(top),
+                Arg::from(left),
+                Arg::from(a.front),
+                Arg::from(reflect),
+                Arg::from(normalization),
+                Arg::from(batch),
+            ]);
+            compute::launch(&norm_pad_prog, Grid::linear(1), &mut norm_args)?;
         }
         *a.out = out;
         Ok(())
