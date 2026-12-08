@@ -83,26 +83,28 @@ pub enum StagedModule {
 pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
     builder::Cache::verify(directory)
         .map_err(|error| Error::Metadata(format!("{}: {error}", directory.display())))?;
-    let library = directory.join("module.so");
-    if library.is_file() {
-        let meta_path = directory.join("metadata.json");
-        let metadata = if meta_path.is_file() {
-            let bytes = std::fs::read(&meta_path)
-                .map_err(|error| Error::Metadata(format!("{}: {error}", meta_path.display())))?;
-            Some(crate::kernel::NativeMetadata::parse(&bytes)?)
-        } else {
-            None
+    if builder::Cache::has_file(directory, "module.so") {
+        let metadata = match builder::Cache::read_file(directory, "metadata.json")
+            .map_err(|error| Error::Metadata(error.to_string()))?
+        {
+            Some(bytes) => Some(crate::kernel::NativeMetadata::parse(&bytes)?),
+            None => None,
         };
         return Ok(StagedModule::Native {
             directory: directory.to_path_buf(),
-            library,
+            library: directory.join("module.so"),
             metadata,
         });
     }
     let read = |name: &str| {
-        std::fs::read(directory.join(name)).map_err(|error| {
-            Error::Metadata(format!("{}: {error}", directory.join(name).display()))
-        })
+        builder::Cache::read_file(directory, name)
+            .map_err(|error| Error::Metadata(error.to_string()))?
+            .ok_or_else(|| {
+                Error::Metadata(format!(
+                    "{}: missing compiled artifact",
+                    directory.join(name).display()
+                ))
+            })
     };
     let metadata = crate::kernel::CubinMetadata::parse(&read("metadata.json")?)?;
     let bytes = read("module.cubin")?;

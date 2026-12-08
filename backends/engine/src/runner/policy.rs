@@ -45,7 +45,7 @@ use crate::error::{Error, Result};
 use crate::runner::buckets::{Bucket, Buckets};
 
 /// The interface and the key the runner is registered at, and its methods' indices.
-const RUNNER: &str = "Runner";
+const RUNNER: &str = <dyn hlse::runner::Runner as Interface>::NAME;
 const KEY: &str = "runner";
 const BUCKETS: u32 = 0;
 const WARM_UP: u32 = 1;
@@ -62,13 +62,13 @@ pub(crate) enum Decision {
 
 fn mode_flags(mode: crate::batch::StepMode) -> u8 {
     let mut flags = 0;
-    if mode.progress {
+    if mode.is_progress() {
         flags |= Shape::PROGRESS;
     }
-    if mode.join {
+    if mode.is_join() {
         flags |= Shape::JOIN;
     }
-    if mode.host {
+    if mode.is_host() {
         flags |= Shape::HOST;
     }
     flags
@@ -78,7 +78,7 @@ fn mode_flags(mode: crate::batch::StepMode) -> u8 {
 /// microbatches; `None` for a host or media bucket or an auxiliary join bucket.
 pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
     if bucket.extent != crate::batch::BatchExtent::None
-        || bucket.mode.host
+        || bucket.mode.is_host()
         || bucket.is_expert_join()
     {
         return None;
@@ -98,7 +98,9 @@ pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
 /// A batch's shape as the runner reads it: the bucket of its function at its tokens and rows;
 /// `None` for a host, media, or join batch.
 pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
-    if shape.extent != crate::batch::BatchExtent::None || shape.mode.host || shape.is_expert_join()
+    if shape.extent != crate::batch::BatchExtent::None
+        || shape.mode.is_host()
+        || shape.is_expert_join()
     {
         return None;
     }
@@ -179,7 +181,7 @@ impl State {
     }
 }
 
-/// Unified `Runner` host backend: captures prepared shapes into read-only `Runner` graph handles,
+/// Host `Runner` backend: captures prepared shapes into read-only `Runner` graph handles,
 /// records eager `execute` decisions, exposes runner options, and replays captured graph handles.
 #[derive(Clone)]
 struct RunnerBackend(Arc<Mutex<State>>);
@@ -204,8 +206,7 @@ impl HostObject for RunnerBackend {
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            // capture(&mut self, bucket: &[u8]) -> Result<u32>
-            0 => {
+            <dyn RunnerApi>::CAPTURE => {
                 let (bucket,): (Vec<u8>,) = hlse::abi::decode(input)?;
                 let bucket: Shape = hlse::abi::decode(&bucket)?;
                 let mut state = lock(&self.0);
@@ -232,7 +233,7 @@ impl HostObject for RunnerBackend {
                 let graph = handles
                     .lend(
                         self.interface(),
-                        ObjectEntry::Payload(Box::new(bucket)),
+                        ObjectEntry::payload(bucket),
                         registry::Extent::whole(),
                         Access::Read,
                         registry::Term::Mount,
@@ -240,20 +241,17 @@ impl HostObject for RunnerBackend {
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 reply(Ok(graph))
             }
-            // execute(&mut self, call: &[u8], batch: u32) -> Result<()>
-            1 => {
+            <dyn RunnerApi>::EXECUTE => {
                 let (call_bytes, batch): (Vec<u8>, u32) = hlse::abi::decode(input)?;
                 let call: Forward = hlse::abi::decode(&call_bytes)?;
                 let mut state = lock(&self.0);
                 reply(state.decide(batch, call.function(), Decision::Execute))
             }
-            // options(&self) -> Vec<u8>
-            2 => {
+            <dyn RunnerApi>::OPTIONS => {
                 let state = lock(&self.0);
                 hlse::interface::output(&state.options)
             }
-            // replay(&self, batch: u32) -> Result<()>
-            3 => {
+            <dyn RunnerApi>::REPLAY => {
                 let (batch,): (u32,) = hlse::abi::decode(input)?;
                 let shape = handles
                     .check(handle, self.interface(), Access::Read)
@@ -370,7 +368,7 @@ impl Policy {
         let functions: Vec<&str> = functions_owned.iter().map(String::as_str).collect();
         let sampled = base
             .iter()
-            .any(|bucket| !bucket.mode.greedy && !bucket.mode.host);
+            .any(|bucket| !bucket.mode.is_greedy() && !bucket.mode.is_host());
         let decode_rows: Vec<u32> = base
             .iter()
             .filter(|bucket| bucket.is_decode())
