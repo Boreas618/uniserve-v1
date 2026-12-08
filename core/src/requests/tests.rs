@@ -650,3 +650,62 @@ fn only_an_ended_record_is_forgotten_and_its_id_admitted_again() {
     ));
     assert!(reqs.check().is_ok());
 }
+
+#[test]
+fn admit_refuses_zero_max_tokens_and_rank_set_handles_inline_and_overflow() {
+    let mut reqs = Requests::new(0..12, 2);
+    reqs.take(Input::Admit {
+        request: 1,
+        prompt: vec![1, 2],
+        seed: 0,
+        stop: Stop {
+            max_tokens: 0,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
+    });
+    assert!(matches!(
+        drain(&mut reqs).as_slice(),
+        [Output::Rejected { .. }]
+    ));
+    assert!(reqs.get(1).is_none());
+    assert!(reqs.check().is_ok());
+
+    // Admit multiple out-of-order request IDs to exercise binary search and overflow RankSet (>8 ranks).
+    for id in [50, 10, 30, 20, 40] {
+        reqs.take(Input::Admit {
+            request: id,
+            prompt: vec![7],
+            seed: id,
+            stop: open(),
+        });
+    }
+    let _ = drain(&mut reqs);
+    reqs.take(Input::Mount { request: 30 });
+    reqs.take(Input::Launch {
+        request: 30,
+        bound: 1,
+    });
+    for r in (0..12).rev() {
+        reqs.take(Input::RankFinish {
+            request: 30,
+            rank: r,
+        });
+    }
+    reqs.take(Input::ContextCommit {
+        request: 30,
+        committed: 1,
+    });
+    reqs.take(Input::RecordCommitTokens {
+        request: 30,
+        tokens: vec![99],
+        named_outputs: BTreeMap::new(),
+    });
+    let _ = drain(&mut reqs);
+    let rec = reqs.get(30).unwrap();
+    assert_eq!(rec.generated, vec![99]);
+    let ranks: Vec<RankId> = rec.origins[0].ranks.iter().copied().collect();
+    assert_eq!(ranks, (0..12).collect::<Vec<_>>());
+    assert!(reqs.check().is_ok());
+}

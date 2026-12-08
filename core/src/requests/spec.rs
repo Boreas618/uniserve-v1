@@ -70,6 +70,7 @@ pub open spec fn spec_admit(
     &&& !pre.records_spec().dom().contains(q)
     &&& p_seq.len() >= 1
     &&& p_seq.len() <= usize::MAX as nat
+    &&& stop.max_tokens >= 1
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.records_spec().dom() =~= pre.records_spec().dom().insert(q)
@@ -597,6 +598,7 @@ pub open spec fn spec_step_inv(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
         &&& rec.prompt@.len() >= 1
+        &&& rec.stop.max_tokens >= 1
         &&& rec.total_len_spec() <= usize::MAX as nat
         &&& (rec.mounted ==> rec.state == RecordState::Running)
         &&& (!rec.mounted ==> rec.steps@.len() == 0)
@@ -1223,7 +1225,7 @@ pub open spec fn spec_record_finish_guard(pre: Requests, q: RequestId) -> bool {
 pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool {
     match input {
         Input::Admit { request, prompt, seed, stop } => {
-            if !pre.records_spec().dom().contains(request) && prompt@.len() >= 1 {
+            if !pre.records_spec().dom().contains(request) && prompt@.len() >= 1 && stop.max_tokens >= 1 {
                 &&& spec_admit(pre, post, request, prompt@, seed, stop)
                 &&& spec_emits(pre, post, Output::Admitted { request, pending: prompt@.len() as usize })
             } else {
