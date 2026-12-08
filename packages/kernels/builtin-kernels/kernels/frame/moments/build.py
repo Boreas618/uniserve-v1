@@ -42,6 +42,7 @@ def compile(request: Request) -> None:
             "epsilon": "fp32",
             "mean": "*fp32",
             "rstd": "*fp32",
+            "batch": "i64",
         },
         "error_bytes": 512,
     }
