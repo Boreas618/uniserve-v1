@@ -89,7 +89,7 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
 fn open_admission(engine: &Engine) {
     promote(
         &engine.inboxes(),
-        engine.head.as_deref(),
+        engine.head.as_ref(),
         &engine.binding,
         false,
     )
@@ -121,8 +121,7 @@ fn close(engine: Engine) {
 /// The regions `engine`'s session names, by name, each with the units the session states the
 /// region serves: what the engine sizes it to once it is promoted.
 fn stated(engine: &Engine) -> BTreeMap<String, u32> {
-    let head = service::lock(engine.head.as_ref().unwrap());
-    let (open, _) = head.session().unwrap();
+    let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
     open.regions
         .iter()
         .map(|region| (region.name.clone(), region.units))
@@ -132,7 +131,7 @@ fn stated(engine: &Engine) -> BTreeMap<String, u32> {
 /// The units in each region of `names` that the reader's layout `open` names: what a session of
 /// that layout, of epoch [`READER`], opened now at `server` is responded to.
 fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeMap<String, u32> {
-    let mut reader = StorageClient::connect_head(
+    let reader = StorageClient::connect_head(
         &server.socket,
         DEPLOYMENT,
         READER,
@@ -193,9 +192,8 @@ fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
         .cloned()
         .collect();
 
-    let head = service::lock(serving.head.as_ref().unwrap());
-    let (open, _) = head.session().unwrap();
-    let kv = &open.regions[kv_regions(open)[0]].name;
+    let (open, _) = serving.head.as_ref().unwrap().session().unwrap();
+    let kv = &open.regions[kv_regions(&open)[0]].name;
     assert!(shared.contains(kv), "{shared:?}");
     assert_eq!(ours[kv], theirs[kv] / 2, "{kv}");
     shared
@@ -219,9 +217,8 @@ fn assert_matches_stated(
     actual: &BTreeMap<String, u32>,
 ) {
     let expected = stated_of(engine, shared);
-    let head = service::lock(engine.head.as_ref().unwrap());
-    let (open, _) = head.session().unwrap();
-    let kv = kv_regions(open);
+    let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
+    let kv = kv_regions(&open);
     if kv.len() == 2 {
         let rw_name = &open.regions[kv[0]].name;
         let ro_name = &open.regions[kv[1]].name;
@@ -362,12 +359,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         engine.limits.features,
         proto::request::GenerationFeatures::UNDERSTANDING
     );
-    let (open, opened) = {
-        let head = engine.head.as_ref().unwrap();
-        let head = service::lock(head);
-        let (open, opened) = head.session().unwrap();
-        (open.clone(), opened.clone())
-    };
+    let (open, opened) = engine.head.as_ref().unwrap().session().unwrap();
     let regions = kv_regions(&open);
     assert_eq!(regions.len(), 2);
     let kv = regions[0];
@@ -380,7 +372,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let mut successor = launch.clone();
     successor.epoch = 2;
     let next_open = layout(&successor, &loaded(&successor)).unwrap();
-    let mut next =
+    let next =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
@@ -412,7 +404,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     engine
         .close(|scheduler, output| outputs.push((scheduler, output)))
         .unwrap();
-    let mut again = StorageClient::connect_head(
+    let again = StorageClient::connect_head(
         &server.socket,
         DEPLOYMENT,
         launch.epoch,
@@ -448,11 +440,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         standby: false,
         standby_storage: Default::default(),
     };
-    let session = |engine: &super::Engine| {
-        let head = service::lock(engine.head.as_ref().unwrap());
-        let (open, opened) = head.session().unwrap();
-        (open.clone(), opened.clone())
-    };
+    let session = |engine: &super::Engine| engine.head.as_ref().unwrap().session().unwrap();
 
     let liveness = Liveness::new(Arc::new(|| {}));
     let serving = start(&launch, &storage, built_in_schedule(), liveness).unwrap();
@@ -510,9 +498,8 @@ fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collisi
     open_admission(&engine1);
 
     let (kv, kv_ro, ro_segs_1) = {
-        let head = service::lock(engine1.head.as_ref().unwrap());
-        let (open, opened) = head.session().unwrap();
-        let regs = kv_regions(open);
+        let (open, opened) = engine1.head.as_ref().unwrap().session().unwrap();
+        let regs = kv_regions(&open);
         assert_eq!(regs.len(), 2);
         assert!(opened.segments[regs[0]].is_empty());
         assert!(!opened.segments[regs[1]].is_empty());
@@ -534,8 +521,7 @@ fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collisi
     close(engine1);
 
     {
-        let head = service::lock(engine2.head.as_ref().unwrap());
-        let (_, opened) = head.session().unwrap();
+        let (_, opened) = engine2.head.as_ref().unwrap().session().unwrap();
         assert!(opened.segments[kv].is_empty());
         assert_eq!(opened.segments[kv_ro], ro_segs_1);
     }
@@ -555,8 +541,7 @@ fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collisi
     close(engine2);
 
     {
-        let head = service::lock(engine3.head.as_ref().unwrap());
-        let (_, opened) = head.session().unwrap();
+        let (_, opened) = engine3.head.as_ref().unwrap().session().unwrap();
         assert!(opened.segments[kv].is_empty());
         assert_eq!(opened.segments[kv_ro], ro_segs_1);
     }
@@ -618,8 +603,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     // The session holds no encoder output: after the cache groups, the class of stored
     // trajectories follows, and no region holds images' features.
     {
-        let head = service::lock(engine.head.as_ref().unwrap());
-        let (open, _) = head.session().unwrap();
+        let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
         assert_eq!(usize::from(open.trajectory), capacity.cache_groups.len());
         assert!(
             open.regions
@@ -706,8 +690,7 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
     assert!(capacity.ingest_function().is_none());
     assert!(capacity.progress_function().is_none());
     {
-        let head = service::lock(engine.head.as_ref().unwrap());
-        let (open, _) = head.session().unwrap();
+        let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
         let overwritten: Vec<_> = open
             .classes
             .iter()
@@ -720,11 +703,7 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
         )));
     }
 
-    let (open, opened) = {
-        let head = service::lock(engine.head.as_ref().unwrap());
-        let (open, opened) = head.session().unwrap();
-        (open.clone(), opened.clone())
-    };
+    let (open, opened) = engine.head.as_ref().unwrap().session().unwrap();
     let regions = kv_regions(&open);
     assert_eq!(regions.len(), 1, "the overwritten classes' one arena");
     let arena = regions[0];
@@ -733,7 +712,7 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
     let mut successor = launch.clone();
     successor.epoch = 2;
     let next_open = layout(&successor, &loaded(&successor)).unwrap();
-    let mut next =
+    let next =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();

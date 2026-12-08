@@ -124,10 +124,10 @@ pub struct Engine {
     /// operation acts on none.
     pub(crate) binding: Arc<WeightBinding>,
     /// The head of the session with the buffer pool, which grants and withdraws its segments.
-    pub(crate) head: Option<Arc<Mutex<StorageClient>>>,
+    pub(crate) head: Option<StorageClient>,
     /// On a peer, its local Storage Server head connection (`open_hosts`), watched for
     /// unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals on this host's GPUs.
-    pub(crate) peer_hosts: Option<Arc<Mutex<StorageClient>>>,
+    pub(crate) peer_hosts: Option<StorageClient>,
     /// On the scheduler node, the links to the epoch's other main processes.
     pub(crate) remotes: Vec<Arc<Remote>>,
     /// On a peer, its link to the scheduler node.
@@ -907,7 +907,7 @@ pub(crate) fn start(
     // region an earlier epoch named keeps that epoch's numbering. The session is this engine's,
     // named by its launch generation: a standby opens its own beside the serving engine's, of the
     // same epoch, and maps the regions both name.
-    let mut head = StorageClient::connect_head(
+    let head = StorageClient::connect_head(
         Path::new(&storage.socket),
         &launch.deployment,
         launch.epoch,
@@ -924,7 +924,6 @@ pub(crate) fn start(
     let pairs = head.open(layout(launch, &ranks)?)?;
     let (open, opened) = head
         .session()
-        .map(|(open, opened)| (open.clone(), opened.clone()))
         .context("the session with the buffer pool is not open")?;
 
     // Every rank, here and on every peer, maps the segments the response states and creates the
@@ -1029,9 +1028,9 @@ pub(crate) fn start(
         .arena_bytes
         .map(NonZeroU64::get);
     if !standby(launch) {
-        epoch::settle_warm(&mut head, &binding, arena)?;
+        epoch::settle_warm(&head, &binding, arena)?;
     } else {
-        epoch::sync_mapped_tables(&mut head, &binding)?;
+        epoch::sync_mapped_tables(&head, &binding)?;
     }
     let relist_predecessor = beside(launch);
 
@@ -1056,14 +1055,12 @@ pub(crate) fn start(
 
     let (open, opened) = head
         .session()
-        .map(|(open, opened)| (open.clone(), opened.clone()))
         .context("the session with the buffer pool is not open")?;
     drop(ranks);
 
-    let head = Arc::new(Mutex::new(head));
     let session: Box<dyn FnOnce() -> Result<()> + Send> = {
-        let head = Arc::clone(&head);
-        Box::new(move || service::lock(&head).close())
+        let head = head.clone();
+        Box::new(move || head.close())
     };
 
     // The schedulers start over the regions as the buffer pool holds them, and the start resizes
@@ -1217,7 +1214,7 @@ fn start_peer(
 
     // The parts of the session's host regions lie on this host, created by its Storage Server,
     // which follows the epoch's processes for the session's close as for any session.
-    let mut hosts = StorageClient::connect_head(
+    let hosts = StorageClient::connect_head(
         Path::new(&storage.socket),
         &launch.deployment,
         launch.epoch,
@@ -1299,21 +1296,19 @@ fn start_peer(
         storage.clone(),
         first_rank,
     ));
-    let hosts = Arc::new(Mutex::new(hosts));
     let operate = operations::operator(
         (Arc::clone(&binding), workers.clone()),
         (
             Arc::clone(&peer_modules),
             Arc::clone(&sanitizer_member),
-            Arc::clone(&hosts),
+            hosts.clone(),
         ),
         Arc::clone(&tuning),
     );
     let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
 
-    let peer_hosts = Arc::clone(&hosts);
-    let session: Box<dyn FnOnce() -> Result<()> + Send> =
-        Box::new(move || service::lock(&hosts).close());
+    let peer_hosts = hosts.clone();
+    let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());
     let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
     let limits = launch.engine_config.model.generation_limits.clone();
     // A peer runs no scheduler, whose limits a generation would move: its own are the launch's.

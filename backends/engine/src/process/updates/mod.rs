@@ -1901,7 +1901,7 @@ impl Job for SuspendGraphsJob {
 /// Readies an epoch update's target for promotion before it parks.
 struct ReadyPromotionJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
+    head: crate::storage::client::StorageClient,
     binding: Arc<binding::WeightBinding>,
     epoch: u64,
     shares_regions: Option<bool>,
@@ -1944,7 +1944,7 @@ impl Job for ReadyPromotionJob {
 /// schedulers.
 struct OpenAdmissionJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Option<Arc<std::sync::Mutex<crate::storage::client::StorageClient>>>,
+    head: Option<crate::storage::client::StorageClient>,
     binding: Arc<binding::WeightBinding>,
     readied: bool,
     promoted: Instant,
@@ -1962,7 +1962,7 @@ impl Job for OpenAdmissionJob {
         let queued_ms = self.promoted.elapsed().as_secs_f64() * 1e3;
         let opened = epoch::promote(
             &self.schedulers,
-            self.head.as_deref(),
+            self.head.as_ref(),
             &self.binding,
             self.readied,
         );
@@ -2467,7 +2467,7 @@ impl Job for RollbackJob {
 struct DrainStartJob {
     epoch: u64,
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Option<Arc<std::sync::Mutex<crate::storage::client::StorageClient>>>,
+    head: Option<crate::storage::client::StorageClient>,
     binding: Arc<binding::WeightBinding>,
     deadline: Option<Instant>,
     shrink: bool,
@@ -2628,7 +2628,7 @@ pub(in crate::process) fn settle_retired_predecessor(
 /// and `Drain` jobs never stall behind a multi-second grow loop.
 struct GrowRoundJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
+    head: crate::storage::client::StorageClient,
     binding: Arc<binding::WeightBinding>,
     relist: Arc<std::sync::Mutex<Option<u64>>>,
     switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
@@ -2778,7 +2778,7 @@ impl Job for GrowRoundJob {
 /// device memory per host.
 struct ReleaseShrunkJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
+    head: crate::storage::client::StorageClient,
     binding: Arc<binding::WeightBinding>,
     region: u8,
     units: u32,
@@ -2837,7 +2837,7 @@ struct ExpertsRoomJob {
     front: usize,
     id: u64,
     schedulers: Vec<Sender<crate::scheduler::Message>>,
-    head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
+    head: crate::storage::client::StorageClient,
     binding: Arc<binding::WeightBinding>,
     devices: BTreeMap<[u8; 16], u64>,
     wait: Duration,

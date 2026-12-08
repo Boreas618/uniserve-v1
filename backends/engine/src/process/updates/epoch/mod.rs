@@ -106,22 +106,21 @@ pub(crate) fn drain_for(
 /// A region the session does not state, or a rank's failure to release what the head withdrew.
 pub(crate) fn release(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     region: u8,
     units: u32,
 ) -> Result<(Released, u64)> {
     let (index, unsegmented, reserved, part_bytes, groups, mut table) = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        let index = index_of(opened, region)?;
+        let (open, opened) = session(head)?;
+        let index = index_of(&opened, region)?;
         let stated = open
             .regions
             .get(index)
             .context("the session states no such region")?;
-        let unsegmented = dual_mutable_regions(open).contains(&index);
-        let groups = groups_of(open, index);
-        let table = region_segment_table(open, opened, binding, index, region, &groups)?;
+        let unsegmented = dual_mutable_regions(&open).contains(&index);
+        let groups = groups_of(&open, index);
+        let table = region_segment_table(&open, &opened, binding, index, region, &groups)?;
         (
             index,
             unsegmented,
@@ -145,22 +144,19 @@ pub(crate) fn release(
                 // unmapped tail segments past `info.mapped` and atomically transfer ownership to
                 // `Mutable` (`Rehome`) so `kv_ro` releases without starving `kv_rw`.
                 let (ro_name, ro_sched) = {
-                    let head = lock(head);
-                    let (open, opened) = session(&head)?;
+                    let (open, opened) = session(head)?;
                     let name = open
                         .regions
                         .get(index)
                         .map(|r| r.name.clone())
                         .unwrap_or_default();
-                    (name, scheduler_of(open, opened, region).ok())
+                    (name, scheduler_of(&open, &opened, region).ok())
                 };
-                let single_session = {
-                    let head = lock(head);
-                    head.server_region_state(&ro_name)
-                        .ok()
-                        .and_then(|(_, _, sessions)| sessions)
-                        .is_some_and(|sessions| sessions <= 1)
-                };
+                let single_session = head
+                    .server_region_state(&ro_name)
+                    .ok()
+                    .and_then(|(_, _, sessions)| sessions)
+                    .is_some_and(|sessions| sessions <= 1);
                 if single_session {
                     if let Some(inbox) = ro_sched.and_then(|s| schedulers.get(s)) {
                         let mapped_usable = info
@@ -175,18 +171,16 @@ pub(crate) fn release(
                             let _ = rx.recv();
                         }
                     }
-                    let (w_from, w_res) =
-                        withdraw_from(&mut lock(head), index, info.mapped as usize);
+                    let (w_from, w_res) = withdraw_from(head, index, info.mapped as usize);
                     if w_res.is_ok() && w_from <= info.mapped as usize {
                         let _ = binding.rehome_dual_segments(&groups, info.peer_region)?;
-                        binding.place_peers(&mut lock(head), Some(&groups))?;
+                        binding.place_peers(head, Some(&groups))?;
                         if let Some(updated) = binding.dual_reclaim_info(&groups, region)? {
                             info = updated;
                         }
-                        let head = lock(head);
-                        let (open, opened) = session(&head)?;
+                        let (open, opened) = session(head)?;
                         table =
-                            region_segment_table(open, opened, binding, index, region, &groups)?;
+                            region_segment_table(&open, &opened, binding, index, region, &groups)?;
                     }
                 }
                 if info.peer_borrowed > 0 {
@@ -205,10 +199,9 @@ pub(crate) fn release(
                 // then proceed into `DualPool::detach(Mutable)` (which releases `free_slots` +
                 // unborrowed `rw_slots` tail while keeping any still-pinned `ro_slots` intact).
                 let (peer_sched, peer_reserved) = {
-                    let head = lock(head);
-                    let (open, opened) = session(&head)?;
-                    let sched = scheduler_of(open, opened, info.peer_region).ok();
-                    let res = index_of(opened, info.peer_region)
+                    let (open, opened) = session(head)?;
+                    let sched = scheduler_of(&open, &opened, info.peer_region).ok();
+                    let res = index_of(&opened, info.peer_region)
                         .ok()
                         .and_then(|idx| open.regions.get(idx))
                         .map_or(0, |r| r.reserved);
@@ -252,7 +245,7 @@ pub(crate) fn release(
                                 info.peer_region,
                                 parkable_peer,
                             )?;
-                            binding.place_peers(&mut lock(head), Some(&groups))?;
+                            binding.place_peers(head, Some(&groups))?;
                             if let Some(updated) = binding.dual_reclaim_info(&groups, region)? {
                                 info = updated;
                             }
@@ -272,7 +265,7 @@ pub(crate) fn release(
                 .min(info.borrowed_tail);
             if parkable > 0 && (unsegmented || (bounded_mapped as usize) >= table.len()) {
                 binding.park_dual_segments(&groups, region, parkable)?;
-                binding.place_peers(&mut lock(head), Some(&groups))?;
+                binding.place_peers(head, Some(&groups))?;
                 if !unsegmented && (bounded_mapped as usize) >= table.len() {
                     return Ok((Vec::new(), 0));
                 }
@@ -285,7 +278,6 @@ pub(crate) fn release(
     }
 
     let (from, mut released) = {
-        let mut head = lock(head);
         let end = reserved.saturating_add(units);
         let first = table
             .iter()
@@ -295,7 +287,7 @@ pub(crate) fn release(
         let (from, withdrawn) = if unsegmented {
             (first, Ok(()))
         } else {
-            withdraw_from(&mut head, index, first)
+            withdraw_from(head, index, first)
         };
         if let Err(refusal) = withdrawn {
             tracing::info!(
@@ -336,7 +328,7 @@ pub(crate) fn release(
         released = u64::from(owned_before.saturating_sub(after.owned))
             .saturating_mul(u64::from(seg_units));
     }
-    binding.place_peers(&mut lock(head), Some(&groups))?;
+    binding.place_peers(head, Some(&groups))?;
     Ok((devices, released.saturating_mul(part_bytes)))
 }
 
@@ -416,16 +408,15 @@ const PRECOPY_GROW_BATCH_BYTES: u64 = 512 << 20;
 /// before filling `kv_ro` whenever active requests or handoff imports need writable workspace.
 fn sync_dual_rw_demand(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<()> {
     let pairs: Vec<(usize, u8, u32, Vec<GroupId>)> = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        dual_pairs(open, opened)
+        let (open, opened) = session(head)?;
+        dual_pairs(&open, &opened)
             .into_iter()
             .filter_map(|(sched, rw_num, _ro_num, groups)| {
-                let rw_idx = index_of(opened, rw_num).ok()?;
+                let rw_idx = index_of(&opened, rw_num).ok()?;
                 let stated = open.regions.get(rw_idx)?;
                 Some((sched, rw_num, stated.limit, groups))
             })
@@ -474,7 +465,7 @@ fn sync_dual_rw_demand(
 /// schedulers. Returns `(created, reached)`.
 pub(crate) fn grow_round(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     round: u32,
     blocked_grants: &mut BTreeSet<usize>,
@@ -484,8 +475,7 @@ pub(crate) fn grow_round(
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
     sync_dual_rw_demand(schedulers, head, binding)?;
-    let created =
-        create_fitting_with_blocked(&mut lock(head), binding, None, Some(round), blocked_grants)?;
+    let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
         map_parked_owned_after_grow(head, binding, blocked_grants)?;
     }
@@ -500,17 +490,16 @@ pub(crate) fn grow_round(
 /// `Immutable`-owned segments to `BufferPool::segments[kv_ro]` so `BufferPool::mapped` stays
 /// strictly in lockstep with `ro_mapped` before `grow_regions` resizes `kv_ro`.
 fn map_parked_owned_after_grow(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     blocked_grants: &mut BTreeSet<usize>,
 ) -> Result<()> {
     let pairs: Vec<(usize, u8, u8, String, Vec<GroupId>)> = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        dual_pairs(open, opened)
+        let (open, opened) = session(head)?;
+        dual_pairs(&open, &opened)
             .into_iter()
             .filter_map(|(_, rw_num, ro_num, groups)| {
-                let ro_idx = index_of(opened, ro_num).ok()?;
+                let ro_idx = index_of(&opened, ro_num).ok()?;
                 let ro_name = open.regions.get(ro_idx)?.name.clone();
                 Some((ro_idx, rw_num, ro_num, ro_name, groups))
             })
@@ -528,13 +517,11 @@ fn map_parked_owned_after_grow(
         if let Some(ro_info) = binding.dual_reclaim_info(&groups, ro_num)?
             && ro_info.parked_owned > 0
         {
-            let single_session = {
-                let head = lock(head);
-                head.server_region_state(&ro_name)
-                    .ok()
-                    .and_then(|(_, _, sessions)| sessions)
-                    .is_some_and(|sessions| sessions <= 1)
-            };
+            let single_session = head
+                .server_region_state(&ro_name)
+                .ok()
+                .and_then(|(_, _, sessions)| sessions)
+                .is_some_and(|sessions| sessions <= 1);
             if single_session {
                 let _ = binding.map_free_segments(&groups, ro_num, ro_info.parked_owned)?;
                 mapped_any = true;
@@ -542,11 +529,11 @@ fn map_parked_owned_after_grow(
             }
         }
         if mapped_any {
-            binding.place_peers(&mut lock(head), Some(&groups))?;
+            binding.place_peers(head, Some(&groups))?;
         }
         if mapped_ro {
             let tables = binding.segment_tables(&groups, ro_num)?;
-            let _ = grant_held_with_blocked(&mut lock(head), ro_idx, &tables, blocked_grants)?;
+            let _ = grant_held_with_blocked(head, ro_idx, &tables, blocked_grants)?;
         }
     }
     Ok(())
@@ -557,19 +544,18 @@ fn map_parked_owned_after_grow(
 /// effect on running requests), returning freed `(devices, bytes)` entries so the daemon can grow
 /// the incoming engine immediately instead of waiting until the last draining request finishes.
 pub(crate) fn release_parked_dual_segments(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(Released, u64)>> {
     let regions: Vec<(usize, u8, bool, String, u64, Vec<GroupId>)> = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        let dual_mut = dual_mutable_regions(open);
-        dual_pairs(open, opened)
+        let (open, opened) = session(head)?;
+        let dual_mut = dual_mutable_regions(&open);
+        dual_pairs(&open, &opened)
             .into_iter()
             .flat_map(|(_, rw_num, ro_num, groups)| {
                 let mut entries = Vec::with_capacity(2);
                 for region in [rw_num, ro_num] {
-                    if let Ok(idx) = index_of(opened, region)
+                    if let Ok(idx) = index_of(&opened, region)
                         && let Some(stated) = open.regions.get(idx)
                     {
                         entries.push((
@@ -599,13 +585,11 @@ pub(crate) fn release_parked_dual_segments(
             if info.peer_borrowed > 0 {
                 continue;
             }
-            let single_session = {
-                let head = lock(head);
-                head.server_region_state(&name)
-                    .ok()
-                    .and_then(|(_, _, sessions)| sessions)
-                    .is_some_and(|sessions| sessions <= 1)
-            };
+            let single_session = head
+                .server_region_state(&name)
+                .ok()
+                .and_then(|(_, _, sessions)| sessions)
+                .is_some_and(|sessions| sessions <= 1);
             if !single_session {
                 continue;
             }
@@ -621,7 +605,7 @@ pub(crate) fn release_parked_dual_segments(
         let actual_keep = if unsegmented {
             keep_owned
         } else {
-            let (from, withdrawn) = withdraw_from(&mut lock(head), index, keep_owned as usize);
+            let (from, withdrawn) = withdraw_from(head, index, keep_owned as usize);
             if withdrawn.is_err() {
                 continue;
             }
@@ -636,7 +620,7 @@ pub(crate) fn release_parked_dual_segments(
         let released_segs = binding
             .dual_reclaim_info(&groups, region)?
             .map_or(0, |after| info.owned.saturating_sub(after.owned));
-        binding.place_peers(&mut lock(head), Some(&groups))?;
+        binding.place_peers(head, Some(&groups))?;
         let released_bytes = u64::from(released_segs)
             .saturating_mul(u64::from(info.seg_units))
             .saturating_mul(part_bytes);
@@ -655,7 +639,7 @@ pub(crate) fn release_parked_dual_segments(
 
 pub(crate) fn grow(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
     // The regions below their numbering grow while the rounds run: a request they cannot hold
@@ -679,40 +663,21 @@ pub(crate) fn grow(
     Ok(reached)
 }
 
-/// States to each scheduler the growth its device KV regions have outstanding
-/// (`Message::Growing`): a region whose segments hold fewer units than it serves (its stated
-/// units within the numbering it shares) grows toward them while `growing` (a grow's rounds run),
-/// or while memory the deployment's other epochs hold on a rank's GPU (`Room::elsewhere`) returns
-/// to the quota as they drain, which a `Grow` then creates the region's segments in; any other
-/// region has none, and a request it cannot hold ends. The units a region holds are those its
-/// space's segment table covers past its reserved units, as the head keeps the table through its
-/// grants and withdrawals: a target promoted with its first segments, or a region a release
-/// shrank, holds fewer than it serves. The growth is finite and known, never a wait on time.
-///
-/// # Errors
-///
-/// A rank's failure to read its room, or a scheduler that stopped.
 pub(crate) fn state_growth(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     growing: bool,
 ) -> Result<()> {
     let regions: Vec<(usize, u8, u32, u32, Vec<GroupId>, bool)> = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        let pairs = dual_pairs(open, opened);
-        kv_regions(open)
+        let (open, opened) = session(head)?;
+        let pairs = dual_pairs(&open, &opened);
+        kv_regions(&open)
             .into_iter()
             .filter_map(|index| {
                 let stated = open.regions.get(index)?;
                 let &(number, _) = opened.regions.get(index)?;
-                let scheduler = scheduler_of(open, opened, number).ok()?;
-                // The units the region serves, as a promotion resizes it ([`grow_regions`]),
-                // and the units its segments hold now. For a dual-arena `(kv_rw, kv_ro)` pair
-                // sharing one physical pool, compare combined `ro + rw + free` mapped units
-                // against the shared ceiling so a 100% full pool never reports false outstanding
-                // growth.
+                let scheduler = scheduler_of(&open, &opened, number).ok()?;
                 let numbered = stated.limit.saturating_sub(stated.reserved);
                 let serves = stated.units.min(numbered);
                 let is_dual = pairs
@@ -725,15 +690,13 @@ pub(crate) fn state_growth(
                     {
                         let peer_num = if number == rw_num { ro_num } else { rw_num };
                         let own_held = mapped_units(stated.reserved, opened.segments.get(index));
-                        let peer_held = index_of(opened, peer_num).ok().map_or(0, |peer_idx| {
+                        let peer_held = index_of(&opened, peer_num).ok().map_or(0, |peer_idx| {
                             let peer_reserved = open
                                 .regions
                                 .get(peer_idx)
                                 .map_or(0, |region| region.reserved);
                             mapped_units(peer_reserved, opened.segments.get(peer_idx))
                         });
-                        // On Meta device (no `dual_pool_units`), epoch-private `kv_rw` is
-                        // unsegmented so `ro_mapped > 0` already accounts for the full pair.
                         if own_held == 0 && peer_held > 0 {
                             serves
                         } else {
@@ -750,7 +713,7 @@ pub(crate) fn state_growth(
                     number,
                     fallback_held,
                     serves,
-                    groups_of(open, index),
+                    groups_of(&open, index),
                     is_dual,
                 ))
             })
@@ -805,7 +768,7 @@ pub(crate) fn state_growth(
 /// A stated arena the quota cannot hold, a rank's failure or refusal, or the Storage
 /// Server's refusal of a grant.
 pub(crate) fn create_fitting(
-    head: &mut StorageClient,
+    head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
@@ -815,7 +778,7 @@ pub(crate) fn create_fitting(
 }
 
 fn create_fitting_with_blocked(
-    head: &mut StorageClient,
+    head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
@@ -886,9 +849,9 @@ fn create_fitting_with_blocked(
     }
 
     let regions = device_regions(head)?;
-    let dual_mutable = dual_mutable_regions(session(head)?.0);
-    let primary_regions: BTreeSet<usize> = session(head)?
-        .0
+    let (open, _) = session(head)?;
+    let dual_mutable = dual_mutable_regions(&open);
+    let primary_regions: BTreeSet<usize> = open
         .groups
         .iter()
         .flat_map(|group| group.regions.iter())
@@ -1036,9 +999,9 @@ fn create_fitting_with_blocked(
 /// rank actually mapped after `open_ranks` (for example after `pre_reclaim` shrank a shared
 /// `ImmutableArena` table between `Open` and `Arena::open`). Releases any excess tail segments on
 /// ranks that mapped further than a peer rank so every rank agrees on the same prefix.
-pub(crate) fn sync_mapped_tables(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
+pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) -> Result<()> {
     let regions = device_regions(head)?;
-    let dual_mutable = dual_mutable_regions(session(head)?.0);
+    let dual_mutable = dual_mutable_regions(&session(head)?.0);
     for (index, number, name, groups) in regions {
         let tables = binding.segment_tables(&groups, number)?;
         let Some(min_held) = tables.iter().flatten().map(|table| table.held).min() else {
@@ -1161,14 +1124,14 @@ pub(crate) fn open_transfers(head: &StorageClient, predecessor: u64) -> Result<O
 /// A rank's quota that cannot be read, or the server's refusal of the close: the session
 /// stands, and the next grow tries again.
 pub(crate) fn end_transfers(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     transfers: Transfers,
 ) -> Result<bool> {
     if binding.holds_storage_of(transfers.predecessor)? {
         return Ok(false);
     }
-    lock(head).close_transfers(transfers.session)?;
+    head.close_transfers(transfers.session)?;
     tracing::info!(
         predecessor = transfers.predecessor,
         session = transfers.session,
@@ -1192,7 +1155,7 @@ pub(crate) fn end_transfers(
 /// A driver that refuses an instantiation, a quota that refuses the reservation, or a stated arena
 /// the quota cannot hold.
 pub(crate) fn settle_warm(
-    head: &mut StorageClient,
+    head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
 ) -> Result<()> {
@@ -1216,19 +1179,19 @@ pub(crate) fn settle_warm(
 /// local `stated.units` covers every segment this engine's ranks actually map (for example, on
 /// same-epoch rollback where startup `divide` saw the epoch's own existing shared `kv_ro`
 /// segments deducted from `alone` and under-split `stated.units`).
-fn raise_stated_units_to_mapped(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
+fn raise_stated_units_to_mapped(head: &StorageClient, binding: &WeightBinding) -> Result<()> {
     let updates: Vec<(usize, u32)> = {
         let (open, opened) = session(head)?;
-        let dual_mutable = dual_mutable_regions(open);
+        let dual_mutable = dual_mutable_regions(&open);
         let mut out = Vec::new();
-        for index in kv_regions(open) {
+        for index in kv_regions(&open) {
             let (Some(stated), Some(&(number, _))) =
                 (open.regions.get(index), opened.regions.get(index))
             else {
                 continue;
             };
             let mapped = if dual_mutable.contains(&index) {
-                let groups = groups_of(open, index);
+                let groups = groups_of(&open, index);
                 match binding.dual_pool_units(&groups, number)? {
                     Some((_, rw_units, _, _)) => rw_units,
                     None => mapped_units(stated.reserved, opened.segments.get(index)),
@@ -1251,10 +1214,10 @@ fn raise_stated_units_to_mapped(head: &mut StorageClient, binding: &WeightBindin
 /// Zero-copy imports any predecessor-owned retained KV segments whose mapping was deferred past
 /// `Arena::open` so the predecessor could reclaim unshared tail segments while `step_pages`,
 /// `Slots`, warm-up, graph instantiation, and process reservation settled.
-fn import_shared_segments(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
+fn import_shared_segments(head: &StorageClient, binding: &WeightBinding) -> Result<()> {
     let (epoch, dual_mutable) = {
         let open = session(head)?.0;
-        (open.epoch, dual_mutable_regions(open))
+        (open.epoch, dual_mutable_regions(&open))
     };
     let regions = device_regions(head)?;
     for (index, number, name, groups) in regions {
@@ -1402,7 +1365,7 @@ fn elapsed_ms(began: Instant) -> f64 {
 /// stopped; the start fails then.
 pub(crate) fn ready_promotion(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     epoch: u64,
 ) -> Result<Opening> {
@@ -1422,16 +1385,10 @@ pub(crate) fn ready_promotion(
     let began = Instant::now();
     precopy_beside(schedulers, head, binding, epoch)
         .context("pre-copying the predecessor's running requests")?;
-    // For cross-layout updates whose immutable KV regions are unshared with any earlier epoch,
-    // promote deduplicated hot shared prefixes (appended KV + boundary overwritten recurrent
-    // checkpoints) from the live co-resident predecessor into the target's prefix cache right
-    // after `precopy_beside` has populated `imported_sources` (zero duplicate HBM copy for
-    // appended blocks, `< 5 ms` `CopyEngine` resharding for overwritten checkpoints).
     let (deployment, is_cross_layout) = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        let dual_mutable = dual_mutable_regions(open);
-        let shared_kv = kv_regions(open).into_iter().any(|index| {
+        let (open, opened) = session(head)?;
+        let dual_mutable = dual_mutable_regions(&open);
+        let shared_kv = kv_regions(&open).into_iter().any(|index| {
             !dual_mutable.contains(&index)
                 && opened
                     .segments
@@ -1464,27 +1421,22 @@ pub(crate) fn ready_promotion(
 /// `Message::Precopy` on every scheduler concurrently.
 fn precopy_beside(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     epoch: u64,
 ) -> Result<()> {
     let (mut targets, unshared_dual_rw) = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
+        let (open, opened) = session(head)?;
         let targets: Vec<(usize, u8, u32)> = (0..schedulers.len())
             .flat_map(|scheduler| {
-                unshared_kv_units(open, opened, scheduler, epoch)
+                unshared_kv_units(&open, &opened, scheduler, epoch)
                     .into_iter()
                     .map(move |(region, units)| (scheduler, region, units))
             })
             .collect();
-        // Every dual-arena target (both same-layout and cross-layout) owns an epoch-private
-        // `kv_rw` (`MutableArena`); include `kv_rw`'s live mapped units so `Message::Precopy`
-        // pre-copies all non-in-place committed blocks (`kv_rw` suffix blocks on same-layout,
-        // all blocks on cross-layout) ahead of drain (`Minimal-Copy Dual-Arena Partition`).
         let mut unshared_dual_rw = Vec::new();
-        for (scheduler, rw_num, _ro_num, groups) in dual_pairs(open, opened) {
-            let Ok(rw_idx) = index_of(opened, rw_num) else {
+        for (scheduler, rw_num, _ro_num, groups) in dual_pairs(&open, &opened) {
+            let Ok(rw_idx) = index_of(&opened, rw_num) else {
                 continue;
             };
             let Some(stated) = open.regions.get(rw_idx) else {
@@ -1625,7 +1577,7 @@ fn precopy_beside(
                 {
                     let _ = binding.map_free_segments(&groups, rw_num, updated.parked_owned)?;
                 }
-                binding.place_peers(&mut lock(head), Some(&groups))?;
+                binding.place_peers(head, Some(&groups))?;
                 if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&groups, rw_num)? {
                     let units = rw_units.min(max_served);
                     let inbox = schedulers
@@ -1691,7 +1643,7 @@ fn precopy_beside(
 /// stopped; nothing admits then, unless the scheduler stopped after its `Resume`.
 pub(crate) fn promote(
     schedulers: &[Sender<Message>],
-    head: Option<&Mutex<StorageClient>>,
+    head: Option<&StorageClient>,
     binding: &WeightBinding,
     readied: bool,
 ) -> Result<Opening> {
@@ -1748,14 +1700,11 @@ pub(crate) fn promote(
         reached(resizing).context("resizing the promoted engine's regions")?;
         opening.resized_ms = elapsed_ms(began);
     }
-    {
-        let head = lock(head);
-        crate::scheduler::prefix_seed::register_epoch(
-            head.deployment(),
-            head.epoch(),
-            schedulers.to_vec(),
-        );
-    }
+    crate::scheduler::prefix_seed::register_epoch(
+        head.deployment(),
+        head.epoch(),
+        schedulers.to_vec(),
+    );
     Ok(opening)
 }
 
@@ -1765,7 +1714,7 @@ pub(crate) fn promote(
 /// # Errors
 ///
 /// When the head opened no session: a peer's process, or one still starting.
-pub(super) fn session(head: &StorageClient) -> Result<(&Open, &Opened)> {
+pub(super) fn session(head: &StorageClient) -> Result<(Open, Opened)> {
     head.session()
         .context("this process holds no session with the buffer pool")
 }
@@ -1830,12 +1779,12 @@ type DeviceRegion = (usize, u8, String, Vec<GroupId>);
 /// When the head opened no session.
 fn device_regions(head: &StorageClient) -> Result<Vec<DeviceRegion>> {
     let (open, opened) = session(head)?;
-    Ok(kv_regions(open)
+    Ok(kv_regions(&open)
         .into_iter()
         .filter_map(|index| {
             let name = open.regions.get(index)?.name.clone();
             let &(number, _) = opened.regions.get(index)?;
-            Some((index, number, name, groups_of(open, index)))
+            Some((index, number, name, groups_of(&open, index)))
         })
         .collect())
 }
@@ -1914,23 +1863,15 @@ pub(super) fn scheduler_of(open: &Open, opened: &Opened, number: u8) -> Result<u
 /// which the ranks release them, and the first refusal, which leaves that segment and the ones
 /// below it in the table: the Storage Server refuses a segment a region holds a unit of.
 pub(super) fn withdraw_from(
-    head: &mut StorageClient,
+    head: &StorageClient,
     index: usize,
     first: usize,
 ) -> (usize, Result<()>) {
     withdraw_from_reclaim(head, index, first, true)
 }
 
-/// [`withdraw_from`] reconciled against the Storage Server's authoritative segment table so a
-/// withdrawal never punches an interior gap when another epoch modified the shared space:
-/// - segments at the exact back of the Storage Server table are withdrawn normally;
-/// - segments already absent from the Storage Server table are dropped from the local view;
-/// - segments sitting below another epoch's tail in the Storage Server table are left in the
-///   server table (stopping withdrawal for `retained == true`, or dropping only from the local
-///   view for own-epoch `MutableArena` when `retained == false` so the rank still frees its own
-///   `column = 3` storage without creating a hole for the other epoch).
 pub(super) fn withdraw_from_reclaim(
-    head: &mut StorageClient,
+    head: &StorageClient,
     index: usize,
     first: usize,
     retained: bool,
@@ -1995,7 +1936,7 @@ fn is_unit_already_held(error: &anyhow::Error) -> bool {
 /// segments to lie back to back from unit `0`, `#749`). Returns `(granted_count, hit_held_unit)`.
 /// Every other Storage Server refusal is returned unchanged.
 fn grant_contiguous_prefix(
-    head: &mut StorageClient,
+    head: &StorageClient,
     region: &str,
     run: &[(Segment, u32, u32)],
 ) -> Result<(usize, bool)> {
@@ -2040,7 +1981,7 @@ fn grant_contiguous_prefix(
 /// The Storage Server's refusal.
 #[cfg(test)]
 pub(super) fn grant_held(
-    head: &mut StorageClient,
+    head: &StorageClient,
     index: usize,
     tables: &[Option<CacheTable>],
 ) -> Result<usize> {
@@ -2049,7 +1990,7 @@ pub(super) fn grant_held(
 }
 
 fn grant_held_with_blocked(
-    head: &mut StorageClient,
+    head: &StorageClient,
     index: usize,
     tables: &[Option<CacheTable>],
     blocked: &mut BTreeSet<usize>,
@@ -2152,7 +2093,7 @@ fn grant_held_with_blocked(
 /// When the head opened no session, or a scheduler has stopped.
 pub(super) fn grow_regions(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
     reached(ask_resizes(schedulers, head, binding)?.0)
@@ -2260,21 +2201,20 @@ fn dual_pairs(open: &Open, opened: &Opened) -> Vec<DualPair> {
 /// per-region `sessions` checks strictly whether another open session shares THIS dual-arena pair
 /// (`ExpandSingleSession`).
 fn dual_pair_state(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     rw_num: u8,
     ro_num: u8,
 ) -> Result<((u32, u32), (u32, u32))> {
-    let head = lock(head);
-    let (open, opened) = session(&head)?;
+    let (open, opened) = session(head)?;
     let rw_name = open
         .regions
-        .get(index_of(opened, rw_num)?)
+        .get(index_of(&opened, rw_num)?)
         .context("the session states no dual mutable region")?
         .name
         .clone();
     let ro_name = open
         .regions
-        .get(index_of(opened, ro_num)?)
+        .get(index_of(&opened, ro_num)?)
         .context("the session states no dual immutable region")?
         .name
         .clone();
@@ -2288,7 +2228,7 @@ fn dual_pair_state(
     ))
 }
 
-fn dual_pair_sessions(head: &Mutex<StorageClient>, rw_num: u8, ro_num: u8) -> Result<(u32, u32)> {
+fn dual_pair_sessions(head: &StorageClient, rw_num: u8, ro_num: u8) -> Result<(u32, u32)> {
     Ok(dual_pair_state(head, rw_num, ro_num)?.0)
 }
 
@@ -2314,7 +2254,7 @@ fn dual_pair_sessions(head: &Mutex<StorageClient>, rw_num: u8, ro_num: u8) -> Re
 ///   marks the donor pinned cleanly without issuing a no-op `Request::Lease`.
 pub(crate) fn expand_arena(
     inbox: &Sender<Message>,
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<crate::process::updates::operations::reclaim::SwitchHostState>,
     target: u8,
@@ -2330,14 +2270,13 @@ pub(crate) fn expand_arena(
     };
 
     let pair = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        dual_pairs(open, opened)
+        let (open, opened) = session(head)?;
+        dual_pairs(&open, &opened)
             .into_iter()
             .find(|&(_, rw, ro, _)| (target == rw && donor == ro) || (target == ro && donor == rw))
             .map(|(_, rw, ro, groups)| {
-                let rw_idx = index_of(opened, rw).ok();
-                let ro_idx = index_of(opened, ro).ok();
+                let rw_idx = index_of(&opened, rw).ok();
+                let ro_idx = index_of(&opened, ro).ok();
                 let rw_res = rw_idx
                     .and_then(|i| open.regions.get(i))
                     .map_or(0, |r| r.reserved);
@@ -2358,9 +2297,8 @@ pub(crate) fn expand_arena(
         cancel_local(0, false);
         return Ok(());
     };
-    let granted_ro_usable = |head: &Mutex<StorageClient>, ro_index: usize| -> Result<u32> {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
+    let granted_ro_usable = |head: &StorageClient, ro_index: usize| -> Result<u32> {
+        let (open, opened) = session(head)?;
         let reserved = open.regions.get(ro_index).map_or(0, |r| r.reserved);
         Ok(mapped_units(reserved, opened.segments.get(ro_index)))
     };
@@ -2454,12 +2392,12 @@ pub(crate) fn expand_arena(
             && ro_info.peer_borrowed > 0
         {
             let _ = send_resize(ro_num, new_ro.saturating_sub(ro_reserved))?;
-            let (w_from, w_res) = withdraw_from(&mut lock(head), ro_index, ro_info.mapped as usize);
+            let (w_from, w_res) = withdraw_from(head, ro_index, ro_info.mapped as usize);
             if w_res.is_ok() && w_from <= ro_info.mapped as usize {
                 let _ = binding.rehome_dual_segments(&groups, rw_num)?;
             }
         }
-        binding.place_peers(&mut lock(head), Some(&groups))?;
+        binding.place_peers(head, Some(&groups))?;
         // Ensure `BufferPool::segments[kv_ro]` and `BufferPool::mapped[(client, kv_ro)]` cover
         // every mapped `Immutable`-owned segment BEFORE `Message::Resize(kv_ro, ...)`: resizing
         // `kv_ro` above granted segments causes both `"is free or in a region"` grant refusals
@@ -2472,7 +2410,7 @@ pub(crate) fn expand_arena(
         if target_is_ro && let Some(ro_index) = ro_idx {
             let tables = binding.segment_tables(&groups, ro_num)?;
             let mut blocked = BTreeSet::new();
-            let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+            let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             let ro_granted = granted_ro_usable(head, ro_index)?;
             new_target_usable = new_target_usable.min(ro_granted);
         }
@@ -2631,25 +2569,25 @@ pub(crate) fn expand_arena(
                     keep_rw_owned,
                     keep_donor_segs,
                 )?;
-                binding.place_peers(&mut lock(head), Some(&groups))?;
+                binding.place_peers(head, Some(&groups))?;
             }
         }
         if let Some(tables) = binding.grow_segments(&groups, ro_num, Some(freed_segs))? {
-            binding.place_peers(&mut lock(head), Some(&groups))?;
+            binding.place_peers(head, Some(&groups))?;
             if let Some(ro_index) = ro_idx {
                 let mut blocked = BTreeSet::new();
-                let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+                let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             }
         }
         if let Some(after_ro) = binding.dual_reclaim_info(&groups, ro_num)?
             && after_ro.parked_owned > 0
         {
             let _ = binding.map_free_segments(&groups, ro_num, after_ro.parked_owned)?;
-            binding.place_peers(&mut lock(head), Some(&groups))?;
+            binding.place_peers(head, Some(&groups))?;
             if let Some(ro_index) = ro_idx {
                 let tables = binding.segment_tables(&groups, ro_num)?;
                 let mut blocked = BTreeSet::new();
-                let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+                let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             }
         }
         let (new_ro, new_rw, new_free) = binding
@@ -2695,7 +2633,7 @@ pub(crate) fn expand_arena(
             cancel_local(0, false);
             return Ok(());
         };
-        binding.place_peers(&mut lock(head), Some(&groups))?;
+        binding.place_peers(head, Some(&groups))?;
         let new_donor_exact = if target_is_ro { new_rw } else { new_ro };
         let new_target_exact = if target_is_ro { new_ro } else { new_rw };
         let _ = inbox.send(Message::PoolFree(rw_num, new_free));
@@ -2707,17 +2645,17 @@ pub(crate) fn expand_arena(
         // transfer ownership to `Mutable` so `peer_borrowed(Immutable) == 0` continuously.
         if !target_is_ro && let Some(ro_index) = ro_idx {
             let new_ro_segs = (new_ro / seg_units) as usize;
-            let (w_from, w_res) = withdraw_from(&mut lock(head), ro_index, new_ro_segs);
+            let (w_from, w_res) = withdraw_from(head, ro_index, new_ro_segs);
             if w_res.is_ok() && w_from <= new_ro_segs {
                 let _ = binding.rehome_dual_segments(&groups, rw_num)?;
-                binding.place_peers(&mut lock(head), Some(&groups))?;
+                binding.place_peers(head, Some(&groups))?;
             }
         }
         let mut target_usable = new_target_exact.saturating_sub(target_reserved);
         if target_is_ro && let Some(ro_index) = ro_idx {
             let tables = binding.segment_tables(&groups, ro_num)?;
             let mut blocked = BTreeSet::new();
-            let _ = grant_held_with_blocked(&mut lock(head), ro_index, &tables, &mut blocked)?;
+            let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             target_usable = target_usable.min(granted_ro_usable(head, ro_index)?);
         }
         let reached = send_resize(target, target_usable)?;
@@ -2809,20 +2747,19 @@ pub(super) fn unshared_kv_units(
 /// When the head opened no session, or a scheduler has stopped.
 pub(super) fn ask_resizes(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<(Resizing, bool)> {
     let (mut targets, pairs, mut wait_before_resume) = {
-        let head = lock(head);
-        let (open, opened) = session(&head)?;
-        let kv = kv_regions(open);
-        let dual_mutable = dual_mutable_regions(open);
-        let pairs = dual_pairs(open, opened);
+        let (open, opened) = session(head)?;
+        let kv = kv_regions(&open);
+        let dual_mutable = dual_mutable_regions(&open);
+        let pairs = dual_pairs(&open, &opened);
         let mut wait_before_resume = false;
 
         let mut targets = Vec::new();
-        for (scheduler, number) in scheduler_regions(open, opened) {
-            let Ok(index) = index_of(opened, number) else {
+        for (scheduler, number) in scheduler_regions(&open, &opened) {
+            let Ok(index) = index_of(&opened, number) else {
                 continue;
             };
             let Some(stated) = open.regions.get(index) else {

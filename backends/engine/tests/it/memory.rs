@@ -204,9 +204,7 @@ fn a_rank_connects_under_its_heads_claim_as_its_scope() {
 
     // A request on the connection reaches the server as the rank's: the deployment it lists
     // is the one the rank's scope names.
-    let listing = serving
-        .call("listing the storage server", Client::list)
-        .unwrap();
+    let listing = serving.list("listing the storage server").unwrap();
     let deployments: Vec<&str> = listing
         .deployments
         .iter()
@@ -357,12 +355,15 @@ fn a_finished_load_retains_a_manifest_that_states_each_weights_bytes() {
         .collect();
     // The test's server runs its Transfer Server with no calibration, which measures no link:
     // the weights on the GPU are its sources all the same, to map in place.
-    let listing = client.call("listing the server", Client::list).unwrap();
+    let listing = client.list("listing the server").unwrap();
     let read = |key: storage::Key| {
         let (got, descriptors) = client
-            .call("reading a manifest", |client| {
-                client.get(vec![key], storage::Mode::Read, Vec::new())
-            })
+            .get(
+                "reading a manifest",
+                vec![key],
+                storage::Mode::Read,
+                Vec::new(),
+            )
             .unwrap();
         let tensor = got.tensors.iter().find(|tensor| tensor.key == key).unwrap();
         let mut text = vec![0_u8; tensor.bytes as usize];
@@ -469,9 +470,7 @@ fn load_stack(checkpoint: &Checkpoint, store: &dyn RetainedWeights) -> Vec<Tenso
 
 /// The keys of the tensors the server lists in host storage, and the bytes of its host storage.
 fn host_storage(client: &StorageClient) -> (Vec<storage::Key>, u64) {
-    let listing = client
-        .call("listing the storage server", Client::list)
-        .unwrap();
+    let listing = client.list("listing the storage server").unwrap();
     let keys = listing
         .tensors
         .iter()

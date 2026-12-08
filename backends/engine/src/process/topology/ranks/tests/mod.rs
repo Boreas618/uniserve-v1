@@ -124,7 +124,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         (0, units)
     );
 
-    let mut client = engine_head(&server, launch.epoch, launch.engine);
+    let client = engine_head(&server, launch.epoch, launch.engine);
     let mut pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
     assert_eq!(pairs.len(), 1);
@@ -228,7 +228,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_ne!(next_open.regions[kv].name, open.regions[kv].name);
     assert_eq!(next_open.regions[kv_ro].name, open.regions[kv_ro].name);
 
-    let mut next_client = engine_head(&server, 2, 2);
+    let next_client = engine_head(&server, 2, 2);
     let _next_pairs = next_client.open(next_open.clone()).unwrap();
     let next_opened = next_client.session().unwrap().1.clone();
     assert_ne!(next_opened.regions[kv].0, number);
@@ -265,7 +265,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(other_open.regions[kv_ro].name, open.regions[kv_ro].name);
     assert_eq!(other_open.regions[kv].limit, 2 * units);
 
-    let mut other_client = engine_head(&server, 3, 3);
+    let other_client = engine_head(&server, 3, 3);
     let _other_pairs = other_client.open(other_open).unwrap();
     let (held, other_opened) = {
         let (held, responded) = other_client.session().unwrap();
@@ -341,7 +341,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let open = stated(&launch, &ranks);
     let kv = usize::from(open.groups[0].regions[0][0]);
     let kv_ro = usize::from(open.groups[0].regions[0][1]);
-    let mut lost = engine_head(&server, launch.epoch, launch.engine);
+    let lost = engine_head(&server, launch.epoch, launch.engine);
     let _lost_pairs = lost.open(open.clone()).unwrap();
     let opened = lost.session().unwrap().1.clone();
     let created = open_ranks(&mut ranks, &open, &opened).unwrap();
@@ -368,7 +368,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     text_rank(&mut relaunched).first = NUMBERING;
     text_rank(&mut relaunched).replaces = true;
     let relaunch_open = stated(&relaunch, &relaunched);
-    let mut head = engine_head(&server, relaunch.epoch, relaunch.engine);
+    let head = engine_head(&server, relaunch.epoch, relaunch.engine);
     let _pairs = head.open(relaunch_open.clone()).unwrap();
     let relaunch_opened = head.session().unwrap().1.clone();
     assert_eq!(relaunch_opened.segments[kv], segments);
@@ -399,7 +399,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     text_rank(&mut successors).units = NUMBERING;
     text_rank(&mut successors).first = NUMBERING;
     let successor_open = stated(&successor, &successors);
-    let mut next = engine_head(&server, successor.epoch, successor.engine);
+    let next = engine_head(&server, successor.epoch, successor.engine);
     let _next_pairs = next.open(successor_open.clone()).unwrap();
     let successor_opened = next.session().unwrap().1.clone();
     assert!(successor_opened.segments[kv].is_empty());
