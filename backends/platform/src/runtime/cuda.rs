@@ -259,7 +259,7 @@ impl CudaCopyEngine {
             }
         }
         let background = Stream::with_least_priority(device)?;
-        let critical = Stream::new(device)?;
+        let critical = Stream::with_serving_priority(device)?;
         let mut streams = lock(&self.streams);
         let pair = streams.entry(device).or_insert(DeviceCopyStreams {
             background,

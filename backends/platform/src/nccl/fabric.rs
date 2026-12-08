@@ -548,7 +548,7 @@ impl FabricTeam {
             }
             let alloc_res = (|| -> Result<PrivateAllocation> {
                 let local = private::allocate(slice.device, reservation.local_bytes)?;
-                let stream = Stream::new(slice.device)?;
+                let stream = Stream::with_least_priority(slice.device)?;
                 // SAFETY: fresh allocation exclusively owned by this buffer.
                 unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
                 Point::record_blocking(&stream)?.wait()?;
@@ -1062,7 +1062,7 @@ pub(super) fn rendezvous_fabric_over_nccl(
     rank: i32,
     id: &UniqueId,
 ) -> Option<SymmetricHeap> {
-    let stream = Stream::new(device).ok()?;
+    let stream = Stream::with_least_priority(device).ok()?;
     let transport = FabricTransport::Nccl { comm, stream };
     rendezvous_fabric(device, size, rank, &transport, id)
 }
@@ -1354,7 +1354,7 @@ fn rendezvous_fabric(
                     std::thread::yield_now();
                 }
             }
-            let zero_stream = Stream::new(device)?;
+            let zero_stream = Stream::with_least_priority(device)?;
             // SAFETY: `init_uc` maps all `arena_bytes` read-write on `device`.
             unsafe { memset_d8(init_uc.address(), 0, arena_bytes, &zero_stream)? };
             Point::record_blocking(&zero_stream)?.wait().map(|_| ())

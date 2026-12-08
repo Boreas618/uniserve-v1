@@ -1801,7 +1801,7 @@ impl KvStorage {
             None => {
                 let stream = match stream {
                     Some(stream) => stream,
-                    None => Stream::new(device)?,
+                    None => Stream::with_least_priority(device)?,
                 };
                 self.host.insert(HostCache::empty(classes, stream))
             }
@@ -2515,7 +2515,7 @@ mod tests {
     #[ignore = "requires a CUDA device"]
     fn kv_cache_memory_open_runs_table_ring_and_per_page_end_to_end_on_gpu() {
         let device = platform::DeviceId(0);
-        let stream = platform::Stream::new(device).unwrap();
+        let stream = platform::Stream::with_least_priority(device).unwrap();
         let g = platform::DualMapping::granularity(device).unwrap();
 
         let field = |name: &str| StateField {
@@ -2990,7 +2990,7 @@ mod tests {
         use proto::config::WriteProtection;
 
         let device = platform::DeviceId(0);
-        let stream = platform::Stream::new(device).unwrap();
+        let stream = platform::Stream::with_least_priority(device).unwrap();
         let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
         let layout = hybrid_gpu_layout();
         let units = 8_u32;
@@ -3226,7 +3226,7 @@ mod tests {
 
         if let Ok(mode) = std::env::var(ENV) {
             let device = platform::DeviceId(0);
-            let stream = platform::Stream::new(device).unwrap();
+            let stream = platform::Stream::with_least_priority(device).unwrap();
             let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
             let layout = hybrid_gpu_layout();
             let cache = KvStorage::open(
@@ -3305,7 +3305,7 @@ mod tests {
         use proto::config::WriteProtection;
 
         let device = platform::DeviceId(0);
-        let stream = platform::Stream::new(device).unwrap();
+        let stream = platform::Stream::with_least_priority(device).unwrap();
         let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
         let layout = hybrid_gpu_layout();
 

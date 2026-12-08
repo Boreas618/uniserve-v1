@@ -408,11 +408,11 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     let generation = Arc::new(installed(device, &table));
 
     // A forward run once carries no stamp, and a generation that places none neither.
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     assert!(profiler(&stream, &stream, 1).is_none());
 
     // The capture, on a stream of its own beside the one the graph replays on.
-    let beside = Stream::new(device).unwrap();
+    let beside = Stream::with_least_priority(device).unwrap();
     let region = Arc::new(DeviceAllocation::linear(device, 1 << 20).unwrap());
     let x = Arc::new(DeviceAllocation::linear(device, 4 * ROWS * HIDDEN).unwrap());
     let gain = Arc::new(DeviceAllocation::linear(device, 4 * HIDDEN).unwrap());

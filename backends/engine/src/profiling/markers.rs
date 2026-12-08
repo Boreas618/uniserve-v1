@@ -652,7 +652,7 @@ fn lose(taken: &mut Vec<Read>, stamps: u64) {
 
 impl DeviceMarkers {
     fn new(device: DeviceId, kernels: Kernels) -> Result<Self> {
-        let control = Stream::with_greatest_priority(device)?;
+        let control = Stream::with_side_priority(device)?;
         let switches = private::allocate(device, 4)?;
         let counters = private::allocate(device, 16)?;
         let cells = private::allocate(device, 4 * CELLS)?;

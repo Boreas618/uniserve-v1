@@ -405,7 +405,7 @@ impl Bench {
 
         let serving = kernels.generation(1, &profiled.graphs.keys())?;
 
-        let stream = Stream::new(DEVICE)?;
+        let stream = Stream::with_least_priority(DEVICE)?;
         let region = std::sync::Arc::new(DeviceAllocation::linear(
             DEVICE,
             profiled.graphs.peak() as usize,
@@ -610,7 +610,7 @@ impl Runner for Copies {
 #[test]
 #[ignore = "requires a GPU"]
 fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult {
-    let stream = Stream::new(DEVICE)?;
+    let stream = Stream::with_least_priority(DEVICE)?;
     let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, 1 << 20)?);
     let range = region.lease();
 

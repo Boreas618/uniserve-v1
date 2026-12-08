@@ -439,7 +439,7 @@ pub(crate) fn upload(mapping: &PeerMapping, contents: &[u8]) {
     if contents.is_empty() {
         return;
     }
-    let stream = Stream::new(mapping.device()).unwrap();
+    let stream = Stream::with_least_priority(mapping.device()).unwrap();
     // SAFETY: the mapping holds `contents.len()` bytes and outlives the wait below.
     let to = unsafe { lease_of(mapping, contents.len()) };
     platform::copy_from_host(&to, contents, &stream)
@@ -468,7 +468,7 @@ where
 pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation {
     let devices: Vec<DeviceId> = (0..DeviceId::count().unwrap()).map(DeviceId).collect();
     let allocation = DeviceAllocation::retainable(device, contents.len(), &devices).unwrap();
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     // SAFETY: the allocation holds `contents.len()` bytes and outlives the wait below.
     let to = unsafe { lease_of(&allocation, contents.len()) };
     platform::copy_from_host(&to, contents, &stream)
@@ -480,7 +480,7 @@ pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation
 
 /// The bytes of the device storage `mapping` maps.
 pub(crate) fn device_bytes(mapping: &PeerMapping) -> Vec<u8> {
-    let stream = Stream::new(mapping.device()).unwrap();
+    let stream = Stream::with_least_priority(mapping.device()).unwrap();
     // SAFETY: the mapping holds its bytes for the call, which returns once the copy ended.
     let from = unsafe { lease_of(mapping, mapping.len()) };
     let mut bytes = vec![0_u8; mapping.len()];

@@ -247,7 +247,7 @@ mod tests {
                 .expect("a start of devices makes a compiler");
         let sources = crate::modules::sources(&launch.engine_config.builtins, None, None).unwrap();
         let converter = Converter::new(&compiler, &sources, device).unwrap();
-        let stream = Stream::new(device).unwrap();
+        let stream = Stream::with_least_priority(device).unwrap();
 
         let rows = [
             weights::Rows::Stored,

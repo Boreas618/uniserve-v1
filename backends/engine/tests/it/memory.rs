@@ -220,7 +220,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let operand = ops::operand(tensor).unwrap();
     let length = operand.byte_len().unwrap() as usize;
     let mut bytes = vec![0_u8; length];
-    let stream = platform::Stream::new(device).unwrap();
+    let stream = platform::Stream::with_least_priority(device).unwrap();
 
     let weight = operand
         .lease()
@@ -656,7 +656,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     use engine::storage::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
-    let stream = platform::Stream::new(device).unwrap();
+    let stream = platform::Stream::with_least_priority(device).unwrap();
     let server = StorageServer::with_transfer_server(crate::helper());
     let mut head = head(&server);
     let claim = head
@@ -772,7 +772,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     use engine::storage::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
-    let stream = platform::Stream::new(device).unwrap();
+    let stream = platform::Stream::with_least_priority(device).unwrap();
     let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
 
@@ -854,7 +854,7 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
     use engine::storage::context::{ContextLayout, StateField};
 
     let device = DeviceId(0);
-    let stream = platform::Stream::new(device).unwrap();
+    let stream = platform::Stream::with_least_priority(device).unwrap();
     let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
 
@@ -953,7 +953,7 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     use storage::runtime::Page;
 
     let device = DeviceId(0);
-    let stream = platform::Stream::new(device).unwrap();
+    let stream = platform::Stream::with_least_priority(device).unwrap();
     let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
     let server = StorageServer::with_transfer_server(crate::helper());
     let mut head = head(&server);

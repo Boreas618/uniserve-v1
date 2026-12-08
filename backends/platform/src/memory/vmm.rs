@@ -747,10 +747,12 @@ impl VirtualRange {
                 // possible is released; the first failure is reported. Stop
                 // immediately if the process began context reset for exit.
                 let mut result = Ok(());
-                for (segment, bytes) in mapped {
+                let unmap_runs = coalesce_unmap_runs(mapped, UNMAP_CHUNK_BYTES);
+                for (segment, bytes) in unmap_runs {
                     if reclaim::discarding() {
                         return result;
                     }
+                    let _bg = crate::driver_gate::enter_background("vmm_unmap");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { driver.mem_unmap(segment, bytes) };
@@ -760,19 +762,23 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+                    let _bg = crate::driver_gate::enter_background("vmm_address_free");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { driver.mem_address_free(address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
                 }
-                for handle in handles {
+                for batch in handles.chunks(RELEASE_DRIVER_BATCH) {
                     if reclaim::discarding() {
                         return result;
                     }
+                    let _bg = crate::driver_gate::enter_background("vmm_release");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                    // SAFETY: each handle is one reference owned by this range.
-                    let status = unsafe { driver.mem_release(handle) };
-                    result = result.and(driver.check(status, "cuMemRelease"));
+                    for &handle in batch {
+                        // SAFETY: each handle is one reference owned by this range.
+                        let status = unsafe { driver.mem_release(handle) };
+                        result = result.and(driver.check(status, "cuMemRelease"));
+                    }
                 }
                 // Decrement `CREATED` only after `cuMemRelease` has executed,
                 // preventing drift against NVML accounting.
@@ -1506,6 +1512,7 @@ impl SegmentedMapping {
         let mut unmap_result = Ok(());
         for (idx, (address, bytes)) in runs.into_iter().enumerate() {
             let unmapped = {
+                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
@@ -2982,6 +2989,7 @@ impl DualMapping {
         let mut rw_ok = true;
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
             let unmapped_rw = {
+                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 driver.check(unsafe { driver.mem_unmap(rw_addr, bytes) }, "cuMemUnmap")
@@ -3003,6 +3011,7 @@ impl DualMapping {
         let mut kernel_ok = true;
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
             let unmapped_kernel = {
+                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 driver.check(
@@ -3138,6 +3147,7 @@ impl DualMapping {
         let kernel_count = kernel_runs.len();
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
             {
+                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 driver.check(unsafe { driver.mem_unmap(rw_addr, bytes) }, "cuMemUnmap")?;
@@ -3148,6 +3158,7 @@ impl DualMapping {
         }
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
             {
+                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 driver.check(
                     // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
@@ -3896,14 +3907,14 @@ impl DualMapping {
         };
 
         if let Err(error) = {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
             map_contiguous_spans(driver, kernel_addr, &spans)
         } {
             unwind_regions(kernel_region, rw_region);
             return Err(error);
         }
         if let Err(error) = {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
             grant_devices(kernel_addr, bytes, &self.access, kernel_protection)
         } {
             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
@@ -3915,7 +3926,7 @@ impl DualMapping {
 
         if let Some(rw_addr) = rw_addr {
             if let Err(error) = {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
                 map_contiguous_spans(driver, rw_addr, &spans)
             } {
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
@@ -3925,7 +3936,7 @@ impl DualMapping {
                 return Err(error);
             }
             if let Err(error) = {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
                 grant_devices(rw_addr, bytes, &[self.device], Protection::ReadWrite)
             } {
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
@@ -4113,6 +4124,7 @@ impl ReleasedSegments {
         loop {
             let mut batch_count = 0usize;
             let batch_result = {
+                let _bg = crate::driver_gate::enter_background("vmm_release");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 let mut batch_res = Ok(());
                 for item in drained.by_ref().take(RELEASE_DRIVER_BATCH) {

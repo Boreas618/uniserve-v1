@@ -151,7 +151,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let operand = ops::operand(tensor).unwrap();
     let length = operand.byte_len().unwrap() as usize;
     let mut bytes = vec![0_u8; length];
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
 
     // The copy reads the weight through the tensor's lease.
     let from = operand
@@ -230,7 +230,7 @@ impl Bench {
             weights: Arc::clone(&weights),
             cache: None,
             graphs: Arc::clone(&graphs),
-            stream: Stream::new(device).unwrap(),
+            stream: Stream::with_least_priority(device).unwrap(),
             _private: None,
             model: Arc::new(Unloaded),
             serving,

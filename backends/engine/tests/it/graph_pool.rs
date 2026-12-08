@@ -165,7 +165,7 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
 
     // The region's first bytes, written from page-locked host memory and read back after the
     // restore.
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     let written: Vec<u8> = (0..=255).collect();
     let head = region.slice(0, written.len() as u64).unwrap();
     platform::copy_from_host(&head, &written, &stream)

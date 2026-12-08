@@ -119,7 +119,7 @@ fn moved(row: usize) -> [f32; WIDTH] {
 /// reference found it.
 fn compared(candidate: &[(usize, [f32; WIDTH])]) -> (ops::Compared, Vec<f32>) {
     let id = DeviceId(0);
-    let stream = Stream::new(id).unwrap();
+    let stream = Stream::with_least_priority(id).unwrap();
     let scratch = Arc::new(DeviceAllocation::linear(id, 1 << 20).unwrap());
     let context = Context::new(
         0,

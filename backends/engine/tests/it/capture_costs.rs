@@ -347,7 +347,7 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     let keys = profiled.graphs.keys();
     let serving = kernels.generation(1, &keys)?;
 
-    let stream = Stream::new(DEVICE)?;
+    let stream = Stream::with_least_priority(DEVICE)?;
     let region = std::sync::Arc::new(DeviceAllocation::linear(
         DEVICE,
         profiled.graphs.peak() as usize,
@@ -533,7 +533,7 @@ fn a_runner_s_planning_walks_share_one_region_made_with_the_first() -> TestResul
     let keys = profiled.graphs.keys();
     let serving = kernels.generation(1, &keys)?;
 
-    let stream = Stream::new(DEVICE)?;
+    let stream = Stream::with_least_priority(DEVICE)?;
     let bytes = profiled.graphs.peak() as usize;
     let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes)?);
     let range = region.lease();

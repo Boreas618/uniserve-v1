@@ -458,7 +458,7 @@ impl Streaming {
         let event = || CudaEvent::new(EventFlags::default());
         Ok(Self {
             base: stack.base,
-            copy: Stream::new(compute.device())?,
+            copy: compute.fork()?,
             ring: Ring::new(stack.layer_count(), SLOTS),
             ready: (0..SLOTS).map(|_| event()).collect(),
             read: (0..SLOTS).map(|_| event()).collect(),

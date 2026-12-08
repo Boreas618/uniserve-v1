@@ -76,7 +76,7 @@ fn device_queries_report_the_device() {
 #[ignore = "requires a CUDA device"]
 fn fills_and_copies_round_trip_through_device_storage() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let first = DeviceAllocation::linear(DEVICE, 4096).unwrap();
     let second = DeviceAllocation::linear(DEVICE, 4096).unwrap();
     let mut host = PinnedBuffer::new(DEVICE, 4096).unwrap();
@@ -128,7 +128,7 @@ fn fills_and_copies_round_trip_through_device_storage() {
 #[ignore = "requires a CUDA device"]
 fn operations_need_no_current_context_on_the_calling_thread() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = Arc::new(DeviceAllocation::linear(DEVICE, 256).unwrap());
     let host = Arc::new(PinnedBuffer::new(DEVICE, 256).unwrap());
     let event = CudaEvent::new(EventFlags::default());
@@ -154,7 +154,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
 #[ignore = "requires a CUDA device"]
 fn pageable_batches_read_host_sources_before_returning() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = Arc::new(DeviceAllocation::linear(DEVICE, 64).unwrap());
     let readback = Arc::new(PinnedBuffer::new(DEVICE, 64).unwrap());
 
@@ -182,7 +182,7 @@ fn pageable_batches_read_host_sources_before_returning() {
 #[ignore = "requires a CUDA device"]
 fn a_page_locked_source_its_owner_dropped_lands_its_bytes() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = Arc::new(DeviceAllocation::linear(DEVICE, 4096).unwrap());
     let readback = Arc::new(PinnedBuffer::new(DEVICE, 4096).unwrap());
     let pattern: Vec<u8> = (0..4096).map(|byte| (byte * 7 % 251) as u8).collect();
@@ -225,7 +225,7 @@ fn a_page_locked_source_its_owner_dropped_lands_its_bytes() {
 #[ignore = "requires a CUDA device"]
 fn a_batch_of_device_and_page_locked_copies_lands_every_entry() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let first = Arc::new(DeviceAllocation::linear(DEVICE, 256).unwrap());
     let second = Arc::new(DeviceAllocation::linear(DEVICE, 256).unwrap());
     let mut staged = PinnedBuffer::new(DEVICE, 256).unwrap();
@@ -274,7 +274,7 @@ fn a_batch_of_device_and_page_locked_copies_lands_every_entry() {
 #[ignore = "requires a CUDA device"]
 fn pageable_copies_round_trip_through_device_memory() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = Arc::new(DeviceAllocation::linear(DEVICE, 1000).unwrap());
     let mut source: Vec<u8> = (0..1000).map(|byte| (byte % 253) as u8).collect();
     let expected = source.clone();
@@ -307,7 +307,7 @@ fn pageable_batches_copy_rows_of_a_freed_buffer() {
     const ROUNDS: usize = 64;
 
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = Arc::new(DeviceAllocation::linear(DEVICE, ROW * ROWS).unwrap());
     let readback = Arc::new(PinnedBuffer::new(DEVICE, ROW * ROWS).unwrap());
     let whole = device.lease();
@@ -355,8 +355,8 @@ fn pageable_batches_copy_rows_of_a_freed_buffer() {
 #[ignore = "requires a CUDA device"]
 fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     let _driver = exclusive_driver();
-    let writing = Stream::new(DEVICE).unwrap();
-    let reading = Stream::new(DEVICE).unwrap();
+    let writing = Stream::with_least_priority(DEVICE).unwrap();
+    let reading = Stream::with_least_priority(DEVICE).unwrap();
     let data = DeviceAllocation::linear(DEVICE, 4096).unwrap();
     let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
     let host = PinnedBuffer::new(DEVICE, 4096).unwrap();
@@ -440,7 +440,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
 #[ignore = "requires a CUDA device"]
 fn events_order_streams_and_measure_time() {
     let _driver = exclusive_driver();
-    let producer = Stream::new(DEVICE).unwrap();
+    let producer = Stream::with_least_priority(DEVICE).unwrap();
     let consumer = producer.fork().unwrap();
     let device = DeviceAllocation::linear(DEVICE, 1024).unwrap();
     let host = PinnedBuffer::new(DEVICE, 1024).unwrap();
@@ -486,7 +486,7 @@ fn events_order_streams_and_measure_time() {
 #[ignore = "requires a CUDA device"]
 fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
     let _driver = exclusive_driver();
-    let created = Stream::new(DEVICE).unwrap();
+    let created = Stream::with_least_priority(DEVICE).unwrap();
     let shared = created.clone();
     assert_eq!(shared.raw(), created.raw());
     drop(created);
@@ -518,7 +518,7 @@ fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
 #[ignore = "requires a CUDA device"]
 fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = DeviceAllocation::granularity(DEVICE).unwrap();
     let mut host = PinnedBuffer::new(DEVICE, 4096).unwrap();
     let pattern: Vec<u8> = (0..4096).map(|index| (index % 239) as u8).collect();
@@ -590,7 +590,7 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
 fn exportable_storage_maps_through_imports_and_aliases() {
     let _driver = exclusive_driver();
     let granularity = DeviceAllocation::granularity(DEVICE).unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let first = DeviceAllocation::exportable(DEVICE, granularity / 2, &[]).unwrap();
     let second = DeviceAllocation::exportable(DEVICE, granularity, &[]).unwrap();
     assert_eq!(first.len(), granularity);
@@ -681,7 +681,7 @@ fn linear_cannot_export() -> bool {
 #[ignore = "requires a CUDA device"]
 fn capturing_streams_report_capture_and_reject_storage_operations() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
     assert_eq!(stream.capture_status().unwrap(), CaptureStatus::None);
 
@@ -733,7 +733,7 @@ fn capturing_streams_report_capture_and_reject_storage_operations() {
 #[ignore = "requires a CUDA device"]
 fn graph_executables_launch_on_another_stream() {
     let _driver = exclusive_driver();
-    let source = Stream::new(DEVICE).unwrap();
+    let source = Stream::with_least_priority(DEVICE).unwrap();
     let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
     let host = PinnedBuffer::new(DEVICE, 256).unwrap();
 
@@ -748,7 +748,7 @@ fn graph_executables_launch_on_another_stream() {
         .unwrap();
     let launched = capture.end().unwrap().instantiate().unwrap();
 
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     // SAFETY: the ranges lie inside the allocation and the pinned buffer; the
     // stream orders the clearing fill, the launch and the read back.
     unsafe {
@@ -772,7 +772,7 @@ fn graph_executables_launch_on_another_stream() {
 #[ignore = "requires a CUDA device"]
 fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
     let host = PinnedBuffer::new(DEVICE, 64).unwrap();
 
@@ -842,7 +842,7 @@ fn nvml_attributes_device_storage_to_this_process() {
 #[ignore = "requires a CUDA device"]
 fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another_size() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = PhysicalAllocation::granularity(DEVICE).unwrap();
     let mut segmented =
         SegmentedMapping::reserve(DEVICE, &[granularity, 4 * granularity], &[]).unwrap();
@@ -916,7 +916,7 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
 #[ignore = "requires a CUDA device"]
 fn a_pitched_fill_across_a_released_segment_is_refused() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     // Two columns of two segments each, column-major.
     let mut segmented = SegmentedMapping::reserve(DEVICE, &[granularity; 4], &[]).unwrap();
@@ -978,7 +978,7 @@ fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
     const DESTINATION_PITCH: usize = 80;
 
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let mut source = PinnedBuffer::new(DEVICE, SOURCE_PITCH * SOURCE_LAYER * LAYERS).unwrap();
     let device = DeviceAllocation::linear(DEVICE, DESTINATION_PITCH * ROWS * LAYERS).unwrap();
     let readback = PinnedBuffer::new(DEVICE, DESTINATION_PITCH * ROWS * LAYERS).unwrap();
@@ -1059,7 +1059,7 @@ fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
 #[ignore = "requires a CUDA device"]
 fn a_pitched_copy_across_a_released_segment_is_refused() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     // Two columns of two segments each, column-major.
     let mut segmented = SegmentedMapping::reserve(DEVICE, &[granularity; 4], &[]).unwrap();
@@ -1199,7 +1199,7 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
 #[ignore = "requires a CUDA device and NCCL"]
 fn single_rank_communicators_run_collectives() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let data = DeviceAllocation::linear(DEVICE, 16).unwrap();
     let host = PinnedBuffer::new(DEVICE, 16).unwrap();
     let id = UniqueId::new().unwrap();
@@ -1265,7 +1265,7 @@ fn single_rank_communicators_run_collectives() {
 #[ignore = "requires a CUDA device"]
 fn a_released_segment_is_mapped_again_at_its_address() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     let mut segmented = SegmentedMapping::reserve(DEVICE, &[granularity; 3], &[]).unwrap();
     let address = segmented.address();
@@ -1359,7 +1359,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     shared.import(0, &original).unwrap();
     let mut source = SegmentedMapping::reserve(DEVICE, &[granularity; 2], &[]).unwrap();
     let descriptors: Vec<_> = (0..2).map(|index| source.create(index).unwrap()).collect();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let host = PinnedBuffer::new(DEVICE, bytes).unwrap();
     // SAFETY: every fill lies in a live allocation; synchronization precedes
     // capture and the change of access rights.
@@ -1567,7 +1567,7 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
 
     let library = Library::load(&device, &add_constant_cubin(&device)).unwrap();
     let add_constant = library.kernel("add_constant").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let storage = DeviceAllocation::linear(DEVICE, 32).unwrap();
     let host = PinnedBuffer::new(DEVICE, 32).unwrap();
 
@@ -1663,7 +1663,7 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
         .set_attribute(FunctionAttribute::MaxDynamicSharedMemory, 64 << 10)
         .unwrap();
 
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let blocks = 8;
     let storage = DeviceAllocation::linear(DEVICE, 7 * 4 * blocks as usize).unwrap();
     let host = PinnedBuffer::new(DEVICE, 7 * 4 * blocks as usize).unwrap();
@@ -1798,7 +1798,7 @@ fn recapture_builds_an_executable_of_the_new_capture() {
     let device = Device::new(DEVICE).unwrap();
     let library = kernels(&device);
     let write = library.kernel("write").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let storage = DeviceAllocation::linear(DEVICE, 32).unwrap();
     let host = PinnedBuffer::new(DEVICE, 32).unwrap();
     let mut out = storage.address();
@@ -1887,7 +1887,7 @@ fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
     let write = library.kernel("write").unwrap();
     let edited = Library::load(&device, EDITED_WRITE.as_bytes()).unwrap();
     let edited_write = edited.kernel("write").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let storage = DeviceAllocation::linear(DEVICE, 64).unwrap();
     let host = PinnedBuffer::new(DEVICE, 64).unwrap();
     let mut out = storage.address();
@@ -1951,7 +1951,7 @@ fn an_executable_takes_a_capture_of_its_topology_in_place() {
     let device = Device::new(DEVICE).unwrap();
     let library = kernels(&device);
     let write = library.kernel("write").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let storage = DeviceAllocation::linear(DEVICE, 32).unwrap();
     let host = PinnedBuffer::new(DEVICE, 32).unwrap();
     let mut out = storage.address();
@@ -2001,7 +2001,7 @@ fn instantiation_and_update_costs_by_node_count() {
     let device = Device::new(DEVICE).unwrap();
     let library = kernels(&device);
     let write = library.kernel("write").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let storage = DeviceAllocation::linear(DEVICE, 32).unwrap();
     let mut out = storage.address();
 
@@ -2142,7 +2142,7 @@ fn a_communicator_splits_into_a_subgroup_and_a_rank_left_out_gets_none() {
         .expect("the only rank is in the subgroup");
     assert_eq!((tp.rank(), tp.size()), (0, 1));
 
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let data = DeviceAllocation::linear(DEVICE, 16).unwrap();
     let host = PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: the buffers outlive the synchronization below.
@@ -2219,7 +2219,7 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
         .ok_or("both ranks are in the group")?;
     assert_eq!((group.rank(), group.size()), (rank, 2));
 
-    let stream = Stream::new(device).map_err(|error| error.to_string())?;
+    let stream = Stream::with_least_priority(device).map_err(|error| error.to_string())?;
     let send = DeviceAllocation::linear(device, 16).map_err(|error| error.to_string())?;
     let recv = DeviceAllocation::linear(device, 16).map_err(|error| error.to_string())?;
     let host = PinnedBuffer::new(device, 16).map_err(|error| error.to_string())?;
@@ -2321,7 +2321,7 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
 fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), String> {
     let device = DeviceId(rank);
     let comm = Communicator::init_local(device, size, rank, &id).map_err(|e| e.to_string())?;
-    let stream = Stream::new(device).map_err(|e| e.to_string())?;
+    let stream = Stream::with_least_priority(device).map_err(|e| e.to_string())?;
 
     const HIDDEN: usize = 5120;
     const MAX_ELEMS: usize = 768 * HIDDEN;
@@ -2679,7 +2679,7 @@ fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Res
     let store = library
         .kernel("store_to_peers")
         .map_err(|e| e.to_string())?;
-    let stream = Stream::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let stream = Stream::with_least_priority(DeviceId(rank)).map_err(|e| e.to_string())?;
 
     let marker = |from: u64| 0x5eed_0000_0000_0000 | (from << 8) | 0xa5;
     let (mut peers, mut bytes, mut offset) = (window.peers, window.bytes as u64, OFFSET);
@@ -2767,7 +2767,7 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
     let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
         .map_err(|e| e.to_string())?;
     let sum = library.kernel("two_shot_sum").map_err(|e| e.to_string())?;
-    let stream = Stream::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let stream = Stream::with_least_priority(DeviceId(rank)).map_err(|e| e.to_string())?;
     let x = DeviceAllocation::linear(DeviceId(rank), MAX_COUNT * 4).map_err(|e| e.to_string())?;
     let host = PinnedBuffer::new(DeviceId(rank), MAX_COUNT * 4).map_err(|e| e.to_string())?;
 
@@ -2877,8 +2877,8 @@ fn a_barrier_free_two_shot_sum_reduces_through_a_symmetric_buffer() {
 #[ignore = "requires a CUDA device"]
 fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
     let _driver = exclusive_driver();
-    let stream = Stream::new(DEVICE).unwrap();
-    let side = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
+    let side = Stream::with_least_priority(DEVICE).unwrap();
     let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
     // SAFETY: the flag lies inside `flag`, which outlives the synchronizations below.
     let flag_word = unsafe { at(&flag, 0, 4) };
@@ -2997,7 +2997,7 @@ fn filled_buffers_rank(
 
     // The fill is visible in every rank's memory through `peers`, from its
     // first and last words, and the local memory is zeroed.
-    let stream = Stream::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let stream = Stream::with_least_priority(DeviceId(rank)).map_err(|e| e.to_string())?;
     for peer in 0..ranks as u64 {
         for (window, pattern) in [
             (&half, [0x00, 0x80, 0x00, 0x80]),
@@ -3080,8 +3080,8 @@ fn every_rank_reaches_one_filled_buffer_per_name() {
 #[ignore = "requires a CUDA device"]
 fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     let _driver = exclusive_driver();
-    let held = Stream::new(DEVICE).unwrap();
-    let writing = Stream::new(DEVICE).unwrap();
+    let held = Stream::with_least_priority(DEVICE).unwrap();
+    let writing = Stream::with_least_priority(DEVICE).unwrap();
     let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
     // SAFETY: the flag lies inside `flag`, which outlives every use of it below.
     let flag_word = unsafe { at(&flag, 0, 4) };
@@ -3166,7 +3166,7 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
     let device = Device::new(DeviceId(device_id)).map_err(|e| e.to_string())?;
     let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
         .map_err(|e| e.to_string())?;
-    let stream = Stream::new(DeviceId(device_id)).map_err(|e| e.to_string())?;
+    let stream = Stream::with_least_priority(DeviceId(device_id)).map_err(|e| e.to_string())?;
 
     // Helper: cross-process/cross-rank barrier via NCCL all_reduce.
     let nccl_barrier = || -> Result<(), String> {

@@ -96,7 +96,7 @@ mod tests {
     fn a_batch_of_host_copies_counts_its_device_time_once() -> platform::Result<()> {
         const BYTES: usize = 256 << 20;
         let device = DeviceId(0);
-        let stream = Stream::new(device)?;
+        let stream = Stream::with_least_priority(device)?;
         let storage = std::sync::Arc::new(DeviceAllocation::linear(device, BYTES)?);
         let host = std::sync::Arc::new(PinnedBuffer::new(device, BYTES)?);
         let _ = take_us();

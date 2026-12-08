@@ -1080,7 +1080,7 @@ mod tests {
         let g = DualMapping::granularity(device).unwrap();
 
         if let Ok(mode) = std::env::var(MODE_ENV) {
-            let stream = Stream::new(device).unwrap();
+            let stream = Stream::with_least_priority(device).unwrap();
             let state = PerPage::new(
                 0,
                 &appended,
@@ -1112,7 +1112,7 @@ mod tests {
             return;
         }
 
-        let stream = Stream::new(device).unwrap();
+        let stream = Stream::with_least_priority(device).unwrap();
         let state = PerPage::new(
             0,
             &appended,

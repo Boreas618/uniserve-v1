@@ -2850,7 +2850,7 @@ pub(crate) mod slots {
         #[test]
         #[ignore = "requires a CUDA device"]
         fn a_wider_shape_takes_the_slots_next_tokens_at_the_switch_and_hands_them_back() {
-            let stream = Stream::new(DeviceId(0)).unwrap();
+            let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
             let (slots, vocabulary, rows) = (3, 40, 4);
             let mut serving = Slots::new(
                 Some(stream.clone()),

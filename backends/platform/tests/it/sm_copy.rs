@@ -41,8 +41,8 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
     }
     let mapping = Arc::new(mapping);
 
-    let compute_stream = Stream::new(device).expect("compute stream");
-    let publish_stream = Stream::new(device).expect("publish stream");
+    let compute_stream = Stream::with_least_priority(device).expect("compute stream");
+    let publish_stream = Stream::with_least_priority(device).expect("publish stream");
     let e_ready = CudaEvent::new(EventFlags::default());
     let e_published = CudaEvent::new(EventFlags::default());
 

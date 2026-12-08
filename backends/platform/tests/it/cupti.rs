@@ -41,7 +41,7 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
     let device = Device::new(DEVICE).unwrap();
     let library = Library::load(&device, KERNELS).unwrap();
     let write = library.kernel("write").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let recording = StreamActivity::start([("device", &stream)], true).unwrap();
 
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();

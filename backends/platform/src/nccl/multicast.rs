@@ -868,7 +868,7 @@ impl Team {
                 Some(local) => local,
                 None => private::allocate(device, reservation.local_bytes)?,
             };
-            let stream = Stream::new(device)?;
+            let stream = Stream::with_least_priority(device)?;
             // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
             unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
             stream.synchronize()?;
@@ -1422,7 +1422,7 @@ pub(super) fn fill_device_memory(
     fill: Fill,
     device: DeviceId,
 ) -> Result<()> {
-    let stream = Stream::new(device)?;
+    let stream = Stream::with_least_priority(device)?;
     // SAFETY: `addr` is mapped read-write for `bytes` bytes on `device`, and `bytes` is a whole
     // number of granules (a multiple of both 2 and 4 bytes).
     unsafe {
