@@ -141,7 +141,6 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         let const_ident = format_ident!("{}", ident.to_string().to_ascii_uppercase());
         methods.push(ident.to_string());
         method_consts.push(quote! {
-            #[allow(dead_code)]
             #vis const #const_ident: u32 = #index;
         });
 
@@ -254,7 +253,7 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         };
 
         arms.push(quote! {
-            #index => {
+            Self::#const_ident => {
                 #call
                 #output
             }
@@ -355,22 +354,20 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         methods.push("save".to_owned());
         methods.push("restore".to_owned());
         method_consts.push(quote! {
-            #[allow(dead_code)]
             #vis const SAVE: u32 = #save_index;
-            #[allow(dead_code)]
             #vis const RESTORE: u32 = #restore_index;
         });
         accesses.push(quote!(::hlse::interface::Access::Write));
         accesses.push(quote!(::hlse::interface::Access::Write));
         arms.push(quote! {
-            #save_index => {
+            Self::SAVE => {
                 let (): () = ::hlse::abi::decode(input)?;
                 let result = ::hlse::Checkpointable::save(implementation);
                 ::hlse::interface::output(&result)
             }
         });
         arms.push(quote! {
-            #restore_index => {
+            Self::RESTORE => {
                 let (state,): (::std::vec::Vec<u8>,) = ::hlse::abi::decode(input)?;
                 ::hlse::Checkpointable::restore(implementation, state);
                 ::hlse::interface::output(&())
