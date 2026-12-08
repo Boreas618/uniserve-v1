@@ -1188,16 +1188,7 @@ async fn run_command(
 
 /// Sends a signal to a process.
 pub(crate) fn send_signal(pid: u32, signal: i32) -> Result<()> {
-    let pid = i32::try_from(pid)?;
-    // SAFETY: kill(2) takes a pid and a signal number and touches no memory of
-    // this process.
-    let status = unsafe { libc::kill(pid, signal) };
-    ensure!(
-        status == 0,
-        "signalling {pid}: {}",
-        std::io::Error::last_os_error()
-    );
-    Ok(())
+    service::signal_process(pid, signal).with_context(|| format!("signalling {pid}"))
 }
 
 /// Signals the one process on the change's host that its pattern matches,

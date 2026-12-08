@@ -852,7 +852,10 @@ async fn finalize_run(
         .chain(records.iter())
         .map(Record::video_body_bytes)
         .sum();
-    summary["client"] = json!({"peak_rss_bytes": peak_rss(), "retained_body_bytes": retained});
+    summary["client"] = json!({
+        "peak_rss_bytes": service::peak_rss_bytes(),
+        "retained_body_bytes": retained,
+    });
     // The window's utilization of the GPUs the server was launched on, and the
     // counters the window advanced.
     summary["gpu_utilization"] = sampler
@@ -984,15 +987,6 @@ async fn server_buckets(
         }));
     }
     Ok(rows)
-}
-
-/// The process's peak resident memory in bytes.
-fn peak_rss() -> u64 {
-    // SAFETY: getrusage(2) fills the structure it is given.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: as above, on a valid pointer.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
-    u64::try_from(usage.ru_maxrss).unwrap_or(0) * 1024
 }
 
 /// The GPU selectors (`CUDA_VISIBLE_DEVICES` entries) across a launch and any
