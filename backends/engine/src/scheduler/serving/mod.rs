@@ -226,7 +226,7 @@ impl Scheduler {
     /// `Admit`: the request's admission is recorded; its owner was attached as it arrived
     /// ([`Scheduler::admit`]).
     fn admitted(&mut self, id: RequestId) {
-        let now = Instant::now();
+        let now = self.clock.now();
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
@@ -347,14 +347,52 @@ impl Scheduler {
             .bad_words_ids
             .iter()
             .any(|word| word.len() > 1);
-        // Each step in flight commits at least one token: a prompt chunk that ends the prompt
-        // one, a decode one, a verification of `1 + drafts` positions one or more.
-        let width = 1 + self.config.draft_tokens;
-        let committing = if view.computed >= view.prompt {
-            view.in_flight.div_ceil(width)
-        } else {
-            1 + (issued - view.prompt).div_ceil(width)
-        };
+        // Walk the request's actual in-flight steps in issue order, starting at `view.computed`.
+        // Every step whose end reaches or passes `view.prompt` commits at least one token (the
+        // chunk ending the prompt commits 1; every decode or variable-width verification step
+        // commits >= 1). Using actual step widths avoids over-launching past `max_und_tokens`
+        // when a request runs narrower steps than `1 + self.config.draft_tokens`.
+        let mut cursor = view.computed;
+        let mut committing = 0usize;
+        let mut accounted = 0usize;
+        let mut in_flight_steps: Vec<(u64, usize)> = self
+            .launched
+            .values()
+            .filter_map(|launched| {
+                let bound = launched.pending_bound(id.0, None);
+                (bound > 0).then_some((launched.step(), bound))
+            })
+            .collect();
+        in_flight_steps.sort_unstable_by_key(|&(step, _)| step);
+        for (_, bound) in in_flight_steps {
+            cursor = cursor.saturating_add(bound);
+            accounted = accounted.saturating_add(bound);
+            if cursor >= view.prompt {
+                committing += 1;
+            }
+        }
+        if let Some(grow) = entry.owner.and_then(|(owner, _)| self.growing.get(&owner)) {
+            let (base, top) = grow.positions();
+            let bound = top.saturating_sub(base);
+            if bound > 0 {
+                cursor = cursor.saturating_add(bound);
+                accounted = accounted.saturating_add(bound);
+                if cursor >= view.prompt {
+                    committing += 1;
+                }
+            }
+        }
+        if accounted < view.in_flight {
+            let remaining = view.in_flight - accounted;
+            let max_width = 1 + self.config.draft_tokens;
+            let prev_cursor = cursor;
+            cursor = cursor.saturating_add(remaining);
+            if prev_cursor >= view.prompt {
+                committing += remaining.div_ceil(max_width);
+            } else if cursor >= view.prompt {
+                committing += 1 + (cursor - view.prompt).div_ceil(max_width);
+            }
+        }
         let budget = entry
             .input
             .max_und_tokens
@@ -389,7 +427,20 @@ impl Scheduler {
             },
             media: None,
         };
-        let asked = match self.schedule.next(waiting) {
+        let empty = std::collections::BTreeMap::new();
+        let extras: std::borrow::Cow<'_, std::collections::BTreeMap<String, String>> =
+            match self.cache.get(&id) {
+                Some(entry) => match entry.input.cache.isolation_key {
+                    Some(key) if !entry.input.extras.contains_key(super::ISOLATION_KEY) => {
+                        let mut owned = entry.input.extras.clone();
+                        owned.insert(super::ISOLATION_KEY.to_owned(), key.to_string());
+                        std::borrow::Cow::Owned(owned)
+                    }
+                    _ => std::borrow::Cow::Borrowed(&entry.input.extras),
+                },
+                None => std::borrow::Cow::Borrowed(&empty),
+            };
+        let asked = match self.schedule.next(waiting, &extras) {
             Some(Ok(forward)) => Some(forward),
             Some(Err(fault)) => {
                 self.schedule_failed(fault);
@@ -412,20 +463,48 @@ impl Scheduler {
                 .get(&id)
                 .is_some_and(|entry| !entry.input.generated_token_ids.is_empty() && !entry.seen);
         let capacity = &self.groups.get(home)?.capacity;
-        // The group's batch function of a step of the request now: its ingest function while
-        // prompt positions are left, then its verification when the deployment drafts, else
-        // its progress function.
-        let step = || {
-            if resumed {
-                capacity.progress_function()
-            } else if issued < view.prompt {
-                capacity.ingest_function()
-            } else if drafts > 0 {
+        // Prefer a single-token (non-verify) progress function when `positions == 1`, and an
+        // exact-stride verify function when `positions > 1`, falling back to `verify_function()`
+        // or `progress_function()` so variable per-request step widths route cleanly.
+        let progress_for = |positions: u32| -> Option<&str> {
+            if positions > 1 {
                 capacity
-                    .verify_function()
+                    .buckets
+                    .iter()
+                    .find(|shape| {
+                        shape.mode.progress
+                            && shape.rows > 0
+                            && shape.tokens == shape.rows.saturating_mul(positions)
+                            && capacity.serves(&shape.function)
+                    })
+                    .map(|shape| shape.function.as_ref())
+                    .or_else(|| capacity.verify_function())
                     .or_else(|| capacity.progress_function())
             } else {
-                capacity.progress_function()
+                capacity
+                    .buckets
+                    .iter()
+                    .find(|shape| {
+                        shape.mode.progress
+                            && shape.rows > 0
+                            && shape.tokens == shape.rows
+                            && capacity.serves(&shape.function)
+                    })
+                    .map(|shape| shape.function.as_ref())
+                    .or_else(|| capacity.progress_function())
+            }
+        };
+        // The group's batch function of a step of the request now: its ingest function while
+        // prompt positions are left, then the progress/verify function matching the requested
+        // step width (`positions`), defaulting to verification when the deployment drafts.
+        let step = |positions: Option<u32>| {
+            if resumed {
+                progress_for(1)
+            } else if issued < view.prompt {
+                capacity.ingest_function()
+            } else {
+                let width = positions.unwrap_or(if drafts > 0 { 1 + drafts } else { 1 });
+                progress_for(width)
             }
         };
         let named = match asked {
@@ -434,21 +513,24 @@ impl Scheduler {
             // one of the group's own batch functions.
             Some(Some(forward)) => {
                 let named = forward.function();
+                let positions = if resumed { 1 } else { forward.positions() };
                 let function = if resumed {
-                    step()?
+                    step(Some(1))?
                 } else if capacity.is_ingest(named) || capacity.is_progress(named) {
                     named
                 } else {
-                    step()?
+                    step(Some(positions))?
                 };
-                let positions = if resumed { 1 } else { forward.positions() };
                 Some((function.to_owned(), positions))
             }
             Some(None) => return None,
-            None if issued < view.prompt => Some((step()?.to_owned(), count(view.prompt - issued))),
+            None if issued < view.prompt => {
+                Some((step(None)?.to_owned(), count(view.prompt - issued)))
+            }
             None => {
                 let verifies = drafts > 0 && capacity.verify_function().is_some();
-                Some((step()?.to_owned(), if verifies { 1 + drafts } else { 1 }))
+                let width = if verifies { 1 + drafts } else { 1 };
+                Some((step(Some(width))?.to_owned(), width))
             }
         };
         named
@@ -1898,7 +1980,7 @@ impl Scheduler {
                         // active handoff imports finish without mid-cutover eviction interference.
                         drain.lent_evicted.clear();
                         drain.lent_shrunk = false;
-                        drain.lent_progress_at = Some(Instant::now());
+                        drain.lent_progress_at = Some(self.clock.now());
                     }
                     req
                 });

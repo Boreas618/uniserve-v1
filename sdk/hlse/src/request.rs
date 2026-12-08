@@ -684,6 +684,11 @@ impl Request {
         self.group
     }
 
+    /// The extra fields stored on the request by the handler that accepted it, in insertion order.
+    pub fn extras(&self) -> &[(String, String)] {
+        &self.extras
+    }
+
     /// An extra field the handler stored with the request from what the client sent (a session, a
     /// branch of an agent's context, a field of the response it writes); `None` when the handler
     /// stored none under `name`.

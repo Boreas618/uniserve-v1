@@ -458,7 +458,7 @@ fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec
     let (reply, drained) = crossbeam_channel::bounded(1);
     harness.apply(Message::Drain(
         MigrationCause::Drain,
-        Some(std::time::Instant::now()),
+        Some(harness.now()),
         false,
         false,
         reply,

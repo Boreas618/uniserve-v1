@@ -29,7 +29,7 @@ pub use event::{
 pub use generation::{
     CachePolicy, CacheResume, GenerationFeatures, GenerationLimits, GenerationRequest,
     GenerationRequestError, GenerationResourceError, ImageEncoderInput, ImageInput,
-    MultimodalInputs,
+    MAX_REQUEST_EXTRAS, MAX_REQUEST_EXTRAS_BYTES, MultimodalInputs, validate_extras,
 };
 pub use sampling::{SamplingParams, SamplingParamsError};
 pub use spec::{PrefixCacheDtype, StandbyStorage};

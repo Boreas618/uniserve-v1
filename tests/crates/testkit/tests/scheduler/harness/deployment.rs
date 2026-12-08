@@ -16,7 +16,9 @@ use proto::config::{
 use storage::runtime::{self, Class, Context, GroupId, Medium, Region};
 use testkit::{FakeExecutor, InProcessPool};
 
-use super::fixtures::{MEDIA_FUNCTIONS, Rule, group_id, index, limits, media_model, respond};
+use super::fixtures::{
+    MEDIA_FUNCTIONS, Rule, adaptive_model, group_id, index, limits, media_model, respond,
+};
 use super::{BLOCK, BOS, EOS, FEATURE_BYTES, Harness, KV_UNIT, LATENT_UNIT, builtins};
 
 /// A deployment of one scheduler, stated in a few parameters; [`Deployment::build`] makes the
@@ -85,6 +87,9 @@ pub(crate) struct Deployment {
     /// Whether the scheduler asks the suite's media model ([`MEDIA_ARCHITECTURE`]) what each
     /// request computes next, its groups serving that model's calls ([`Deployment::media`]).
     media: bool,
+    /// Whether the scheduler asks the suite's adaptive variable-step token model
+    /// (`TestkitAdaptiveToken`) what each request computes next.
+    adaptive: bool,
     /// The identity of the weights of the groups' vision encoder (`Capacity::encoder_identity`);
     /// empty unless a case states one.
     encoder_identity: String,
@@ -135,6 +140,7 @@ impl Deployment {
             ranks: Vec::new(),
             beside: false,
             media: false,
+            adaptive: false,
             encoder_identity: String::new(),
             weights: "testkit-weights",
             numerics: None,
@@ -367,6 +373,12 @@ impl Deployment {
         self
     }
 
+    /// Opens the suite's variable-step token model (`TestkitAdaptiveToken`) for `Model::next`.
+    pub(crate) fn adaptive_model(mut self) -> Self {
+        self.adaptive = true;
+        self
+    }
+
     /// The deployment's module `module` registers the schedule every step calls.
     pub(crate) fn schedule(mut self, module: registry::Module) -> Self {
         self.schedule = Some(module);
@@ -474,7 +486,13 @@ impl Deployment {
             Arc::clone(&tuning),
         )
         .unwrap_or_else(|refusal| panic!("the scheduler refuses the deployment: {refusal}"));
-        if self.media {
+        if self.adaptive {
+            scheduler
+                .serve_model(adaptive_model())
+                .unwrap_or_else(|refusal| {
+                    panic!("the scheduler opens no adaptive model: {refusal}")
+                });
+        } else if self.media {
             scheduler
                 .serve_model(media_model())
                 .unwrap_or_else(|refusal| panic!("the scheduler opens no media model: {refusal}"));

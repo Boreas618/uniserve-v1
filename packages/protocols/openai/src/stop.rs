@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{failure, refusal};
-use crate::response::{accepted, continuing, failed, immediate_reply, kept, stream_head, wire};
+use crate::response::{continuing, failed, immediate_reply, state_of, stream_head, wire};
 
 /// What a streamed response writes when it produced nothing for `server_config.stream_keep_alive`
 /// ([`Output::Idle`]): an event stream's comment line (a line that begins with `:`), which a
@@ -20,9 +20,7 @@ const KEEP_ALIVE: &[u8] = b":\n\n";
 
 /// Shared HTTP/SSE/stop-criteria dispatch contract implemented by each OpenAI generation
 /// endpoint's persisted request fields ([`crate::chat`] and [`crate::completions`]).
-pub(crate) trait GenerationFields: Sized + DeserializeOwned {
-    /// Request extra-field key holding these serialized fields across steps.
-    const EXTRA: &'static str;
+pub(crate) trait GenerationFields: Sized + Serialize + DeserializeOwned {
     /// Whether stop-criteria filtering keeps each choice's original choice index.
     const PRESERVE_CHOICE: bool;
 
@@ -39,10 +37,11 @@ pub(crate) trait GenerationFields: Sized + DeserializeOwned {
     /// Formats one step's SSE payload body from `outputs`.
     fn render_sse(&self, outputs: &[Output]) -> Vec<u8>;
 
-    /// Reads these fields from `request`'s persisted [`Self::EXTRA`] entry and binds its
+    /// Reads these fields from `request`'s persisted [`Request::state`] and binds its
     /// host-assigned request ID when the client did not state one.
+    #[cfg(test)]
     fn read(request: &Request) -> Result<Self, Failure> {
-        let mut fields: Self = accepted(request, Self::EXTRA)?;
+        let (mut fields, _): (Self, StopState) = state_of(request)?;
         fields.resolve_id(request.id().0);
         Ok(fields)
     }
@@ -51,6 +50,15 @@ pub(crate) trait GenerationFields: Sized + DeserializeOwned {
     fn is_sse(&self, request: &Request) -> bool {
         self.stream() || (request.is_streamed() && !self.stop().is_active())
     }
+}
+
+/// Builds a generation [`Request`] storing `(fields, StopState::default())` in [`Request::state`].
+pub(crate) fn accept_generate<F: GenerationFields>(
+    generate: hlse::request::Generate,
+    fields: &F,
+    incremental: bool,
+) -> Result<Request, http::Response> {
+    crate::response::build_generate_request(generate, &(fields, StopState::default()), incremental)
 }
 
 fn format_http<F: GenerationFields>(
@@ -75,10 +83,11 @@ pub(crate) fn respond<F: GenerationFields>(request: &Request, outputs: &[Output]
     if let Some(reply) = immediate_reply(request) {
         return reply;
     }
-    let fields = match F::read(request) {
-        Ok(fields) => fields,
+    let (mut fields, mut state): (F, StopState) = match state_of(request) {
+        Ok(decoded) => decoded,
         Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
     };
+    fields.resolve_id(request.id().0);
     if matches!(outputs, [Output::Idle]) {
         // An event stream keeps its connection alive with a comment line, which its client
         // ignores; a response that is one document says nothing until it completes.
@@ -90,7 +99,7 @@ pub(crate) fn respond<F: GenerationFields>(request: &Request, outputs: &[Output]
         return Response::more(bytes).keeping(request.state().to_vec());
     }
     if fields.stop().is_active() {
-        return fields.stop().respond(&fields, request, outputs);
+        return fields.stop().respond(&fields, &mut state, request, outputs);
     }
     wire(request, outputs, &format_http(&fields, request, outputs))
 }
@@ -208,9 +217,10 @@ impl StopCriteria {
     /// `/v1/completions` (`total_choices = prompts * n`, `emit_choices = true`) route step-by-step
     /// stop filtering through this single state machine so stop-string cutting, stop-token
     /// counting, usage accumulation, and streaming prefix holdback stay uniform across endpoints.
-    pub(crate) fn respond<F: GenerationFields>(
+    fn respond<F: GenerationFields>(
         &self,
         fields: &F,
+        state: &mut StopState,
         request: &Request,
         outputs: &[Output],
     ) -> Response {
@@ -224,15 +234,12 @@ impl StopCriteria {
             return head.keeping(request.state().to_vec());
         }
 
-        let mut state = match kept::<StopState>(request) {
-            Ok(state) => state,
-            Err(err) => return failed(&err, is_sse),
-        };
         let expected_choices = fields.total_choices().max(1) as usize;
 
         if !is_sse {
             return self.respond_document(
-                &mut state,
+                fields,
+                state,
                 outputs,
                 expected_choices,
                 F::PRESERVE_CHOICE,
@@ -240,13 +247,14 @@ impl StopCriteria {
             );
         }
 
-        self.respond_stream(&mut state, outputs, expected_choices, |out| {
+        self.respond_stream(fields, state, outputs, expected_choices, |out| {
             fields.render_sse(out)
         })
     }
 
-    fn respond_document(
+    fn respond_document<F: GenerationFields>(
         &self,
+        fields: &F,
         state: &mut StopState,
         outputs: &[Output],
         expected_choices: usize,
@@ -394,11 +402,12 @@ impl StopCriteria {
             return Response::finished(format_document(&rebuilt).to_http1_bytes());
         }
 
-        continuing(Response::more(Vec::new()), state, false)
+        continuing(Response::more(Vec::new()), &(fields, state), false)
     }
 
-    fn respond_stream(
+    fn respond_stream<F: GenerationFields>(
         &self,
+        fields: &F,
         state: &mut StopState,
         outputs: &[Output],
         expected_choices: usize,
@@ -561,7 +570,7 @@ impl StopCriteria {
             bytes.extend_from_slice(http::FINAL_CHUNK);
             return Response::finished(bytes);
         }
-        continuing(Response::more(bytes), state, true)
+        continuing(Response::more(bytes), &(fields, state), true)
     }
 }
 
