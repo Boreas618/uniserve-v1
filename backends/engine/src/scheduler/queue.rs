@@ -66,14 +66,15 @@ struct Owner {
 }
 
 /// A request handed to the executor for its group's stamp: its owner and the owner's group, the
-/// request, and the requests of its owner submitted after it, which wait behind it.
+/// request, and the requests of its owner submitted after it, which wait behind it (each paired
+/// with whether it requires worker stamping when released).
 #[derive(Debug)]
 struct Stamping {
     /// The owner the request acts for; `None` for the give-up of a store's copy, which names none.
     owner: Option<OwnerId>,
     group: GroupId,
     request: runtime::Request,
-    following: Vec<runtime::Request>,
+    following: Vec<(runtime::Request, bool)>,
 }
 
 /// The size of a context class's block as the completion bounds read it: the pages of one block,
@@ -91,6 +92,9 @@ pub(super) struct Pair {
     held: Vec<runtime::Request>,
     /// Requests passed to the executor for a stamp, by the number they wait under.
     stamping: BTreeMap<u64, Stamping>,
+    /// FIFO index of `stamping` keys bucketed by `owner_of(&request)` so [`Pair::stamped`]
+    /// matches returned requests in O(1) amortized instead of scanning every in-flight stamp.
+    stamping_by_owner: HashMap<Option<OwnerId>, VecDeque<u64>>,
     /// Requests queued for each group's stamp, passed to the executor in one call per group
     /// before any `map`, after every message and at the end of every step ([`Pair::flush`]).
     pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
@@ -121,10 +125,10 @@ pub(super) struct Pair {
     /// before it, so a block a request just gave up is evicted rather than refused as still held.
     behind_stamps: Vec<(Vec<u64>, Vec<OwnerId>, runtime::Request)>,
     /// Per owner, its group and its requests from the first that gives up blocks (`Release`,
-    /// `Lend`) submitted while a `Grow` of the owner was unanswered, in order: they wait until no
-    /// `Grow` of the owner submitted before them is held or outstanding ([`Pair::post`]), or
-    /// until the owner's `Detach`.
-    behind_grows: HashMap<OwnerId, (GroupId, Vec<runtime::Request>)>,
+    /// `Lend`) submitted while a `Grow` of the owner was unanswered, in order (each paired with
+    /// whether it requires worker stamping): they wait until no `Grow` of the owner submitted
+    /// before them is held or outstanding ([`Pair::post`]), or until the owner's `Detach`.
+    behind_grows: HashMap<OwnerId, (GroupId, Vec<(runtime::Request, bool)>)>,
     /// The owner whose pages each clone's copy fills, by the number of its `Clone`: the copy's
     /// `Finish` names that number, and its answer enters the filled pages under the owner's slot.
     filling: HashMap<u64, OwnerId>,
@@ -211,6 +215,7 @@ impl Pair {
             queue,
             held: Vec::new(),
             stamping: BTreeMap::new(),
+            stamping_by_owner: HashMap::new(),
             pending_stamps: Vec::new(),
             outstanding: HashMap::new(),
             unanswered_items: HashMap::new(),
@@ -461,18 +466,21 @@ impl Pair {
             self.behind_stamps.push((waits, growing, request));
             return;
         }
-        self.enqueue(request, owner.zip(group));
+        self.enqueue(request, owner.zip(group), true);
     }
 
     /// Submits a `Request::Commit` whose blocks were populated synchronously by
-    /// `Completion::Imported` rather than a worker GPU batch, bypassing worker stamping so
-    /// `after` remains empty as required by `BufferPool`'s imported-block promotion path.
+    /// `Completion::Imported` rather than a worker GPU batch, preserving per-owner causal
+    /// ordering behind any pending `Grow` or in-flight `Stamp` while keeping `after` empty as
+    /// required by `BufferPool`'s imported-block promotion path.
     pub(super) fn submit_unstamped_commit(&mut self, request: runtime::Request) {
         debug_assert!(matches!(
             &request,
             runtime::Request::Commit { after, .. } if after.is_empty()
         ));
-        self.held.push(request);
+        let owner = super::types::owner_of(&request);
+        let group = owner.and_then(|owner| self.group_of(owner));
+        self.enqueue(request, owner.zip(group), false);
     }
 
     /// Submits `keys` for eviction in as few `Request::Evict` batches as the ring allows (each
@@ -561,51 +569,66 @@ impl Pair {
 
     /// Queues `request` of `owned` (its owner and the owner's group, if it names one) behind the
     /// owner's requests waiting for its growth, behind its request being stamped, behind its
-    /// unanswered `Grow`s when it gives up blocks, for its own stamp, or to be written.
-    fn enqueue(&mut self, request: runtime::Request, owned: Option<(OwnerId, GroupId)>) {
+    /// unanswered `Grow`s when it gives up blocks, for its own stamp (when `allow_stamp` is true),
+    /// or to be written.
+    fn enqueue(
+        &mut self,
+        request: runtime::Request,
+        owned: Option<(OwnerId, GroupId)>,
+        allow_stamp: bool,
+    ) {
         if let Some((owner, _)) = owned
             && matches!(request, runtime::Request::Detach { .. })
             && let Some((group, waiting)) = self.behind_grows.remove(&owner)
         {
             // The owner's requests that waited for its growth go ahead of its `Detach`, in order.
-            for earlier in waiting {
-                self.enqueue_after_growth(earlier, owner, group);
+            for (earlier, stamp) in waiting {
+                self.enqueue_after_growth(earlier, owner, group, stamp);
             }
             self.growth_ended(owner);
         }
         if let Some((owner, group)) = owned {
             // One owner's requests reach the pool in the order they were submitted.
             if let Some((_, waiting)) = self.behind_grows.get_mut(&owner) {
-                waiting.push(request);
+                waiting.push((request, allow_stamp));
                 return;
             }
             if gives_up(&request) && self.grows_unanswered(owner) {
-                self.behind_grows.insert(owner, (group, vec![request]));
+                self.behind_grows
+                    .insert(owner, (group, vec![(request, allow_stamp)]));
                 return;
             }
-            self.enqueue_after_growth(request, owner, group);
+            self.enqueue_after_growth(request, owner, group, allow_stamp);
             return;
         }
         self.held.push(request);
     }
 
     /// Queues `request` of `owner` on `group`, which waits for none of the owner's growth: behind
-    /// the owner's request being stamped, for its own stamp, or to be written.
-    fn enqueue_after_growth(&mut self, request: runtime::Request, owner: OwnerId, group: GroupId) {
-        let stamped = matches!(
-            request,
-            runtime::Request::Release { .. }
-                | runtime::Request::Commit { .. }
-                | runtime::Request::Lend { .. }
-                | runtime::Request::Detach { .. }
-        );
+    /// the owner's request being stamped, for its own stamp (when `allow_stamp` is true), or to
+    /// be written.
+    fn enqueue_after_growth(
+        &mut self,
+        request: runtime::Request,
+        owner: OwnerId,
+        group: GroupId,
+        allow_stamp: bool,
+    ) {
+        let stamped = allow_stamp
+            && matches!(
+                request,
+                runtime::Request::Release { .. }
+                    | runtime::Request::Commit { .. }
+                    | runtime::Request::Lend { .. }
+                    | runtime::Request::Detach { .. }
+            );
         if let Some(key) = self.latest_stamping(owner)
             && let Some(waiting) = self.stamping.get_mut(&key)
             // A stamped request behind a stamp nothing else waits for is stamped after it by the
             // same group, whose stamps return in order: it waits for no return.
             && !(stamped && waiting.following.is_empty())
         {
-            waiting.following.push(request);
+            waiting.following.push((request, allow_stamp));
             return;
         }
         if stamped {
@@ -650,8 +673,8 @@ impl Pair {
             let Some((group, requests)) = self.behind_grows.remove(&owner) else {
                 continue;
             };
-            for request in requests {
-                self.enqueue(request, Some((owner, group)));
+            for (request, allow_stamp) in requests {
+                self.enqueue(request, Some((owner, group)), allow_stamp);
             }
             if !self.behind_grows.contains_key(&owner) {
                 self.growth_ended(owner);
@@ -690,6 +713,7 @@ impl Pair {
     fn hand(&mut self, owner: Option<OwnerId>, group: GroupId, request: runtime::Request) {
         let key = self.next_submission;
         self.next_submission += 1;
+        let owner_key = super::types::owner_of(&request);
         match self
             .pending_stamps
             .iter_mut()
@@ -698,6 +722,10 @@ impl Pair {
             Some((_, queued)) => queued.push(request.clone()),
             None => self.pending_stamps.push((group, vec![request.clone()])),
         }
+        self.stamping_by_owner
+            .entry(owner_key)
+            .or_default()
+            .push_back(key);
         self.stamping.insert(
             key,
             Stamping {
@@ -726,19 +754,29 @@ impl Pair {
                 .map(std::mem::take)
                 .unwrap_or_default();
             // The earliest stamp asked for the request: stamps return in the order they were asked,
-            // so it is usually the first key, however many a step's end asked for.
-            let key = self
-                .stamping
-                .iter()
-                .find(|(_, waiting)| same_ignoring_stamps(&waiting.request, &request))
-                .map(|(key, _)| *key);
-            let Some(key) = key else {
+            // so bucketing by `owner_of(&request)` finds it at the front in O(1) with zero clones.
+            let owner_key = super::types::owner_of(&request);
+            let matched = self.stamping_by_owner.get(&owner_key).and_then(|queue| {
+                queue.iter().enumerate().find_map(|(pos, &key)| {
+                    self.stamping
+                        .get(&key)
+                        .filter(|waiting| same_ignoring_stamps(&waiting.request, &request))
+                        .map(|_| (pos, key))
+                })
+            });
+            let Some((pos, key)) = matched else {
                 if let Some(after) = stamps_of(&mut request) {
                     *after = stamps;
                 }
                 self.held.push(request);
                 continue;
             };
+            if let Some(queue) = self.stamping_by_owner.get_mut(&owner_key) {
+                queue.remove(pos);
+                if queue.is_empty() {
+                    self.stamping_by_owner.remove(&owner_key);
+                }
+            }
             if let Some(mut waiting) = self.stamping.remove(&key) {
                 if let Some(after) = stamps_of(&mut waiting.request) {
                     after.extend(stamps);
@@ -755,8 +793,8 @@ impl Pair {
         for (key, owner, group, following) in followed {
             let owned = owner.map(|owner| (owner, group));
             let before_next = self.next_submission;
-            for request in following {
-                self.enqueue(request, owned);
+            for (request, allow_stamp) in following {
+                self.enqueue(request, owned, allow_stamp);
             }
             self.stamp_followed(key, owner, before_next);
         }
@@ -1247,12 +1285,15 @@ impl Pair {
             .stamping
             .values()
             .filter(|waiting| waiting.owner == Some(owner))
-            .flat_map(|waiting| std::iter::once(&waiting.request).chain(&waiting.following))
+            .flat_map(|waiting| {
+                std::iter::once(&waiting.request)
+                    .chain(waiting.following.iter().map(|(req, _)| req))
+            })
             .chain(
                 self.behind_grows
                     .get(&owner)
                     .into_iter()
-                    .flat_map(|(_, waiting)| waiting.iter()),
+                    .flat_map(|(_, waiting)| waiting.iter().map(|(req, _)| req)),
             )
             .chain(
                 self.held
@@ -1266,6 +1307,9 @@ impl Pair {
     /// Drops each record of [`Pair::given_up`] written no later than every request of its owner
     /// still outstanding: it supersedes no completion still to be read.
     fn prune_given_up(&mut self) {
+        if self.given_up.is_empty() {
+            return;
+        }
         let mut earliest: HashMap<OwnerId, u64> = HashMap::new();
         for (&number, (owner, request, _)) in &self.outstanding {
             // A `Grow` acts for each of its items' owners, until their items are answered.
@@ -1560,17 +1604,91 @@ fn record_bytes(ring: usize, fields: usize) -> usize {
         .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
 }
 
-/// Whether two requests are the same but for their stamps.
+/// Whether two requests are the same but for their stamps, without cloning.
 fn same_ignoring_stamps(one: &runtime::Request, other: &runtime::Request) -> bool {
-    let mut one = one.clone();
-    let mut other = other.clone();
-    if let Some(after) = stamps_of(&mut one) {
-        after.clear();
+    match (one, other) {
+        (
+            runtime::Request::Detach { owner: oa, .. },
+            runtime::Request::Detach { owner: ob, .. },
+        ) => oa == ob,
+        (
+            runtime::Request::Release {
+                owner: oa,
+                class: ca,
+                at: aa,
+                count: na,
+                ..
+            },
+            runtime::Request::Release {
+                owner: ob,
+                class: cb,
+                at: ab,
+                count: nb,
+                ..
+            },
+        ) => oa == ob && ca == cb && aa == ab && na == nb,
+        (
+            runtime::Request::Commit {
+                owner: oa,
+                class: ca,
+                at: aa,
+                key: ka,
+                tokens: ta,
+                ..
+            },
+            runtime::Request::Commit {
+                owner: ob,
+                class: cb,
+                at: ab,
+                key: kb,
+                tokens: tb,
+                ..
+            },
+        ) => oa == ob && ca == cb && aa == ab && ka == kb && ta == tb,
+        (
+            runtime::Request::Lend {
+                owner: oa,
+                lease: la,
+                ..
+            },
+            runtime::Request::Lend {
+                owner: ob,
+                lease: lb,
+                ..
+            },
+        ) => oa == ob && la == lb,
+        (
+            runtime::Request::Finish {
+                copy: ca, ok: oa, ..
+            },
+            runtime::Request::Finish {
+                copy: cb, ok: ob, ..
+            },
+        ) => ca == cb && oa == ob,
+        (
+            runtime::Request::Replicate {
+                owner: oa,
+                class: ca,
+                at: aa,
+                from: fa,
+                group: ga,
+                ..
+            },
+            runtime::Request::Replicate {
+                owner: ob,
+                class: cb,
+                at: ab,
+                from: fb,
+                group: gb,
+                ..
+            },
+        ) => oa == ob && ca == cb && aa == ab && fa == fb && ga == gb,
+        (
+            runtime::Request::Moved { id: ia, ok: oa, .. },
+            runtime::Request::Moved { id: ib, ok: ob, .. },
+        ) => ia == ib && oa == ob,
+        _ => one == other,
     }
-    if let Some(after) = stamps_of(&mut other) {
-        after.clear();
-    }
-    one == other
 }
 
 /// Whether `request` gives up blocks its owner holds, which a `Grow` of the owner submitted
@@ -1852,5 +1970,163 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, vec![MAX_EVICT_KEYS, MAX_EVICT_KEYS, 5]);
+    }
+
+    #[test]
+    fn unstamped_commit_respects_owner_stamp_ordering_and_stays_unstamped() {
+        let (mut pair, mut pool) = test_pair();
+        let owner = OwnerId(42);
+        let group = GroupId(0);
+        let key = storage::Key([9u8; 32]);
+
+        pair.submit(runtime::Request::Attach { owner, group });
+        pair.post().unwrap();
+        let _ = drain_pool(&mut pool);
+
+        let release = runtime::Request::Release {
+            owner,
+            class: 0,
+            at: 0,
+            count: 1,
+            after: Vec::new(),
+        };
+        pair.submit(release.clone());
+        pair.submit_unstamped_commit(runtime::Request::Commit {
+            owner,
+            class: 0,
+            at: 1,
+            key,
+            tokens: 16,
+            after: Vec::new(),
+        });
+        pair.post().unwrap();
+        assert!(
+            drain_pool(&mut pool).is_empty(),
+            "unstamped commit must wait behind the same owner's in-flight Release stamp"
+        );
+
+        let mut stamped_release = release;
+        if let Some(after) = stamps_of(&mut stamped_release) {
+            after.push((group, 5));
+        }
+        pair.stamped(vec![stamped_release]);
+        pair.post().unwrap();
+
+        let written = drain_pool(&mut pool);
+        assert_eq!(written.len(), 2);
+        assert!(matches!(written[0], runtime::Request::Release { .. }));
+        assert!(matches!(
+            written[1],
+            runtime::Request::Commit { ref after, .. } if after.is_empty()
+        ));
+    }
+
+    #[test]
+    fn same_ignoring_stamps_matches_all_stamped_variants_without_cloning() {
+        let group = GroupId(2);
+        let cases: Vec<(runtime::Request, runtime::Request)> = vec![
+            (
+                runtime::Request::Detach {
+                    owner: OwnerId(1),
+                    after: vec![],
+                },
+                runtime::Request::Detach {
+                    owner: OwnerId(1),
+                    after: vec![(group, 7)],
+                },
+            ),
+            (
+                runtime::Request::Release {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 2,
+                    count: 3,
+                    after: vec![],
+                },
+                runtime::Request::Release {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 2,
+                    count: 3,
+                    after: vec![(group, 8)],
+                },
+            ),
+            (
+                runtime::Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 2,
+                    key: storage::Key([3u8; 32]),
+                    tokens: 16,
+                    after: vec![],
+                },
+                runtime::Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 2,
+                    key: storage::Key([3u8; 32]),
+                    tokens: 16,
+                    after: vec![(group, 9)],
+                },
+            ),
+            (
+                runtime::Request::Lend {
+                    owner: OwnerId(1),
+                    lease: 100,
+                    after: vec![],
+                },
+                runtime::Request::Lend {
+                    owner: OwnerId(1),
+                    lease: 100,
+                    after: vec![(group, 10)],
+                },
+            ),
+            (
+                runtime::Request::Finish {
+                    copy: runtime::RequestId(4),
+                    ok: true,
+                    after: vec![],
+                },
+                runtime::Request::Finish {
+                    copy: runtime::RequestId(4),
+                    ok: true,
+                    after: vec![(group, 11)],
+                },
+            ),
+            (
+                runtime::Request::Replicate {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 2,
+                    from: 1,
+                    group,
+                    after: vec![],
+                },
+                runtime::Request::Replicate {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 2,
+                    from: 1,
+                    group,
+                    after: vec![(group, 12)],
+                },
+            ),
+            (
+                runtime::Request::Moved {
+                    id: 5,
+                    ok: true,
+                    after: vec![],
+                },
+                runtime::Request::Moved {
+                    id: 5,
+                    ok: true,
+                    after: vec![(group, 13)],
+                },
+            ),
+        ];
+        for (a, b) in &cases {
+            assert!(same_ignoring_stamps(a, b), "expected match: {a:?} vs {b:?}");
+        }
+        assert!(!same_ignoring_stamps(&cases[0].0, &cases[1].0));
     }
 }
