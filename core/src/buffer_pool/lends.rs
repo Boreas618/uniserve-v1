@@ -413,7 +413,11 @@ impl BufferPool {
                         f_bid_count(blocks@[i as int]),
                     );
                     lemma_bid_seq_count_suffix_step(blocks@, i as int);
-                    assert(held_at(self.ghost_held@, blocks@[i as int]) >= 1);
+                    let b_i = blocks@[i as int];
+                    assert(held_at(old(self).ghost_priv@, b_i) <= held_at(old(self).ghost_held@, b_i));
+                    assert(held_at(old(self).ghost_commit@, b_i) <= held_at(old(self).ghost_held@, b_i));
+                    assert(held_at(self.ghost_held@, b_i) >= 1);
+                    assert(held_at(self.ghost_commit@, b_i) < held_at(self.ghost_held@, b_i));
                 }
                 self.reclaim(blocks[i]);
                 proof {
@@ -1725,6 +1729,7 @@ impl BufferPool {
     /// none take blocks, and the owner takes no other request until the task ends. A lender of
     /// this pool (`lender.endpoint` absent) must have its lend standing, or the import fails at
     /// once; its blocks at the same positions are what the task reads, and holds (R9).
+    #[verifier::spinoff_prover]
     pub(crate) fn import(
         &mut self,
         queue: QueueId,
@@ -3337,7 +3342,13 @@ impl BufferPool {
             ));
         }
 
+        proof {
+            reveal(super::imported_by_block_wf);
+        }
+        let ghost pre_imp_fwd = self.imported_sources.map_view();
+        let ghost pre_imp_rev = self.imported_by_block.map_view();
         let removed = self.imported_sources.remove(&imp_key);
+        let _ = self.imported_by_block.remove(&block);
         let _ = (client, removed);
         let mut entry = Entry {
             class: 0,
@@ -3577,7 +3588,42 @@ impl BufferPool {
                 Some(block),
             );
 
-            // 6. `imported_sources_wf`: strict subsequence of pre-existing valid entries.
+            // 6. `imported_sources_wf` and `imported_by_block_wf`: strict subsequence of valid entries.
+            reveal(super::imported_by_block_wf);
+            assert(self.imported_sources.map_view() =~= pre_imp_fwd.remove(imp_key));
+            assert(self.imported_by_block.map_view() =~= pre_imp_rev.remove(block));
+            assert(super::imported_by_block_wf(
+                self.imported_sources.map_view(),
+                self.imported_by_block,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.imported_sources.map_view().dom().contains(k2)
+                implies (
+                    self.imported_by_block.map_view().dom().contains(self.imported_sources.map_view()[k2])
+                    && self.imported_by_block.map_view()[self.imported_sources.map_view()[k2]] == k2
+                ) by {
+                    assert(k2 != imp_key);
+                    assert(pre_imp_fwd.dom().contains(k2));
+                    assert(pre_imp_rev.dom().contains(pre_imp_fwd[k2]));
+                    assert(pre_imp_rev[pre_imp_fwd[k2]] == k2);
+                    assert(pre_imp_fwd.dom().contains(imp_key));
+                    assert(pre_imp_fwd[imp_key] == block);
+                    assert(pre_imp_rev[block] == imp_key);
+                    assert(pre_imp_fwd[k2] != block);
+                };
+                assert forall|b2: BlockId|
+                    #[trigger] self.imported_by_block.map_view().dom().contains(b2)
+                implies (
+                    self.imported_sources.map_view().dom().contains(self.imported_by_block.map_view()[b2])
+                    && self.imported_sources.map_view()[self.imported_by_block.map_view()[b2]] == b2
+                ) by {
+                    assert(b2 != block);
+                    assert(pre_imp_rev.dom().contains(b2));
+                    assert(pre_imp_fwd.dom().contains(pre_imp_rev[b2]));
+                    assert(pre_imp_fwd[pre_imp_rev[b2]] == b2);
+                    assert(pre_imp_rev[b2] != imp_key);
+                };
+            };
             self.imported_sources.lemma_wf_lens();
             reveal(imported_sources_wf);
             assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
@@ -3662,31 +3708,8 @@ impl BufferPool {
             return Err(Cause::Position);
         }
 
-        // Locate the unique `imported_sources` entry backing `bid` (`imp <= 1`).
-        let mut found_imp: Option<ImportSourceKey> = None;
-        let mut ii: usize = 0;
-        while ii < self.imported_sources.len()
-            invariant
-                self.inv(),
-                *self == *old(self),
-                0 <= ii <= self.imported_sources.keys_spec().len(),
-                match found_imp {
-                    Some(k) => self.imported_sources.dom_spec().contains(k)
-                        && self.imported_sources.map_view()[k] == bid,
-                    None => true,
-                },
-            decreases self.imported_sources.keys_spec().len() - ii,
-        {
-            if *self.imported_sources.val_at(ii) == bid {
-                let k = *self.imported_sources.key_at(ii);
-                proof {
-                    self.imported_sources.lemma_map_view_at(ii as int);
-                }
-                found_imp = Some(k);
-                break;
-            }
-            ii = ii + 1;
-        }
+        // Locate the unique `imported_sources` entry backing `bid` in O(1) (`imp <= 1`).
+        let found_imp = self.imported_source_key(bid);
         let imp_key = match found_imp {
             Some(k) if k.client == client && k.class == class => k,
             _ => return Err(Cause::Position),

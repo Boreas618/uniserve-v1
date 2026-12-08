@@ -157,8 +157,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="            if k != idx {\n                let cell = row[k];\n                if !matches!(cell, Cell::Empty) {",
-                new="            if false && k != idx {\n                let cell = row[k];\n                if !matches!(cell, Cell::Empty) {",
+                old="            if prev < row.len() && prev != idx {\n                let cell = row[prev];\n                if !matches!(cell, Cell::Empty) {",
+                new="            if false && prev < row.len() && prev != idx {\n                let cell = row[prev];\n                if !matches!(cell, Cell::Empty) {",
             ),
         ),
         workload="snapshots",

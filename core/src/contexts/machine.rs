@@ -43,6 +43,7 @@ impl Contexts {
             };
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
     }
 }
@@ -76,6 +77,7 @@ impl Contexts {
             };
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         out
     }
@@ -240,12 +242,17 @@ impl Contexts {
         self.shared.len()
     }
 
-    /// The shared blocks group `group` knows, by digest (empty for an unknown group).
-    pub fn shared_blocks(&self, group: usize) -> Vec<(crate::key::Key, &Shared)> {
-        match self.shared.get(group) {
-            Some(map) => map.iter().map(|(k, v)| (*k, v)).collect(),
-            None => Vec::new(),
-        }
+    /// Zero-allocation iterator over the shared blocks group `group` knows, by digest
+    /// (empty for an unknown group).
+    pub fn shared_blocks(
+        &self,
+        group: usize,
+    ) -> impl ExactSizeIterator<Item = (crate::key::Key, &Shared)> + '_ {
+        let (keys, vals) = match self.shared.get(group) {
+            Some(map) => (map.keys(), map.vals()),
+            None => (&[][..], &[][..]),
+        };
+        keys.iter().zip(vals.iter()).map(|(k, v)| (*k, v))
     }
 
     /// Number of running-request table cells in `group` holding the shared block under `digest`
@@ -277,9 +284,13 @@ impl Contexts {
             .unwrap_or(0)
     }
 
-    /// The blocks the host tier holds, by digest.
-    pub fn tier_blocks(&self) -> Vec<(crate::key::Key, &Shared)> {
-        self.tier.iter().map(|(k, v)| (*k, v)).collect()
+    /// Zero-allocation iterator over the blocks the host tier holds, by digest.
+    pub fn tier_blocks(&self) -> impl ExactSizeIterator<Item = (crate::key::Key, &Shared)> + '_ {
+        self.tier
+            .keys()
+            .iter()
+            .zip(self.tier.vals().iter())
+            .map(|(k, v)| (*k, v))
     }
 
     /// Number of steps currently in flight for `request` (`0` if out of range).

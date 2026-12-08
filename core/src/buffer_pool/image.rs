@@ -850,6 +850,123 @@ fn imported_sources_from_tuples(
     pairs_into_map(converted)
 }
 
+/// Builds the O(1) reverse index `BlockId -> ImportSourceKey` from `imported_sources`,
+/// failing if two distinct keys reference the same block (which violates `imp <= 1`).
+fn build_imported_by_block(
+    imported_sources: &DenseMap<ImportSourceKey, BlockId>,
+) -> (res: Result<DenseMap<BlockId, ImportSourceKey>, String>)
+    requires
+        imported_sources.wf(),
+    ensures
+        match res {
+            Ok(rev) => {
+                &&& rev.wf()
+                &&& super::imported_by_block_wf(imported_sources.map_view(), rev)
+            }
+            Err(_) => true,
+        },
+{
+    proof {
+        imported_sources.lemma_wf_lens();
+    }
+    let mut rev: DenseMap<BlockId, ImportSourceKey> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < imported_sources.len()
+        invariant
+            imported_sources.wf(),
+            imported_sources.keys_spec().len() == imported_sources.vals_spec().len(),
+            rev.wf(),
+            0 <= i <= imported_sources.keys_spec().len(),
+            forall|j: int|
+                0 <= j < i ==> (
+                    rev.map_view().dom().contains(#[trigger] imported_sources.vals_spec()[j])
+                    && rev.map_view()[imported_sources.vals_spec()[j]] == imported_sources.keys_spec()[j]
+                ),
+            forall|b: BlockId| #[trigger] rev.map_view().dom().contains(b) ==> exists|j: int|
+                0 <= j < i
+                    && imported_sources.keys_spec()[j] == rev.map_view()[b]
+                    && imported_sources.vals_spec()[j] == b,
+        decreases imported_sources.keys_spec().len() - i,
+    {
+        let key = *imported_sources.key_at(i);
+        let bid = *imported_sources.val_at(i);
+        if rev.contains_key(&bid) {
+            return Err("imported_sources maps two keys to the same block".to_owned());
+        }
+        let ghost pre_rev = rev.map_view();
+        let ghost old_i = i as int;
+        let _ = rev.insert(bid, key);
+        i = i + 1;
+        proof {
+            assert(rev.map_view() =~= pre_rev.insert(bid, key));
+            assert forall|j: int|
+                0 <= j < i implies (
+                    rev.map_view().dom().contains(#[trigger] imported_sources.vals_spec()[j])
+                    && rev.map_view()[imported_sources.vals_spec()[j]] == imported_sources.keys_spec()[j]
+                )
+            by {
+                if j < old_i {
+                    let b = imported_sources.vals_spec()[j];
+                    assert(pre_rev.dom().contains(b));
+                    assert(pre_rev[b] == imported_sources.keys_spec()[j]);
+                    assert(b != bid);
+                } else {
+                    assert(j == old_i);
+                    assert(imported_sources.vals_spec()[old_i] == bid);
+                    assert(imported_sources.keys_spec()[old_i] == key);
+                }
+            };
+            assert forall|b: BlockId| #[trigger] rev.map_view().dom().contains(b) implies exists|j: int|
+                0 <= j < i
+                    && imported_sources.keys_spec()[j] == rev.map_view()[b]
+                    && imported_sources.vals_spec()[j] == b
+            by {
+                if b == bid {
+                    assert(imported_sources.keys_spec()[old_i] == key);
+                    assert(imported_sources.vals_spec()[old_i] == bid);
+                } else {
+                    assert(pre_rev.dom().contains(b));
+                    let j = choose|j: int|
+                        0 <= j < old_i
+                            && imported_sources.keys_spec()[j] == pre_rev[b]
+                            && imported_sources.vals_spec()[j] == b;
+                    assert(0 <= j < i);
+                }
+            };
+        }
+    }
+    proof {
+        reveal(super::imported_by_block_wf);
+        assert forall|k: ImportSourceKey|
+            #[trigger] imported_sources.map_view().dom().contains(k)
+        implies (
+            rev.map_view().dom().contains(imported_sources.map_view()[k])
+            && rev.map_view()[imported_sources.map_view()[k]] == k
+        ) by {
+            let j = choose|j: int|
+                0 <= j < imported_sources.keys_spec().len()
+                    && imported_sources.keys_spec()[j] == k;
+            imported_sources.lemma_map_view_at(j);
+            let b = imported_sources.vals_spec()[j];
+            assert(b == imported_sources.map_view()[k]);
+            assert(rev.map_view().dom().contains(b));
+        };
+        assert forall|b: BlockId|
+            #[trigger] rev.map_view().dom().contains(b)
+        implies (
+            imported_sources.map_view().dom().contains(rev.map_view()[b])
+            && imported_sources.map_view()[rev.map_view()[b]] == b
+        ) by {
+            let j = choose|j: int|
+                0 <= j < imported_sources.keys_spec().len()
+                    && imported_sources.keys_spec()[j] == rev.map_view()[b]
+                    && imported_sources.vals_spec()[j] == b;
+            imported_sources.lemma_map_view_at(j);
+        };
+    }
+    Ok(rev)
+}
+
 /// Validates every block id in `imported_sources` lies in `0..num_blocks`.
 fn check_imported_sources(
     pairs: &Vec<(ImportSourceTuple, BlockId)>,
@@ -1135,7 +1252,11 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
                 if seen.contains_key(&(run.region, u)) {
                     return false;
                 }
+                let ghost pre_seen = seen.dom_spec();
                 let _ = seen.insert((run.region, u), true);
+                proof {
+                    assert(seen.dom_spec() =~= pre_seen.insert((run.region, u)));
+                }
                 u = u + 1;
             }
             proof {
@@ -1695,6 +1816,7 @@ impl BufferPool {
         let lends = pairs_into_map(raw_lends);
         let imports = pairs_into_map(raw_imports);
         let imported_sources = imported_sources_from_tuples(raw_imported_sources);
+        let imported_by_block = build_imported_by_block(&imported_sources)?;
         let borrows = pairs_into_map(raw_borrows);
         let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         let placing = pairs_into_map(raw_placing);
@@ -1731,6 +1853,7 @@ impl BufferPool {
             lends,
             imports,
             imported_sources,
+            imported_by_block,
             next_block_uid: raw_next_block_uid,
             borrows,
             ledgers,
@@ -1741,6 +1864,8 @@ impl BufferPool {
             mapped,
             unpublished: DenseMap::new(),
             asked: FifoQueue::new(),
+            active_maintenance: None,
+            pending_maintenance: FifoQueue::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
@@ -1750,6 +1875,7 @@ impl BufferPool {
             ghost_closing: Ghost(None),
         };
         proof {
+            reveal(super::pending_maintenance_wf);
             assert(pool.state() == snap_state);
             assert(pool.struct_inv());
             assert(super::ghost_held_empty_map(pool.ghost_held@));
@@ -2002,6 +2128,9 @@ impl BufferPool {
         // ledgers.
         if self.asked.iter().next().is_some() {
             return Err("outputs for the backend wait to be taken".to_owned());
+        }
+        if self.has_pending_maintenance() {
+            return Err("maintenance work waits to finish".to_owned());
         }
         let mut ledgers = Vec::with_capacity(self.ledgers.len());
         for (name, ledger) in self.ledgers.iter() {
