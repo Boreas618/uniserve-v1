@@ -357,7 +357,7 @@ fn clear_cells(
     has_steps: bool,
     b: usize,
     indices: usize,
-    held: &mut DenseMap<Key, usize>,
+    held: &mut DenseMap<Key, u128>,
     unheld_named: &mut DenseMap<(usize, usize), usize>,
     shared: &DenseMap<Key, Shared>,
     holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
@@ -1024,7 +1024,7 @@ impl Contexts {
         }
 
         let mut shared: Vec<DenseMap<Key, Shared>> = Vec::new();
-        let mut held: Vec<DenseMap<Key, usize>> = Vec::new();
+        let mut held: Vec<DenseMap<Key, u128>> = Vec::new();
         let mut unheld_named: Vec<DenseMap<(usize, usize), usize>> = Vec::new();
         let mut tail_count: Vec<usize> = Vec::with_capacity(groups);
         let mut g: usize = 0;
@@ -1038,7 +1038,7 @@ impl Contexts {
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] shared@[gg]).wf()
                     && shared@[gg].map_view() == Map::<Key, Shared>::empty(),
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] held@[gg]).wf()
-                    && held@[gg].map_view() == Map::<Key, usize>::empty(),
+                    && held@[gg].map_view() == Map::<Key, u128>::empty(),
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] unheld_named@[gg]).wf()
                     && unheld_named@[gg].map_view() == Map::<(usize, usize), usize>::empty(),
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] tail_count@[gg]) == 0,
@@ -1098,7 +1098,7 @@ impl Contexts {
             assert(res.shared_inv());
             assert(res.id_index_inv());
             assert(0 * (res.decls@.len() as int) * (res.num_indices as int) == 0) by (nonlinear_arith);
-            assert(Contexts::cells_fit(res.reqs@.len() as int, res.decls@.len() as int, res.num_indices as int));
+            assert(Contexts::cells_fit(res.reqs@.len() as int, res.decls@.len() as int));
             assert forall|gg: int| 0 <= gg < res.shared@.len() implies {
                 &&& Contexts::group_held_ok(
                     #[trigger] res.held@[gg],
@@ -1223,7 +1223,7 @@ impl Contexts {
             ));
             assert(pre.reqs@[r as int] == req);
         }
-        let mut held_map: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_map: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g, &mut held_map);
         let mut unheld_map: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g, &mut unheld_map);
@@ -1427,7 +1427,7 @@ impl Contexts {
         }
         let r = self.first_free();
         if r == self.reqs.len()
-            && (r == usize::MAX || !cells_fit_exec(r + 1, self.decls.len(), self.num_indices))
+            && (r == usize::MAX || !cells_fit_exec(r + 1, self.decls.len()))
         {
             self.emit(Output::Rejected { reason: "add request: no slot" });
             return;
@@ -1997,7 +1997,7 @@ impl Contexts {
                 }
                 c = c + 1;
             }
-            if !cells_fit_exec(self.reqs.len(), ds.len(), self.num_indices) {
+            if !cells_fit_exec(self.reqs.len(), ds.len()) {
                 return Some("replace: declaration the layer cannot run");
             }
         }
@@ -2062,7 +2062,7 @@ impl Contexts {
                     assert(nd == old(self).decls@);
                 }
             };
-            assert(Contexts::cells_fit(count as int, contexts as int, self.num_indices as int)) by {
+            assert(Contexts::cells_fit(count as int, contexts as int)) by {
                 if arg.is_none() {
                     assert(contexts == old(self).decls@.len());
                 }
@@ -2151,7 +2151,7 @@ impl Contexts {
                 self.held@.len() == pre.shared@.len(),
                 self.holders@.len() == pre.shared@.len(),
                 self.unheld_named@.len() == pre.shared@.len(),
-                Contexts::cells_fit(count as int, contexts as int, indices as int),
+                Contexts::cells_fit(count as int, contexts as int),
                 forall|gg: int| 0 <= gg < pre.shared@.len() ==> Contexts::group_unheld_ok(
                     #[trigger] self.unheld_named@[gg],
                     self.shared@[gg].map_view(),
@@ -2191,7 +2191,7 @@ impl Contexts {
             }
             if matches!(req.state, RequestState::Running) {
                 let g = req.group;
-                let mut held_map: DenseMap<Key, usize> = DenseMap::new();
+                let mut held_map: DenseMap<Key, u128> = DenseMap::new();
                 self.held.set_and_swap(g, &mut held_map);
                 let mut unheld_map: DenseMap<(usize, usize), usize> = DenseMap::new();
                 self.unheld_named.set_and_swap(g, &mut unheld_map);

@@ -832,13 +832,13 @@ impl Contexts {
             reveal(Contexts::held_inv);
             assert(pre.held_inv());
         }
-        let mut held_g1: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_g1: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g1, &mut held_g1);
         let mut unheld_g1: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g1, &mut unheld_g1);
         let mut holders_g1: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g1 as int]);
 
-        let mut held_g2: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_g2: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g2, &mut held_g2);
         let mut unheld_g2: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g2, &mut unheld_g2);

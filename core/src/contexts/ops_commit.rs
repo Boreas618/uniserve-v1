@@ -936,7 +936,7 @@ impl Contexts {
         }
         let mut map: DenseMap<Key, Shared> = DenseMap::new();
         self.shared.set_and_swap(g, &mut map);
-        let mut held_map: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_map: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g, &mut held_map);
         let mut unheld_map: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g, &mut unheld_map);
@@ -1462,7 +1462,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         c: usize,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         rec: &Vec<Token>,
@@ -1661,7 +1661,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         end: usize,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         rec: &Vec<Token>,
@@ -1833,7 +1833,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         k: usize,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         rec: &Vec<Token>,
@@ -1914,6 +1914,8 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
             commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
     {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
         let ghost p = pre.reqs@[r];
         let ghost bi = b as int;
         let ghost ni = pre.num_indices as int;
@@ -2134,7 +2136,9 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             let _ = map.insert(d, entry);
             let _ = inserted.insert(d, ());
             proof {
-                assert(inserted.dom_spec() =~= ins0.insert(d));
+                assert(inserted.dom_spec() =~= ins0.insert(d)) by {
+                    reveal(crate::collections::seqs_to_map);
+                };
                 lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
             }
             published.push((c, k, block_key));
@@ -2155,7 +2159,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         prev_snap: Option<usize>,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         Ghost(rec): Ghost<Seq<Token>>,
@@ -2223,6 +2227,8 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
             row_snap_slot_ok(final(row)@, Some(new_snap), pre.num_indices as int),
     {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
         let ghost p = pre.reqs@[r];
         let ghost h0 = g_holders@;
         proof {
@@ -2253,6 +2259,11 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         let d = keys::snap_digest(ver, c, Ghost(pre.reqs@[r].salt@), Ghost(rec), Ghost(inputs), chain, boundary, b);
         let ghost m0 = map.map_view();
         let ghost tokens = rec.subrange(0, boundary as int);
+        proof {
+            assert(m0.contains_key(d) == map.dom_spec().contains(d)) by {
+                reveal(crate::collections::seqs_to_map);
+            };
+        }
         if map.contains_key(&d) {
             // The group holds the snapshot's key: the cell names the group's block, and the
             // request's own checkpoint there goes to the pool under the key all the same, which
@@ -2282,7 +2293,9 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             let _ = map.insert(d, entry);
             let _ = inserted.insert(d, ());
             proof {
-                assert(inserted.dom_spec() =~= ins0.insert(d));
+                assert(inserted.dom_spec() =~= ins0.insert(d)) by {
+                    reveal(crate::collections::seqs_to_map);
+                };
                 lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
                 lemma_group_unheld_insert_unnamed(
                     *unheld_map,

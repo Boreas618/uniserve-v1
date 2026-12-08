@@ -1547,7 +1547,7 @@ pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
         post.unheld_named@ == pre.unheld_named@,
         post.reqs@.len() == pre.reqs@.len()
             || (post.reqs@.len() > pre.reqs@.len()
-                && Contexts::cells_fit(post.reqs@.len() as int, post.decls@.len() as int, post.num_indices as int)),
+                && Contexts::cells_fit(post.reqs@.len() as int, post.decls@.len() as int)),
         forall|r: int, c: int, k: int|
             0 <= r < post.reqs@.len()
             && post.reqs@[r].state == RequestState::Running
@@ -1564,7 +1564,7 @@ pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
 {
     reveal(Contexts::held_inv);
     reveal(Contexts::group_held_ok);
-    assert(Contexts::cells_fit(post.reqs@.len() as int, post.decls@.len() as int, post.num_indices as int));
+    assert(Contexts::cells_fit(post.reqs@.len() as int, post.decls@.len() as int));
     assert forall|g: int| 0 <= g < post.shared@.len() implies {
         &&& Contexts::group_held_ok(
             #[trigger] post.held@[g],
@@ -1637,7 +1637,7 @@ pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
 }
 
 /// Any set of `(request, ctx, index)` cells lying inside `0..reqs × 0..decls × 0..indices` has
-/// cardinality strictly below `usize::MAX` under `cells_fit`.
+/// cardinality strictly below `u128::MAX` under `cells_fit(reqs, decls)` and `indices <= usize::MAX`.
 pub(crate) proof fn lemma_cells_card_lt_max(
     s: Set<(int, int, int)>,
     reqs: int,
@@ -1645,14 +1645,14 @@ pub(crate) proof fn lemma_cells_card_lt_max(
     indices: int,
 )
     requires
-        Contexts::cells_fit(reqs, decls, indices),
+        Contexts::cells_fit(reqs, decls),
         0 <= reqs,
         0 <= decls,
-        0 <= indices,
+        0 <= indices <= usize::MAX as int,
         forall|cell: (int, int, int)| #[trigger] s.contains(cell) ==>
             0 <= cell.0 < reqs && 0 <= cell.1 < decls && 0 <= cell.2 < indices,
     ensures
-        s.len() < usize::MAX as nat,
+        s.len() < u128::MAX as nat,
 {
     if reqs == 0 || decls == 0 || indices == 0 {
         assert(s =~= Set::empty());
@@ -1671,13 +1671,18 @@ pub(crate) proof fn lemma_cells_card_lt_max(
         };
         let img = s.map(f);
         let prod = reqs * decls * indices;
-        assert(0 <= prod && prod < usize::MAX as int) by (nonlinear_arith)
+        assert(usize::MAX as int <= u64::MAX as int);
+        assert(0 <= prod && prod < u128::MAX as int) by (nonlinear_arith)
             requires
                 reqs > 0,
                 decls > 0,
                 indices > 0,
                 prod == reqs * decls * indices,
-                reqs * decls * indices < usize::MAX as int;
+                reqs * decls <= usize::MAX as int,
+                indices <= usize::MAX as int,
+                usize::MAX as int <= u64::MAX as int,
+                u64::MAX as int == 0xffff_ffff_ffff_ffffint,
+                u128::MAX as int == 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffint;
         let rng = vstd::set_lib::set_int_range(0, prod);
         vstd::set_lib::lemma_int_range(0, prod);
         assert(img.subset_of(rng)) by {
@@ -1699,7 +1704,7 @@ pub(crate) proof fn lemma_cells_card_lt_max(
 /// The unheld named blocks under `(ver, ctx)` cannot outnumber the entries stored in `shared`.
 pub(crate) proof fn lemma_unheld_of_len_le_shared(
     shared: DenseMap<Key, Shared>,
-    held: Map<Key, usize>,
+    held: Map<Key, u128>,
     at: (usize, usize),
 )
     requires
@@ -1719,7 +1724,7 @@ pub(crate) proof fn lemma_group_unheld_insert_unnamed(
     unheld: DenseMap<(usize, usize), usize>,
     shared0: Map<Key, Shared>,
     shared1: Map<Key, Shared>,
-    held: Map<Key, usize>,
+    held: Map<Key, u128>,
     d: Key,
     entry: Shared,
 )
@@ -1744,7 +1749,7 @@ pub(crate) proof fn lemma_group_unheld_same_named(
     unheld: DenseMap<(usize, usize), usize>,
     shared0: Map<Key, Shared>,
     shared1: Map<Key, Shared>,
-    held: Map<Key, usize>,
+    held: Map<Key, u128>,
 )
     requires
         Contexts::group_unheld_ok(unheld, shared0, held),
@@ -1771,8 +1776,8 @@ pub(crate) proof fn lemma_group_unheld_unchanged(
     unheld: DenseMap<(usize, usize), usize>,
     shared0: Map<Key, Shared>,
     shared1: Map<Key, Shared>,
-    held0: Map<Key, usize>,
-    held1: Map<Key, usize>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
 )
     requires
         Contexts::group_unheld_ok(unheld, shared0, held0),
@@ -1793,7 +1798,7 @@ pub(crate) proof fn lemma_group_unheld_unchanged(
 pub(crate) proof fn lemma_group_unheld_empty(
     unheld: DenseMap<(usize, usize), usize>,
     shared: Map<Key, Shared>,
-    held: Map<Key, usize>,
+    held: Map<Key, u128>,
 )
     requires
         unheld.wf(),
@@ -1815,8 +1820,8 @@ pub(crate) proof fn lemma_group_unheld_can_inc(
     unheld: DenseMap<(usize, usize), usize>,
     shared0: Map<Key, Shared>,
     shared1: DenseMap<Key, Shared>,
-    held0: Map<Key, usize>,
-    held1: Map<Key, usize>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
     d: Key,
     at: (usize, usize),
 )
@@ -1843,7 +1848,7 @@ pub(crate) proof fn lemma_group_unheld_can_inc(
 pub(crate) proof fn lemma_group_unheld_can_dec(
     unheld: DenseMap<(usize, usize), usize>,
     shared: Map<Key, Shared>,
-    held: Map<Key, usize>,
+    held: Map<Key, u128>,
     d: Key,
     at: (usize, usize),
 )
@@ -1867,8 +1872,8 @@ pub(crate) proof fn lemma_group_unheld_add_key(
     unheld1: DenseMap<(usize, usize), usize>,
     shared0: Map<Key, Shared>,
     shared1: Map<Key, Shared>,
-    held0: Map<Key, usize>,
-    held1: Map<Key, usize>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
     d: Key,
     at: (usize, usize),
 )
@@ -1907,8 +1912,8 @@ pub(crate) proof fn lemma_group_unheld_remove_key(
     unheld1: DenseMap<(usize, usize), usize>,
     shared0: Map<Key, Shared>,
     shared1: Map<Key, Shared>,
-    held0: Map<Key, usize>,
-    held1: Map<Key, usize>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
     d: Key,
     at: (usize, usize),
 )
@@ -1940,46 +1945,24 @@ pub(crate) proof fn lemma_group_unheld_remove_key(
     };
 }
 
-/// Checks `Contexts::cells_fit(requests, contexts, indices)` without overflow.
-pub(super) fn cells_fit_exec(requests: usize, contexts: usize, indices: usize) -> (res: bool)
+/// Checks `Contexts::cells_fit(requests, contexts)` without overflow.
+pub(super) fn cells_fit_exec(requests: usize, contexts: usize) -> (res: bool)
     ensures
-        res <==> Contexts::cells_fit(requests as int, contexts as int, indices as int),
+        res <==> Contexts::cells_fit(requests as int, contexts as int),
 {
-    if requests == 0 || contexts == 0 || indices == 0 {
+    if contexts == 0 {
         proof {
-            assert((requests as int) * (contexts as int) * (indices as int) == 0) by (nonlinear_arith)
-                requires requests == 0 || contexts == 0 || indices == 0;
+            assert((requests as int) * (contexts as int) == 0) by (nonlinear_arith)
+                requires contexts == 0;
         }
         return true;
     }
-    if contexts > usize::MAX / indices {
-        proof {
-            assert((contexts as int) * (indices as int) > usize::MAX as int) by (nonlinear_arith)
-                requires
-                    indices >= 1,
-                    (contexts as int) > (usize::MAX as int) / (indices as int);
-            assert((requests as int) * (contexts as int) * (indices as int) >= (contexts as int) * (indices as int)) by (nonlinear_arith)
-                requires requests >= 1, contexts >= 1, indices >= 1;
-        }
-        return false;
-    }
+    let res = requests <= usize::MAX / contexts;
     proof {
-        assert(1 <= (contexts as int) * (indices as int) && (contexts as int) * (indices as int) <= usize::MAX as int) by (nonlinear_arith)
+        assert(res <==> (requests as int) * (contexts as int) <= usize::MAX as int) by (nonlinear_arith)
             requires
-                indices >= 1,
                 contexts >= 1,
-                (contexts as int) <= (usize::MAX as int) / (indices as int);
-    }
-    let per_req = contexts * indices;
-    let res = requests <= (usize::MAX - 1) / per_req;
-    proof {
-        assert(res <==> (requests as int) * (per_req as int) <= (usize::MAX as int) - 1) by (nonlinear_arith)
-            requires
-                per_req >= 1,
-                requests >= 1,
-                res <==> (requests as int) <= ((usize::MAX as int) - 1) / (per_req as int);
-        assert((requests as int) * (per_req as int) == (requests as int) * (contexts as int) * (indices as int)) by (nonlinear_arith)
-            requires per_req as int == (contexts as int) * (indices as int);
+                res <==> (requests as int) <= (usize::MAX as int) / (contexts as int);
     }
     res
 }
@@ -2030,7 +2013,7 @@ pub(super) fn dec_unheld_named(map: &mut DenseMap<(usize, usize), usize>, at: (u
 /// Records that cell `cell` (`(request, ctx, block_index)`) now holds `Cell::Shared(d)` in its
 /// group, updating both `held` and `unheld_named` in O(1) without saturation.
 pub(super) fn inc_held_cell(
-    held: &mut DenseMap<Key, usize>,
+    held: &mut DenseMap<Key, u128>,
     unheld_named: &mut DenseMap<(usize, usize), usize>,
     shared: &DenseMap<Key, Shared>,
     holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
@@ -2147,7 +2130,7 @@ pub(super) fn inc_held_cell(
                 vstd::set::lemma_set_insert_len(s0, cell);
                 assert(s1.len() == s0.len() + 1);
                 lemma_cells_card_lt_max(s1, bounds.0, bounds.1, bounds.2);
-                assert(cnt < usize::MAX);
+                assert(cnt < u128::MAX);
             }
             let _ = held.insert(d, cnt + 1);
             *holders = Ghost(holders_insert(old_h, d, cell));
@@ -2191,7 +2174,7 @@ pub(super) fn inc_held_cell(
 /// Records that cell `cell` (`(request, ctx, block_index)`) no longer holds `Cell::Shared(d)` in
 /// its group, updating both `held` and `unheld_named` in O(1) without saturation.
 pub(super) fn dec_held_cell(
-    held: &mut DenseMap<Key, usize>,
+    held: &mut DenseMap<Key, u128>,
     unheld_named: &mut DenseMap<(usize, usize), usize>,
     shared: &DenseMap<Key, Shared>,
     holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,

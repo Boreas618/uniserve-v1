@@ -1030,17 +1030,19 @@ impl Contexts {
 
     /// Per-group holder refcount invariant tying `held` (exec counts) to `holders` (ghost sets).
     /// Every recorded cell lies inside `0..reqs × 0..decls × 0..indices`, whose product stays
-    /// below `usize::MAX` (`cells_fit`), so a holder count never saturates.
+    /// below `u128::MAX` under `cells_fit(reqs, decls)` and `indices <= usize::MAX`, so a holder
+    /// count never saturates.
     #[verifier::opaque]
     pub open(crate) spec fn group_held_ok(
-        held: DenseMap<Key, usize>,
+        held: DenseMap<Key, u128>,
         holders: Map<Key, Set<(int, int, int)>>,
         reqs: int,
         decls: int,
         indices: int,
     ) -> bool {
         &&& held.wf()
-        &&& Self::cells_fit(reqs, decls, indices)
+        &&& 0 <= indices <= usize::MAX as int
+        &&& Self::cells_fit(reqs, decls)
         &&& forall|d: Key| #[trigger] holders.dom().contains(d) ==> {
             let s = holders[d];
             &&& s.finite()
@@ -1067,7 +1069,7 @@ impl Contexts {
     /// request's cell holds (`held` counts no holder of them).
     pub open(crate) spec fn unheld_of(
         shared: Map<Key, Shared>,
-        held: Map<Key, usize>,
+        held: Map<Key, u128>,
         at: (usize, usize),
     ) -> Set<Key> {
         shared.dom().filter(|d: Key| Self::named_at(shared, d) == Some(at) && !held.contains_key(d))
@@ -1084,7 +1086,7 @@ impl Contexts {
     pub open(crate) spec fn group_unheld_ok(
         unheld: DenseMap<(usize, usize), usize>,
         shared: Map<Key, Shared>,
-        held: Map<Key, usize>,
+        held: Map<Key, u128>,
     ) -> bool {
         &&& unheld.wf()
         &&& forall|at: (usize, usize)|
@@ -1092,10 +1094,10 @@ impl Contexts {
         &&& forall|at: (usize, usize)| #[trigger] unheld.map_view().contains_key(at) ==> unheld.map_view()[at] >= 1
     }
 
-    /// Every cell of every request's table fits a count below `usize::MAX`: the holders of one
-    /// digest, a subset of those cells, never saturate their `held` count.
-    pub open(crate) spec fn cells_fit(requests: int, contexts: int, indices: int) -> bool {
-        requests * contexts * indices < usize::MAX as int
+    /// `requests * contexts <= usize::MAX`, so across `indices <= usize::MAX` blocks every shared
+    /// block's holder count stays strictly below `u128::MAX` and never saturates.
+    pub open(crate) spec fn cells_fit(requests: int, contexts: int) -> bool {
+        requests * contexts <= usize::MAX as int
     }
 
     /// Per-group agreement between the ghost holder sets and running requests' tables.
@@ -1136,7 +1138,7 @@ impl Contexts {
             self.shared@[g].map_view(),
             self.held@[g].map_view(),
         )
-        &&& Self::cells_fit(self.reqs@.len() as int, self.decls@.len() as int, self.num_indices as int)
+        &&& Self::cells_fit(self.reqs@.len() as int, self.decls@.len() as int)
     }
 
     /// O(1) active-snapshot index invariant: for every running request and overwritten context
@@ -1586,7 +1588,7 @@ pub open(crate) spec fn spec_add_request(
         post.reqs@.len() == pre.reqs@.len()
     } else {
         &&& pre.reqs@.len() < usize::MAX as int
-        &&& Contexts::cells_fit((pre.reqs@.len() + 1) as int, pre.decls@.len() as int, pre.num_indices as int)
+        &&& Contexts::cells_fit((pre.reqs@.len() + 1) as int, pre.decls@.len() as int)
         &&& post.reqs@.len() == pre.reqs@.len() + 1
     }
     &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==> (#[trigger] post.reqs@[rr]) == pre.reqs@[rr]
@@ -2821,7 +2823,7 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
     &&& post.decls@ == nd
     &&& forall|c: int| 0 <= c < post.decls@.len() ==> pre.decl_ok(#[trigger] post.decls@[c])
-    &&& Contexts::cells_fit(pre.reqs@.len() as int, nd.len() as int, pre.num_indices as int)
+    &&& Contexts::cells_fit(pre.reqs@.len() as int, nd.len() as int)
     &&& (pre.ver as int) < usize::MAX as int
     &&& post.ver == pre.ver + 1
     &&& post.ever@ == pre.ever@
@@ -2856,7 +2858,7 @@ pub open(crate) spec fn spec_replace_enabled(pre: Contexts, decls: Option<Seq<Co
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
     &&& match decls {
         Some(ds) => spec_decls_ok(pre, ds)
-            && Contexts::cells_fit(pre.reqs@.len() as int, ds.len() as int, pre.num_indices as int),
+            && Contexts::cells_fit(pre.reqs@.len() as int, ds.len() as int),
         None => true,
     }
 }
