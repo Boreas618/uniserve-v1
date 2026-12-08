@@ -18,8 +18,8 @@ struct FirstMatrixBf16 {
   using Call = hlse_gather_gemm_bf16_call;
   static constexpr int64_t kOutput = HLSE_DTYPE_BF16;
 
-  static Runner& runner() {
-    static Runner one(
+  static std::unique_ptr<Runner> make_runner() {
+    return std::make_unique<Runner>(
         /*dtypeAct=*/routed::btg::Dtype::Bfloat16,
         /*dtypeWeights=*/routed::btg::Dtype::Bfloat16,
         /*dtypeOutput=*/routed::btg::Dtype::Bfloat16,
@@ -31,7 +31,6 @@ struct FirstMatrixBf16 {
         /*biasType=*/batchedGemm::gemm::BiasType::None,
         /*usePerTokenScaling=*/false,
         /*usePerChannelScaling=*/false);
-    return one;
   }
 
   static int32_t rows(Call const* call) { return static_cast<int32_t>(call->tokens); }
@@ -70,3 +69,5 @@ extern "C" int hlse_launch(hlse_gather_gemm_bf16_call* call, void* stream) {
 extern "C" int hlse_plan(hlse_gather_gemm_bf16_call* call, struct hlse_plan* plan, void* stream) {
   return routed::plan_entry<FirstMatrixBf16>(call, plan, stream);
 }
+
+extern "C" void hlse_unload() { routed::unload<FirstMatrixBf16>(); }
