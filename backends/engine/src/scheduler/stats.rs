@@ -330,6 +330,16 @@ impl Scheduler {
         if now < self.stats_due() {
             return;
         }
+        self.publish_stats_now(now);
+    }
+
+    /// Sends the interval's report as [`Output::Stats`] immediately and starts the next interval.
+    ///
+    /// Triggered on cross-epoch handoff occupancy transitions (`Admit` of an imported request,
+    /// `End::Handed`) so overlapping predecessor and successor schedulers publish updated
+    /// `num_running_reqs` immediately rather than skewing across independent report periods.
+    pub(super) fn publish_stats_now(&mut self, now: Instant) {
+        self.stats_dirty = false;
 
         // The interval's counts leave in the report; the lifetime values carry into the next.
         let mut report = std::mem::replace(&mut self.stats, empty());
