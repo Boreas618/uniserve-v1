@@ -1796,9 +1796,10 @@ impl Supervisor {
             } else if let HostPhase::Starting { started_at } = host.phase
                 && now.duration_since(started_at) >= HOST_HELLO_GRACE
             {
-                tracing::debug!(
+                tracing::warn!(
                     host_id,
                     pid = host.child.id(),
+                    grace_ms = HOST_HELLO_GRACE.as_millis(),
                     "host did not send HostHello within grace; treating as standalone"
                 );
                 host.channel = None;
