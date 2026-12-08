@@ -326,7 +326,7 @@ impl DeviceStorage {
                     if shared && !matches!(t.access, TensorAccess::Shared) {
                         return false;
                     }
-                    if !set_ret_contains(&t.retainers, ret) {
+                    if !vec_set_contains(&t.retainers, ret) {
                         return false;
                     }
                 },

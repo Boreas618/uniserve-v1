@@ -618,8 +618,8 @@ impl DeviceStorage {
             res.abstract_state().gpu_locations == gpu_locations@.to_set(),
             res.drained(),
     {
-        let gpus = unique_u32(&gpu_locations);
-        let locations = clone_vec_u32(&gpus);
+        let gpus = unique_vec(&gpu_locations);
+        let locations = copy_vec(&gpus);
         let res = DeviceStorage {
             heads: Vec::new(),
             deployments: Vec::new(),
@@ -668,7 +668,11 @@ impl DeviceStorage {
             assert(sv.device_room =~= Map::empty());
             assert(sv.outside_limits =~= Map::empty());
             assert(sv.sessions =~= Map::empty());
-            assert(index_view(res.retained) =~= Map::empty());
+            assert(retained_view(res.retained) =~= Map::empty()) by {
+                assert forall|k: (Retainer, u8)| !retained_view(res.retained).contains_key(k) by {
+                    lemma_retained_dom_iff(res.retained, k);
+                };
+            };
             assert(index_view(res.refs) =~= Map::empty());
             assert(members_view(res.storages) =~= Map::empty());
             assert forall|d: DeploymentId, g: LocationId|

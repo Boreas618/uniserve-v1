@@ -79,12 +79,12 @@ impl DeviceStorage {
             decreases dep.epochs@.len() - i,
         {
             let e = dep.epochs[i];
-            if !set_u64_contains(&dep.published, e) {
-                set_u64_insert(&mut trial, e);
+            if !vec_set_contains(&dep.published, e) {
+                vec_set_insert(&mut trial, e);
             }
             i += 1;
         }
-        let mut retired = clone_vec_u64(retire);
+        let mut retired = copy_vec(retire);
         if !held {
             let mut ti: usize = 0;
             while ti < trial.len()
@@ -100,7 +100,7 @@ impl DeviceStorage {
                 let t = trial[ti];
                 let ghost pre_ret = retired@.to_set();
                 if t != epoch {
-                    set_u64_insert(&mut retired, t);
+                    vec_set_insert(&mut retired, t);
                 }
                 proof {
                     assert forall|e: EpochId| retired@.to_set().contains(e) <==> (
@@ -136,13 +136,13 @@ impl DeviceStorage {
                 decreases dep.epochs@.len() - ei,
             {
                 let e = dep.epochs[ei];
-                if !set_u64_contains(&retired, e) {
-                    set_u64_insert(&mut epochs1, e);
+                if !vec_set_contains(&retired, e) {
+                    vec_set_insert(&mut epochs1, e);
                 }
                 ei += 1;
             }
         }
-        set_u64_insert(&mut epochs1, epoch);
+        vec_set_insert(&mut epochs1, epoch);
 
         let mut pub1: Vec<EpochId> = Vec::new();
         let mut disc1: Vec<EpochId> = Vec::new();
@@ -160,12 +160,12 @@ impl DeviceStorage {
                 decreases dep.published@.len() - pi,
             {
                 let e = dep.published[pi];
-                if set_u64_contains(&epochs1, e) {
-                    set_u64_insert(&mut pub1, e);
+                if vec_set_contains(&epochs1, e) {
+                    vec_set_insert(&mut pub1, e);
                 }
                 pi += 1;
             }
-            disc1 = clone_vec_u64(&dep.discarded);
+            disc1 = copy_vec(&dep.discarded);
             let mut ti: usize = 0;
             while ti < trial.len()
                 invariant
@@ -178,8 +178,8 @@ impl DeviceStorage {
                 decreases trial@.len() - ti,
             {
                 let t = trial[ti];
-                if set_u64_contains(&retired, t) {
-                    set_u64_insert(&mut disc1, t);
+                if vec_set_contains(&retired, t) {
+                    vec_set_insert(&mut disc1, t);
                 }
                 ti += 1;
             }
@@ -203,7 +203,7 @@ impl DeviceStorage {
                 decreases dep.named@.len() - ni,
             {
                 let ep = dep.named[ni].0;
-                if set_u64_contains(&epochs1, ep) {
+                if vec_set_contains(&epochs1, ep) {
                     let by_cl_copy = Self::clone_by_claimant(&dep.named[ni].1);
                     proof {
                         lemma_kv_dom_finite(named1@);
@@ -281,7 +281,7 @@ impl DeviceStorage {
             decreases src@.len() - i,
         {
             let cl = src[i].0;
-            let scs = clone_vec_u32(&src[i].1);
+            let scs = copy_vec(&src[i].1);
             out.push((cl, scs));
             i += 1;
         }
@@ -469,7 +469,7 @@ impl DeviceStorage {
             decreases self.limits@.len() - i,
         {
             let (k, v) = self.limits[i];
-            if !(k.0 == d && set_u64_contains(retired, k.2)) {
+            if !(k.0 == d && vec_set_contains(retired, k.2)) {
                 proof {
                     lemma_kv_dom_finite(kept@);
                     lemma_kv_dom_finite(self.limits@);
@@ -521,9 +521,9 @@ impl DeviceStorage {
             decreases self.lost@.len() - i,
         {
             let r = self.lost[i].0;
-            let drop_it = r.0 == d && (!held || set_u64_contains(retired, r.2));
+            let drop_it = r.0 == d && (!held || vec_set_contains(retired, r.2));
             if !drop_it {
-                let copy = clone_slot_map(&self.lost[i].1);
+                let copy = copy_vec(&self.lost[i].1);
                 proof {
                     lemma_kv_dom_finite(kept@);
                     lemma_kv_dom_finite(self.lost@);
@@ -571,8 +571,8 @@ impl DeviceStorage {
             decreases self.weights_only@.len() - i,
         {
             let x = self.weights_only[i];
-            if x.0 != d || (held && !set_u64_contains(retired, x.1)) {
-                set_de_insert(&mut kept, x);
+            if x.0 != d || (held && !vec_set_contains(retired, x.1)) {
+                vec_set_insert(&mut kept, x);
             }
             i += 1;
         }
@@ -645,7 +645,7 @@ impl DeviceStorage {
                     decreases pre_by.len() - ci,
                 {
                     let cl = named[ni].1[ci].0;
-                    let mut cur_sc = clone_vec_u32(&named[ni].1[ci].1);
+                    let mut cur_sc = copy_vec(&named[ni].1[ci].1);
                     let mut si: usize = 0;
                     while si < scopes.len()
                         invariant
@@ -660,7 +660,7 @@ impl DeviceStorage {
                         decreases scopes@.len() - si,
                     {
                         let rem_sc = scopes[si];
-                        set_u32_remove(&mut cur_sc, rem_sc);
+                        vec_set_remove(&mut cur_sc, rem_sc);
                         proof { assert(scopes@[si as int] == rem_sc); }
                         si += 1;
                     }
@@ -1175,7 +1175,7 @@ impl DeviceStorage {
                 self.sessions.set(i, (key, (head, true)));
                 if !closing {
                     let procs = self.engine_procs(key);
-                    let locations = clone_vec_u32(&self.gpu_locations);
+                    let locations = copy_vec(&self.gpu_locations);
                     let ghost before = self.queued();
                     let close = Close { head, session: key, follow: true, procs, locations };
                     let ghost closed = Output::Close(close);
@@ -1279,7 +1279,199 @@ impl DeviceStorage {
         out
     }
 
-    #[verifier::rlimit(40)]
+    /// Collects the trial epochs rolled back by a claim so their buffer-pool sessions discard them.
+    fn collect_rolled_back(
+        dep: &DeploymentState,
+        retire: &Vec<EpochId>,
+        held: bool,
+        epoch: EpochId,
+    ) -> Vec<EpochId> {
+        let mut rolled_back: Vec<EpochId> = Vec::new();
+        let mut i: usize = 0;
+        while i < dep.epochs.len()
+            invariant
+                0 <= i <= dep.epochs@.len(),
+            decreases dep.epochs@.len() - i,
+        {
+            let e = dep.epochs[i];
+            if !vec_set_contains(&dep.published, e)
+                && (vec_set_contains(retire, e) || (!held && e != epoch))
+            {
+                rolled_back.push(e);
+            }
+            i += 1;
+        }
+        rolled_back
+    }
+
+    /// Fences the live writers blocking a head takeover (`spec_claim_wait`).
+    fn do_claim_fence_wait(
+        &mut self,
+        _head: HeadId,
+        d: DeploymentId,
+        victims: &Vec<ProcId>,
+        _claimant: ClaimantId,
+        _scopes_set: &Vec<ScopeId>,
+        _epoch: EpochId,
+        _retire_set: &Vec<EpochId>,
+        _secret: u128,
+    )
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+            old(self).spec_view().heads.contains_key(_head),
+            old(self).spec_view().heads[_head].1,
+            old(self).spec_view().heads[_head].0 == d,
+            old(self).spec_view().claimable(_head),
+            old(self).spec_view().dep_of(d).head != Some(_head),
+            !_retire_set@.to_set().contains(_epoch),
+            seq_unique(victims@),
+            victims@.len() > 0,
+            victims@.to_set() =~= old(self).spec_view().claim_victims(d),
+            forall|p: ProcId| #[trigger] victims@.to_set().contains(p) ==>
+                old(self).spec_view().procs.contains_key(p)
+                && old(self).spec_view().procs[p].shoot != ShootState::Failed,
+        ensures
+            stepped(*old(self), *final(self), Input::Claim {
+                head: _head,
+                claimant: _claimant,
+                scopes: *_scopes_set,
+                epoch: _epoch,
+                retire: *_retire_set,
+                secret: _secret,
+            }),
+    {
+        let _ = self.ensure_deployment(d);
+        let ghost after_ensure = self.spec_view();
+        self.fence(victims);
+        proof {
+            let pre = old(self).spec_view();
+            let post = self.spec_view();
+            assert(victims@.to_set().contains(victims@[0]));
+            assert(spec_claim_wait(pre, post, _head));
+            lemma_step_misc_preserves(pre, post);
+            lemma_effects_frame(after_ensure, pre, post, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    /// Pure spec proof closing a non-fencing `Claim` step (`spec_claim` + effects).
+    proof fn lemma_do_claim_step(
+        pre_s: DeviceStorageSpec,
+        after_dep: DeviceStorageSpec,
+        post_s: DeviceStorageSpec,
+        head: HeadId,
+        d: DeploymentId,
+        claimant: ClaimantId,
+        g_scopes: Set<ScopeId>,
+        epoch: EpochId,
+        g_retire: Set<EpochId>,
+        g_retired: Set<EpochId>,
+        held: bool,
+        dep1_view: SpecDep,
+        rel: Seq<StorageId>,
+        out: Seq<Output>,
+    )
+        requires
+            pre_s.spec_inv(),
+            pre_s.heads.contains_key(head),
+            pre_s.heads[head].1,
+            pre_s.heads[head].0 == d,
+            pre_s.claimable(head),
+            !g_retire.contains(epoch),
+            held == (pre_s.dep_of(d).head == Some(head)),
+            held ==> !pre_s.dep_of(d).discarded.contains(epoch),
+            !held ==> pre_s.claim_victims(d).is_empty(),
+            g_retired =~= (if held {
+                g_retire
+            } else {
+                g_retire.union(pre_s.dep_of(d).epochs.difference(pre_s.dep_of(d).published).remove(epoch))
+            }),
+            dep1_view.claim == (if held { pre_s.dep_of(d).claim } else { pre_s.dep_of(d).claim + 1 }),
+            dep1_view.head == Some(head),
+            dep1_view.epochs =~= (if held { pre_s.dep_of(d).epochs } else { Set::empty() }).insert(epoch).difference(g_retired),
+            dep1_view.published =~= (if held { pre_s.dep_of(d).published } else { Set::empty() }).intersect(dep1_view.epochs),
+            dep1_view.discarded =~= (if held {
+                pre_s.dep_of(d).discarded.union(
+                    pre_s.dep_of(d).epochs.difference(pre_s.dep_of(d).published).intersect(g_retired),
+                )
+            } else {
+                Set::empty()
+            }),
+            dep1_view.named.dom() =~= spec_claim_named(
+                dep1_view.epochs,
+                if held { pre_s.dep_of(d).named } else { Map::empty() },
+                epoch,
+                claimant,
+                g_scopes,
+            ).dom(),
+            forall|e: EpochId| #[trigger] dep1_view.named.contains_key(e) ==>
+                dep1_view.named[e] =~= spec_claim_named(
+                    dep1_view.epochs,
+                    if held { pre_s.dep_of(d).named } else { Map::empty() },
+                    epoch,
+                    claimant,
+                    g_scopes,
+                )[e],
+            after_dep == (DeviceStorageSpec {
+                deployments: pre_s.deployments.insert(d, dep1_view),
+                ..pre_s
+            }),
+            post_s.heads == pre_s.heads,
+            post_s.deployments == pre_s.deployments.insert(d, dep1_view),
+            post_s.procs == pre_s.procs,
+            post_s.ts == pre_s.ts,
+            post_s.tasks == pre_s.tasks,
+            post_s.gpu_locations == pre_s.gpu_locations,
+            post_s.device_room == pre_s.device_room,
+            post_s.outside_limits == pre_s.outside_limits,
+            post_s.sessions == pre_s.sessions,
+            spec_dropped(pre_s.tensors, post_s.tensors, gone_claim(d, g_retired, epoch, dep1_view.named_scopes(epoch))),
+            spec_settled(pre_s.storages, post_s.tensors, post_s.storages),
+            post_s.limits =~= pre_s.limits.remove_keys(
+                pre_s.limits.dom().filter(|k: (DeploymentId, LocationId, EpochId)|
+                    k.0 == d && g_retired.contains(k.2))),
+            post_s.lost =~= pre_s.lost.remove_keys(
+                pre_s.lost.dom().filter(|r: Retainer| r.0 == d && (!held || g_retired.contains(r.2)))),
+            post_s.weights_only =~= pre_s.weights_only.filter(|x: (DeploymentId, EpochId)|
+                x.0 != d || (held && !g_retired.contains(x.1))),
+            released_ok(after_dep, post_s, rel, 0),
+            (out.len() == 1 && out[0] is Done && rel.len() == 0)
+            || (out.len() == 2 && rel.len() > 0 && out[0] is Done && match out[1] {
+                Output::Release(r) => r.storages@ == rel,
+                _ => false,
+            }),
+        ensures
+            post_s.spec_inv(),
+            spec_claim(pre_s, post_s, head, claimant, g_scopes, epoch, g_retire),
+            spec_effects(pre_s, post_s, out),
+    {
+        let dep0 = pre_s.dep_of(d);
+        let g_trial = dep0.epochs.difference(dep0.published);
+        let g_epochs1 = (if held { dep0.epochs } else { Set::empty() }).insert(epoch).difference(g_retired);
+        let g_pub1 = (if held { dep0.published } else { Set::empty() }).intersect(g_epochs1);
+        let g_disc1 = if held { dep0.discarded.union(g_trial.intersect(g_retired)) } else { Set::empty() };
+        let g_claim1: nat = if held { dep0.claim } else { dep0.claim + 1 };
+        let named0 = if held { dep0.named } else { Map::empty() };
+        let g_named1 = spec_claim_named(g_epochs1, named0, epoch, claimant, g_scopes);
+        let expected_dep = SpecDep {
+            claim: g_claim1,
+            head: Some(head),
+            epochs: g_epochs1,
+            published: g_pub1,
+            discarded: g_disc1,
+            named: g_named1,
+        };
+        assert(dep1_view.named =~= g_named1) by {
+            assert(dep1_view.named.dom() =~= g_named1.dom());
+            assert forall|e: EpochId| g_named1.contains_key(e) implies dep1_view.named[e] =~= g_named1[e] by {};
+        };
+        assert(dep1_view == expected_dep);
+        assert(post_s.deployments =~= pre_s.deployments.insert(d, expected_dep));
+        assert(spec_claim(pre_s, post_s, head, claimant, g_scopes, epoch, g_retire));
+        lemma_step_claim_preserves(pre_s, post_s, head, claimant, g_scopes, epoch, g_retire);
+        lemma_effects_released(pre_s, post_s, after_dep, rel, out);
+    }
+
     pub(crate) fn do_claim(
         &mut self,
         head: HeadId,
@@ -1302,8 +1494,8 @@ impl DeviceStorage {
                 secret,
             }),
     {
-        let scopes = unique_u32(scopes_set);
-        let retire = unique_u64(retire_set);
+        let scopes = unique_vec(scopes_set);
+        let retire = unique_vec(retire_set);
         let ghost g_scopes = scopes@.to_set();
         let ghost g_retire = retire@.to_set();
         proof {
@@ -1319,7 +1511,7 @@ impl DeviceStorage {
             }
         };
         let d = self.heads[h_idx].1.0;
-        if set_u64_contains(&retire, epoch) {
+        if vec_set_contains(&retire, epoch) {
             self.refuse(Refusal::UnheldEpoch);
             return;
         }
@@ -1349,7 +1541,7 @@ impl DeviceStorage {
         let held = cur_head == Some(head);
         if held {
             if let Some(d_idx) = self.find_dep(d) {
-                if set_u64_contains(&self.deployments[d_idx].1.discarded, epoch) {
+                if vec_set_contains(&self.deployments[d_idx].1.discarded, epoch) {
                     self.refuse(Refusal::DiscardedEpoch);
                     return;
                 }
@@ -1370,17 +1562,7 @@ impl DeviceStorage {
                     self.refuse(Refusal::ShootDownFailed);
                     return;
                 }
-                let _ = self.ensure_deployment(d);
-                let ghost after_ensure = self.spec_view();
-                self.fence(&victims);
-                proof {
-                    let pre = old(self).spec_view();
-                    let post = self.spec_view();
-                    assert(victims@.to_set().contains(victims@[0]));
-                    assert(spec_claim_wait(pre, post, head));
-                    lemma_step_misc_preserves(pre, post);
-                    lemma_effects_frame(after_ensure, pre, post, appended(old(self).queued(), self.queued()));
-                }
+                self.do_claim_fence_wait(head, d, &victims, claimant, scopes_set, epoch, retire_set, secret);
                 return;
             }
         }
@@ -1398,23 +1580,7 @@ impl DeviceStorage {
                 }
             }
         }
-        // The epochs on trial this claim rolls back: their buffer pool sessions discard them.
-        let mut rolled_back: Vec<EpochId> = Vec::new();
-        {
-            let dep = &self.deployments[d_idx].1;
-            let mut i: usize = 0;
-            while i < dep.epochs.len()
-                invariant
-                    0 <= i <= dep.epochs@.len(),
-                decreases dep.epochs@.len() - i,
-            {
-                let e = dep.epochs[i];
-                if !set_u64_contains(&dep.published, e) && (set_u64_contains(&retire, e) || (!held && e != epoch)) {
-                    rolled_back.push(e);
-                }
-                i += 1;
-            }
-        }
+        let rolled_back = Self::collect_rolled_back(&self.deployments[d_idx].1, &retire, held, epoch);
         let prev_secret = self.deployments[d_idx].1.secret;
         let (retired, new_dep) = Self::build_claim_dep(
             &self.deployments[d_idx].1,
@@ -1442,7 +1608,7 @@ impl DeviceStorage {
         }
         let ghost after_dep = self.spec_view();
         let mut released: Vec<StorageId> = Vec::new();
-        let sel = Selector::Claim { d, retired: clone_vec_u64(&retired), epoch, named: named_now };
+        let sel = Selector::Claim { d, retired: copy_vec(&retired), epoch, named: named_now };
         proof {
             assert(released_ok(after_dep, after_dep, released@, 0));
         }
@@ -1458,38 +1624,35 @@ impl DeviceStorage {
         proof {
             assert(before_out == old(self).queued());
             lemma_grew_trans(before_out, q1, self.queued());
-        }
-
-        proof {
-            let pre_s = old(self).spec_view();
-            let post_s = self.spec_view();
-            let dep0 = pre_s.dep_of(d);
-            let g_trial = dep0.epochs.difference(dep0.published);
-            let g_retired = if held { g_retire } else { g_retire.union(g_trial.remove(epoch)) };
-            let g_epochs1 = (if held { dep0.epochs } else { Set::empty() }).insert(epoch).difference(g_retired);
-            let g_pub1 = (if held { dep0.published } else { Set::empty() }).intersect(g_epochs1);
-            let g_disc1 = if held { dep0.discarded.union(g_trial.intersect(g_retired)) } else { Set::empty() };
-            let g_claim1: nat = if held { dep0.claim } else { dep0.claim + 1 };
-            let named0 = if held { dep0.named } else { Map::empty() };
-            let g_named1 = spec_claim_named(g_epochs1, named0, epoch, claimant, g_scopes);
-            let expected_dep = SpecDep {
-                claim: g_claim1,
-                head: Some(head),
-                epochs: g_epochs1,
-                published: g_pub1,
-                discarded: g_disc1,
-                named: g_named1,
-            };
-            assert(dep1_view.named =~= g_named1) by {
-                assert(dep1_view.named.dom() =~= g_named1.dom());
-                assert forall|e: EpochId| g_named1.contains_key(e) implies dep1_view.named[e] =~= g_named1[e] by {};
-            };
-            assert(dep1_view == expected_dep);
-            assert(sel.gone() == gone_claim(d, g_retired, epoch, dep1_view.named_scopes(epoch)));
-            assert(post_s.deployments =~= pre_s.deployments.insert(d, expected_dep));
-            assert(spec_claim(pre_s, post_s, head, claimant, g_scopes, epoch, g_retire));
-            lemma_step_claim_preserves(pre_s, post_s, head, claimant, g_scopes, epoch, g_retire);
-            lemma_effects_released(pre_s, post_s, after_dep, rel, appended(old(self).queued(), self.queued()));
+            let out = appended(old(self).queued(), self.queued());
+            assert(out =~= appended(before_out, q1) + appended(q1, self.queued()));
+            assert(out[0] is Done);
+            if rel.len() == 0 {
+                assert(out.len() == 1);
+            } else {
+                assert(out.len() == 2);
+                assert(match out[1] {
+                    Output::Release(r) => r.storages@ == rel,
+                    _ => false,
+                });
+            }
+            assert(sel.gone() == gone_claim(d, retired@.to_set(), epoch, dep1_view.named_scopes(epoch)));
+            Self::lemma_do_claim_step(
+                old(self).spec_view(),
+                after_dep,
+                self.spec_view(),
+                head,
+                d,
+                claimant,
+                g_scopes,
+                epoch,
+                g_retire,
+                retired@.to_set(),
+                held,
+                dep1_view,
+                rel,
+                appended(old(self).queued(), self.queued()),
+            );
         }
     }
 
@@ -1500,7 +1663,7 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::Unclaim { head, epoch, scopes: *scopes_set }),
     {
-        let scopes = unique_u32(scopes_set);
+        let scopes = unique_vec(scopes_set);
         let ghost g_scopes = scopes@.to_set();
         proof {
             assert(g_scopes =~= scopes_set@.to_set());
@@ -1520,7 +1683,7 @@ impl DeviceStorage {
                 return;
             }
         };
-        if set_u64_contains(&self.deployments[d_idx].1.epochs, epoch) {
+        if vec_set_contains(&self.deployments[d_idx].1.epochs, epoch) {
             let ghost pre_deps = self.deployments@;
             Self::unclaim_named_epoch(&mut self.deployments[d_idx].1.named, epoch, &scopes);
             proof {
@@ -1529,7 +1692,7 @@ impl DeviceStorage {
         }
         let ghost after_dep = self.spec_view();
         let mut released: Vec<StorageId> = Vec::new();
-        let sel = Selector::Unclaim { d, epoch, scopes: clone_vec_u32(&scopes) };
+        let sel = Selector::Unclaim { d, epoch, scopes: copy_vec(&scopes) };
         proof {
             assert(released_ok(after_dep, after_dep, released@, 0));
         }
@@ -1585,7 +1748,7 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::Publish { head, epochs: *epochs_set }),
     {
-        let epochs = unique_u64(epochs_set);
+        let epochs = unique_vec(epochs_set);
         let ghost g_epochs = epochs@.to_set();
         proof {
             assert(g_epochs =~= epochs_set@.to_set());
@@ -1617,7 +1780,7 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < i ==> self.deployments@[d_idx as int].1.epochs@.to_set().contains(epochs@[j]),
             decreases epochs@.len() - i,
         {
-            if !set_u64_contains(&self.deployments[d_idx].1.epochs, epochs[i]) {
+            if !vec_set_contains(&self.deployments[d_idx].1.epochs, epochs[i]) {
                 self.refuse(Refusal::UnheldEpoch);
                 return;
             }
@@ -1654,11 +1817,11 @@ impl DeviceStorage {
                 dep_pair.1.named@ == dep0.named@,
             decreases epochs@.len() - k,
         {
-            if !set_u64_contains(&dep_pair.1.published, epochs[k]) {
+            if !vec_set_contains(&dep_pair.1.published, epochs[k]) {
                 newly.push(epochs[k]);
             }
-            set_u64_insert(&mut dep_pair.1.published, epochs[k]);
-            set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);
+            vec_set_insert(&mut dep_pair.1.published, epochs[k]);
+            vec_set_remove(&mut dep_pair.1.discarded, epochs[k]);
             proof {
                 let done = epochs@.subrange(0, k as int);
                 assert(epochs@.subrange(0, k + 1) =~= done.push(epochs@[k as int]));
@@ -1724,7 +1887,7 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::KeepWeights { head, epochs: *epochs_set, keep_exclusive: *keep_exclusive }),
     {
-        let epochs = unique_u64(epochs_set);
+        let epochs = unique_vec(epochs_set);
         let ghost g_epochs = epochs@.to_set();
         let ghost g_keep = keep_exclusive@.to_set();
         proof {
@@ -1766,7 +1929,7 @@ impl DeviceStorage {
         }
         let ghost pre0 = self.spec_view();
         let mut released: Vec<StorageId> = Vec::new();
-        let sel = Selector::KeepWeights { d, epochs: clone_vec_u64(&epochs), keep };
+        let sel = Selector::KeepWeights { d, epochs: copy_vec(&epochs), keep };
         proof {
             assert(released_ok(pre0, pre0, released@, 0));
             assert(sel.gone() == gone_keep_weights(d, g_epochs, g_keep));
@@ -1792,7 +1955,7 @@ impl DeviceStorage {
             decreases epochs@.len() - ei,
         {
             let ghost before = self.weights_only@.to_set();
-            set_de_insert(&mut self.weights_only, (d, epochs[ei]));
+            vec_set_insert(&mut self.weights_only, (d, epochs[ei]));
             proof {
                 let done = epochs@.subrange(0, ei as int);
                 assert(epochs@.subrange(0, ei + 1) =~= done.push(epochs@[ei as int]));

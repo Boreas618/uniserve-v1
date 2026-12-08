@@ -7,7 +7,6 @@ use crate::collections::DenseMap;
 
 #[cfg(verus_keep_ghost)]
 use super::actions::*;
-#[cfg(verus_keep_ghost)]
 use super::ledger::*;
 use super::ops::*;
 use super::retention::*;
@@ -86,17 +85,17 @@ impl TensorUpdate {
     {
         match self {
             TensorUpdate::Grant { p, ret, mode } => {
-                set_ret_insert(&mut t.retainers, *ret);
+                vec_set_insert(&mut t.retainers, *ret);
                 if matches!(t.access, TensorAccess::Private) {
                     match mode {
                         GetMode::Write => {
                             t.writer = Some(*p);
-                            set_u64_remove(&mut t.standby, *p);
-                            set_u64_insert(&mut t.wrote, *p);
+                            vec_set_remove(&mut t.standby, *p);
+                            vec_set_insert(&mut t.wrote, *p);
                         }
                         GetMode::Standby => {
                             if t.writer != Some(*p) {
-                                set_u64_insert(&mut t.standby, *p);
+                                vec_set_insert(&mut t.standby, *p);
                             }
                         }
                         GetMode::Read => {}
@@ -105,17 +104,17 @@ impl TensorUpdate {
             }
             TensorUpdate::Promote { p } => {
                 t.writer = Some(*p);
-                set_u64_remove(&mut t.standby, *p);
-                set_u64_insert(&mut t.wrote, *p);
+                vec_set_remove(&mut t.standby, *p);
+                vec_set_insert(&mut t.wrote, *p);
             }
             TensorUpdate::Release { p } => {
                 if t.writer == Some(*p) {
                     t.writer = None;
-                    set_u64_remove(&mut t.wrote, *p);
+                    vec_set_remove(&mut t.wrote, *p);
                 }
             }
             TensorUpdate::Retain { ret } => {
-                set_ret_insert(&mut t.retainers, *ret);
+                vec_set_insert(&mut t.retainers, *ret);
             }
         }
         proof {
@@ -130,6 +129,154 @@ pub(crate) open spec fn updated(tens: Map<TensorId, SpecTensor>, ids: Set<Tensor
 }
 
 impl DeviceStorage {
+    /// Applies `upd` to tensor `x` in place via `DenseMap::swap_val`, updating only the affected
+    /// entries in `retained` / `refs` and emitting a single `changed` notification.
+    fn update_tensor_in_place(&mut self, x: TensorId, upd: &TensorUpdate)
+        requires
+            old(self).wf_ledger(),
+            tensors_view(old(self).tensors).contains_key(x),
+        ensures
+            final(self).wf_ledger(),
+            tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors).insert(
+                x,
+                upd.apply(tensors_view(old(self).tensors)[x]),
+            ),
+            storages_view(final(self).storages) =~= storages_view(old(self).storages),
+            members_view(final(self).storages) =~= members_view(old(self).storages),
+            final(self).pending == old(self).pending,
+            final(self).next_storage == old(self).next_storage,
+            final(self).same_small(old(self)),
+    {
+        let ghost pre = *old(self);
+        proof {
+            assert(pre.tensors.map_view().dom() =~= pre.tensors.dom_spec());
+        }
+        let idx = match self.tensors.find(&x) {
+            Some(i) => i,
+            None => {
+                proof { assert(false); }
+                return;
+            }
+        };
+        let mut t = placeholder_tensor();
+        self.tensors.swap_val(idx, &mut t);
+        let ghost t0 = t;
+        let old_writer = t.writer;
+        let bit = access_bit_of(t.access);
+        let s = t.storage;
+        upd.apply_exec(&mut t);
+        match upd {
+            TensorUpdate::Retain { ret } => {
+                retained_add(&mut self.retained, (*ret, bit), x);
+            }
+            TensorUpdate::Grant { p, ret, mode } => {
+                retained_add(&mut self.retained, (*ret, bit), x);
+                if matches!(t.access, TensorAccess::Private) {
+                    match mode {
+                        GetMode::Write => {
+                            index_add(&mut self.refs, *p, x);
+                            if let Some(ow) = old_writer {
+                                if ow != *p
+                                    && !vec_set_contains(&t.standby, ow)
+                                    && !vec_set_contains(&t.wrote, ow)
+                                {
+                                    index_del(&mut self.refs, ow, x);
+                                }
+                            }
+                        }
+                        GetMode::Standby => {
+                            if old_writer != Some(*p) {
+                                index_add(&mut self.refs, *p, x);
+                            }
+                        }
+                        GetMode::Read => {}
+                    }
+                }
+            }
+            TensorUpdate::Promote { p } => {
+                index_add(&mut self.refs, *p, x);
+                if let Some(ow) = old_writer {
+                    if ow != *p
+                        && !vec_set_contains(&t.standby, ow)
+                        && !vec_set_contains(&t.wrote, ow)
+                    {
+                        index_del(&mut self.refs, ow, x);
+                    }
+                }
+            }
+            TensorUpdate::Release { p } => {
+                if old_writer == Some(*p) && !vec_set_contains(&t.standby, *p) {
+                    index_del(&mut self.refs, *p, x);
+                }
+            }
+        }
+        let ghost t1 = t;
+        self.tensors.swap_val(idx, &mut t);
+        proof {
+            let tens0 = tensors_view(pre.tensors);
+            let tens1 = tensors_view(self.tensors);
+            assert(t0 == pre.tensors.map_view()[x]);
+            assert(t0.spec_view() == tens0[x]);
+            assert(t1.wf());
+            assert(t1.spec_view() == upd.apply(tens0[x]));
+            assert(self.tensors.map_view() =~= pre.tensors.map_view().insert(x, t1));
+            assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
+            assert(tens1 =~= tens0.insert(x, t1.spec_view()));
+            assert forall|y: TensorId| #[trigger] self.tensors.dom_spec().contains(y) implies self.tensors.map_view()[y].wf() by {};
+            let stos = storages_view(self.storages);
+            let mem = members_view(self.storages);
+            assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
+                &&& stos.contains_key(tens1[y].storage)
+                &&& mem[tens1[y].storage].contains(y)
+                &&& self.locations@.contains(y.1)
+            } by {
+                assert(tens0.contains_key(y));
+            };
+            assert forall|s2: StorageId, y: TensorId| #[trigger] mem[s2].contains(y) && mem.contains_key(s2) implies
+                tens1.contains_key(y) && tens1[y].storage == s2 by {
+                assert(tens0.contains_key(y));
+            };
+            assert forall|y: TensorId, r: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(r) implies
+                index_has(retained_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
+                if y != x {
+                    assert(tens0[y].retainers.contains(r));
+                } else if !tens0[x].retainers.contains(r) {
+                    assert(index_has(retained_view(self.retained), (r, bit), x));
+                }
+            };
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
+                tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
+                if y != x {
+                    assert(index_has(retained_view(pre.retained), k, y));
+                } else if index_has(retained_view(pre.retained), k, x) {
+                    assert(tens0[x].retainers.contains(k.0));
+                    assert(tens1[x].retainers.contains(k.0));
+                }
+            };
+            assert forall|y: TensorId, q: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], q) implies
+                index_has(index_view(self.refs), q, y) by {
+                if y != x {
+                    assert(tensor_refers(tens0[y], q));
+                } else if !tensor_refers(tens0[x], q) {
+                    assert(index_has(index_view(self.refs), q, x));
+                } else {
+                    assert(index_has(index_view(pre.refs), q, x));
+                }
+            };
+            assert forall|q: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), q, y) implies
+                tens1.contains_key(y) && tensor_refers(tens1[y], q) by {
+                if y != x {
+                    assert(index_has(index_view(pre.refs), q, y));
+                } else if index_has(index_view(pre.refs), q, x) {
+                    assert(tensor_refers(tens0[x], q));
+                }
+            };
+        }
+        if self.tracking {
+            self.changed.push(s);
+        }
+    }
+
     /// Applies `upd` to each tensor of `ids`, which the ledger holds, once each.
     pub(crate) fn update_tensors(&mut self, ids: &Vec<TensorId>, upd: &TensorUpdate)
         requires
@@ -177,13 +324,7 @@ impl DeviceStorage {
                     }
                 };
             }
-            let mut t = self.remove_tensor(x);
-            upd.apply_exec(&mut t);
-            proof {
-                assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
-                assert(t.spec_view() == upd.apply(pre.tensors[x]));
-            }
-            self.insert_tensor(x, t);
+            self.update_tensor_in_place(x, upd);
             proof {
                 assert(ids@.subrange(0, i + 1).to_set() =~= ids@.subrange(0, i as int).to_set().insert(x)) by {
                     assert(ids@.subrange(0, i + 1) =~= ids@.subrange(0, i as int).push(x));
@@ -208,7 +349,7 @@ impl DeviceStorage {
             res.0@.to_set() =~= spec_get_found(self.spec_view(), p, named_ids(self.spec_view(), keys@, at@)),
     {
         let ghost s = self.spec_view();
-        let locs = if at.len() == 0 { clone_vec_u32(&self.locations) } else { unique_u32(at) };
+        let locs = if at.len() == 0 { copy_vec(&self.locations) } else { unique_vec(at) };
         proof {
             assert forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
                 implies locs@.contains(x.1) by {
@@ -768,17 +909,17 @@ impl DeviceStorage {
         if sb - old > u64::MAX - new {
             return false;
         }
-        if !set_u32_contains(&self.gpu_locations, g) {
+        if !vec_set_contains(&self.gpu_locations, g) {
             return true;
         }
         let lim = match self.limit(d, g) {
             Some(l) => l,
             None => return true,
         };
-        let usage = self.usage(d, g);
-        if usage == u64::MAX {
-            return false;
-        }
+        let usage = match self.usage_checked(d, g) {
+            Some(u) => u,
+            None => return false,
+        };
         proof {
             assert(self.spec_view().usage(d, g) == usage as nat);
             assert(self.spec_view().usage(d, g) >= self.spec_view().storage_bytes(d, g));
@@ -851,107 +992,107 @@ impl DeviceStorage {
         }
     }
 
-/// Proves the refusal (unallocate) branch of `do_allocated` from pure spec states.
-proof fn lemma_do_allocated_refuse(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    s: StorageId,
-    holder: ProcId,
-    rel: Seq<StorageId>,
-    out: Seq<Output>,
-)
-    requires
-        pre.spec_inv(),
-        pre.storages.contains_key(s),
-        pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)),
-        forall|id: (TensorKey, LocationId)|
-            #[trigger] pre.tensors.contains_key(id) ==> pre.tensors[id].storage != s,
-        post.storages == pre.storages.remove(s),
-        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
-        rel == seq![s],
-        out.len() == 2,
-        out[0] is Refused,
-        match out[1] {
-            Output::Release(r) => r.storages@ == rel,
-            _ => false,
-        },
-    ensures
-        post.spec_inv(),
-        spec_unallocate(pre, post, s),
-        spec_effects(pre, post, out),
-{
-    assert(spec_unallocate(pre, post, s));
-    lemma_step_unallocate_preserves(pre, post, s);
-    assert(released_ok(pre, post, rel, 0)) by {
-        assert(rel[0] == s);
-        assert forall|t: StorageId| pre.storages.contains_key(t) && !post.storages.contains_key(t) implies
-            exists|i: int| 0 <= i < rel.len() && #[trigger] rel[i] == t by {
-            assert(rel[0] == t);
-        };
-    };
-    lemma_effects_released(pre, post, pre, rel, out);
-}
-
-/// Proves the grant branch of `do_allocated` from pure spec states.
-proof fn lemma_do_allocated_grant(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    s: StorageId,
-    holder: ProcId,
-    owner: DeploymentId,
-    location: LocationId,
-    size: u64,
-    observed: u64,
-    q0: Seq<Output>,
-    q1: Seq<Output>,
-)
-    requires
-        pre.spec_inv(),
-        pre.storages.contains_key(s),
-        pre.storages[s].location == location,
-        pre.storages[s].owner == owner,
-        pre.storages[s].size == size as nat,
-        pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)),
-        pre.is_connected(holder),
-        size <= observed,
-        pre.gpu_locations.contains(location) ==> forall|e: EpochId|
-            #[trigger] pre.limits.contains_key((owner, location, e))
-            && pre.limits[(owner, location, e)] > 0
-                ==> pre.usage(owner, location) - size + observed <= pre.limits[(owner, location, e)],
-        pre.device_room.contains_key(location) ==>
-            pre.device_usage(location) - size + observed <= pre.device_room[location],
-        post.storages == pre.storages.insert(
-            s,
-            SpecStorage {
-                size: observed as nat,
-                state: StorageState::Allocated(StorageHolder::Proc(holder)),
-                ..pre.storages[s]
+    /// Proves the refusal (unallocate) branch of `do_allocated` from pure spec states.
+    proof fn lemma_do_allocated_refuse(
+        pre: DeviceStorageSpec,
+        post: DeviceStorageSpec,
+        s: StorageId,
+        holder: ProcId,
+        rel: Seq<StorageId>,
+        out: Seq<Output>,
+    )
+        requires
+            pre.spec_inv(),
+            pre.storages.contains_key(s),
+            pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)),
+            forall|id: (TensorKey, LocationId)|
+                #[trigger] pre.tensors.contains_key(id) ==> pre.tensors[id].storage != s,
+            post.storages == pre.storages.remove(s),
+            post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+            rel == seq![s],
+            out.len() == 2,
+            out[0] is Refused,
+            match out[1] {
+                Output::Release(r) => r.storages@ == rel,
+                _ => false,
             },
-        ),
-        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
-        q1 == q0.push(Output::Granting(Granting { storage: s, location, bytes: observed })),
-    ensures
-        post.spec_inv(),
-        spec_allocated(pre, post, s, observed as nat),
-        grew(q0, q1),
-        spec_effects(pre, post, appended(q0, q1)),
-{
-    let st = SpecStorage {
-        size: observed as nat,
-        state: StorageState::Allocated(StorageHolder::Proc(holder)),
-        ..pre.storages[s]
-    };
-    lemma_storage_fits(pre, post, s, st, size as nat);
-    assert(spec_allocated(pre, post, s, observed as nat));
-    lemma_step_allocated_preserves(pre, post, s, observed as nat);
-    let out0 = Output::Granting(Granting { storage: s, location, bytes: observed });
-    lemma_grew_refl(q0);
-    lemma_grew_push(q0, q0, out0);
-    let out = appended(q0, q1);
-    assert(out =~= seq![out0]);
-    assert(post.storages.dom() =~= pre.storages.dom());
-    lemma_effects_granting(pre, post, out, Granting { storage: s, location, bytes: observed });
-}
+        ensures
+            post.spec_inv(),
+            spec_unallocate(pre, post, s),
+            spec_effects(pre, post, out),
+    {
+        assert(spec_unallocate(pre, post, s));
+        lemma_step_unallocate_preserves(pre, post, s);
+        assert(released_ok(pre, post, rel, 0)) by {
+            assert(rel[0] == s);
+            assert forall|t: StorageId| pre.storages.contains_key(t) && !post.storages.contains_key(t) implies
+                exists|i: int| 0 <= i < rel.len() && #[trigger] rel[i] == t by {
+                assert(rel[0] == t);
+            };
+        };
+        lemma_effects_released(pre, post, pre, rel, out);
+    }
+
+    /// Proves the grant branch of `do_allocated` from pure spec states.
+    proof fn lemma_do_allocated_grant(
+        pre: DeviceStorageSpec,
+        post: DeviceStorageSpec,
+        s: StorageId,
+        holder: ProcId,
+        owner: DeploymentId,
+        location: LocationId,
+        size: u64,
+        observed: u64,
+        q0: Seq<Output>,
+        q1: Seq<Output>,
+    )
+        requires
+            pre.spec_inv(),
+            pre.storages.contains_key(s),
+            pre.storages[s].location == location,
+            pre.storages[s].owner == owner,
+            pre.storages[s].size == size as nat,
+            pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)),
+            pre.is_connected(holder),
+            size <= observed,
+            pre.gpu_locations.contains(location) ==> forall|e: EpochId|
+                #[trigger] pre.limits.contains_key((owner, location, e))
+                && pre.limits[(owner, location, e)] > 0
+                    ==> pre.usage(owner, location) - size + observed <= pre.limits[(owner, location, e)],
+            pre.device_room.contains_key(location) ==>
+                pre.device_usage(location) - size + observed <= pre.device_room[location],
+            post.storages == pre.storages.insert(
+                s,
+                SpecStorage {
+                    size: observed as nat,
+                    state: StorageState::Allocated(StorageHolder::Proc(holder)),
+                    ..pre.storages[s]
+                },
+            ),
+            post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+            q1 == q0.push(Output::Granting(Granting { storage: s, location, bytes: observed })),
+        ensures
+            post.spec_inv(),
+            spec_allocated(pre, post, s, observed as nat),
+            grew(q0, q1),
+            spec_effects(pre, post, appended(q0, q1)),
+    {
+        let st = SpecStorage {
+            size: observed as nat,
+            state: StorageState::Allocated(StorageHolder::Proc(holder)),
+            ..pre.storages[s]
+        };
+        lemma_storage_fits(pre, post, s, st, size as nat);
+        assert(spec_allocated(pre, post, s, observed as nat));
+        lemma_step_allocated_preserves(pre, post, s, observed as nat);
+        let out0 = Output::Granting(Granting { storage: s, location, bytes: observed });
+        lemma_grew_refl(q0);
+        lemma_grew_push(q0, q0, out0);
+        let out = appended(q0, q1);
+        assert(out =~= seq![out0]);
+        assert(post.storages.dom() =~= pre.storages.dom());
+        lemma_effects_granting(pre, post, out, Granting { storage: s, location, bytes: observed });
+    }
 
     pub(crate) fn do_allocated(&mut self, a: Allocated)
         requires
@@ -1156,7 +1297,7 @@ proof fn lemma_do_allocated_grant(
             };
             let ghost out0 = out@;
             match victim {
-                Some(v) => set_u64_insert(&mut out, v),
+                Some(v) => vec_set_insert(&mut out, v),
                 None => {}
             }
             proof {
@@ -1433,7 +1574,7 @@ proof fn lemma_do_allocated_grant(
                         offset: t.offset,
                         len: t.len,
                         access: t.access,
-                        meta: clone_bytes(&t.meta),
+                        meta: copy_vec(&t.meta),
                     });
                     if !listed.contains_key(&sid) {
                         listed.insert(sid, ());
@@ -1549,7 +1690,7 @@ proof fn lemma_do_allocated_grant(
                 && self.spec_view().tensors[x].retainers.contains(ret)),
     {
         let ghost s = self.spec_view();
-        let locs = if at.len() == 0 { clone_vec_u32(&self.locations) } else { unique_u32(at) };
+        let locs = if at.len() == 0 { copy_vec(&self.locations) } else { unique_vec(at) };
         proof {
             assert forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
                 implies locs@.contains(x.1) by {
@@ -1625,7 +1766,7 @@ proof fn lemma_do_allocated_grant(
                             proof {
                                 assert(self.tensors.map_view()[x].wf());
                             }
-                            if set_ret_contains(&t.retainers, ret) {
+                            if vec_set_contains(&t.retainers, ret) {
                                 proof {
                                     assert(keys@.contains(k)) by { assert(keys@[i as int] == k); };
                                     assert(locs@.contains(x.1)) by { assert(locs@[j as int] == x.1); };
@@ -1812,7 +1953,7 @@ proof fn lemma_do_allocated_grant(
                 assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
             }
             let standby = match self.tensors.get(&x) {
-                Some(t) => set_u64_contains(&t.standby, proc_id),
+                Some(t) => vec_set_contains(&t.standby, proc_id),
                 None => false,
             };
             if standby {
@@ -1977,7 +2118,7 @@ proof fn lemma_do_allocated_grant(
             };
             let ghost out0 = out@;
             match victim {
-                Some(v) => set_u64_insert(&mut out, v),
+                Some(v) => vec_set_insert(&mut out, v),
                 None => {}
             }
             proof {
@@ -2067,10 +2208,10 @@ proof fn lemma_do_allocated_grant(
             return;
         }
         let ghost pre = old(self).spec_view();
-        // Every copy of the keys, at every location.
+        // Every copy of the keys that `proc_id` currently writes, at every location.
         let mut ids: Vec<TensorId> = Vec::new();
         let mut seen: DenseMap<TensorId, ()> = DenseMap::new();
-        let locs = clone_vec_u32(&self.locations);
+        let locs = copy_vec(&self.locations);
         let mut i: usize = 0;
         while i < keys.len()
             invariant
@@ -2082,7 +2223,9 @@ proof fn lemma_do_allocated_grant(
                 seen.dom_spec() =~= ids@.to_set(),
                 seq_unique(ids@),
                 forall|x: TensorId| #[trigger] ids@.contains(x) <==> (
-                    pre.tensors.contains_key(x) && keys@.subrange(0, i as int).contains(x.0)),
+                    pre.tensors.contains_key(x)
+                    && pre.tensors[x].writer == Some(proc_id)
+                    && keys@.subrange(0, i as int).contains(x.0)),
             decreases keys@.len() - i,
         {
             let k = keys[i];
@@ -2099,7 +2242,9 @@ proof fn lemma_do_allocated_grant(
                     seen.dom_spec() =~= ids@.to_set(),
                     seq_unique(ids@),
                     forall|x: TensorId| #[trigger] ids@.contains(x) <==> (
-                        pre.tensors.contains_key(x) && (keys@.subrange(0, i as int).contains(x.0)
+                        pre.tensors.contains_key(x)
+                        && pre.tensors[x].writer == Some(proc_id)
+                        && (keys@.subrange(0, i as int).contains(x.0)
                             || (x.0 == k && exists|m: int| 0 <= m < j && locs@[m] == x.1))),
                 decreases locs@.len() - j,
             {
@@ -2108,16 +2253,20 @@ proof fn lemma_do_allocated_grant(
                     assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
                     assert(seen.map_view().dom() =~= seen.dom_spec());
                 }
-                if self.tensors.contains_key(&x) && !seen.contains_key(&x) {
-                    ids.push(x);
-                    seen.insert(x, ());
-                    proof {
-                        assert(seen.map_view().dom() =~= seen.dom_spec());
+                if let Some(t) = self.tensors.get(&x) {
+                    if t.writer == Some(proc_id) && !seen.contains_key(&x) {
+                        ids.push(x);
+                        seen.insert(x, ());
+                        proof {
+                            assert(seen.map_view().dom() =~= seen.dom_spec());
+                        }
                     }
                 }
                 proof {
                     assert forall|y: TensorId| #[trigger] ids@.contains(y) <==> (
-                        pre.tensors.contains_key(y) && (keys@.subrange(0, i as int).contains(y.0)
+                        pre.tensors.contains_key(y)
+                        && pre.tensors[y].writer == Some(proc_id)
+                        && (keys@.subrange(0, i as int).contains(y.0)
                             || (y.0 == k && exists|m: int| 0 <= m < j + 1 && locs@[m] == y.1))) by {
                         if y.0 == k && exists|m: int| 0 <= m < j + 1 && locs@[m] == y.1 {
                             let m = choose|m: int| 0 <= m < j + 1 && locs@[m] == y.1;
@@ -2125,7 +2274,7 @@ proof fn lemma_do_allocated_grant(
                                 assert(y == x);
                             }
                         }
-                        if y == x && pre.tensors.contains_key(y) {
+                        if y == x && pre.tensors.contains_key(y) && pre.tensors[y].writer == Some(proc_id) {
                             assert(locs@[j as int] == y.1);
                         }
                     };
@@ -2135,8 +2284,10 @@ proof fn lemma_do_allocated_grant(
             proof {
                 assert(keys@.subrange(0, i + 1) =~= keys@.subrange(0, i as int).push(k));
                 assert forall|y: TensorId| #[trigger] ids@.contains(y) <==> (
-                    pre.tensors.contains_key(y) && keys@.subrange(0, i + 1).contains(y.0)) by {
-                    if pre.tensors.contains_key(y) && y.0 == k {
+                    pre.tensors.contains_key(y)
+                    && pre.tensors[y].writer == Some(proc_id)
+                    && keys@.subrange(0, i + 1).contains(y.0)) by {
+                    if pre.tensors.contains_key(y) && pre.tensors[y].writer == Some(proc_id) && y.0 == k {
                         assert(self.locations@.contains(y.1));
                         let m = choose|m: int| 0 <= m < locs@.len() && locs@[m] == y.1;
                     }
@@ -2160,8 +2311,8 @@ proof fn lemma_do_allocated_grant(
                     }
                 })) by {
                 assert forall|id: TensorId| #[trigger] pre.tensors.contains_key(id) implies
-                    ids@.to_set().contains(id) == keys@.to_set().contains(id.0) by {
-                    if keys@.to_set().contains(id.0) {
+                    ids@.to_set().contains(id) == (keys@.to_set().contains(id.0) && pre.tensors[id].writer == Some(proc_id)) by {
+                    if keys@.to_set().contains(id.0) && pre.tensors[id].writer == Some(proc_id) {
                         assert(keys@.contains(id.0));
                     }
                 };

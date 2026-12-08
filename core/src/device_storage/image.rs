@@ -4,7 +4,9 @@
 
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue, TableKey};
+#[cfg(verus_keep_ghost)]
+use crate::collections::TableKey;
+use crate::collections::{DenseMap, FifoQueue};
 #[cfg(verus_keep_ghost)]
 use crate::machine::Machine;
 
@@ -184,28 +186,6 @@ pub(crate) proof fn lemma_dense_list<K: TableKey, V, P, W>(
     };
 }
 
-/// Copies a list of plain values.
-pub(crate) fn copy_vec<T: Copy>(v: &Vec<T>) -> (res: Vec<T>)
-    ensures
-        res@ == v@,
-{
-    let mut out: Vec<T> = Vec::new();
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            out@ =~= v@.subrange(0, i as int),
-        decreases v@.len() - i,
-    {
-        out.push(v[i]);
-        i += 1;
-    }
-    proof {
-        assert(v@.subrange(0, v@.len() as int) =~= v@);
-    }
-    out
-}
-
 /// Copies a deployment's record.
 pub(crate) fn clone_dep(src: &DeploymentState) -> (res: DeploymentState)
     requires
@@ -244,9 +224,9 @@ pub(crate) fn clone_dep(src: &DeploymentState) -> (res: DeploymentState)
         claim: src.claim,
         secret: src.secret,
         head: src.head,
-        epochs: clone_vec_u64(&src.epochs),
-        published: clone_vec_u64(&src.published),
-        discarded: clone_vec_u64(&src.discarded),
+        epochs: copy_vec(&src.epochs),
+        published: copy_vec(&src.published),
+        discarded: copy_vec(&src.discarded),
         named,
     };
     proof {
@@ -286,7 +266,7 @@ pub(crate) fn clone_proc(src: &ProcState) -> (res: ProcState)
         claim: src.claim,
         alive: src.alive,
         shoot: src.shoot,
-        reservations: clone_slot_map(&src.reservations),
+        reservations: copy_vec(&src.reservations),
     }
 }
 
@@ -299,15 +279,15 @@ pub(crate) fn clone_tensor(src: &TensorRecord) -> (res: TensorRecord)
 {
     TensorRecord {
         access: src.access,
-        retainers: clone_retainers(&src.retainers),
+        retainers: copy_vec(&src.retainers),
         publisher: src.publisher,
         writer: src.writer,
-        standby: clone_vec_u64(&src.standby),
+        standby: copy_vec(&src.standby),
         storage: src.storage,
-        wrote: clone_vec_u64(&src.wrote),
+        wrote: copy_vec(&src.wrote),
         offset: src.offset,
         len: src.len,
-        meta: clone_bytes(&src.meta),
+        meta: copy_vec(&src.meta),
     }
 }
 
@@ -320,7 +300,7 @@ pub(crate) fn clone_derivation(src: &Option<Derivation>) -> (res: Option<Derivat
         Some(d) => Some(Derivation {
             key: d.key,
             sources: copy_vec(&d.sources),
-            meta: clone_bytes(&d.meta),
+            meta: copy_vec(&d.meta),
             tag: d.tag,
         }),
         None => None,
@@ -330,90 +310,6 @@ pub(crate) fn clone_derivation(src: &Option<Derivation>) -> (res: Option<Derivat
 // ===========================================================================
 // Checks of an image
 // ===========================================================================
-
-/// Whether the keys of `v` are distinct.
-pub(crate) fn keys_unique<K: TableKey + Copy, V>(v: &Vec<(K, V)>) -> (res: bool)
-    ensures
-        res ==> kv_unique(v@),
-{
-    let mut seen: DenseMap<K, ()> = DenseMap::new();
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            seen.wf(),
-            forall|j: int| 0 <= j < i ==> #[trigger] seen.dom_spec().contains(v@[j].0),
-            forall|j: int, l: int| 0 <= j < i && 0 <= l < i && j != l ==> v@[j].0 != v@[l].0,
-        decreases v@.len() - i,
-    {
-        let k = v[i].0;
-        if seen.contains_key(&k) {
-            return false;
-        }
-        let ghost seen0 = seen;
-        seen.insert(k, ());
-        proof {
-            assert(seen.map_view().dom() =~= seen.dom_spec());
-            assert(seen0.map_view().dom() =~= seen0.dom_spec());
-            assert forall|j: int| 0 <= j < i + 1 implies #[trigger] seen.dom_spec().contains(v@[j].0) by {
-                if j < i {
-                    assert(seen0.dom_spec().contains(v@[j].0));
-                }
-            };
-            assert forall|j: int, l: int| 0 <= j < i + 1 && 0 <= l < i + 1 && j != l implies v@[j].0 != v@[l].0 by {
-                if j == i {
-                    assert(seen0.dom_spec().contains(v@[l].0));
-                } else if l == i {
-                    assert(seen0.dom_spec().contains(v@[j].0));
-                }
-            };
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Whether the items of `v` are distinct.
-pub(crate) fn items_unique<T: TableKey + Copy>(v: &Vec<T>) -> (res: bool)
-    ensures
-        res ==> seq_unique(v@),
-{
-    let mut seen: DenseMap<T, ()> = DenseMap::new();
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            seen.wf(),
-            forall|j: int| 0 <= j < i ==> #[trigger] seen.dom_spec().contains(v@[j]),
-            forall|j: int, l: int| 0 <= j < i && 0 <= l < i && j != l ==> v@[j] != v@[l],
-        decreases v@.len() - i,
-    {
-        let k = v[i];
-        if seen.contains_key(&k) {
-            return false;
-        }
-        let ghost seen0 = seen;
-        seen.insert(k, ());
-        proof {
-            assert(seen.map_view().dom() =~= seen.dom_spec());
-            assert(seen0.map_view().dom() =~= seen0.dom_spec());
-            assert forall|j: int| 0 <= j < i + 1 implies #[trigger] seen.dom_spec().contains(v@[j]) by {
-                if j < i {
-                    assert(seen0.dom_spec().contains(v@[j]));
-                }
-            };
-            assert forall|j: int, l: int| 0 <= j < i + 1 && 0 <= l < i + 1 && j != l implies v@[j] != v@[l] by {
-                if j == i {
-                    assert(seen0.dom_spec().contains(v@[l]));
-                } else if l == i {
-                    assert(seen0.dom_spec().contains(v@[j]));
-                }
-            };
-        }
-        i += 1;
-    }
-    true
-}
 
 /// Whether `v` is a map of reservation slots to positive byte counts.
 pub(crate) fn slot_map_ok(v: &Vec<((LocationId, ItemId), u64)>) -> (res: bool)
@@ -484,7 +380,7 @@ pub(crate) fn dep_ok(d: &DeploymentState) -> (res: bool)
             forall|j: int| 0 <= j < p ==> d.epochs@.to_set().contains(#[trigger] d.published@[j]),
         decreases d.published@.len() - p,
     {
-        if !set_u64_contains(&d.epochs, d.published[p]) {
+        if !vec_set_contains(&d.epochs, d.published[p]) {
             return false;
         }
         p += 1;
@@ -496,7 +392,7 @@ pub(crate) fn dep_ok(d: &DeploymentState) -> (res: bool)
             forall|j: int| 0 <= j < e ==> !d.discarded@.to_set().contains(#[trigger] d.epochs@[j]),
         decreases d.epochs@.len() - e,
     {
-        if set_u64_contains(&d.discarded, d.epochs[e]) {
+        if vec_set_contains(&d.discarded, d.epochs[e]) {
             return false;
         }
         e += 1;
@@ -636,7 +532,7 @@ impl DeviceStorage {
         }
         match t.writer {
             Some(w) => {
-                if self.proc_alive(w).is_none() || set_u64_contains(&t.standby, w) {
+                if self.proc_alive(w).is_none() || vec_set_contains(&t.standby, w) {
                     return false;
                 }
             }
@@ -841,7 +737,7 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < r ==> sv.gpu_locations.contains((#[trigger] self.device_room@[j]).0),
             decreases self.device_room@.len() - r,
         {
-            if !set_u32_contains(&self.gpu_locations, self.device_room[r].0) {
+            if !vec_set_contains(&self.gpu_locations, self.device_room[r].0) {
                 return false;
             }
             r += 1;
@@ -861,7 +757,7 @@ impl DeviceStorage {
             decreases self.outside_limits.keys_spec().len() - ol,
         {
             let key = *self.outside_limits.key_at(ol);
-            if !set_u32_contains(&self.gpu_locations, key.1) {
+            if !vec_set_contains(&self.gpu_locations, key.1) {
                 return false;
             }
             ol += 1;
@@ -872,7 +768,6 @@ impl DeviceStorage {
             lemma_kv_dom_finite(self.lost@);
             lemma_kv_dom_finite(self.device_room@);
             self.outside_limits.lemma_wf_facts();
-            assert(self.outside_limits.dom_spec().finite());
             assert forall|d: DeploymentId| #[trigger] sv.deployments.contains_key(d) implies {
                 &&& sv.deployments[d].published.subset_of(sv.deployments[d].epochs)
                 &&& sv.deployments[d].epochs.disjoint(sv.deployments[d].discarded)
@@ -887,8 +782,7 @@ impl DeviceStorage {
                 assert(sv.deployments.contains_key(self.limits@[j].0.0));
             };
             assert forall|r: Retainer| #[trigger] sv.lost.contains_key(r) implies {
-                &&& sv.lost[r].dom().finite()
-                &&& forall|slot: (LocationId, ItemId)| #[trigger] sv.lost[r].contains_key(slot) ==> sv.lost[r][slot] > 0
+                forall|slot: (LocationId, ItemId)| #[trigger] sv.lost[r].contains_key(slot) ==> sv.lost[r][slot] > 0
             } by {
                 let j = lemma_kv_index(self.lost@, r);
                 let v = self.lost@[j].1@;
@@ -955,7 +849,6 @@ impl DeviceStorage {
                 let st = sv.procs[p];
                 &&& st.lifecycle != ProcLifecycle::Idle
                 &&& (st.shoot == ShootState::Done ==> !st.alive)
-                &&& st.reservations.dom().finite()
                 &&& forall|slot: (LocationId, ItemId)| #[trigger] st.reservations.contains_key(slot) ==> st.reservations[slot] > 0
             } by {
                 let j = lemma_kv_index(self.procs@, p);
@@ -1010,8 +903,8 @@ impl DeviceStorage {
             decreases self.limits@.len() - i,
         {
             let (key, lim) = self.limits[i];
-            if set_u32_contains(&self.gpu_locations, key.1) {
-                match self.usage_checked_with(key.0, key.1, &self.procs, &self.lost, &self.ts_reservations, Ghost(sv)) {
+            if vec_set_contains(&self.gpu_locations, key.1) {
+                match self.usage_checked_with(key.0, key.1, None, None, &self.ts_reservations, Ghost(sv)) {
                     Some(u) => {
                         if u > lim {
                             return false;
@@ -1060,7 +953,7 @@ impl DeviceStorage {
             decreases self.device_room@.len() - i,
         {
             let (gpu, room) = self.device_room[i];
-            match self.device_usage_checked_with(gpu, &self.procs, &self.lost, &self.ts_reservations, Ghost(sv)) {
+            match self.device_usage_checked_with(gpu, None, None, &self.ts_reservations, Ghost(sv)) {
                 Some(u) => {
                     if u > room {
                         return false;
@@ -1147,7 +1040,7 @@ impl DeviceStorage {
         {
             let (d, gpu) = *self.outside_limits.key_at(i);
             let lim = *self.outside_limits.val_at(i);
-            match Self::worker_outside_bytes_checked(&self.procs, &self.lost, Ghost(sv), d, gpu) {
+            match self.worker_outside_bytes_checked(None, None, Ghost(sv), d, gpu) {
                 Some(u) => {
                     if u > lim {
                         return false;
@@ -1270,7 +1163,7 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < l ==> #[trigger] lost@[j].0 == self.lost@[j].0 && lost@[j].1@ == self.lost@[j].1@,
             decreases self.lost@.len() - l,
         {
-            let slots = clone_slot_map(&self.lost[l].1);
+            let slots = copy_vec(&self.lost[l].1);
             lost.push((self.lost[l].0, slots));
             l += 1;
         }
@@ -1330,11 +1223,11 @@ impl DeviceStorage {
             limits: copy_vec(&self.limits),
             lost,
             weights_only: copy_vec(&self.weights_only),
-            ts_reservations: clone_slot_map(&self.ts_reservations),
-            gpu_locations: clone_vec_u32(&self.gpu_locations),
+            ts_reservations: copy_vec(&self.ts_reservations),
+            gpu_locations: copy_vec(&self.gpu_locations),
             device_room: copy_vec(&self.device_room),
             outside_limits,
-            locations: clone_vec_u32(&self.locations),
+            locations: copy_vec(&self.locations),
             sessions: copy_vec(&self.sessions),
             next_storage: self.next_storage,
         };
@@ -1460,7 +1353,7 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < g ==> locations@.contains(#[trigger] gpu_locations@[j]),
             decreases gpu_locations@.len() - g,
         {
-            if !set_u32_contains(&locations, gpu_locations[g]) {
+            if !vec_set_contains(&locations, gpu_locations[g]) {
                 return None;
             }
             g += 1;
@@ -1545,7 +1438,11 @@ impl DeviceStorage {
         };
         proof {
             reveal(outside_limits_wf);
-            assert(index_view(m.retained) =~= Map::empty());
+            assert(retained_view(m.retained) =~= Map::empty()) by {
+                assert forall|k: (Retainer, u8)| !retained_view(m.retained).contains_key(k) by {
+                    lemma_retained_dom_iff(m.retained, k);
+                };
+            };
             assert(index_view(m.refs) =~= Map::empty());
             assert(members_view(m.storages) =~= Map::empty());
             assert(tensors_view(m.tensors) =~= Map::empty());
@@ -1682,7 +1579,7 @@ impl DeviceStorage {
                 assert(m.storages.map_view().dom() =~= m.storages.dom_spec());
             }
             if m.tensors.contains_key(&x) || !tensor_wf_ok(&rec) || !m.storages.contains_key(&rec.storage)
-                || !set_u32_contains(&m.locations, x.1) {
+                || !vec_set_contains(&m.locations, x.1) {
                 return None;
             }
             proof {

@@ -7,51 +7,10 @@ use super::*;
 verus! {
 
 broadcast use {
-    group_btree_axioms,
     vstd::laws_cmp::group_laws_cmp,
     vstd::set_lib::group_set_lib_default,
     vstd::seq_lib::group_seq_properties,
 };
-
-pub(crate) proof fn lemma_worker_res_values_finite(
-    s: DeviceStorageSpec,
-    d: DeploymentId,
-    g: LocationId,
-    scope: ScopeId,
-    epoch: EpochId,
-    item: ItemId,
-)
-    requires
-        s.procs.dom().finite(),
-    ensures
-        s.worker_res_values(d, g, scope, epoch, item).finite(),
-{
-    let slot = (g, item);
-    let ps = s.procs.dom().filter(|p: ProcId|
-        s.procs[p].lifecycle == ProcLifecycle::Connected
-        && s.procs[p].identity.deployment == d
-        && s.procs[p].identity.scope == scope
-        && s.procs[p].epoch == epoch
-        && s.procs[p].reservations.contains_key(slot)
-        && s.procs[p].reservations[slot] > 0);
-    vstd::set_lib::lemma_len_subset(ps, s.procs.dom());
-    lemma_map_finite(ps, |p: ProcId| s.procs[p].reservations[slot]);
-}
-
-pub(crate) proof fn lemma_finite_product_union_worker_keys(
-    s: DeviceStorageSpec,
-    d: DeploymentId,
-    g: LocationId,
-)
-    requires
-        s.proc_inv(),
-        s.dep_and_quota_inv(),
-    ensures
-        s.worker_keys(d, g).finite(),
-        s.ts_keys(g).finite(),
-        s.storages_of(d, g).finite(),
-{
-}
 
 pub(crate) proof fn lemma_worker_keys_iff(
     s: DeviceStorageSpec,
@@ -213,15 +172,11 @@ pub(crate) proof fn lemma_worker_res_le_if_values_bound(
     it: ItemId,
 )
     requires
-        pre.procs.dom().finite(),
-        post.procs.dom().finite(),
         forall|v: nat| post.worker_res_values(d, g, sc, ep, it).contains(v) ==>
             exists|w: nat| pre.worker_res_values(d, g, sc, ep, it).contains(w) && v <= w,
     ensures
         post.worker_res(d, g, sc, ep, it) <= pre.worker_res(d, g, sc, ep, it),
 {
-    lemma_worker_res_values_finite(pre, d, g, sc, ep, it);
-    lemma_worker_res_values_finite(post, d, g, sc, ep, it);
     let pv = pre.worker_res_values(d, g, sc, ep, it);
     let qv = post.worker_res_values(d, g, sc, ep, it);
     assert forall|v: nat| qv.contains(v) implies v <= set_max_nat(pv) by {
@@ -330,7 +285,6 @@ pub(crate) proof fn lemma_usage_le_frame(
 /// A sum over a set is the sum over any larger set whose extra elements count nothing.
 pub(crate) proof fn lemma_set_sum_zero_extend<K>(a: Set<K>, b: Set<K>, f: spec_fn(K) -> nat)
     requires
-        b.finite(),
         a.subset_of(b),
         forall|x: K| #[trigger] b.contains(x) && !a.contains(x) ==> f(x) == 0,
     ensures
@@ -352,20 +306,6 @@ pub(crate) proof fn lemma_set_sum_zero_extend<K>(a: Set<K>, b: Set<K>, f: spec_f
         vstd::set_lib::lemma_len_subset(b.remove(x), b);
         lemma_set_sum_zero_extend(a, b.remove(x), f);
     }
-}
-
-/// The deployments that may hold anything on a device form a finite set.
-pub(crate) proof fn lemma_holders_finite(s: DeviceStorageSpec)
-    requires
-        s.procs.dom().finite(),
-        s.lost.dom().finite(),
-        s.storages.dom().finite(),
-    ensures
-        s.holders().finite(),
-{
-    lemma_map_finite(s.procs.dom(), |p: ProcId| s.procs[p].identity.deployment);
-    lemma_map_finite(s.lost.dom(), |r: Retainer| r.0);
-    lemma_map_finite(s.storages.dom(), |t: StorageId| s.storages[t].owner);
 }
 
 /// A deployment no process, lost reservation or storage names holds nothing on any device.
@@ -413,18 +353,10 @@ pub(crate) proof fn lemma_device_part_zero(s: DeviceStorageSpec, d: DeploymentId
 /// there, nor the Transfer Server's reservations there, grows.
 pub(crate) proof fn lemma_device_usage_le(pre: DeviceStorageSpec, post: DeviceStorageSpec, g: LocationId)
     requires
-        pre.procs.dom().finite(),
-        pre.lost.dom().finite(),
-        pre.storages.dom().finite(),
-        post.procs.dom().finite(),
-        post.lost.dom().finite(),
-        post.storages.dom().finite(),
         forall|d: DeploymentId| #[trigger] post.shrinks_at(pre, d, g),
     ensures
         post.device_usage(g) <= pre.device_usage(g),
 {
-    lemma_holders_finite(pre);
-    lemma_holders_finite(post);
     let u = pre.holders().union(post.holders());
     let fpost = |d: DeploymentId| post.device_part(d, g);
     let fpre = |d: DeploymentId| pre.device_part(d, g);
@@ -496,7 +428,6 @@ pub(crate) proof fn lemma_res_unchanged_by_sto(
         };
         lemma_set_sum_eq(post.ts_keys(g), pre.ts_keys(g), |item: ItemId| post.ts.res[(g, item)], |item: ItemId| pre.ts.res[(g, item)]);
     };
-    lemma_finite_product_union_worker_keys(pre, d, g);
     assert(post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g)) by {
         lemma_set_sum_eq(
             post.worker_keys(d, g),
@@ -537,7 +468,6 @@ pub(crate) proof fn lemma_storage_device_member(pre: DeviceStorageSpec, s: Stora
     let g = pre.storages[s].location;
     assert(pre.storages_of(d, g).contains(s));
     lemma_set_sum_remove(pre.storages_of(d, g), s, |t: StorageId| pre.storages[t].size);
-    lemma_holders_finite(pre);
     assert(pre.storages.dom().map(|t: StorageId| pre.storages[t].owner).contains(d));
     assert(pre.holders().contains(d));
     lemma_set_sum_remove(pre.holders(), d, |dd: DeploymentId| pre.device_part(dd, g));
@@ -556,14 +486,11 @@ pub(crate) proof fn lemma_device_usage_one_dep(
     requires
         pre.spec_inv(),
         post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
-        post.storages.dom().finite(),
         post.storage_bytes(d, g) + old_b == pre.storage_bytes(d, g) + new_b,
         forall|dd: DeploymentId| dd != d ==> #[trigger] post.storage_bytes(dd, g) == pre.storage_bytes(dd, g),
     ensures
         post.device_usage(g) + old_b == pre.device_usage(g) + new_b,
 {
-    lemma_holders_finite(pre);
-    lemma_holders_finite(post);
     let u = pre.holders().union(post.holders()).insert(d);
     let fpre = |dd: DeploymentId| pre.device_part(dd, g);
     let fpost = |dd: DeploymentId| post.device_part(dd, g);
@@ -585,36 +512,6 @@ pub(crate) proof fn lemma_device_usage_one_dep(
     lemma_res_unchanged_by_sto(pre, post, d, g);
 }
 
-/// If every deployment outside finite `hs` holds nothing on `g`, summing `device_part` over `hs`
-/// matches `device_usage(g)` less the Transfer Server's reservations.
-pub(crate) proof fn lemma_device_holders_sum(
-    s: DeviceStorageSpec,
-    hs: Set<DeploymentId>,
-    g: LocationId,
-    f: spec_fn(DeploymentId) -> nat,
-)
-    requires
-        s.procs.dom().finite(),
-        s.lost.dom().finite(),
-        s.storages.dom().finite(),
-        hs.finite(),
-        forall|d: DeploymentId| f(d) == s.device_part(d, g),
-        forall|d: DeploymentId| !hs.contains(d) ==> s.device_part(d, g) == 0,
-    ensures
-        set_sum(hs, f) + s.ts_bytes(g) == s.device_usage(g),
-{
-    lemma_holders_finite(s);
-    let g_fn = |d: DeploymentId| s.device_part(d, g);
-    let u = s.holders().union(hs);
-    assert forall|d: DeploymentId| #[trigger] u.contains(d) && !s.holders().contains(d) implies g_fn(d) == 0 by {
-        lemma_device_part_zero(s, d, g);
-    };
-    assert forall|d: DeploymentId| #[trigger] u.contains(d) && !hs.contains(d) implies g_fn(d) == 0 by {};
-    lemma_set_sum_zero_extend(s.holders(), u, g_fn);
-    lemma_set_sum_zero_extend(hs, u, g_fn);
-    lemma_set_sum_eq(hs, hs, f, g_fn);
-}
-
 /// Two states with the same processes, lost reservations, storages and Transfer Server
 /// reservations count the same bytes on `g`.
 pub(crate) proof fn lemma_same_device_usage(
@@ -625,10 +522,8 @@ pub(crate) proof fn lemma_same_device_usage(
     requires
         a.proc_inv(),
         a.dep_and_quota_inv(),
-        a.storages.dom().finite(),
         b.proc_inv(),
         b.dep_and_quota_inv(),
-        b.storages.dom().finite(),
         a.procs == b.procs,
         a.lost == b.lost,
         a.storages == b.storages,
@@ -750,8 +645,6 @@ pub(crate) proof fn lemma_outside_unchanged(pre: DeviceStorageSpec, post: Device
                     lemma_worker_keys_iff(pre, d, g, k);
                 };
             };
-            lemma_finite_product_union_worker_keys(pre, d, g);
-            lemma_finite_product_union_worker_keys(post, d, g);
             assert(post.outside_keys(d, g).subset_of(pre.outside_keys(d, g)));
             lemma_set_sum_subset_le(
                 post.outside_keys(d, g),
@@ -1243,7 +1136,6 @@ pub(crate) proof fn lemma_step_close_preserves(
     if keep {
         let old_lost = if pre.lost.contains_key(ret) { pre.lost[ret] } else { Map::empty() };
         let dom_u = old_lost.dom().union(st.reservations.dom());
-        assert(dom_u.finite());
         if post.lost.contains_key(ret) {
             vstd::set_lib::lemma_len_subset(post.lost[ret].dom(), dom_u);
         }
@@ -1505,7 +1397,6 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
         assert(post.tensor_inv()) by {
             assert forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) implies {
                 let t = post.tensors[id];
-                &&& t.retainers.finite()
                 &&& !t.retainers.is_empty()
                 &&& forall|r: Retainer| #[trigger] t.retainers.contains(r) ==> r.0 == t.publisher.0
                 &&& post.storages.contains_key(t.storage)
@@ -1515,9 +1406,7 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
                     Some(w) => post.procs.contains_key(w) && !t.standby.contains(w),
                     None => true,
                 }
-                &&& t.standby.finite()
                 &&& forall|q: ProcId| #[trigger] t.standby.contains(q) ==> post.procs.contains_key(q)
-                &&& t.wrote.finite()
                 &&& forall|q: ProcId| #[trigger] t.wrote.contains(q) ==>
                     post.procs.contains_key(q)
                     && (post.procs[q].alive ==> t.writer == Some(q))
@@ -1653,7 +1542,6 @@ pub(crate) proof fn lemma_step_reserve_preserves(
             assert(pre.dep_of(d0).claim == 0);
         }
     };
-    lemma_map_finite(items.dom(), |it: ItemId| (gpu, it));
     let u = st.reservations.dom().union(items.dom().map(|it: ItemId| (gpu, it)));
     vstd::set_lib::lemma_len_subset(post.procs[proc_id].reservations.dom(), u);
     if post.lost.contains_key(ret) {
@@ -1788,7 +1676,6 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
     if exists|g: LocationId, items: Map<ItemId, nat>| spec_ts_reserve(pre, post, g, items) {
         let (gpu, items) = choose|g: LocationId, items: Map<ItemId, nat>|
             spec_ts_reserve(pre, post, g, items);
-        lemma_map_finite(items.dom(), |it: ItemId| (gpu, it));
         let u = pre.ts.res.dom().union(items.dom().map(|it: ItemId| (gpu, it)));
         vstd::set_lib::lemma_len_subset(post.ts.res.dom(), u);
         assert(post.dep_and_quota_inv());

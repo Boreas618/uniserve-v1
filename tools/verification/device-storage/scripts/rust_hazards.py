@@ -118,7 +118,7 @@ HAZARDS: tuple[Hazard, ...] = (
             mutation(
                 "procs.rs",
                 "Some(u1) if u1 <= lim => {}",
-                "Some(u1) if u1 <= lim || u1 <= self.usage(d, gpu) => {}",
+                "Some(u1) if u1 <= lim || matches!(self.usage_checked(d, gpu), Some(cur) if u1 <= cur) => {}",
                 count=2,
             ),
         ),
@@ -226,8 +226,8 @@ HAZARDS: tuple[Hazard, ...] = (
         (
             mutation(
                 "ops.rs",
-                "!set_u64_contains(&priv_eps, t.publisher.1)",
-                "true || !set_u64_contains(&priv_eps, t.publisher.1)",
+                "!self.deployments[d_idx].1.is_private_epoch(t.publisher.1)",
+                "true || !self.deployments[d_idx].1.is_private_epoch(t.publisher.1)",
             ),
         ),
     ),
@@ -237,8 +237,8 @@ HAZARDS: tuple[Hazard, ...] = (
         (
             mutation(
                 "ops.rs",
-                "&& set_u64_contains(&self.deployments[d_idx].1.epochs, epoch)",
-                "&& (true || set_u64_contains(&self.deployments[d_idx].1.epochs, epoch))",
+                "&& vec_set_contains(&self.deployments[d_idx].1.epochs, epoch)",
+                "&& (true || vec_set_contains(&self.deployments[d_idx].1.epochs, epoch))",
             ),
         ),
     ),
@@ -327,13 +327,13 @@ HAZARDS: tuple[Hazard, ...] = (
         (
             mutation(
                 "claims.rs",
-                "                if set_u64_contains(&self.deployments[d_idx].1.discarded, epoch) {",
-                "                if false && set_u64_contains(&self.deployments[d_idx].1.discarded, epoch) {",
+                "                if vec_set_contains(&self.deployments[d_idx].1.discarded, epoch) {",
+                "                if false && vec_set_contains(&self.deployments[d_idx].1.discarded, epoch) {",
             ),
             mutation(
                 "claims.rs",
-                "            set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);",
-                "            // DiscardedReuse: set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);",
+                "            vec_set_remove(&mut dep_pair.1.discarded, epochs[k]);",
+                "            // DiscardedReuse: vec_set_remove(&mut dep_pair.1.discarded, epochs[k]);",
             ),
         ),
     ),
@@ -357,12 +357,10 @@ HAZARDS: tuple[Hazard, ...] = (
         (
             mutation(
                 "reclaim.rs",
-                """        self.rebuild_demands();
-        if self.all_targets_exhausted(&self.pending[idx]) {
-            let entry = self.pending.remove(idx);""",
-                """        self.rebuild_demands();
-        if false && self.all_targets_exhausted(&self.pending[idx]) {
-            let entry = self.pending.remove(idx);""",
+                """        if self.all_targets_already_exhausted(gpu, bytes, &targets) {
+            let entry = self.remove_pending_and_rebuild(idx);""",
+                """        if false && self.all_targets_already_exhausted(gpu, bytes, &targets) {
+            let entry = self.remove_pending_and_rebuild(idx);""",
             ),
         ),
     ),
@@ -373,8 +371,8 @@ HAZARDS: tuple[Hazard, ...] = (
         (
             mutation(
                 "reclaim.rs",
-                "if entry.gpu == gpu && entry.bytes > 0 && self.all_targets_exhausted(entry) {",
-                "if entry.gpu == gpu && self.all_targets_exhausted(entry) {",
+                "entry.gpu == gpu && entry.bytes > 0 && self.all_targets_exhausted(entry)",
+                "entry.gpu == gpu && self.all_targets_exhausted(entry)",
             ),
         ),
     ),
@@ -413,8 +411,8 @@ HAZARDS: tuple[Hazard, ...] = (
         (
             mutation(
                 "reclaim.rs",
-                "                    e > 0 && pair.0 == d && if allow_self { pair.1 > e } else { pair.1 >= e }",
-                "                    e > 0 && pair.0 == d && if allow_self { false } else { pair.1 == e }",
+                "                            if allow_self { pair.1 > e } else { pair.1 >= e }",
+                "                            if allow_self { false } else { pair.1 == e }",
             ),
         ),
     ),

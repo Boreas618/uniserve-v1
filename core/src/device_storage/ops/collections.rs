@@ -4,6 +4,8 @@
 // The parent's imports and state.
 use super::*;
 
+pub(crate) use crate::collections::{copy_vec, items_unique};
+
 verus! {
 
 broadcast use {
@@ -13,7 +15,7 @@ broadcast use {
 };
 
 // ===========================================================================
-// 4. Verified Vec-Backed Collection Primitives (Zero `BTreeMap`/`BTreeSet` in State)
+// Verified Vec-Backed Collection Primitives
 // ===========================================================================
 
 pub(crate) open spec fn seq_unique<T>(s: Seq<T>) -> bool {
@@ -40,12 +42,10 @@ pub(crate) open spec fn kv_map<K, V>(s: Seq<(K, V)>) -> Map<K, V> {
 
 pub(crate) proof fn lemma_kv_dom_finite<K, V>(s: Seq<(K, V)>)
     ensures
-        kv_dom(s).finite(),
         kv_map(s).dom() =~= kv_dom(s),
         forall|i: int| 0 <= i < s.len() ==> kv_dom(s).contains(s[i].0),
         kv_unique(s) ==> forall|i: int| 0 <= i < s.len() ==> kv_map(s)[s[i].0] == s[i].1,
 {
-    lemma_seq_nodup_to_set_finite(s.map_values(|p: (K, V)| p.0));
     assert forall|i: int| 0 <= i < s.len() implies kv_dom(s).contains(s[i].0) by {
         assert(s.map_values(|p: (K, V)| p.0)[i] == s[i].0);
     };
@@ -185,9 +185,10 @@ pub(crate) proof fn lemma_kv_remove_at<K, V>(s: Seq<(K, V)>, idx: int)
     };
 }
 
-// --- u32 set helpers (`ScopeId`, `LocationId`, `ProcId`) ---
+// --- Generic Vec-backed set helpers ---
 
-pub(crate) fn set_u32_contains(v: &Vec<u32>, x: u32) -> (res: bool)
+/// Whether `v` contains `x`.
+pub(crate) fn vec_set_contains<T: TableKey + Copy>(v: &Vec<T>, x: T) -> (res: bool)
     ensures
         res <==> v@.to_set().contains(x),
 {
@@ -198,7 +199,7 @@ pub(crate) fn set_u32_contains(v: &Vec<u32>, x: u32) -> (res: bool)
             forall|j: int| 0 <= j < i ==> v@[j] != x,
         decreases v@.len() - i,
     {
-        if v[i] == x {
+        if v[i].key_eq(&x) {
             return true;
         }
         i += 1;
@@ -206,19 +207,21 @@ pub(crate) fn set_u32_contains(v: &Vec<u32>, x: u32) -> (res: bool)
     false
 }
 
-pub(crate) fn set_u32_insert(v: &mut Vec<u32>, x: u32)
+/// Inserts `x` into the deduplicated list `v` if absent.
+pub(crate) fn vec_set_insert<T: TableKey + Copy>(v: &mut Vec<T>, x: T)
     requires
         seq_unique(old(v)@),
     ensures
         seq_unique(final(v)@),
         final(v)@.to_set() =~= old(v)@.to_set().insert(x),
 {
-    if !set_u32_contains(v, x) {
+    if !vec_set_contains(v, x) {
         v.push(x);
     }
 }
 
-pub(crate) fn set_u32_remove(v: &mut Vec<u32>, x: u32)
+/// Removes `x` from the deduplicated list `v` if present.
+pub(crate) fn vec_set_remove<T: TableKey + Copy>(v: &mut Vec<T>, x: T)
     requires
         seq_unique(old(v)@),
     ensures
@@ -234,10 +237,10 @@ pub(crate) fn set_u32_remove(v: &mut Vec<u32>, x: u32)
             forall|j: int| 0 <= j < i ==> v@[j] != x,
         decreases v@.len() - i,
     {
-        if v[i] == x {
+        if v[i].key_eq(&x) {
             v.remove(i);
             proof {
-                assert forall|y: u32| v@.to_set().contains(y) <==> old(v)@.to_set().remove(x).contains(y) by {
+                assert forall|y: T| v@.to_set().contains(y) <==> old(v)@.to_set().remove(x).contains(y) by {
                     if v@.to_set().contains(y) {
                         let k = choose|k: int| 0 <= k < v@.len() && v@[k] == y;
                         let ok = if k < i as int { k } else { k + 1 };
@@ -256,184 +259,107 @@ pub(crate) fn set_u32_remove(v: &mut Vec<u32>, x: u32)
     }
 }
 
-pub(crate) fn clone_vec_u32(src: &Vec<u32>) -> (res: Vec<u32>)
+/// The distinct entries of `v`, deduplicated in expected O(N) time via [`DenseMap`].
+pub(crate) fn unique_vec<T: TableKey + Copy>(v: &Vec<T>) -> (res: Vec<T>)
     ensures
-        res@ =~= src@,
+        seq_unique(res@),
+        res@.to_set() =~= v@.to_set(),
 {
-    let mut out: Vec<u32> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i += 1;
-    }
-    out
-}
-
-pub(crate) fn clone_vec_u64(src: &Vec<u64>) -> (res: Vec<u64>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<u64> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i += 1;
-    }
-    out
-}
-
-// --- u64 set helpers (`EpochId`, `TensorKey`, `StorageId`) ---
-
-pub(crate) fn set_u64_contains(v: &Vec<u64>, x: u64) -> (res: bool)
-    ensures
-        res <==> v@.to_set().contains(x),
-{
+    let mut seen: DenseMap<T, ()> = DenseMap::new();
+    let mut out: Vec<T> = Vec::new();
     let mut i: usize = 0;
     while i < v.len()
         invariant
             0 <= i <= v@.len(),
-            forall|j: int| 0 <= j < i ==> v@[j] != x,
+            seen.wf(),
+            seq_unique(out@),
+            seen.dom_spec() =~= out@.to_set(),
+            out@.to_set() =~= v@.subrange(0, i as int).to_set(),
         decreases v@.len() - i,
     {
-        if v[i] == x {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-pub(crate) fn set_u64_insert(v: &mut Vec<u64>, x: u64)
-    requires
-        seq_unique(old(v)@),
-    ensures
-        seq_unique(final(v)@),
-        final(v)@.to_set() =~= old(v)@.to_set().insert(x),
-{
-    if !set_u64_contains(v, x) {
-        v.push(x);
-    }
-}
-
-// --- Retainer set helpers ---
-
-pub(crate) fn set_ret_contains(v: &Vec<Retainer>, x: Retainer) -> (res: bool)
-    ensures
-        res <==> v@.to_set().contains(x),
-{
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            forall|j: int| 0 <= j < i ==> v@[j] != x,
-        decreases v@.len() - i,
-    {
-        let cur = v[i];
-        if cur.0 == x.0 && cur.1 == x.1 && cur.2 == x.2 {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-pub(crate) fn set_ret_insert(v: &mut Vec<Retainer>, x: Retainer)
-    requires
-        seq_unique(old(v)@),
-    ensures
-        seq_unique(final(v)@),
-        final(v)@.to_set() =~= old(v)@.to_set().insert(x),
-{
-    if !set_ret_contains(v, x) {
-        v.push(x);
-    }
-}
-
-// --- (DeploymentId, EpochId) set helpers (`weights_only`) ---
-
-pub(crate) fn set_de_contains(v: &Vec<(DeploymentId, EpochId)>, x: (DeploymentId, EpochId)) -> (res: bool)
-    ensures
-        res <==> v@.to_set().contains(x),
-{
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            forall|j: int| 0 <= j < i ==> v@[j] != x,
-        decreases v@.len() - i,
-    {
-        let cur = v[i];
-        if cur.0 == x.0 && cur.1 == x.1 {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-pub(crate) fn set_de_insert(v: &mut Vec<(DeploymentId, EpochId)>, x: (DeploymentId, EpochId))
-    requires
-        seq_unique(old(v)@),
-    ensures
-        seq_unique(final(v)@),
-        final(v)@.to_set() =~= old(v)@.to_set().insert(x),
-{
-    if !set_de_contains(v, x) {
-        v.push(x);
-    }
-}
-
-pub(crate) fn set_de_remove(v: &mut Vec<(DeploymentId, EpochId)>, x: (DeploymentId, EpochId))
-    requires
-        seq_unique(old(v)@),
-    ensures
-        seq_unique(final(v)@),
-        final(v)@.to_set() =~= old(v)@.to_set().remove(x),
-{
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            v@ == old(v)@,
-            seq_unique(v@),
-            forall|j: int| 0 <= j < i ==> v@[j] != x,
-        decreases v@.len() - i,
-    {
-        let cur = v[i];
-        if cur.0 == x.0 && cur.1 == x.1 {
-            v.remove(i);
+        let x = v[i];
+        let ghost prev_sub = v@.subrange(0, i as int);
+        if !seen.contains_key(&x) {
+            let ghost seen0 = seen;
+            let ghost out0 = out@;
+            seen.insert(x, ());
+            out.push(x);
             proof {
-                assert forall|y: (DeploymentId, EpochId)|
-                    v@.to_set().contains(y) <==> old(v)@.to_set().remove(x).contains(y)
-                by {
-                    if v@.to_set().contains(y) {
-                        let k = choose|k: int| 0 <= k < v@.len() && v@[k] == y;
-                        let ok = if k < i as int { k } else { k + 1 };
-                        assert(old(v)@[ok] == y && ok != i as int);
-                    }
-                    if old(v)@.to_set().contains(y) && y != x {
-                        let ok = choose|ok: int| 0 <= ok < old(v)@.len() && old(v)@[ok] == y;
-                        let k = if ok < i as int { ok } else { ok - 1 };
-                        assert(v@[k] == y);
-                    }
+                assert(seen.map_view().dom() =~= seen.dom_spec());
+                assert(seen0.map_view().dom() =~= seen0.dom_spec());
+                assert(seen.dom_spec() =~= seen0.dom_spec().insert(x));
+                out0.lemma_push_to_set_commute(x);
+                assert(out@.to_set() =~= out0.to_set().insert(x));
+                assert(!out0.to_set().contains(x));
+                assert(seq_unique(out@)) by {
+                    assert forall|a: int, b: int| 0 <= a < out@.len() && 0 <= b < out@.len() && a != b
+                        implies out@[a] != out@[b] by {
+                        if a == out0.len() {
+                            assert(out0.contains(out@[b]));
+                        } else if b == out0.len() {
+                            assert(out0.contains(out@[a]));
+                        }
+                    };
                 };
             }
-            return;
+        } else {
+            proof {
+                assert(out@.to_set().contains(x));
+                assert(out@.to_set().insert(x) =~= out@.to_set());
+            }
+        }
+        proof {
+            assert(v@.subrange(0, i + 1) =~= prev_sub.push(x));
+            prev_sub.lemma_push_to_set_commute(x);
         }
         i += 1;
     }
+    proof {
+        assert(v@.subrange(0, v@.len() as int) =~= v@);
+    }
+    out
+}
+
+/// Whether the keys of `v` are distinct, checked in expected O(N) time via [`DenseMap`].
+pub(crate) fn keys_unique<K: TableKey + Copy, V>(v: &Vec<(K, V)>) -> (res: bool)
+    ensures
+        res ==> kv_unique(v@),
+{
+    let mut seen: DenseMap<K, ()> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            seen.wf(),
+            forall|j: int| 0 <= j < i ==> #[trigger] seen.dom_spec().contains(v@[j].0),
+            forall|j: int, l: int| 0 <= j < i && 0 <= l < i && j != l ==> v@[j].0 != v@[l].0,
+        decreases v@.len() - i,
+    {
+        let k = v[i].0;
+        if seen.contains_key(&k) {
+            return false;
+        }
+        let ghost seen0 = seen;
+        seen.insert(k, ());
+        proof {
+            assert(seen.map_view().dom() =~= seen.dom_spec());
+            assert(seen0.map_view().dom() =~= seen0.dom_spec());
+            assert forall|j: int| 0 <= j < i + 1 implies #[trigger] seen.dom_spec().contains(v@[j].0) by {
+                if j < i {
+                    assert(seen0.dom_spec().contains(v@[j].0));
+                }
+            };
+            assert forall|j: int, l: int| 0 <= j < i + 1 && 0 <= l < i + 1 && j != l implies v@[j].0 != v@[l].0 by {
+                if j == i {
+                    assert(seen0.dom_spec().contains(v@[l].0));
+                } else if l == i {
+                    assert(seen0.dom_spec().contains(v@[j].0));
+                }
+            };
+        }
+        i += 1;
+    }
+    true
 }
 
 // --- Slot reservation map helpers: `Vec<((LocationId, ItemId), u64)>` (stores only `> 0`) ---
@@ -533,231 +459,9 @@ pub(crate) fn slot_map_set(v: &mut Vec<((LocationId, ItemId), u64)>, slot: (Loca
     }
 }
 
-pub(crate) fn clone_slot_map(src: &Vec<((LocationId, ItemId), u64)>) -> (res: Vec<((LocationId, ItemId), u64)>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<((LocationId, ItemId), u64)> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i += 1;
-    }
-    out
-}
-
-// --- Input lists as sets ---
-
-/// The distinct entries of `v`.
-pub(crate) fn unique_u32(v: &Vec<u32>) -> (res: Vec<u32>)
-    ensures
-        seq_unique(res@),
-        res@.to_set() =~= v@.to_set(),
-{
-    let mut out: Vec<u32> = Vec::new();
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            seq_unique(out@),
-            out@.to_set() =~= v@.subrange(0, i as int).to_set(),
-        decreases v@.len() - i,
-    {
-        set_u32_insert(&mut out, v[i]);
-        proof {
-            assert(v@.subrange(0, i + 1) =~= v@.subrange(0, i as int).push(v@[i as int]));
-        }
-        i += 1;
-    }
-    proof {
-        assert(v@.subrange(0, v@.len() as int) =~= v@);
-    }
-    out
-}
-
-/// The distinct entries of `v`.
-pub(crate) fn unique_u64(v: &Vec<u64>) -> (res: Vec<u64>)
-    ensures
-        seq_unique(res@),
-        res@.to_set() =~= v@.to_set(),
-{
-    let mut out: Vec<u64> = Vec::new();
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            seq_unique(out@),
-            out@.to_set() =~= v@.subrange(0, i as int).to_set(),
-        decreases v@.len() - i,
-    {
-        set_u64_insert(&mut out, v[i]);
-        proof {
-            assert(v@.subrange(0, i + 1) =~= v@.subrange(0, i as int).push(v@[i as int]));
-        }
-        i += 1;
-    }
-    proof {
-        assert(v@.subrange(0, v@.len() as int) =~= v@);
-    }
-    out
-}
-
-/// Whether `items` names an item twice.
-pub(crate) fn items_repeat(items: &Vec<(ItemId, u64)>) -> (res: bool)
-    ensures
-        !res ==> kv_unique(items@),
-{
-    let mut i: usize = 0;
-    while i < items.len()
-        invariant
-            0 <= i <= items@.len(),
-            forall|a: int, b: int| 0 <= a < i && 0 <= b < items@.len() && a != b ==> items@[a].0 != items@[b].0,
-        decreases items@.len() - i,
-    {
-        let mut j: usize = 0;
-        while j < items.len()
-            invariant
-                0 <= i < items@.len(),
-                0 <= j <= items@.len(),
-                forall|b: int| 0 <= b < j && b != i ==> items@[i as int].0 != items@[b].0,
-            decreases items@.len() - j,
-        {
-            if j != i && items[i].0 == items[j].0 {
-                return true;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    false
-}
-
 pub(crate) open spec fn item_map_nat_view(v: Seq<(ItemId, u64)>) -> Map<ItemId, nat> {
     let m = kv_map(v);
     Map::new(m.dom(), |k: ItemId| m[k] as nat)
-}
-
-pub(crate) fn set_u64_remove(v: &mut Vec<u64>, x: u64)
-    requires
-        seq_unique(old(v)@),
-    ensures
-        seq_unique(final(v)@),
-        final(v)@.to_set() =~= old(v)@.to_set().remove(x),
-{
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            v@ == old(v)@,
-            seq_unique(v@),
-            forall|j: int| 0 <= j < i ==> v@[j] != x,
-        decreases v@.len() - i,
-    {
-        if v[i] == x {
-            v.remove(i);
-            proof {
-                assert forall|y: u64| v@.to_set().contains(y) <==> old(v)@.to_set().remove(x).contains(y) by {
-                    if v@.to_set().contains(y) {
-                        let k = choose|k: int| 0 <= k < v@.len() && v@[k] == y;
-                        let ok = if k < i as int { k } else { k + 1 };
-                        assert(old(v)@[ok] == y && ok != i as int);
-                    }
-                    if old(v)@.to_set().contains(y) && y != x {
-                        let ok = choose|ok: int| 0 <= ok < old(v)@.len() && old(v)@[ok] == y;
-                        let k = if ok < i as int { ok } else { ok - 1 };
-                        assert(v@[k] == y);
-                    }
-                };
-            }
-            return;
-        }
-        i += 1;
-    }
-}
-
-/// Copies a byte string (a tensor's opaque record).
-pub(crate) fn clone_bytes(src: &Vec<u8>) -> (res: Vec<u8>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i += 1;
-    }
-    out
-}
-
-/// Copies a list of retainers.
-pub(crate) fn clone_retainers(src: &Vec<Retainer>) -> (res: Vec<Retainer>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<Retainer> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i += 1;
-    }
-    out
-}
-
-pub(crate) fn set_ret_remove(v: &mut Vec<Retainer>, x: Retainer)
-    requires
-        seq_unique(old(v)@),
-    ensures
-        seq_unique(final(v)@),
-        final(v)@.to_set() =~= old(v)@.to_set().remove(x),
-{
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            0 <= i <= v@.len(),
-            v@ == old(v)@,
-            seq_unique(v@),
-            forall|j: int| 0 <= j < i ==> v@[j] != x,
-        decreases v@.len() - i,
-    {
-        let cur = v[i];
-        if cur.0 == x.0 && cur.1 == x.1 && cur.2 == x.2 {
-            v.remove(i);
-            proof {
-                assert forall|y: Retainer| v@.to_set().contains(y) <==> old(v)@.to_set().remove(x).contains(y) by {
-                    if v@.to_set().contains(y) {
-                        let k = choose|k: int| 0 <= k < v@.len() && v@[k] == y;
-                        let ok = if k < i as int { k } else { k + 1 };
-                        assert(old(v)@[ok] == y && ok != i as int);
-                    }
-                    if old(v)@.to_set().contains(y) && y != x {
-                        let ok = choose|ok: int| 0 <= ok < old(v)@.len() && old(v)@[ok] == y;
-                        let k = if ok < i as int { ok } else { ok - 1 };
-                        assert(v@[k] == y);
-                    }
-                };
-            }
-            return;
-        }
-        i += 1;
-    }
 }
 
 } // verus!

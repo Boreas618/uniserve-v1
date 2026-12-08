@@ -1635,7 +1635,7 @@ fn gpu_epoch_holders_and_shortfall_report_live_lost_and_exact_deficit() {
     assert_eq!(m.shortfall(Some(1), 0, 35, true), 15);
     // Asking for 55 bytes inside quota: 60 + 55 = 115 -> max(115 - 80 = 35, 115 - 100 = 15) = 35.
     assert_eq!(m.shortfall(Some(1), 0, 55, true), 35);
-    // Asking for 55 bytes outside quota (Item::Sanitizer): only device room 100 binds -> 115 - 100 = 15.
+    // Asking for 55 bytes outside quota (StorageTag::Sanitizer): only device room 100 binds -> 115 - 100 = 15.
     assert_eq!(m.shortfall(Some(1), 0, 55, false), 15);
     // Transfer Server (deployment = None) checks both device room and deployment 1's quota limit 80.
     assert_eq!(m.shortfall(None, 0, 35, true), 15);
@@ -2006,4 +2006,166 @@ fn unretain_drops_only_named_keys_and_marks_only_touched_storages() {
         vec![Output::Done(Done::Retained { released: 0 })]
     );
     assert!(m.take_changed().is_empty());
+}
+
+#[test]
+fn storage_bytes_omits_zero_entries_after_release() {
+    let mut m = claimed();
+    assert!(m.storage_bytes().is_empty());
+
+    let storages = put_shared(&mut m, 0..1, 128);
+    let s0 = storages[0];
+    assert_eq!(m.storage_bytes(), vec![((1, 0), 128)]);
+
+    // Releasing the last storage for `(1, 0)` removes the key instead of keeping a 0-byte entry.
+    m.take(Input::Unretain {
+        proc_id: 10,
+        keys: vec![key(0)],
+        at: vec![0],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Done(Done::Retained { released: 1 }),
+            Output::Release(Release { storages: vec![s0] }),
+        ]
+    );
+    assert!(m.storage_bytes().is_empty());
+}
+
+#[test]
+fn release_write_noop_leaves_changed_clean() {
+    let mut m = claimed();
+    let _ = put_shared(&mut m, 0..2, 64);
+    m.track_changes();
+    let _ = m.take_changed();
+
+    // Proc 10 is not writing any tensor: `ReleaseWrite` must be a clean no-op with empty `changed`.
+    m.take(Input::ReleaseWrite {
+        proc_id: 10,
+        keys: vec![key(0), key(1)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Released)]);
+    assert!(m.take_changed().is_empty());
+}
+
+#[test]
+fn refused_reserve_and_reserve_quota_leave_state_unchanged() {
+    let mut m = claimed();
+    m.take(Input::Calibrate { gpu: 0, bytes: 100 });
+    outputs(&mut m);
+    m.take(Input::SetOutsideLimit {
+        deployment: 1,
+        gpu: 0,
+        bytes: 40,
+    });
+    outputs(&mut m);
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(60),
+        items: vec![(0, 30), (SANITIZER_ITEM, 20)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(1)
+        })]
+    );
+
+    // Refused `Reserve` (quota and outside exceeded) leaves image unchanged.
+    let before = m.image();
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(60),
+        items: vec![(0, 61)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::QuotaExceeded
+        }]
+    );
+    assert_eq!(m.image(), before);
+
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SANITIZER_ITEM, 41)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::OutsideExceeded
+        }]
+    );
+    assert_eq!(m.image(), before);
+
+    // Read-only `reserve_quota` dry-run computes candidate quota without mutating state.
+    let cand = m.reserve_quota(10, 0, Some(60), &vec![(0, 50)]);
+    assert_eq!(
+        cand.map(|(d, q)| (d, q.limit, q.usage())),
+        Some((1, Some(60), Some(50)))
+    );
+    assert_eq!(m.image(), before);
+}
+
+#[test]
+fn offload_scans_only_target_epoch_bucket_in_multi_epoch_retained_table() {
+    let mut m = claimed();
+    let s_e1 = put_shared(&mut m, 0..1, 64)[0];
+
+    // Claim epoch 2 alongside epoch 1, launch proc 20, and put a distinct tensor for epoch 2.
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 2,
+        retire: vec![],
+        secret: SECRET,
+    });
+    assert!(matches!(
+        outputs(&mut m)[..],
+        [Output::Done(Done::Claimed { deployment: 1, .. })]
+    ));
+    m.take(Input::LaunchProc {
+        proc_id: 20,
+        identity: ProcIdentity {
+            deployment: 1,
+            scope: 1,
+            generation: 2,
+        },
+        epoch: 2,
+        token: Some(SECRET),
+    });
+    m.take(Input::ConnectProc { proc_id: 20 });
+    outputs(&mut m);
+    let s_e2 = allocate(&mut m, 20, 0, 64, 64).expect("granted");
+    m.take(Input::Put {
+        proc_id: 20,
+        storages: Vec::new(),
+        tensors: vec![put(key(1), TensorAccess::Shared, s_e2, 0, 64)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+
+    // Offload epoch 1 to HOST: only epoch 1's tensor key(0) moves; epoch 2's key(1) stays on GPU 0.
+    m.take(Input::Offload {
+        head: 1,
+        epoch: 1,
+        host: HOST,
+        tag: 5,
+    });
+    let out = outputs(&mut m);
+    assert_eq!(out.len(), 1);
+    let Output::Move(mv) = &out[0] else {
+        panic!("expected Output::Move, got {out:?}");
+    };
+    assert_eq!(
+        (mv.source(), mv.location(), mv.bytes(), mv.tag()),
+        (s_e1, HOST, 64, 5)
+    );
+    assert!(m.tensor(key(1), 0).is_some());
 }
