@@ -133,6 +133,20 @@ struct PoolHandleMeta {
     run: Option<CachePlaneRun>,
 }
 
+/// Pre-detach snapshot retained on [`DualShell`] so [`Arena::reconcile_released`] can reconstruct
+/// exact surviving `ro_slots`, `rw_slots`, `free_slots`, and [`PoolHandleMeta`] after a partial
+/// [`SplitRelease::run`] failure at any of its stages.
+struct DetachSnapshot {
+    subregion: Subregion,
+    pre_ro: Vec<SlotHandle>,
+    pre_rw: Vec<SlotHandle>,
+    pre_free: Vec<SlotHandle>,
+    post_step2_free: Vec<SlotHandle>,
+    pre_meta: HashMap<u64, PoolHandleMeta>,
+    release_parked_indices: Vec<usize>,
+    park_tail_count: usize,
+}
+
 /// Stateless execution shell over the Verus-verified [`DualPool`] machine inside a single
 /// contiguous [`platform::DualMapping`] (`[ImmutableArena | GuardPage | MutableArena | StepPages]`).
 struct DualShell {
@@ -155,6 +169,9 @@ struct DualShell {
     /// allowing demand-driven `epoch::grow` to fund active `kv_rw` demand directly before filling
     /// `ImmutableArena` (`kv_ro`) without hard-coding a larger cold-start `kv_rw` budget.
     rw_demand_segments: u32,
+    /// Pre-detach snapshot from the most recent `detach_release_subregion`, used only if its
+    /// [`SplitRelease::run`] fails mid-way and triggers [`Arena::reconcile_released`].
+    last_detach: Option<DetachSnapshot>,
 }
 
 impl DualShell {
@@ -324,6 +341,110 @@ impl DualShell {
                 units: seg.units,
             });
         }
+    }
+
+    /// Reconciles `self.pool` and `self.meta` with the actual surviving `(ro_held, rw_held,
+    /// parked_count)` mapped in `DualMapping` after a failed [`SplitRelease::run`], preserving
+    /// every surviving handle's exact `handle_id`, `owner`, `part_index`, `segment`, and `run`
+    /// across `ro_slots`, `rw_slots`, and `free_slots`.
+    fn reconcile_from_observed(
+        &mut self,
+        ro_held: usize,
+        rw_held: usize,
+        parked_count: usize,
+        all_ro: &[CacheSegment],
+        own_epoch: u64,
+    ) {
+        let cap = self.pool.capacity();
+        let (surviving_ro, surviving_rw, surviving_free, source_meta) =
+            if let Some(snap) = self.last_detach.take() {
+                let mut post_step1_free = snap.pre_free.clone();
+                if !snap.release_parked_indices.is_empty() {
+                    let mut remove: Vec<usize> = snap
+                        .release_parked_indices
+                        .iter()
+                        .copied()
+                        .filter(|&idx| idx < post_step1_free.len())
+                        .collect();
+                    remove.sort_unstable_by(|a, b| b.cmp(a));
+                    remove.dedup();
+                    for idx in remove {
+                        post_step1_free.remove(idx);
+                    }
+                }
+                let (sub_held, pre_sub_len) = match snap.subregion {
+                    Subregion::Immutable => (ro_held, snap.pre_ro.len()),
+                    Subregion::Mutable => (rw_held, snap.pre_rw.len()),
+                };
+                let step2_done = snap.park_tail_count > 0
+                    && parked_count == snap.post_step2_free.len()
+                    && sub_held <= pre_sub_len.saturating_sub(snap.park_tail_count);
+                let step1_done = !snap.release_parked_indices.is_empty()
+                    && parked_count == post_step1_free.len();
+                let free = if step2_done {
+                    snap.post_step2_free
+                } else if step1_done {
+                    post_step1_free
+                } else if parked_count == snap.pre_free.len() {
+                    snap.pre_free
+                } else {
+                    snap.post_step2_free
+                        .into_iter()
+                        .take(parked_count)
+                        .collect()
+                };
+                let ro = snap.pre_ro.into_iter().take(ro_held).collect::<Vec<_>>();
+                let rw = snap.pre_rw.into_iter().take(rw_held).collect::<Vec<_>>();
+                (ro, rw, free, snap.pre_meta)
+            } else {
+                let ro = self.pool.ro_slots().iter().take(ro_held).copied().collect();
+                let rw = self.pool.rw_slots().iter().take(rw_held).copied().collect();
+                let free = self
+                    .pool
+                    .free_slots()
+                    .iter()
+                    .take(parked_count)
+                    .copied()
+                    .collect();
+                (ro, rw, free, std::mem::take(&mut self.meta))
+            };
+
+        let mut pool = DualPool::new(cap);
+        let mut meta =
+            HashMap::with_capacity(surviving_ro.len() + surviving_rw.len() + surviving_free.len());
+        for handle in surviving_ro {
+            if let Some(entry) = source_meta.get(&handle.handle_id) {
+                meta.insert(handle.handle_id, entry.clone());
+            }
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle,
+            });
+            let _ = pool.next();
+        }
+        for handle in surviving_rw {
+            if let Some(entry) = source_meta.get(&handle.handle_id) {
+                meta.insert(handle.handle_id, entry.clone());
+            }
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle,
+            });
+            let _ = pool.next();
+        }
+        for handle in surviving_free {
+            if let Some(entry) = source_meta.get(&handle.handle_id) {
+                meta.insert(handle.handle_id, entry.clone());
+            }
+            pool.take(DualPoolInput::AllocateParked {
+                handle,
+                front: false,
+            });
+            let _ = pool.next();
+        }
+        self.pool = pool;
+        self.meta = meta;
+        self.sync_views(all_ro, own_epoch);
     }
 
     fn subregion_of(subregion: ArenaSubregion) -> Option<Subregion> {
@@ -1362,6 +1483,7 @@ impl Arena {
                     )));
                 }
             }
+            dual.last_detach = None;
             dual.sync_views(all_ro, own_epoch);
             (dual.pool.ro_held() as u32, dual.pool.rw_held() as u32)
         };
@@ -1382,98 +1504,6 @@ impl Arena {
             let _ = dual.pool.next();
         }
         self.sync_extents();
-    }
-
-    /// Migrates one physical segment between `ImmutableArena` and `MutableArena` synchronously
-    /// through [`DualPool`] (`BeginRetire` -> wait extent drain -> `CompleteRetire`), optionally
-    /// zeroing the newly mapped target segment via `write_fill_u8` (`RwToRo`) or `fill_u8`
-    /// (`RoToRw`) and synchronizing `stream`.
-    pub(crate) fn migrate_segment(
-        &mut self,
-        direction: MigrationDirection,
-        stream: Option<&Stream>,
-    ) -> Result<(u32, u32)> {
-        self.begin_migrate_segments(direction, 1)?;
-        let wait_res = (|| -> Result<()> {
-            let unit_bytes = self.unit_bytes;
-            let device = self.device()?;
-            let segments = device
-                .segments
-                .as_ref()
-                .ok_or(Error::State("dual arena must be segmented"))?;
-            let dual = segments
-                .dual
-                .as_ref()
-                .ok_or(Error::State("dual pool missing"))?;
-            let retire = dual
-                .pool
-                .pending()
-                .ok_or(Error::State("dual retire missing"))?;
-            let bytes = u64::from(first_unit_of(
-                &segments.segments,
-                retire.new_extent_units as u32,
-            )) * unit_bytes;
-            match retire_source(retire.kind) {
-                Subregion::Immutable => self.extent.wait_ro_returned(bytes, RETURN_BOUND),
-                Subregion::Mutable => self
-                    .extent
-                    .wait_returned(dual.mut_va_start + bytes, RETURN_BOUND),
-            }
-        })();
-        if let Err(error) = wait_res {
-            self.cancel_dual_retire();
-            return Err(error);
-        }
-        let _ = self.poll_retire_drained(true)?;
-        let (new_ro_held, new_rw_held) = match self.complete_dual_retire() {
-            Ok(pair) => pair,
-            Err(error) => {
-                self.cancel_dual_retire();
-                return Err(error);
-            }
-        };
-
-        if let Some(stream) = stream {
-            let device = self.device()?;
-            let segments = device
-                .segments
-                .as_ref()
-                .ok_or(Error::State("dual arena must be segmented"))?;
-            let dual = segments
-                .dual
-                .as_ref()
-                .ok_or(Error::State("dual pool missing"))?;
-            let (dst_offset, seg_bytes, dual_ro_dst) = match direction {
-                MigrationDirection::RoToRw => {
-                    let dst_seg = new_rw_held - 1;
-                    let dst_idx = dual.pool.rw_start_index() + dst_seg as usize;
-                    let dst_offset = dual.mut_va_start
-                        + u64::from(first_unit_of(&segments.segments, dst_seg)) * self.unit_bytes;
-                    (dst_offset, segments.parts[dst_idx].length as u64, false)
-                }
-                MigrationDirection::RwToRo => {
-                    let dst_seg = new_ro_held - 1;
-                    let dst_idx = dst_seg as usize;
-                    let dst_offset =
-                        u64::from(first_unit_of(&segments.segments, dst_seg)) * self.unit_bytes;
-                    (dst_offset, segments.parts[dst_idx].length as u64, true)
-                }
-            };
-            if dual_ro_dst {
-                let write = device.storage.write_lease_at(dst_offset, seg_bytes)?;
-                platform::fill_u8(&write, 0, stream)?.wait()?;
-            } else {
-                let range = device.storage.lease().slice(dst_offset, seg_bytes)?;
-                platform::fill_u8(&range, 0, stream)?.wait()?;
-            }
-        }
-        tracing::info!(
-            ?direction,
-            ro_held = new_ro_held,
-            rw_held = new_rw_held,
-            "migrated physical segment between ImmutableArena and MutableArena"
-        );
-        Ok((new_ro_held, new_rw_held))
     }
 
     /// Held segment counts `(ro_held, rw_held)` in `"always"` mode, or `None` in single-arena mode.
@@ -1660,6 +1690,28 @@ impl Arena {
             .map_or(0, |device| device.storage.address() + offset)
     }
 
+    /// Pure bounds check used by [`Self::range`]: returns `Some(in_region)` when `[offset,
+    /// offset + bytes)` lies wholly inside mapped arena memory (`in_region = true`) or wholly
+    /// inside step pages (`in_region = false`), and `None` when it overflows or touches a
+    /// `GuardPage` / unmapped gap / out-of-bounds region.
+    fn classify_range(&self, offset: u64, bytes: u64) -> Option<bool> {
+        let last = offset.checked_add(bytes)?;
+        let step_start = self.step_va_start();
+        let step_end = step_start.checked_add(self.step_bytes)?;
+        if offset >= step_start && last <= step_end {
+            return Some(false);
+        }
+        let in_region = if self.is_dual() {
+            let ro_held = self.immutable_held_bytes();
+            let mut_start = self.mut_va_start();
+            let mut_end = mut_start.checked_add(self.mutable_held_bytes())?;
+            last <= ro_held || (offset >= mut_start && last <= mut_end)
+        } else {
+            last <= self.held_bytes()
+        };
+        in_region.then_some(true)
+    }
+
     /// A lease of the `bytes` from byte `offset` of the arena, checked to lie in memory the
     /// arena maps: in single-arena mode `[0, held)` or `[region, region + step_bytes)`; in dual
     /// mode `[0, ro_held)`, `[mut_va_start, mut_va_start + rw_held)`, or
@@ -1668,26 +1720,12 @@ impl Arena {
         let device = self.device()?;
         let step_start = self.step_va_start();
         let step_end = step_start + self.step_bytes;
-        let Some(last) = offset.checked_add(bytes) else {
-            return Err(Error::Invalid("arena range overflows u64".into()));
-        };
-
-        let in_step = offset >= step_start && last <= step_end;
-        let in_region = if self.is_dual() {
-            let ro_held = self.immutable_held_bytes();
-            let mut_start = self.mut_va_start();
-            let mut_end = mut_start + self.mutable_held_bytes();
-            last <= ro_held || (offset >= mut_start && last <= mut_end)
-        } else {
-            last <= self.held_bytes()
-        };
-
-        if !in_region && !in_step {
+        let Some(in_region) = self.classify_range(offset, bytes) else {
             return Err(Error::Invalid(format!(
                 "{bytes} bytes from byte {offset} lie outside what the arena maps (step pages \
                  [{step_start}, {step_end}))"
             )));
-        }
+        };
         let lease = if in_region {
             self.extent.lease()?
         } else {
@@ -1883,25 +1921,22 @@ impl Arena {
                 if first >= owned_before {
                     return Ok(None);
                 }
-                // Snapshot handle ids before detach so we can resolve the exact Storage Server
-                // `part_index` for every released handle (both parked and mapped) and drop their
-                // metadata cleanly afterward.
-                let pre_free_ids: Vec<u64> =
-                    dual.pool.free_slots().iter().map(|h| h.handle_id).collect();
+                // Snapshot handle vectors and metadata before detach so we can both resolve every
+                // released Storage Server `part_index` and faithfully reconcile surviving
+                // `(ro_slots, rw_slots, free_slots, meta)` if `SplitRelease::run` fails mid-way.
+                let pre_ro = dual.pool.ro_slots().to_vec();
+                let pre_rw = dual.pool.rw_slots().to_vec();
+                let pre_free = dual.pool.free_slots().to_vec();
+                let pre_meta = dual.meta.clone();
+                let pre_free_ids: Vec<u64> = pre_free.iter().map(|h| h.handle_id).collect();
                 let pre_mapped_ids: Vec<u64> = match sub {
-                    Subregion::Immutable => {
-                        dual.pool.ro_slots().iter().map(|h| h.handle_id).collect()
-                    }
-                    Subregion::Mutable => {
-                        dual.pool.rw_slots().iter().map(|h| h.handle_id).collect()
-                    }
+                    Subregion::Immutable => pre_ro.iter().map(|h| h.handle_id).collect(),
+                    Subregion::Mutable => pre_rw.iter().map(|h| h.handle_id).collect(),
                 };
-                let prev_ids: Vec<u64> = dual
-                    .pool
-                    .ro_slots()
+                let prev_ids: Vec<u64> = pre_ro
                     .iter()
-                    .chain(dual.pool.rw_slots())
-                    .chain(dual.pool.free_slots())
+                    .chain(&pre_rw)
+                    .chain(&pre_free)
                     .map(|h| h.handle_id)
                     .collect();
 
@@ -1982,6 +2017,16 @@ impl Arena {
                         dual.meta.remove(&id);
                     }
                 }
+                dual.last_detach = Some(DetachSnapshot {
+                    subregion: sub,
+                    pre_ro,
+                    pre_rw,
+                    pre_free,
+                    post_step2_free: dual.pool.free_slots().to_vec(),
+                    pre_meta,
+                    release_parked_indices: release_parked_indices.clone(),
+                    park_tail_count,
+                });
                 dual.sync_views(seg_list, own_epoch);
                 let indices: Vec<usize> =
                     (release_mapped_start..release_mapped_start + release_mapped_count).collect();
@@ -2063,6 +2108,7 @@ impl Arena {
             extent: self.extent.clone(),
             held,
             wait_ro,
+            pending_work: Mutex::new(Vec::new()),
         }))
     }
 
@@ -2093,46 +2139,14 @@ impl Arena {
                 }
                 rw_held = seg + 1;
             }
-            // Rebuild `DualPool` directly from actual mapped slots if a release failed mid-way.
-            let mut rebuilt = DualShell {
-                pool: DualPool::new(cap),
-                mut_va_start: dual.mut_va_start,
-                meta: HashMap::new(),
-                next_handle_id: dual.next_handle_id,
-                ro_runs: Vec::new(),
-                rw_runs: Vec::new(),
-                ro_table_segments: Vec::new(),
-                rw_table_segments: Vec::new(),
-                rw_demand_segments: dual.rw_demand_segments,
-            };
-            for i in 0..ro_held {
-                let h = rebuilt.alloc_handle(
-                    Subregion::Immutable,
-                    segments.segments[i],
-                    i,
-                    device.runs.get(i).cloned(),
-                );
-                rebuilt.pool.take(DualPoolInput::SeedMapped {
-                    subregion: Subregion::Immutable,
-                    handle: h,
-                });
-                let _ = rebuilt.pool.next();
-            }
-            for i in 0..rw_held {
-                let seg = CacheSegment {
-                    epoch: segments.own_epoch,
-                    ordinal: i as u32,
-                    units: segments.segments[i].units,
-                };
-                let h = rebuilt.alloc_handle(Subregion::Mutable, seg, rw_start + i, None);
-                rebuilt.pool.take(DualPoolInput::SeedMapped {
-                    subregion: Subregion::Mutable,
-                    handle: h,
-                });
-                let _ = rebuilt.pool.next();
-            }
-            rebuilt.sync_views(&segments.segments, segments.own_epoch);
-            *dual = rebuilt;
+            let parked_count = device.storage.parked_count();
+            dual.reconcile_from_observed(
+                ro_held,
+                rw_held,
+                parked_count,
+                &segments.segments,
+                segments.own_epoch,
+            );
             self.sync_extents();
             return Ok(());
         }
@@ -2319,6 +2333,7 @@ impl Arena {
                             });
                             let _ = dual.pool.next();
                         }
+                        dual.last_detach = None;
                         dual.sync_views(all_ro, own_epoch);
                     }
                 }
@@ -2355,6 +2370,10 @@ pub(crate) struct SplitRelease {
     extent: Extent,
     held: u64,
     wait_ro: bool,
+    /// In-flight GPU publish/fill/copy `Event<Pending>` handles detached from `KvStorage` so
+    /// [`Self::run`] awaits and releases their leases outside `KvStorage`'s mutex before
+    /// `Extent::wait_returned` / `wait_ro_returned`.
+    pending_work: Mutex<Vec<platform::Event<platform::Pending>>>,
 }
 
 /// How long a give-back waits for the launches that still lease its units: a replay or an eager
@@ -2409,11 +2428,21 @@ fn partition_release_chunks(
 }
 
 impl SplitRelease {
+    /// Attaches in-flight GPU work detached from `KvStorage` so [`Self::run`] awaits and releases
+    /// their leases outside `KvStorage`'s mutex before unmapping any retiring segments.
+    pub(crate) fn with_pending_work(&mut self, work: Vec<platform::Event<platform::Pending>>) {
+        service::lock(&self.pending_work).extend(work);
+    }
+
     /// Executes the linear detach plan emitted by [`DualPool::detach`] (or single-arena release)
     /// once no launch leases the retiring range ([`Extent::wait_returned`] /
     /// [`Extent::wait_ro_returned`]).
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
         let began = std::time::Instant::now();
+        let pending = std::mem::take(&mut *service::lock(&self.pending_work));
+        for event in pending {
+            event.wait()?;
+        }
         if self.wait_ro {
             self.extent.wait_ro_returned(self.held, RETURN_BOUND)?;
         } else {
@@ -2487,7 +2516,6 @@ pub(crate) struct SplitRestore {
     range: (u64, u64),
 }
 
-/// Maximum segments restored and mapped/parked in one `driver_gate` slice inside
 /// Maximum segments processed per chunk inside [`SplitRestore::run`] so concurrent serving steps
 /// interleave cleanly through the single in-process `driver_gate`.
 const GROW_CHUNK_SEGMENTS: usize = 8;
@@ -2571,11 +2599,23 @@ impl SplitRestore {
                     Ok(())
                 })();
                 if let Err(error) = slice_res {
-                    if parked > 0 {
-                        let _ = self.storage.release_parked(parked, park_front);
+                    let mut undo_errors = Vec::new();
+                    if parked > 0
+                        && let Err(undo) = self.storage.release_parked(parked, park_front)
+                    {
+                        undo_errors.push(format!("release_parked({parked}): {undo}"));
                     }
-                    if !created.is_empty() {
-                        let _ = owner.release_segments(&config, &self.storage, &created);
+                    if !created.is_empty()
+                        && let Err(undo) = owner.release_segments(&config, &self.storage, &created)
+                    {
+                        undo_errors.push(format!("release_segments: {undo}"));
+                    }
+                    if !undo_errors.is_empty() {
+                        return Err(Error::Invariant(format!(
+                            "a parked wake failed ({error}), and rolling back restored segments \
+                             failed too ({})",
+                            undo_errors.join("; ")
+                        )));
                     }
                     return Err(error);
                 }
@@ -3268,6 +3308,7 @@ fn split(
             ro_table_segments: Vec::new(),
             rw_table_segments: Vec::new(),
             rw_demand_segments: 0,
+            last_detach: None,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
@@ -3339,22 +3380,10 @@ fn split(
 }
 
 #[cfg(test)]
-/// Whether the `bytes` from byte `offset` lie whole in memory an arena maps, the arena stated as
-/// `(held, region, end)`: its region's held extent `[0, held)` or its step pages
-/// `[region, end)`. A range that reaches into the units between, which the arena gave back, or
-/// past `end` is not.
-fn addressable((held, region, end): (u64, u64, u64), offset: u64, bytes: u64) -> bool {
-    let Some(last) = offset.checked_add(bytes) else {
-        return false;
-    };
-    last <= held || (offset >= region && last <= end)
-}
-
-#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::{Extent, addressable};
+    use super::{Arena, ArenaProtection, Extent};
 
     /// A give-back waits for the launches whose lease reaches its units, and only for those: a
     /// launch issued after the extent shrank leases no unit given back. A lease returned on
@@ -3385,22 +3414,63 @@ mod tests {
         extent.wait_returned(0, short).unwrap();
     }
 
-    /// A range is addressable whole inside the held extent or whole inside the step pages, and
-    /// in no unit the arena gave back between them.
+    /// `Arena::classify_range` (the exact bounds check behind `Arena::range`) admits ranges wholly
+    /// inside mapped sub-arenas or step pages, and refuses `GuardPage` holes, out-of-bounds
+    /// offsets, and overflowing spans in both single-arena and dual-arena modes.
     #[test]
-    fn a_range_of_a_given_back_unit_is_not_addressable() {
-        // A region of 4 units of 16 bytes, the last given back, then 32 bytes of step pages.
-        let arena = (48, 64, 96);
-        assert!(addressable(arena, 0, 48));
-        assert!(addressable(arena, 64, 32));
-        assert!(!addressable(arena, 40, 16), "into the given-back unit");
-        assert!(!addressable(arena, 48, 16), "the given-back unit");
-        assert!(
-            !addressable(arena, 56, 16),
-            "from the given-back unit into the step pages"
+    fn arena_classify_range_enforces_single_and_dual_bounds() {
+        use proto::config::WriteProtection;
+
+        // Single-arena mode: 4 units of 16 bytes (`region = 64`), 32 bytes of step pages `[64, 96)`.
+        let single = Arena::meta(
+            4,
+            16,
+            32,
+            ArenaProtection {
+                mode: WriteProtection::Off,
+                initial_rw_segments: None,
+                defer_shared_prefix: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(single.classify_range(0, 64), Some(true));
+        assert_eq!(single.classify_range(64, 32), Some(false));
+        assert_eq!(single.classify_range(56, 16), None, "straddles region/step");
+        assert_eq!(single.classify_range(64, 40), None, "past step pages");
+        assert_eq!(single.classify_range(u64::MAX, 2), None, "overflowing span");
+
+        // Dual-arena mode: `[0, region) | GuardPage(guard) | [mut_start, mut_start + region) | step`.
+        let dual = Arena::meta(
+            4,
+            super::super::layout::MAX_ALIGN,
+            4096,
+            ArenaProtection {
+                mode: WriteProtection::Always,
+                initial_rw_segments: None,
+                defer_shared_prefix: None,
+            },
+        )
+        .unwrap();
+        let region = dual.region_bytes();
+        let guard = dual.guard_bytes();
+        let mut_start = dual.mut_va_start();
+        let step_start = dual.step_va_start();
+        assert_eq!(dual.classify_range(0, region), Some(true));
+        assert_eq!(dual.classify_range(mut_start, region), Some(true));
+        assert_eq!(dual.classify_range(step_start, 4096), Some(false));
+        assert_eq!(dual.classify_range(region, guard), None, "inside GuardPage");
+        assert_eq!(
+            dual.classify_range(region - 16, 32),
+            None,
+            "straddles ImmutableArena into GuardPage"
         );
-        assert!(!addressable(arena, 64, 40), "past the step pages");
-        assert!(!addressable(arena, u64::MAX, 2), "an overflowing range");
+        assert_eq!(
+            dual.classify_range(mut_start - 16, 32),
+            None,
+            "straddles GuardPage into MutableArena"
+        );
+        assert_eq!(dual.classify_range(step_start, 4097), None, "past step end");
+        assert_eq!(dual.classify_range(u64::MAX, 1), None, "overflowing span");
     }
 
     /// `initial_dual_seed` conserves exact physical segments (`ro + rw == target_total`), funds
@@ -3470,6 +3540,7 @@ mod tests {
                 ro_table_segments: Vec::new(),
                 rw_table_segments: Vec::new(),
                 rw_demand_segments: 0,
+                last_detach: None,
             };
             let rw_start = shell.pool.rw_start_index();
             for i in 0..ro_seed {
@@ -3805,6 +3876,186 @@ mod tests {
         assert_eq!(parked_only, vec![(Vec::new(), vec![7, 8])]);
         assert!(
             super::partition_release_chunks(&[], &[], super::RELEASE_CHUNK_SEGMENTS).is_empty()
+        );
+    }
+
+    /// Partial `SplitRelease::run` failures at Step 0 (before parked release), Step 1 (after
+    /// parked release), and Step 2/3 (after parking borrowed peer tail + partial chunk unmap)
+    /// reconcile `DualShell` without losing `free_slots`, `part_index`, or `runs_rw` even after
+    /// `RoToRw` migrations.
+    #[test]
+    fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failures() {
+        use std::collections::HashMap;
+
+        use super::{DetachSnapshot, DualShell};
+        use crate::storage::exclusive::{CachePlaneRun, CacheSegment};
+        use hlse_core::Machine;
+        use hlse_core::dual_pool::{
+            DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, Subregion,
+        };
+
+        let all_ro: Vec<CacheSegment> = (0..6)
+            .map(|ordinal| CacheSegment {
+                epoch: 1,
+                ordinal,
+                units: 32,
+            })
+            .collect();
+        let make_run = |id: u8| CachePlaneRun {
+            field: "arena".to_owned(),
+            key: storage::Key([id; 32]),
+            gpu: [id; 16],
+            first: 0,
+            count: 32,
+            offset: 0,
+            bytes: 32 * 65536,
+        };
+
+        // Build a shell with:
+        // - 3 Immutable handles in `ro_slots` (part_index 0..3, runs 10..13)
+        // - 2 Mutable handles in `rw_slots` (part_index 7..9, runs 20..22)
+        // - 1 Immutable handle migrated `RoToRw` onto the tail of `rw_slots` (borrowed peer tail!)
+        // - 1 Mutable handle parked in `free_slots` (part_index 11, run 30)
+        let build_pre_detach = || {
+            let mut shell = DualShell {
+                pool: DualPool::new(6),
+                mut_va_start: 1 << 30,
+                meta: HashMap::new(),
+                next_handle_id: 1,
+                ro_runs: Vec::new(),
+                rw_runs: Vec::new(),
+                ro_table_segments: Vec::new(),
+                rw_table_segments: Vec::new(),
+                rw_demand_segments: 0,
+                last_detach: None,
+            };
+            let rw_start = shell.pool.rw_start_index();
+            for (i, &seg) in all_ro.iter().take(4).enumerate() {
+                let h =
+                    shell.alloc_handle(Subregion::Immutable, seg, i, Some(make_run(10 + i as u8)));
+                shell.pool.take(DualPoolInput::SeedMapped {
+                    subregion: Subregion::Immutable,
+                    handle: h,
+                });
+                let _ = shell.pool.next();
+            }
+            let rw_seg = CacheSegment {
+                epoch: 2,
+                ordinal: 0,
+                units: 32,
+            };
+            let h = shell.alloc_handle(Subregion::Mutable, rw_seg, rw_start, Some(make_run(20)));
+            shell.pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: h,
+            });
+            let _ = shell.pool.next();
+            // Add one parked Mutable handle at part_index = rw_start + 3.
+            let parked_seg = CacheSegment {
+                epoch: 2,
+                ordinal: 3,
+                units: 32,
+            };
+            let h_parked = shell.alloc_handle(
+                Subregion::Mutable,
+                parked_seg,
+                rw_start + 3,
+                Some(make_run(30)),
+            );
+            shell.pool.take(DualPoolInput::AllocateParked {
+                handle: h_parked,
+                front: false,
+            });
+            let _ = shell.pool.next();
+
+            // Migrate 1 Immutable handle RoToRw so `rw_slots` ends with a borrowed Immutable tail!
+            shell.pool.take(DualPoolInput::BeginRetire {
+                kind: RetireKind::Migrate(MigrateDir::RoToRw),
+                count: 1,
+            });
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::ObservePublishDrain);
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::CompleteRetire);
+            let _ = shell.pool.next();
+            shell.sync_views(&all_ro, 2);
+
+            // Detach Mutable down to 0 owned: Step 1 releases parked Mutable, Step 2 parks
+            // borrowed Immutable tail from `rw_slots`, Step 3 unmaps Mutable slot 0.
+            let pre_ro = shell.pool.ro_slots().to_vec();
+            let pre_rw = shell.pool.rw_slots().to_vec();
+            let pre_free = shell.pool.free_slots().to_vec();
+            let pre_meta = shell.meta.clone();
+            shell.pool.take(DualPoolInput::Detach {
+                subregion: Subregion::Mutable,
+                keep_owned: 0,
+                bounded_mapped: 0,
+                lease_drained: true,
+                publish_drained: true,
+            });
+            let (release_parked_indices, park_tail_count) = match shell.pool.next() {
+                Some(DualPoolOutput::Detached {
+                    release_parked_indices,
+                    park_tail_count,
+                    ..
+                }) => (release_parked_indices, park_tail_count),
+                other => panic!("expected Detached, got {other:?}"),
+            };
+            assert_eq!(release_parked_indices.len(), 1);
+            assert_eq!(park_tail_count, 1);
+            shell.last_detach = Some(DetachSnapshot {
+                subregion: Subregion::Mutable,
+                pre_ro: pre_ro.clone(),
+                pre_rw: pre_rw.clone(),
+                pre_free: pre_free.clone(),
+                post_step2_free: shell.pool.free_slots().to_vec(),
+                pre_meta: pre_meta.clone(),
+                release_parked_indices,
+                park_tail_count,
+            });
+            (shell, pre_ro, pre_rw, pre_free)
+        };
+
+        // Case 1: failure BEFORE Step 1 (e.g. `wait_returned` timeout): all 3 ro, 2 rw, 1 free intact.
+        let (mut shell, pre_ro, pre_rw, pre_free) = build_pre_detach();
+        shell.reconcile_from_observed(3, 2, 1, &all_ro, 2);
+        assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
+        assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
+        assert_eq!(shell.pool.free_slots(), pre_free.as_slice());
+        assert_eq!(shell.rw_runs.len(), 2, "runs_rw must be preserved intact");
+
+        // Case 2: failure AFTER Step 1 (parked Mutable released, Step 2 park_tail not yet run).
+        let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
+        shell.reconcile_from_observed(3, 2, 0, &all_ro, 2);
+        assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
+        assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
+        assert!(shell.pool.free_slots().is_empty());
+
+        // Case 3: failure AFTER Step 2 (borrowed Immutable tail parked in `free_slots`, Step 3
+        // failed before unmapping Mutable slot 0).
+        let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
+        shell.reconcile_from_observed(3, 1, 1, &all_ro, 2);
+        assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
+        assert_eq!(shell.pool.rw_slots(), &pre_rw[..1]);
+        assert_eq!(shell.pool.free_slots().len(), 1);
+        assert_eq!(
+            shell.pool.free_slots()[0].owner,
+            Subregion::Immutable,
+            "borrowed Immutable handle must survive in free_slots with exact metadata"
+        );
+        assert_eq!(
+            shell.meta[&shell.pool.free_slots()[0].handle_id].part_index,
+            3
+        );
+        assert_eq!(
+            shell.meta[&shell.pool.rw_slots()[0].handle_id]
+                .run
+                .as_ref()
+                .unwrap()
+                .key,
+            make_run(20).key
         );
     }
 }

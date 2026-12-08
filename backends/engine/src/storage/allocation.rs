@@ -160,13 +160,17 @@ unsafe fn register_host_slice(
     Ok(registration)
 }
 
-fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let rem = a % b;
         a = b;
         b = rem;
     }
     a
+}
+
+fn gcd_usize(a: usize, b: usize) -> usize {
+    gcd_u64(a as u64, b as u64) as usize
 }
 
 /// Computes the largest byte quantum `<= max_chunk_bytes` that is an exact multiple of both
@@ -745,6 +749,15 @@ impl Storage {
             _ => Err(Error::Invariant(
                 "free-pool mapping requires a dual-segmented storage".into(),
             )),
+        }
+    }
+
+    /// Number of physical segments currently parked in `DualMapping::parked` (`0` outside
+    /// `DualSegmented` storage).
+    pub(crate) fn parked_count(&self) -> usize {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => lock(mapping).mapping.parked_count(),
+            _ => 0,
         }
     }
 
