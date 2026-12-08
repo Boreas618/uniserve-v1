@@ -9,8 +9,6 @@
 //! reading. An update's run of `serve` prints the same readings each second and before and after
 //! its switch; this reads them at any time, such as before an edit and after a switch.
 
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -18,16 +16,19 @@ use daemon::connections::command::{Report, Submit};
 use daemon::package::Package;
 
 use crate::cli::StatsArgs;
+use crate::rpc;
 
 /// Runs the `stats` command with `args`: prints the series, and fails when no daemon serves the
 /// package's name on this node or the daemon refuses the request.
 pub(crate) fn run(args: &StatsArgs) -> Result<ExitCode> {
-    let package = Package::read(&args.address)?;
-    let socket = daemon::connections::command::socket(&package.name)?;
-    let mut stream = UnixStream::connect(&socket).with_context(|| {
+    let name = match Package::peek_local_name(&args.address) {
+        Some((name, _)) => name,
+        None => Package::read(&args.address)?.name,
+    };
+    let socket = daemon::connections::command::socket(&name)?;
+    let mut stream = rpc::connect_optional(&socket)?.with_context(|| {
         format!(
-            "no daemon serves {} on this node (its socket {})",
-            package.name,
+            "no daemon serves {name} on this node (its socket {})",
             socket.display()
         )
     })?;
@@ -37,19 +38,9 @@ pub(crate) fn run(args: &StatsArgs) -> Result<ExitCode> {
         last_s: args.last,
         every_s: args.every,
     };
-    let mut line = serde_json::to_vec(&submit).context("encoding the request")?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
-        .context("asking the daemon for the series")?;
+    rpc::send_submit(&mut stream, &submit, "asking the daemon for the series")?;
 
-    let mut response = String::new();
-    BufReader::new(stream)
-        .read_line(&mut response)
-        .context("reading the daemon's series")?;
-    match serde_json::from_str::<Report>(&response)
-        .with_context(|| format!("reading the daemon's series {response}"))?
-    {
+    match rpc::read_one_report(stream, "reading the daemon's series")? {
         Report::Series { lines } => {
             for line in lines {
                 println!("{line}");
