@@ -160,6 +160,45 @@ struct ServingAccounting {
     client: Mutex<Client>,
 }
 
+impl ServingAccounting {
+    /// Zeroes this slot's process-owned reservations on BOTH its main rank connection (`this`:
+    /// `StorageTag::Private` / any fallback `Process`) and its dedicated measurement-window
+    /// connection (`client`: `StorageTag::Process`) before either socket closes, so
+    /// `StorageServer::DisconnectProc` records `0` `lost` bytes on both connections.
+    fn clear_reservations(&self) {
+        let _ = lock(&self.this.state).client.reserve(
+            self.gpu,
+            self.total,
+            None,
+            vec![(StorageTag::Process, 0), (self.tag, 0)],
+        );
+        let _ =
+            lock(&self.client).reserve(self.gpu, self.total, None, vec![(StorageTag::Process, 0)]);
+    }
+
+    /// Re-books the live process's `StorageTag::Private` onto this surviving slot's main rank
+    /// connection (`this`) and routes `StorageTag::Process` strictly through its dedicated window
+    /// connection (`WindowBegin`/`WindowEnd`) so `StorageTag::Process` never leaves a stale peak
+    /// on the main rank connection that would mask later `settle_process` reductions.
+    fn sync_survivor(&self, device: DeviceId) {
+        let private = platform::private::reserved_bytes(device);
+        let _ = lock(&self.this.state).client.reserve(
+            self.gpu,
+            self.total,
+            None,
+            vec![(self.tag, private)],
+        );
+        let process = platform::private::process_bytes(device);
+        if let Ok(window) = platform::private::MeasuredWindow::enter(
+            device,
+            platform::private::StorageTag::Process,
+            process,
+        ) {
+            let _ = window.settle_total(process);
+        }
+    }
+}
+
 impl StorageAccounting for ServingAccounting {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
         self.this
@@ -289,6 +328,10 @@ impl Drop for SlotAccountingGuard {
         let SlotAccountingKind::Multiplexed { hub, token } = &self.0 else {
             return;
         };
+        // Flush deferred CUDA unmaps (`GraphPool`, `VirtualRange`, `PhysicalAllocation`) before
+        // detaching this slot so its `GraphPool` zeroing, `PrivateReservation` drops, and
+        // `created_bytes` decrements complete before we sample `reserved_bytes` for the survivor.
+        let _ = platform::reclaim::flush();
         let (removed, survivor) = {
             // Wait for any active in-process `MeasuredWindow` on `hub.device` to complete before
             // detaching the retiring slot, then release the local window lock prior to RPCs.
@@ -301,21 +344,17 @@ impl Drop for SlotAccountingGuard {
             let survivor = slots.last().map(|(_, _, b)| Arc::clone(b));
             (removed, survivor)
         };
-        // Zero the retiring slot's process/private reservations BEFORE its rank StorageClient
-        // disconnects so `StorageServer::DisconnectProc` records `0` `lost` bytes and immediately
-        // deducts that retiring session's `ProcessQuota`.
+        // Zero the retiring slot's process/private reservations on BOTH its main and dedicated
+        // window connections BEFORE they disconnect so `StorageServer::DisconnectProc` records `0`
+        // `lost` bytes and immediately deducts that retiring session's `ProcessQuota`.
         if let Some(retiring) = removed {
-            let _ = retiring.this.clear_slot_reservations(hub.device);
+            retiring.clear_reservations();
         }
         if let Some(survivor) = survivor {
-            // Re-book the live host process's current `Process` and `Private` bytes onto the
-            // surviving slot's StorageClient so the ledger stays exact with zero gap.
-            let private = platform::private::reserved_bytes(hub.device);
-            let process = platform::private::process_bytes(hub.device);
-            let _ =
-                survivor
-                    .this
-                    .sync_slot_reservations(hub.device, survivor.total, process, private);
+            // Re-book live `Private` on the surviving slot's main connection and `Process`
+            // strictly through the dedicated window connection so later `settle_process` calls
+            // can lower `Item::Process` without hitting a stale peak on the main connection.
+            survivor.sync_survivor(hub.device);
         } else {
             // Last slot on this device exited: release the underlying `platform::private` hook.
             drop(lock(&hub.platform_guard).take());
@@ -624,40 +663,6 @@ impl StorageClient {
             hub,
             token,
         })))
-    }
-
-    /// Zeroes this rank's `StorageTag::Process` and `StorageTag::Private` reservations on `device`
-    /// before closing a retiring `EpochSlot` inside a shared `hlse engine` host so
-    /// `StorageServer::DisconnectProc` records `0` `lost` bytes and immediately releases the
-    /// retiring epoch's `ProcessQuota`.
-    pub(crate) fn clear_slot_reservations(&self, device: DeviceId) -> Result<()> {
-        let total = device.total_memory().unwrap_or(0);
-        self.sync_slot_reservations(device, total, 0, 0)
-    }
-
-    /// Atomically updates `StorageTag::Process` and `StorageTag::Private` reservations on `device`.
-    fn sync_slot_reservations(
-        &self,
-        device: DeviceId,
-        total: u64,
-        process_bytes: u64,
-        private_bytes: u64,
-    ) -> Result<()> {
-        let mut state = lock(&self.state);
-        let gpu = state.gpu(device)?;
-        state
-            .client
-            .reserve(
-                gpu,
-                total,
-                None,
-                vec![
-                    (StorageTag::Process, process_bytes),
-                    (StorageTag::Private, private_bytes),
-                ],
-            )
-            .map_err(|error| storage_error("synchronizing slot reservations", error))?;
-        Ok(())
     }
 
     /// Reports completion (or Transfer Server fallback) of a same-PID [`Event::LocalCopy`] task
@@ -3279,5 +3284,169 @@ mod tests {
             *events.lock().unwrap(),
             vec![(1, "begin"), (1, "end"), (2, "begin"), (2, "end")]
         );
+    }
+
+    /// Retiring an earlier co-resident `EpochSlot` must zero `StorageTag::Process` on its
+    /// dedicated window connection (not just its main rank connection) so `DisconnectProc` leaves
+    /// `0` `lost` bytes, and syncing the surviving slot must keep `StorageTag::Process` exclusively
+    /// on the surviving window connection so subsequent `WindowEnd` reductions actually lower the
+    /// GPU ledger instead of being masked by a stale peak on the surviving main rank connection.
+    #[test]
+    fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main() {
+        use storage::Claimant;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        let server = StorageServer::start();
+        let gpu = [0x99_u8; 16];
+        let total = 32_u64 << 30;
+        let limit = 24_u64 << 30;
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model".into(),
+            rank: 0,
+        };
+        // Use a high fake device ordinal isolated from any real CUDA device.
+        let device = DeviceId(917);
+
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 1,
+                generation: 1,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim1 = head
+            .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim2 = head
+            .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+            .unwrap();
+
+        let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
+            let role = Role::Worker {
+                scope: scope.clone(),
+                generation: epoch,
+                claim,
+                epoch,
+            };
+            let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+            main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+            let dedicated = Client::connect(&server.socket, role).unwrap();
+            let storage_client = Arc::new(StorageClient {
+                deployment: DEPLOYMENT.into(),
+                scope: Some(scope.clone()),
+                epoch,
+                state: Mutex::new(State {
+                    client: main,
+                    gpus: BTreeMap::from([(device.0, gpu)]),
+                    retained: BTreeSet::new(),
+                    retained_synced: false,
+                    elsewhere: BTreeSet::new(),
+                    taken: BTreeSet::new(),
+                    storages: HashMap::new(),
+                    buffer_tokens: HashMap::new(),
+                }),
+                session: None,
+                window_launch: None,
+            });
+            Arc::new(ServingAccounting {
+                this: storage_client,
+                tag: StorageTag::Private,
+                gpu,
+                total,
+                client: Mutex::new(dedicated),
+            })
+        };
+
+        let slot1 = connect_slot(1, claim1);
+        let slot2 = connect_slot(2, claim2);
+
+        // Register a DeviceAccountingHub with both co-resident slots (epoch 1 retiring, epoch 2
+        // surviving) on `device`.
+        let hub = Arc::new(DeviceAccountingHub {
+            device,
+            slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1)), (2, 2, Arc::clone(&slot2))]),
+            window_holder: Mutex::new(None),
+            platform_guard: Mutex::new(None),
+        });
+        let pguard =
+            platform::private::register(device, Arc::clone(&hub) as Arc<dyn StorageAccounting>)
+                .unwrap();
+        *lock(&hub.platform_guard) = Some(pguard);
+
+        // Epoch 1 books 2 GiB Private on `slot1.this` and 6 GiB Process on `slot1.client`.
+        slot1.charge(device, 2 << 30).unwrap();
+        slot1.begin_window(device).unwrap();
+        slot1
+            .end_window(device, StorageTag::Process, 6 << 30)
+            .unwrap();
+
+        // Epoch 2 books 4 GiB Private on `slot2.this` and 6 GiB Process on `slot2.client`.
+        slot2.charge(device, 4 << 30).unwrap();
+        let w =
+            platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
+        w.settle_total(6 << 30).unwrap();
+
+        // Drop epoch 1's SlotAccountingGuard while epoch 2 survives.
+        drop(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
+            hub: Arc::clone(&hub),
+            token: 1,
+        }));
+        drop(slot1);
+
+        // Verify epoch 1 left ZERO bytes (no leaked Process/Private in `lost`), even before
+        // `claim(retire=[1])`.
+        let quota_after_retire = lock(&slot2.this.state)
+            .client
+            .usage(vec![gpu])
+            .unwrap()
+            .quotas
+            .into_iter()
+            .next()
+            .unwrap();
+        let ep1_bytes: u64 = quota_after_retire
+            .reservations
+            .iter()
+            .filter(|item| item.epochs.contains(&1))
+            .map(|item| item.bytes)
+            .sum();
+        assert_eq!(ep1_bytes, 0, "retiring slot must leave 0 bytes in ledger");
+
+        // Now settle epoch 2's Process DOWN from 6 GiB to 3 GiB via its MeasurementWindow:
+        // because `sync_survivor` never wrote Process onto `slot2.this`, the Storage Server
+        // ledger must reflect the exact reduced 3 GiB (no 6 GiB stale peak).
+        let w2 =
+            platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
+        w2.settle_total(3 << 30).unwrap();
+
+        let quota_after_settle = lock(&slot2.this.state)
+            .client
+            .usage(vec![gpu])
+            .unwrap()
+            .quotas
+            .into_iter()
+            .next()
+            .unwrap();
+        let ep2_process: u64 = quota_after_settle
+            .reservations
+            .iter()
+            .filter(|item| item.epochs.contains(&2) && item.tag == StorageTag::Process)
+            .map(|item| item.bytes)
+            .sum();
+        assert_eq!(
+            ep2_process,
+            3 << 30,
+            "surviving epoch Process must lower cleanly with no stale peak on main connection"
+        );
+
+        // Clean up the final slot on `device`.
+        drop(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
+            hub,
+            token: 2,
+        }));
+        drop(slot2);
     }
 }

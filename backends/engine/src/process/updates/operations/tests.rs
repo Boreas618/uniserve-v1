@@ -1004,7 +1004,9 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     })
     .expect("peer reclaim watch");
 
-    // On the scheduler node, attach `remote.on_reclaim` into a `WeightBinding` holding `remote`.
+    // On the scheduler node, attach `remote.on_reclaim` with a `Weak` handle into a
+    // `WeightBinding` holding `remote` (matching production `MainProcess::install`), so closing
+    // `remote` leaves zero reference cycle and `Arc::into_inner(binding)` succeeds cleanly.
     let binding = Arc::new(WeightBinding::new(
         Vec::new(),
         Target::of(&config, BTreeMap::new()),
@@ -1012,12 +1014,14 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     ));
     let (sig_tx, sig_rx) = crossbeam_channel::unbounded();
     {
-        let binding = Arc::clone(&binding);
+        let binding = Arc::downgrade(&binding);
         remote.on_reclaim(move |signal| {
             let gpu = match signal {
                 PeerReclaim::Reclaim { gpu, .. } | PeerReclaim::LiftReclaim { gpu } => gpu,
             };
-            binding.record_peer_gpu(accepted_rank, gpu);
+            if let Some(binding) = binding.upgrade() {
+                binding.record_peer_gpu(accepted_rank, gpu);
+            }
             let _ = sig_tx.send(signal);
         });
     }
@@ -1106,6 +1110,11 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
 
     drop(peer_watch);
     remote.close();
+    drop(remote);
+    assert!(
+        Arc::into_inner(binding).is_some(),
+        "WeightBinding must drop cleanly on peer close with no Remote::on_reclaim Arc cycle"
+    );
     upstream.close();
 }
 
