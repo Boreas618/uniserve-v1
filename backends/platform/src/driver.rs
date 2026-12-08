@@ -152,11 +152,22 @@ impl sys::CUmemAccessDesc {
     }
 }
 
-/// Declares the driver table: one typed field per entry point.
+/// Declares the driver table: plain metadata/query entry points remain direct function pointers,
+/// while heavy/syncing entry points (`cuMem*`, `cuGraph*`, `cu*Synchronize`, `cuLibrary*`,
+/// `cuMemcpy*`, `cuMemset*`) become private fields exposed solely through `#[track_caller]`
+/// Layer 1 timed wrappers (`crate::stall::cuda_call`) so no caller can bypass stall attribution.
 macro_rules! driver_table {
-    ($($field:ident = $symbol:literal: fn($($arg:ty),* $(,)?);)*) => {
+    (
+        plain {
+            $($pfield:ident = $psymbol:literal: fn($($parg:ty),* $(,)?);)*
+        }
+        timed {
+            $($tfield:ident = $tsymbol:literal: fn($($targ:ident: $targ_ty:ty),* $(,)?);)*
+        }
+    ) => {
         pub(crate) struct Driver {
-            $(pub(crate) $field: unsafe extern "C" fn($($arg),*) -> CuResult,)*
+            $(pub(crate) $pfield: unsafe extern "C" fn($($parg),*) -> CuResult,)*
+            $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
             pub(crate) green_ctx: Option<GreenCtxApi>,
             // Declared last: the library outlives every copied function pointer.
@@ -170,153 +181,244 @@ macro_rules! driver_table {
                 unsafe {
                     let green_ctx = GreenCtxApi::resolve(&library);
                     Ok(Self {
-                        $($field: symbol(&library, $symbol)?,)*
+                        $($pfield: symbol(&library, $psymbol)?,)*
+                        $($tfield: symbol(&library, $tsymbol)?,)*
                         green_ctx,
                         _library: library,
                     })
                 }
             }
+
+            $(
+                #[track_caller]
+                #[inline]
+                #[allow(clippy::too_many_arguments)]
+                pub(crate) unsafe fn $tfield(&self, $($targ: $targ_ty),*) -> CuResult {
+                    crate::driver_gate::cuda_call($tsymbol, || {
+                        // SAFETY: caller upholds the CUDA driver FFI contract of `$tsymbol`.
+                        unsafe { (self.$tfield)($($targ),*) }
+                    })
+                }
+            )*
         }
     };
 }
 
 driver_table! {
-    init = "cuInit": fn(u32);
-    driver_get_version = "cuDriverGetVersion": fn(*mut i32);
-    device_get = "cuDeviceGet": fn(*mut i32, i32);
-    device_get_count = "cuDeviceGetCount": fn(*mut i32);
-    device_get_attribute = "cuDeviceGetAttribute": fn(*mut i32, sys::CUdevice_attribute, i32);
-    device_get_uuid = "cuDeviceGetUuid_v2": fn(*mut sys::CUuuid, i32);
-    device_get_name = "cuDeviceGetName": fn(*mut c_char, i32, i32);
-    device_can_access_peer = "cuDeviceCanAccessPeer": fn(*mut i32, i32, i32);
-    get_error_name = "cuGetErrorName": fn(CuResult, *mut *const c_char);
-    get_error_string = "cuGetErrorString": fn(CuResult, *mut *const c_char);
-    primary_ctx_retain = "cuDevicePrimaryCtxRetain": fn(*mut Handle, i32);
-    primary_ctx_release = "cuDevicePrimaryCtxRelease_v2": fn(i32);
-    primary_ctx_get_state = "cuDevicePrimaryCtxGetState": fn(i32, *mut u32, *mut i32);
-    primary_ctx_reset = "cuDevicePrimaryCtxReset_v2": fn(i32);
-    ctx_push = "cuCtxPushCurrent_v2": fn(Handle);
-    ctx_pop = "cuCtxPopCurrent_v2": fn(*mut Handle);
-    ctx_get_stream_priority_range = "cuCtxGetStreamPriorityRange": fn(*mut i32, *mut i32);
-    thread_exchange_capture_mode = "cuThreadExchangeStreamCaptureMode": fn(
-        *mut sys::CUstreamCaptureMode,
-    );
+    plain {
+        init = "cuInit": fn(u32);
+        driver_get_version = "cuDriverGetVersion": fn(*mut i32);
+        device_get = "cuDeviceGet": fn(*mut i32, i32);
+        device_get_count = "cuDeviceGetCount": fn(*mut i32);
+        device_get_attribute = "cuDeviceGetAttribute": fn(*mut i32, sys::CUdevice_attribute, i32);
+        device_get_uuid = "cuDeviceGetUuid_v2": fn(*mut sys::CUuuid, i32);
+        device_get_name = "cuDeviceGetName": fn(*mut c_char, i32, i32);
+        device_can_access_peer = "cuDeviceCanAccessPeer": fn(*mut i32, i32, i32);
+        get_error_name = "cuGetErrorName": fn(CuResult, *mut *const c_char);
+        get_error_string = "cuGetErrorString": fn(CuResult, *mut *const c_char);
+        primary_ctx_retain = "cuDevicePrimaryCtxRetain": fn(*mut Handle, i32);
+        primary_ctx_release = "cuDevicePrimaryCtxRelease_v2": fn(i32);
+        primary_ctx_get_state = "cuDevicePrimaryCtxGetState": fn(i32, *mut u32, *mut i32);
+        primary_ctx_reset = "cuDevicePrimaryCtxReset_v2": fn(i32);
+        ctx_push = "cuCtxPushCurrent_v2": fn(Handle);
+        ctx_pop = "cuCtxPopCurrent_v2": fn(*mut Handle);
+        ctx_get_stream_priority_range = "cuCtxGetStreamPriorityRange": fn(*mut i32, *mut i32);
+        thread_exchange_capture_mode = "cuThreadExchangeStreamCaptureMode": fn(
+            *mut sys::CUstreamCaptureMode,
+        );
 
-    stream_create_with_priority = "cuStreamCreateWithPriority": fn(*mut Handle, u32, i32);
-    stream_get_priority = "cuStreamGetPriority": fn(Handle, *mut i32);
-    stream_is_capturing = "cuStreamIsCapturing": fn(Handle, *mut sys::CUstreamCaptureStatus);
-    stream_query = "cuStreamQuery": fn(Handle);
-    stream_synchronize = "cuStreamSynchronize": fn(Handle);
-    stream_destroy = "cuStreamDestroy_v2": fn(Handle);
-    stream_wait_event = "cuStreamWaitEvent": fn(Handle, Handle, u32);
-    stream_write_value32 = "cuStreamWriteValue32_v2": fn(Handle, u64, u32, u32);
-    stream_wait_value32 = "cuStreamWaitValue32_v2": fn(Handle, u64, u32, u32);
-    launch_host_func = "cuLaunchHostFunc": fn(Handle, HostFn, Handle);
-    graph_launch = "cuGraphLaunch": fn(Handle, Handle);
-    graph_instantiate = "cuGraphInstantiateWithFlags": fn(*mut Handle, Handle, u64);
-    graph_exec_destroy = "cuGraphExecDestroy": fn(Handle);
-    graph_exec_update = "cuGraphExecUpdate_v2": fn(Handle, Handle, *mut ExecUpdateInfo);
-    device_graph_mem_trim = "cuDeviceGraphMemTrim": fn(i32);
-    device_get_graph_mem_attribute = "cuDeviceGetGraphMemAttribute": fn(i32, u32, *mut c_void);
+        stream_create_with_priority = "cuStreamCreateWithPriority": fn(*mut Handle, u32, i32);
+        stream_get_priority = "cuStreamGetPriority": fn(Handle, *mut i32);
+        stream_is_capturing = "cuStreamIsCapturing": fn(Handle, *mut sys::CUstreamCaptureStatus);
+        stream_query = "cuStreamQuery": fn(Handle);
+        stream_destroy = "cuStreamDestroy_v2": fn(Handle);
+        stream_wait_event = "cuStreamWaitEvent": fn(Handle, Handle, u32);
+        stream_write_value32 = "cuStreamWriteValue32_v2": fn(Handle, u64, u32, u32);
+        stream_wait_value32 = "cuStreamWaitValue32_v2": fn(Handle, u64, u32, u32);
+        launch_host_func = "cuLaunchHostFunc": fn(Handle, HostFn, Handle);
+        device_get_graph_mem_attribute = "cuDeviceGetGraphMemAttribute": fn(i32, u32, *mut c_void);
 
-    event_create = "cuEventCreate": fn(*mut Handle, u32);
-    event_record_with_flags = "cuEventRecordWithFlags": fn(Handle, Handle, u32);
-    event_query = "cuEventQuery": fn(Handle);
-    event_synchronize = "cuEventSynchronize": fn(Handle);
-    event_elapsed_time = "cuEventElapsedTime_v2": fn(*mut f32, Handle, Handle);
-    event_destroy = "cuEventDestroy_v2": fn(Handle);
+        event_create = "cuEventCreate": fn(*mut Handle, u32);
+        event_record_with_flags = "cuEventRecordWithFlags": fn(Handle, Handle, u32);
+        event_query = "cuEventQuery": fn(Handle);
+        event_elapsed_time = "cuEventElapsedTime_v2": fn(*mut f32, Handle, Handle);
+        event_destroy = "cuEventDestroy_v2": fn(Handle);
 
-    mem_alloc = "cuMemAlloc_v2": fn(*mut u64, usize);
-    mem_free = "cuMemFree_v2": fn(u64);
-    mem_get_info = "cuMemGetInfo_v2": fn(*mut usize, *mut usize);
-    device_total_mem = "cuDeviceTotalMem_v2": fn(*mut usize, i32);
-    mem_host_alloc = "cuMemHostAlloc": fn(*mut Handle, usize, u32);
-    mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2": fn(*mut u64, Handle, u32);
-    mem_free_host = "cuMemFreeHost": fn(Handle);
-    mem_host_register = "cuMemHostRegister_v2": fn(Handle, usize, u32);
-    mem_host_unregister = "cuMemHostUnregister": fn(Handle);
+        device_total_mem = "cuDeviceTotalMem_v2": fn(*mut usize, i32);
+        mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2": fn(*mut u64, Handle, u32);
+        mem_get_allocation_granularity = "cuMemGetAllocationGranularity": fn(
+            *mut usize, *const sys::CUmemAllocationProp, sys::CUmemAllocationGranularity_flags,
+        );
+        mem_retain_allocation_handle = "cuMemRetainAllocationHandle": fn(*mut u64, Handle);
 
-    mem_get_allocation_granularity = "cuMemGetAllocationGranularity": fn(
-        *mut usize, *const sys::CUmemAllocationProp, sys::CUmemAllocationGranularity_flags,
-    );
-    mem_create = "cuMemCreate": fn(*mut u64, usize, *const sys::CUmemAllocationProp, u64);
-    mem_release = "cuMemRelease": fn(u64);
-    mem_address_reserve = "cuMemAddressReserve": fn(*mut u64, usize, usize, u64, u64);
-    mem_address_free = "cuMemAddressFree": fn(u64, usize);
-    mem_map = "cuMemMap": fn(u64, usize, usize, u64, u64);
-    mem_unmap = "cuMemUnmap": fn(u64, usize);
-    mem_set_access = "cuMemSetAccess": fn(u64, usize, *const sys::CUmemAccessDesc, usize);
-    mem_export_to_shareable_handle = "cuMemExportToShareableHandle": fn(
-        Handle, u64, sys::CUmemAllocationHandleType, u64,
-    );
-    mem_import_from_shareable_handle = "cuMemImportFromShareableHandle": fn(
-        *mut u64, Handle, sys::CUmemAllocationHandleType,
-    );
-    mem_retain_allocation_handle = "cuMemRetainAllocationHandle": fn(*mut u64, Handle);
+        library_get_kernel = "cuLibraryGetKernel": fn(*mut Handle, Handle, *const c_char);
+        kernel_get_function = "cuKernelGetFunction": fn(*mut Handle, Handle);
 
-    memcpy_async = "cuMemcpyAsync": fn(u64, u64, usize, Handle);
-    memset_d8_async = "cuMemsetD8Async": fn(u64, u8, usize, Handle);
-    memset_d16_async = "cuMemsetD16Async": fn(u64, u16, usize, Handle);
-    memset_d32_async = "cuMemsetD32Async": fn(u64, u32, usize, Handle);
-    memset_d2d8_async = "cuMemsetD2D8Async": fn(u64, usize, u8, usize, usize, Handle);
-    memset_d2d32_async = "cuMemsetD2D32Async": fn(u64, usize, u32, usize, usize, Handle);
-    // The batch copies, in their CUDA 13 `_v2` form (no failure index).
-    memcpy_batch_async = "cuMemcpyBatchAsync_v2": fn(
-        *mut u64, *mut u64, *mut usize, usize, *mut sys::CUmemcpyAttributes, *mut usize, usize,
-        Handle,
-    );
-    memcpy_3d_batch_async = "cuMemcpy3DBatchAsync_v2": fn(
-        usize, *mut sys::CUDA_MEMCPY3D_BATCH_OP, u64, Handle,
-    );
-    // One pitched copy between unified addresses, for copies with a host end.
-    memcpy_2d_async = "cuMemcpy2DAsync_v2": fn(*const sys::CUDA_MEMCPY2D, Handle);
+        launch_kernel_ex = "cuLaunchKernelEx": fn(
+            *const sys::CUlaunchConfig, Handle, *mut *mut c_void, *mut *mut c_void,
+        );
+        func_set_attribute = "cuFuncSetAttribute": fn(Handle, sys::CUfunction_attribute, i32);
 
-    library_load_data = "cuLibraryLoadData": fn(
-        *mut Handle, *const c_void, *mut i32, *mut *mut c_void, u32, *mut i32,
-        *mut *mut c_void, u32,
-    );
-    library_get_kernel = "cuLibraryGetKernel": fn(*mut Handle, Handle, *const c_char);
-    kernel_get_function = "cuKernelGetFunction": fn(*mut Handle, Handle);
-    library_unload = "cuLibraryUnload": fn(Handle);
+        stream_get_capture_info = "cuStreamGetCaptureInfo_v3": fn(
+            Handle, *mut sys::CUstreamCaptureStatus, *mut u64, *mut Handle, *mut *const Handle,
+            *mut *const sys::CUgraphEdgeData, *mut usize,
+        );
+        stream_update_capture_dependencies = "cuStreamUpdateCaptureDependencies_v2": fn(
+            Handle, *mut Handle, *const sys::CUgraphEdgeData, usize, u32,
+        );
+        graph_add_empty_node = "cuGraphAddEmptyNode": fn(*mut Handle, Handle, *const Handle, usize);
+        graph_add_dependencies = "cuGraphAddDependencies_v2": fn(
+            Handle, *const Handle, *const Handle, *const sys::CUgraphEdgeData, usize,
+        );
+        graph_get_nodes = "cuGraphGetNodes": fn(Handle, *mut Handle, *mut usize);
+        graph_node_get_type = "cuGraphNodeGetType": fn(Handle, *mut sys::CUgraphNodeType);
+        graph_node_find_in_clone = "cuGraphNodeFindInClone": fn(*mut Handle, Handle, Handle);
+        graph_kernel_node_get_params = "cuGraphKernelNodeGetParams_v2": fn(
+            Handle, *mut sys::CUDA_KERNEL_NODE_PARAMS,
+        );
+        func_get_param_info = "cuFuncGetParamInfo": fn(
+            Handle, usize, *mut usize, *mut usize,
+        );
 
-    launch_kernel_ex = "cuLaunchKernelEx": fn(
-        *const sys::CUlaunchConfig, Handle, *mut *mut c_void, *mut *mut c_void,
-    );
-    func_set_attribute = "cuFuncSetAttribute": fn(Handle, sys::CUfunction_attribute, i32);
+        tensor_map_encode_tiled = "cuTensorMapEncodeTiled": fn(
+            *mut sys::CUtensorMap, i32, u32, *mut c_void, *const u64, *const u64, *const u32,
+            *const u32, sys::CUtensorMapInterleave, sys::CUtensorMapSwizzle,
+            sys::CUtensorMapL2promotion, sys::CUtensorMapFloatOOBfill,
+        );
+    }
+    timed {
+        stream_synchronize = "cuStreamSynchronize": fn(stream: Handle);
+        event_synchronize = "cuEventSynchronize": fn(event: Handle);
 
-    stream_begin_capture = "cuStreamBeginCapture_v2": fn(Handle, sys::CUstreamCaptureMode);
-    stream_end_capture = "cuStreamEndCapture": fn(Handle, *mut Handle);
-    stream_get_capture_info = "cuStreamGetCaptureInfo_v3": fn(
-        Handle, *mut sys::CUstreamCaptureStatus, *mut u64, *mut Handle, *mut *const Handle,
-        *mut *const sys::CUgraphEdgeData, *mut usize,
-    );
-    stream_update_capture_dependencies = "cuStreamUpdateCaptureDependencies_v2": fn(
-        Handle, *mut Handle, *const sys::CUgraphEdgeData, usize, u32,
-    );
-    graph_add_empty_node = "cuGraphAddEmptyNode": fn(*mut Handle, Handle, *const Handle, usize);
-    graph_add_dependencies = "cuGraphAddDependencies_v2": fn(
-        Handle, *const Handle, *const Handle, *const sys::CUgraphEdgeData, usize,
-    );
-    graph_destroy = "cuGraphDestroy": fn(Handle);
-    graph_get_nodes = "cuGraphGetNodes": fn(Handle, *mut Handle, *mut usize);
-    graph_node_get_type = "cuGraphNodeGetType": fn(Handle, *mut sys::CUgraphNodeType);
-    graph_clone = "cuGraphClone": fn(*mut Handle, Handle);
-    graph_node_find_in_clone = "cuGraphNodeFindInClone": fn(*mut Handle, Handle, Handle);
-    graph_kernel_node_get_params = "cuGraphKernelNodeGetParams_v2": fn(
-        Handle, *mut sys::CUDA_KERNEL_NODE_PARAMS,
-    );
-    graph_kernel_node_set_params = "cuGraphKernelNodeSetParams_v2": fn(
-        Handle, *const sys::CUDA_KERNEL_NODE_PARAMS,
-    );
-    func_get_param_info = "cuFuncGetParamInfo": fn(
-        Handle, usize, *mut usize, *mut usize,
-    );
+        graph_launch = "cuGraphLaunch": fn(exec: Handle, stream: Handle);
+        graph_instantiate = "cuGraphInstantiateWithFlags": fn(
+            out: *mut Handle,
+            graph: Handle,
+            flags: u64,
+        );
+        graph_exec_destroy = "cuGraphExecDestroy": fn(exec: Handle);
+        graph_exec_update = "cuGraphExecUpdate_v2": fn(
+            exec: Handle,
+            graph: Handle,
+            info: *mut ExecUpdateInfo,
+        );
+        device_graph_mem_trim = "cuDeviceGraphMemTrim": fn(device: i32);
+        stream_begin_capture = "cuStreamBeginCapture_v2": fn(
+            stream: Handle,
+            mode: sys::CUstreamCaptureMode,
+        );
+        stream_end_capture = "cuStreamEndCapture": fn(stream: Handle, graph: *mut Handle);
+        graph_destroy = "cuGraphDestroy": fn(graph: Handle);
+        graph_clone = "cuGraphClone": fn(out: *mut Handle, graph: Handle);
+        graph_kernel_node_set_params = "cuGraphKernelNodeSetParams_v2": fn(
+            node: Handle,
+            params: *const sys::CUDA_KERNEL_NODE_PARAMS,
+        );
 
-    tensor_map_encode_tiled = "cuTensorMapEncodeTiled": fn(
-        *mut sys::CUtensorMap, i32, u32, *mut c_void, *const u64, *const u64, *const u32,
-        *const u32, sys::CUtensorMapInterleave, sys::CUtensorMapSwizzle,
-        sys::CUtensorMapL2promotion, sys::CUtensorMapFloatOOBfill,
-    );
+        mem_alloc = "cuMemAlloc_v2": fn(ptr: *mut u64, bytes: usize);
+        mem_free = "cuMemFree_v2": fn(ptr: u64);
+        mem_get_info = "cuMemGetInfo_v2": fn(free: *mut usize, total: *mut usize);
+        mem_host_alloc = "cuMemHostAlloc": fn(ptr: *mut Handle, bytes: usize, flags: u32);
+        mem_free_host = "cuMemFreeHost": fn(ptr: Handle);
+        mem_host_register = "cuMemHostRegister_v2": fn(ptr: Handle, bytes: usize, flags: u32);
+        mem_host_unregister = "cuMemHostUnregister": fn(ptr: Handle);
+
+        mem_create = "cuMemCreate": fn(
+            handle: *mut u64,
+            bytes: usize,
+            prop: *const sys::CUmemAllocationProp,
+            flags: u64,
+        );
+        mem_release = "cuMemRelease": fn(handle: u64);
+        mem_address_reserve = "cuMemAddressReserve": fn(
+            ptr: *mut u64,
+            bytes: usize,
+            alignment: usize,
+            addr: u64,
+            flags: u64,
+        );
+        mem_address_free = "cuMemAddressFree": fn(ptr: u64, bytes: usize);
+        mem_map = "cuMemMap": fn(
+            ptr: u64,
+            bytes: usize,
+            offset: usize,
+            handle: u64,
+            flags: u64,
+        );
+        mem_unmap = "cuMemUnmap": fn(ptr: u64, bytes: usize);
+        mem_set_access = "cuMemSetAccess": fn(
+            ptr: u64,
+            bytes: usize,
+            desc: *const sys::CUmemAccessDesc,
+            count: usize,
+        );
+        mem_export_to_shareable_handle = "cuMemExportToShareableHandle": fn(
+            shareable: Handle,
+            handle: u64,
+            handle_type: sys::CUmemAllocationHandleType,
+            flags: u64,
+        );
+        mem_import_from_shareable_handle = "cuMemImportFromShareableHandle": fn(
+            handle: *mut u64,
+            os_handle: Handle,
+            handle_type: sys::CUmemAllocationHandleType,
+        );
+
+        memcpy_async = "cuMemcpyAsync": fn(dst: u64, src: u64, bytes: usize, stream: Handle);
+        memset_d8_async = "cuMemsetD8Async": fn(dst: u64, val: u8, count: usize, stream: Handle);
+        memset_d16_async = "cuMemsetD16Async": fn(dst: u64, val: u16, count: usize, stream: Handle);
+        memset_d32_async = "cuMemsetD32Async": fn(dst: u64, val: u32, count: usize, stream: Handle);
+        memset_d2d8_async = "cuMemsetD2D8Async": fn(
+            dst: u64,
+            pitch: usize,
+            val: u8,
+            width: usize,
+            height: usize,
+            stream: Handle,
+        );
+        memset_d2d32_async = "cuMemsetD2D32Async": fn(
+            dst: u64,
+            pitch: usize,
+            val: u32,
+            width: usize,
+            height: usize,
+            stream: Handle,
+        );
+        // The batch copies, in their CUDA 13 `_v2` form (no failure index).
+        memcpy_batch_async = "cuMemcpyBatchAsync_v2": fn(
+            dsts: *mut u64,
+            srcs: *mut u64,
+            sizes: *mut usize,
+            count: usize,
+            attrs: *mut sys::CUmemcpyAttributes,
+            attrs_idxs: *mut usize,
+            num_attrs: usize,
+            stream: Handle,
+        );
+        memcpy_3d_batch_async = "cuMemcpy3DBatchAsync_v2": fn(
+            count: usize,
+            ops: *mut sys::CUDA_MEMCPY3D_BATCH_OP,
+            flags: u64,
+            stream: Handle,
+        );
+        // One pitched copy between unified addresses, for copies with a host end.
+        memcpy_2d_async = "cuMemcpy2DAsync_v2": fn(
+            copy: *const sys::CUDA_MEMCPY2D,
+            stream: Handle,
+        );
+
+        library_load_data = "cuLibraryLoadData": fn(
+            library: *mut Handle,
+            code: *const c_void,
+            jit_options: *mut i32,
+            jit_values: *mut *mut c_void,
+            num_jit: u32,
+            lib_options: *mut i32,
+            lib_values: *mut *mut c_void,
+            num_lib: u32,
+        );
+        library_unload = "cuLibraryUnload": fn(library: Handle);
+    }
 }
 
 /// Resolves one entry point of `libcuda.so.1`.
@@ -463,11 +565,11 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
         Some(hint + span)
     });
     let mut address = 0;
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressReserve");
     driver.check(
         // SAFETY: the driver writes the base of a new range to the local
         // `address`.
-        unsafe { (driver.mem_address_reserve)(&mut address, bytes, alignment as usize, hint, 0) },
+        unsafe { driver.mem_address_reserve(&mut address, bytes, alignment as usize, hint, 0) },
         "cuMemAddressReserve",
     )?;
     Ok(address)

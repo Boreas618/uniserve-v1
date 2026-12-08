@@ -344,7 +344,7 @@ impl CudaCopyEngine {
                     // until the returned `CopyTicket` completes; `_scope` holds `dst_device`'s
                     // context.
                     unsafe {
-                        (drv.memcpy_batch_async)(
+                        drv.memcpy_batch_async(
                             dsts.as_mut_ptr(),
                             srcs.as_mut_ptr(),
                             sizes.as_mut_ptr(),
@@ -379,7 +379,7 @@ impl CudaCopyEngine {
                     // SAFETY: caller guarantees all strided rows stay mapped and disjoint until
                     // completion; `_scope` holds `dst_device`'s context.
                     unsafe {
-                        (drv.memcpy_3d_batch_async)(
+                        drv.memcpy_3d_batch_async(
                             batch_ops.len(),
                             batch_ops.as_mut_ptr(),
                             0,
@@ -415,9 +415,7 @@ impl CudaCopyEngine {
                     drv.check(
                         // SAFETY: caller guarantees unified device ranges stay valid until
                         // completion.
-                        unsafe {
-                            (drv.memcpy_async)(op.dst_ptr, op.src_ptr, bytes, stream.handle())
-                        },
+                        unsafe { drv.memcpy_async(op.dst_ptr, op.src_ptr, bytes, stream.handle()) },
                         "cuMemcpyAsync",
                     )?;
                 }
@@ -495,7 +493,7 @@ impl CudaCopyEngine {
                     };
                     drv.check(
                         // SAFETY: caller guarantees unified ranges stay valid until completion.
-                        unsafe { (drv.memcpy_2d_async)(&params, stream.handle()) },
+                        unsafe { drv.memcpy_2d_async(&params, stream.handle()) },
                         "cuMemcpy2DAsync_v2",
                     )?;
                 }
@@ -541,8 +539,8 @@ impl CopyEngine for CudaCopyEngine {
             // Gate background driver submissions behind `driver_gate::enter_background` so live
             // serving collective launches retain strict priority. Drop the guard BEFORE blocking
             // on intermediate chunk completion to preserve the lock-ordering invariant.
-            let bg_guard =
-                (priority == CopyPriority::Background).then(crate::driver_gate::enter_background);
+            let bg_guard = (priority == CopyPriority::Background)
+                .then(|| crate::driver_gate::enter_background("cuda_bg_copy"));
             // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
             let points = unsafe { self.submit_chunk(&chunk, priority) }?;
             drop(bg_guard);

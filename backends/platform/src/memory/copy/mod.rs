@@ -217,7 +217,7 @@ unsafe fn memcpy_async(destination: u64, source: u64, bytes: usize, stream: &Str
     let driver = driver()?;
     // SAFETY: forwarded from the caller.
     driver.check(
-        unsafe { (driver.memcpy_async)(destination, source, bytes, stream.handle()) },
+        unsafe { driver.memcpy_async(destination, source, bytes, stream.handle()) },
         ENTRY_CALL,
     )
 }
@@ -262,7 +262,7 @@ macro_rules! word {
             driver.check(
                 // SAFETY: forwarded from the caller, who keeps the destination valid
                 // until the fill completes.
-                unsafe { (driver.$field)(destination, value, count, stream.handle()) },
+                unsafe { driver.$field(destination, value, count, stream.handle()) },
                 $call,
             )
         }
@@ -490,7 +490,7 @@ pub fn fill_rows_u8(
     fill_rows(to, rows, 1, stream, "cuMemsetD2D8Async", |driver| {
         // SAFETY: the rows lie inside the lease, which the returned work holds until the device
         // passed the fill.
-        unsafe { (driver.memset_d2d8_async)(address, pitch, value, width, height, handle) }
+        unsafe { driver.memset_d2d8_async(address, pitch, value, width, height, handle) }
     })
 }
 
@@ -518,7 +518,7 @@ pub fn fill_rows_u32(
     fill_rows(to, rows, 4, stream, "cuMemsetD2D32Async", |driver| {
         // SAFETY: the rows lie inside the lease, which the returned work holds until the device
         // passed the fill.
-        unsafe { (driver.memset_d2d32_async)(address, pitch, value, width, height, handle) }
+        unsafe { driver.memset_d2d32_async(address, pitch, value, width, height, handle) }
     })
 }
 
@@ -635,7 +635,6 @@ unsafe fn submit_batch(
     stream: &Stream,
 ) -> Result<()> {
     let driver = driver()?;
-    let copy = driver.memcpy_batch_async;
 
     // One attribute applies to every entry (attrsIdxs[0] must be 0).
     let mut attributes = sys::CUmemcpyAttributes {
@@ -648,7 +647,7 @@ unsafe fn submit_batch(
     // writes nor retains them; the caller guarantees the device ranges.
     driver.check(
         unsafe {
-            copy(
+            driver.memcpy_batch_async(
                 destinations.as_ptr().cast_mut(),
                 sources.as_ptr().cast_mut(),
                 sizes.as_ptr().cast_mut(),

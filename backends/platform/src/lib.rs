@@ -67,6 +67,7 @@ pub mod trace;
 
 pub use context::{DeviceGuard, PrimaryContext};
 pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
+pub use driver_gate::{SlowOpSink, set_slow_op_sink};
 pub use error::{Error, Result};
 pub use graph::{
     Capture, CaptureMode, CaptureNode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, fence,

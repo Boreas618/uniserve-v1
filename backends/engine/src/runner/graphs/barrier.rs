@@ -411,7 +411,7 @@ mod tests {
         let driver_thread = std::thread::spawn(move || {
             let mut ops = 0_usize;
             while !driver_done.load(Ordering::Acquire) {
-                let _guard = platform::driver_gate::enter_driver_op();
+                let _guard = platform::driver_gate::enter_driver_op("barrier_test");
                 driver_in_op.fetch_add(1, Ordering::AcqRel);
                 if driver_in_launch.load(Ordering::Acquire) > 0 {
                     driver_overlap.store(true, Ordering::Release);
@@ -435,7 +435,8 @@ mod tests {
                     for step in 0..40_u64 {
                         if rank == 0 && step % 5 == 0 {
                             // Simulate rank 0 completing a host-offload copy behind a driver op.
-                            let _copy_touch = platform::driver_gate::enter_driver_op();
+                            let _copy_touch =
+                                platform::driver_gate::enter_driver_op("barrier_test");
                             std::thread::sleep(Duration::from_micros(500));
                         }
                         let _permit = barrier.enter(step).expect("rendezvous succeeded");

@@ -1183,7 +1183,7 @@ impl Graphs {
             .filter(|graph| !graph.at_first_replay)
         {
             if let Some(executable) = graph.executable.as_mut() {
-                let _bg = platform::driver_gate::enter_background();
+                let _bg = platform::driver_gate::enter_background("graph_instantiate");
                 executable.refresh_costs(device, &mut graph.costs)?;
             }
         }

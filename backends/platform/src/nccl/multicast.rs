@@ -53,14 +53,14 @@ pub(super) struct CuMulticastObjectProp {
 }
 
 /// Optional multicast entry points resolved dynamically from `driver.rs`'s
-/// already-loaded `libcuda.so.1` handle.
+/// already-loaded `libcuda.so.1` handle, wrapped in Layer 1 stall timing.
 pub(super) struct MulticastApi {
-    pub(super) get_granularity:
+    get_granularity:
         unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
-    pub(super) create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
-    pub(super) add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
-    pub(super) bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
-    pub(super) unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
+    create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
+    add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
+    bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
+    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
 }
 
 // SAFETY: driver function pointers are immutable process-wide symbols kept
@@ -92,6 +92,74 @@ impl MulticastApi {
             }
         })
         .as_ref()
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(super) unsafe fn get_granularity(
+        &self,
+        granularity: *mut usize,
+        prop: *const CuMulticastObjectProp,
+        option: u32,
+    ) -> CuResult {
+        crate::driver_gate::cuda_call("cuMulticastGetGranularity", || {
+            // SAFETY: caller upholds `cuMulticastGetGranularity` contract.
+            unsafe { (self.get_granularity)(granularity, prop, option) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(super) unsafe fn create(
+        &self,
+        handle: *mut u64,
+        prop: *const CuMulticastObjectProp,
+    ) -> CuResult {
+        crate::driver_gate::cuda_call("cuMulticastCreate", || {
+            // SAFETY: caller upholds `cuMulticastCreate` contract.
+            unsafe { (self.create)(handle, prop) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(super) unsafe fn add_device(&self, handle: u64, dev: i32) -> CuResult {
+        crate::driver_gate::cuda_call("cuMulticastAddDevice", || {
+            // SAFETY: caller upholds `cuMulticastAddDevice` contract.
+            unsafe { (self.add_device)(handle, dev) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(super) unsafe fn bind_mem(
+        &self,
+        mc_handle: u64,
+        mc_offset: usize,
+        mem_handle: u64,
+        mem_offset: usize,
+        size: usize,
+        flags: u64,
+    ) -> CuResult {
+        crate::driver_gate::cuda_call("cuMulticastBindMem", || {
+            // SAFETY: caller upholds `cuMulticastBindMem` contract.
+            unsafe { (self.bind_mem)(mc_handle, mc_offset, mem_handle, mem_offset, size, flags) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(super) unsafe fn unbind(
+        &self,
+        mc_handle: u64,
+        dev: i32,
+        mc_offset: usize,
+        size: usize,
+    ) -> CuResult {
+        crate::driver_gate::cuda_call("cuMulticastUnbind", || {
+            // SAFETY: caller upholds `cuMulticastUnbind` contract.
+            unsafe { (self.unbind)(mc_handle, dev, mc_offset, size) }
+        })
     }
 }
 
@@ -233,7 +301,7 @@ impl MulticastBuffer {
         let mut mc_gran = 0usize;
         driver.check(
             // SAFETY: driver reads `prop` and writes minimum multicast granularity.
-            unsafe { (api.get_granularity)(&mut mc_gran, &prop, CU_MULTICAST_GRANULARITY_MINIMUM) },
+            unsafe { api.get_granularity(&mut mc_gran, &prop, CU_MULTICAST_GRANULARITY_MINIMUM) },
             "cuMulticastGetGranularity",
         )?;
         if mc_gran == 0 {
@@ -294,10 +362,10 @@ impl MulticastBuffer {
 
         let mut mc_handle = 0u64;
         {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
             driver.check(
                 // SAFETY: driver reads `prop` and writes a new multicast object handle.
-                unsafe { (api.create)(&mut mc_handle, &prop) },
+                unsafe { api.create(&mut mc_handle, &prop) },
                 "cuMulticastCreate",
             )?;
         }
@@ -312,10 +380,10 @@ impl MulticastBuffer {
         };
 
         for &dev_handle in &dev_handles {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMulticastAddDevice");
             driver.check(
                 // SAFETY: `mc_handle` is live and `dev_handle` is a distinct valid device.
-                unsafe { (api.add_device)(buffer.mc_handle, dev_handle) },
+                unsafe { api.add_device(buffer.mc_handle, dev_handle) },
                 "cuMulticastAddDevice",
             )?;
         }
@@ -355,11 +423,11 @@ impl MulticastBuffer {
                             );
                             let mut phys_handle = 0u64;
                             {
-                                let _gate = crate::driver_gate::enter_driver_op();
+                                let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
                                 driver.check(
                                     // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
                                     unsafe {
-                                        (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0)
+                                        driver.mem_create(&mut phys_handle, bytes, &alloc_prop, 0)
                                     },
                                     "cuMemCreate",
                                 )?;
@@ -391,10 +459,10 @@ impl MulticastBuffer {
 
         for (context, dev_handle, phys_handle, reservation) in phys_allocs {
             in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMulticastBindMem");
                 driver.check(
                     // SAFETY: all devices were added above; `bytes` meets granularity.
-                    unsafe { (api.bind_mem)(buffer.mc_handle, 0, phys_handle.raw(), 0, bytes, 0) },
+                    unsafe { api.bind_mem(buffer.mc_handle, 0, phys_handle.raw(), 0, bytes, 0) },
                     "cuMulticastBindMem",
                 )
             })?;
@@ -510,48 +578,48 @@ impl Drop for MulticastBuffer {
                     return result;
                 }
                 let step = in_context(slice.context.raw(), |driver| {
-                    let _background = crate::driver_gate::enter_background();
+                    let _background = crate::driver_gate::enter_background("multicast_vmm");
                     let mut local = Ok(());
                     if slice.mc_addr != 0 {
                         {
-                            let _gate = crate::driver_gate::enter_driver_op();
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `mc_addr` was mapped by this buffer.
                             local = local.and(driver.check(
-                                unsafe { (driver.mem_unmap)(slice.mc_addr, bytes) },
+                                unsafe { driver.mem_unmap(slice.mc_addr, bytes) },
                                 "cuMemUnmap",
                             ));
                         }
                         {
-                            let _gate = crate::driver_gate::enter_driver_op();
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `mc_addr` was reserved by this buffer.
                             local = local.and(driver.check(
-                                unsafe { (driver.mem_address_free)(slice.mc_addr, bytes) },
+                                unsafe { driver.mem_address_free(slice.mc_addr, bytes) },
                                 "cuMemAddressFree",
                             ));
                         }
                     }
                     if slice.uc_addr != 0 {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: `uc_addr` is this rank's place in the team range, mapped by
                         // this buffer; the range itself is freed below.
                         local = local.and(driver.check(
-                            unsafe { (driver.mem_unmap)(slice.uc_addr, bytes) },
+                            unsafe { driver.mem_unmap(slice.uc_addr, bytes) },
                             "cuMemUnmap",
                         ));
                     }
                     if let Some(api) = api {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: `slice.phys_handle` was bound onto `mc_handle` for `dev_handle`.
                         local = local.and(driver.check(
-                            unsafe { (api.unbind)(mc_handle, slice.dev_handle, 0, bytes) },
+                            unsafe { api.unbind(mc_handle, slice.dev_handle, 0, bytes) },
                             "cuMulticastUnbind",
                         ));
                     }
                     {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
                         local = local.and(driver.check(
-                            unsafe { (driver.mem_release)(slice.phys_handle) },
+                            unsafe { driver.mem_release(slice.phys_handle) },
                             "cuMemRelease",
                         ));
                     }
@@ -565,11 +633,11 @@ impl Drop for MulticastBuffer {
                 let team_bytes = bytes * slices.len();
                 let first = slices.first().map(|slice| slice.context.raw());
                 let free = |driver: &'static Driver| {
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     driver.check(
                         // SAFETY: every rank's place in the team range was unmapped above
                         // and the range was reserved by this buffer.
-                        unsafe { (driver.mem_address_free)(team, team_bytes) },
+                        unsafe { driver.mem_address_free(team, team_bytes) },
                         "cuMemAddressFree",
                     )
                 };
@@ -580,10 +648,10 @@ impl Drop for MulticastBuffer {
             }
 
             if !reclaim::discarding() {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 // SAFETY: all device bindings were unbound above; release the multicast object.
                 result = result
-                    .and(driver.check(unsafe { (driver.mem_release)(mc_handle) }, "cuMemRelease"));
+                    .and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
             }
             // Drop `slices` (and their `PrivateReservation` guards) after every `cuMemRelease`
             // has executed so `Item::Private` lowers only after HBM returns to the driver.
@@ -1378,20 +1446,20 @@ pub(super) fn map_and_grant_at(
     handle: u64,
     access: &[sys::CUmemAccessDesc],
 ) -> Result<()> {
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
     driver.check(
         // SAFETY: `addr` was reserved for `bytes` and is not yet mapped; `offset` and `bytes`
         // are multiples of the allocation granularity.
-        unsafe { (driver.mem_map)(addr, bytes, offset, handle, 0) },
+        unsafe { driver.mem_map(addr, bytes, offset, handle, 0) },
         "cuMemMap",
     )?;
     if let Err(err) = driver.check(
         // SAFETY: `addr` is mapped for `bytes`; `access` holds `access.len()` descriptors.
-        unsafe { (driver.mem_set_access)(addr, bytes, access.as_ptr(), access.len()) },
+        unsafe { driver.mem_set_access(addr, bytes, access.as_ptr(), access.len()) },
         "cuMemSetAccess",
     ) {
         // SAFETY: unwind the mapping created immediately above.
-        let _ = unsafe { (driver.mem_unmap)(addr, bytes) };
+        let _ = unsafe { driver.mem_unmap(addr, bytes) };
         return Err(err);
     }
     Ok(())

@@ -294,8 +294,8 @@ unsafe fn enter(
     // both concurrent stream captures (when not already inside a read-only workspace query under
     // capture) and collective graph submissions.
     let _plan_gate = (scratch.is_some() || !platform::driver_gate::in_capture())
-        .then(platform::driver_gate::enter_plan);
-    let _gate = platform::driver_gate::enter_driver_op();
+        .then(|| platform::driver_gate::enter_plan("ops_plan"));
+    let _gate = platform::driver_gate::enter_driver_op("ops_plan");
     let status = stream
         .with_context(|| {
             // SAFETY: forwarded from the caller; `plan` outlives the call.

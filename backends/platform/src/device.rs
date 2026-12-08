@@ -284,7 +284,7 @@ impl DeviceId {
             driver.check(
                 // SAFETY: the driver writes two size_t values to `free` and `total` for the
                 // primary context made current by `in_context`.
-                unsafe { (driver.mem_get_info)(&mut free, &mut total) },
+                unsafe { driver.mem_get_info(&mut free, &mut total) },
                 "cuMemGetInfo_v2",
             )?;
             Ok(MemoryInfo {
@@ -299,10 +299,10 @@ impl DeviceId {
     pub fn trim_graph_memory(self) -> Result<()> {
         let driver = driver()?;
         let device = self.handle()?;
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuDeviceGraphMemTrim");
         driver.check(
             // SAFETY: `device` is a valid CUdevice handle obtained above.
-            unsafe { (driver.device_graph_mem_trim)(device) },
+            unsafe { driver.device_graph_mem_trim(device) },
             "cuDeviceGraphMemTrim",
         )
     }

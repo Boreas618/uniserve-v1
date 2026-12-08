@@ -85,11 +85,11 @@ const RELEASE_BATCH_HANDLES: usize = 16;
 /// allocation created with `CU_MEM_HANDLE_TYPE_FABRIC`).
 fn export_fabric(driver: &Driver, handle: u64) -> Result<[u8; FABRIC_HANDLE_BYTES]> {
     let mut bytes = [0_u8; FABRIC_HANDLE_BYTES];
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemExportToShareableHandle");
     driver.check(
         // SAFETY: `CU_MEM_HANDLE_TYPE_FABRIC` writes a 64-byte `CUmemFabricHandle` into `bytes`.
         unsafe {
-            (driver.mem_export_to_shareable_handle)(
+            driver.mem_export_to_shareable_handle(
                 bytes.as_mut_ptr().cast(),
                 handle,
                 sys::CU_MEM_HANDLE_TYPE_FABRIC,
@@ -107,11 +107,11 @@ fn import_fabric(
     bytes: &[u8; FABRIC_HANDLE_BYTES],
 ) -> Result<OwnedAllocationHandle> {
     let mut raw = 0_u64;
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemImportFromShareableHandle");
     driver.check(
         // SAFETY: `bytes` holds a valid 64-byte `CUmemFabricHandle` live for the call.
         unsafe {
-            (driver.mem_import_from_shareable_handle)(
+            driver.mem_import_from_shareable_handle(
                 &mut raw,
                 bytes.as_ptr().cast_mut().cast(),
                 sys::CU_MEM_HANDLE_TYPE_FABRIC,
@@ -511,9 +511,9 @@ impl FabricTeam {
         let unmap_all = |addrs: &[u64]| {
             let _ = in_context(first_ctx, |driver| {
                 for &addr in addrs {
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
-                    let _ = unsafe { (driver.mem_unmap)(addr, gran) };
+                    let _ = unsafe { driver.mem_unmap(addr, gran) };
                 }
                 Ok(())
             });
@@ -659,25 +659,25 @@ impl Drop for FabricTeam {
                     let mut local = Ok(());
                     for (idx, (addr, bytes)) in runs.into_iter().enumerate() {
                         {
-                            let _background = crate::driver_gate::enter_background();
-                            let _gate = crate::driver_gate::enter_driver_op();
+                            let _background =
+                                crate::driver_gate::enter_background("fabric_vmm_teardown");
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
                             // `carved.team` mapped in `carve`.
-                            local =
-                                local.and(driver.check(
-                                    unsafe { (driver.mem_unmap)(addr, bytes) },
-                                    "cuMemUnmap",
-                                ));
+                            local = local.and(
+                                driver
+                                    .check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
+                            );
                         }
                         if idx + 1 < run_count {
                             std::thread::yield_now();
                         }
                     }
                     {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                         // SAFETY: all slices of `carved.team` were unmapped above.
                         local = local.and(driver.check(
-                            unsafe { (driver.mem_address_free)(carved.team, ranks * carved.bytes) },
+                            unsafe { driver.mem_address_free(carved.team, ranks * carved.bytes) },
                             "cuMemAddressFree",
                         ));
                     }
@@ -695,32 +695,32 @@ impl Drop for FabricTeam {
                     return result;
                 }
                 let step = in_context(slice.context.raw(), |driver| {
-                    let _background = crate::driver_gate::enter_background();
+                    let _background = crate::driver_gate::enter_background("multicast_vmm");
                     let mut local = Ok(());
                     if slice.mc_base != 0 {
                         {
-                            let _gate = crate::driver_gate::enter_driver_op();
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `mc_base` was mapped over `arena_bytes`.
                             local = local.and(driver.check(
-                                unsafe { (driver.mem_unmap)(slice.mc_base, arena_bytes) },
+                                unsafe { driver.mem_unmap(slice.mc_base, arena_bytes) },
                                 "cuMemUnmap",
                             ));
                         }
                         {
-                            let _gate = crate::driver_gate::enter_driver_op();
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
                             local = local.and(driver.check(
-                                unsafe { (driver.mem_address_free)(slice.mc_base, arena_bytes) },
+                                unsafe { driver.mem_address_free(slice.mc_base, arena_bytes) },
                                 "cuMemAddressFree",
                             ));
                         }
                     }
                     {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                         // SAFETY: this device bound its granules covering `[0, arena_bytes)` onto `mc_handle`.
                         local = local.and(driver.check(
                             unsafe {
-                                (api.unbind)(mc_handle.raw(), slice.dev_handle, 0, arena_bytes)
+                                api.unbind(mc_handle.raw(), slice.dev_handle, 0, arena_bytes)
                             },
                             "cuMulticastUnbind",
                         ));
@@ -746,14 +746,16 @@ impl Drop for FabricTeam {
                     let chunk_count = chunks.len();
                     for (idx, chunk) in chunks.into_iter().enumerate() {
                         {
-                            let _background = crate::driver_gate::enter_background();
-                            let _gate = crate::driver_gate::enter_driver_op();
+                            let _background =
+                                crate::driver_gate::enter_background("fabric_vmm_teardown");
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                             for &handle in chunk {
                                 // SAFETY: owned by this process and unbound/unmapped above.
-                                local = local.and(driver.check(
-                                    unsafe { (driver.mem_release)(handle) },
-                                    "cuMemRelease",
-                                ));
+                                local =
+                                    local.and(driver.check(
+                                        unsafe { driver.mem_release(handle) },
+                                        "cuMemRelease",
+                                    ));
                             }
                         }
                         if idx + 1 < chunk_count {
@@ -942,23 +944,24 @@ impl Drop for BoundLocal {
         let _ = in_context(self.context.raw(), |driver| {
             if self.mc_base != 0 {
                 {
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: `mc_base` was mapped over `arena_bytes`.
-                    let _ = unsafe { (driver.mem_unmap)(self.mc_base, self.arena_bytes) };
+                    let _ = unsafe { driver.mem_unmap(self.mc_base, self.arena_bytes) };
                 }
                 {
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `arena_bytes`.
-                    let _ = unsafe { (driver.mem_address_free)(self.mc_base, self.arena_bytes) };
+                    let _ = unsafe { driver.mem_address_free(self.mc_base, self.arena_bytes) };
                 }
                 self.mc_base = 0;
             }
             if self.bound_granules > 0 {
                 let bound_bytes = self.bound_granules * self.gran;
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                 // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
                 let _ = unsafe {
-                    (self.api.unbind)(self.mc_handle.raw(), self.dev_handle, 0, bound_bytes)
+                    self.api
+                        .unbind(self.mc_handle.raw(), self.dev_handle, 0, bound_bytes)
                 };
                 self.bound_granules = 0;
             }
@@ -1003,7 +1006,7 @@ fn probe_local_fabric(
         .check(
             // SAFETY: driver reads `mc_prop` and writes minimum multicast granularity.
             unsafe {
-                (api.get_granularity)(&mut mc_gran, &mc_prop, CU_MULTICAST_GRANULARITY_MINIMUM)
+                api.get_granularity(&mut mc_gran, &mc_prop, CU_MULTICAST_GRANULARITY_MINIMUM)
             },
             "cuMulticastGetGranularity",
         )
@@ -1134,13 +1137,13 @@ fn rendezvous_fabric(
                 handle_types: u64::from(sys::CU_MEM_HANDLE_TYPE_FABRIC),
                 flags: 0,
             };
-            let _background = crate::driver_gate::enter_background();
+            let _background = crate::driver_gate::enter_background("multicast_vmm");
             let mut raw = 0_u64;
             {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
                 driver.check(
                     // SAFETY: `prop` is valid for CUDA 13 `cuMulticastCreate`.
-                    unsafe { (api.create)(&mut raw, &prop) },
+                    unsafe { api.create(&mut raw, &prop) },
                     "cuMulticastCreate",
                 )?;
             }
@@ -1194,17 +1197,17 @@ fn rendezvous_fabric(
             let mc_handle = match rank0_owned {
                 Some(owned) => owned,
                 None => {
-                    let _background = crate::driver_gate::enter_background();
+                    let _background = crate::driver_gate::enter_background("multicast_vmm");
                     import_fabric(driver, &mc_fabric).ok()?
                 }
             };
             for &dh in &dev_handles {
-                let _background = crate::driver_gate::enter_background();
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _background = crate::driver_gate::enter_background("multicast_vmm");
+                let _gate = crate::driver_gate::enter_driver_op("cuMulticastAddDevice");
                 driver
                     .check(
                         // SAFETY: `mc_handle` is live and `dh` is a distinct local device.
-                        unsafe { (api.add_device)(mc_handle.raw(), dh) },
+                        unsafe { api.add_device(mc_handle.raw(), dh) },
                         "cuMulticastAddDevice",
                     )
                     .ok()?;
@@ -1257,17 +1260,17 @@ fn rendezvous_fabric(
         for chunk_start in (0..num_granules).step_by(FABRIC_SETUP_CHUNK) {
             let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(num_granules);
             {
-                let _background = crate::driver_gate::enter_background();
+                let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
                 let _window = private::lock_device_window(device);
                 for g in chunk_start..chunk_end {
                     let (phys, fab) = {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
                         let mut raw_phys = 0_u64;
                         driver.check(
                             // SAFETY: driver allocates one `global_gran`-sized fabric physical
                             // granule.
                             unsafe {
-                                (driver.mem_create)(&mut raw_phys, global_gran, &alloc_prop, 0)
+                                driver.mem_create(&mut raw_phys, global_gran, &alloc_prop, 0)
                             },
                             "cuMemCreate",
                         )?;
@@ -1279,7 +1282,7 @@ fn rendezvous_fabric(
                         driver.check(
                             // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
                             unsafe {
-                                (api.bind_mem)(
+                                api.bind_mem(
                                     shared_mc.handle.raw(),
                                     g * global_gran,
                                     phys.raw(),
@@ -1307,7 +1310,7 @@ fn rendezvous_fabric(
             sys::CUmemAccessDesc::device(dev_handle, sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
         let mc_res = ReservedAddress::reserve(driver, arena_bytes, global_gran)?;
         {
-            let _background = crate::driver_gate::enter_background();
+            let _background = crate::driver_gate::enter_background("multicast_vmm");
             map_and_grant_at(
                 driver,
                 mc_res.address(),
@@ -1327,7 +1330,7 @@ fn rendezvous_fabric(
             for chunk_start in (0..num_granules).step_by(FABRIC_SETUP_CHUNK) {
                 let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(num_granules);
                 {
-                    let _background = crate::driver_gate::enter_background();
+                    let _background = crate::driver_gate::enter_background("nccl_fabric_bg");
                     for (g, phys) in bound
                         .phys
                         .iter()
@@ -1368,10 +1371,10 @@ fn rendezvous_fabric(
         let unmap_count = unmap_runs.len();
         for (idx, (addr, bytes)) in unmap_runs.into_iter().enumerate() {
             {
-                let _background = crate::driver_gate::enter_background();
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
-                let _ = unsafe { (driver.mem_unmap)(addr, bytes) };
+                let _ = unsafe { driver.mem_unmap(addr, bytes) };
             }
             if idx + 1 < unmap_count {
                 std::thread::yield_now();

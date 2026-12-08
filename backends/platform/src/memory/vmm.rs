@@ -52,10 +52,10 @@ impl Drop for OwnedAllocationHandle {
         let raw = self.0;
         self.0 = 0;
         if let Ok(driver) = driver() {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
             // SAFETY: this wrapper owns one `cuMemRelease` reference exclusively, and
             // `cuMemRelease` requires no current context.
-            let _ = unsafe { (driver.mem_release)(raw) };
+            let _ = unsafe { driver.mem_release(raw) };
         }
     }
 }
@@ -93,9 +93,9 @@ impl Drop for ReservedAddress {
         let address = self.address;
         self.address = 0;
         if let Ok(driver) = driver() {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
             // SAFETY: this reservation was never mapped or was unmapped before dropping.
-            let _ = unsafe { (driver.mem_address_free)(address, self.bytes) };
+            let _ = unsafe { driver.mem_address_free(address, self.bytes) };
         }
     }
 }
@@ -206,9 +206,9 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
     let mut handle = 0;
 
     let status = {
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
         // SAFETY: the driver reads the properties and writes one handle.
-        unsafe { (driver.mem_create)(&mut handle, granularity, &properties, 0) }
+        unsafe { driver.mem_create(&mut handle, granularity, &properties, 0) }
     };
     if status != sys::CUDA_SUCCESS {
         if is_fabric_unsupported_status(status) {
@@ -219,10 +219,10 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
     // SAFETY: `cuMemCreate` created a fresh unmapped probe allocation owned solely here.
     let owned = unsafe { OwnedAllocationHandle::from_raw(handle) };
     {
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
         driver.check(
             // SAFETY: transfers ownership of the unmapped probe allocation to `cuMemRelease`.
-            unsafe { (driver.mem_release)(owned.into_raw()) },
+            unsafe { driver.mem_release(owned.into_raw()) },
             "cuMemRelease",
         )?;
     }
@@ -267,7 +267,7 @@ impl ShareableHandle {
     /// Exports one reference of `handle`, a `CUmemGenericAllocationHandle`.
     pub(crate) fn export(handle: u64, handle_type: HandleType) -> Result<Self> {
         let driver = driver()?;
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemExportToShareableHandle");
         match handle_type {
             HandleType::Fabric => {
                 let mut bytes = [0_u8; 64];
@@ -275,7 +275,7 @@ impl ShareableHandle {
                     // SAFETY: a fabric handle is a 64-byte CUmemFabricHandle, which
                     // the driver writes to the local `bytes`.
                     unsafe {
-                        (driver.mem_export_to_shareable_handle)(
+                        driver.mem_export_to_shareable_handle(
                             bytes.as_mut_ptr().cast(),
                             handle,
                             sys::CU_MEM_HANDLE_TYPE_FABRIC,
@@ -291,7 +291,7 @@ impl ShareableHandle {
                 driver.check(
                     // SAFETY: a POSIX handle is written as one int, to the local `fd`.
                     unsafe {
-                        (driver.mem_export_to_shareable_handle)(
+                        driver.mem_export_to_shareable_handle(
                             (&raw mut fd).cast(),
                             handle,
                             sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -312,12 +312,12 @@ impl ShareableHandle {
             Self::Fabric(bytes) => {
                 let driver = driver()?;
                 let mut handle = 0;
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemImportFromShareableHandle");
                 driver.check(
                     // SAFETY: the driver reads the 64 handle bytes, live for the call, through the
                     // pointer and writes one handle to the local `handle`.
                     unsafe {
-                        (driver.mem_import_from_shareable_handle)(
+                        driver.mem_import_from_shareable_handle(
                             &mut handle,
                             bytes.as_ptr().cast_mut().cast(),
                             sys::CU_MEM_HANDLE_TYPE_FABRIC,
@@ -339,12 +339,12 @@ impl ShareableHandle {
 pub(super) fn import_descriptor(descriptor: BorrowedFd<'_>) -> Result<OwnedAllocationHandle> {
     let driver = driver()?;
     let mut handle = 0;
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemImportFromShareableHandle");
     driver.check(
         // SAFETY: the descriptor is open for the call and travels by value in the pointer
         // argument; the driver writes one handle to the local `handle`.
         unsafe {
-            (driver.mem_import_from_shareable_handle)(
+            driver.mem_import_from_shareable_handle(
                 &mut handle,
                 descriptor.as_raw_fd() as isize as *mut c_void,
                 sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -413,12 +413,12 @@ impl VirtualRange {
         properties: &sys::CUmemAllocationProp,
     ) -> Result<u64> {
         let driver = driver()?;
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
         let mut handle = 0;
         driver.check(
             // SAFETY: the driver reads the borrowed properties and writes one handle
             // to the local `handle`.
-            unsafe { (driver.mem_create)(&mut handle, bytes, properties, 0) },
+            unsafe { driver.mem_create(&mut handle, bytes, properties, 0) },
             "cuMemCreate",
         )?;
         self.handles.push(handle);
@@ -500,10 +500,10 @@ impl VirtualRange {
         let driver = driver()?;
         let address = self.address + offset as u64;
         {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
             driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped so far.
-                unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
+                unsafe { driver.mem_map(address, bytes, 0, handle, 0) },
                 "cuMemMap",
             )?;
         }
@@ -578,10 +578,10 @@ impl VirtualRange {
             segments.push(((address - source_base) as usize, bytes, handle));
         }
         while let Some(&(address, bytes)) = self.mapped.last() {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
             driver.check(
                 // SAFETY: this range owns the mapping and all users drained it.
-                unsafe { (driver.mem_unmap)(address, bytes) },
+                unsafe { driver.mem_unmap(address, bytes) },
                 "cuMemUnmap",
             )?;
             self.mapped.pop();
@@ -621,11 +621,11 @@ fn grant_devices(
         .collect::<Result<Vec<_>>>()?;
 
     let driver = driver()?;
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
     driver.check(
         // SAFETY: the caller guarantees `[address, address + bytes)` is mapped and `descriptors`
         // stays live for the call.
-        unsafe { (driver.mem_set_access)(address, bytes, descriptors.as_ptr(), descriptors.len()) },
+        unsafe { driver.mem_set_access(address, bytes, descriptors.as_ptr(), descriptors.len()) },
         "cuMemSetAccess",
     )
 }
@@ -693,11 +693,11 @@ fn create_local_allocation(device: DeviceId, bytes: usize) -> Result<OwnedAlloca
     let driver = driver()?;
     let properties =
         sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
-    let _gate = crate::driver_gate::enter_driver_op();
+    let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
     let mut handle = 0;
     driver.check(
         // SAFETY: the driver reads `properties` and writes one fresh handle to `handle`.
-        unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+        unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
         "cuMemCreate",
     )?;
     // SAFETY: `cuMemCreate` created a fresh unmapped allocation owned exclusively here.
@@ -751,27 +751,27 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: each segment was mapped by this range.
-                    let status = unsafe { (driver.mem_unmap)(segment, bytes) };
+                    let status = unsafe { driver.mem_unmap(segment, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
                 }
                 if address != 0 {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                     // SAFETY: the range was reserved by this owner.
-                    let status = unsafe { (driver.mem_address_free)(address, reserved) };
+                    let status = unsafe { driver.mem_address_free(address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
                 }
                 for handle in handles {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                     // SAFETY: each handle is one reference owned by this range.
-                    let status = unsafe { (driver.mem_release)(handle) };
+                    let status = unsafe { driver.mem_release(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
                 }
                 // Decrement `CREATED` only after `cuMemRelease` has executed,
@@ -943,11 +943,11 @@ impl PhysicalAllocation {
         // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
         // handle.
         {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one
                 // handle to the local `handle`.
-                unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+                unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
                 "cuMemCreate",
             )?;
         }
@@ -1032,11 +1032,11 @@ impl PhysicalAllocation {
         // Serialize `cuMemRelease` + `count_created` against in-process NVML window sampling so
         // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
         let _local = super::private::lock_device_window(self.device);
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
         // SAFETY: the creating handle is this value's own reference, taken out
         // above so that the drop releases nothing more; `cuMemRelease` needs no
         // current context.
-        let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+        let released = driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease");
         // As in the drop, the count follows the release attempt so that it
         // stays aligned with NVML.
         count_created(self.device, bytes, false);
@@ -1072,10 +1072,10 @@ impl Drop for PhysicalAllocation {
                 return Ok(());
             }
             let driver = driver()?;
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
             // SAFETY: the creating handle is this value's own reference,
             // released once; `cuMemRelease` needs no current context.
-            let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+            let released = driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease");
             // As in `VirtualRange`'s teardown, the count follows the release
             // attempt so that it stays aligned with NVML.
             count_created(device, bytes, false);
@@ -1320,11 +1320,11 @@ impl SegmentedMapping {
             };
             let address = self.address + offset as u64;
             let map = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
                 driver.check(
                     // SAFETY: the target lies inside the reserved range, unmapped; CUDA requires
                     // `offset == 0` in `cuMemMap`.
-                    unsafe { (driver.mem_map)(address, bytes, 0, handle.raw(), 0) },
+                    unsafe { driver.mem_map(address, bytes, 0, handle.raw(), 0) },
                     "cuMemMap",
                 )
             };
@@ -1506,9 +1506,9 @@ impl SegmentedMapping {
         let mut unmap_result = Ok(());
         for (idx, (address, bytes)) in runs.into_iter().enumerate() {
             let unmapped = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
-                driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap")
+                driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
             };
             unmap_result = unmap_result.and(unmapped);
             if idx + 1 < run_count {
@@ -1596,18 +1596,18 @@ impl SegmentedMapping {
         let driver = driver()?;
         let address = self.address + offset as u64;
         {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
             driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped.
-                unsafe { (driver.mem_map)(address, bytes, 0, handle.raw(), 0) },
+                unsafe { driver.mem_map(address, bytes, 0, handle.raw(), 0) },
                 "cuMemMap",
             )?;
         }
         if let Err(error) = self.grant(offset, bytes, self.segments[index].3) {
             // Unwind the mapping before `handle` drops so no VA range stays mapped without access.
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
             // SAFETY: `address` was mapped for `bytes` immediately above and not yet exposed.
-            let _ = unsafe { (driver.mem_unmap)(address, bytes) };
+            let _ = unsafe { driver.mem_unmap(address, bytes) };
             return Err(error);
         }
         self.segments[index].2 = Some(Arc::new(handle));
@@ -1881,18 +1881,18 @@ fn map_contiguous_spans(driver: &Driver, base_addr: u64, spans: &[(u64, usize)])
     for &(raw, len) in spans {
         let addr = base_addr + mapped_bytes as u64;
         let map_res = {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
             driver.check(
                 // SAFETY: `[addr, addr + len)` lies inside the reserved unmapped range; `offset == 0`.
-                unsafe { (driver.mem_map)(addr, len, 0, raw, 0) },
+                unsafe { driver.mem_map(addr, len, 0, raw, 0) },
                 "cuMemMap",
             )
         };
         if let Err(error) = map_res {
             if mapped_bytes > 0 {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: unwind the fresh prefix mapped above before returning the error.
-                let _ = unsafe { (driver.mem_unmap)(base_addr, mapped_bytes) };
+                let _ = unsafe { driver.mem_unmap(base_addr, mapped_bytes) };
             }
             return Err(error);
         }
@@ -2537,7 +2537,7 @@ impl DualMapping {
             };
 
             if let Err(error) = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
                 map_contiguous_spans(driver, kernel_addr, &spans)
             } {
                 if let Some(region) = rw_region {
@@ -2550,13 +2550,13 @@ impl DualMapping {
 
             if let Some((rw_off, rw_addr)) = rw_target {
                 if let Err(error) = {
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     map_contiguous_spans(driver, rw_addr, &spans)
                 } {
                     {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: unwind kernel mapping made immediately above.
-                        let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                        let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
                     }
                     if let Some(region) = rw_region {
                         let _ = region.release_owned();
@@ -2590,7 +2590,7 @@ impl DualMapping {
             }
         }
         for (offset, bytes, protection) in kernel_runs {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
             let granted = grant_devices(
                 self.kernel_address + offset as u64,
                 bytes,
@@ -2611,7 +2611,7 @@ impl DualMapping {
                 }
             }
             for (offset, bytes) in rw_runs {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
                 let granted = grant_devices(
                     rw_base + offset as u64,
                     bytes,
@@ -2791,10 +2791,10 @@ impl DualMapping {
             };
 
             let map_kernel = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
                 driver.check(
                     // SAFETY: `kernel_addr` lies inside `kernel_range`, unmapped, for `bytes`.
-                    unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
+                    unsafe { driver.mem_map(kernel_addr, bytes, 0, raw, 0) },
                     "cuMemMap",
                 )
             };
@@ -2808,18 +2808,18 @@ impl DualMapping {
             }
             if let Some((rw_off, rw_addr)) = rw_target {
                 let map_rw = {
-                    let _gate = crate::driver_gate::enter_driver_op();
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
                     driver.check(
                         // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
-                        unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
+                        unsafe { driver.mem_map(rw_addr, bytes, 0, raw, 0) },
                         "cuMemMap",
                     )
                 };
                 if let Err(error) = map_rw {
                     {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: unwind the kernel mapping we just made before dropping `owned`.
-                        let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                        let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
                     }
                     if let Some(region) = rw_region {
                         let _ = region.release_owned();
@@ -2982,9 +2982,9 @@ impl DualMapping {
         let mut rw_ok = true;
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
             let unmapped_rw = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
-                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")
+                driver.check(unsafe { driver.mem_unmap(rw_addr, bytes) }, "cuMemUnmap")
             };
             if unmapped_rw.is_err() {
                 rw_ok = false;
@@ -3003,10 +3003,10 @@ impl DualMapping {
         let mut kernel_ok = true;
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
             let unmapped_kernel = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 driver.check(
-                    unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+                    unsafe { driver.mem_unmap(kernel_addr, bytes) },
                     "cuMemUnmap",
                 )
             };
@@ -3138,9 +3138,9 @@ impl DualMapping {
         let kernel_count = kernel_runs.len();
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
             {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
-                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
+                driver.check(unsafe { driver.mem_unmap(rw_addr, bytes) }, "cuMemUnmap")?;
             }
             if idx + 1 < rw_count || kernel_count > 0 {
                 std::thread::yield_now();
@@ -3148,10 +3148,10 @@ impl DualMapping {
         }
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
             {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 driver.check(
                     // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
-                    unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+                    unsafe { driver.mem_unmap(kernel_addr, bytes) },
                     "cuMemUnmap",
                 )?;
             }
@@ -3242,9 +3242,9 @@ impl DualMapping {
             if let Some((rw_off, rw_addr)) = rw_target {
                 if let Err(error) = map_contiguous_spans(driver, rw_addr, &spans) {
                     {
-                        let _gate = crate::driver_gate::enter_driver_op();
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: unwind kernel mapping made immediately above.
-                        let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                        let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
                     }
                     if let Some(region) = rw_region {
                         let _ = region.release_owned();
@@ -3896,43 +3896,43 @@ impl DualMapping {
         };
 
         if let Err(error) = {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
             map_contiguous_spans(driver, kernel_addr, &spans)
         } {
             unwind_regions(kernel_region, rw_region);
             return Err(error);
         }
         if let Err(error) = {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
             grant_devices(kernel_addr, bytes, &self.access, kernel_protection)
         } {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
             // SAFETY: unwind the fresh mapping before `backing` drops.
-            let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+            let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
             unwind_regions(kernel_region, rw_region);
             return Err(error);
         }
 
         if let Some(rw_addr) = rw_addr {
             if let Err(error) = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 map_contiguous_spans(driver, rw_addr, &spans)
             } {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: unwind kernel mapping before `backing` drops.
-                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
                 unwind_regions(kernel_region, rw_region);
                 return Err(error);
             }
             if let Err(error) = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 grant_devices(rw_addr, bytes, &[self.device], Protection::ReadWrite)
             } {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: unwind the fresh `rw_addr` mapping before `backing` drops.
-                let _ = unsafe { (driver.mem_unmap)(rw_addr, bytes) };
+                let _ = unsafe { driver.mem_unmap(rw_addr, bytes) };
                 // SAFETY: unwind the fresh `kernel_addr` mapping before `backing` drops.
-                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
                 unwind_regions(kernel_region, rw_region);
                 return Err(error);
             }
@@ -4113,7 +4113,7 @@ impl ReleasedSegments {
         loop {
             let mut batch_count = 0usize;
             let batch_result = {
-                let _gate = crate::driver_gate::enter_driver_op();
+                let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 let mut batch_res = Ok(());
                 for item in drained.by_ref().take(RELEASE_DRIVER_BATCH) {
                     batch_count += 1;
@@ -4136,7 +4136,7 @@ impl ReleasedSegments {
                             if let Some(owned) = Arc::into_inner(handle) {
                                 // SAFETY: this was the last segment referencing the imported handle.
                                 let released = driver.check(
-                                    unsafe { (driver.mem_release)(owned.into_raw()) },
+                                    unsafe { driver.mem_release(owned.into_raw()) },
                                     "cuMemRelease",
                                 );
                                 batch_res = batch_res.and(released);
@@ -4151,7 +4151,7 @@ impl ReleasedSegments {
                                         // SAFETY: `unique` was the sole owner of the creating
                                         // handle.
                                         let creating_released = driver.check(
-                                            unsafe { (driver.mem_release)(creating) },
+                                            unsafe { driver.mem_release(creating) },
                                             "cuMemRelease",
                                         );
                                         if creating_released.is_ok() && created_bytes > 0 {
@@ -4204,7 +4204,7 @@ fn release_backing_locked(
             if let Some(owned) = Arc::into_inner(handle) {
                 // SAFETY: last owner of this physical handle after all aliases unmapped.
                 driver.check(
-                    unsafe { (driver.mem_release)(owned.into_raw()) },
+                    unsafe { driver.mem_release(owned.into_raw()) },
                     "cuMemRelease",
                 )
             } else {
@@ -4231,7 +4231,7 @@ fn release_physical_arc_locked(
         let (creating, created_bytes) = unique.take_created();
         let res = if let Some(creating) = creating {
             // SAFETY: sole owner of creating handle after all aliases unmapped.
-            let released = driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+            let released = driver.check(unsafe { driver.mem_release(creating) }, "cuMemRelease");
             if released.is_ok() && created_bytes > 0 {
                 count_created(device, created_bytes, false);
             }

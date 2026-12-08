@@ -47,11 +47,11 @@ impl Drop for LoadedLibrary {
             }
             let driver = driver::driver()?;
             let _context = device.enter()?;
-            let _plan_gate = crate::driver_gate::enter_plan();
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _plan_gate = crate::driver_gate::enter_plan("cuLibraryUnload");
+            let _gate = crate::driver_gate::enter_driver_op("cuLibraryUnload");
             driver.check(
                 // SAFETY: the library is owned and unloaded once.
-                unsafe { (driver.library_unload)(raw as Handle) },
+                unsafe { driver.library_unload(raw as Handle) },
                 "cuLibraryUnload",
             )
         });
@@ -89,15 +89,15 @@ impl Library {
 
         let driver = driver::driver()?;
         let _context = device.enter()?;
-        let _plan_gate = crate::driver_gate::enter_plan();
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _plan_gate = crate::driver_gate::enter_plan("cuLibraryLoadData");
+        let _gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the image is live for the call and NUL-terminated; no
             // JIT or library options are given, and the driver writes the
             // library handle to the local `raw`.
             unsafe {
-                (driver.library_load_data)(
+                driver.library_load_data(
                     &mut raw,
                     code.as_ptr().cast(),
                     std::ptr::null_mut(),
@@ -293,8 +293,8 @@ impl Function {
     pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
         let driver = driver::driver()?;
         let _context = self.device.enter()?;
-        let _plan_gate = crate::driver_gate::enter_plan();
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _plan_gate = crate::driver_gate::enter_plan("cuFuncSetAttribute");
+        let _gate = crate::driver_gate::enter_driver_op("cuFuncSetAttribute");
         driver.check(
             // SAFETY: the function is live while its library is; the value is
             // passed by value.
