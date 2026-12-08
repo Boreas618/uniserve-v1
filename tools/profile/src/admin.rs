@@ -12,6 +12,9 @@ pub struct Admin {
     /// which the client connects by path, or the address itself.
     url: String,
     http: reqwest::Client,
+    /// Reused single-threaded runtime so repeated queries do not pay runtime
+    /// setup and teardown on every call.
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Admin {
@@ -20,7 +23,7 @@ impl Admin {
     ///
     /// # Errors
     ///
-    /// When the HTTP client cannot be built.
+    /// When the HTTP client or its runtime cannot be built.
     pub fn new(address: &str) -> Result<Self> {
         let (http, url) = match address.strip_prefix("unix:") {
             Some(path) => (
@@ -32,10 +35,15 @@ impl Admin {
                 address.trim_end_matches('/').to_owned(),
             ),
         };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("starting the HTTP client's runtime")?;
         Ok(Self {
             address: address.to_owned(),
             url,
             http: http.build().context("building the HTTP client")?,
+            runtime,
         })
     }
 
@@ -51,12 +59,8 @@ impl Admin {
     /// When the daemon cannot be reached, refuses the statement (its error
     /// message is in the error), or responds with rows that are not `T`.
     pub fn query<T: DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("starting the HTTP client's runtime")?;
-
-        let (status, body) = runtime
+        let (status, body) = self
+            .runtime
             .block_on(async {
                 let response = self
                     .http

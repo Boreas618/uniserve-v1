@@ -1,14 +1,16 @@
 //! `hlse-profile`: reads a deployment's timeline and the captures of
 //! external profilers (`docs/admin.md`, Observation).
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use profile::admin::Admin;
-use profile::{calls, nsys, timeline};
+use profile::{nsys, timeline};
 
 #[derive(Parser)]
 #[command(
@@ -62,16 +64,49 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Repeated call edges between Python and native functions, from a cProfile
-    /// capture.
-    Calls {
-        capture: PathBuf,
-        /// A native function name's substring (repeat to select more).
-        #[arg(long, required = true)]
-        native: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
+}
+
+/// Writes `bytes` to `path` atomically through a sibling temporary file in the
+/// same directory so an interrupted write never leaves a truncated trace.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("trace");
+    let pid = std::process::id();
+    for attempt in 0u32..1000 {
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let result = (|| -> std::io::Result<()> {
+                    file.write_all(bytes)?;
+                    file.sync_data()?;
+                    drop(file);
+                    std::fs::rename(&candidate, path)?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error).with_context(|| format!("writing {}", path.display()));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating temp file for {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!("could not allocate a temporary file for {}", path.display())
 }
 
 /// A positive number of seconds.
@@ -113,7 +148,8 @@ fn run(command: Command) -> Result<()> {
             };
             let spans = timeline::read(&Admin::new(&admin)?, &filter)?;
             let trace = timeline::convert(&spans)?;
-            std::fs::write(&output, serde_json::to_string(&trace)?)?;
+            let bytes = serde_json::to_vec(&trace)?;
+            write_atomic(&output, &bytes)?;
             println!("wrote {} spans to {}", spans.len(), output.display());
         }
         Command::Trace {
@@ -154,12 +190,6 @@ fn run(command: Command) -> Result<()> {
                         event.name
                     );
                     println!("    scope: {}", event.scope.name);
-                    for state in &event.gil {
-                        println!(
-                            "    {}: {}..{} ns tid={}",
-                            state.name, state.start_ns, state.end_ns, state.global_tid
-                        );
-                    }
                     for copy in &event.copies {
                         println!(
                             "    GPU {}..{} ns: {} {} B device={} stream={} {}->{}",
@@ -183,31 +213,6 @@ fn run(command: Command) -> Result<()> {
             }
             println!();
             for note in &report.notes {
-                println!("{note}");
-            }
-        }
-        Command::Calls {
-            capture,
-            native,
-            json,
-        } => {
-            let graph = calls::analyze(&capture, &native)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&graph)?);
-                return Ok(());
-            }
-            println!(
-                "Recorded native functions: {}",
-                graph.native_functions.len()
-            );
-            for edge in &graph.hints {
-                println!(
-                    "\n[{}] {} calls, {:.6} s inclusive\n  {}\n  -> {}",
-                    edge.direction, edge.calls, edge.total_seconds, edge.caller, edge.callee
-                );
-            }
-            println!();
-            for note in &graph.notes {
                 println!("{note}");
             }
         }
