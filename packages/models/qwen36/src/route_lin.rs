@@ -120,7 +120,7 @@ impl RouteLin {
         post_attention_layernorm: &RmsNorm,
         out_proj_weight: Option<&Tensor>,
     ) -> Result<Option<Self>> {
-        if compute::properties()?.capability < (9, 0)
+        if !compute::properties().is_ok_and(|properties| properties.capability >= (9, 0))
             || mesh.tensor.parts != NRANKS
             || config.hidden_size != HIDDEN
             || config.num_experts != EXPERTS
