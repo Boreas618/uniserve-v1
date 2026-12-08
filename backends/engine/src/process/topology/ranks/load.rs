@@ -2677,13 +2677,30 @@ fn communicator_over(
             let initialized = if all_local {
                 platform::Communicator::init_local(device, size, member, &id)
             } else {
-                platform::Communicator::init_with_local_count(
-                    device,
-                    size,
-                    member,
-                    Some(local_count),
-                    &id,
-                )
+                struct SubgroupExchange<'a> {
+                    host: &'a HostGroup,
+                    members: &'a [usize],
+                }
+                impl platform::HostExchange for SubgroupExchange<'_> {
+                    fn all_gather(&self, send: &[u8]) -> platform::Result<Vec<u8>> {
+                        let total =
+                            send.len().checked_mul(self.members.len()).ok_or_else(|| {
+                                platform::Error::InvalidArgument(
+                                    "host exchange buffer length overflow".to_owned(),
+                                )
+                            })?;
+                        let mut records = vec![0u8; total];
+                        self.host
+                            .all_gather_subgroup(self.members, send, &mut records)
+                            .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
+                        Ok(records)
+                    }
+                }
+                let exchange = SubgroupExchange {
+                    host,
+                    members: group,
+                };
+                platform::Communicator::init_with_exchange(device, size, member, &exchange, &id)
             };
             outcome = initialized.map(Some);
         }

@@ -20,7 +20,7 @@
 //!   than estimated.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub use hlse_core::device_storage::{QuotaClass, StorageTag};
@@ -375,23 +375,47 @@ pub struct PrivateReservation {
     device: DeviceId,
     bytes: u64,
     nvml: NvmlPresence,
-    nvml_live: AtomicBool,
+    nvml_live_bytes: AtomicU64,
     released: bool,
 }
 
 impl PrivateReservation {
-    /// Marks the physical pages backed by this reservation as live in CUDA so
+    /// Marks all remaining physical pages backed by this reservation as live in CUDA so
     /// [`nvml_counted_bytes`] includes them (for [`NvmlPresence::Counted`]).
     ///
     /// Call immediately after `cuMemCreate` succeeds while holding the local device window lock.
     pub fn mark_nvml_live(&self) {
-        if self.nvml == NvmlPresence::Counted
-            && self.bytes > 0
-            && !self.nvml_live.swap(true, Ordering::AcqRel)
-        {
-            entry_for(self.device)
-                .nvml_counted_bytes
-                .fetch_add(self.bytes, Ordering::AcqRel);
+        self.add_nvml_live(self.bytes);
+    }
+
+    /// Incrementally marks up to `delta` additional bytes of this reservation as live in CUDA
+    /// (clamped to [`Self::bytes`]) so multi-granule allocations can account each physical
+    /// granule inside a short per-chunk device window lock without NVML drift on partial failure.
+    pub fn add_nvml_live(&self, delta: u64) {
+        if self.nvml != NvmlPresence::Counted || self.bytes == 0 || delta == 0 {
+            return;
+        }
+        let mut current = self.nvml_live_bytes.load(Ordering::Acquire);
+        loop {
+            let remaining = self.bytes.saturating_sub(current);
+            if remaining == 0 {
+                return;
+            }
+            let added = delta.min(remaining);
+            match self.nvml_live_bytes.compare_exchange_weak(
+                current,
+                current + added,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    entry_for(self.device)
+                        .nvml_counted_bytes
+                        .fetch_add(added, Ordering::AcqRel);
+                    return;
+                }
+                Err(observed) => current = observed,
+            }
         }
     }
 
@@ -413,10 +437,9 @@ impl Drop for PrivateReservation {
         }
         self.released = true;
         let entry = entry_for(self.device);
-        if self.nvml_live.swap(false, Ordering::AcqRel) {
-            entry
-                .nvml_counted_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
+        let live = self.nvml_live_bytes.swap(0, Ordering::AcqRel);
+        if live > 0 {
+            entry.nvml_counted_bytes.fetch_sub(live, Ordering::AcqRel);
         }
         if crate::reclaim::discarding() {
             return;
@@ -431,15 +454,16 @@ impl Drop for PrivateReservation {
 
 /// Pre-books `bytes` in `device`'s cumulative private budget **before** `cuMemCreate`.
 ///
-/// The caller must call [`PrivateReservation::mark_nvml_live`] once `cuMemCreate` succeeds and
-/// keep the returned guard alive until after `cuMemRelease` has completed.
+/// The caller must call [`PrivateReservation::mark_nvml_live`] (or [`PrivateReservation::add_nvml_live`])
+/// once `cuMemCreate` succeeds and keep the returned guard alive until after `cuMemRelease` has
+/// completed.
 pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<PrivateReservation> {
     if bytes == 0 {
         return Ok(PrivateReservation {
             device,
             bytes: 0,
             nvml,
-            nvml_live: AtomicBool::new(false),
+            nvml_live_bytes: AtomicU64::new(0),
             released: true,
         });
     }
@@ -457,7 +481,7 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
         device,
         bytes,
         nvml,
-        nvml_live: AtomicBool::new(false),
+        nvml_live_bytes: AtomicU64::new(0),
         released: false,
     })
 }
@@ -1088,6 +1112,31 @@ mod tests {
             *backend.charges.lock().unwrap(),
             vec![2048, 3072, 5120, 1024, 0]
         );
+    }
+
+    #[test]
+    fn private_reservation_add_nvml_live_clamps_and_reverts_exact_partial_bytes_on_drop() {
+        let dev = DeviceId(9_003);
+        let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+
+        let partial = reserve(dev, 4096, NvmlPresence::Counted).unwrap();
+        partial.add_nvml_live(1024);
+        assert_eq!(nvml_counted_bytes(dev), 1024);
+        partial.add_nvml_live(512);
+        assert_eq!(nvml_counted_bytes(dev), 1536);
+        drop(partial);
+        assert_eq!(nvml_counted_bytes(dev), 0);
+        assert_eq!(reserved_bytes(dev), 0);
+
+        let full = reserve(dev, 2048, NvmlPresence::Counted).unwrap();
+        full.add_nvml_live(1024);
+        full.add_nvml_live(4096); // Clamped to remaining 1024.
+        assert_eq!(nvml_counted_bytes(dev), 2048);
+        full.mark_nvml_live(); // Idempotent once full.
+        assert_eq!(nvml_counted_bytes(dev), 2048);
+        drop(full);
+        assert_eq!(nvml_counted_bytes(dev), 0);
     }
 
     #[test]
