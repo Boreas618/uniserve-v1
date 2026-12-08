@@ -32,15 +32,14 @@ pub mod allocator {
 }
 
 pub mod breaks {
-    pub use crate::base::{BREAK, HostWork};
-    pub use crate::dispatch::graph_break;
+    pub use crate::base::BREAK;
 }
 
 pub mod compute {
+    pub(crate) use crate::dispatch::module_named;
     pub use crate::dispatch::{
-        Arg, Constant, File, LAUNCH_ENTRY, LOAD_ENTRY, Module, Named, NamedFile, Source,
-        StagedModule, Value, device, finish, launch, load, load_staged, loads_modules, module,
-        module_message, module_named, request, stage, start, target, workspace,
+        Arg, Constant, File, Module, Named, NamedFile, Source, StagedModule, Value, device, finish,
+        launch, load, load_staged, loads_modules, module_message, request, stage, start, workspace,
     };
     pub use crate::sources::{Sources, Text};
 }
@@ -54,14 +53,14 @@ pub mod profiler {
     pub use crate::dispatch::{Range, enter, range};
 }
 
-pub use element::{arange, cast, difference, elementwise, fill, reduce};
+pub use element::{cast, difference, fill, reduce};
 pub use linear::gemm;
 pub use media::conv;
 pub use sequence::{copy_strided, index, progress, rows, sampler, values};
 
 pub use backend::{
-    GENERIC_OPERATORS, cuda, empty, external, external_strided, lent, meta, meta_at,
-    meta_strided_at, meta_tensor, operand, retained, unread,
+    cuda, empty, external, external_strided, lent, meta, meta_at, meta_strided_at, meta_tensor,
+    operand, retained, unread,
 };
 pub use base::{Allocator, Error, Profiler, Result};
 pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, spans};
@@ -71,9 +70,10 @@ pub use context::{
     Context, ContextGuard, Generation, Group, InputCopy, Member, ScopeGuard, SourceScope,
     StepBarrier, clone_templates, current_scope, retarget,
 };
-pub use dispatch::{begin_call, call, end_call, recording};
+pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, recording};
 pub use kernel::{
     Args, Argument, Arguments, CubinMetadata, Entry, Extents, Image, LaunchGrid, Listed, LoadCall,
     NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Replacement, Span,
+    Written,
 };
 pub use ops_derive::Args;

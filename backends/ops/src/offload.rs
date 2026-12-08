@@ -11,7 +11,7 @@
 //! `extent` bytes each, back to back from `base`, and maps the range of layer `i` to the physical
 //! slot `i mod slots`. A layer's weights are tensors at their offsets in the layer's own range, so
 //! the address a kernel reads names the layer whose bytes it needs, whatever view of a weight the
-//! kernel is given. The stack states where each layer's bytes lie in host memory ([`Copy`]). The
+//! kernel is given. The stack states where each layer's bytes lie in host memory ([`struct@Copy`]). The
 //! owner keeps that host memory registered for device copies, and the address range mapped, for
 //! as long as the stack is installed ([`install`]).
 //!
@@ -19,7 +19,7 @@
 //!
 //! Before a launch reads an address of an installed stack, the context the launch runs under
 //! makes the layer's slot hold the layer: it copies the layer into its slot when the slot holds
-//! another, and copies the layers after it into their slots ahead ([`Ring`]), on a copy stream of
+//! another, and copies the layers after it into their slots ahead (`Ring`), on a copy stream of
 //! its own. Events order the copies against the computing stream: a copy waits for the reads of
 //! its slot's previous layer, and the computing stream waits for the layer's copy before the
 //! launch. After the launch the context records that the slot was read.
@@ -38,13 +38,13 @@
 //! The forwards that read one stack are issued on one computing stream at a time: the slots are
 //! the stack's, and two streams computing over them at once would overwrite each other's layers.
 //! A stretch that copies on another stream than the one whose stretch is open is refused
-//! ([`claim`]); a capture copies nothing until its graph replays on the stream that serves, in
+//! (`claim`); a capture copies nothing until its graph replays on the stream that serves, in
 //! turn with its other work, and claims nothing. A planning walk ([`crate::Context::planning`])
 //! is a meta forward and copies nothing either.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use platform::{CaptureStatus, CudaEvent, Event, EventFlags, Lease, Recording, Stream};
 
@@ -283,10 +283,10 @@ fn claim(base: u64, compute: &Stream) -> Result<bool> {
     }
 }
 
-/// Ends `compute`'s claim of the slots of the stack at `base`.
-fn release(base: u64, compute: &Stream) {
+/// Ends `stream_raw`'s claim of the slots of the stack at `base`.
+fn release_raw(base: u64, stream_raw: usize) {
     let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
-    if claims.get(&base) == Some(&compute.raw()) {
+    if claims.get(&base) == Some(&stream_raw) {
         claims.remove(&base);
     }
 }
@@ -428,6 +428,11 @@ impl Ring {
 pub(crate) struct Streaming {
     /// The stack this state streams, by its first address.
     base: u64,
+    /// Weak identity of the stack instance currently streamed so hot-replacing a stack at the
+    /// same `base` resets the ring cleanly.
+    stack: Weak<Stack>,
+    /// Whether `stack.held` leases have already been retained in the current capture stretch.
+    held_captured: bool,
     /// The stream every copy of the context runs on.
     copy: Stream,
     ring: Ring,
@@ -442,8 +447,8 @@ pub(crate) struct Streaming {
     /// follows the work queued before it.
     fork: CudaEvent,
     forked: bool,
-    /// Whether this state's eager stretch holds the stack's slots ([`claim`]).
-    claimed: bool,
+    /// Raw stream handle holding the [`CLAIMS`] entry for this eager stretch, if claimed.
+    claimed: Option<usize>,
     /// Recorded on the copy stream behind the last copy, which the computing stream waits for at
     /// a join; `pending` while a copy was issued since the last join.
     joined: CudaEvent,
@@ -453,11 +458,21 @@ pub(crate) struct Streaming {
     issued: Option<Event<Recording>>,
 }
 
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        if let Some(stream_raw) = self.claimed.take() {
+            release_raw(self.base, stream_raw);
+        }
+    }
+}
+
 impl Streaming {
-    fn new(stack: &Stack, compute: &Stream) -> Result<Self> {
+    fn new(stack: &Arc<Stack>, compute: &Stream) -> Result<Self> {
         let event = || CudaEvent::new(EventFlags::default());
         Ok(Self {
             base: stack.base,
+            stack: Arc::downgrade(stack),
+            held_captured: false,
             copy: Stream::new(compute.device())?,
             ring: Ring::new(stack.layer_count(), SLOTS),
             ready: (0..SLOTS).map(|_| event()).collect(),
@@ -465,55 +480,92 @@ impl Streaming {
             reads: vec![false; SLOTS],
             fork: event(),
             forked: false,
-            claimed: false,
+            claimed: None,
             joined: event(),
             pending: false,
             issued: None,
         })
     }
 
+    /// Whether this streaming state belongs to the exact same [`Stack`] instance.
+    fn matches(&self, stack: &Arc<Stack>) -> bool {
+        self.stack
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, stack))
+    }
+
+    /// Releases any held claim and resets in-flight stretch state.
+    fn clear_stretch(&mut self) {
+        self.forked = false;
+        self.pending = false;
+        self.held_captured = false;
+        drop(self.issued.take());
+        if let Some(stream_raw) = self.claimed.take() {
+            release_raw(self.base, stream_raw);
+        }
+    }
+
     /// Makes `layer`'s slot hold it before the next launch on `compute`, copying ahead.
     fn before(&mut self, stack: &Stack, layer: usize, compute: &Stream) -> Result<()> {
+        if !self.held_captured {
+            for lease in &stack.held {
+                hold(lease)?;
+            }
+            self.held_captured = true;
+        }
         let Some(copies) = self.ring.acquire(layer)? else {
             return Ok(());
         };
 
-        for copied in copies {
-            let slot = copied % SLOTS;
-            if !self.forked {
-                self.claimed = claim(self.base, compute)?;
-                self.fork.record(compute)?;
-                self.copy.wait_event(&self.fork)?;
-                self.forked = true;
-                self.reads.fill(false);
-            }
-            if self.reads[slot] {
-                self.copy.wait_event(&self.read[slot])?;
-            }
-
-            // The destination lies inside the layer's address range, which the stack's lease keeps
-            // mapped, and no read of the slot is queued behind this copy's wait above; the source
-            // is host memory its lease keeps registered.
-            for pair in stack.layer_copies(copied) {
-                let (to, source) = pair?;
-                if self.claimed {
-                    let issued = platform::copy(&to, source, &self.copy)?;
-                    match &mut self.issued {
-                        Some(kept) => kept.join(issued)?,
-                        None => self.issued = Some(issued),
+        let result = (|| -> Result<()> {
+            for copied in copies {
+                let slot = copied % SLOTS;
+                if !self.forked {
+                    let eager = claim(self.base, compute)?;
+                    if eager {
+                        self.claimed = Some(compute.raw());
                     }
-                } else {
-                    // A capture: its graph copies at each replay, and keeps the leases.
-                    let mut keeper = Captured::current()?;
-                    platform::CopyRecorder::new(&self.copy, &mut keeper)?.copy(&to, source)?;
+                    self.fork.record(compute)?;
+                    self.copy.wait_event(&self.fork)?;
+                    self.forked = true;
+                    self.reads.fill(false);
                 }
-            }
-            self.ready[slot].record(&self.copy)?;
-            self.pending = true;
-        }
+                if self.reads[slot] {
+                    self.copy.wait_event(&self.read[slot])?;
+                }
 
-        compute.wait_event(&self.ready[layer % SLOTS])?;
-        Ok(())
+                // The destination lies inside the layer's address range, which the stack's lease keeps
+                // mapped, and no read of the slot is queued behind this copy's wait above; the source
+                // is host memory its lease keeps registered.
+                for pair in stack.layer_copies(copied) {
+                    let (to, source) = pair?;
+                    if self.claimed.is_some() {
+                        let issued = platform::copy(&to, source, &self.copy)?;
+                        match &mut self.issued {
+                            Some(kept) => kept.join(issued)?,
+                            None => self.issued = Some(issued),
+                        }
+                    } else {
+                        // A capture: its graph copies at each replay, and keeps the leases.
+                        let mut keeper = Captured::current()?;
+                        platform::CopyRecorder::new(&self.copy, &mut keeper)?.copy(&to, source)?;
+                    }
+                }
+                self.ready[slot].record(&self.copy)?;
+                self.pending = true;
+            }
+
+            compute.wait_event(&self.ready[layer % SLOTS])?;
+            Ok(())
+        })();
+
+        if result.is_err() {
+            // Release any claim acquired before the failure and forget the partially updated ring
+            // so the next stretch never trusts an incomplete slot or deadlocks on a leaked claim.
+            self.clear_stretch();
+            self.ring.forget();
+        }
+        result
     }
 
     /// Records that the launch just queued on `compute` read `layer`'s slot.
@@ -524,30 +576,41 @@ impl Streaming {
         Ok(())
     }
 
-    /// Has `compute` wait for every copy issued since the last join.
+    /// Has `compute` wait for every copy issued since the last join. Always releases `CLAIMS` and
+    /// clears stretch flags even if event recording or waiting fails.
     fn join(&mut self, compute: &Stream) -> Result<()> {
-        if self.pending {
-            self.joined.record(&self.copy)?;
-            compute.wait_event(&self.joined)?;
-            self.pending = false;
-        }
-        self.forked = false;
-        drop(self.issued.take());
-        if std::mem::take(&mut self.claimed) {
-            release(self.base, compute);
-        }
-        Ok(())
+        let waited = if self.pending {
+            self.joined
+                .record(&self.copy)
+                .and_then(|()| compute.wait_event(&self.joined))
+                .map_err(Error::from)
+        } else {
+            Ok(())
+        };
+        self.clear_stretch();
+        waited
     }
 }
 
-/// The streaming of `stack` among a context's `states`, made on its first use.
+/// The streaming of `stack` among a context's `states`, made on its first use or reset when a
+/// hot-replaced stack takes the same base address.
 fn state<'a>(
     states: &'a mut Vec<Streaming>,
-    stack: &Stack,
+    stack: &Arc<Stack>,
     compute: &Stream,
 ) -> Result<&'a mut Streaming> {
     let index = match states.iter().position(|state| state.base == stack.base) {
-        Some(index) => index,
+        Some(index) => {
+            if !states[index].matches(stack) {
+                // The stack at this base was hot-replaced; join any prior copies and start a fresh
+                // ring for the replacement stack's layer count and host sources.
+                states[index].join(compute)?;
+                states[index].ring = Ring::new(stack.layer_count(), SLOTS);
+                states[index].stack = Arc::downgrade(stack);
+                states[index].held_captured = false;
+            }
+            index
+        }
         None => {
             states.push(Streaming::new(stack, compute)?);
             states.len() - 1
@@ -564,10 +627,6 @@ pub(crate) fn before(
     compute: &Stream,
 ) -> Result<()> {
     for (stack, layer) in reads {
-        // A capture's segment replays the copies into the stack's slots from its host memory.
-        for lease in &stack.held {
-            hold(lease);
-        }
         state(states, stack, compute)?.before(stack, *layer, compute)?;
     }
     Ok(())
@@ -595,11 +654,15 @@ pub(crate) fn join(states: &mut [Streaming], compute: &Stream) -> Result<()> {
 /// Ends the stretch of `states`: `compute` waits for every copy, and the next stretch knows
 /// nothing of the slots.
 pub(crate) fn end_stretch(states: &mut [Streaming], compute: &Stream) -> Result<()> {
+    let mut first_error = Ok(());
     for state in states.iter_mut() {
-        state.join(compute)?;
+        let joined = state.join(compute);
         state.ring.forget();
+        if first_error.is_ok() && joined.is_err() {
+            first_error = joined;
+        }
     }
-    Ok(())
+    first_error
 }
 
 #[cfg(test)]

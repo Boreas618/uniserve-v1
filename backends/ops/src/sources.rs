@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use builder::{Build, File, Key, Source, Value};
+use builder::{Build, Key, Value};
 
 use crate::kernel::Image;
 use crate::{Error, Result};
@@ -233,47 +233,29 @@ impl Named {
     }
 }
 
-/// What every module key this process computed stands for: its source and constants. A key is a
-/// digest of them, so the map is a function and never goes stale; it is how the base turns the
-/// keys a profile run's launch tables name into what compile jobs compile.
-static REQUESTS: LazyLock<Mutex<HashMap<Key, builder::Request>>> = LazyLock::new(Mutex::default);
-
-/// Records what `key` stands for, once.
-pub(crate) fn remember<S, F>(key: &Key, source: &Source<S, F>, constants: &[(S, Value)])
-where
-    S: Clone + Into<Cow<'static, str>>,
-    F: AsRef<[File<S>]>,
-{
-    let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if !requests.contains_key(key) {
-        requests.insert(
-            key.clone(),
-            builder::Request::new(key.clone(), source, constants),
-        );
-    }
-}
-
-/// What every module key a package's kernel computed of the source it names stands for: the
-/// source by name and the constants, from which a generation of other kernel sources computes the
-/// key of the same call ([`Generation::replaced`]).
-static NAMED: LazyLock<Mutex<HashMap<Key, NamedCall>>> = LazyLock::new(Mutex::default);
-
 /// A source a package names, by name, with the constants one call compiled it with.
 type NamedCall = (Named, Vec<(String, Value)>);
+
+/// Single process-wide registry of remembered compile requests and named-source metadata.
+///
+/// Keeping both maps under one mutex prevents concurrent `remember_once` and `forget_requests`
+/// calls from leaving a key in one map without the other.
+#[derive(Default)]
+struct Remembered {
+    requests: HashMap<Key, builder::Request>,
+    named: HashMap<Key, NamedCall>,
+}
+
+/// What every module key this process computed stands for: its compile request and, for named
+/// package sources, the source by name and constants.
+static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
 /// Records what `key`, the key of a source a package names, stands for: the compile request of
 /// the files' texts, and the source by name with its constants.
 fn remember_named(key: &Key, request: builder::Request, named: NamedCall) {
-    REQUESTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key.clone())
-        .or_insert(request);
-    NAMED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key.clone())
-        .or_insert(named);
+    let mut table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+    table.requests.entry(key.clone()).or_insert(request);
+    table.named.entry(key.clone()).or_insert(named);
 }
 
 /// Remembers what `key`, the key `generation` computed of `source` with `constants`, stands for,
@@ -285,11 +267,11 @@ pub(crate) fn remember_once(
     source: &Named,
     constants: &[(String, Value)],
 ) -> Result<()> {
-    if !NAMED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(key)
-    {
+    let already_present = {
+        let table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+        table.named.contains_key(key) && table.requests.contains_key(key)
+    };
+    if !already_present {
         let request = generation.named_request(key, source, constants)?;
         remember_named(key, request, (source.clone(), constants.to_vec()));
     }
@@ -299,9 +281,10 @@ pub(crate) fn remember_once(
 /// The source by name and the constants `key` was computed from, for a key of a source a
 /// package names; `None` for any other key.
 fn named(key: &Key) -> Option<NamedCall> {
-    NAMED
+    REMEMBERED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .named
         .get(key)
         .cloned()
 }
@@ -309,9 +292,10 @@ fn named(key: &Key) -> Option<NamedCall> {
 /// What `key` stands for: the source and constants a `module` call of this process computed it
 /// from, or `None` for a key no call of this process computed.
 pub fn request(key: &Key) -> Option<builder::Request> {
-    REQUESTS
+    REMEMBERED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .requests
         .get(key)
         .cloned()
 }
@@ -322,23 +306,26 @@ pub(crate) fn forget_requests(keys: &[Key]) -> usize {
     if keys.is_empty() {
         return 0;
     }
-    let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
     let mut removed = 0_usize;
     for key in keys {
-        named.remove(key);
-        if requests.remove(key).is_some() {
+        table.named.remove(key);
+        if table.requests.remove(key).is_some() {
             removed += 1;
         }
     }
     removed
 }
 
+type ScopeSnapshot = (Option<Arc<Build>>, Option<Arc<Sources>>);
+
 /// Per-slot isolated device build and kernel sources shared by `Arc` across all threads belonging
 /// to one logical epoch slot inside a resident `hlse engine`.
+///
+/// Both fields share one mutex so [`SourceScope::generation`] reads a consistent `(build, sources)`
+/// snapshot without a torn read between concurrent updates.
 struct ScopeState {
-    build: Mutex<Option<Arc<Build>>>,
-    sources: Mutex<Option<Arc<Sources>>>,
+    inner: Mutex<ScopeSnapshot>,
 }
 
 /// Slot-scoped holder for a logical epoch's device [`Build`] and kernel [`Sources`].
@@ -360,18 +347,15 @@ impl Default for SourceScope {
 
 impl std::fmt::Debug for SourceScope {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         formatter
             .debug_struct("SourceScope")
-            .field("has_build", &self.has_build())
-            .field(
-                "has_sources",
-                &self
-                    .state
-                    .sources
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some(),
-            )
+            .field("has_build", &guard.0.is_some())
+            .field("has_sources", &guard.1.is_some())
             .finish()
     }
 }
@@ -391,8 +375,7 @@ impl SourceScope {
     ) -> Self {
         Self {
             state: Arc::new(ScopeState {
-                build: Mutex::new(build),
-                sources: Mutex::new(sources),
+                inner: Mutex::new((build, sources)),
             }),
         }
     }
@@ -400,46 +383,49 @@ impl SourceScope {
     /// Sets the kernel sources this slot's new generations start from. Existing generations keep
     /// their own sources, and sibling slots are unaffected.
     pub fn set_sources(&self, sources: Arc<Sources>) {
-        *self
-            .state
-            .sources
+        self.state
+            .inner
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(sources);
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = Some(sources);
     }
 
     /// Sets the device build this slot's new generations start from. Sibling slots are unaffected.
     pub fn set_build(&self, build: Arc<Build>) {
-        *self
-            .state
-            .build
+        self.state
+            .inner
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(build);
+            .unwrap_or_else(PoisonError::into_inner)
+            .0 = Some(build);
     }
 
     /// Whether a device build has been configured on this slot scope.
     pub fn has_build(&self) -> bool {
         self.state
-            .build
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .0
             .is_some()
     }
 
     /// The device build configured on this slot scope, if any.
     pub fn build(&self) -> Option<Arc<Build>> {
         self.state
-            .build
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .0
             .clone()
     }
 
     /// The kernel sources configured on this slot scope, or empty sources if none were set.
     pub fn sources(&self) -> Arc<Sources> {
         self.state
-            .sources
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .1
             .clone()
             .unwrap_or_default()
     }
@@ -448,11 +434,19 @@ impl SourceScope {
     /// kernel sources.
     #[must_use]
     pub fn generation(&self, number: u64) -> Generation {
+        let (build, sources) = {
+            let guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (guard.0.clone(), guard.1.clone().unwrap_or_default())
+        };
         Generation {
             number,
             modules: HashMap::new(),
-            build: self.build(),
-            sources: self.sources(),
+            build,
+            sources,
             message_keys: MessageKeys::default(),
         }
     }
@@ -463,37 +457,61 @@ impl SourceScope {
     /// scope's build and kernel sources. Re-entrant: nesting restores the previous scope on drop.
     #[must_use = "the scope remains active only while the returned ScopeGuard is held"]
     pub fn enter(&self) -> ScopeGuard {
-        let previous = ACTIVE_SCOPE.with(|cell| cell.borrow_mut().replace(self.clone()));
+        let token = ACTIVE_SCOPE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.next_token = state.next_token.wrapping_add(1);
+            let token = state.next_token;
+            state.stack.push((token, self.clone()));
+            token
+        });
         ScopeGuard {
-            previous,
+            token,
             _not_send: PhantomData,
         }
     }
 }
 
-thread_local! {
-    /// Active epoch slot's [`SourceScope`] bound on the current thread via [`SourceScope::enter`].
-    static ACTIVE_SCOPE: RefCell<Option<SourceScope>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct ScopeStack {
+    next_token: u64,
+    stack: Vec<(u64, SourceScope)>,
 }
 
-/// RAII guard restoring the calling thread's previous [`SourceScope`] on drop.
+thread_local! {
+    /// Active epoch slot [`SourceScope`] stack bound on the current thread via
+    /// [`SourceScope::enter`].
+    static ACTIVE_SCOPE: RefCell<ScopeStack> = const {
+        RefCell::new(ScopeStack {
+            next_token: 0,
+            stack: Vec::new(),
+        })
+    };
+}
+
+/// RAII guard removing its own [`SourceScope`] entry from the calling thread on drop.
 pub struct ScopeGuard {
-    previous: Option<SourceScope>,
+    token: u64,
     _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        ACTIVE_SCOPE.with(|cell| {
-            *cell.borrow_mut() = previous;
+        let _ = ACTIVE_SCOPE.try_with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut()
+                && let Some(pos) = state.stack.iter().rposition(|(t, _)| *t == self.token)
+            {
+                state.stack.remove(pos);
+            }
         });
     }
 }
 
 /// Returns a clone of the [`SourceScope`] currently entered on the calling thread, if any.
 pub fn current_scope() -> Option<SourceScope> {
-    ACTIVE_SCOPE.with(|cell| cell.borrow().clone())
+    ACTIVE_SCOPE
+        .try_with(|cell| cell.borrow().stack.last().map(|(_, s)| s.clone()))
+        .ok()
+        .flatten()
 }
 
 /// The kernels one runner may launch: the compiled modules and sources its package calls reach.
@@ -502,7 +520,7 @@ pub fn current_scope() -> Option<SourceScope> {
 /// it to the runner at a step boundary.
 pub struct Generation {
     number: u64,
-    /// The modules this generation loaded, by key ([`crate::compute::module`]).
+    /// The modules this generation loaded, by key ([`crate::compute::module_named`]).
     modules: HashMap<Key, Arc<Image>>,
     /// What a module's key is computed against: the toolchain and the device this generation's
     /// modules are compiled for.
@@ -549,13 +567,6 @@ impl Generation {
         }
     }
 
-    /// The generation numbered `number` initialized explicitly from `scope` without requiring a
-    /// thread-local binding.
-    #[must_use]
-    pub fn in_scope(number: u64, scope: &SourceScope) -> Self {
-        scope.generation(number)
-    }
-
     /// This generation with its modules' keys computed against `build`.
     #[must_use]
     pub fn with_build(mut self, build: Arc<Build>) -> Self {
@@ -594,21 +605,6 @@ impl Generation {
             self.modules.remove(key);
         }
         self
-    }
-
-    /// Computes the compile-cache key of `source` with `constants` for this generation's build.
-    pub(crate) fn module_key<S: AsRef<str>, F: AsRef<[builder::File<S>]>>(
-        &self,
-        source: &builder::Source<S, F>,
-        constants: &[(S, builder::Value)],
-    ) -> Result<Key> {
-        let build = self.build.as_ref().ok_or_else(|| {
-            Error::Compile(format!(
-                "{}: the context's generation states no device a module is compiled for",
-                source.name()
-            ))
-        })?;
-        Key::new(source, constants, build).map_err(|error| Error::Compile(error.to_string()))
     }
 
     /// Computes the compile-cache key of the source a package names, `source`, with `constants`
@@ -681,7 +677,7 @@ impl Generation {
     }
 
     /// The modules of `keys` this generation computes under other keys: for each key a call of
-    /// a package's kernel computed under another generation ([`crate::compute::module_named`]),
+    /// a package's kernel computed under another generation (`crate::compute::module_named`),
     /// the key the same call computes under this generation's kernel sources, where it differs,
     /// with what it stands for remembered ([`crate::compute::request`]). A key of a source no
     /// changed file of these sources names, and one of a source the base holds the text of, keeps
@@ -712,16 +708,6 @@ impl Generation {
             }
         }
         Ok(replaced)
-    }
-
-    /// The GPU target this generation compiles its modules for, if its build names one.
-    pub(crate) fn target(&self) -> Result<Option<builder::Target>> {
-        let build = self.build.as_ref().ok_or_else(|| {
-            Error::Compile(
-                "the context's generation states no device a module is compiled for".to_owned(),
-            )
-        })?;
-        Ok(builder::Target::named(&build.target).ok())
     }
 
     /// The module of `key` this generation loaded.
@@ -831,13 +817,16 @@ impl Generation {
             source,
             constants,
         });
-        self.message_keys
+        let mut map = self
+            .message_keys
             .0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(digest)
-            .or_default()
-            .push(Arc::clone(&entry));
+            .unwrap_or_else(PoisonError::into_inner);
+        let bucket = map.entry(digest).or_default();
+        if let Some(existing) = bucket.iter().find(|entry| *entry.message == *message) {
+            return Ok(Arc::clone(existing));
+        }
+        bucket.push(Arc::clone(&entry));
         Ok(entry)
     }
 }
@@ -1087,14 +1076,8 @@ mod generation_tests {
             kb1
         });
 
-        let (ka1, ka2) = match thread_a.join() {
-            Ok(pair) => pair,
-            Err(_) => return,
-        };
-        let kb = match thread_b.join() {
-            Ok(key) => key,
-            Err(_) => return,
-        };
+        let (ka1, ka2) = thread_a.join().unwrap();
+        let kb = thread_b.join().unwrap();
         assert!(ka1.is_some());
         assert!(ka2.is_some());
         assert!(kb.is_some());
@@ -1151,5 +1134,33 @@ mod generation_tests {
         }
         assert!(current_scope().is_none());
         assert!(Generation::new(1).sources().file("p", "f.py").is_err());
+    }
+
+    #[test]
+    fn out_of_order_source_scope_drop_preserves_inner_scope() {
+        use super::{SourceScope, current_scope};
+
+        let outer = SourceScope::with_build_and_sources(
+            None,
+            Some(Arc::new(Sources::of([("p", "f.py", "outer")]))),
+        );
+        let inner = SourceScope::with_build_and_sources(
+            None,
+            Some(Arc::new(Sources::of([("p", "f.py", "inner")]))),
+        );
+
+        let g_outer = outer.enter();
+        let g_inner = inner.enter();
+        drop(g_outer);
+        assert_eq!(
+            Generation::new(1)
+                .sources()
+                .file("p", "f.py")
+                .ok()
+                .map(|t| &*t.text),
+            Some("inner")
+        );
+        drop(g_inner);
+        assert!(current_scope().is_none());
     }
 }

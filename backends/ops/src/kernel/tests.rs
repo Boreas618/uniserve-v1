@@ -518,11 +518,13 @@ int32_t hlse_launch(TestCall* call, void* stream) {
                 ptr(0x9000),
             ])
             .expect("pack moe_sort");
-        assert_eq!(buf.len(), 648);
+        assert_eq!(buf.as_ptr() as usize % 8, 0);
+        let raw: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert_eq!(raw.len(), 648);
         assert_eq!(span, Some((120, 512)));
-        assert_eq!(u64::from_le_bytes(buf[632..640].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(raw[632..640].try_into().unwrap()), 0);
         assert_eq!(
-            u64::from_le_bytes(buf[640..648].try_into().unwrap()),
+            u64::from_le_bytes(raw[640..648].try_into().unwrap()),
             0x9000
         );
 
@@ -542,14 +544,16 @@ int32_t hlse_launch(TestCall* call, void* stream) {
         let (buf, span) = dense_meta
             .pack_positional(&[ptr(0x1000), Arg::F32(0.125), Arg::U64(0)])
             .expect("pack dense");
-        assert_eq!(buf.len(), 32 + 512);
+        assert_eq!(buf.as_ptr() as usize % 8, 0);
+        let raw: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert_eq!(raw.len(), 32 + 512);
         assert_eq!(span, Some((32, 512)));
         assert_eq!(
-            f64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            f64::from_le_bytes(raw[8..16].try_into().unwrap()),
             0.125_f64
         );
-        assert_eq!(i64::from_le_bytes(buf[16..24].try_into().unwrap()), -1_i64);
-        assert_eq!(i64::from_le_bytes(buf[24..32].try_into().unwrap()), 0_i64);
+        assert_eq!(i64::from_le_bytes(raw[16..24].try_into().unwrap()), -1_i64);
+        assert_eq!(i64::from_le_bytes(raw[24..32].try_into().unwrap()), 0_i64);
     }
 
     #[test]

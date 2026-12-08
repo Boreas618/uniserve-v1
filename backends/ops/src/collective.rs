@@ -103,11 +103,21 @@ impl Split {
     /// The partition that divides each place of this one into the places of `inner`, `inner`'s
     /// place varying fastest: `size · inner.size` places, this rank at
     /// `rank · inner.size + inner.rank`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size * inner.size` overflows `u32`.
     pub const fn nest(self, inner: Self) -> Self {
-        Self {
-            size: self.size * inner.size,
-            rank: self.rank * inner.size + inner.rank,
-        }
+        let Some(size) = self.size.checked_mul(inner.size) else {
+            panic!("nested Split size overflows u32");
+        };
+        let Some(base) = self.rank.checked_mul(inner.size) else {
+            panic!("nested Split rank overflows u32");
+        };
+        let Some(rank) = base.checked_add(inner.rank) else {
+            panic!("nested Split rank overflows u32");
+        };
+        Self { size, rank }
     }
 }
 
@@ -205,11 +215,24 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
         )
     };
 
-    let result = operation();
+    struct Restore<'a> {
+        context: &'a Context,
+        previous: Option<context::Axis>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                let mut state = self.context.state();
+                (state.group, state.split, state.symmetric) = previous;
+            }
+        }
+    }
 
-    let mut state = context.state();
-    (state.group, state.split, state.symmetric) = previous;
-    Ok(result)
+    let _restore = Restore {
+        context: &context,
+        previous: Some(previous),
+    };
+    Ok(operation())
 }
 
 /// A symmetric buffer reservation deferred during parallel meta profiling until all threads join
@@ -510,7 +533,14 @@ pub fn start_gather_rows(
     let elements = usize::try_from(count * width)
         .map_err(|_| misuse("gather_rows", "an element count above usize::MAX"))?;
     let bytes = byte_count(&gathered, elements, "gather_rows")?;
-    let at = |rank: u64| gathered.offset_elements((rank * owner_rows + first) * width);
+    let at = |rank: u64| -> Result<u64> {
+        let offset = rank
+            .checked_mul(owner_rows)
+            .and_then(|rows| rows.checked_add(first))
+            .and_then(|rows| rows.checked_mul(width))
+            .ok_or_else(|| misuse("gather_rows", "row offset overflows u64"))?;
+        gathered.offset_elements(offset)
+    };
 
     // A meta context's start names no launch, which `finish` passes at once.
     let Some(stream) = context.stream() else {
@@ -519,7 +549,7 @@ pub fn start_gather_rows(
     let group = group(&context, "gather_rows")?;
     meet(&group, stream)?;
     let lease = gathered.lease().ok_or_else(|| unleased("gather_rows"))?;
-    let block = |rank: u64| Ok(lease.narrow(at(rank), bytes as u64)?);
+    let block = |rank: u64| Ok(lease.narrow(at(rank)?, bytes as u64)?);
 
     group.start(stream, |side| {
         group.exchange_rows(block, (elements, dtype), ranks, side)
@@ -560,16 +590,12 @@ pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
     let group = group(&context, "broadcast")?;
     meet(&group, stream)?;
 
+    let root_rank = nccl_rank(root)?;
     microbatch::ordered(Collective::Single, || {
         let buffer = leased(&operand, bytes, "broadcast")?;
-        Ok(group.communicator().broadcast(
-            stream,
-            &buffer,
-            &buffer,
-            count,
-            dtype,
-            nccl_rank(root),
-        )?)
+        Ok(group
+            .communicator()
+            .broadcast(stream, &buffer, &buffer, count, dtype, root_rank)?)
     })?;
     wait_unless_captured(stream)?;
     Ok(result)
@@ -618,7 +644,7 @@ pub fn settle() -> Result<()> {
 ///
 /// `args` states the launch's tensors and leaves its transport unset: the context's is used
 /// ([`Context::set_exchange`]). The launch keys the group's transport module as every module is
-/// keyed ([`crate::compute::module`]), so under a meta context it checks its tensors and records
+/// keyed ([`crate::compute::module_message`]), so under a meta context it checks its tensors and records
 /// its module with no transport set.
 ///
 /// An exchange launch waits on its device for the same launch of every rank of the expert
@@ -638,14 +664,18 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
         (state.exchange, state.meet.clone())
     };
 
-    if !context.is_meta() {
+    if let Some(stream) = context.stream() {
         if transport.is_none() {
             return Err(misuse(
                 "expert_exchange",
                 "an exchange runs over the expert group's transport, and the context holds none",
             ));
         }
-        if let Some(meet) = meet {
+        // Only meet peers outside capture, matching `Group::meet_host`, so capturing ranks do not
+        // deadlock on a host barrier.
+        if let Some(meet) = meet
+            && stream.capture_status()? == CaptureStatus::None
+        {
             meet()?;
         }
     }
@@ -681,8 +711,8 @@ fn member(name: &'static str) -> Result<(Arc<Context>, u64)> {
 }
 
 /// `rank`, a rank of a group whose member count NCCL reported as an `int`, as NCCL names it.
-fn nccl_rank(rank: u64) -> i32 {
-    i32::try_from(rank).unwrap_or(i32::MAX)
+fn nccl_rank(rank: u64) -> Result<i32> {
+    i32::try_from(rank).map_err(|_| misuse("broadcast", format!("rank {rank} overflows i32")))
 }
 
 /// The group a launching context issues the collective `name` through.
@@ -823,7 +853,11 @@ fn gather(send: &Operand, recv: &Operand, ranks: u64) -> Result<(usize, usize, D
 /// all-to-all over `ranks` members, whose buffers both hold `ranks` equal blocks.
 fn exchange(send: &Operand, recv: &Operand, ranks: u64) -> Result<(usize, usize, DataType)> {
     let (count, dtype) = elements(send, recv, "all_to_all")?;
-    let ranks = usize::try_from(ranks).unwrap_or(usize::MAX);
+    let ranks = usize::try_from(ranks)
+        .map_err(|_| misuse("all_to_all", format!("rank count {ranks} overflows usize")))?;
+    if ranks == 0 {
+        return Err(misuse("all_to_all", "a group of zero ranks"));
+    }
 
     if recv.numel() != send.numel() || !count.is_multiple_of(ranks) {
         return Err(misuse(
