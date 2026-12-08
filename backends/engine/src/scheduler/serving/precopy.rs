@@ -109,12 +109,11 @@ enum Phase {
 }
 
 impl Scheduler {
-    /// Queries `Completion::Owners` without submitting imports and replies with exact per-region
-    /// KV byte deficits (`(region_number, deficit_bytes)`) above current allocator capacity so
-    /// `precopy_beside` can grow unshared target arenas (triggering predecessor unpinned reclaim)
-    /// before pre-copy begins.
-    pub(in crate::scheduler) fn start_precopy_demand(&mut self, reply: Sender<Vec<(u8, u64)>>) {
+    /// Starts either a full pre-copy (`PrecopyReply::Run`) or a demand-only probe
+    /// (`PrecopyReply::Demand`), cancelling any superseded pre-copy first.
+    fn begin_precopy(&mut self, reply: PrecopyReply) {
         if let Some(earlier) = self.precopy.take() {
+            self.release_importing_holders();
             match earlier.reply {
                 PrecopyReply::Run(tx) => {
                     let _ = tx.send(());
@@ -124,10 +123,10 @@ impl Scheduler {
                 }
             }
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         self.pair.submit(runtime::Request::Owners);
         self.precopy = Some(Precopy {
-            reply: PrecopyReply::Demand(reply),
+            reply,
             began: now,
             round: 0,
             previous: None,
@@ -136,6 +135,14 @@ impl Scheduler {
                 deadline: now + ROUND_WAIT,
             },
         });
+    }
+
+    /// Queries `Completion::Owners` without submitting imports and replies with exact per-region
+    /// KV byte deficits (`(region_number, deficit_bytes)`) above current allocator capacity so
+    /// `precopy_beside` can grow unshared target arenas (triggering predecessor unpinned reclaim)
+    /// before pre-copy begins.
+    pub(in crate::scheduler) fn start_precopy_demand(&mut self, reply: Sender<Vec<(u8, u64)>>) {
+        self.begin_precopy(PrecopyReply::Demand(reply));
     }
 
     /// Starts copying the committed blocks of every request the predecessor runs into holder
@@ -144,28 +151,7 @@ impl Scheduler {
     /// shadow sandbox passes and immediately before the engine reports `Parked`, so the holders
     /// reflect the requests still running at the switch.
     pub(in crate::scheduler) fn start_precopy(&mut self, reply: Sender<()>) {
-        if let Some(earlier) = self.precopy.take() {
-            match earlier.reply {
-                PrecopyReply::Run(tx) => {
-                    let _ = tx.send(());
-                }
-                PrecopyReply::Demand(tx) => {
-                    let _ = tx.send(Vec::new());
-                }
-            }
-        }
-        let now = Instant::now();
-        self.pair.submit(runtime::Request::Owners);
-        self.precopy = Some(Precopy {
-            reply: PrecopyReply::Run(reply),
-            began: now,
-            round: 0,
-            previous: None,
-            total: 0,
-            phase: Phase::Listing {
-                deadline: now + ROUND_WAIT,
-            },
-        });
+        self.begin_precopy(PrecopyReply::Run(reply));
     }
 
     /// When the active pre-copy round times out, for the scheduler loop's wake-up.
@@ -173,18 +159,35 @@ impl Scheduler {
         self.precopy.as_ref().map(Precopy::deadline)
     }
 
-    /// Ends an active pre-copy whose current listing or import round outlasted [`ROUND_WAIT`].
+    /// Detaches any pre-copy holder whose round import is still in flight so an aborted or timed
+    /// out pre-copy leaks neither temporary owners nor `groups[home].held` slots.
+    fn release_importing_holders(&mut self) {
+        let in_flight: Vec<(u32, u64)> = self
+            .holders
+            .iter()
+            .filter(|(_, holder)| !holder.importing.is_empty())
+            .map(|(&lender, _)| lender)
+            .collect();
+        for lender in in_flight {
+            self.release_holder(lender);
+        }
+    }
+
+    /// Ends an active pre-copy whose current listing or import round outlasted [`ROUND_WAIT`],
+    /// detaching any holders whose imports did not finish in time.
     pub(in crate::scheduler) fn expire_precopy(&mut self) {
+        let now = self.clock.now();
         let expired = self
             .precopy
             .as_ref()
-            .is_some_and(|precopy| Instant::now() >= precopy.deadline());
+            .is_some_and(|precopy| now >= precopy.deadline());
         if !expired {
             return;
         }
         let Some(precopy) = self.precopy.take() else {
             return;
         };
+        let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
         match precopy.phase {
             Phase::Listing { .. } => {
                 tracing::warn!("the buffer pool listed no running owners: the pre-copy ends");
@@ -198,7 +201,7 @@ impl Scheduler {
                     residue_blocks = stated.residue_blocks,
                     residue_bytes = stated.residue_bytes,
                     copied_bytes = stated.copied_bytes,
-                    elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                    elapsed_ms,
                     "a pre-copy round"
                 );
                 tracing::warn!(
@@ -208,6 +211,7 @@ impl Scheduler {
                 );
             }
         }
+        self.release_importing_holders();
         match precopy.reply {
             PrecopyReply::Run(tx) => {
                 let _ = tx.send(());
@@ -303,8 +307,7 @@ impl Scheduler {
                 *reserved.entry(arena).or_insert(0) += bytes;
             }
             if !self.holders.contains_key(&(session, lent)) {
-                let owner = OwnerId(self.next_owner);
-                self.next_owner += 1;
+                let owner = self.alloc_owner();
                 let group = self.groups[home].id();
                 self.groups[home].held += 1;
                 self.pair.submit(runtime::Request::Attach { owner, group });
@@ -346,7 +349,7 @@ impl Scheduler {
         self.holders
             .values()
             .flat_map(|holder| holder.held.iter())
-            .map(|(&class, positions)| positions.len() as u64 * self.class_bytes(class))
+            .map(|(&class, positions)| positions.len() as u64 * self.class_block_bytes(class))
             .sum()
     }
 
@@ -355,13 +358,6 @@ impl Scheduler {
         (0..self.groups.len())
             .filter(|&index| self.groups[index].held < self.slots(index))
             .max_by_key(|&index| self.slots(index) - self.groups[index].held)
-    }
-
-    /// The bytes one block of class `class` takes in this session's representation: its pages'.
-    fn class_bytes(&self, class: u8) -> u64 {
-        self.layout_classes
-            .get(usize::from(class))
-            .map_or(0, |shape| shape.pages.iter().map(|(bytes, _)| *bytes).sum())
     }
 
     /// Detaches the holder of the lent `(session, owner)`: its group takes another owner once the
@@ -461,11 +457,13 @@ impl Scheduler {
             let _ = tx.send(deficits);
             return;
         }
+        let now = self.clock.now();
+        let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
         let mut stated = Round::default();
         for runs in missing.values() {
             for &(class, _, count) in runs {
                 stated.residue_blocks += u64::from(count);
-                stated.residue_bytes += u64::from(count) * self.class_bytes(class);
+                stated.residue_bytes += u64::from(count) * self.class_block_bytes(class);
             }
         }
         // The residue no longer shrinks: the predecessor commits as fast as the copies run,
@@ -480,7 +478,7 @@ impl Scheduler {
                 residue_blocks = stated.residue_blocks,
                 residue_bytes = stated.residue_bytes,
                 copied_bytes = precopy.total,
-                elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                elapsed_ms,
                 "the pre-copy ends: what is left moves at the switch"
             );
             if let PrecopyReply::Run(tx) = precopy.reply {
@@ -504,7 +502,7 @@ impl Scheduler {
                 residue_blocks = stated.residue_blocks,
                 residue_bytes = stated.residue_bytes,
                 copied_bytes = precopy.total,
-                elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                elapsed_ms,
                 "the pre-copy ends: what is left moves at the switch"
             );
             if let PrecopyReply::Run(tx) = precopy.reply {
@@ -513,7 +511,7 @@ impl Scheduler {
             return;
         }
         precopy.phase = Phase::Importing {
-            deadline: Instant::now() + ROUND_WAIT,
+            deadline: now + ROUND_WAIT,
             stated,
             before,
         };
@@ -574,6 +572,8 @@ impl Scheduler {
         else {
             return;
         };
+        let now = self.clock.now();
+        let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
         stated.copied_bytes = self.held_bytes().saturating_sub(before);
         precopy.total += stated.copied_bytes;
         tracing::info!(
@@ -581,7 +581,7 @@ impl Scheduler {
             residue_blocks = stated.residue_blocks,
             residue_bytes = stated.residue_bytes,
             copied_bytes = stated.copied_bytes,
-            elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+            elapsed_ms,
             "a pre-copy round"
         );
         precopy.round += 1;
@@ -589,7 +589,7 @@ impl Scheduler {
             tracing::info!(
                 rounds = ROUNDS,
                 copied_bytes = precopy.total,
-                elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                elapsed_ms,
                 "the pre-copy took its most rounds: what is left moves at the switch"
             );
             if let PrecopyReply::Run(tx) = precopy.reply {
@@ -599,7 +599,7 @@ impl Scheduler {
         }
         self.pair.submit(runtime::Request::Owners);
         precopy.phase = Phase::Listing {
-            deadline: Instant::now() + ROUND_WAIT,
+            deadline: now + ROUND_WAIT,
         };
         self.precopy = Some(precopy);
     }

@@ -1,7 +1,7 @@
 //! Shared prefix-cache blocks, publishing, pinning, releases, P/D handoff (lend/import), and
 //! cross-group migration.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
 use proto::request::RequestId;
@@ -12,11 +12,13 @@ use super::super::Scheduler;
 use super::super::probes::{BlockEvent, DEVICE};
 use super::super::types::Error;
 
-/// A `Publish` whose commits the pool has not all answered: its token, and per block its owner,
-/// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published).
+/// A `Publish` whose commits the pool has not all answered: its token, per block its owner,
+/// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published),
+/// and the count of commits still unanswered.
 pub(in crate::scheduler) struct Publishing {
     publish: Publish,
     blocks: Vec<Committing>,
+    pending: usize,
 }
 
 /// A block a `Publish` commits: its owner, class, position and key, and the identity the pool's
@@ -24,9 +26,9 @@ pub(in crate::scheduler) struct Publishing {
 type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
 
 /// A run of shared blocks an admission's `Map` names for a request's owner, from position `at`
-/// of `class`, waiting for the commits of its keys when it cannot be pinned yet. A tail an
-/// admission continues from is a run of one key that is cloned into the owner's own pages there
-/// (`clone`) rather than pinned.
+/// of `class`, waiting for the commits of its keys (`blocking`) when it cannot be pinned yet. A
+/// tail an admission continues from is a run of one key that is cloned into the owner's own pages
+/// there (`clone`) rather than pinned.
 pub(in crate::scheduler) struct Pinning {
     request: RequestId,
     owner: OwnerId,
@@ -34,6 +36,7 @@ pub(in crate::scheduler) struct Pinning {
     at: u32,
     keys: Vec<Key>,
     clone: bool,
+    blocking: HashSet<Key>,
 }
 
 /// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
@@ -199,7 +202,51 @@ impl Scheduler {
             self.take(publish.learned(ids));
             return;
         }
-        self.publishing.push(Publishing { publish, blocks });
+        let pub_id = self.next_publish;
+        self.next_publish = self.next_publish.wrapping_add(1);
+        let mut pending = 0usize;
+        for (block_idx, &(block_owner, class, at, key, identity)) in blocks.iter().enumerate() {
+            if identity.is_none() {
+                pending += 1;
+                self.publishing_by_commit
+                    .entry((block_owner, class, at))
+                    .or_default()
+                    .push_back((pub_id, block_idx));
+                *self.publishing_by_owner.entry(block_owner).or_insert(0) += 1;
+                self.record_committing_key(key);
+            }
+        }
+        self.publishing.insert(
+            pub_id,
+            Publishing {
+                publish,
+                blocks,
+                pending,
+            },
+        );
+    }
+
+    /// Increments the O(1) in-flight commit count for `key`.
+    fn record_committing_key(&mut self, key: Key) {
+        *self.committing_keys.entry(key).or_insert(0) += 1;
+    }
+
+    /// Decrements the O(1) in-flight commit count for `key`, waking waiting pins if it reached 0.
+    fn finish_committing_key(&mut self, key: Key) {
+        let cleared = match self.committing_keys.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.committing_keys.remove(&key);
+                true
+            }
+            None => false,
+        };
+        if cleared {
+            self.wake_pins_for_key(key);
+        }
     }
 
     /// The request of `owner` published checkpoint `block` at column `at` of an overwritten
@@ -294,36 +341,48 @@ impl Scheduler {
                 .iter_mut()
                 .find(|commit| commit.0 == *class && commit.1 == *at && commit.3.is_none())
         {
+            let commit_key = commit.2;
             commit.3 = Some(identity);
-            if moving.commits.iter().all(|commit| commit.3.is_some()) {
+            let done = moving.commits.iter().all(|commit| commit.3.is_some());
+            if done {
                 self.moved(*owner);
             }
-            self.pin_committed();
+            self.finish_committing_key(commit_key);
             return;
         }
-        let Some(position) = self.publishing.iter().position(|waiting| {
-            waiting.blocks.iter().any(|block| {
-                block.0 == *owner && block.1 == *class && block.2 == *at && block.4.is_none()
-            })
-        }) else {
+        let next = match self.publishing_by_commit.entry((*owner, *class, *at)) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut().pop_front();
+                if slot.get().is_empty() {
+                    slot.remove();
+                }
+                entry
+            }
+            std::collections::hash_map::Entry::Vacant(_) => None,
+        };
+        let Some((pub_id, block_idx)) = next else {
             return;
         };
-        let waiting = &mut self.publishing[position];
-        if let Some(block) = waiting.blocks.iter_mut().find(|block| {
-            block.0 == *owner && block.1 == *class && block.2 == *at && block.4.is_none()
-        }) {
+        let (commit_key, completed) = {
+            let Some(waiting) = self.publishing.get_mut(&pub_id) else {
+                return;
+            };
+            let block = &mut waiting.blocks[block_idx];
             block.4 = Some(identity);
+            waiting.pending = waiting.pending.saturating_sub(1);
+            (block.3, waiting.pending == 0)
+        };
+        if let Some(count) = self.publishing_by_owner.get_mut(owner) {
+            if *count <= 1 {
+                self.publishing_by_owner.remove(owner);
+            } else {
+                *count -= 1;
+            }
         }
-        // The maps that waited for this block's commit are pinned now; every `Publish` whose
-        // commits are all answered learns its blocks' identities; then a migration that waited
-        // for its owner's commits leaves.
-        self.pin_committed();
-        while let Some(position) = self
-            .publishing
-            .iter()
-            .position(|waiting| waiting.blocks.iter().all(|block| block.4.is_some()))
-        {
-            let waiting = self.publishing.remove(position);
+        // Wake only the waiting pins that blocked on this key, then finish the `Publish` if all of
+        // its commits have answered and flush any migration terminals waiting on this owner.
+        self.finish_committing_key(commit_key);
+        if completed && let Some(waiting) = self.publishing.remove(&pub_id) {
             let ids: Vec<usize> = waiting
                 .blocks
                 .iter()
@@ -348,7 +407,9 @@ impl Scheduler {
         }
         // The terminals that waited for these commits leave once the machine knows the blocks'
         // identities: a shrinking drain answered then reclaims every block it published.
-        self.send_migrations();
+        if !self.migrations.is_empty() {
+            self.send_migrations();
+        }
         self.flush_deferred_lends();
     }
 
@@ -423,9 +484,9 @@ impl Scheduler {
         }
         // An admission's blocks its loads already put in the owner's pages are not pinned
         // again.
-        let loaded = match self.cache.get_mut(&id) {
-            Some(entry) => std::mem::take(&mut entry.loaded),
-            None => Vec::new(),
+        let loaded: HashSet<(u8, u32)> = match self.cache.get_mut(&id) {
+            Some(entry) => std::mem::take(&mut entry.loaded).into_iter().collect(),
+            None => HashSet::new(),
         };
         // A block a load put in the owner's pages that the map does not reach (a block of the
         // prefix before it left the device while the load waited, so the prefix ends short of
@@ -433,7 +494,7 @@ impl Scheduler {
         // back, which stays cached under its key, before its first step grows over that
         // position, so the step's `Grow` places a page of its own there and no write lands in
         // the loaded block (A4).
-        let mapped: Vec<(u8, u32)> = blocks
+        let mapped: HashSet<(u8, u32)> = blocks
             .iter()
             .filter_map(|(context, index, _)| {
                 let class = *self.contexts.get(*context)?;
@@ -488,6 +549,15 @@ impl Scheduler {
                 skipped_unmapped = true;
                 continue;
             }
+            // A block the machine took as published may still be committing at the pool (its
+            // `Commit` waits for the batches that write it): a pin of its key would find no
+            // block there. Such a run waits for those commits, and its request forms no step
+            // meanwhile ([`Scheduler::holds`]).
+            let blocking: HashSet<Key> = keys
+                .iter()
+                .copied()
+                .filter(|key| self.committing(key))
+                .collect();
             let run = Pinning {
                 request: id,
                 owner,
@@ -495,16 +565,18 @@ impl Scheduler {
                 at,
                 keys,
                 clone,
+                blocking,
             };
-            // A block the machine took as published may still be committing at the pool (its
-            // `Commit` waits for the batches that write it): a pin of its key would find no
-            // block there. Such a run waits for those commits, and its request forms no step
-            // meanwhile ([`Scheduler::holds`]).
-            if run.keys.iter().any(|key| self.committing(key)) {
+            if !run.blocking.is_empty() {
                 if let Some(entry) = self.cache.get_mut(&id) {
                     entry.pins += 1;
                 }
-                self.pinning.push(run);
+                let pin_id = self.next_pin;
+                self.next_pin = self.next_pin.wrapping_add(1);
+                for &key in &run.blocking {
+                    self.pin_waiters.entry(key).or_default().push(pin_id);
+                }
+                self.pinning.insert(pin_id, run);
             } else {
                 self.pin(run);
             }
@@ -524,6 +596,7 @@ impl Scheduler {
             at,
             keys,
             clone,
+            ..
         } = run;
         // A clone's copy fills the owner's pages at `at` before the request grows past them:
         // the pool grows no position a copy writes, so the request forms no step until the
@@ -653,7 +726,7 @@ impl Scheduler {
         // A run of the map that waits for its blocks' commits is pinned, and answered, later.
         // If a shortage already marked this request to give way and every submitted pin/clone has
         // answered, preempt it immediately without waiting for other owners' commits.
-        if self.pinning.iter().any(|run| run.request == id) {
+        if self.pinning.values().any(|run| run.request == id) {
             if self.yielding.contains(&id) && !self.has_in_flight_pins(id) {
                 self.preempt_yielding();
             }
@@ -771,10 +844,7 @@ impl Scheduler {
 
     /// Whether a `Commit` of `owner` waits for the pool's answer.
     pub(super) fn commits_pending(&self, owner: OwnerId) -> bool {
-        self.publishing
-            .iter()
-            .flat_map(|waiting| &waiting.blocks)
-            .any(|block| block.0 == owner && block.4.is_none())
+        self.publishing_by_owner.contains_key(&owner)
     }
 
     /// Sends each held migration terminal whose owner's commits have all completed.
@@ -795,32 +865,34 @@ impl Scheduler {
 
     /// Whether a block published under `key` waits for the pool's answer to its `Commit`.
     pub(super) fn committing(&self, key: &Key) -> bool {
-        self.publishing
-            .iter()
-            .flat_map(|waiting| &waiting.blocks)
-            .any(|block| block.3 == *key && block.4.is_none())
-            || self
-                .moving
-                .values()
-                .flat_map(|moving| &moving.commits)
-                .any(|commit| commit.2 == *key && commit.3.is_none())
+        self.committing_keys.contains_key(key)
     }
 
-    /// Submits each waiting pin whose keys committed (or whose request left), and gives a
-    /// request whose pins are all submitted its held answer.
-    pub(super) fn pin_committed(&mut self) {
-        let waiting = std::mem::take(&mut self.pinning);
+    /// Wakes only the waiting pins that were blocked on `key`, submitting each run whose last
+    /// committing key just finished (and giving its request its held answer once all pins are
+    /// submitted).
+    fn wake_pins_for_key(&mut self, key: Key) {
+        let Some(waiters) = self.pin_waiters.remove(&key) else {
+            return;
+        };
+        let mut ready = Vec::new();
+        for pin_id in waiters {
+            if let Some(run) = self.pinning.get_mut(&pin_id) {
+                run.blocking.remove(&key);
+                if run.blocking.is_empty()
+                    && let Some(run) = self.pinning.remove(&pin_id)
+                {
+                    ready.push(run);
+                }
+            }
+        }
         let mut released = Vec::new();
-        for run in waiting {
+        for run in ready {
             let gone = self
                 .cache
                 .get(&run.request)
                 .is_none_or(|entry| entry.owner.map(|(owner, _)| owner) != Some(run.owner));
             if gone {
-                continue;
-            }
-            if run.keys.iter().any(|key| self.committing(key)) {
-                self.pinning.push(run);
                 continue;
             }
             let id = run.request;
@@ -861,11 +933,16 @@ impl Scheduler {
             let Some(entry) = self.cache.get(&id) else {
                 continue;
             };
+            let generated = self
+                .serving
+                .requests()
+                .get(id.0)
+                .map_or(&[][..], |record| record.generated.as_slice());
             let start = index.saturating_mul(block);
             let tokens: Vec<u32> = entry
                 .prompt
                 .iter()
-                .chain(&entry.generated)
+                .chain(generated)
                 .skip(start)
                 .take(block)
                 .copied()
@@ -941,8 +1018,7 @@ impl Scheduler {
             // sorted ascending for coalesced span release below.
             for cell in cells.iter().rev() {
                 if let Some((adopted_group, adopted_key)) = entry.adopted_shared.remove(cell) {
-                    self.adopted_holders
-                        .decrement(adopted_group, cell.0, adopted_key);
+                    self.adopted_holders.decrement(adopted_group, adopted_key);
                 }
                 // A shared block whose cell leaves may have lost its last holder: it enters the
                 // eviction order the reserve and the relief read.
@@ -961,20 +1037,7 @@ impl Scheduler {
             }
         }
         if unheld_shared && let Some(home) = home {
-            let mut ro_arenas = Vec::new();
-            if let Some(group) = self.groups.get(home) {
-                for &class in &self.contexts {
-                    if let Some(&reg) = group.regions(class).first()
-                        && let Some((_, ro)) = self.dual_pair(self.arena(reg))
-                        && !ro_arenas.contains(&ro)
-                    {
-                        ro_arenas.push(ro);
-                    }
-                }
-            }
-            for ro in ro_arenas {
-                self.expand_donor_freed(ro);
-            }
+            self.notify_group_ro_donor_freed(home);
         }
         // The checkpoints the machine releases leave the request's strays; a preempted request
         // also gives back every stray left, the checkpoints no commit snapshotted and the live
@@ -993,7 +1056,7 @@ impl Scheduler {
             // (which would leave any adjacent pinned prefix stuck in the pool while
             // `PageTable::apply_request` clears it on the device).
             let mut dropped_spans = Vec::new();
-            self.pinning.retain(|run| {
+            self.pinning.retain(|_, run| {
                 if run.request != id {
                     return true;
                 }
@@ -1073,13 +1136,32 @@ impl Scheduler {
         }
     }
 
-    /// `Reclaim`: a granted block is queued for batched eviction under its key.
-    pub(super) fn reclaimed(&mut self, reclaim: &Reclaim) {
+    /// Notifies [`DualExpandPolicy`] that cached blocks became unheld in every dual-arena `ro`
+    /// partner belonging to group `home`.
+    pub(super) fn notify_group_ro_donor_freed(&mut self, home: usize) {
+        let mut ro_arenas = Vec::new();
+        if let Some(group) = self.groups.get(home) {
+            for &class in &self.contexts {
+                if let Some(&reg) = group.regions(class).first()
+                    && let Some((_, ro)) = self.dual_pair(self.arena(reg))
+                    && !ro_arenas.contains(&ro)
+                {
+                    ro_arenas.push(ro);
+                }
+            }
+        }
+        for ro in ro_arenas {
+            self.expand_donor_freed(ro);
+        }
+    }
+
+    /// `Reclaim`: a granted block is queued for batched eviction under its key; returns `true`
+    /// when the machine granted the reclaim.
+    pub(super) fn reclaimed(&mut self, reclaim: &Reclaim) -> bool {
         let vanished = self.vanished.remove(&reclaim.block());
         if !reclaim.granted() {
-            return;
+            return false;
         }
-        self.granted += 1;
         if let Some(key) = self.blocks.forget(reclaim.block()) {
             self.eviction_demotes.remove(&key);
             if self.block_events_observed() {
@@ -1091,16 +1173,17 @@ impl Scheduler {
             }
             // A block whose device copy the pool no longer holds has nothing to evict.
             if vanished {
-                return;
+                return true;
             }
             // A store under way copies the block from its device pages, which the pool keeps
             // until the copy ends: the eviction waits for it.
             if self.storing.contains_key(&key) {
                 self.behind_stores.push(key);
-                return;
+                return true;
             }
             self.pending_evicts.push(key);
         }
+        true
     }
 
     /// Whether a dual-arena engine has in-flight `kv_rw -> kv_ro` publish promotions (`publishing`
@@ -1124,11 +1207,13 @@ impl Scheduler {
     /// Submits any `Output::Lend`s deferred during a same-layout dual-arena drain once pending
     /// `kv_rw -> kv_ro` publish promotions finish or [`DRAIN_PROMOTION_FLUSH_CAP`] elapses.
     pub(in crate::scheduler) fn flush_deferred_lends(&mut self) {
+        let now = self.clock.now();
         let ready = match self.draining.as_ref() {
             Some(drain) if !drain.deferred_lends.is_empty() => {
                 !self.has_pending_dual_promotions()
                     || drain.deferred_lends_since.is_some_and(|since| {
-                        since.elapsed() >= super::super::DRAIN_PROMOTION_FLUSH_CAP
+                        now.saturating_duration_since(since)
+                            >= super::super::DRAIN_PROMOTION_FLUSH_CAP
                     })
             }
             _ => false,
@@ -1162,11 +1247,10 @@ impl Scheduler {
                 .is_some_and(|drain| drain.lend && !drain.shrink)
             && self.has_pending_dual_promotions()
         {
+            let now = self.clock.now();
             let should_defer = self.draining.as_mut().is_some_and(|drain| {
-                let since = *drain
-                    .deferred_lends_since
-                    .get_or_insert_with(std::time::Instant::now);
-                since.elapsed() < super::super::DRAIN_PROMOTION_FLUSH_CAP
+                let since = *drain.deferred_lends_since.get_or_insert(now);
+                now.saturating_duration_since(since) < super::super::DRAIN_PROMOTION_FLUSH_CAP
             });
             if should_defer {
                 if let Some(drain) = self.draining.as_mut() {
@@ -1290,23 +1374,9 @@ impl Scheduler {
             tables.extend(super::precopy::lacking(held, class, first, end));
         }
         // Every position is the owner's already: nothing moves, and the step lands as imported, as a
-        // copy that landed does ([`Scheduler::responded`]).
+        // copy that landed does ([`Scheduler::complete_import`]).
         if tables.is_empty() {
-            let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
-            let input = if top < record {
-                self.adopted.remove(&owner);
-                self.adoptions_done.remove(&owner);
-                self.count_import(Some(0));
-                if let Some(entry) = self.cache.get_mut(&id) {
-                    entry.restore = None;
-                }
-                import.imported(Vec::new())
-            } else {
-                self.count_import(None);
-                self.release_adopted(owner);
-                import.failed()
-            };
-            self.take(input);
+            self.complete_import(owner, import, &[], None);
             return;
         }
         // Every lend names the Storage Server of its lender's host when that server listens at a
@@ -1360,6 +1430,74 @@ impl Scheduler {
             },
         );
         self.submit_roomed_imports();
+    }
+
+    /// Lands a completed (or zero-copy already-held) handoff import into the serving machine,
+    /// clearing restore/stray state and adoption tracking uniformly across both completion paths.
+    pub(super) fn complete_import(
+        &mut self,
+        owner: OwnerId,
+        import: hlse_core::serving::Import,
+        tables: &[(u8, u32, u32)],
+        timing: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    ) {
+        let id = RequestId(import.request());
+        let (_, top) = import.positions();
+        let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+        let blocks: u64 = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
+        let input = if top < record {
+            if let Some((began, submitted_at)) = timing {
+                // The wait for room, from the import's beginning to its submission, and the copy,
+                // from the submission to the pool's answer.
+                let now = self.clock.now();
+                let submitted = submitted_at.unwrap_or(began);
+                let waited_ms = submitted.saturating_duration_since(began).as_millis() as u64;
+                let elapsed_ms = now.saturating_duration_since(submitted).as_millis() as u64;
+                tracing::info!(
+                    request = id.0,
+                    blocks,
+                    waited_ms,
+                    elapsed_ms,
+                    realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+                    "a handoff's import landed"
+                );
+            }
+            self.count_import(Some(blocks));
+            // The import wrote the state after the lent positions into each overwritten context's
+            // live page: the request continues from its live page and restores no checkpoint. A
+            // failed import keeps the restore, since the request then computes from the mapped
+            // prefix's checkpoint.
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.restore = None;
+                entry.strays.extend(
+                    tables
+                        .iter()
+                        .filter(|(class, at, _)| *at == 0 && self.overwritten.contains(class))
+                        .map(|(class, at, _)| (*class, *at)),
+                );
+            }
+            self.adopted.remove(&owner);
+            self.adoptions_done.remove(&owner);
+            import.imported(Vec::new())
+        } else {
+            self.count_import(None);
+            self.release_adopted(owner);
+            import.failed()
+        };
+        self.take(input);
+    }
+
+    /// Per-arena byte sum of currently submitted in-flight imports.
+    fn in_flight_import_needs(&self) -> HashMap<u32, u64> {
+        let mut in_flight: HashMap<u32, u64> = HashMap::new();
+        for pending in self.importing.values() {
+            if self.serving.is_import_submitted(pending.token.request()) {
+                for (&arena, &bytes) in &pending.needs {
+                    *in_flight.entry(arena).or_insert(0) += bytes;
+                }
+            }
+        }
+        in_flight
     }
 
     /// Exact byte needs per target arena for an `Import`'s `tables` on group `index`:
@@ -1443,14 +1581,7 @@ impl Scheduler {
             return;
         }
 
-        let mut in_flight: HashMap<u32, u64> = HashMap::new();
-        for pending in self.importing.values() {
-            if self.serving.is_import_submitted(pending.token.request()) {
-                for (&arena, &bytes) in &pending.needs {
-                    *in_flight.entry(arena).or_insert(0) += bytes;
-                }
-            }
-        }
+        let mut in_flight = self.in_flight_import_needs();
 
         let order = self.serving.pending_import_order();
         let mut short_groups: Vec<usize> = Vec::new();
@@ -1588,14 +1719,7 @@ impl Scheduler {
         });
         if let Some((req_id, index, needs)) = info {
             self.take(Input::DeferShortage { request: req_id });
-            let mut in_flight: HashMap<u32, u64> = HashMap::new();
-            for pending in self.importing.values() {
-                if self.serving.is_import_submitted(pending.token.request()) {
-                    for (&arena, &bytes) in &pending.needs {
-                        *in_flight.entry(arena).or_insert(0) += bytes;
-                    }
-                }
-            }
+            let in_flight = self.in_flight_import_needs();
             self.expand_for_import_shortage(&needs, &in_flight);
             self.yield_non_continuations_for_imports(index);
         }
@@ -1664,26 +1788,32 @@ impl Scheduler {
             }
         }
         // The copied shared blocks, by the cells the request holds them in.
+        let shared_by_digest: HashMap<[u8; 32], (usize, usize)> = entry
+            .shared
+            .iter()
+            .map(|(&cell, key)| (key.0, cell))
+            .collect();
         let commits: Vec<(u8, u32, Key, Option<Option<usize>>)> = migrate
             .copied()
             .iter()
             .filter_map(|digest| {
-                let (&(context, index), _) =
-                    entry.shared.iter().find(|(_, key)| key.0 == digest.0)?;
+                let &(context, index) = shared_by_digest.get(&digest.0)?;
                 let class = *self.contexts.get(context)?;
                 Some((class, self.position(class, index), Key(digest.0), None))
             })
             .collect();
 
-        let owner = OwnerId(self.next_owner);
-        self.next_owner += 1;
+        let owner = self.alloc_owner();
+        self.set_entry_owner(id, owner, group);
         if let Some(entry) = self.cache.get_mut(&id) {
-            entry.owner = Some((owner, group));
             entry.moving = true;
             entry.seen = false;
             // The new owner holds nothing until its import lands; the old owner's strays are the
             // lend's, released with it.
             entry.strays.clear();
+        }
+        for &(_, _, key, _) in &commits {
+            self.record_committing_key(key);
         }
         // The old owner, lent for the import, holds its slot row of the group it leaves until
         // the pool takes the import, which gives the lend back: the group counts it held until
@@ -1752,6 +1882,14 @@ impl Scheduler {
             .find(|(_, moving)| moving.from == from)
             .map(|(new, moving)| (*new, moving.tables.clone(), moving.migrate.request()));
         if let Some((new, tables, request)) = found {
+            let Some(&transport) = self.transports.first() else {
+                tracing::warn!(
+                    request,
+                    "the Storage Server states no transport: cross-group move failed"
+                );
+                self.move_failed(from);
+                return;
+            };
             self.pair.lent(from);
             let trace = self
                 .cache
@@ -1766,7 +1904,7 @@ impl Scheduler {
                     owner: from,
                 },
                 push: false,
-                transport: runtime::transport_code(hlse::kv::Transport::Nixl),
+                transport,
                 trace,
             });
         }
@@ -1824,7 +1962,13 @@ impl Scheduler {
         let Some((new, request)) = found else {
             return false;
         };
-        self.moving.remove(&new);
+        if let Some(moving) = self.moving.remove(&new) {
+            for (_, _, key, identity) in moving.commits {
+                if identity.is_none() {
+                    self.finish_committing_key(key);
+                }
+            }
+        }
         self.clear_adopted_holders_for_request(RequestId(request));
         if let Some(entry) = self.cache.get_mut(&RequestId(request)) {
             entry.moving = false;

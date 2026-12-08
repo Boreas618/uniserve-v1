@@ -13,7 +13,7 @@ use hlse_core::decision::Pick;
 use hlse_core::requests::Stop;
 use hlse_core::serving::{Answer, Arrival, Input};
 use proto::request::{Event, RejectionKind, RequestId};
-use storage::runtime::{self, OwnerId};
+use storage::runtime;
 
 use super::super::Scheduler;
 use super::super::entry::Entry;
@@ -95,7 +95,6 @@ impl Scheduler {
             }
             return;
         }
-        entry.ended = false;
         // The prompt's chain values and its blocks' digests in each appended context are hashed
         // beside this thread while the request waits, under the key root of the first group that
         // may be its home and the machine's current declaration. A request with images takes its
@@ -161,16 +160,19 @@ impl Scheduler {
         }
         let contexts = self.serving.contexts();
         let ver = contexts.version();
-        let mut tier_keys: HashSet<storage::Key> = HashSet::new();
+        let tier_len = contexts.tier_blocks().len();
+        let mut tier_keys: HashSet<storage::Key> = HashSet::with_capacity(tier_len);
         let mut tier_overwritten_ctxs: HashSet<usize> = HashSet::new();
-        for (digest, shared) in contexts.tier_blocks() {
-            tier_keys.insert(storage::Key(digest.0));
-            if self
-                .contexts
-                .get(shared.ctx)
-                .is_some_and(|class| self.overwritten.contains(class))
-            {
-                tier_overwritten_ctxs.insert(shared.ctx);
+        if tier_len > 0 {
+            for (digest, shared) in contexts.tier_blocks() {
+                tier_keys.insert(storage::Key(digest.0));
+                if self
+                    .contexts
+                    .get(shared.ctx)
+                    .is_some_and(|class| self.overwritten.contains(class))
+                {
+                    tier_overwritten_ctxs.insert(shared.ctx);
+                }
             }
         }
         let mut boundaries: Vec<usize> = Vec::new();
@@ -250,7 +252,7 @@ impl Scheduler {
             return;
         };
         let mut seen_leaves: HashSet<(usize, storage::Key)> = HashSet::new();
-        let mut reps: Vec<(usize, RequestId)> = Vec::new();
+        let mut reps: Vec<(usize, RequestId, usize)> = Vec::new();
         {
             let contexts = self.serving.contexts();
             for (&id, &home) in &self.homes {
@@ -292,7 +294,7 @@ impl Scheduler {
                 if let Some(&leaf_key) = entry.shared.get(&(first_appended, lo))
                     && seen_leaves.insert((home, leaf_key))
                 {
-                    reps.push((home, id));
+                    reps.push((home, id, lo));
                 }
             }
         }
@@ -301,12 +303,24 @@ impl Scheduler {
         }
         let ver = self.serving.contexts().version();
         let decls: Vec<ContextDecl> = self.serving.contexts().decls().to_vec();
-        for (home, id) in reps {
-            let inputs = self.image_inputs(id, home);
+        let max_after = decls.iter().map(|d| d.after).max().unwrap_or(0);
+        for (home, id, lo) in reps {
+            // Only hash through the deepest shared block `(lo + 1)` (+ `max_after` lookahead)
+            // rather than the entire unshared suffix of the representative's prompt.
+            let prefix_tokens = lo
+                .saturating_add(1)
+                .saturating_mul(self.block_size)
+                .saturating_add(max_after);
+            let inputs: Vec<_> = self
+                .image_inputs(id, home)
+                .into_iter()
+                .filter(|p| p.offset + p.length <= prefix_tokens)
+                .collect();
             let Some((salt_bytes, prompt)) = self.cache.get(&id).map(|entry| {
+                let len = prefix_tokens.min(entry.prompt.len());
                 (
                     salt(&self.key_root(home), &entry.input),
-                    entry.prompt.clone(),
+                    entry.prompt[..len].to_vec(),
                 )
             }) else {
                 continue;
@@ -432,7 +446,13 @@ impl Scheduler {
             }
             return;
         }
-        while let Some(&id) = self.waiting.front() {
+        let mut idx = 0;
+        while idx < self.waiting.len() {
+            let id = self.waiting[idx];
+            if self.chains.is_hashing(id) {
+                idx += 1;
+                continue;
+            }
             if self.enter(id, None) == Entering::Waits {
                 break;
             }
@@ -525,7 +545,8 @@ impl Scheduler {
     /// holds no owner. A warm-up request's id is handed to the request behind it.
     fn exceeds_capacity(&mut self, id: RequestId) {
         self.unqueue(id);
-        let Some(entry) = self.cache.remove(&id) else {
+        self.chains.cancel(id);
+        let Some(entry) = self.remove_entry(id) else {
             return;
         };
         if entry.warm_up {
@@ -545,6 +566,11 @@ impl Scheduler {
     /// below its slots, and encoding images for a request with images. A request whose prompt no
     /// group serving it can ever hold ends rejected ([`Scheduler::exceeds_capacity`]).
     fn enter(&mut self, id: RequestId, named: Option<usize>) -> Entering {
+        // Wait non-blockingly while a background thread hashes this prompt's chain so the
+        // scheduler loop never blocks on `recv()` and keeps feeding live GPU batches.
+        if self.chains.is_hashing(id) {
+            return Entering::Waits;
+        }
         // After a drain, the first arrival asks the pool for its catalogue
         // (`Arrival::continues`); the others wait for that answer, so that none maps a block
         // another session evicted while this scheduler did not serve.
@@ -609,13 +635,14 @@ impl Scheduler {
         // (`Map` before `Admit`): its owner is attached to its home group first, so the
         // map's `Pin` names it and lands ahead of its first `Grow`.
         let group = self.groups[home].id();
-        let owner = holder
-            .as_ref()
-            .map_or(OwnerId(self.next_owner), |taken| taken.owner);
+        let owner = match holder.as_ref() {
+            Some(taken) => taken.owner,
+            None => self.alloc_owner(),
+        };
+        self.set_entry_owner(id, owner, group);
         let Some(entry) = self.cache.get_mut(&id) else {
             return Entering::Ended;
         };
-        entry.owner = Some((owner, group));
         // A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) publishes
         // nothing a request admitted now commits, for the request's whole life.
         let caching = self.budget.prefix_caching;
@@ -626,7 +653,6 @@ impl Scheduler {
                 self.adopted.insert(owner, taken.held);
             }
             None => {
-                self.next_owner += 1;
                 self.pair.submit(runtime::Request::Attach { owner, group });
             }
         }
@@ -656,7 +682,7 @@ impl Scheduler {
             .as_ref()
             .map(|lend| (lend.tokens as usize).min(prompt.len()));
         let salt = salt(&self.key_root(home), input);
-        let chain = self.chains.take(id);
+        let chain = self.chains.try_take(id);
         if let Some(ref chained) = chain {
             self.anchor_shared_prefix_snapshots(home, chained);
         } else if !self.overwritten.is_empty() {
@@ -715,7 +741,7 @@ impl Scheduler {
     /// or other kernels computed from being found by another epoch sharing the pool's regions.
     /// Within one process a change of numerics renames every key by the machine's version
     /// (`Input::Replace`, [`Scheduler::renumber`]).
-    pub(super) fn key_root(&self, index: usize) -> [u8; 32] {
+    pub(in crate::scheduler) fn key_root(&self, index: usize) -> [u8; 32] {
         let mut root = storage::key::Digest::new(b"hlse-block-root");
         let seeds = &self.groups[index].capacity.seeds;
         root.number(seeds.len() as u64);
@@ -733,7 +759,7 @@ impl Scheduler {
     /// representation (such as E4M3 <-> BF16 or TP4 <-> TP8 on single-head KV models) neither
     /// publishes cross-representation KV into this scheduler's prefix cache nor commits blocks
     /// mounted `Held::Shared` by cross-representation `BufferPool::imported_sources` deduplication.
-    pub(super) fn lend_root(&self, index: usize) -> [u8; 32] {
+    pub(in crate::scheduler) fn lend_root(&self, index: usize) -> [u8; 32] {
         let mut root = storage::key::Digest::new(b"hlse-lend-root");
         root.bytes(&self.key_root(index));
         root.number(self.contexts.len() as u64);
@@ -765,12 +791,13 @@ impl Scheduler {
                         continue;
                     };
                     self.waiting.retain(|waiting| *waiting != id);
-                    self.cache.remove(&id);
+                    self.chains.cancel(id);
+                    let _ = self.remove_entry(id);
                     let rejection = Event::Rejected {
                         kind: RejectionKind::Rejected,
                         message: REJECTED.to_owned(),
                     };
-                    self.send_event(id, rejection);
+                    self.send_unheld(id, rejection);
                 }
             }
             Err(fault) => self.schedule_failed(fault),
@@ -804,9 +831,10 @@ impl Scheduler {
         let due_ns = self
             .serving
             .withheld_due_at(self.paused, asked_ns, bound_ns)?;
-        let now_ns = registry::clock::at(self.clock.now());
+        let now = self.clock.now();
+        let now_ns = registry::clock::at(now);
         let left = Duration::from_nanos(due_ns.saturating_sub(now_ns));
-        Some(Instant::now() + left)
+        Some(now + left)
     }
 
     /// Reads the scheduler's bounds on `clock` from now on.
@@ -1087,17 +1115,17 @@ impl Scheduler {
             .add(super::super::cost::Operation::Decide, 1, started);
         let answered = service::span::now();
         // The machine refuses an answer outside the interface whole, as the schedule's fault
-        // (`Output::Fault`, counted when performed): the admissions it named are refused with it.
-        let refusals = self.stats.schedule_refusals;
+        // (`Output::Fault`, reported directly by `perform()`): the admissions it named are
+        // refused with it.
         let accepted = fault.is_none();
         match fault {
             Some(fault) => self.schedule_failed(fault),
             None => self.schedule.decided(),
         }
-        self.perform();
+        let (_, faulted) = self.perform();
         self.answer_opened();
         super::super::spans::scheduled(first_batch..self.next_batch, called, answered);
-        if accepted && self.stats.schedule_refusals == refusals {
+        if accepted && !faulted {
             self.readmit(admitted);
             self.enter_named(entering);
         }
@@ -1158,23 +1186,32 @@ enum Entering {
     Waits,
 }
 
-/// The isolation key a request's blocks are named under (`Arrival::salt`): `root`, what the
-/// bytes of its blocks follow from besides its tokens ([`Scheduler::key_root`]), then its
-/// client's cache isolation key and the weight adapter it computes under. Every key the machine
-/// names covers it, so a block computed by other weights, in another page layout or by other
-/// kernels is never found, nor one of another tenant or another adapter.
-fn salt(root: &[u8; 32], input: &proto::request::GenerationRequest) -> Vec<u8> {
+/// Builds the canonical block-key isolation salt from a group's [`Scheduler::key_root`],
+/// optional tenant isolation key, and optional adapter ID. Shared by arrival admission and
+/// cross-layout prefix seeding so both derive byte-identical keys.
+pub(in crate::scheduler) fn isolation_salt(
+    root: &[u8; 32],
+    isolation_key: Option<u64>,
+    adapter: u32,
+) -> Vec<u8> {
     let mut salt = Vec::with_capacity(root.len() + 18);
     salt.extend_from_slice(root);
-    if let Some(key) = input.cache.isolation_key {
+    if let Some(key) = isolation_key {
         salt.push(1);
         salt.extend_from_slice(&key.to_le_bytes());
     }
-    if input.adapter != 0 {
+    if adapter != 0 {
         salt.push(2);
-        salt.extend_from_slice(&input.adapter.to_le_bytes());
+        salt.extend_from_slice(&adapter.to_le_bytes());
     }
     salt
+}
+
+/// The isolation key a request's blocks are named under (`Arrival::salt`): `root`, what the
+/// bytes of its blocks follow from besides its tokens ([`Scheduler::key_root`]), then its
+/// client's cache isolation key and the weight adapter it computes under.
+fn salt(root: &[u8; 32], input: &proto::request::GenerationRequest) -> Vec<u8> {
+    isolation_salt(root, input.cache.isolation_key, input.adapter)
 }
 
 /// The candidates a decision lent, each with its pick.

@@ -134,7 +134,6 @@ impl Scheduler {
             warm_up,
         );
         entry.media = Some(Box::new(MediaWork::new(record, conditions, calls)));
-        entry.ended = false;
         self.cache.insert(id, entry);
         self.waiting.push_back(id);
     }

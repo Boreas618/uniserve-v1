@@ -414,16 +414,6 @@ impl Scheduler {
         holders
     }
 
-    /// Re-evaluates active `Message::Bound`s when a `Request::Release` or `Request::Detach`
-    /// completes (`Completion::Done`), because dropping a request's holder reference (`refs: 2 ->
-    /// 1`) on shared cached blocks produces no `Completion::Freed` yet unlocks both pre-resize
-    /// host offload (`held_at_start`) and `BufferPool::evict_past`.
-    pub(super) fn approach_bounds_on_release(&mut self) {
-        if self.bounds.iter().any(|bound| bound.reply.is_some()) {
-            self.approach_bounds(None);
-        }
-    }
-
     /// The host-tier store of `key` ended, `failed` or with the host holding its copy: updates
     /// both yielding bounds waiting on `keeping` and non-yielding bounds waiting on pre-resize
     /// `offloading`, returning `true` when any bound's pre-resize offload set just drained to
@@ -643,13 +633,12 @@ impl Scheduler {
             }
         }
         if !to_store.is_empty() {
-            self.issuing = Some(HashSet::new());
+            let mut issued = HashSet::new();
             for (block, key) in to_store {
                 self.offered.insert(key);
                 self.take(hlse_core::serving::Input::Store { block });
             }
-            self.perform();
-            let issued = self.issuing.take().unwrap_or_default();
+            self.perform_into(Some(&mut issued));
             waiting.extend(issued);
             self.flush_stores();
         }

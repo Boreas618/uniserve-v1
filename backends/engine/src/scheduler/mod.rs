@@ -293,6 +293,11 @@ const DEMOTE_UNHELD_WAVE_BLOCKS: usize = 64;
 /// so large shrink/relist catalogue reconciliations never stall live decode steps.
 pub(super) const FORGET_WAVE_BLOCKS: usize = 128;
 
+/// Maximum `hlse_core::serving::Serving` maintenance items (`Learned`, `Listed`, `Catalogued`,
+/// `ForgetTier`, `Migrated`) executed inline per scheduler step before yielding remaining work
+/// into `Serving::step_pending`, keeping live decode scheduling latency bounded.
+const SERVING_MAINTENANCE_BUDGET: usize = 256;
+
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
 /// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
@@ -400,7 +405,11 @@ enum Listing {
     /// The scheduler's own, asked at `asked` with no request waiting: every group's machine
     /// learns the blocks the pool holds there (`Catalogue`), having first forgotten, with
     /// `forget`, those it knows that the pool no longer holds ([`Scheduler::listed`]).
-    Catalogue { forget: bool, asked: Instant },
+    Catalogue {
+        forget: bool,
+        asked: Instant,
+        seed: bool,
+    },
 }
 
 /// In-flight `DemoteUnheld` offload tracking: streams queued reclaims and host-tier demotions in
@@ -444,6 +453,8 @@ pub struct Scheduler {
     ledger: cost::Ledger,
     /// The execution cache: each request's immutable inputs, from its arrival to its `Forget`.
     cache: HashMap<RequestId, Entry>,
+    /// O(1) reverse index mapping every live `Entry::owner` back to its `RequestId`.
+    owner_to_request: HashMap<OwnerId, RequestId>,
     /// The requests that arrived and wait for a slot, in arrival order.
     waiting: VecDeque<RequestId>,
     /// Requests of the daemon that took the id of a warm-up request still held, with their event
@@ -538,8 +549,11 @@ pub struct Scheduler {
     /// endpoint: only then does the scheduler state its blocks' changes
     /// ([`Scheduler::block_events_observed`]), and each flush states where they are published.
     kv_events: Option<proto::config::KvEventsConfig>,
-    /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
-    pinning: Vec<Pinning>,
+    /// The runs of shared blocks maps named that wait for their keys' commits at the pool,
+    /// keyed by monotonic pin ID and indexed by blocking key for O(1) commit wakeups.
+    pinning: HashMap<u64, Pinning>,
+    next_pin: u64,
+    pin_waiters: HashMap<storage::Key, Vec<u64>>,
     /// The owners whose slot row is on its way back to the pool, each with the index of its home
     /// group: a forgotten owner's, until the pool answers its `Detach` ([`Scheduler::retiring`]
     /// then holds the row), and a moved request's old owner's, given back once the pool takes the
@@ -562,18 +576,21 @@ pub struct Scheduler {
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
-    /// The launched steps whose batches have not all returned, by their key.
-    launched: HashMap<u64, Launched>,
+    /// The launched steps whose batches have not all returned, keyed by `(step, group_index)`.
+    launched: HashMap<(u64, usize), Launched>,
     /// Each batch in flight: its launched step's key and the positions of its rows there.
-    batches: HashMap<BatchId, (u64, Vec<usize>)>,
-    /// The `Publish`es whose commits the pool has not all answered.
-    publishing: Vec<Publishing>,
+    batches: HashMap<BatchId, ((u64, usize), Vec<usize>)>,
+    /// The `Publish`es whose commits the pool has not all answered, keyed by monotonic publish ID
+    /// and indexed by `(owner, class, at)`, `owner`, and committing `Key` for O(1) resolution.
+    publishing: HashMap<u64, Publishing>,
+    next_publish: u64,
+    publishing_by_commit: HashMap<(OwnerId, u8, u32), VecDeque<(u64, usize)>>,
+    publishing_by_owner: HashMap<OwnerId, usize>,
+    committing_keys: HashMap<storage::Key, usize>,
     /// The identities of the published blocks.
     blocks: Blocks,
     /// The page reserve's evictions on their way back (`serving::reserve`).
     reserve: serving::Reserve,
-    /// The reclaims the machine granted so far.
-    granted: u64,
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
     /// batches ([`Scheduler::flush_evicts`]).
     pending_evicts: Vec<storage::Key>,
@@ -702,8 +719,6 @@ pub struct Scheduler {
     /// Unlisted blocks `(block_id, is_tiered)` queued for bounded-wave forgetting
     /// (`FORGET_WAVE_BLOCKS`) after a large `Listing::Shrunk` / catalogue reconciliation.
     pending_forgets: VecDeque<(usize, bool)>,
-    /// While [`Scheduler::store_unoffered`] issues stores, the keys of those the machine gave.
-    issuing: Option<HashSet<storage::Key>>,
     /// The sliding window of each context, in positions (0 for a context that keeps every
     /// position), by the context's index in the machine's declarations.
     windows: Vec<usize>,
@@ -795,6 +810,9 @@ pub struct Scheduler {
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
+    /// Deduplicated, sorted served bucket shapes derived from `groups` (`package::compute_served_shapes`),
+    /// refreshed only when `groups`'s buckets change.
+    served_shapes: Vec<hlse::schedule::Bucket>,
     /// The step time measured at each shape the groups' runners serve, in microseconds.
     step_times: HashMap<(String, u32, u32), u64>,
     executor: Box<dyn Executor>,
@@ -1076,7 +1094,11 @@ impl Scheduler {
         // Owner and batch numbers carry the data-parallel rank in their top bits, so the
         // schedulers of one session never draw the same one; the pool takes an owner number only
         // above every one it took, so neither counter starts at 0.
-        let rank = u64::try_from(scheduler).unwrap_or(u64::MAX) & 0xffff;
+        assert!(
+            scheduler < (1 << 16),
+            "scheduler rank {scheduler} exceeds 16-bit ID namespace"
+        );
+        let rank = scheduler as u64;
         let index = u32::try_from(rank).unwrap_or(u32::MAX);
         let kv_events =
             Some(tuning.load().kv_events.clone()).filter(|config| config.endpoint.is_some());
@@ -1108,6 +1130,8 @@ impl Scheduler {
                 }
             }
         }
+        let clock = Clock::default();
+        let served_shapes = Self::compute_served_shapes(&workers);
         let mut scheduler = Self {
             config,
             stated: given,
@@ -1121,6 +1145,7 @@ impl Scheduler {
             serving,
             ledger: cost::Ledger::default(),
             cache: HashMap::new(),
+            owner_to_request: HashMap::new(),
             waiting: VecDeque::new(),
             behind_warm_up: Vec::new(),
             homes: HashMap::new(),
@@ -1131,15 +1156,18 @@ impl Scheduler {
             answer_asked: None,
             answer_asked_ns: 0,
             queued_at: HashMap::new(),
-            clock: Clock::default(),
+            clock,
             migrations: HashMap::new(),
             deferred_places: Vec::new(),
             launched: HashMap::new(),
             batches: HashMap::new(),
-            publishing: Vec::new(),
+            publishing: HashMap::new(),
+            next_publish: 1,
+            publishing_by_commit: HashMap::new(),
+            publishing_by_owner: HashMap::new(),
+            committing_keys: HashMap::new(),
             blocks: Blocks::default(),
             reserve: serving::Reserve::default(),
-            granted: 0,
             pending_evicts: Vec::new(),
             kept: Vec::new(),
             asked_idle: HashSet::new(),
@@ -1176,7 +1204,6 @@ impl Scheduler {
             demoting_unheld: None,
             pending_superseded_reclaims: Vec::new(),
             pending_forgets: VecDeque::new(),
-            issuing: None,
             windows,
             preempted: HashSet::new(),
             shortages: std::collections::HashSet::new(),
@@ -1210,7 +1237,9 @@ impl Scheduler {
             // sockets before its first event.
             block_events: kv_events.is_some(),
             kv_events,
-            pinning: Vec::new(),
+            pinning: HashMap::new(),
+            next_pin: 1,
+            pin_waiters: HashMap::new(),
             detaching: HashMap::new(),
             retiring: Vec::new(),
             cloning: HashMap::new(),
@@ -1228,6 +1257,7 @@ impl Scheduler {
             resizing: Vec::new(),
             bounds: Vec::new(),
             schedule,
+            served_shapes,
             step_times: HashMap::new(),
             executor,
             output,
@@ -1254,6 +1284,35 @@ impl Scheduler {
         // catalogue known waits for it ([`Scheduler::learn_catalogue`]).
         scheduler.list_catalogue(false);
         Ok(scheduler)
+    }
+
+    /// Mask of the low 48 sequence bits carried inside every scheduler-allocated [`OwnerId`].
+    const OWNER_SEQ_MASK: u64 = (1u64 << 48) - 1;
+    /// Mask of the low 40 sequence bits carried inside every scheduler-allocated [`BatchId`].
+    const BATCH_SEQ_MASK: u64 = (1u64 << 40) - 1;
+
+    /// Allocates the next unique [`OwnerId`] within this scheduler's rank namespace, guarding
+    /// against low-bit sequence overflow into the upper rank tag.
+    pub(super) fn alloc_owner(&mut self) -> OwnerId {
+        let owner = OwnerId(self.next_owner);
+        assert!(
+            (self.next_owner & Self::OWNER_SEQ_MASK) < Self::OWNER_SEQ_MASK,
+            "scheduler owner ID sequence exhausted"
+        );
+        self.next_owner += 1;
+        owner
+    }
+
+    /// Allocates the next unique [`BatchId`] within this scheduler's rank namespace, guarding
+    /// against low-bit sequence overflow into the upper rank tag.
+    pub(super) fn alloc_batch(&mut self) -> BatchId {
+        let batch = BatchId(self.next_batch);
+        assert!(
+            (self.next_batch & Self::BATCH_SEQ_MASK) < Self::BATCH_SEQ_MASK,
+            "scheduler batch ID sequence exhausted"
+        );
+        self.next_batch += 1;
+        batch
     }
 
     /// The generation limits requests are checked against at their arrival.
@@ -1301,6 +1360,7 @@ impl Scheduler {
                 self.index, CATALOGUE_WAIT
             )));
         }
+        self.flush_serving_pending();
         Ok(())
     }
 
@@ -1325,8 +1385,10 @@ impl Scheduler {
                 self.pair.next_completion(self.executor.as_ref())?
             {
                 handled = true;
-                self.copied(number, request.as_ref(), &completion);
-                self.responded(request, completion);
+                self.dispatch_completion(number, request, completion);
+                if self.stopped {
+                    return Ok(done(self));
+                }
             }
             if done(self) {
                 return Ok(true);
@@ -1376,7 +1438,17 @@ impl Scheduler {
                 let deadline = self.next_deadline();
                 let received = crossbeam_channel::select! {
                     recv(inbox) -> message => message.map(Some),
-                    recv(relay.rings) -> _ => Ok(None),
+                    recv(relay.rings) -> ring => match ring {
+                        Ok(()) => Ok(None),
+                        Err(_) => {
+                            self.pair.disarm();
+                            self.fail(Error::Storage(
+                                "the buffer pool doorbell closed".into(),
+                            ));
+                            return;
+                        }
+                    },
+                    recv(self.chains.ready()) -> _ => Ok(None),
                     default(deadline.saturating_duration_since(Instant::now())) => Ok(None),
                 };
                 self.pair.disarm();
@@ -1439,7 +1511,9 @@ impl Scheduler {
                         self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                     })
             });
-            let wave_work = !self.pending_forgets.is_empty() || self.demote_unheld_ready();
+            let wave_work = !self.pending_forgets.is_empty()
+                || self.demote_unheld_ready()
+                || self.serving.has_pending();
             ready = formed
                 || idle_moves
                 || wave_work
@@ -1481,6 +1555,7 @@ impl Scheduler {
             Message::Resume => self.resume(),
             Message::Relist => self.list_catalogue(true),
             Message::Drain(cause, deadline, shrink, lend, reply) => {
+                self.flush_serving_pending();
                 self.flush_superseded_reclaims(true);
                 self.relist = true;
                 self.draining = Some(Drain {
@@ -1567,6 +1642,7 @@ impl Scheduler {
                 self.retune(&tuning);
             }
             Message::Flush(reply) => {
+                self.flush_serving_pending();
                 self.flush();
                 let _ = reply.send(());
             }
@@ -1643,11 +1719,13 @@ impl Scheduler {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
             Message::InspectTail(region, units, unheld_keys, reply) => {
+                self.flush_serving_pending();
                 self.flush_pending_forgets_all();
                 self.flush_superseded_reclaims(true);
                 self.inspect_tail(region, units, &unheld_keys, reply);
             }
             Message::DemoteUnheld(region, unheld_keys, reply) => {
+                self.flush_serving_pending();
                 self.flush_pending_forgets_all();
                 self.flush_superseded_reclaims(true);
                 self.demote_unheld(region, &unheld_keys, reply);
@@ -1708,6 +1786,7 @@ impl Scheduler {
             }
         }
         self.ceilings = ceilings(self.groups.iter().map(|group| &group.capacity));
+        self.served_shapes = Self::compute_served_shapes(&self.groups);
         self.limits.max_logprobs = limits.max_logprobs;
         // The model each request is asked of from here on is the generation's: opened over its
         // checkpoint (another drafter composed into it) at its drafts, again only where either
@@ -1735,6 +1814,20 @@ impl Scheduler {
         self.config.schedule_fuel = tuning.schedule_fuel;
         self.schedule.set_fuel(tuning.schedule_fuel.get());
         self.allocator.set_fuel(tuning.schedule_fuel.get());
+    }
+
+    /// Single authoritative completion dispatcher shared by both [`Scheduler::step`] and
+    /// [`Scheduler::pump`] so neither path diverges on prefix-seed or listing completions.
+    fn dispatch_completion(
+        &mut self,
+        number: runtime::RequestId,
+        request: Option<runtime::Request>,
+        completion: storage::runtime::Completion,
+    ) {
+        if !self.prefix_seed_complete(number, request.as_ref(), &completion) {
+            self.copied(number, request.as_ref(), &completion);
+            self.responded(request, completion);
+        }
     }
 
     /// One step after the messages, which waits for nothing:
@@ -1779,14 +1872,7 @@ impl Scheduler {
             };
             let (number, request, completion) = response;
             let applied = service::span::now();
-            if !self.prefix_seed_complete(number, request.as_ref(), &completion) {
-                let is_list = matches!(request, Some(runtime::Request::List));
-                self.copied(number, request.as_ref(), &completion);
-                self.responded(request, completion);
-                if is_list {
-                    self.on_prefix_seed_listed();
-                }
-            }
+            self.dispatch_completion(number, request, completion);
             spans::completion(number.0, read, applied);
             if self.stopped {
                 return false;
@@ -1887,7 +1973,9 @@ impl Scheduler {
             self.carry(group);
         }
         // Advance bounded background maintenance waves after live batches have been dispatched so
-        // large catalogue forgets and switch-time host demotions interleave smoothly with decode.
+        // large catalogue updates, forgets, and switch-time host demotions interleave smoothly
+        // with decode.
+        self.advance_serving_pending();
         self.advance_pending_forgets();
         self.advance_demote_unheld();
         // The room the next steps place their pages in is made now, while the steps in flight
@@ -1938,40 +2026,34 @@ impl Scheduler {
         self.groups.iter().map(|group| group.submitted).sum()
     }
 
-    /// Until when the loop may block after a step that formed no batch: the next statistics
-    /// second, and a drain's deadline still ahead. What changes on the queue pair rings the
-    /// doorbell instead ([`Scheduler::interest`]).
+    /// Until when the loop may block after a step that formed no batch, combining wall-clock
+    /// deadlines (`stats_due`, `DRAIN_TICK`, caller-supplied `bounds_due`) with `self.clock`
+    /// internal timers (`mapped_shrink_retry_at`, `precopy_due`, `prefix_seed_due`,
+    /// `withheld_due`, `pair.copy_due`).
     fn next_deadline(&self) -> Instant {
-        let now = Instant::now();
+        let wall_now = Instant::now();
+        let clock_now = self.clock.now();
         let mut deadline = self.stats_due();
         // A drain evicts at its deadline, which the machine reads at the next step's tick: the
         // loop wakes at least every tick period while one is under way.
         if self.draining.is_some() {
-            deadline = deadline.min(now + DRAIN_TICK);
+            deadline = deadline.min(wall_now + DRAIN_TICK);
         }
-        if let Some(due) = self.mapped_shrink_retry_at {
-            deadline = deadline.min(due);
-        }
-        // A bound still owed is answered at its deadline.
+        // A bound still owed carries a caller-supplied wall-clock deadline.
         if let Some(due) = self.bounds_due() {
             deadline = deadline.min(due);
         }
-        // A pre-copy round still owed ends at its wait limit.
-        if let Some(due) = self.precopy_due() {
-            deadline = deadline.min(due);
-        }
-        // A cross-layout prefix pin/seed still owed ends at its wait limit.
-        if let Some(due) = self.prefix_seed_due() {
-            deadline = deadline.min(due);
-        }
-        // A row the pool withholds is set aside once the open answer waited a step for it.
-        if let Some(due) = self.withheld_due() {
-            deadline = deadline.min(due);
-        }
-        // A copy past its bound is given up.
-        if let Some(due) = self.pair.copy_due() {
-            let left = due.saturating_duration_since(self.clock.now());
-            deadline = deadline.min(Instant::now() + left);
+        for due in [
+            self.mapped_shrink_retry_at,
+            self.precopy_due(),
+            self.prefix_seed_due(),
+            self.withheld_due(),
+            self.pair.copy_due(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            deadline = deadline.min(wall_now + due.saturating_duration_since(clock_now));
         }
         deadline
     }
@@ -2010,10 +2092,11 @@ impl Scheduler {
     /// having computed nothing here.
     fn end_waiting(&mut self, cause: MigrationCause) {
         for id in std::mem::take(&mut self.waiting) {
-            if let Some(entry) = self.cache.remove(&id)
+            self.chains.cancel(id);
+            if let Some(entry) = self.remove_entry(id)
                 && !entry.warm_up
             {
-                self.send_event(id, types::migratable(cause));
+                self.send_unheld(id, types::migratable(cause));
             }
         }
     }
@@ -2101,7 +2184,7 @@ impl Scheduler {
             // Reclaim any remaining published blocks and wait for those `Evict` responses BEFORE
             // submitting the final `Resize(0)`, so a kept block cannot race ahead into a short
             // `Resized` answer.
-            if !flushed_published && !self.blocks.published().is_empty() {
+            if !flushed_published && self.blocks.has_published() {
                 if let Some(drain) = self.draining.as_mut() {
                     drain.flushing = true;
                 }
@@ -2183,7 +2266,11 @@ impl Scheduler {
         {
             return;
         }
-        if !progressed && drain.retry_shrink_at.is_some_and(|at| Instant::now() < at) {
+        if !progressed
+            && drain
+                .retry_shrink_at
+                .is_some_and(|at| self.clock.now() < at)
+        {
             return;
         }
         // Only drain actively-kept keys (`self.kept`) before re-issuing `Resize(0)`. Keys in
@@ -2229,7 +2316,7 @@ impl Scheduler {
             self.mapped_shrink_retry_at = None;
             return;
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         match self.mapped_shrink_retry_at {
             None => {
                 // Arm the backoff timer on the first step after `hold_shrink` installs so we wait
@@ -2395,10 +2482,7 @@ impl Scheduler {
                         .iter()
                         .any(|region| self.arena(*region) == arena)
                     {
-                        let pages = self
-                            .layout_classes
-                            .get(usize::from(class))
-                            .map_or(0, |shape| shape.pages.iter().map(|(bytes, _)| *bytes).sum());
+                        let pages = self.class_block_bytes(class);
                         block_bytes = block_bytes.saturating_add(pages);
                     }
                 }
@@ -2513,7 +2597,7 @@ impl Scheduler {
                 if let Some((old_group, old_key)) =
                     entry.adopted_shared.insert((context, index), (group, key))
                 {
-                    self.adopted_holders.decrement(old_group, context, old_key);
+                    self.adopted_holders.decrement(old_group, old_key);
                 }
                 self.adopted_holders.increment(group, context, key);
                 if first_appended == Some(context) {
@@ -2532,8 +2616,8 @@ impl Scheduler {
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
-        for ((ctx, _), (group, key)) in std::mem::take(&mut entry.adopted_shared) {
-            self.adopted_holders.decrement(group, ctx, key);
+        for (_, (group, key)) in std::mem::take(&mut entry.adopted_shared) {
+            self.adopted_holders.decrement(group, key);
         }
     }
 
@@ -2914,7 +2998,7 @@ impl Scheduler {
         }
         if !wave_reclaims.is_empty() || !wave_demotes.is_empty() {
             let mut already_storing = Vec::new();
-            self.issuing = Some(HashSet::new());
+            let mut issued = HashSet::new();
             for block in wave_reclaims {
                 if self.blocks.key_of(block).is_some() {
                     self.take(Input::Reclaim { block });
@@ -2935,8 +3019,7 @@ impl Scheduler {
                 self.offered.insert(key);
                 self.take(Input::Demote { block });
             }
-            self.perform();
-            let issued = self.issuing.take().unwrap_or_default();
+            self.perform_into(Some(&mut issued));
             if let Some(demote) = self.demoting_unheld.as_mut() {
                 demote.pending.extend(issued);
                 demote.pending.extend(already_storing);
@@ -2956,13 +3039,12 @@ impl Scheduler {
             .into_iter()
             .filter(|(_, key)| !self.offered.contains(key))
             .collect();
-        self.issuing = Some(HashSet::new());
+        let mut issued = HashSet::new();
         for (block, key) in unoffered {
             self.offered.insert(key);
             self.take(Input::Store { block });
         }
-        self.perform();
-        let issued = self.issuing.take().unwrap_or_default();
+        self.perform_into(Some(&mut issued));
         self.flush_stores();
         issued
     }
@@ -3149,7 +3231,7 @@ impl Scheduler {
                         if !drain.retry_shrink.contains(&arena) {
                             drain.retry_shrink.push(arena);
                         }
-                        drain.retry_shrink_at = Some(Instant::now() + DRAIN_TICK);
+                        drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
                     }
                     self.give_back();
                     self.respond_to_drain();
@@ -3253,7 +3335,7 @@ impl Scheduler {
                             if !drain.retry_shrink.contains(&arena) {
                                 drain.retry_shrink.push(arena);
                             }
-                            drain.retry_shrink_at = Some(Instant::now() + DRAIN_TICK);
+                            drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
                         }
                     }
                     if let Ok(region) = u8::try_from(arena) {
@@ -3288,6 +3370,7 @@ impl Scheduler {
         }
         self.stopped = true;
         self.precopy = None;
+        self.abort_prefix_seeding();
         self.flush_outbox();
         self.emit(Output::Failed(error));
         let lost: Vec<RequestId> = self
@@ -3311,6 +3394,7 @@ impl Scheduler {
             let _ = self.output.send(Output::Events(vec![(id, event)]));
         }
         self.cache.clear();
+        self.owner_to_request.clear();
         self.waiting.clear();
     }
 
@@ -3324,10 +3408,7 @@ impl Scheduler {
 
     /// No sender of the inbox is left: the engine has gone. Every request ends, aborted.
     fn abandon(&mut self) {
-        self.precopy = None;
-        self.abort_prefix_seeding();
-        self.abort_all();
-        self.stopped = true;
+        self.shutdown();
     }
 
     /// Ends every request the scheduler holds, aborted, and writes what their ends ask of the
@@ -3409,8 +3490,28 @@ impl Scheduler {
             Input::Imported(_) | Input::ImportSubmitted { .. } => cost::Operation::Import,
         };
         let started = Instant::now();
-        self.serving.take(input);
+        self.serving
+            .take_budgeted(input, SERVING_MAINTENANCE_BUDGET);
         self.ledger.add(operation, 1, started);
+    }
+
+    /// Advances queued `Serving` bounded maintenance (`Learned`/`Listed`/`Catalogued`/
+    /// `ForgetTier`/`Migrated`) by one step budget after live batch dispatch.
+    fn advance_serving_pending(&mut self) {
+        if !self.serving.has_pending() {
+            return;
+        }
+        let _ = self.serving.step_pending(SERVING_MAINTENANCE_BUDGET);
+        self.perform();
+    }
+
+    /// Drains all queued `Serving` bounded maintenance work synchronously before a control-plane
+    /// barrier (`learn_catalogue`, `InspectTail`, `DemoteUnheld`, `Drain`, `Flush`, prefix seed).
+    pub(super) fn flush_serving_pending(&mut self) {
+        while self.serving.has_pending() {
+            let _ = self.serving.step_pending(usize::MAX);
+            self.perform();
+        }
     }
 
     /// The number of `function` in the function table, interned the first time it is named.
@@ -3710,6 +3811,8 @@ mod drain_tests {
     #[test]
     fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero() {
         let (mut sched, mut pool, _, _) = make_scheduler();
+        let clock = Clock::driven();
+        sched.set_clock(clock.clone());
         let cached_key = Key([0x42; 32]);
 
         // Seed the scheduler with one cached block via the initial catalogue listing.
@@ -3843,9 +3946,9 @@ mod drain_tests {
             }
         }
 
-        // (3) Wait past `DRAIN_TICK` while `self.aside` is STILL non-empty: `retry_drain_shrink`
+        // (3) Advance past `DRAIN_TICK` while `self.aside` is STILL non-empty: `retry_drain_shrink`
         // MUST emit `Resize(0)` without being starved by `self.aside` and without `Evict` spam.
-        std::thread::sleep(DRAIN_TICK + Duration::from_millis(5));
+        clock.advance(DRAIN_TICK + Duration::from_millis(5));
         sched.step();
         let after_tick = drain_requests(&mut pool);
         assert!(
@@ -3886,8 +3989,8 @@ mod drain_tests {
             "forget_shrunk must purge stale evicted keys from self.aside"
         );
 
-        // (5) Wait past `DRAIN_TICK`, answer final `Resize(0)` with `bytes == 0`, drain finishes.
-        std::thread::sleep(DRAIN_TICK + Duration::from_millis(5));
+        // (5) Advance past `DRAIN_TICK`, answer final `Resize(0)` with `bytes == 0`, drain finishes.
+        clock.advance(DRAIN_TICK + Duration::from_millis(5));
         sched.step();
         let final_zero_id = drain_requests(&mut pool)
             .into_iter()
@@ -4642,6 +4745,8 @@ mod drain_tests {
             tuned(),
         )
         .unwrap();
+        let clock = Clock::driven();
+        sched.set_clock(clock.clone());
 
         // Complete the initial startup catalogue `Request::List` so the queue pair has zero
         // outstanding ring reservation.
@@ -4721,7 +4826,7 @@ mod drain_tests {
         // 4. `retry_mapped_shrink` retries `Request::Resize(1, 2*PAGE)` once its 50 ms backoff
         //    elapses, and once the pool answers `Resized(2*PAGE)` both `bounds` and
         //    `class_exceeds_mapped(0)` clear cleanly.
-        std::thread::sleep(Duration::from_millis(60));
+        clock.advance(Duration::from_millis(60));
         sched.step();
         let retry_reqs = drain_requests(&mut pool);
         let retry_resize_id = retry_reqs
