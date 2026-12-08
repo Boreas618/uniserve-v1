@@ -1,6 +1,6 @@
 //! `ModelRunner`: the runner of every causal language model.
 //!
-//! The runner holds its model through `crate::runner::model::TextModel` and never names a concrete one.
+//! The runner holds its model through `crate::package::PackageModel` and never names a concrete one.
 //! It owns the input tensors its forwards read, the request slots' device state and the
 //! sampler over it, and its [`Graphs`]; it borrows the key/value cache, the recurrent state's
 //! blocks included, as tensors its owner lends.
@@ -40,7 +40,7 @@
 //! a value a captured graph branches on, and the completion keeps what the batch asked for. The
 //! outputs and their order are stated in [`commit`].
 //!
-//! A model whose layers read token ids (`TextModel::token_history`) is lent the ids the
+//! A model whose layers read token ids (`PackageModel::token_history`) is lent the ids the
 //! forward embeds and the `w` ids before each row its history declares, which its slot keeps on
 //! the device: the commit appends the ids of the positions the row commits and keeps the last
 //! `w`, so a strided row's history follows the drafts that stand without the host
@@ -320,30 +320,19 @@ impl State {
 
 /// The runner of a causal language model (module documentation).
 pub struct ModelRunner {
-    model: Arc<crate::package::PackageModel>,
+    /// Active serving shape: model, config, graphs, input layout, slot state, buckets, runner
+    /// policy, content staging, draft-retention flags, and recurrent-state handle — exchanged
+    /// atomically with `prepared` / `kept` on shape switches.
+    active: Form,
     /// How the forwards of each function of a model of blocks are partitioned: the axes of the
     /// function's block and the rank's groups along them, which every forward of the function
     /// binds first (`process::ranks::blocks::partitionings`); empty for a whole model, whose
     /// runner binds its worker group's one axis once.
     partitionings:
         std::collections::BTreeMap<String, crate::process::topology::ranks::Partitioning>,
-    config: StepConfig,
-    graphs: Graphs,
-    /// Where each input tensor lies in the input block.
-    layout: Layout,
-    /// The request slots' device state.
-    slots: Slots,
     /// The model's appended contexts, as the arena lends them, in class order: each one's page
     /// tables `[layers, slots + 1, width]` with their writable bits.
     cache: Vec<Blocks>,
-    /// Whether the writer of each appended context of [`ModelRunner::cache`] keeps a
-    /// verification's drafts in the step's entries under the model's kernels
-    /// ([`ModelRunner::keeps_drafts`]): the entries a strided step allocates and the commit
-    /// writes the standing drafts from (`hlse::progress::CommitEntries`).
-    drafts: Vec<bool>,
-    /// What the arena lends a model that keeps a recurrent state: what the serving shape's
-    /// forwards address the rows' pages in.
-    state: Option<State>,
     /// The bytes of the arena's region it holds now, which every step is staged with
     /// ([`Column::Bound`]): what its tables' entries may name.
     extent: crate::storage::pool::Extent,
@@ -353,13 +342,6 @@ pub struct ModelRunner {
     arena: Option<Arc<Mutex<crate::storage::pool::KvStorage>>>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
-    /// The buckets the runner states: the config's, or their capacity classes and the join
-    /// bucket for a member of an expert union. These are the shapes the base prepares; the
-    /// runner package captures those it replays ([`Policy`]).
-    buckets: Buckets,
-    /// The deployment's runner over the buckets: which are captured, and whether a step
-    /// replays one or executes now.
-    policy: Arc<Mutex<Policy>>,
     /// Whether the runner decided to execute the step [`ModelRunner::choose`] chose last
     /// rather than replay its graph.
     eager: Cell<bool>,
@@ -374,8 +356,6 @@ pub struct ModelRunner {
     regions: Option<Regions>,
     /// The stream the graphs replay on; `None` for graphs that hold no device.
     stream: Option<Stream>,
-    /// Generic content-keyed context state for encoding and prefill staging.
-    content: Option<ContentState>,
     /// The bytes of the input block of the step being prepared: a batch's columns are padded
     /// here, where a refusal costs nothing, before anything of the step is issued.
     inputs: Vec<u8>,
@@ -409,8 +389,7 @@ pub struct ModelRunner {
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
-/// for them (module documentation, "Shapes"), as the fields of [`ModelRunner`] of the same
-/// names, which a switch exchanges whole.
+/// for them (module documentation, "Shapes"), which a switch exchanges whole.
 struct Form {
     model: Arc<crate::package::PackageModel>,
     config: StepConfig,
@@ -421,13 +400,31 @@ struct Form {
     policy: Arc<Mutex<Policy>>,
     content: Option<ContentState>,
     /// Whether the writer of each appended context keeps a verification's drafts under the
-    /// shape's model's kernels, as [`ModelRunner::drafts`].
+    /// shape's model's kernels.
     drafts: Vec<bool>,
     /// What the shape's forwards address a recurrent state through, with the step pages the
     /// shape holds of its own when it steps through more than the arena laid out
     /// (`ModelRunner::shape_state`). Declared after `graphs`, so a shape's graphs are released
     /// before the pages they were captured over.
     state: Option<State>,
+}
+
+impl Form {
+    /// Clones this shape's shared views onto `graphs` with `model` for a capture/planning instance.
+    fn for_capture(&self, model: Arc<crate::package::PackageModel>, graphs: Graphs) -> Self {
+        Self {
+            model,
+            config: self.config.clone(),
+            graphs,
+            layout: self.layout.clone(),
+            slots: self.slots.shared(),
+            buckets: self.buckets.clone(),
+            policy: Arc::clone(&self.policy),
+            content: self.content.clone(),
+            drafts: self.drafts.clone(),
+            state: self.state.clone(),
+        }
+    }
 }
 
 /// A step the runner launched and has not landed: what its landing reads beside its batch.
@@ -462,8 +459,6 @@ struct Landed(Mutex<Option<Result<Event<Completed, BatchOutput>>>>);
 struct Landing {
     flight: Flight,
     batch: Arc<ScheduleOutput>,
-    /// The point behind the copy of the step's outputs to the host.
-    event: platform::Watch,
     /// The pending work of the copies that started with this batch, observed here on the lander
     /// thread rather than on the worker thread, which issues the next steps meanwhile.
     copies: Option<Event<platform::Pending>>,
@@ -475,18 +470,15 @@ struct Landing {
 impl Landing {
     /// Waits until the device completed the step, its outputs reached the host, and this batch's
     /// own copies completed; assembles the batch's output, leaves it for the settling turn, and
-    /// wakes the worker. The wait holds nothing the worker takes: it issues the next steps' reads
-    /// meanwhile, and the read takes the readback once the outputs are there.
+    /// wakes the worker. Both device waits and host decoding run completely lock-free so the
+    /// worker thread never contends on `self.readback` while issuing subsequent steps.
     fn land(self) {
-        // A failed wait is the read's to report: it waits on the same event, and the device's
-        // failure fails the batch there.
-        let _ = self.event.synchronize();
+        let landed_output = land(&self.readback, &self.batch, self.flight);
         let copied = self
             .copies
             .unwrap_or_else(Event::empty)
             .wait()
             .map_err(Error::from);
-        let landed_output = land(&mut lock(&self.readback), &self.batch, self.flight);
         // The batch's end is the step's joined with its copies'.
         let output = landed_output.and_then(|output| {
             let copied = copied?;
@@ -498,11 +490,11 @@ impl Landing {
 }
 
 /// Lands `flight`, the step a runner launched for `batch`: waits until the device completed it
-/// and its outputs reached `readback`'s host memory, and assembles one `CallOutput` per call, in
-/// the batch's order, a refused call's as a failure (step 8 of the module documentation, but
-/// for the copies the batch took). Returns the outputs with the observed end of the step.
+/// and its outputs reached `readback`'s host memory (without holding `readback`'s mutex), and
+/// assembles one `CallOutput` per call, in the batch's order, a refused call's as a failure.
+/// Returns the outputs with the observed end of the step.
 fn land(
-    readback: &mut Readback,
+    readback: &Mutex<Readback>,
     batch: &ScheduleOutput,
     flight: Flight,
 ) -> Result<Event<Completed, BatchOutput>> {
@@ -517,17 +509,17 @@ fn land(
         timing,
     } = flight;
 
-    let observed = readback.read_with(pending, |read| {
+    let observed = pending.read_with(readback, |read| {
         let read = commit::read(&bucket, candidates, read)?;
         let calls = commit::calls_output(&batch.columns, &bucket, vocabulary, candidates, &read)?;
         Ok((calls, read.refused.to_vec()))
     })?;
     let (end, (mut calls, denied)) = observed.split();
     let landed = *end.value();
-    if let Some((start_ev, end_ev, launch_done)) = timing
-        && let Some((queue_delay_s, gpu_exec_s, inter_step_gap_s)) =
-            readback.complete_timing(start_ev, end_ev, launch_done, landed)
-    {
+    let gpu_timing = timing.and_then(|(start_ev, end_ev, launch_done)| {
+        lock(readback).complete_timing(start_ev, end_ev, launch_done, landed)
+    });
+    if let Some((queue_delay_s, gpu_exec_s, inter_step_gap_s)) = gpu_timing {
         crate::profiling::stats::record_gpu_step(
             queue_delay_s,
             gpu_exec_s,
@@ -578,10 +570,11 @@ impl ModelRunner {
         let Some(partitioning) = self.partitionings.get(function) else {
             return Ok(());
         };
-        self.graphs
+        self.active
+            .graphs
             .set_axes(partitioning.members.clone())
             .map_err(|error| Error::Invariant(format!("binding {function}'s axes: {error}")))?;
-        self.model.partition(Some(partitioning.axes.clone()));
+        self.active.model.partition(Some(partitioning.axes.clone()));
         Ok(())
     }
 }
@@ -591,7 +584,11 @@ impl ModelRunner {
     /// extent now, then the first byte and the end of the mapped step pages its state's spare
     /// pages lie in (none for a runner of no recurrent state, which keeps no spare page).
     fn bounds(&self) -> [u64; stage::BOUNDS] {
-        let (first, end) = self.state.as_ref().map_or((0, 0), |state| state.steps);
+        let (first, end) = self
+            .active
+            .state
+            .as_ref()
+            .map_or((0, 0), |state| state.steps);
         [self.extent.bytes(), first, end]
     }
 
@@ -599,19 +596,25 @@ impl ModelRunner {
     /// holds no token, so its routed layers dispatch no route.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
         let joined = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
-        let idle = stage::idle(&joined, self.config.page_size, self.config.max_kv_len);
+        let idle = stage::idle(
+            &joined,
+            self.active.config.page_size,
+            self.active.config.max_kv_len,
+        );
         stage::fill(
             (
-                &self.layout,
-                self.config.slots,
-                self.model.vocabulary(),
+                &self.active.layout,
+                self.active.config.slots,
+                self.active.model.vocabulary(),
                 self.bounds(),
             ),
             &idle,
             &joined,
             columns,
         )?;
-        self.layout.put(columns, Column::LiveTokens, &[0_u32])
+        self.active
+            .layout
+            .put(columns, Column::LiveTokens, &[0_u32])
     }
 
     /// The bytes of the input tensors of a runner under `config`, whatever its model: the
@@ -762,26 +765,28 @@ impl ModelRunner {
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
         let drafts = Self::keeps_drafts(&model, &cache)?;
         let runner = Self {
-            buckets,
-            policy: Arc::new(Mutex::new(policy)),
-            eager: Cell::new(false),
-            cached_decision: RefCell::new(None),
+            active: Form {
+                model,
+                config,
+                graphs,
+                layout,
+                slots,
+                buckets,
+                policy: Arc::new(Mutex::new(policy)),
+                content: None,
+                drafts,
+                state,
+            },
             partitionings: std::collections::BTreeMap::new(),
-            model,
-            config,
-            graphs,
-            layout,
-            slots,
             cache,
-            drafts,
-            state,
             extent,
             arena: None,
             page_work: None,
+            eager: Cell::new(false),
+            cached_decision: RefCell::new(None),
             union: None,
             regions: None,
             stream,
-            content: None,
             inputs: Vec::new(),
             readback,
             flights: VecDeque::new(),
@@ -793,11 +798,11 @@ impl ModelRunner {
         };
 
         // Every input tensor lies inside the block the graphs were made for.
-        let block = runner.layout.bytes() as usize;
-        if runner.graphs.input(0, block, DType::U8).is_err() {
+        let block = runner.active.layout.bytes() as usize;
+        if runner.active.graphs.input(0, block, DType::U8).is_err() {
             return Err(Error::Invalid(format!(
                 "the graphs hold fewer than the {} bytes of the runner's input tensors",
-                runner.layout.bytes()
+                runner.active.layout.bytes()
             )));
         }
         Ok(runner)
@@ -825,13 +830,17 @@ impl ModelRunner {
     /// [`Error::Invalid`] for a model without a content-keyed context; the driver's refusal of the
     /// allocation.
     pub(crate) fn set_content(&mut self) -> Result<()> {
-        let content = ContentState::new(&self.model, self.layout.tokens(), self.stream.as_ref())?;
+        let content = ContentState::new(
+            &self.active.model,
+            self.active.layout.tokens(),
+            self.stream.as_ref(),
+        )?;
 
         let function = content.function().to_owned();
-        if !self.config.functions.iter().any(|f| f == &function) {
-            self.config.functions.push(function);
+        if !self.active.config.functions.iter().any(|f| f == &function) {
+            self.active.config.functions.push(function);
         }
-        self.content = Some(content);
+        self.active.content = Some(content);
         Ok(())
     }
 
@@ -839,8 +848,13 @@ impl ModelRunner {
     /// runner's stream ahead of the batch's inputs and replay, after clearing the marks an earlier
     /// batch set ([`ContentState::encode`]); nothing for a runner of no content staging.
     fn place_content(&mut self, batch: &ScheduleOutput) -> Result<()> {
-        match self.content.as_mut() {
-            Some(content) => content.encode(&self.model, &self.graphs, self.stream.as_ref(), batch),
+        match self.active.content.as_mut() {
+            Some(content) => content.encode(
+                &self.active.model,
+                &self.active.graphs,
+                self.stream.as_ref(),
+                batch,
+            ),
             None => Ok(()),
         }
     }
@@ -860,44 +874,50 @@ impl ModelRunner {
     /// [`Error::Unsupported`] for a runner of a bucket of a stride above one, whose rows the
     /// members' agreement does not step together.
     pub(crate) fn join_union(&mut self, member: Member) -> Result<()> {
-        if self.layout.width() > 1 {
+        if self.active.layout.width() > 1 {
             return Err(Error::Unsupported(
                 "a step of several tokens a row continued from the device, of a model whose \
                  experts are split across ranks"
                     .into(),
             ));
         }
-        let (_, tokens) = self.config.buckets.bounds();
-        if self.model.experts().is_none() || member.capacity() < tokens {
+        let (_, tokens) = self.active.config.buckets.bounds();
+        if self.active.model.experts().is_none() || member.capacity() < tokens {
             return Err(Error::Invalid(format!(
                 "an expert union whose members send at most {} rows a step, for a model that \
                  routes {} and buckets of up to {tokens} tokens",
                 member.capacity(),
-                match self.model.experts() {
+                match self.active.model.experts() {
                     Some(_) => "experts",
                     None => "no experts",
                 }
             )));
         }
-        if !self.graphs.buckets().is_empty() {
+        if !self.active.graphs.buckets().is_empty() {
             return Err(Error::Invalid(
                 "a runner joins an expert union before its buckets are captured".into(),
             ));
         }
 
-        self.buckets = plan::union_buckets(&Policy::plan_expert_buckets(
-            (self.model.builtins(), self.model.module().as_ref()),
-            &self.config.buckets,
+        self.active.buckets = plan::union_buckets(&Policy::plan_expert_buckets(
+            (
+                self.active.model.builtins(),
+                self.active.model.module().as_ref(),
+            ),
+            &self.active.config.buckets,
             member.capacity(),
             member.beside(),
         )?)?;
-        self.policy = Arc::new(Mutex::new(Policy::new(
-            (self.model.builtins(), self.model.module().as_ref()),
-            self.buckets.iter(),
+        self.active.policy = Arc::new(Mutex::new(Policy::new(
+            (
+                self.active.model.builtins(),
+                self.active.model.module().as_ref(),
+            ),
+            self.active.buckets.iter(),
         )?));
         // A union's members meet in each step's agreement; a capture runs no exchange, and a
         // planning walk issues none, so no forward meets the members on its own.
-        self.graphs.set_exchange(member.transport(), None);
+        self.active.graphs.set_exchange(member.transport(), None);
         self.regions = Some(member.regions());
         self.union = Some(member);
         Ok(())
@@ -927,13 +947,13 @@ impl ModelRunner {
         let mut config = StepConfig {
             buckets: options.buckets.clone(),
             candidates: options.candidates,
-            ..self.config.clone()
+            ..self.active.config.clone()
         };
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
         }
         config.functions = Self::served_functions(&config.buckets, model);
-        if let Some(content) = &self.content {
+        if let Some(content) = &self.active.content {
             let function = content.function();
             if !config.functions.iter().any(|f| f == function) {
                 config.functions.push(function.to_owned());
@@ -962,8 +982,12 @@ impl ModelRunner {
 
         let stream = if device { self.stream.as_ref() } else { None };
         let serving = match device {
-            true => self.slots.with_rows(layout.logits() as u32)?,
-            false => self.slots.shared().with_rows(layout.logits() as u32)?,
+            true => self.active.slots.with_rows(layout.logits() as u32)?,
+            false => self
+                .active
+                .slots
+                .shared()
+                .with_rows(layout.logits() as u32)?,
         };
         // A shape whose rows continue from more next input tokens than the slots' future holds
         // (a generation that starts speculating, or speculates over more drafts), or whose
@@ -984,6 +1008,7 @@ impl ModelRunner {
             )));
         }
         let content = self
+            .active
             .content
             .as_ref()
             .map(|content| content.with_tokens(model, layout.tokens(), stream))
@@ -1026,21 +1051,21 @@ impl ModelRunner {
     /// larger than the serving one, and the constants of its recurrent state with the step pages
     /// it holds of its own when it steps through more than the arena laid out.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
-        let vocabulary = self.model.vocabulary();
+        let vocabulary = self.active.model.vocabulary();
         let rows = shape.layout.logits() as u32;
-        let bans = if rows == self.layout.logits() as u32 {
+        let bans = if rows == self.active.layout.logits() as u32 {
             0
         } else {
             Slots::ban_bytes(vocabulary, rows)
         };
         let width = shape.layout.width() as u32;
         let distributed = shape.model.keeps_distributions();
-        let future = match self.slots.holds_less(width, distributed) {
-            true => self.slots.future_bytes(width, distributed),
+        let future = match self.active.slots.holds_less(width, distributed) {
+            true => self.active.slots.future_bytes(width, distributed),
             false => 0,
         };
-        let content = match &self.content {
-            Some(_) if shape.layout.tokens() > self.layout.tokens() => {
+        let content = match &self.active.content {
+            Some(_) if shape.layout.tokens() > self.active.layout.tokens() => {
                 ContentState::staging_bytes(&shape.model, shape.layout.tokens())?
             }
             _ => 0,
@@ -1099,43 +1124,22 @@ impl ModelRunner {
 
     /// A forward instance of the runner computing with `shape` (`Runner::capturer`).
     fn instance(&self, shape: Form) -> Self {
-        let Form {
-            model,
-            config,
-            graphs,
-            layout,
-            slots,
-            buckets,
-            policy,
-            content,
-            drafts,
-            state,
-        } = shape;
         // The instance's launches lease the arena as the runner's do.
-        graphs.lend_arena(self.extent.clone());
+        shape.graphs.lend_arena(self.extent.clone());
 
         Self {
+            active: shape,
             // A capturer partitions each function's forwards as its runner does.
             partitionings: self.partitionings.clone(),
-            model,
-            config,
-            graphs,
-            layout,
-            slots,
             cache: self.cache.clone(),
-            drafts,
-            state,
             extent: self.extent.clone(),
             arena: None,
             page_work: None,
-            buckets,
-            policy,
             eager: Cell::new(false),
             cached_decision: RefCell::new(None),
             union: None,
             regions: self.regions.clone(),
             stream: None,
-            content,
             inputs: Vec::new(),
             readback: None,
             flights: VecDeque::new(),
@@ -1147,33 +1151,25 @@ impl ModelRunner {
         }
     }
 
-    /// Exchanges the serving shape's fields with `shape`'s: the runner serves `shape` from its
-    /// next step on, and `shape` holds what served.
+    /// Exchanges the serving shape with `shape`: the runner serves `shape` from its next step on,
+    /// and `shape` holds what served.
     fn exchange(&mut self, shape: &mut Form) {
-        std::mem::swap(&mut self.model, &mut shape.model);
-        std::mem::swap(&mut self.config, &mut shape.config);
-        std::mem::swap(&mut self.graphs, &mut shape.graphs);
-        std::mem::swap(&mut self.layout, &mut shape.layout);
-        std::mem::swap(&mut self.slots, &mut shape.slots);
-        std::mem::swap(&mut self.buckets, &mut shape.buckets);
-        std::mem::swap(&mut self.policy, &mut shape.policy);
-        std::mem::swap(&mut self.content, &mut shape.content);
-        std::mem::swap(&mut self.drafts, &mut shape.drafts);
-        std::mem::swap(&mut self.state, &mut shape.state);
+        std::mem::swap(&mut self.active, shape);
         *self.cached_decision.borrow_mut() = None;
     }
 
     /// The head of input tensor `column`, as `shape`.
     fn column(&self, column: Column, shape: impl Into<Shape>) -> Result<Tensor> {
-        self.graphs
-            .input(self.layout.offset(column), shape, column.dtype())
+        self.active
+            .graphs
+            .input(self.active.layout.offset(column), shape, column.dtype())
     }
 
     /// The outputs a step that reports scores has its `rows` chosen tokens scored into: their
     /// log-probabilities and ranks, and each row's `max_logprobs` most likely candidates when the
     /// runner reports any.
     pub(crate) fn scores(&self, rows: usize) -> Result<Scores> {
-        let candidates = self.config.candidates as usize;
+        let candidates = self.active.config.candidates as usize;
         Ok(Scores {
             logprobs: ops::empty(rows, DType::F32)?,
             ranks: ops::empty(rows, DType::I32)?,
@@ -1216,6 +1212,58 @@ impl ModelRunner {
         Ok(scores.into_outputs())
     }
 
+    /// Effective batch shape for bucket matching: a progress step lays its rows out at a stride
+    /// sized to its longest row (`Bucket::holds`).
+    pub(super) fn effective_shape(batch: &ScheduleOutput) -> BatchShape {
+        let shape = &batch.shape;
+        if shape.mode.progress {
+            let longest = batch
+                .columns
+                .rows
+                .query_offsets
+                .windows(2)
+                .map(|span| u32::try_from(span[1] - span[0]).unwrap_or(0))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let rows = batch.columns.calls() as u32;
+            BatchShape::step(shape.function.clone(), shape.mode, rows, rows * longest)
+        } else {
+            shape.clone()
+        }
+    }
+
+    /// Queries the deployment's runner policy for `batch` when applicable (non-union step with a
+    /// policy shape), optionally reusing or populating `self.cached_decision`.
+    pub(super) fn decide_policy(
+        &self,
+        batch: &ScheduleOutput,
+        shape: &BatchShape,
+        use_cache: bool,
+    ) -> Result<Option<Decision>> {
+        if self.union.is_some() || policy::batch_shape(shape).is_none() {
+            return Ok(None);
+        }
+        let function = shape.function.as_ref();
+        let tokens = batch.columns.tokens() as u32;
+        let id = batch.id.0 as u32;
+        if use_cache {
+            let mut slot = self.cached_decision.borrow_mut();
+            if let Some((cached_id, decision)) = slot.take()
+                && cached_id == batch.id.0
+            {
+                return Ok(Some(decision));
+            }
+        }
+        let decision = lock(&self.active.policy)
+            .run(function, tokens, &batch.requests, id)?
+            .of(function, id)?;
+        if !use_cache {
+            *self.cached_decision.borrow_mut() = Some((batch.id.0, decision.clone()));
+        }
+        Ok(Some(decision))
+    }
+
     /// Checks `batch` against what the runner serves and returns the smallest captured bucket
     /// that holds it.
     fn choose(&self, batch: &ScheduleOutput) -> Result<Bucket> {
@@ -1231,7 +1279,8 @@ impl ModelRunner {
         batch.check()?;
 
         // The page size and the key bound are part of every captured launch.
-        if columns.page_size != self.config.page_size || columns.max_kv_len > self.config.max_kv_len
+        if columns.page_size != self.active.config.page_size
+            || columns.max_kv_len > self.active.config.max_kv_len
         {
             return Err(Error::Invalid(format!(
                 "batch {} states pages of {} tokens under a key bound of {}, and the runner's \
@@ -1239,8 +1288,8 @@ impl ModelRunner {
                 batch.id.0,
                 columns.page_size,
                 columns.max_kv_len,
-                self.config.page_size,
-                self.config.max_kv_len
+                self.active.config.page_size,
+                self.active.config.max_kv_len
             )));
         }
 
@@ -1249,7 +1298,7 @@ impl ModelRunner {
         // Image rows are placed by the prefill of a runner given a content staging, and work the
         // runner states no bucket for is refused by its name, never served as text.
         let prefill = !shape.is_decode();
-        if !columns.vision.is_empty() && (self.content.is_none() || !prefill) {
+        if !columns.vision.is_empty() && (self.active.content.is_none() || !prefill) {
             return Err(Error::Unsupported(format!(
                 "batch {} carries content rows, which this runner places only in a prefill and \
                  only when it is lent a content buffer",
@@ -1257,57 +1306,24 @@ impl ModelRunner {
             )));
         }
 
-        // A progress step lays its rows out at a stride: it is held by a bucket of as many rows
-        // whose stride holds its longest row (`Bucket::holds`).
-        let shape = match shape.mode.progress {
-            true => {
-                let longest = columns
-                    .rows
-                    .query_offsets
-                    .windows(2)
-                    .map(|span| u32::try_from(span[1] - span[0]).unwrap_or(0))
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                let rows = columns.calls() as u32;
-                BatchShape::step(shape.function.clone(), shape.mode, rows, rows * longest)
-            }
-            false => shape.clone(),
-        };
+        let shape = Self::effective_shape(batch);
 
         // The deployment's runner decides how the step executes: by a graph it captured, or
         // now at the smallest prepared shape that holds it. A member of an expert union replays
         // the capacity class its members agree, which is the base's.
         self.eager.set(false);
-        if self.union.is_none() && policy::batch_shape(&shape).is_some() {
-            let function = shape.function.as_ref();
-            let tokens = columns.tokens() as u32;
-            let id = batch.id.0 as u32;
-            let cached = {
-                let mut slot = self.cached_decision.borrow_mut();
-                match slot.take() {
-                    Some((cached_id, decision)) if cached_id == batch.id.0 => Some(decision),
-                    _ => None,
-                }
-            };
-            let decision = match cached {
-                Some(decision) => decision,
-                None => lock(&self.policy)
-                    .run(function, tokens, &batch.requests, id)?
-                    .of(function, id)?,
-            };
-
+        if let Some(decision) = self.decide_policy(batch, &shape, true)? {
             return match decision {
                 Decision::Replay(graph) => {
                     let replays = |bucket: &Bucket| {
                         bucket.holds(&shape)
                             && policy::shape(bucket).is_some_and(|held| held == graph)
                     };
-                    match self.graphs.select(replays) {
+                    match self.active.graphs.select(replays) {
                         Some(bucket) => Ok(bucket),
                         // The graph's shape holds the batch and the worker has not captured
                         // it yet: the base's state, not the runner's choice.
-                        None if self.buckets.iter().any(replays) => Err(Error::State(
+                        None if self.active.buckets.iter().any(replays) => Err(Error::State(
                             "the bucket of the graph the runner replays is not captured",
                         )),
                         None => Err(Error::Invalid(format!(
@@ -1319,13 +1335,14 @@ impl ModelRunner {
                 }
                 Decision::Execute => {
                     self.eager.set(true);
-                    self.buckets
+                    self.active
+                        .buckets
                         .iter()
                         .filter(|bucket| bucket.holds(&shape))
                         .min()
                         .cloned()
                         .ok_or_else(|| {
-                            let (rows, tokens) = self.buckets.bounds();
+                            let (rows, tokens) = self.active.buckets.bounds();
                             Error::Invalid(format!(
                                 "no prepared bucket holds {shape}: the runner's buckets top at \
                                  {rows} rows and {tokens} tokens"
@@ -1335,10 +1352,11 @@ impl ModelRunner {
             };
         }
 
-        self.graphs
+        self.active
+            .graphs
             .select(|bucket| bucket.holds(&shape))
             .ok_or_else(|| {
-                let stated = &self.config.buckets;
+                let stated = &self.active.config.buckets;
 
                 match stated.select(&shape) {
                     Some(bucket) => Error::State(match bucket.is_decode() {
@@ -1363,7 +1381,7 @@ impl ModelRunner {
         stage::refusals(
             &batch.columns.rows,
             tables,
-            self.config.page_size,
+            self.active.config.page_size,
             self.cache.len() as u32,
         )
         .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))
@@ -1388,9 +1406,9 @@ impl ModelRunner {
     ) -> Result<Vec<u32>> {
         stage::fill(
             (
-                &self.layout,
-                self.config.slots,
-                self.model.vocabulary(),
+                &self.active.layout,
+                self.active.config.slots,
+                self.active.model.vocabulary(),
                 self.bounds(),
             ),
             &batch.columns,
@@ -1400,7 +1418,7 @@ impl ModelRunner {
     }
 
     fn fill_inputs(&mut self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<Vec<u32>> {
-        self.inputs.resize(self.layout.bytes() as usize, 0);
+        self.inputs.resize(self.active.layout.bytes() as usize, 0);
         let mut inputs = std::mem::take(&mut self.inputs);
         let result = self.fill_inputs_into(batch, bucket, &mut inputs);
         self.inputs = inputs;
@@ -1410,9 +1428,10 @@ impl ModelRunner {
     /// Fills `batch`'s columns directly into the pinned `InputBuffer` slot prepared for `bucket`,
     /// eliminating the intermediate `self.inputs` memcpy on the hot serving path.
     fn prepare_direct_inputs(&self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<Vec<u32>> {
-        let active = self.layout.active_bytes(bucket);
+        let active = self.active.layout.active_bytes(bucket);
         let mut masks = Vec::new();
-        self.graphs
+        self.active
+            .graphs
             .prepare_inputs_sized(self.writer(bucket), bucket, active, |block| {
                 masks = self.fill_inputs_into(batch, bucket, block)?;
                 Ok(())
@@ -1425,8 +1444,9 @@ impl ModelRunner {
     fn write_inputs(&self, bucket: &Bucket) -> Result<()> {
         // The meta forward that writes the host values computes over the serving cache: a
         // forward's host values follow from the bucket alone.
-        let active = self.layout.active_bytes(bucket);
-        self.graphs
+        let active = self.active.layout.active_bytes(bucket);
+        self.active
+            .graphs
             .prepare_inputs_sized(self.writer(bucket), bucket, active, |block| {
                 block.copy_from_slice(&self.inputs[..block.len()]);
                 Ok(())
@@ -1447,7 +1467,7 @@ impl ModelRunner {
             return self;
         }
 
-        let at = self.graphs.computes_at(bucket);
+        let at = self.active.graphs.computes_at(bucket);
         match (&self.next_model, &self.kept_model) {
             (Some((number, next)), _) if *number == at => &**next,
             (_, Some((number, kept))) if at < *number => &**kept,
@@ -1468,21 +1488,12 @@ impl ModelRunner {
     ) -> Result<Box<ModelRunner>> {
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),
-            self.buckets.iter(),
+            self.active.buckets.iter(),
         )?;
         let drafts = Self::keeps_drafts(model, &self.cache)?;
-        let shape = Form {
-            model: Arc::clone(model),
-            config: self.config.clone(),
-            graphs,
-            layout: self.layout.clone(),
-            slots: self.slots.shared(),
-            buckets: self.buckets.clone(),
-            policy: Arc::new(Mutex::new(policy)),
-            content: self.content.clone(),
-            drafts,
-            state: self.state.clone(),
-        };
+        let mut shape = self.active.for_capture(Arc::clone(model), graphs);
+        shape.policy = Arc::new(Mutex::new(policy));
+        shape.drafts = drafts;
 
         Ok(Box::new(self.instance(shape)))
     }
@@ -1490,9 +1501,9 @@ impl ModelRunner {
     /// Exchanges the model and the runner policy the runner serves with `other`'s: what a switch
     /// of models, and its rollback, does ([`Runner::switch_model`]).
     fn exchange_model(&mut self, other: &mut ModelRunner) {
-        std::mem::swap(&mut self.model, &mut other.model);
-        std::mem::swap(&mut self.policy, &mut other.policy);
-        std::mem::swap(&mut self.drafts, &mut other.drafts);
+        std::mem::swap(&mut self.active.model, &mut other.active.model);
+        std::mem::swap(&mut self.active.policy, &mut other.active.policy);
+        std::mem::swap(&mut self.active.drafts, &mut other.active.drafts);
     }
 
     /// One step of a member with no batch of its own: the join of the step `batch` asks it to
@@ -1518,10 +1529,11 @@ impl ModelRunner {
         };
         // Key the union's collective launch barrier on `agreed.round` so this rank waits for
         // sibling union members to finish lazy graph instantiation before calling `cuGraphLaunch`.
-        self.graphs.set_align_step(agreed.round);
+        self.active.graphs.set_align_step(agreed.round);
 
         let launched = (|| -> Result<Instant> {
             let join_bucket = self
+                .active
                 .buckets
                 .iter()
                 .find(|bucket| bucket.is_expert_join())
@@ -1532,20 +1544,21 @@ impl ModelRunner {
                         batch.id.0
                     ))
                 })?;
-            let bucket = at_capacity(&self.graphs, &join_bucket, agreed)?;
+            let bucket = at_capacity(&self.active.graphs, &join_bucket, agreed)?;
             if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
                 member.write(agreed.capacity, stream)?;
             }
 
-            self.graphs
+            self.active
+                .graphs
                 .prepare_inputs(&*self, &bucket, |columns| self.join_inputs(columns))?;
 
             let launched = Instant::now();
-            self.graphs.replay(&bucket)?;
+            self.active.graphs.replay(&bucket)?;
             Ok(launched)
         })()
-        .inspect_err(|_| self.graphs.abort_pending_launch(None))?;
-        let end = self.graphs.observe()?;
+        .inspect_err(|_| self.active.graphs.abort_pending_launch(None))?;
+        let end = self.active.graphs.observe()?;
 
         Ok(end.map(|()| BatchOutput {
             calls: Vec::new(),
@@ -1668,8 +1681,8 @@ impl ModelRunner {
         (rows, tokens, stride): (usize, usize, usize),
         pages: &mut [Blocks],
     ) -> Result<Prepared> {
-        let page = self.config.page_size;
-        let state = match &self.state {
+        let page = self.active.config.page_size;
+        let state = match &self.active.state {
             Some(state) => {
                 let slot_rows = self.column(Column::SlotRows, rows)?;
                 // A step of a stride above one keeps the state after each of its tokens in its
@@ -1683,7 +1696,7 @@ impl ModelRunner {
                 let spares = match &state.spares {
                     Some(spares) => spares.clone(),
                     None => ops::empty(
-                        (state.aligns.dim(0)?, self.config.slots as usize, 0),
+                        (state.aligns.dim(0)?, self.active.config.slots as usize, 0),
                         DType::I64,
                     )?,
                 };
@@ -1701,15 +1714,18 @@ impl ModelRunner {
         let mut first = None;
         for (index, context) in pages.iter_mut().enumerate() {
             let state = state.as_ref().filter(|_| index == 0);
-            let (prepared, slots) =
-                self.prepare_over((rows, tokens), (self.slots.lengths(), context, page), state)?;
+            let (prepared, slots) = self.prepare_over(
+                (rows, tokens),
+                (self.active.slots.lengths(), context, page),
+                state,
+            )?;
             context.slots = Some(slots);
             // A verification keeps each token's unquantized entry of every field stored in E4M3
             // with per-page scales, which the commit writes the standing drafts from
             // (`hlse::progress::CommitEntries`): the step's own memory, from its forward to
             // its commit. A context whose writer keeps no drafts (the unit-scale E4M3 write)
             // has none, and the commit moves its standing entries as stored.
-            context.entries = match stride > 1 && self.drafts[index] {
+            context.entries = match stride > 1 && self.active.drafts[index] {
                 true => {
                     let layers = context.layers();
                     context
@@ -1787,8 +1803,8 @@ impl ModelRunner {
         let slots = ops::empty((layers, tokens), DType::I64)?;
         // A drafter that draws its drafts draws each of the drafts a slot's next step holds
         // after a token by a draw of its own (`PrepareArgs::draws`).
-        let draft_draws = match self.model.draws_drafts() {
-            true => self.layout.width().saturating_sub(1),
+        let draft_draws = match self.active.model.draws_drafts() {
+            true => self.active.layout.width().saturating_sub(1),
             false => 0,
         };
         let draws = ops::empty((2 + draft_draws, tokens), DType::F32)?;
@@ -1817,7 +1833,7 @@ impl ModelRunner {
         let (spares, stepped) = match state {
             Some(state) => (state.spares.clone(), state.strided),
             None => (
-                ops::empty((0, self.config.slots as usize, 0), DType::I64)?,
+                ops::empty((0, self.active.config.slots as usize, 0), DType::I64)?,
                 false,
             ),
         };
@@ -1827,10 +1843,10 @@ impl ModelRunner {
 
         ops::call::<ops::progress::PrepareInputs>(ops::progress::PrepareArgs {
             lengths: ops::operand(lengths)?,
-            future: ops::operand(self.slots.future())?,
-            future_parents: ops::operand(self.slots.parents())?,
-            logical: ops::operand(self.slots.logical())?,
-            sampling: ops::operand(self.slots.sampling())?,
+            future: ops::operand(self.active.slots.future())?,
+            future_parents: ops::operand(self.active.slots.parents())?,
+            logical: ops::operand(self.active.slots.logical())?,
+            sampling: ops::operand(self.active.slots.sampling())?,
             rows: ops::operand(&self.column(Column::Progress, (rows, stage::PROGRESS_FIELDS))?)?,
             staged: ops::operand(&self.column(Column::StagedIds, tokens)?)?,
             staged_positions: ops::operand(&self.column(Column::Positions, tokens)?)?,
@@ -1857,7 +1873,7 @@ impl ModelRunner {
             bound: ops::operand(&self.column(Column::Bound, stage::BOUNDS)?)?,
             state_bytes: ops::operand(&state_bytes)?,
             spares: ops::operand(&spares)?,
-            rotation: ops::operand(self.slots.rotation())?,
+            rotation: ops::operand(self.active.slots.rotation())?,
             step_pages: ops::operand(&step_pages)?,
             align: context.layout.align,
             page_bytes: context.layout.bytes,

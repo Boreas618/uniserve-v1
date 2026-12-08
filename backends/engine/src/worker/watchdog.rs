@@ -2,7 +2,7 @@
 //!
 //! The control thread serves its channels and never waits for a job. Each of its waits ends, at the
 //! latest, when the job in flight longest reaches the stall bound (`worker_config.watchdog_timeout`):
-//! a job in flight that long is reported (`crate::executor::peers::messages::Stall`) with the batch
+//! a job in flight that long is reported ([`Stall`]) with the batch
 //! it belongs to, and the channels go on being served. A job is in flight from the moment its
 //! worker takes it until its submission completes ([`Queue::in_flight`](super::Queue::in_flight)):
 //! the worker stopped inside it, such as a driver call that does not return or a collective whose
@@ -36,14 +36,7 @@ pub(crate) struct Stall {
     /// admission or output wait it is. `None` for a job of no batch, such
     /// as a lifecycle command's work.
     pub batch_id: Option<u64>,
-    /// Call kind of that batch (for example `prefill`).
-    pub route: Option<String>,
-    /// Import path of the library method the job calls; `None` for a job
-    /// that calls none, such as a copy or a wait.
-    pub method: Option<String>,
-    /// How long the job has run, in milliseconds: since its submission, or
-    /// since the builder thread completed the job before it, whichever is
-    /// later.
+    /// How long the job has run, in milliseconds.
     pub running_ms: u64,
 }
 
@@ -92,9 +85,9 @@ impl Watchdog {
         Ok(())
     }
 
-    /// The instant the control thread must look again: when the job in flight longest reaches
-    /// the stall bound. `None` while no job is in flight, when the control thread may wait for
-    /// its channels indefinitely.
+    /// The instant the control thread must look again: when the oldest unreported job in flight
+    /// reaches the stall bound. `None` while no unreported job is in flight, preventing a 0 ms
+    /// busy-spin after a stall has already been reported.
     ///
     /// `in_flight` holds, per rank of the process, when its worker took the job in flight and
     /// the job's batch.
@@ -102,16 +95,25 @@ impl Watchdog {
         &self,
         in_flight: &[Option<(Instant, Option<BatchId>)>],
     ) -> Option<Instant> {
-        Some(longest(in_flight)? + self.stall_bound)
+        let oldest = in_flight
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, job)| {
+                let (since, _) = (*job)?;
+                (self.reported.get(&rank) != Some(&since)).then_some(since)
+            })
+            .min()?;
+        Some(oldest + self.stall_bound)
     }
 
     /// The jobs in flight past the stall bound at `now` that were not reported yet, each as its
-    /// rank and the stall the control thread sends for it.
+    /// rank and the stall the control thread sends for it. Automatically prunes settled reports.
     pub(crate) fn stalls(
         &mut self,
         now: Instant,
         in_flight: &[Option<(Instant, Option<BatchId>)>],
     ) -> Vec<(usize, Stall)> {
+        self.settled(in_flight);
         let mut stalls = Vec::new();
 
         for (rank, job) in in_flight.iter().enumerate() {
@@ -128,10 +130,6 @@ impl Watchdog {
                 rank,
                 Stall {
                     batch_id: batch.map(|batch| batch.0),
-                    // The job belongs to this batch; its call kind and the runner method are the
-                    // scheduler's to add from the batch it submitted.
-                    route: None,
-                    method: None,
                     running_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 },
             ));
@@ -148,11 +146,6 @@ impl Watchdog {
                 .is_some_and(|job| job.is_some_and(|(taken, _)| taken == *since))
         });
     }
-}
-
-/// When the job in flight longest was taken.
-fn longest(in_flight: &[Option<(Instant, Option<BatchId>)>]) -> Option<Instant> {
-    in_flight.iter().flatten().map(|(since, _)| *since).min()
 }
 
 #[cfg(test)]
@@ -259,5 +252,37 @@ mod tests {
 
         watchdog.settled(&[None]);
         assert_eq!(watchdog.stalls(now, &in_flight).len(), 1);
+    }
+
+    #[test]
+    fn reported_stall_does_not_keep_deadline_in_the_past_and_stalls_auto_prunes_settled() {
+        let mut watchdog = watchdog();
+        let now = Instant::now();
+        let stalled_since = now - Duration::from_secs(16);
+        let active_since = now - Duration::from_secs(2);
+        let in_flight = [job(1, stalled_since), job(2, active_since)];
+
+        // Before reporting, the stalled rank dominates the deadline.
+        assert_eq!(
+            watchdog.deadline(&in_flight),
+            Some(stalled_since + Duration::from_secs(15))
+        );
+
+        // Once rank 0 is reported, deadline skips it so the control loop does not busy-spin at
+        // 0 ms; it advances to rank 1's future bound, or None when no unreported jobs remain.
+        assert_eq!(watchdog.stalls(now, &in_flight).len(), 1);
+        assert_eq!(
+            watchdog.deadline(&in_flight),
+            Some(active_since + Duration::from_secs(15))
+        );
+        assert_eq!(watchdog.deadline(&[job(1, stalled_since), None]), None);
+
+        // Calling `stalls` after rank 0 finishes auto-prunes its report without a manual `settled`.
+        assert!(
+            watchdog
+                .stalls(now, &[None, job(2, active_since)])
+                .is_empty()
+        );
+        assert_eq!(watchdog.stalls(now, &[job(1, stalled_since)]).len(), 1);
     }
 }

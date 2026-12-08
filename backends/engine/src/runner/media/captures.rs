@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hlse::request::Media;
+use ops::allocator::ALIGNMENT;
 use platform::Stream;
 use tensor::{DType, Tensor};
 
@@ -13,9 +14,6 @@ use crate::error::{Error, Result};
 use crate::package::PackageModel;
 use crate::storage::context::ContextLayout;
 use crate::storage::pool::KvStorage;
-
-/// The block every allocation of a context's allocator takes whole (`ops::Allocator`).
-pub(super) const BLOCK: u64 = 256;
 
 /// What a rank's profile run measured of its media calls ([`super::MediaRunner::profile`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,7 +151,7 @@ impl Captures {
             .map(|(dtype, extents)| {
                 (dtype.storage_bytes(extents.iter().product()).unwrap_or(0) as u64)
                     .max(1)
-                    .next_multiple_of(BLOCK)
+                    .next_multiple_of(ALIGNMENT)
             })
             .sum()
     }
@@ -224,13 +222,9 @@ pub(super) fn bytes(tensor: &Tensor) -> u64 {
 pub(super) fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> {
     let tensor = ops::empty(vec![values.len()], DType::U32)?;
     if let Some(stream) = stream {
-        // The source is read during the call; the destination is the tensor just allocated.
-        let bytes: Vec<u8> = values
-            .iter()
-            .flat_map(|value| value.to_ne_bytes())
-            .collect();
+        let bytes: &[u8] = bytemuck::cast_slice(values);
         let to = super::super::span(&tensor, bytes.len() as u64)?;
-        drop(platform::copy_from_host(&to, &bytes, stream)?);
+        platform::copy_from_host(&to, bytes, stream)?.wait()?;
     }
     Ok(tensor)
 }

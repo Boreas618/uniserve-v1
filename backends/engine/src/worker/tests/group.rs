@@ -276,22 +276,21 @@ fn completed_is_the_smallest_ended_sequence_over_the_ranks_and_passes_no_batch_r
     let (release, released) = crossbeam_channel::bounded::<()>(1);
     let (mut runners, kernels) = ranks(2, &log);
     runners[1].held = Some((vec![2], entered, released));
-    let (route, _, sequences) = group((runners, kernels), vec![(engine, 2)]);
+    let (route, workers, sequences) = group((runners, kernels), vec![(engine, 2)]);
     let word = || pool.register(2).load(Ordering::Acquire);
     assert_eq!(word(), 0);
 
     output_of(&route.submit(reading(1, 2)).unwrap());
     assert_eq!(word(), 1);
 
-    // Rank 1 is inside batch 2, which rank 0 has ended: the group's word stays at 1.
+    // Rank 1 is inside batch 2, which rank 0 has ended: the group's word stays at 1 even after
+    // rank 0 has finished both batch 2 and batch 3.
     let second = route.submit(reading(2, 2)).unwrap();
     assert_eq!(in_flight.recv_timeout(LONG), Ok(2));
     let third = route.submit(reading(3, 2)).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
-        assert_eq!(word(), 1, "completed passed a batch that has not ended");
-        assert_eq!(sequences.completed(), 1);
-    }
+    output_of(&workers[0].control("fence", Box::new(|_| Ok(()))).unwrap());
+    assert_eq!(word(), 1, "completed passed a batch that has not ended");
+    assert_eq!(sequences.completed(), 1);
 
     // Once every rank ended the batches, the word covers them, before their outputs are read.
     drop(release);
@@ -848,7 +847,7 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
     rank0.held = Some((vec![1, 3], entered_tx, release_rx));
     let rank1 = LoggingRunner::new("rank-1", "decode", Arc::clone(&kernels), &log);
 
-    let (route, _, sequences) = group((vec![rank0, rank1], kernels), Vec::new());
+    let (route, workers, sequences) = group((vec![rank0, rank1], kernels), Vec::new());
 
     let alone_on = |id: u64, rank: u32| {
         let mut b = batch(id, "decode", 1);
@@ -901,18 +900,14 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
     let sub3 = route.submit(alone_on(3, 0)).unwrap();
     let sub4 = route.submit(alone_on(4, 1)).unwrap();
     assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 3);
-    let deadline = Instant::now() + LONG;
-    while !entries(&log)
-        .iter()
-        .any(|line| line.starts_with("rank-1: execute 4"))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "rank 1 should run its own single-rank batch 4 concurrently with rank 0's batch 3: {:?}",
-            entries(&log)
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    output_of(&workers[1].control("fence", Box::new(|_| Ok(()))).unwrap());
+    assert!(
+        entries(&log)
+            .iter()
+            .any(|line| line.starts_with("rank-1: execute 4")),
+        "rank 1 should run its own single-rank batch 4 concurrently with rank 0's batch 3: {:?}",
+        entries(&log)
+    );
     drop(release_tx);
     let _ = output_of(&sub3);
     let _ = output_of(&sub4);

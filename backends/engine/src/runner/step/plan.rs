@@ -295,17 +295,14 @@ pub(crate) mod experts {
         /// [`Error::Invalid`] with the package's refusal; the transport's memory is then left to
         /// the process's exit while any surviving leases keep the module and host-group backing alive
         /// until dropped.
-        pub(crate) fn release(mut self) -> Result<()> {
-            // The member's own tensors over the transport's memory hold its leases: they go first,
-            // so the transport's release finds none but those of graphs still to be returned.
-            for region in &mut self.regions {
-                *region = ops::meta_at(
-                    ops::allocator::ALIGNMENT,
-                    region.dims().to_vec(),
-                    region.dtype(),
-                )?;
-            }
-            let Some(transport) = self.transport.take() else {
+        pub(crate) fn release(self) -> Result<()> {
+            // The member's own tensors over the transport's memory hold its leases: drop them
+            // first so the transport's release finds none but those of graphs still to be returned.
+            let Self {
+                regions, transport, ..
+            } = self;
+            drop(regions);
+            let Some(transport) = transport else {
                 return Ok(());
             };
             transport
@@ -553,12 +550,22 @@ pub(crate) mod experts {
 
         // SAFETY: the package states `bytes` readable bytes at `mine`.
         let value = unsafe { std::slice::from_raw_parts(mine.cast::<u8>(), bytes) };
-        let Ok(gathered) = group.all_gather_bytes(value) else {
-            return 1;
+        let gathered = match group.all_gather_bytes(value) {
+            Ok(gathered) => gathered,
+            Err(error) => {
+                tracing::warn!(%error, bytes, "expert exchange host-group all_gather failed");
+                return 1;
+            }
         };
 
         for (member, value) in gathered.iter().enumerate() {
             if value.len() != bytes {
+                tracing::warn!(
+                    member,
+                    expected = bytes,
+                    actual = value.len(),
+                    "expert exchange host-group all_gather returned mismatched byte count"
+                );
                 return 1;
             }
 
@@ -579,7 +586,13 @@ pub(crate) mod experts {
         // SAFETY: `handle` is the host group the member holds for the transport's life.
         let group = unsafe { &*handle.cast::<HostGroup>() };
 
-        i32::from(group.all_gather_fixed(&[], &mut []).is_err())
+        match group.all_gather_fixed(&[], &mut []) {
+            Ok(()) => 0,
+            Err(error) => {
+                tracing::warn!(%error, "expert exchange host-group barrier failed");
+                1
+            }
+        }
     }
 
     #[cfg(test)]
@@ -851,7 +864,7 @@ pub(crate) mod parts {
 
         /// The model's step of `step`, whole.
         fn step_part(&self, step: &Step<'_>) -> Result<StepOutput> {
-            Ok(self.model.step(
+            Ok(self.active.model.step(
                 step.function,
                 step.batch,
                 step.inputs,
@@ -1109,7 +1122,7 @@ pub(crate) mod wiring {
             let stream = if device { self.stream.as_ref() } else { None };
             let Some(arena) = &self.arena else {
                 let needed = Self::step_counts(config, true);
-                return match &self.state {
+                return match &self.active.state {
                     Some(state) if !state.holds(needed) => Err(Error::Unsupported(format!(
                         "a shape whose state rings take {} spare pages of a field, over a runner lent \
                          fewer step pages and no arena to take more from",
