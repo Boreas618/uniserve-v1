@@ -10,10 +10,10 @@ use tensor::DType;
 
 use crate::adapter::{Adapter, Fusion};
 use crate::error::{Error, Result};
-use crate::shards::Shards;
 pub use crate::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
 };
+use crate::shards::{Shards, validate_relative_path};
 
 /// The bytes of a checkpoint tensor that a weight's bytes are gathered from: `rows` ranges of
 /// `len` bytes within the tensor's own bytes, the first at byte `start` and each `stride` bytes
@@ -161,6 +161,7 @@ impl PipelineIndex {
                 None | Some(serde_json::Value::Null) => name.clone(),
                 Some(subfolder) => subfolder.as_str().ok_or_else(malformed)?.to_owned(),
             };
+            validate_relative_path(path, &directory)?;
             components.insert(name.clone(), Component { library, directory });
         }
 
@@ -453,19 +454,15 @@ impl Checkpoint {
     }
 
     /// Whether every open shard file in this checkpoint (and its pipeline stages) still matches
-    /// the [`FileIdentity`] recorded when it was opened.
+    /// the filesystem stat identity captured when it was opened.
     pub fn is_current(&self) -> bool {
         let files = self.shards.files();
         let shards_match = if files.len() <= 8 {
-            files
-                .iter()
-                .all(|file| FileIdentity::of(file.path()).ok().as_ref() == Some(file.identity()))
+            files.iter().all(CheckpointFile::is_current)
         } else {
-            service::fork_join(files, |file| {
-                FileIdentity::of(file.path()).ok().as_ref() == Some(file.identity())
-            })
-            .into_iter()
-            .all(|ok| ok)
+            service::fork_join(files, CheckpointFile::is_current)
+                .into_iter()
+                .all(|ok| ok)
         };
         shards_match && self.stages.values().all(Checkpoint::is_current)
     }
@@ -480,7 +477,13 @@ impl Checkpoint {
         }
 
         fn feed_root_sidecars(hasher: &mut sha2::Sha256, dir: &Path) {
-            for name in ["config.json", "modular_model_index.json"] {
+            for name in [
+                "config.json",
+                "model_index.json",
+                "modular_model_index.json",
+                "quantization_config.json",
+                "generation_config.json",
+            ] {
                 let path = dir.join(name);
                 if let Ok(identity) = FileIdentity::of(&path) {
                     feed_str(hasher, b"sidecar:", name);
@@ -604,6 +607,7 @@ impl Checkpoint {
     ///
     /// When the file exists and cannot be read or is not JSON.
     pub fn sidecar(&self, relative: &str) -> Result<Option<serde_json::Value>> {
+        validate_relative_path(self.root(), relative)?;
         if let Some((component, file)) = relative.split_once('/') {
             if let Some(stage) = self.stages.get(component) {
                 return stage.shards.source.sidecar(file);
@@ -714,12 +718,14 @@ impl Checkpoint {
         let mut gathered = vec![0_u8; total];
         let mut pieces = Vec::new();
         let mut into = 0;
+        let mut touched = Vec::new();
 
         // Consecutive runs of one tensor form a group: the adapter fuses a group's rows in one
         // call, which reads its factors once.
         let mut at = 0;
         while at < runs.len() {
             let location = runs[at].location;
+            touched.push(&location.tensor);
             let group = runs[at..]
                 .iter()
                 .take_while(|other| std::ptr::eq(other.location, location))
@@ -753,6 +759,15 @@ impl Checkpoint {
         }
 
         self.shards.read(&pieces, &mut gathered)?;
+        if !touched.is_empty()
+            && let Ok(mut read) = self.read.lock()
+        {
+            for name in touched {
+                if !read.contains(name) {
+                    read.insert(name.clone());
+                }
+            }
+        }
         Ok(gathered)
     }
 
@@ -824,17 +839,6 @@ impl Checkpoint {
     pub fn reading(&self) -> (Vec<String>, Vec<String>) {
         let (mut read, mut unread) = (Vec::new(), Vec::new());
 
-        if !self.stages.is_empty() {
-            for (name, stage) in &self.stages {
-                let (stage_read, stage_unread) = stage.reading();
-                read.extend(stage_read.iter().map(|tensor| format!("{name}/{tensor}")));
-                unread.extend(stage_unread.iter().map(|tensor| format!("{name}/{tensor}")));
-            }
-            read.sort();
-            unread.sort();
-            return (read, unread);
-        }
-
         let asked = self
             .read
             .lock()
@@ -846,6 +850,16 @@ impl Checkpoint {
             } else {
                 unread.push(name.clone());
             }
+        }
+
+        if !self.stages.is_empty() {
+            for (name, stage) in &self.stages {
+                let (stage_read, stage_unread) = stage.reading();
+                read.extend(stage_read.iter().map(|tensor| format!("{name}/{tensor}")));
+                unread.extend(stage_unread.iter().map(|tensor| format!("{name}/{tensor}")));
+            }
+            read.sort();
+            unread.sort();
         }
         (read, unread)
     }
@@ -1104,5 +1118,94 @@ mod tests {
             .err()
             .expect("duplicate tensor refused");
         assert!(dup_err.to_string().contains("same name"), "{dup_err}");
+    }
+
+    #[test]
+    fn snapshot_is_current_tracks_underlying_file_and_detects_replacement() {
+        let root = tempfile::tempdir().expect("tempdir");
+        shard(root.path(), &[("w", FormatDtype::F32, &[2], &[0u8; 8])]);
+
+        let source = Source::snapshot("org/model", "abc123def", root.path());
+        let checkpoint = Checkpoint::shards(&source, Library::Transformers).unwrap();
+        assert_eq!(
+            checkpoint.files()[0].identity().as_str(),
+            "org/model@abc123def/model.safetensors"
+        );
+        assert!(
+            checkpoint.is_current(),
+            "unchanged snapshot must be current"
+        );
+
+        // Atomically replacing the underlying file (new inode) or deleting it flips `is_current`.
+        let replacement = root.path().join("replacement.safetensors");
+        let bytes = safetensors::serialize(
+            [(
+                "w",
+                TensorView::new(FormatDtype::F32, vec![3], &[1u8; 12]).unwrap(),
+            )],
+            None,
+        )
+        .unwrap();
+        std::fs::write(&replacement, bytes).unwrap();
+        std::fs::rename(&replacement, root.path().join("model.safetensors")).unwrap();
+        assert!(!checkpoint.is_current());
+    }
+
+    #[test]
+    fn reading_includes_both_root_shards_and_attached_components_and_records_gather() {
+        let target_dir = tempfile::tempdir().expect("target");
+        let drafter_dir = tempfile::tempdir().expect("drafter");
+        shard(
+            target_dir.path(),
+            &[
+                ("a", FormatDtype::F32, &[2], &[0u8; 8]),
+                ("b", FormatDtype::F32, &[2], &[0u8; 8]),
+            ],
+        );
+        shard(
+            drafter_dir.path(),
+            &[("d", FormatDtype::F32, &[2], &[0u8; 8])],
+        );
+
+        let target = Checkpoint::open(target_dir.path()).unwrap();
+        let drafter = Checkpoint::open(drafter_dir.path()).unwrap();
+        let composed = target.with_component("drafter", drafter).unwrap();
+
+        let loc_a = composed.locate("a").unwrap();
+        let _ = composed
+            .gather(&[Run::contiguous(loc_a, 0..8)])
+            .expect("gather succeeds");
+        let _ = composed.stage("drafter").unwrap().read("d").unwrap();
+
+        let (read, unread) = composed.reading();
+        assert_eq!(read, vec!["a", "drafter/d"]);
+        assert_eq!(unread, vec!["b"]);
+    }
+
+    #[test]
+    fn path_traversal_rejected_in_index_pipeline_and_sidecar() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            root.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {"w": "../escape.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(Checkpoint::open(root.path()).is_err());
+
+        let pipeline = serde_json::json!({
+            "_class_name": "TestPipeline",
+            "unet": ["diffusers", "UNet", {"subfolder": "../outside"}]
+        });
+        assert!(PipelineIndex::parse(&root.path().join("model_index.json"), &pipeline).is_err());
+
+        let cp = Checkpoint::config_only(root.path());
+        assert!(cp.sidecar("../secret.json").is_err());
+        assert!(cp.sidecar("/etc/passwd").is_err());
+        assert!(cp.sidecar("a\\b.json").is_err());
+        assert!(
+            Source::Local(root.path().to_path_buf())
+                .sidecar("a/../b.json")
+                .is_err()
+        );
     }
 }
