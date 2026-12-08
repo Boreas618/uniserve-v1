@@ -608,7 +608,7 @@ const fn serving_priority_for_range(least: i32, greatest: i32) -> i32 {
 impl Stream {
     /// Creates a non-blocking stream with a CUDA priority (lower is higher
     /// priority; the driver clamps values outside the device's range), or takes
-    /// one an earlier stream of the same device and priority left idle ([`Idle`]):
+    /// one an earlier stream of the same device and priority left idle:
     /// its last handle's drop keeps it for the next.
     ///
     /// Prefer the explicit role constructors ([`Self::with_serving_priority`],
@@ -906,6 +906,33 @@ impl Stream {
         Ok(call())
     }
 
+    /// Executes a native host-side planning callback with this stream's CUDA context current,
+    /// serialized against concurrent stream captures (unless this is a scratchless read-only query
+    /// already inside capture) and collective submissions via [`crate::driver_gate`].
+    ///
+    /// When `should_sync(&output)` returns `true`, synchronizes this stream after dropping the
+    /// driver-gate guards so no subsequent kernel library loads behind an in-flight calibration
+    /// run and lock ordering is preserved. Returns `(output, elapsed)` spanning the entry call and
+    /// any synchronization.
+    pub fn run_plan<T>(
+        &self,
+        has_scratch: bool,
+        call: impl FnOnce() -> T,
+        should_sync: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, std::time::Duration)> {
+        let began = std::time::Instant::now();
+        let output = {
+            let _plan_gate = (has_scratch || !crate::driver_gate::in_capture())
+                .then(|| crate::driver_gate::enter_plan("ops_plan"));
+            let _gate = crate::driver_gate::enter_driver_op("ops_plan");
+            self.with_context(call)?
+        };
+        if should_sync(&output) {
+            self.synchronize()?;
+        }
+        Ok((output, began.elapsed()))
+    }
+
     fn retention(&self) -> Retention {
         self.retention.clone()
     }
@@ -1144,10 +1171,10 @@ impl Stream {
     }
 }
 
-/// Creation flags of an [`Event`].
+/// Creation flags of a [`CudaEvent`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EventFlags {
-    /// Records timestamps for [`Event::elapsed_ms`]. Timing events cost more
+    /// Records timestamps for [`CudaEvent::elapsed_ms`]. Timing events cost more
     /// to record.
     pub timing: bool,
     /// During stream capture, records and waits become explicit graph nodes
@@ -1156,7 +1183,7 @@ pub struct EventFlags {
     /// Outside capture the same handle uses ordinary flags, as CUDA rejects the
     /// external flags there.
     pub external: bool,
-    /// A thread waiting for the event in [`Event::synchronize`] blocks until it completes
+    /// A thread waiting for the event in [`CudaEvent::synchronize`] blocks until it completes
     /// (`CU_EVENT_BLOCKING_SYNC`) instead of spinning or yielding as the context's scheduling
     /// flags choose, so a thread that waits for each of its copies holds no core meanwhile.
     pub blocking: bool,

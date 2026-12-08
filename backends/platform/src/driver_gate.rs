@@ -617,7 +617,7 @@ impl Drop for CaptureGuard {
 /// RAII guard for a native planning or library-load entry obtained via [`enter_plan`].
 ///
 /// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
-pub struct PlanGuard {
+pub(crate) struct PlanGuard {
     token: Option<u64>,
     _not_send: PhantomData<*const ()>,
 }
@@ -639,7 +639,8 @@ impl Drop for PlanGuard {
 /// Enters the stream-capture side of the capture/plan gate until the returned guard drops.
 ///
 /// Re-entrant on the same thread; concurrent with other threads capturing streams; mutually
-/// exclusive with [`enter_plan`]. Must be acquired outside [`enter_driver_op`].
+/// exclusive with native planning and library loads (`enter_plan`). Must be acquired outside
+/// [`enter_driver_op`].
 #[track_caller]
 pub fn enter_capture() -> CaptureGuard {
     let caller = Location::caller();
@@ -670,7 +671,7 @@ pub fn enter_capture() -> CaptureGuard {
 /// Re-entrant on the same thread; concurrent with other planning threads; mutually exclusive with
 /// active stream captures ([`enter_capture`]). Must be acquired outside [`enter_driver_op`].
 #[track_caller]
-pub fn enter_plan(tag: &'static str) -> PlanGuard {
+pub(crate) fn enter_plan(tag: &'static str) -> PlanGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
@@ -689,7 +690,7 @@ pub fn enter_plan(tag: &'static str) -> PlanGuard {
 }
 
 /// Returns whether the current thread holds an active stream-capture guard from [`enter_capture`].
-pub fn in_capture() -> bool {
+pub(crate) fn in_capture() -> bool {
     LOCK_STATE.get().in_capture()
 }
 
