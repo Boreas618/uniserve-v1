@@ -241,8 +241,8 @@ impl Node {
             .await;
         }
 
-        // 3. Verify target member is joined and speaks `proto::HANDOVER`, and every serving engine
-        //    speaks `proto::HANDOVER` so it can re-attach its process link cleanly.
+        // 3. Verify target member is currently joined (all admitted members and engines speak
+        //    `ENGINE_INTERFACE` >= `LEADER_EXEC` > `HANDOVER`).
         let target_info = {
             let checked = {
                 let daemon = service::lock(&live.daemon);
@@ -258,18 +258,6 @@ impl Node {
                 Err(error) => return rollback(format!("{error:#}")).await,
             }
         };
-        for replica in leader.replicas() {
-            if let Some(client) = replica.client()
-                && let Some(ver) = client.interfaces().find(|ver| *ver < proto::HANDOVER)
-            {
-                return rollback(format!(
-                    "serving engine speaks interface v{ver}, which predates planned leader \
-                     handover (v{}); update engines to the current build first",
-                    proto::HANDOVER
-                ))
-                .await;
-            }
-        }
 
         // 4. Freeze (`Leadership.tla::Freeze`, `Handover.tla::Freeze`): stop acting, pause
         //    streams/jobs/admissions, snapshot state, and write `handing.toml` synced BEFORE

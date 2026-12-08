@@ -43,6 +43,7 @@
 //! both speak. A value that another build wrote, such as the checkpoint of a hot restart, is read
 //! with the fields this build's types no longer name skipped ([`lenient`]).
 
+pub mod admin;
 pub mod checkpoint;
 mod connection;
 mod directories;
@@ -78,8 +79,9 @@ pub use directories::{
 pub use endpoint::{Endpoint, EndpointError};
 pub use mapping::Mapping;
 pub use os::{
-    Lifeline, SignalWatch, memfd, pidfd_exited, pidfd_open, pipe_cloexec, pipe_cloexec_nonblock,
-    seal_memfd, sealable_memfd, sealed_memfd, stop_signals,
+    Lifeline, ReadFile, SignalWatch, dup_fd_cloexec, memfd, peak_rss_bytes, pidfd_exited,
+    pidfd_open, pipe_cloexec, pipe_cloexec_nonblock, read_bytes, read_to_string, seal_memfd,
+    sealable_memfd, sealed_memfd, signal_process, stop_signals, try_lock_exclusive,
 };
 pub use readiness::{Endpoints, Readiness, ReadyFd, ReadyReader, State};
 pub use runtime::{Instance, RuntimeDirectory};

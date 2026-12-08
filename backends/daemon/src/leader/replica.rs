@@ -166,6 +166,12 @@ pub(crate) struct EpochTarget {
 
 /// One independent replica: the engine its requests go to, the arguments
 /// that engine serves with, and its standby.
+///
+/// # Lock ordering
+///
+/// - Async mutexes: `replacing` -> `standby_starting`.
+/// - Synchronous mutexes: `serving` -> `standby` -> `adapters`. Synchronous guards are never held
+///   across `.await`, and any removed [`Standby`] is dropped only after releasing `standby`.
 pub(crate) struct Replica {
     epochs: Arc<Epochs>,
     updates: std::sync::Weak<crate::updates::Updater>,
@@ -175,10 +181,8 @@ pub(crate) struct Replica {
     pub(super) hold: Arc<RequestHold>,
     /// What starts the leader's engine processes; unset for an engine run elsewhere.
     pub(super) control: std::sync::OnceLock<Arc<EngineControl>>,
-    /// The arguments the serving engine serves with.
-    pub(super) served: std::sync::Mutex<Option<proto::config::EngineArgs>>,
-    /// The options the serving engine's configuration was resolved from.
-    pub(super) config: std::sync::Mutex<Config>,
+    /// Co-locked serving state: `(served_engine_args, resolved_config)`.
+    pub(super) serving: std::sync::Mutex<(Option<proto::config::EngineArgs>, Config)>,
     /// The model their statistics are labelled with.
     model_name: String,
     /// Held while an engine is replaced, by an epoch change, a commit, a
@@ -194,10 +198,8 @@ pub(crate) struct Replica {
     pub(super) observer: Arc<Observer>,
     /// The deployment's writer of the observation store.
     pub(super) recorder: Recorder,
-    /// The parked standby standing beside the serving engine, if one is live.
-    standby: std::sync::Mutex<Option<Standby>>,
-    /// The failure-domain rules over the serving engine's processes.
-    domain: std::sync::Mutex<Option<Standbys>>,
+    /// Co-locked standby state: `(live_standby, failure_domain_rules)`.
+    standby: std::sync::Mutex<(Option<Standby>, Option<Standbys>)>,
     /// Serializes starting a standby.
     standby_starting: tokio::sync::Mutex<()>,
     /// Whether an epoch update owns this replica's engines.
@@ -318,8 +320,7 @@ impl Replica {
             ),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),
-            served: std::sync::Mutex::new(None),
-            config: std::sync::Mutex::new(options.clone()),
+            serving: std::sync::Mutex::new((None, options.clone())),
             model_name: crate::config::model(options).to_owned(),
             replacing: Arc::new(tokio::sync::Mutex::new(())),
             asleep: AtomicBool::new(false),
@@ -327,8 +328,7 @@ impl Replica {
             adapters,
             observer,
             recorder,
-            standby: std::sync::Mutex::new(None),
-            domain: std::sync::Mutex::new(None),
+            standby: std::sync::Mutex::new((None, None)),
             standby_starting: tokio::sync::Mutex::new(()),
             following: AtomicBool::new(false),
             launches_held: AtomicBool::new(false),
@@ -435,9 +435,15 @@ impl Replica {
         });
     }
 
-    /// Replaces this replica's served launch arguments (clearing them on `None`).
-    pub(super) fn replace_served(&self, args: Option<proto::config::EngineArgs>) {
-        *service::lock(&self.served) = args;
+    /// Replaces this replica's served launch arguments and configuration atomically.
+    pub(super) fn set_serving_state(
+        &self,
+        args: Option<proto::config::EngineArgs>,
+        config: Config,
+    ) {
+        let mut serving = service::lock(&self.serving);
+        serving.0 = args;
+        serving.1 = config;
     }
 
     /// Zero-based index of this replica in the deployment.
@@ -447,32 +453,32 @@ impl Replica {
 
     /// Current configuration snapshot of this replica.
     pub(crate) fn config(&self) -> Config {
-        service::lock(&self.config).clone()
+        service::lock(&self.serving).1.clone()
     }
 
     /// Lightweight snapshot of this replica's [`crate::config::ServerConfig`].
     pub(crate) fn server_config(&self) -> crate::config::ServerConfig {
-        service::lock(&self.config).server_config.clone()
+        service::lock(&self.serving).1.server_config.clone()
     }
 
     /// The replica's condition media policy (`media_config`).
     pub(crate) fn media_config(&self) -> crate::config::MediaConfig {
-        service::lock(&self.config).media_config.clone()
+        service::lock(&self.serving).1.media_config.clone()
     }
 
     /// Replaces the replica's configuration snapshot.
     pub(crate) fn set_config(&self, config: Config) {
-        *service::lock(&self.config) = config;
+        service::lock(&self.serving).1 = config;
     }
 
     /// Current served engine arguments, if this daemon launched or adopted the engine.
     pub(crate) fn served(&self) -> Option<proto::config::EngineArgs> {
-        service::lock(&self.served).clone()
+        service::lock(&self.serving).0.clone()
     }
 
     /// Records the served engine arguments.
     pub(crate) fn set_served(&self, args: proto::config::EngineArgs) {
-        *service::lock(&self.served) = Some(args);
+        service::lock(&self.serving).0 = Some(args);
     }
 
     /// States `revision`, the revision the deployment converged to, to the replica's running
@@ -494,8 +500,8 @@ impl Replica {
             return;
         };
         let tuning = {
-            let mut served = service::lock(&self.served);
-            let Some(served) = served.as_mut() else {
+            let mut serving = service::lock(&self.serving);
+            let Some(served) = serving.0.as_mut() else {
                 return;
             };
             served.revision = revision;
@@ -538,7 +544,7 @@ impl Replica {
 
     /// Span window configured on this replica.
     pub(super) fn span_window(&self) -> Duration {
-        service::lock(&self.config).profiling_config.span_window
+        service::lock(&self.serving).1.profiling_config.span_window
     }
 
     /// Closes the replica's request socket to prevent orphaned dials.
@@ -684,7 +690,8 @@ impl Replica {
                 .get()
                 .context("the replica has no engine control")?,
         );
-        let args = service::lock(&self.served)
+        let args = service::lock(&self.serving)
+            .0
             .clone()
             .context("the replica has no served arguments")?;
         self.hold.set_target(HoldTarget::Holding);
@@ -717,7 +724,7 @@ impl Replica {
             .await??,
         );
         if let Some(relaunches) = &relaunches
-            && let Some(standbys) = service::lock(&self.domain).as_mut()
+            && let Some(standbys) = service::lock(&self.standby).1.as_mut()
         {
             for (host, generation) in relaunches {
                 standbys.relaunched(host, *generation);
@@ -749,7 +756,11 @@ impl Replica {
         if self.updates.upgrade().is_none() {
             return false;
         }
-        let Some(served) = service::lock(&self.served).as_ref().map(|args| args.epoch) else {
+        let Some(served) = service::lock(&self.serving)
+            .0
+            .as_ref()
+            .map(|args| args.epoch)
+        else {
             return false;
         };
         if self.epochs.serving().is_none() {
@@ -763,11 +774,14 @@ impl Replica {
         })
     }
 
-    /// The failure-domain rules over `serving`'s engines.
-    fn domain_of(&self, serving: &EngineClient) -> std::sync::MutexGuard<'_, Option<Standbys>> {
-        let config = crate::config::engine_config(&service::lock(&self.config)).ok();
-        let mut domain = service::lock(&self.domain);
-        let current = domain.as_ref().is_some_and(|standbys| {
+    /// Synchronizes the failure-domain rules over `serving`'s engines and returns the standby lock.
+    fn domain_of(
+        &self,
+        serving: &EngineClient,
+    ) -> std::sync::MutexGuard<'_, (Option<Standby>, Option<Standbys>)> {
+        let config = crate::config::engine_config(&service::lock(&self.serving).1).ok();
+        let mut guard = service::lock(&self.standby);
+        let current = guard.1.as_ref().is_some_and(|standbys| {
             let members: Vec<u64> = standbys
                 .domains()
                 .iter()
@@ -783,23 +797,26 @@ impl Replica {
         });
         if !current && let Some(config) = config {
             match domain_processes(serving, &config) {
-                Ok(processes) => *domain = Some(Standbys::new(processes)),
+                Ok(processes) => guard.1 = Some(Standbys::new(processes)),
                 Err(error) => {
                     warn!("the serving engine forms no failure domain: {error:#}");
-                    *domain = None;
+                    guard.1 = None;
                 }
             }
         }
-        domain
+        guard
     }
 
     /// Applies the rules' `actions` that end standby processes: a `Terminate` ends the standby
-    /// world, whose client shuts its engines down as it is dropped.
+    /// world, whose client shuts its engines down after releasing the standby lock.
     fn end_standby_world(&self, actions: &[Action]) {
         let ends = actions
             .iter()
             .any(|action| matches!(action, Action::Terminate { .. }));
-        if ends && let Some(standby) = service::lock(&self.standby).take() {
+        let ended = ends
+            .then(|| service::lock(&self.standby).0.take())
+            .flatten();
+        if let Some(standby) = ended {
             info!(
                 generations = ?standby.generations,
                 "the failure domain's standby epoch is ended"
@@ -871,9 +888,10 @@ impl Replica {
 
     /// Ends the parked standby, if one is live.
     pub(crate) fn drop_standby(&self) {
-        let retired: Vec<Action> = {
-            let mut domain = service::lock(&self.domain);
-            let hosts: Vec<String> = domain
+        let (terminated, dropped) = {
+            let mut guard = service::lock(&self.standby);
+            let hosts: Vec<String> = guard
+                .1
                 .as_ref()
                 .map(|standbys| {
                     standbys
@@ -884,43 +902,54 @@ impl Replica {
                         .collect()
                 })
                 .unwrap_or_default();
-            domain
-                .as_mut()
-                .map(|standbys| {
-                    hosts
-                        .iter()
-                        .flat_map(|host| standbys.retired(host))
-                        .collect()
-                })
-                .unwrap_or_default()
+            let terminated = guard.1.as_mut().is_some_and(|standbys| {
+                hosts
+                    .iter()
+                    .flat_map(|host| standbys.retired(host))
+                    .any(|action| matches!(action, Action::Terminate { .. }))
+            });
+            (terminated, guard.0.take())
         };
-        self.end_standby_world(&retired);
-        let dropped = { service::lock(&self.standby).take() };
         if let Some(standby) = dropped {
-            info!(
-                generations = ?standby.generations,
-                "the standby is dropped: its epoch no longer serves"
-            );
+            if terminated {
+                info!(
+                    generations = ?standby.generations,
+                    "the failure domain's standby epoch is ended"
+                );
+            } else {
+                info!(
+                    generations = ?standby.generations,
+                    "the standby is dropped: its epoch no longer serves"
+                );
+            }
         }
     }
 
     /// Replaces the parked standby with one prepared from what the deployment runs now.
     pub(crate) fn restart_standby(self: &Arc<Self>) {
-        let lost: Vec<Action> = {
-            let mut domain = service::lock(&self.domain);
-            let host = domain.as_ref().and_then(|standbys| {
+        let (terminated, replaced) = {
+            let mut guard = service::lock(&self.standby);
+            let host = guard.1.as_ref().and_then(|standbys| {
                 standbys
                     .domains()
                     .first()
                     .and_then(|members| members.first().map(|process| process.host.clone()))
             });
-            match (domain.as_mut(), host) {
-                (Some(standbys), Some(host)) => standbys.standby_lost(&host),
-                _ => Vec::new(),
-            }
+            let terminated = match (guard.1.as_mut(), host) {
+                (Some(standbys), Some(host)) => standbys
+                    .standby_lost(&host)
+                    .iter()
+                    .any(|action| matches!(action, Action::Terminate { .. })),
+                _ => false,
+            };
+            (terminated, guard.0.take())
         };
-        self.end_standby_world(&lost);
-        let replaced = { service::lock(&self.standby).take() };
+        if terminated && let Some(standby) = &replaced {
+            info!(
+                generations = ?standby.generations,
+                "the failure domain's standby epoch is ended"
+            );
+        }
         drop(replaced);
         self.start_standby();
     }
@@ -952,10 +981,10 @@ impl Replica {
     /// and none is live.
     pub(crate) async fn keep_standby(self: &Arc<Self>) -> anyhow::Result<()> {
         let (wanted, storage) = {
-            let config = service::lock(&self.config);
+            let serving = service::lock(&self.serving);
             (
-                config.worker_config.standby,
-                config.worker_config.standby_storage,
+                serving.1.worker_config.standby,
+                serving.1.worker_config.standby_storage,
             )
         };
         if !wanted {
@@ -992,25 +1021,30 @@ impl Replica {
             );
             return Ok(());
         }
-        let served_epoch = service::lock(&self.served).as_ref().map(|args| args.epoch);
+        let served_epoch = service::lock(&self.serving)
+            .0
+            .as_ref()
+            .map(|args| args.epoch);
         let stale = service::lock(&self.standby)
+            .0
             .as_ref()
             .is_some_and(|standby| Some(standby.client.epoch()) != served_epoch);
         if stale {
             self.drop_standby();
         }
-        {
-            let mut slot = service::lock(&self.standby);
-            match slot.as_ref().map(|standby| standby.client.state()) {
+        let retired = {
+            let mut guard = service::lock(&self.standby);
+            match guard.0.as_ref().map(|standby| standby.client.state()) {
                 Some(EngineState::Parked) => {
                     debug!("no new standby: a parked one stands beside the replica");
                     return Ok(());
                 }
-                Some(_) => *slot = None,
-                None => {}
+                Some(_) => guard.0.take(),
+                None => None,
             }
-        }
-        let Some(mut args) = service::lock(&self.served).clone() else {
+        };
+        drop(retired);
+        let Some(mut args) = service::lock(&self.serving).0.clone() else {
             debug!("no standby: the replica has no served arguments");
             return Ok(());
         };
@@ -1025,8 +1059,8 @@ impl Replica {
         };
 
         let (spawns, members) = {
-            let mut domain = self.domain_of(&serving);
-            let Some(standbys) = domain.as_mut() else {
+            let mut guard = self.domain_of(&serving);
+            let Some(standbys) = guard.1.as_mut() else {
                 return Ok(());
             };
             let members = standbys
@@ -1119,29 +1153,33 @@ impl Replica {
             }
             return Ok(());
         }
-        if let Some(standbys) = service::lock(&self.domain).as_mut() {
-            for (host, generation) in &generations {
-                standbys.parked(host, *generation);
-            }
-        }
         info!(
             generations = ?generations,
             storage = ?storage,
             "the standby epoch of the failure domain is parked"
         );
-        *service::lock(&self.standby) = Some(Standby {
-            client,
-            generations,
-            program,
-        });
+        let replaced = {
+            let mut guard = service::lock(&self.standby);
+            if let Some(standbys) = guard.1.as_mut() {
+                for (host, generation) in &generations {
+                    standbys.parked(host, *generation);
+                }
+            }
+            guard.0.replace(Standby {
+                client,
+                generations,
+                program,
+            })
+        };
+        drop(replaced);
         Ok(())
     }
 
     /// The parked standby's engine holding its world's first rank, by its host and launch, with
     /// its client: what a program update's standbys install the target's program on.
     pub(super) fn standby_engine(&self) -> Option<(String, u64, Arc<EngineClient>)> {
-        let standby = service::lock(&self.standby);
-        let standby = standby.as_ref()?;
+        let guard = service::lock(&self.standby);
+        let standby = guard.0.as_ref()?;
         let launch = standby.client.engine()?;
         let host = standby
             .generations
@@ -1161,7 +1199,7 @@ impl Replica {
         took: bool,
     ) {
         if took {
-            if let Some(standby) = service::lock(&self.standby).as_mut()
+            if let Some(standby) = service::lock(&self.standby).0.as_mut()
                 && Arc::ptr_eq(&standby.client, client)
             {
                 standby.program = Program {
@@ -1177,14 +1215,22 @@ impl Replica {
 
     /// Marks the standby of `generations` lost.
     fn lose_standby(&self, generations: &[(String, u64)]) {
-        let actions: Vec<Action> = match service::lock(&self.domain).as_mut() {
-            Some(standbys) => generations
-                .iter()
-                .flat_map(|(host, _)| standbys.standby_lost(host))
-                .collect(),
-            None => Vec::new(),
+        let ended = {
+            let mut guard = service::lock(&self.standby);
+            let terminates = guard.1.as_mut().is_some_and(|standbys| {
+                generations
+                    .iter()
+                    .flat_map(|(host, _)| standbys.standby_lost(host))
+                    .any(|action| matches!(action, Action::Terminate { .. }))
+            });
+            terminates.then(|| guard.0.take()).flatten()
         };
-        self.end_standby_world(&actions);
+        if let Some(standby) = ended {
+            info!(
+                generations = ?standby.generations,
+                "the failure domain's standby epoch is ended"
+            );
+        }
     }
 
     /// Replaces the serving engine this replica lost as its failure domain's rules decide, and
@@ -1204,9 +1250,10 @@ impl Replica {
             "the serving engine ended".to_owned(),
         );
         let control = self.control();
-        let actions = {
-            let mut domain = service::lock(&self.domain);
-            domain
+        let (actions, cleared) = {
+            let mut guard = service::lock(&self.standby);
+            let actions = guard
+                .1
                 .as_mut()
                 .and_then(|standbys| {
                     let host = standbys.domains().first()?.first()?.host.clone();
@@ -1216,14 +1263,18 @@ impl Replica {
                         None => actions,
                     })
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if actions.is_empty() {
+                guard.1 = None;
+                (actions, guard.0.take())
+            } else {
+                (actions, None)
+            }
         };
+        drop(cleared);
         if actions.is_empty() {
             // No rules cover the engine, or they replace nothing: the standby beside it is of no
             // use to the engine that starts next at fresh numbers.
-            let dropped = service::lock(&self.standby).take();
-            drop(dropped);
-            *service::lock(&self.domain) = None;
             return Replacement::Relaunch(None);
         }
         let promotions: Vec<(String, u64)> = actions
@@ -1240,7 +1291,7 @@ impl Replica {
             return relaunch(self.apply_ends(&actions).await);
         }
 
-        let standby = service::lock(&self.standby).take();
+        let standby = service::lock(&self.standby).0.take();
         self.hold.set_target(HoldTarget::Holding);
         drop(starting);
         let promoted = match standby {
@@ -1251,7 +1302,7 @@ impl Replica {
             Ok(client) => Replacement::Promoted(client),
             Err(error) => {
                 warn!("the standby could not be promoted: {error}; the domain is relaunched");
-                let actions = match service::lock(&self.domain).as_mut() {
+                let actions = match service::lock(&self.standby).1.as_mut() {
                     Some(standbys) => {
                         let failed = promotions
                             .iter()
@@ -1290,19 +1341,24 @@ impl Replica {
             .updates
             .upgrade()
             .ok_or("the deployment's updater is gone")?;
-        let placed = crate::config::engine_config(&service::lock(&self.config))
-            .and_then(|config| first_ranks(&config))
-            .and_then(|ranks| {
-                promotions
-                    .iter()
-                    .map(|(host, generation)| Ok((host, *generation, first_rank(&ranks, host)?)))
-                    .collect::<anyhow::Result<Vec<_>>>()
-            })
-            .map_err(|error| format!("its world places no rank: {error:#}"))?;
+        let (served, placed) = {
+            let serving = service::lock(&self.serving);
+            let placed = crate::config::engine_config(&serving.1)
+                .and_then(|config| first_ranks(&config))
+                .and_then(|ranks| {
+                    promotions
+                        .iter()
+                        .map(|(host, generation)| {
+                            Ok((host, *generation, first_rank(&ranks, host)?))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .map_err(|error| format!("its world places no rank: {error:#}"))?;
+            (serving.0.clone(), placed)
+        };
         // A standby started before the replica's last program update executes the program it was
         // started with: once promoted, its engine executes the replica's serving one, which the
         // updater asks of the engine holding the world's first rank.
-        let served = service::lock(&self.served).clone();
         let head = standby.client.engine();
         let reprograms = served
             .as_ref()
@@ -1323,7 +1379,7 @@ impl Replica {
             .await
             .map_err(|error| error.to_string())?;
 
-        let replaced: Vec<Action> = match service::lock(&self.domain).as_mut() {
+        let replaced: Vec<Action> = match service::lock(&self.standby).1.as_mut() {
             Some(standbys) => promotions
                 .iter()
                 .flat_map(|(host, generation)| standbys.promoted(host, *generation))
@@ -1350,7 +1406,7 @@ impl Replica {
                 updater.done(ended.input());
             }
         }
-        *service::lock(&self.domain) = None;
+        service::lock(&self.standby).1 = None;
         self.hold
             .set_target(HoldTarget::Engine(Arc::clone(&standby.client)));
         info!(
@@ -1370,8 +1426,11 @@ impl Replica {
 
     /// Ends the parked standby this replica keeps, if it has one, bounded by `shutdown_timeout`.
     pub(crate) async fn end_standby(&self) {
-        *service::lock(&self.domain) = None;
-        let standby = { service::lock(&self.standby).take() };
+        let standby = {
+            let mut guard = service::lock(&self.standby);
+            guard.1 = None;
+            guard.0.take()
+        };
         if let Some(standby) = standby {
             let timeout = self.server_config().shutdown_timeout;
             if let Err(error) = standby.client.shutdown_within(timeout).await {
@@ -1405,16 +1464,20 @@ impl Replica {
         target: Config,
         args: proto::config::EngineArgs,
     ) -> anyhow::Result<Arc<EngineClient>> {
-        let prev_config = std::mem::replace(&mut *service::lock(&self.config), target);
-        let prev_served = service::lock(&self.served).replace(args);
+        let (prev_served, prev_config) = {
+            let mut serving = service::lock(&self.serving);
+            (
+                serving.0.replace(args),
+                std::mem::replace(&mut serving.1, target),
+            )
+        };
         match self.recover(None).await {
             Ok(client) => {
                 self.monitor();
                 Ok(client)
             }
             Err(error) => {
-                *service::lock(&self.config) = prev_config;
-                *service::lock(&self.served) = prev_served;
+                self.set_serving_state(prev_served, prev_config);
                 Err(error)
             }
         }
@@ -1435,9 +1498,14 @@ impl Replica {
             .control
             .get()
             .context("this leader starts no engine of its own")?;
-        let served = service::lock(&self.served)
-            .clone()
-            .context("this leader starts no engine of its own")?;
+        let (served, config) = {
+            let serving = service::lock(&self.serving);
+            let served = serving
+                .0
+                .clone()
+                .context("this leader starts no engine of its own")?;
+            (served, serving.1.clone())
+        };
         let processes = client
             .as_ref()
             .map(|client| {
@@ -1454,7 +1522,7 @@ impl Replica {
             engine,
             processes,
             served,
-            config: service::lock(&self.config).clone(),
+            config,
             paused: self.hold.is_paused(),
             asleep: self.asleep.load(Ordering::Acquire),
             sleep_paused: self.sleep_paused.load(Ordering::Acquire),
@@ -1547,7 +1615,8 @@ impl Replica {
         };
         let epoch = self.hold.client().map_or_else(
             || {
-                service::lock(&self.served)
+                service::lock(&self.serving)
+                    .0
                     .as_ref()
                     .map_or(0, |args| args.epoch)
             },
@@ -1560,6 +1629,7 @@ impl Replica {
             in_flight: self.hold.client().map_or(0, |client| client.in_flight()),
             generation: self.hold.client().and_then(|client| client.engine()),
             standby: service::lock(&self.standby)
+                .0
                 .as_ref()
                 .map(|standby| {
                     standby
