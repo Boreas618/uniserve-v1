@@ -38,14 +38,12 @@ pub(crate) mod serde_image {
     }
 
     /// Encodes `pool` into a MessagePack image byte vector.
-    #[cfg_attr(not(any(test, feature = "verification")), allow(dead_code))]
     pub(crate) fn to_vec(pool: &BufferPool) -> Result<Vec<u8>, rmp_serde::encode::Error> {
         rmp_serde::to_vec(&PoolRef(pool))
     }
 
     /// Decodes a [`BufferPool`] from a MessagePack image byte slice, with the tokens of the
     /// questions and moves its ledgers have open ([`PoolOwned`]).
-    #[cfg_attr(not(any(test, feature = "verification")), allow(dead_code))]
     pub(crate) fn from_slice(
         bytes: &[u8],
     ) -> Result<(BufferPool, Vec<Output>), rmp_serde::decode::Error> {

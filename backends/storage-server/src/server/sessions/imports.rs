@@ -1,4 +1,4 @@
-//! The server's side of a handoff's import (`storage::runtime::Request::Import`): the spans
+//! The server's side of a KV migration import (`storage::runtime::Request::Import`): the spans
 //! from a lender's blocks into the importing owner's, which a copy manifest of the two replicas'
 //! layouts states (`arena`: other tensor-parallel degrees, block sizes or cache element types),
 //! run as one pool task.
@@ -141,7 +141,7 @@ impl ImportClock {
             borrowed_ms = ms(self.borrowed),
             plan_ms = ms(self.planned),
             submitted_ms = ms(self.submitted),
-            "a handoff's import is submitted"
+            "a migration import is submitted"
         );
     }
 
@@ -173,7 +173,7 @@ impl ImportClock {
             submitted_ms = ms(self.submitted),
             copied_ms = ms(self.copied),
             ended_ms = ms(Some(self.started.elapsed())),
-            "a handoff's import ended"
+            "a migration import ended"
         );
     }
 }

@@ -6,9 +6,8 @@
 //! (`mooncake-store/src/kv_event/kv_event_publisher.cpp`), batched, each batch three frames: an
 //! empty topic, the batch's sequence number (eight bytes, big-endian, from 1) and a MessagePack
 //! array `[timestamp_ms, events, dp_rank]`. Each event is a map; the entries read here are
-//! `event_type` (`stored` or `removed`; `type`, `BlockStored` or `BlockRemoved`, beside it in
-//! the legacy layout), `object_key` and `medium` (the replica's medium, such as `cpu`). Every
-//! other entry is skipped.
+//! `event_type` (`stored` or `removed`), `object_key`, and `medium` (the replica's medium, such
+//! as `cpu`). Every other entry emitted by the master is skipped.
 //!
 //! The Mooncake connector names a page's object `hlse_{hex(page key)}_{hex(pool
 //! layout)}_{kv head offset}-{kv head count}` (`crate::mooncake`), one object per page, rank part
@@ -25,10 +24,11 @@ use std::io;
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use ::storage::protocol::Key;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 
 /// How long the subscription waits before it connects again after its connection to the master
@@ -40,10 +40,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for ZMTP handshake frames, mid-message frame reads, and PONG writes.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Poll interval while idle waiting for the next ZMTP message so shutdown wakes promptly without
-/// closing an idle connection.
-const READ_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// The prefix of the object keys the Mooncake connector writes pages under.
 const PREFIX: &str = "hlse_";
@@ -254,10 +250,11 @@ pub(crate) struct Subscription {
     batches: mpsc::Receiver<(u64, Vec<ObjectEvent>)>,
     /// The read end of the pipe the thread writes a byte into after each batch.
     wake: OwnedFd,
-    /// Fast atomic check observed inside socket read loops.
+    /// Fast atomic check observed inside connect and read loops.
     shutdown_flag: Arc<AtomicBool>,
-    /// Condvar woken on drop so reconnect backoffs exit immediately.
-    shutdown_wait: Arc<(Mutex<bool>, Condvar)>,
+    /// Write end of the shutdown wake pipe polled alongside the event TCP socket and reconnect
+    /// backoff so `Drop` wakes the background thread immediately without periodic polling.
+    shutdown_tx: OwnedFd,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -266,24 +263,22 @@ impl Subscription {
     ///
     /// # Errors
     ///
-    /// Fails when the pipe or the thread cannot be made.
+    /// Fails when the wake pipes or the thread cannot be made.
     pub(crate) fn start(endpoint: String) -> io::Result<Self> {
-        let (reader, writer) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-        )?;
+        let flags = rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK;
+        let (reader, writer) = rustix::pipe::pipe_with(flags)?;
+        let (shutdown_rx, shutdown_tx) = rustix::pipe::pipe_with(flags)?;
         let (sender, batches) = mpsc::channel();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let shutdown_wait = Arc::new((Mutex::new(false), Condvar::new()));
         let thread_flag = Arc::clone(&shutdown_flag);
-        let thread_wait = Arc::clone(&shutdown_wait);
         let thread = std::thread::Builder::new()
             .name("hlse-mooncake-events".into())
-            .spawn(move || subscribe(&endpoint, &sender, &writer, &thread_flag, &thread_wait))?;
+            .spawn(move || subscribe(&endpoint, &sender, &writer, &shutdown_rx, &thread_flag))?;
         Ok(Self {
             batches,
             wake: reader,
             shutdown_flag,
-            shutdown_wait,
+            shutdown_tx,
             thread: Some(thread),
         })
     }
@@ -304,11 +299,7 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        {
-            let (lock, wake) = &*self.shutdown_wait;
-            *::service::lock(lock) = true;
-            wake.notify_all();
-        }
+        let _ = rustix::io::write(&self.shutdown_tx, &[1]);
         if let Some(handle) = self.thread.take()
             && handle.thread().id() != std::thread::current().id()
             && handle.join().is_err()
@@ -348,15 +339,31 @@ fn connect_with_timeout(
     }))
 }
 
-/// Sleeps for `duration` unless `shutdown_wait` is signalled, returning `true` when shutting down.
-fn wait_reconnect(duration: Duration, shutdown_wait: &(Mutex<bool>, Condvar)) -> bool {
-    let (lock, wake) = shutdown_wait;
-    let guard = ::service::lock(lock);
-    if *guard {
-        return true;
+/// Waits up to `duration` for `shutdown_rx` to become readable, returning `true` when shutting
+/// down.
+fn wait_reconnect(duration: Duration, shutdown_rx: BorrowedFd<'_>, shutdown: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let spec = Timespec::try_from(remaining).unwrap_or_default();
+        let mut fds = [PollFd::new(&shutdown_rx, PollFlags::IN)];
+        match poll(&mut fds, Some(&spec)) {
+            Ok(0) => return shutdown.load(Ordering::Acquire),
+            Ok(_) => {
+                if !fds[0].revents().is_empty() {
+                    return true;
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return shutdown.load(Ordering::Acquire),
+        }
     }
-    let (guard, _) = ::service::wait_timeout(wake, guard, duration);
-    *guard
 }
 
 /// Builds a 64-byte ZMTP 3.0 NULL-mechanism greeting (client role).
@@ -454,12 +461,13 @@ fn zmtp_sub_handshake(stream: &mut TcpStream) -> io::Result<()> {
 
 /// Reads the next multipart data message over ZMTP 3.0, replying to PING commands inline.
 ///
-/// While idle between messages, polls in [`READ_POLL_TIMEOUT`] slices so `shutdown` is observed
-/// promptly without dropping an idle socket; once the first byte of a frame arrives, applies
-/// [`IO_TIMEOUT`] so a stalled or half-sent message fails and reconnects cleanly. Returns
+/// While idle between messages, blocks in `poll(2)` on `[stream, shutdown_rx]` with no periodic
+/// timeout so shutdown wakes immediately without polling; once the first byte of a frame arrives,
+/// applies [`IO_TIMEOUT`] so a stalled or half-sent message fails and reconnects cleanly. Returns
 /// `Ok(None)` when `shutdown` is signalled.
 fn read_zmtp_message(
     stream: &mut TcpStream,
+    shutdown_rx: BorrowedFd<'_>,
     shutdown: &AtomicBool,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
     use io::Read as _;
@@ -470,7 +478,29 @@ fn read_zmtp_message(
             return Ok(None);
         }
         let (flags, body) = if frames.is_empty() {
-            stream.set_read_timeout(Some(READ_POLL_TIMEOUT))?;
+            loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let mut fds = [
+                    PollFd::new(stream, PollFlags::IN),
+                    PollFd::new(&shutdown_rx, PollFlags::IN),
+                ];
+                match poll(&mut fds, None) {
+                    Ok(_) => {
+                        if !fds[1].revents().is_empty() || shutdown.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        if !fds[0].revents().is_empty() {
+                            break;
+                        }
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            // Once data or EOF is ready on the socket, bound the frame/message with `IO_TIMEOUT`.
+            stream.set_read_timeout(Some(IO_TIMEOUT))?;
             let mut header = [0_u8; 1];
             match stream.read(&mut header) {
                 Ok(0) => {
@@ -479,21 +509,8 @@ fn read_zmtp_message(
                         "ZMTP peer closed connection",
                     ));
                 }
-                Ok(_) => {
-                    // Once a frame starts, bound the rest of the frame/message with `IO_TIMEOUT`.
-                    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-                    read_zmtp_frame_rest(stream, header[0])?
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
+                Ok(_) => read_zmtp_frame_rest(stream, header[0])?,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         } else {
@@ -525,8 +542,8 @@ fn subscribe(
     endpoint: &str,
     sender: &mpsc::Sender<(u64, Vec<ObjectEvent>)>,
     wake: &OwnedFd,
+    shutdown_rx: &OwnedFd,
     shutdown: &AtomicBool,
-    shutdown_wait: &(Mutex<bool>, Condvar),
 ) {
     let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
     while !shutdown.load(Ordering::Acquire) {
@@ -537,7 +554,7 @@ fn subscribe(
                     return;
                 }
                 tracing::debug!(%error, endpoint, "Mooncake's master publishes no events yet");
-                if wait_reconnect(RECONNECT, shutdown_wait) {
+                if wait_reconnect(RECONNECT, shutdown_rx.as_fd(), shutdown) {
                     return;
                 }
                 continue;
@@ -549,7 +566,7 @@ fn subscribe(
                 return;
             }
             tracing::debug!(%error, endpoint, "ZMTP handshake with Mooncake's master failed");
-            if wait_reconnect(RECONNECT, shutdown_wait) {
+            if wait_reconnect(RECONNECT, shutdown_rx.as_fd(), shutdown) {
                 return;
             }
             continue;
@@ -557,7 +574,7 @@ fn subscribe(
         tracing::info!(endpoint, "subscribed to Mooncake's object events");
 
         loop {
-            let frames = match read_zmtp_message(&mut stream, shutdown) {
+            let frames = match read_zmtp_message(&mut stream, shutdown_rx.as_fd(), shutdown) {
                 Ok(Some(frames)) => frames,
                 Ok(None) => return,
                 Err(error) => {
@@ -589,7 +606,7 @@ fn subscribe(
             }
             let _ = rustix::io::write(wake, &[1]);
         }
-        if wait_reconnect(RECONNECT, shutdown_wait) {
+        if wait_reconnect(RECONNECT, shutdown_rx.as_fd(), shutdown) {
             return;
         }
     }
@@ -610,9 +627,8 @@ mod tests {
         )
     }
 
-    /// A batch as the master packs it (`kv_event_publisher.cpp`, legacy fields and the object
-    /// key emitted): a stored and a removed event of a page's object, and an object of another
-    /// client's, which is skipped.
+    /// A batch as the master packs it (`kv_event_publisher.cpp`, `event_type` + `object_key` +
+    /// `medium`, alongside ignored auxiliary metadata fields).
     fn batch(events: &[(&str, &str, &str)]) -> Vec<u8> {
         use rmp::encode::{write_array_len, write_map_len, write_nil, write_str, write_uint};
 
@@ -621,18 +637,11 @@ mod tests {
         write_uint(&mut out, 1_795_012_729_927).unwrap();
         write_array_len(&mut out, events.len() as u32).unwrap();
         for (kind, key, medium) in events {
-            let legacy = if *kind == "stored" {
-                "BlockStored"
-            } else {
-                "BlockRemoved"
-            };
-            write_map_len(&mut out, 6).unwrap();
+            write_map_len(&mut out, 5).unwrap();
             write_str(&mut out, "event_id").unwrap();
             write_uint(&mut out, 1).unwrap();
             write_str(&mut out, "event_type").unwrap();
             write_str(&mut out, kind).unwrap();
-            write_str(&mut out, "type").unwrap();
-            write_str(&mut out, legacy).unwrap();
             write_str(&mut out, "medium").unwrap();
             write_str(&mut out, medium).unwrap();
             write_str(&mut out, "object_key").unwrap();
@@ -820,8 +829,8 @@ mod tests {
         let started = Instant::now();
         drop(subscription);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "Subscription::drop must interrupt idle read and join promptly"
+            started.elapsed() < Duration::from_millis(200),
+            "Subscription::drop must wake event-driven poll immediately without periodic read timeouts"
         );
         server.join().unwrap();
     }

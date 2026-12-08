@@ -264,8 +264,9 @@ use crate::runtime::{Open, Opened};
 /// directly to the importing engine head ([`Event::LocalCopy`], [`Request::LocalCopyDone`]) so
 /// co-resident epochs inside one `hlse engine` host copy KV blocks in-process via `CopyEngine`
 /// without Transfer Server IPC round-trips.
-/// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 57);
+/// Version 56 is the oldest spoken (N-1 live-upgrade window covering pre-`LocalCopy` v56 and
+/// current v57).
+pub const VERSIONS: service::Versions = service::Versions::new(56, 57);
 
 /// First storage protocol version supporting same-PID in-engine local copy delegation
 /// ([`Event::LocalCopy`] / [`Request::LocalCopyDone`]).
