@@ -387,9 +387,7 @@ pub(crate) fn open_checkpoint(
 ) -> weights::Result<weights::Checkpoint> {
     let cache = checkpoint_cache();
     let key = CheckpointCacheKey::of(root, base, drafter);
-    if cache.len() >= MAX_CACHED_CHECKPOINTS {
-        cache.clear_ready();
-    }
+    cache.evict_ready_to(MAX_CACHED_CHECKPOINTS);
     let mut own_error: Option<weights::Error> = None;
     let resolve = |cache: &StageCache<CheckpointCacheKey, weights::Checkpoint>,
                    key: CheckpointCacheKey,
