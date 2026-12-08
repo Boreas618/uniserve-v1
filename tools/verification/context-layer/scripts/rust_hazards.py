@@ -84,7 +84,7 @@ ENGINE_SIBLING = (
         ),
         (
             "backends/engine/src/runner/step/commit.rs",
-            """            rotation: ops::operand(self.slots.rotation())?,""",
+            """            rotation: ops::operand(self.active.slots.rotation())?,""",
         ),
     ),
 )
