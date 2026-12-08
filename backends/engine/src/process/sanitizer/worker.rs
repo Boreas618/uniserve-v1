@@ -224,10 +224,14 @@ impl StaggeredModulePacer {
     }
 }
 
+/// Settles sanitizer NVML storage accounting once every N staggered GPU module loads (outside
+/// [`StaggeredModulePacer`]'s timing window) instead of running two NVML ioctls per module load.
+const SANITIZER_MODULE_SETTLE_STRIDE: usize = 24;
+
 fn sanitizer_module_pacer() -> &'static StaggeredModulePacer {
     static PACER: OnceLock<StaggeredModulePacer> = OnceLock::new();
     PACER.get_or_init(|| {
-        StaggeredModulePacer::new(4, Duration::from_millis(2), Duration::from_millis(40))
+        StaggeredModulePacer::new(4, Duration::from_millis(2), Duration::from_millis(20))
     })
 }
 
@@ -317,8 +321,8 @@ fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeSet<builder:
 /// communicators) one `(module, device)` pair at a time under [`sanitizer_module_pacer`].
 ///
 /// Host-stages all missing cubins/native libraries once before entering GPU loading, interleaves
-/// consecutive loads round-robin across devices via [`staggered_load_schedule`], settles each
-/// module's measured bytes under `StorageTag::Sanitizer`, and binds each rank's `rank.kernels`.
+/// consecutive loads round-robin across devices via [`staggered_load_schedule`], settles NVML
+/// storage accounting periodically outside the pacer window, and binds each rank's `rank.kernels`.
 fn load_golden_modules_staggered(
     compiler: &crate::modules::kernels::Compiler,
     loaded: &mut [LoadedRank],
@@ -366,27 +370,25 @@ fn load_golden_modules_staggered(
             .with_context(|| format!("preparing sanitizer golden module {key}"))?;
         let modules = if prepared.needs_load() {
             gpu_loads += 1;
-            sanitizer_module_pacer().run(|| -> Result<_> {
-                let window = platform::private::MeasuredWindow::enter(
-                    device,
-                    platform::private::StorageTag::Sanitizer,
-                    0,
-                )
-                .context("entering measurement window for staggered sanitizer module load")?;
-                let modules = compiler
+            let modules = sanitizer_module_pacer().run(|| -> Result<_> {
+                compiler
                     .finish_load(prepared)
-                    .with_context(|| format!("staggered loading sanitizer golden module {key}"))?;
-                let _ = window
-                    .settle_current()
-                    .context("settling staggered sanitizer module bytes")?;
-                Ok(modules)
-            })?
+                    .with_context(|| format!("staggered loading sanitizer golden module {key}"))
+            })?;
+            if gpu_loads.is_multiple_of(SANITIZER_MODULE_SETTLE_STRIDE) {
+                settle_sanitizer_devices(&devices);
+            }
+            modules
         } else {
             compiler
                 .finish_load(prepared)
                 .with_context(|| format!("reusing cached sanitizer golden module {key}"))?
         };
         per_rank_modules[rank_idx].extend(modules);
+    }
+
+    if gpu_loads > 0 {
+        settle_sanitizer_devices(&devices);
     }
 
     for (rank, modules) in loaded.iter_mut().zip(per_rank_modules) {
@@ -462,22 +464,18 @@ fn preload_open_key_modules_staggered(
                 continue;
             }
             let load_result = sanitizer_module_pacer().run(|| -> Result<()> {
-                let window = platform::private::MeasuredWindow::enter(
-                    device,
-                    platform::private::StorageTag::Sanitizer,
-                    0,
-                )
-                .context("entering measurement window for staggered sanitizer pre-load")?;
                 let _ = compiler
                     .finish_load(prepared)
                     .with_context(|| format!("staggered pre-loading sanitizer module {key}"))?;
-                let _ = window
-                    .settle_current()
-                    .context("settling staggered sanitizer pre-load bytes")?;
                 Ok(())
             });
             match load_result {
-                Ok(()) => loaded_count += 1,
+                Ok(()) => {
+                    loaded_count += 1;
+                    if loaded_count.is_multiple_of(SANITIZER_MODULE_SETTLE_STRIDE) {
+                        settle_sanitizer_devices(devices);
+                    }
+                }
                 Err(error) => {
                     if error
                         .downcast_ref::<platform::Error>()
@@ -496,6 +494,10 @@ fn preload_open_key_modules_staggered(
                 }
             }
         }
+    }
+
+    if loaded_count > 0 {
+        settle_sanitizer_devices(devices);
     }
 
     tracing::info!(
