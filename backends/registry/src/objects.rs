@@ -7,6 +7,7 @@
 //! handle or interface.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hlse::abi::Argument;
 use hlse::interface::Interface;
@@ -16,19 +17,32 @@ use hlse_core::{Access, Extent, Fault, Handle, Handles, Term};
 
 /// The identity of an object a handle names, apart from the name (Zircon's kernel object id, the
 /// `koid` of `zx_info_handle_basic_t`): every handle that names the object, in the table of any
-/// instance, has the same while the object lives, and no other live object has it. A number
-/// means something only in its own instance's table, so what a base keeps of an object it lent
-/// (the context a present half names, say) is kept by the object's identity: the handle a call
-/// of another instance is lent for the object ([`Objects::reborrow`]) has another number and
-/// the same identity.
-pub type Koid = usize;
+/// instance, has the same monotonic 64-bit identity while the object lives, and no other object
+/// ever receives it (even after this object drops). A handle number means something only in its
+/// own instance's table, so what a base keeps of an object it lent (the context a present half
+/// names, say) is kept by the object's identity: the handle a call of another instance is lent
+/// for the object ([`Objects::reborrow`]) has another number and the same identity.
+pub type Koid = u64;
+
+/// Process-wide monotonic non-zero [`Koid`] counter; starts at 1 so `0` is never assigned.
+static NEXT_KOID: AtomicU64 = AtomicU64::new(1);
+
+fn next_koid() -> Koid {
+    let id = NEXT_KOID.fetch_add(1, Ordering::Relaxed);
+    assert_ne!(id, 0, "64-bit Koid counter wrapped");
+    id
+}
 
 /// One entry held in an instance's [`Handles`] table: an opaque typed payload served by a
 /// [`HostObject`], a startup service index into [`Objects`], or a temporarily reborrowed slot.
 pub enum ObjectEntry {
     /// A handle-table payload managed by a registered [`HostObject`] (for example `Tensor`,
-    /// `Module`, `Runner` graph, `Checkpoint`, `Metrics` series, `Io` connection).
-    Payload(Box<dyn Any + Send>),
+    /// `Module`, `Runner` graph, `Checkpoint`, `Metrics` series, `Io` connection), paired with
+    /// its never-reused monotonic [`Koid`]. Construct via [`ObjectEntry::payload`].
+    Payload {
+        koid: Koid,
+        value: Box<dyn Any + Send>,
+    },
     /// The service of the [`Objects`] at this index ([`Objects::register_service`],
     /// [`Objects::register_backend_service`]), which the base lent the instance when it started.
     Service(usize),
@@ -38,10 +52,18 @@ pub enum ObjectEntry {
 }
 
 impl ObjectEntry {
+    /// Wraps `value` in a [`Self::Payload`] entry assigned a fresh monotonic [`Koid`].
+    pub fn payload<T: Any + Send + 'static>(value: T) -> Self {
+        Self::Payload {
+            koid: next_koid(),
+            value: Box::new(value),
+        }
+    }
+
     /// Downcasts a payload entry to `&T`.
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
         match self {
-            Self::Payload(payload) => payload.downcast_ref::<T>(),
+            Self::Payload { value, .. } => value.downcast_ref::<T>(),
             Self::Service(_) | Self::Reborrowed => None,
         }
     }
@@ -49,7 +71,7 @@ impl ObjectEntry {
     /// Downcasts a payload entry to `&mut T`.
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         match self {
-            Self::Payload(payload) => payload.downcast_mut::<T>(),
+            Self::Payload { value, .. } => value.downcast_mut::<T>(),
             Self::Service(_) | Self::Reborrowed => None,
         }
     }
@@ -57,26 +79,20 @@ impl ObjectEntry {
     /// Consumes a payload entry and downcasts it to `T`.
     pub fn into_payload<T: 'static>(self) -> Option<T> {
         match self {
-            Self::Payload(payload) => payload.downcast::<T>().ok().map(|boxed| *boxed),
+            Self::Payload { value, .. } => value.downcast::<T>().ok().map(|boxed| *boxed),
             Self::Service(_) | Self::Reborrowed => None,
         }
     }
 
-    /// The identity of the object the entry holds: the address of its boxed payload, which moves
-    /// with the box when the object is lent on, given back, or transferred to another instance,
-    /// and which no other live allocation shares. `None` for a service, a reborrowed slot, or a
-    /// zero-sized payload.
+    /// The monotonic identity of the object the entry holds, which moves with the entry when the
+    /// object is lent on, given back, or transferred to another instance, and is never reused
+    /// after drop. `None` for a service or a reborrowed slot.
     pub fn koid(&self) -> Option<Koid> {
         match self {
-            Self::Payload(payload) => address(&**payload),
+            Self::Payload { koid, .. } => Some(*koid),
             Self::Service(_) | Self::Reborrowed => None,
         }
     }
-}
-
-/// The address of a boxed object of at least one byte.
-fn address<T: ?Sized>(object: &T) -> Option<Koid> {
-    (std::mem::size_of_val(object) != 0).then(|| std::ptr::from_ref(object).cast::<()>() as Koid)
 }
 
 /// The identity of the object `handle` names in `handles` ([`Koid`]); `None` when it names none
@@ -317,8 +333,7 @@ pub fn tensor_extra_borrows(
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
     match method {
-        // copy_from(&mut self, from: u32)
-        5 => {
+        <dyn Tensor>::COPY_FROM => {
             let (from,): (u32,) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
@@ -326,10 +341,9 @@ pub fn tensor_extra_borrows(
                 vec![(handle, Access::Write), (from, Access::Read)],
             )])
         }
-        // all_gather_into(&mut self, axis: u32, send: u32)
-        // all_to_all_into(&mut self, axis: u32, send: u32)
-        // start_all_to_all_into(&mut self, axis: u32, send: u32)
-        7..=9 => {
+        <dyn Tensor>::ALL_GATHER_INTO
+        | <dyn Tensor>::ALL_TO_ALL_INTO
+        | <dyn Tensor>::START_ALL_TO_ALL_INTO => {
             let (_axis, send): (u32, u32) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
@@ -337,8 +351,7 @@ pub fn tensor_extra_borrows(
                 vec![(handle, Access::Write), (send, Access::Read)],
             )])
         }
-        // dispatch(&self, axis: u32, ids: u32, weights: u32)
-        21 => {
+        <dyn Tensor>::DISPATCH => {
             let (_axis, ids, weights): (u32, u32, u32) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
@@ -350,8 +363,7 @@ pub fn tensor_extra_borrows(
                 ],
             )])
         }
-        // combine_into(&mut self, axis: u32, sums: u32)
-        22 => {
+        <dyn Tensor>::COMBINE_INTO => {
             let (_axis, sums): (u32, u32) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
@@ -369,21 +381,21 @@ pub fn module_extra_borrows(
     method: u32,
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
-    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1) and
-    // `start_along` (3) `(axis, grid, arguments)`, `plan` (4) `(arguments,)`: a plan resolves
-    // the tensors its call names as the launch it precedes does.
+    // `launch` and `start` take `(grid, arguments)`, `launch_along` and `start_along` take
+    // `(axis, grid, arguments)`, and `plan` takes `(arguments,)`: a plan resolves the tensors its
+    // call names as the launch it precedes does.
     let arguments: Vec<Argument> = match method {
-        0 | 2 => {
+        <dyn Module>::LAUNCH | <dyn Module>::START => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }
-        1 | 3 => {
+        <dyn Module>::LAUNCH_ALONG | <dyn Module>::START_ALONG => {
             let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }
-        4 => {
+        <dyn Module>::PLAN => {
             let (arguments,): (Vec<Argument>,) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
@@ -759,13 +771,8 @@ impl Objects {
         access: Access,
         term: Term,
     ) -> std::result::Result<Handle, Fault> {
-        self.handles_mut().lend(
-            interface,
-            ObjectEntry::Payload(Box::new(value)),
-            extent,
-            access,
-            term,
-        )
+        self.handles_mut()
+            .lend(interface, ObjectEntry::payload(value), extent, access, term)
     }
 
     /// Ends the current instance's right to write `handle`'s object.
@@ -999,7 +1006,7 @@ impl Objects {
         // Standalone service path (`Box<dyn Interface>` via blanket `HostObject` impl).
         let index = match handles.check(resolved, found_interface, Access::Read)? {
             ObjectEntry::Service(index) => *index,
-            ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => {
+            ObjectEntry::Payload { .. } | ObjectEntry::Reborrowed => {
                 return Err(Fault::WrongInterface {
                     handle: resolved,
                     expected: interface.to_owned(),
@@ -1233,6 +1240,29 @@ mod tests {
 
         objects.inherit(callee, caller, there, lent).unwrap();
         assert_eq!(koid(objects.handles(), lent), Some(identity));
+    }
+
+    #[test]
+    fn koid_is_monotonic_never_reused_after_drop_and_supports_zst_payloads() {
+        let mut seen = std::collections::HashSet::new();
+        let mut prev: Koid = 0;
+        for i in 0..64_u64 {
+            let entry = ObjectEntry::payload(i);
+            let id = entry.koid().expect("non-ZST payload has koid");
+            assert!(id > prev, "koid must strictly increase: {id} <= {prev}");
+            assert!(seen.insert(id), "koid reused: {id}");
+            prev = id;
+            drop(entry);
+        }
+
+        let zst_a = ObjectEntry::payload(());
+        let zst_b = ObjectEntry::payload(());
+        let id_a = zst_a.koid().expect("ZST payload receives a distinct koid");
+        let id_b = zst_b.koid().expect("ZST payload receives a distinct koid");
+        assert!(id_a > prev);
+        assert!(id_b > id_a);
+        assert_eq!(ObjectEntry::Service(0).koid(), None);
+        assert_eq!(ObjectEntry::Reborrowed.koid(), None);
     }
 
     #[test]

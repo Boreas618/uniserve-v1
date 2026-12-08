@@ -1186,14 +1186,14 @@ impl TensorHost {
         });
         if let Some(handle) = own {
             handles
-                .replace_object(handle, ObjectEntry::Payload(Box::new(module)))
+                .replace_object(handle, ObjectEntry::payload(module))
                 .map_err(|fault| fault.to_string())?;
             return Ok(handle);
         }
         let handle = handles
             .lend(
                 Objects::MODULE_INTERFACE,
-                ObjectEntry::Payload(Box::new(module)),
+                ObjectEntry::payload(module),
                 registry::Extent::whole(),
                 Access::Read,
                 registry::Term::Mount,

@@ -320,7 +320,7 @@ impl TensorHost {
             let lent = ops::retained(lease, tensor.dims(), tensor.dtype(), tensor.device())
                 .map_err(|error| error.to_string())?;
             handles
-                .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(lent))))
+                .replace_object(handle, ObjectEntry::payload(Slot::Bound(lent)))
                 .map_err(|fault| fault.to_string())?;
             self.lent.push((handle, tensor));
         }
@@ -591,7 +591,7 @@ impl TensorHost {
             debug_assert!(written.contains(&handle));
             record_err(
                 handles
-                    .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor))))
+                    .replace_object(handle, ObjectEntry::payload(Slot::Bound(tensor)))
                     .map(drop)
                     .map_err(|fault| fault.to_string()),
             );
