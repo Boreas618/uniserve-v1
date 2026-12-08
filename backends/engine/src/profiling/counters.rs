@@ -10,15 +10,9 @@
 //! (Nsight Systems) leaves the process without them, and a deployment that switches them off
 //! (`profiling_config.counters`) keeps CUPTI unloaded ([`disable`]).
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
 use platform::Stream;
 use platform::cupti::activity::StreamActivity;
 use platform::cupti::blocking::BlockingWatch;
-
-use proto::report::BlockingCall;
-use service::lock;
 
 /// Subscribe the process to CUPTI; a failure (another CUPTI client holds the subscription, or the
 /// process found no CUPTI, or one older than the release it requires) is logged, and the process
@@ -106,28 +100,4 @@ impl Counters {
             _watch: watch,
         })
     }
-}
-
-/// The driver calls that made the process's serving threads wait for the device,
-/// by thread and call, since the last take. They travel with the next batch result.
-static BLOCKING: Mutex<BTreeMap<BlockingCall, u64>> = Mutex::new(BTreeMap::new());
-
-/// Counts `calls` (by call name) that `thread` made.
-pub(crate) fn add_blocking(thread: &str, calls: &[(&'static str, u64)]) {
-    if calls.is_empty() {
-        return;
-    }
-    let mut counts = lock(&BLOCKING);
-    for &(call, count) in calls {
-        let key = BlockingCall {
-            thread: thread.to_owned(),
-            call: call.to_owned(),
-        };
-        *counts.entry(key).or_default() += count;
-    }
-}
-
-/// The counts since the last take.
-pub(crate) fn take_blocking() -> BTreeMap<BlockingCall, u64> {
-    std::mem::take(&mut *lock(&BLOCKING))
 }

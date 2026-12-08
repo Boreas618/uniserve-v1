@@ -360,6 +360,28 @@ pub(crate) fn release_unused_modules() -> usize {
     before - modules.len()
 }
 
+/// Returns the deduplicated `(package, kernel_dir)` pairs for the tree's built-in module and
+/// every module currently cached in [`MODULES`], replacing `registry`'s global `BUILT` table.
+pub(super) fn kernel_directories() -> Vec<(String, PathBuf)> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |entries: &[(String, PathBuf)]| {
+        for entry in entries {
+            if !dirs.contains(entry) {
+                dirs.push(entry.clone());
+            }
+        }
+    };
+    match registry::tree_builtins() {
+        Ok(builtins) => push_unique(builtins.kernel_directories()),
+        Err(error) => tracing::warn!(%error, "the tree's built-in packages did not build"),
+    }
+    let modules = lock(MODULES.get_or_init(Mutex::default));
+    for module in modules.values() {
+        push_unique(module.kernel_directories());
+    }
+    dirs
+}
+
 /// The key `package`'s module is kept under in [`MODULES`].
 fn kept(package: &proto::config::Package) -> (String, String) {
     let (directory, digest) = package.module();
