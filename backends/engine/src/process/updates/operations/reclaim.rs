@@ -532,10 +532,13 @@ fn wait_slice(now: Instant, budget_end: Instant, remaining_candidates: usize) ->
 
 /// Parameters shared by every region-tail withdrawal/release inside one [`reclaim_gpu`] run.
 struct ReleaseContext<'a> {
+    schedulers: &'a [Sender<Message>],
     head: &'a StorageClient,
     binding: &'a WeightBinding,
     switch_host: &'a Mutex<SwitchHostState>,
+    config: &'a EngineConfig,
     gpu: [u8; 16],
+    host_link_bps: Option<u64>,
     shared_segments: &'a BTreeSet<storage::Segment>,
     empty_shared: &'a BTreeSet<storage::Segment>,
 }
@@ -566,35 +569,6 @@ pub(crate) fn report_reclaimed(
         return Ok(());
     }
     head.reclaimed(gpu, exhausted)
-}
-
-/// Converts a scheduler-bounded unreserved unit extent `units` into the exact leading mapped
-/// segment count that could still hold live pages in `BufferPool`, including borrowed peer tail
-/// segments when `reserved + units` extends past `table`'s owned segments.
-pub(crate) fn bounded_mapped_segments(
-    table: &[(storage::Segment, u32, u32)],
-    reserved: u32,
-    units: u32,
-) -> u32 {
-    let end = reserved.saturating_add(units);
-    let table_end = table
-        .last()
-        .map_or(0, |&(_, start, seg_units)| start.saturating_add(seg_units));
-    if end <= table_end {
-        let pos = table
-            .iter()
-            .position(|&(_, start, _)| start.max(reserved) >= end)
-            .unwrap_or(table.len());
-        u32::try_from(pos).unwrap_or(u32::MAX)
-    } else {
-        let tail_units = table
-            .last()
-            .map_or(1, |&(_, _, seg_units)| seg_units.max(1));
-        let extra = (end - table_end).div_ceil(tail_units);
-        u32::try_from(table.len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(extra)
-    }
 }
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
@@ -716,48 +690,31 @@ fn return_peer_borrowed_segments(
             // `BufferPool::segments[kv_ro]` and atomically transfer ownership of the borrowed
             // handles to `Mutable` (`DualPoolInput::Rehome`), driving `peer_borrowed -> 0` so
             // `kv_ro` reclaims its unpinned cache without touching active `kv_rw` mappings.
-            if !candidate.unsegmented {
-                let single_session = head
-                    .server_region_state(&candidate.name)
-                    .ok()
-                    .and_then(|(_, _, sessions)| sessions)
-                    .is_some_and(|sessions| sessions <= 1);
-                if single_session {
-                    let mapped_usable = info
-                        .mapped
-                        .saturating_mul(info.seg_units)
-                        .saturating_sub(candidate.reserved);
-                    if let Some(inbox) = schedulers.get(candidate.scheduler) {
-                        let _ = ask(std::slice::from_ref(inbox), |reply| {
-                            Message::Resize(candidate.number, mapped_usable, reply)
-                        })?;
-                    }
-                    let (from, withdrawn) =
-                        epoch::withdraw_from(head, candidate.index, info.mapped as usize);
-                    if withdrawn.is_ok() && from <= info.mapped as usize {
-                        // Keep `candidate.table` aligned with Storage Server's withdrawn table
-                        // so subsequent `tail_plan` and `release_region_tail` steps target the
-                        // remaining `Immutable`-owned segments rather than the rehomed tail.
-                        candidate.table.truncate(from);
-                        let _ =
-                            binding.rehome_dual_segments(&candidate.groups, info.peer_region)?;
-                        binding.place_peers(head, Some(&candidate.groups))?;
-                        if let Some(updated) =
-                            binding.dual_reclaim_info(&candidate.groups, candidate.number)?
-                        {
-                            info = updated;
-                            if info.peer_borrowed == 0 {
-                                tracing::info!(
-                                    gpu = %platform::DeviceUuid(gpu),
-                                    region = candidate.number,
-                                    peer_region = info.peer_region,
-                                    running_reach = tail.running_reach,
-                                    "rehomed live borrowed Immutable handles to Mutable instead of starving kv_rw"
-                                );
-                                return Ok(PeerReturn::Ready(Some(info)));
-                            }
-                        }
-                    }
+            if !candidate.unsegmented
+                && let Some((from, updated)) = epoch::try_rehome_unmapped_ro_tail(
+                    head,
+                    binding,
+                    schedulers.get(candidate.scheduler),
+                    &candidate.name,
+                    (candidate.index, candidate.number, candidate.reserved),
+                    &candidate.groups,
+                    &info,
+                )?
+            {
+                // Keep `candidate.table` aligned with Storage Server's withdrawn table so
+                // subsequent `tail_plan` and `release_region_tail` steps target the remaining
+                // `Immutable`-owned segments rather than the rehomed tail.
+                candidate.table.truncate(from);
+                info = updated;
+                if info.peer_borrowed == 0 {
+                    tracing::info!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        region = candidate.number,
+                        peer_region = info.peer_region,
+                        running_reach = tail.running_reach,
+                        "rehomed live borrowed Immutable handles to Mutable instead of starving kv_rw"
+                    );
+                    return Ok(PeerReturn::Ready(Some(info)));
                 }
             }
             tracing::info!(
@@ -946,8 +903,7 @@ fn release_parked_owned_tail(
         ctx,
         inbox,
         candidate,
-        release_from,
-        info.mapped,
+        (release_from, info.mapped),
         Some(info.peer_region),
         "parked_tail",
         credited_peers,
@@ -959,13 +915,11 @@ fn release_parked_owned_tail(
 /// (`NoUnboundedDetach`), re-checking live shared segments when `candidate.retained` is true,
 /// updating `candidate.table` in place, crediting peer GPUs, and returning the unshared physical
 /// bytes freed.
-#[expect(clippy::too_many_arguments)]
 fn release_region_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
-    release_from: usize,
-    bounded_mapped: u32,
+    (release_from, bounded_mapped): (usize, u32),
     dual_peer: Option<u8>,
     phase: &'static str,
     credited_peers: &mut BTreeSet<[u8; 16]>,
@@ -1118,7 +1072,7 @@ fn partial_release_from(
         .into_iter()
         .next()
         .unwrap_or(units);
-        let bounded = bounded_mapped_segments(&candidate.table, candidate.reserved, resized);
+        let bounded = epoch::bounded_mapped_segments(&candidate.table, candidate.reserved, resized);
         let actual_end = candidate.reserved.saturating_add(resized.max(partial_kept));
         Ok(candidate
             .table
@@ -1128,23 +1082,16 @@ fn partial_release_from(
             .map(|p| (p.max(bounded as usize), bounded))
             .filter(|&(p, _)| p < candidate.table.len()))
     } else {
-        let bounded = bounded_mapped_segments(&candidate.table, candidate.reserved, units);
+        let bounded = epoch::bounded_mapped_segments(&candidate.table, candidate.reserved, units);
         let release_pos = pos.max(bounded as usize);
         Ok((release_pos < candidate.table.len()).then_some((release_pos, bounded)))
     }
 }
 
 /// Offloads unheld cached tail blocks past `kept` to the temporary switch host tier when present.
-#[expect(clippy::too_many_arguments)]
 fn offload_tail_unheld(
-    schedulers: &[Sender<Message>],
+    ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
-    head: &StorageClient,
-    binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
-    config: &EngineConfig,
-    gpu: [u8; 16],
-    host_link_bps: Option<u64>,
     region: u8,
     kept: u32,
     tail: &crate::scheduler::TailState,
@@ -1160,12 +1107,7 @@ fn offload_tail_unheld(
     }
     if has_unhosted_tail {
         ensure_switch_host_attached(
-            schedulers,
-            head,
-            binding,
-            switch_host,
-            config,
-            host_link_bps,
+            ctx,
             &tail.tail_by_class,
             &tail.hosted_by_class,
             &tail.resident_by_class,
@@ -1187,12 +1129,13 @@ fn offload_tail_unheld(
     let total_bytes = demoted.bytes;
     if total_blocks > 0 || has_unhosted_tail {
         let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
-        let lower_bound_ms = host_link_bps
+        let lower_bound_ms = ctx
+            .host_link_bps
             .filter(|&bps| bps > 0)
             .map(|bps| total_bytes as f64 / bps as f64 * 1e3);
         tracing::info!(
             phase = "offload",
-            gpu = %platform::DeviceUuid(gpu),
+            gpu = %platform::DeviceUuid(ctx.gpu),
             region,
             kept,
             past_unowned = tail.past_unowned,
@@ -1594,10 +1537,13 @@ pub(super) fn reclaim_gpu_with_budgets(
     let candidates = sorted_candidates;
 
     let release_ctx = ReleaseContext {
+        schedulers,
         head,
         binding,
         switch_host,
+        config,
         gpu,
+        host_link_bps,
         shared_segments: &shared_segments,
         empty_shared: &empty_shared,
     };
@@ -1781,7 +1727,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                     .next();
                     match empty_outcome {
                         Some(Bounded::Reached(reached_units)) => {
-                            let bounded = bounded_mapped_segments(
+                            let bounded = epoch::bounded_mapped_segments(
                                 &candidate.table,
                                 candidate.reserved,
                                 reached_units,
@@ -1792,8 +1738,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    release_from,
-                                    bounded,
+                                    (release_from, bounded),
                                     dual_peer,
                                     "empty_tail",
                                     &mut credited_peers,
@@ -1812,8 +1757,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                pos,
-                                bounded,
+                                (pos, bounded),
                                 dual_peer,
                                 "empty_tail",
                                 &mut credited_peers,
@@ -1903,14 +1847,8 @@ pub(super) fn reclaim_gpu_with_budgets(
                         inspect_candidate_tail(head, inbox, &candidate, unpinned_kept)?
                     {
                         offload_tail_unheld(
-                            schedulers,
+                            &release_ctx,
                             inbox,
-                            head,
-                            binding,
-                            switch_host,
-                            config,
-                            gpu,
-                            host_link_bps,
                             candidate.number,
                             unpinned_kept,
                             &unpinned_state,
@@ -1937,7 +1875,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                     );
                     match outcome {
                         Some(Bounded::Reached(reached_units)) => {
-                            let bounded = bounded_mapped_segments(
+                            let bounded = epoch::bounded_mapped_segments(
                                 &candidate.table,
                                 candidate.reserved,
                                 reached_units,
@@ -1948,8 +1886,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    release_from,
-                                    bounded,
+                                    (release_from, bounded),
                                     dual_peer,
                                     "unpinned_tail",
                                     &mut credited_peers,
@@ -1963,8 +1900,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                pos,
-                                bounded,
+                                (pos, bounded),
                                 dual_peer,
                                 "unpinned_tail",
                                 &mut credited_peers,
@@ -1983,8 +1919,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    partial,
-                                    bounded,
+                                    (partial, bounded),
                                     dual_peer,
                                     "unpinned_tail_partial",
                                     &mut credited_peers,
@@ -2051,14 +1986,8 @@ pub(super) fn reclaim_gpu_with_budgets(
         // this unpinned region before issuing its short Pass 1 bound.
         if let Some((ref state, ref unheld_keys)) = tail {
             offload_tail_unheld(
-                schedulers,
+                &release_ctx,
                 inbox,
-                head,
-                binding,
-                switch_host,
-                config,
-                gpu,
-                host_link_bps,
                 candidate.number,
                 kept,
                 state,
@@ -2088,8 +2017,11 @@ pub(super) fn reclaim_gpu_with_budgets(
 
         let release_plan = match outcome {
             Some(Bounded::Reached(reached_units)) => {
-                let bounded =
-                    bounded_mapped_segments(&candidate.table, candidate.reserved, reached_units);
+                let bounded = epoch::bounded_mapped_segments(
+                    &candidate.table,
+                    candidate.reserved,
+                    reached_units,
+                );
                 let release_from = first.max(bounded as usize);
                 (release_from < candidate.table.len()).then_some((release_from, bounded))
             }
@@ -2108,8 +2040,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                         &release_ctx,
                         inbox,
                         &mut candidate,
-                        pos,
-                        bounded,
+                        (pos, bounded),
                         dual_peer,
                         "fast_harvest_partial",
                         &mut credited_peers,
@@ -2143,8 +2074,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                 &release_ctx,
                 inbox,
                 &mut candidate,
-                pos,
-                bounded,
+                (pos, bounded),
                 dual_peer,
                 "fast_harvest",
                 &mut credited_peers,
@@ -2242,14 +2172,8 @@ pub(super) fn reclaim_gpu_with_budgets(
             }
             if let Some((ref state, ref unheld_keys)) = tail {
                 offload_tail_unheld(
-                    schedulers,
+                    &release_ctx,
                     inbox,
-                    head,
-                    binding,
-                    switch_host,
-                    config,
-                    gpu,
-                    host_link_bps,
                     candidate.number,
                     kept,
                     state,
@@ -2278,7 +2202,7 @@ pub(super) fn reclaim_gpu_with_budgets(
 
             let release_plan = match outcome {
                 Some(Bounded::Reached(reached_units)) => {
-                    let bounded = bounded_mapped_segments(
+                    let bounded = epoch::bounded_mapped_segments(
                         &candidate.table,
                         candidate.reserved,
                         reached_units,
@@ -2308,8 +2232,7 @@ pub(super) fn reclaim_gpu_with_budgets(
                     &release_ctx,
                     inbox,
                     &mut candidate,
-                    pos,
-                    bounded,
+                    (pos, bounded),
                     dual_peer,
                     "wait",
                     &mut credited_peers,
@@ -2365,19 +2288,13 @@ pub(super) fn reclaim_gpu_with_budgets(
 /// Lazily attaches or incrementally grows temporary canonical host regions via Interface v19
 /// `AttachHost` for eligible context classes that have unheld tail blocks past `kept` in
 /// `tail_by_class` and run with `host_tier = false`.
-#[expect(clippy::too_many_arguments)]
 fn ensure_switch_host_attached(
-    schedulers: &[Sender<Message>],
-    head: &StorageClient,
-    binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
-    config: &EngineConfig,
-    host_link_bps: Option<u64>,
+    ctx: &ReleaseContext<'_>,
     tail_by_class: &[u32],
     hosted_by_class: &[u32],
     resident_by_class: &[u32],
 ) -> Result<()> {
-    let Some((cache_layout, _arena_bytes)) = binding.cache_layout() else {
+    let Some((cache_layout, _arena_bytes)) = ctx.binding.cache_layout() else {
         // Rankless CPU test harness: no device arena to map host parts onto.
         return Ok(());
     };
@@ -2396,7 +2313,7 @@ fn ensure_switch_host_attached(
         })
         .collect();
     let (attached_units, attached_regions, already_bytes) = {
-        let state = lock(switch_host);
+        let state = lock(ctx.switch_host);
         (
             state.attached_units(),
             state.attached_region_numbers(),
@@ -2412,9 +2329,9 @@ fn ensure_switch_host_attached(
         .saturating_sub(already_bytes);
     let page_size = crate::storage::pool::host_pages::os_page_size();
     let plans = {
-        let (open, _) = epoch::session(head)?;
+        let (open, _) = epoch::session(ctx.head)?;
         switch_host_attachments(
-            config,
+            ctx.config,
             &cache_layout,
             &open,
             &needed_by_class,
@@ -2431,24 +2348,28 @@ fn ensure_switch_host_attached(
     apply_switch_host_plans(
         plans,
         &attached_regions,
-        switch_host,
-        |attachment| head.attach_host(attachment),
-        |names| {
-            for name in names {
-                let _ = head.detach_host(name.clone());
-            }
-        },
-        |attachments, entries| {
-            binding
-                .attach_temporary_host_parts(attachments, entries)
-                .map_err(Into::into)
-        },
-        |names| {
-            let _ = binding.detach_temporary_host_parts(names);
-        },
+        ctx.switch_host,
+        (
+            |attachment| ctx.head.attach_host(attachment),
+            |names| {
+                for name in names {
+                    let _ = ctx.head.detach_host(name.clone());
+                }
+            },
+        ),
+        (
+            |attachments, entries| {
+                ctx.binding
+                    .attach_temporary_host_parts(attachments, entries)
+                    .map_err(Into::into)
+            },
+            |names| {
+                let _ = ctx.binding.detach_temporary_host_parts(names);
+            },
+        ),
         |new_classes| {
-            ask(schedulers, |reply| {
-                Message::AttachHost(new_classes.clone(), host_link_bps, reply)
+            ask(ctx.schedulers, |reply| {
+                Message::AttachHost(new_classes.clone(), ctx.host_link_bps, reply)
             })
             .map(drop)
         },
@@ -2467,18 +2388,18 @@ fn ensure_switch_host_attached(
 ///   first (while schedulers do not yet know the class has a host tier), maps and registers it on
 ///   every local and peer worker, and only then opens the class on schedulers via
 ///   `Message::AttachHost`.
-#[expect(clippy::too_many_arguments)]
 fn apply_switch_host_plans(
     plans: Vec<crate::process::topology::ranks::SwitchHostAttachment>,
     attached_regions: &BTreeMap<u8, u8>,
     switch_host: &Mutex<SwitchHostState>,
-    mut attach_server: impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32)>,
-    mut detach_server: impl FnMut(&[String]),
-    mut register_workers: impl FnMut(
-        &[storage::runtime::HostAttachment],
-        &[(u8, String, u64, u8)],
-    ) -> Result<()>,
-    mut detach_workers: impl FnMut(&[String]),
+    (mut attach_server, mut detach_server): (
+        impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32)>,
+        impl FnMut(&[String]),
+    ),
+    (mut register_workers, mut detach_workers): (
+        impl FnMut(&[storage::runtime::HostAttachment], &[(u8, String, u64, u8)]) -> Result<()>,
+        impl FnMut(&[String]),
+    ),
     mut open_schedulers: impl FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let mut growth_plans = Vec::new();
@@ -2630,8 +2551,19 @@ fn apply_switch_host_plans(
     }
 
     // Phase 4: open newly attached classes on schedulers and record them in `SwitchHostState`.
-    if !new_classes.is_empty() {
-        open_schedulers(new_classes)?;
+    // Roll back newly registered workers and server regions if any scheduler rejects or stopped.
+    if !new_classes.is_empty()
+        && let Err(error) = open_schedulers(new_classes)
+    {
+        if !newly_recorded.is_empty() {
+            let names: Vec<String> = newly_recorded
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            detach_workers(&names);
+            detach_server(&names);
+        }
+        return Err(error);
     }
     if !newly_recorded.is_empty() {
         lock(switch_host).attached.extend(newly_recorded);
@@ -2774,21 +2706,39 @@ pub(crate) fn adopt_existing_switch_host(
             }
             return Err(error.into());
         }
-        if !new_classes.is_empty() {
-            ask(schedulers, |reply| {
-                Message::AttachHost(new_classes.clone(), None, reply)
-            })?;
-        }
-        let mut state = lock(switch_host);
-        for (class, region_number, active_units, limit_bytes) in grown_updates {
-            if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
-                entry.region_number = region_number;
-                entry.active_units = entry.active_units.max(active_units);
-                entry.limit_units = entry.limit_units.max(active_units);
-                entry.limit_bytes = entry.limit_bytes.max(limit_bytes);
+        // Persist already-committed growth on existing regions before opening brand-new classes
+        // so a Phase 4 scheduler error never drops recorded growth while rolling back new regions.
+        if !grown_updates.is_empty() {
+            let mut state = lock(switch_host);
+            for (class, region_number, active_units, limit_bytes) in grown_updates {
+                if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                    entry.region_number = region_number;
+                    entry.active_units = entry.active_units.max(active_units);
+                    entry.limit_units = entry.limit_units.max(active_units);
+                    entry.limit_bytes = entry.limit_bytes.max(limit_bytes);
+                }
             }
         }
-        state.attached.extend(newly_recorded);
+        if !new_classes.is_empty()
+            && let Err(error) = ask(schedulers, |reply| {
+                Message::AttachHost(new_classes.clone(), None, reply)
+            })
+        {
+            if !newly_recorded.is_empty() {
+                let names: Vec<String> = newly_recorded
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                let _ = binding.detach_temporary_host_parts(&names);
+                for name in names {
+                    let _ = head.detach_host(name);
+                }
+            }
+            return Err(error);
+        }
+        if !newly_recorded.is_empty() {
+            lock(switch_host).attached.extend(newly_recorded);
+        }
         for scheduler in schedulers {
             let _ = scheduler.send(Message::Relist);
         }
@@ -2853,26 +2803,44 @@ pub(crate) fn lift_reclaim(
     }
 
     // Re-check after `grow`: only detach temporary switch host regions if no new `Event::Reclaim`
-    // arrived while `grow` ran.
+    // arrived while `grow` ran (`force = false` verifies atomically under `switch_host` lock).
     if lock(switch_host).ready_to_detach() {
-        detach_switch_host(schedulers, head, binding, switch_host)?;
+        detach_switch_host(schedulers, head, binding, switch_host, false)?;
     }
     Ok(())
 }
 
+/// Takes attached temporary host regions for detachment. When `force` is false, requires
+/// `ready_to_detach()` atomically under lock and never clears concurrently arrived `active_gpus`.
+fn take_attached_for_detach(
+    switch_host: &Mutex<SwitchHostState>,
+    force: bool,
+) -> Vec<TemporaryHost> {
+    let mut state = lock(switch_host);
+    if force {
+        state.active_gpus.clear();
+        std::mem::take(&mut state.attached)
+    } else if state.ready_to_detach() {
+        std::mem::take(&mut state.attached)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Detaches all temporary switch-time host regions from schedulers, ranks (local + peers), and
 /// the Storage Server head connection, restoring steady-state `host_tier = false` cleanly.
+///
+/// When `force` is false (normal lift/grow paths), detachment proceeds only if no GPU still has
+/// active or pending reclaim under `switch_host`'s lock and never wipes concurrently arrived
+/// `active_gpus` markers. Orderly shutdown passes `force = true`.
 pub(crate) fn detach_switch_host(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
+    force: bool,
 ) -> Result<()> {
-    let attached = {
-        let mut state = lock(switch_host);
-        state.active_gpus.clear();
-        std::mem::take(&mut state.attached)
-    };
+    let attached = take_attached_for_detach(switch_host, force);
     if attached.is_empty() {
         return Ok(());
     }
@@ -3344,26 +3312,30 @@ mod tests {
             ],
             &attached_regions,
             &switch_host,
-            |attach| {
-                let name = attach.region.name.clone();
-                let units = attach.region.units;
-                events
-                    .borrow_mut()
-                    .push(format!("server_attach:{name}:{units}"));
-                let num = if name.contains("kv 0") { 3 } else { 7 };
-                Ok((num, units))
-            },
-            |names| events.borrow_mut().push(format!("server_detach:{names:?}")),
-            |attachments, entries| {
-                for (attach, (class, name, _, num)) in attachments.iter().zip(entries) {
-                    events.borrow_mut().push(format!(
-                        "worker_reg:c{class}:{name}:r{num}:u{}",
-                        attach.region.units
-                    ));
-                }
-                Ok(())
-            },
-            |names| events.borrow_mut().push(format!("worker_detach:{names:?}")),
+            (
+                |attach| {
+                    let name = attach.region.name.clone();
+                    let units = attach.region.units;
+                    events
+                        .borrow_mut()
+                        .push(format!("server_attach:{name}:{units}"));
+                    let num = if name.contains("kv 0") { 3 } else { 7 };
+                    Ok((num, units))
+                },
+                |names| events.borrow_mut().push(format!("server_detach:{names:?}")),
+            ),
+            (
+                |attachments, entries| {
+                    for (attach, (class, name, _, num)) in attachments.iter().zip(entries) {
+                        events.borrow_mut().push(format!(
+                            "worker_reg:c{class}:{name}:r{num}:u{}",
+                            attach.region.units
+                        ));
+                    }
+                    Ok(())
+                },
+                |names| events.borrow_mut().push(format!("worker_detach:{names:?}")),
+            ),
             |classes| {
                 events.borrow_mut().push(format!("sched_open:{classes:?}"));
                 Ok(())
@@ -3395,13 +3367,17 @@ mod tests {
             vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
             &attached_regions,
             &switch_host,
-            |_| {
-                server_called = true;
-                Ok((3, 700))
-            },
-            |_| {},
-            |_, _| Err(anyhow::anyhow!("cuMemHostRegister failed")),
-            |_| {},
+            (
+                |_| {
+                    server_called = true;
+                    Ok((3, 700))
+                },
+                |_| {},
+            ),
+            (
+                |_, _| Err(anyhow::anyhow!("cuMemHostRegister failed")),
+                |_| {},
+            ),
             |_| Ok(()),
         );
         assert!(failed.is_err());
@@ -3422,13 +3398,14 @@ mod tests {
             vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
             &attached_regions,
             &switch_host,
-            |_| Ok((3, 768)),
-            |_| {},
-            |attachments, _| {
-                reg_units.extend(attachments.iter().map(|a| a.region.units));
-                Ok(())
-            },
-            |_| {},
+            (|_| Ok((3, 768)), |_| {}),
+            (
+                |attachments, _| {
+                    reg_units.extend(attachments.iter().map(|a| a.region.units));
+                    Ok(())
+                },
+                |_| {},
+            ),
             |_| Ok(()),
         )
         .expect("external concurrent growth follows up registration");
@@ -3437,5 +3414,76 @@ mod tests {
             lock(&switch_host).attached_units().get(&0),
             Some(&(768, 9388))
         );
+
+        // Case 4 (S1-021): If Phase 4 (`open_schedulers`) fails after server+worker registration,
+        // newly attached classes MUST be rolled back on both workers and Storage Server without
+        // leaking into `switch_host.attached`.
+        let rollback_events: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let attached_regions = lock(&switch_host).attached_region_numbers();
+        let phase4_err = apply_switch_host_plans(
+            vec![make_plan(3, "host kv 3 ghi", 512, 4096, false)],
+            &attached_regions,
+            &switch_host,
+            (
+                |attach| Ok((9, attach.region.units)),
+                |names| {
+                    rollback_events
+                        .borrow_mut()
+                        .push(format!("server_detach:{names:?}"));
+                },
+            ),
+            (
+                |_, _| Ok(()),
+                |names| {
+                    rollback_events
+                        .borrow_mut()
+                        .push(format!("worker_detach:{names:?}"));
+                },
+            ),
+            |_| Err(anyhow::anyhow!("scheduler stopped")),
+        );
+        assert!(phase4_err.is_err());
+        assert_eq!(
+            rollback_events.into_inner(),
+            vec![
+                "worker_detach:[\"host kv 3 ghi\"]",
+                "server_detach:[\"host kv 3 ghi\"]",
+            ]
+        );
+        assert!(
+            !lock(&switch_host).attached_units().contains_key(&3),
+            "rolled-back class must not be recorded in SwitchHostState"
+        );
+    }
+
+    #[test]
+    fn take_attached_for_detach_preserves_concurrent_active_gpus_unless_forced() {
+        let gpu_a = [9u8; 16];
+        let switch_host = Mutex::new(SwitchHostState {
+            attached: vec![TemporaryHost {
+                class: 0,
+                name: "host kv 0 keep".to_owned(),
+                region_number: 4,
+                limit_units: 1024,
+                active_units: 256,
+                limit_bytes: 1024 * 65536,
+            }],
+            active_gpus: BTreeSet::from([gpu_a]),
+            ..SwitchHostState::default()
+        });
+
+        // Non-forced detach must keep both `attached` and `active_gpus` intact when another GPU
+        // concurrently entered reclaim.
+        assert!(take_attached_for_detach(&switch_host, false).is_empty());
+        {
+            let state = lock(&switch_host);
+            assert!(state.active_gpus.contains(&gpu_a));
+            assert_eq!(state.attached.len(), 1);
+        }
+
+        // Forced shutdown detach clears `active_gpus` and returns every attached region.
+        let taken = take_attached_for_detach(&switch_host, true);
+        assert_eq!(taken.len(), 1);
+        assert!(lock(&switch_host).active_gpus.is_empty());
     }
 }

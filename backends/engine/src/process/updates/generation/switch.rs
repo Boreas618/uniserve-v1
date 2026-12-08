@@ -506,9 +506,11 @@ impl Switching {
     ) -> Result<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         let thread = std::thread::Builder::new()
             .name(format!("switch-{generation}"))
             .spawn(move || {
+                let _slot_guard = slot_ctx.enter();
                 let what = format!("switching the buckets of generation {generation}");
                 let switched = (|| {
                     for group in groups {

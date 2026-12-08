@@ -6,14 +6,14 @@
 //! - **On-demand launch**: Unlike the legacy resident shadow sandbox, the sanitizer does NOT
 //!   leave an idle GPU-context child process resident during steady-state serving. Cold starts
 //!   open admission immediately without synthetic warmup probes, and epoch switches (`HoldSanitizer`)
-//!   incur zero idle-context teardown stall (eliminating the `live-dev-r0` 413.6 ms stall).
+//!   incur zero idle-context teardown stall.
 //! - **Pinned Gen 0 `GoldenRef`**: `spec.golden` stays pinned to the epoch's initial trusted
 //!   Gen 0 [`GraphOptions`] across all intermediate generation commits (zero-copy read-only
 //!   shared `WeightStore`, eliminating multi-generation cumulative drift). Only a new epoch
 //!   (weight/format/layout change) rebuilds `GoldenRef`.
-//! - **Strict real `ReplayBuffer` consumption**: Consumes ONLY real captured batches via
-//!   [`replay::ReplaySource`] filtered by `memory_limit` and `replay_tokens`. When empty
-//!   (cold/idle update), waits up to `timeout` for real traffic — zero synthetic fallback.
+//! - **Strict real `ReplayBuffer` consumption**: Consumes ONLY real captured batches filtered by
+//!   `memory_limit` and `replay_tokens`. When empty, fails fast rather than running synthetic
+//!   fallback inputs.
 //! - **Orderly userspace teardown**: After every verification (or on `close`), sends
 //!   `Shutdown` and waits for orderly userspace destruction of runners, caches, NCCL/NVLS
 //!   communicators, deferred VMM unmaps, outside-quota ledger reservations, and CUDA primary
@@ -32,6 +32,11 @@ pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worker;
+
+/// The launch generation the sanitizer's ranks connect to the Storage Server under: one no engine
+/// launch takes (the daemon numbers those from one), so the sanitizer's connections never stand
+/// for a rank of the serving epoch.
+pub(super) const SANITIZER_ENGINE_ID: u64 = u64::MAX - 1;
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -57,14 +62,34 @@ use crate::storage::client::StorageLaunch;
 
 pub(crate) use self::member::SanitizerMember;
 pub(crate) use self::numeric_gate::{GateMetrics, OperatorCheck, SanitizerSettings, Verdict};
-pub(crate) use self::replay::{PendingReplaySource, ReplayBatch, ReplayFilter, ReplaySource};
+pub(crate) use self::replay::ReplayBatch;
 pub(crate) use self::worker::run_sanitizer_worker;
+
+/// Merges the parent engine's already-loaded kernel module keys into `launch.module_keys` so the
+/// sanitizer child hits cached artifacts by record without regenerating requests.
+pub(super) fn merge_loaded_module_keys(launch: &mut EngineArgs) {
+    let loaded = crate::modules::kernels::loaded_keys();
+    if !loaded.is_empty() {
+        let mut merged: std::collections::BTreeSet<String> =
+            std::mem::take(&mut launch.module_keys)
+                .into_iter()
+                .collect();
+        merged.extend(loaded);
+        launch.module_keys = merged.into_iter().collect();
+    }
+}
 
 /// Jitter multiplier relative to steady-state live P99 step latency (`2.0x`) that triggers pacing.
 const JITTER_RATIO: f64 = 2.0;
 
 /// Sustained duration above `JITTER_RATIO * live_p99` before narrowing `replay_tokens` (`3 s`).
 const JITTER_SUSTAINED: Duration = Duration::from_secs(3);
+
+/// Sustained calm window below threshold before decaying one escalation level (`30 s`).
+const CALM_DECAY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Consecutive steady-state steps while idle before decaying one escalation level.
+const STEADY_DECAY_STEPS: u32 = 64;
 
 /// Rolling window size of steady-state live serving step samples used to estimate live P99.
 const BASELINE_WINDOW: usize = 256;
@@ -121,18 +146,31 @@ pub(crate) trait RateLimiter: Send {
 pub(crate) struct SanitizerPacer {
     baseline_samples: VecDeque<Duration>,
     spike_since: Option<Instant>,
+    calm_since: Option<Instant>,
+    steady_calm_steps: u32,
     escalations: u32,
     latest_ratio: Option<f64>,
 }
 
 impl SanitizerPacer {
     /// Records a steady-state live serving step duration while no sanitizer is running.
+    ///
+    /// Sustained steady-state traffic gradually decays prior jitter escalations so a single
+    /// transient latency spike never throttles the sanitizer permanently for the rest of the epoch.
     pub(crate) fn record_steady_step(&mut self, step_duration: Duration) {
         if self.baseline_samples.len() >= BASELINE_WINDOW {
             self.baseline_samples.pop_front();
         }
         self.baseline_samples.push_back(step_duration);
         self.spike_since = None;
+        self.calm_since = None;
+        if self.escalations > 0 {
+            self.steady_calm_steps = self.steady_calm_steps.saturating_add(1);
+            if self.steady_calm_steps >= STEADY_DECAY_STEPS {
+                self.escalations -= 1;
+                self.steady_calm_steps = 0;
+            }
+        }
     }
 
     /// Steady-state live P99 step duration across recent samples; `None` if no sample recorded.
@@ -191,6 +229,8 @@ impl RateLimiter for SanitizerPacer {
 
         let threshold = Duration::from_secs_f64(p99_secs * JITTER_RATIO);
         if step_duration > threshold {
+            self.calm_since = None;
+            self.steady_calm_steps = 0;
             let started = *self.spike_since.get_or_insert(now);
             if now.saturating_duration_since(started) > JITTER_SUSTAINED {
                 self.escalations = self.escalations.saturating_add(1);
@@ -199,6 +239,13 @@ impl RateLimiter for SanitizerPacer {
             }
         } else {
             self.spike_since = None;
+            if self.escalations > 0 {
+                let calm_started = *self.calm_since.get_or_insert(now);
+                if now.saturating_duration_since(calm_started) >= CALM_DECAY_WINDOW {
+                    self.escalations -= 1;
+                    self.calm_since = (self.escalations > 0).then_some(now);
+                }
+            }
         }
         None
     }
@@ -307,10 +354,6 @@ enum SanitizerRequest {
         tolerance: f64,
         inter_step_pause_ms: u64,
     },
-    /// Release committed intermediate `generation` while keeping Gen 0 `GoldenRef` pinned.
-    Commit { generation: u64 },
-    /// Drop candidate `generation`.
-    Discard { generation: u64 },
     /// Compare this epoch against predecessor epoch `predecessor`'s published `GoldenRef`
     /// reference under `tolerance`.
     Succeed { predecessor: u64, tolerance: f64 },
@@ -488,17 +531,20 @@ impl ChildState {
 }
 
 /// Engine-owned wrapper around the Verus-verified [`SanitizerMachine`] plus the OS pid of any
-/// currently live sanitizer child process (used solely for emergency `kill_group` on close).
+/// currently live sanitizer child process (used solely for emergency `kill_group` on close) and
+/// the two-phase `closing` fence preventing racing spawns from installing orphan children.
 struct SanitizerState {
     machine: SanitizerMachine,
     active_pid: Option<i32>,
+    closing: bool,
 }
 
 /// Engine-side on-demand handle to the colocated sanitizer.
 ///
 /// Keeps Gen 0 `golden` pinned for the entire epoch (never mutated on intermediate commits),
 /// delegates all lifecycle, concurrency, hold, and promotion gating to [`SanitizerMachine`],
-/// consumes only real traffic via `replay`, and monitors serving step jitter for Stop-Loss Level 3.
+/// consumes only real traffic delivered by the daemon leader or published references, and monitors
+/// serving step jitter for Stop-Loss Level 3.
 pub(crate) struct Sanitizer {
     launch: EngineArgs,
     storage: StorageLaunch,
@@ -511,12 +557,13 @@ pub(crate) struct Sanitizer {
     changed: Condvar,
     /// Serializes child spawn/teardown so at most one OS child executes at a time.
     run_lock: Mutex<()>,
-    serving_idle: AtomicBool,
+    /// Lock-free mirror of `core.machine.child_live()` so `record_serving_step` skips locking
+    /// `core` on every live serving step when no sanitizer child is running.
+    child_live: AtomicBool,
     members: Option<Arc<dyn MemberHosts>>,
     instances: AtomicU64,
-    replay: Arc<dyn ReplaySource>,
     /// Most recent real `ReplayBatch` snapshot delivered by the daemon leader, retained so a
-    /// same-epoch `ApplyProgram -> Prepare` escalation never stalls waiting on an empty local ring.
+    /// same-epoch `ApplyProgram -> Prepare` escalation never stalls waiting on an empty batch list.
     last_batches: Mutex<Vec<ReplayBatch>>,
     pacer: Mutex<SanitizerPacer>,
 }
@@ -539,18 +586,14 @@ impl Sanitizer {
         launch: EngineArgs,
         storage: StorageLaunch,
         golden: GraphOptions,
-        idle: bool,
         members: Option<Arc<dyn MemberHosts>>,
     ) -> Arc<Self> {
         let settings = SanitizerSettings::from_config(launch.engine_config.sanitizer);
-        let replay: Arc<dyn ReplaySource> = Arc::new(PendingReplaySource::default());
-        Self::with_replay_and_machine(
+        Self::with_machine(
             launch,
             storage,
             golden,
-            idle,
             members,
-            replay,
             settings,
             SanitizerMachine::new_serving(),
         )
@@ -562,35 +605,29 @@ impl Sanitizer {
         launch: EngineArgs,
         storage: StorageLaunch,
         golden: GraphOptions,
-        idle: bool,
         members: Option<Arc<dyn MemberHosts>>,
         start_kind: StartKind,
     ) -> Arc<Self> {
         let settings = SanitizerSettings::from_config(launch.engine_config.sanitizer);
-        let replay: Arc<dyn ReplaySource> = Arc::new(PendingReplaySource::default());
-        Self::with_replay_and_machine(
+        Self::with_machine(
             launch,
             storage,
             golden,
-            idle,
             members,
-            replay,
             settings,
             SanitizerMachine::new(start_kind),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_replay_and_machine(
+    fn with_machine(
         launch: EngineArgs,
         storage: StorageLaunch,
         golden: GraphOptions,
-        idle: bool,
         members: Option<Arc<dyn MemberHosts>>,
-        replay: Arc<dyn ReplaySource>,
         settings: SanitizerSettings,
         machine: SanitizerMachine,
     ) -> Arc<Self> {
+        let child_live = machine.child_live();
         Arc::new(Self {
             launch,
             storage,
@@ -601,13 +638,13 @@ impl Sanitizer {
             core: Mutex::new(SanitizerState {
                 machine,
                 active_pid: None,
+                closing: false,
             }),
             changed: Condvar::new(),
             run_lock: Mutex::new(()),
-            serving_idle: AtomicBool::new(idle),
+            child_live: AtomicBool::new(child_live),
             members,
             instances: AtomicU64::new(0),
-            replay,
             last_batches: Mutex::new(Vec::new()),
             pacer: Mutex::new(SanitizerPacer::default()),
         })
@@ -618,6 +655,8 @@ impl Sanitizer {
         let mut state = service::lock(&self.core);
         state.machine.take(input);
         let outputs = hlse_core::machine::drain(&mut state.machine);
+        self.child_live
+            .store(state.machine.child_live(), Ordering::Release);
         self.changed.notify_all();
         outputs
     }
@@ -648,6 +687,8 @@ impl Sanitizer {
             .machine
             .take(SanitizerInput::FinishEarlySanitizer { passed, published });
         let _ = hlse_core::machine::drain(&mut state.machine);
+        self.child_live
+            .store(state.machine.child_live(), Ordering::Release);
         self.changed.notify_all();
     }
 
@@ -727,8 +768,11 @@ impl Sanitizer {
     }
 
     /// Records a live serving step duration for colocated jitter pacing.
+    ///
+    /// Uses the lock-free `child_live` mirror so steady-state serving steps never acquire
+    /// `self.core` while no sanitizer child is running.
     pub(crate) fn record_serving_step(&self, duration: Duration) {
-        let active = service::lock(&self.core).machine.child_live();
+        let active = self.child_live.load(Ordering::Acquire);
         let mut pacer = service::lock(&self.pacer);
         if active {
             if let Some((Backoff::Yield, ratio)) = pacer.evaluate(&(duration, Instant::now())) {
@@ -761,13 +805,7 @@ impl Sanitizer {
         pacing: Pacing,
     ) -> SanitizerSpec {
         let mut launch = self.launch.clone();
-        let loaded = crate::modules::kernels::loaded_keys();
-        if !loaded.is_empty() {
-            let mut merged: std::collections::BTreeSet<String> =
-                launch.module_keys.into_iter().collect();
-            merged.extend(loaded);
-            launch.module_keys = merged.into_iter().collect();
-        }
+        merge_loaded_module_keys(&mut launch);
         SanitizerSpec {
             launch,
             storage: self.storage.clone(),
@@ -781,31 +819,29 @@ impl Sanitizer {
         }
     }
 
-    /// Updates whether the serving schedulers are currently idle.
-    pub(crate) fn serving_idle(&self, idle: bool) {
-        self.serving_idle.store(idle, Ordering::Relaxed);
-    }
-
     /// Returns the pinned Gen 0 `GoldenRef` options for this epoch.
     #[cfg(test)]
     pub(crate) fn golden_options(&self) -> GraphOptions {
         self.golden.clone()
     }
 
-    /// Closes the handle. Because the sanitizer runs on-demand with orderly userspace teardown,
-    /// steady-state calls find `RuntimeState::Idle` and return immediately in < 1 us with ZERO GPU
-    /// context teardown stall (`live-dev-r0` root fix).
+    /// Closes the handle.
+    ///
+    /// Sets `closing = true` immediately under `self.core` so any concurrent `launch_and_ready`
+    /// spawn aborts and reaps its child instead of installing an orphan PID; after awaiting
+    /// orderly teardown up to `ORDERLY_SHUTDOWN_BOUND`, re-reads `active_pid` freshly before
+    /// issuing `kill_group`.
     pub(crate) fn close(&self) {
-        self.replay.close();
         let mut state = service::lock(&self.core);
-        let pid = state.active_pid;
+        state.closing = true;
+        self.changed.notify_all();
         if state.machine.child_live() {
             let (mut waited, _) = self
                 .changed
                 .wait_timeout_while(state, ORDERLY_SHUTDOWN_BOUND, |s| s.machine.child_live())
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if waited.machine.child_live()
-                && let Some(pid) = pid
+                && let Some(pid) = waited.active_pid
                 && pid > 0
             {
                 kill_group(pid, self.section.as_deref());
@@ -813,10 +849,12 @@ impl Sanitizer {
             waited.active_pid = None;
             waited.machine.take(SanitizerInput::Close);
             let _ = hlse_core::machine::drain(&mut waited.machine);
+            self.child_live.store(false, Ordering::Release);
         } else {
             state.active_pid = None;
             state.machine.take(SanitizerInput::Close);
             let _ = hlse_core::machine::drain(&mut state.machine);
+            self.child_live.store(false, Ordering::Release);
         }
         self.changed.notify_all();
     }
@@ -848,6 +886,8 @@ impl Sanitizer {
                 .machine
                 .take(SanitizerInput::FinishRun { passed, published });
             let _ = hlse_core::machine::drain(&mut state.machine);
+            self.child_live
+                .store(state.machine.child_live(), Ordering::Release);
             self.changed.notify_all();
         }
     }
@@ -876,7 +916,7 @@ impl Sanitizer {
         }
         {
             let state = service::lock(&self.core);
-            if state.machine.is_closed() || state.machine.is_held() {
+            if state.closing || state.machine.is_closed() || state.machine.is_held() {
                 return Ok(());
             }
         }
@@ -953,18 +993,12 @@ impl Sanitizer {
 
         let pacing = service::lock(&self.pacer).pacing(settings.replay_tokens);
 
-        let filter = ReplayFilter {
-            max_total_tokens: pacing.replay_tokens,
-            max_row_tokens: Some(self.launch.engine_config.model.max_model_len as usize),
-            max_batches: 4,
-            exclude_multimodal: true,
-        };
-        // Consume ONLY real captured batches from `ReplayBuffer`; wait for real traffic when empty
-        // (zero synthetic fallback). Once this epoch has published its pinned Gen 0 `GoldenRef`,
-        // reuse that exact real batch across subsequent generations in the same epoch so every hop
-        // is judged against the identical pinned Gen 0 baseline and `B/2` calibration without
-        // batch-to-batch sampling drift. Retain the latest leader snapshot so a same-epoch
-        // `ApplyProgram -> Prepare` escalation still has real batches available.
+        // Consume ONLY real captured batches delivered by the daemon leader (or this epoch's
+        // already-published pinned Gen 0 `GoldenRef` batch so every hop in the same epoch is
+        // judged against the identical baseline without sampling drift). Retain the latest leader
+        // snapshot so a same-epoch `ApplyProgram -> Prepare` escalation still has real batches
+        // available; fail fast if zero real batches exist (never synthesize fallback tokens or
+        // stall waiting on a placeholder source).
         let pinned_batch = if self.has_published() {
             match published::Publisher::new(self.storage.clone(), 0).read(self.storage.epoch) {
                 Ok(Some(published)) => Some(published.batch),
@@ -983,24 +1017,16 @@ impl Sanitizer {
                 *service::lock(&self.last_batches) = batches.clone();
                 batches
             } else {
-                let cached = service::lock(&self.last_batches).clone();
-                if !cached.is_empty() {
-                    cached
-                } else {
-                    match self.replay.snapshot_or_wait(&filter, settings.timeout) {
-                        Ok(batches) => batches,
-                        Err(error) => {
-                            self.complete_run(false, false, false);
-                            return Err(error);
-                        }
-                    }
-                }
+                service::lock(&self.last_batches).clone()
             };
             replay::cap_fresh_batches(fresh, self.fresh_row_cap())
         };
         if batches.is_empty() {
             self.complete_run(false, false, false);
-            bail!("sanitizer received zero real batches from ReplayBuffer");
+            bail!(
+                "sanitizer received zero real batches from ReplayBuffer \
+                 (send a real request before triggering an update)"
+            );
         }
 
         let spec = self.build_spec(&settings, batches, pacing);
@@ -1125,20 +1151,15 @@ impl Sanitizer {
 
         let pacing = service::lock(&self.pacer).pacing(settings.replay_tokens);
 
-        let filter = ReplayFilter {
-            max_total_tokens: pacing.replay_tokens,
-            max_row_tokens: Some(self.launch.engine_config.model.max_model_len as usize),
-            max_batches: 4,
-            exclude_multimodal: true,
-        };
         // Prefer the exact real `ReplayBatch` published by `predecessor`'s `GoldenRef` on this
         // host so `batch_digest` matches verbatim with zero waiting; otherwise fall back to any
-        // already-captured real batches in `ReplaySource` (never synthesizing tokens).
+        // cached real batches from the leader (never synthesizing tokens).
         let batches = match published::Publisher::new(self.storage.clone(), 0).read(predecessor) {
             Ok(Some(published)) => vec![published.batch],
-            Ok(None) | Err(_) => {
-                replay::cap_fresh_batches(self.replay.snapshot(&filter), self.fresh_row_cap())
-            }
+            Ok(None) | Err(_) => replay::cap_fresh_batches(
+                service::lock(&self.last_batches).clone(),
+                self.fresh_row_cap(),
+            ),
         };
         if batches.is_empty() {
             self.complete_run(true, false, early);
@@ -1217,15 +1238,22 @@ impl Sanitizer {
         setup_timeout: Duration,
         ready_timeout: Duration,
     ) -> Result<ChildState> {
+        {
+            let state = service::lock(&self.core);
+            if state.closing || state.machine.is_closed() {
+                bail!("the sanitizer closed before starting");
+            }
+        }
         let mut child = self.spawn_child(spec)?;
         {
             let mut state = service::lock(&self.core);
-            if state.machine.is_closed() {
+            if state.closing || state.machine.is_closed() {
                 drop(state);
-                child.orderly_shutdown();
+                child.kill_and_reap();
                 bail!("the sanitizer closed while starting");
             }
             state.active_pid = Some(child.pid);
+            self.changed.notify_all();
         }
 
         let ready = (|| -> Result<()> {

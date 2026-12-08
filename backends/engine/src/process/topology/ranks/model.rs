@@ -138,7 +138,7 @@ pub(crate) fn graph_buckets_with_modules(
     // request bound only sizes a batch. `tier_refusal` is where that asymmetry is stated and
     // argued.
     if let Some(sizes) = &tokens
-        && let Some(refusal) = tier_refusal(rows.as_deref(), rows_bound, sizes, longest)
+        && let Some(refusal) = tier_refusal(sizes, longest)
     {
         bail!("{refusal}");
     }
@@ -1106,14 +1106,7 @@ impl Member {
 ///   in place relies on - its tiers outlive one setting of the bound. It refuses nothing.
 ///
 /// A zero states no size at all and is dropped, as it always was.
-pub(super) fn tier_refusal(
-    decode: Option<&[u32]>,
-    rows: u32,
-    prefill: &[u32],
-    longest: u32,
-) -> Option<String> {
-    // Named for the reader, decided as below: rows within the bound or not, this is not a refusal.
-    let _ = (decode, rows);
+pub(super) fn tier_refusal(prefill: &[u32], longest: u32) -> Option<String> {
     let stated = prefill
         .iter()
         .copied()

@@ -76,13 +76,7 @@ impl SanitizerMember {
         }
 
         let mut launch = self.launch.clone();
-        let loaded = crate::modules::kernels::loaded_keys();
-        if !loaded.is_empty() {
-            let mut merged: std::collections::BTreeSet<String> =
-                launch.module_keys.into_iter().collect();
-            merged.extend(loaded);
-            launch.module_keys = merged.into_iter().collect();
-        }
+        super::merge_loaded_module_keys(&mut launch);
         let spec = SanitizerSpec {
             launch,
             storage: self.storage.clone(),

@@ -2,9 +2,7 @@
 //!
 //! The sanitizer never invents synthetic prompts or formula tokens. Every replay plan is built
 //! strictly from real [`ReplayBatch`] records captured from serving traffic (filtered by the
-//! sanitizer's token budget and exact KV memory limit). When no real batch is available yet (such
-//! as a cold or idle update), [`ReplaySource::snapshot_or_wait`] waits for real traffic up to the
-//! sanitizer timeout rather than falling back to synthetic inputs.
+//! sanitizer's token budget and exact KV memory limit).
 //!
 //! For each selected real batch of `B` rows, [`CalibratedPlan::build`] constructs:
 //! - A **full-batch plan** (`B` rows): prefix reconstruction, the captured step, and
@@ -16,12 +14,16 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::sync::{Condvar, Mutex};
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use hlse::sampling::parameters::PARAMETER_COLUMNS;
-pub(crate) use proto::replay::{ReplayBatch, ReplayFilter, ReplayKind, ReplayRow};
+#[cfg(test)]
+pub(crate) use proto::replay::ReplayFilter;
+pub(crate) use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -33,8 +35,6 @@ use crate::storage::pool::CacheLayout;
 use super::poison;
 
 /// Number of teacher-forced follow-up decode steps replayed after the captured step (`D = 4`).
-///
-/// Kept as an internal engine invariant rather than a TOML switch (Unified Plan Section 3.4).
 pub(crate) const FOLLOWUP_DECODE_STEPS: usize = 4;
 
 /// Default maximum tokens per prefix-reconstruction chunk when the deployment does not state a
@@ -66,71 +66,8 @@ pub(crate) fn batch_digest(batch: &ReplayBatch) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Source of real captured traffic batches for the sanitizer (leader `ReplayBuffer` in serving,
-/// or an in-memory [`ReplayRing`] in tests).
-pub(crate) trait ReplaySource: Send + Sync {
-    /// Non-blocking snapshot of matching real batches currently held in host RAM (empty if none).
-    fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch>;
-
-    /// Returns at least one real batch matching `filter`, waiting up to `timeout` when the buffer
-    /// is empty. Never synthesizes fallback batches.
-    fn snapshot_or_wait(
-        &self,
-        filter: &ReplayFilter,
-        timeout: Duration,
-    ) -> Result<Vec<ReplayBatch>>;
-
-    /// Marks the source closed so any waiting verifier wakes immediately.
-    fn close(&self);
-}
-
-/// Stage 1 placeholder source before Stage 2 wires the daemon leader's `ReplayBuffer` into
-/// `Prepare`: never synthesizes fallback batches, waking immediately on close or timing out
-/// cleanly if no real traffic arrived.
-#[derive(Default)]
-pub(crate) struct PendingReplaySource {
-    closed: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl ReplaySource for PendingReplaySource {
-    fn snapshot(&self, _filter: &ReplayFilter) -> Vec<ReplayBatch> {
-        Vec::new()
-    }
-
-    fn snapshot_or_wait(
-        &self,
-        _filter: &ReplayFilter,
-        timeout: Duration,
-    ) -> Result<Vec<ReplayBatch>> {
-        let deadline = Instant::now() + timeout;
-        let mut closed = service::lock(&self.closed);
-        while !*closed {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                bail!(
-                    "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \
-                     (send a real warmup request before triggering an idle update)",
-                    timeout.as_secs()
-                );
-            }
-            let (next, _) = self
-                .changed
-                .wait_timeout(closed, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            closed = next;
-        }
-        bail!("replay buffer closed before any real batch arrived")
-    }
-
-    fn close(&self) {
-        *service::lock(&self.closed) = true;
-        self.changed.notify_all();
-    }
-}
-
 /// Pure host-RAM bounded ring buffer of real serving batches used by unit/behavioral tests
-/// (in Stage 2 serving, the sole production `ReplayBuffer` lives on the daemon leader).
+/// (in production serving, the sole `ReplayBuffer` lives on the daemon leader).
 #[cfg(test)]
 pub(crate) struct ReplayRing {
     max_host_bytes: usize,
@@ -144,7 +81,6 @@ struct RingState {
     batches: VecDeque<ReplayBatch>,
     host_bytes: usize,
     next_seq: u64,
-    closed: bool,
 }
 
 #[cfg(test)]
@@ -197,15 +133,10 @@ impl ReplayRing {
         let state = service::lock(&self.state);
         filter_batches(state.batches.iter().rev(), filter)
     }
-}
 
-#[cfg(test)]
-impl ReplaySource for ReplayRing {
-    fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
-        ReplayRing::snapshot(self, filter)
-    }
-
-    fn snapshot_or_wait(
+    /// Returns at least one real batch matching `filter`, waiting up to `timeout` when the buffer
+    /// is empty. Never synthesizes fallback batches.
+    pub(crate) fn snapshot_or_wait(
         &self,
         filter: &ReplayFilter,
         timeout: Duration,
@@ -216,9 +147,6 @@ impl ReplaySource for ReplayRing {
             let matching = filter_batches(state.batches.iter().rev(), filter);
             if !matching.is_empty() {
                 return Ok(matching);
-            }
-            if state.closed {
-                bail!("replay buffer closed before any real batch arrived");
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -234,11 +162,6 @@ impl ReplaySource for ReplayRing {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
-    }
-
-    fn close(&self) {
-        service::lock(&self.state).closed = true;
-        self.changed.notify_all();
     }
 }
 
@@ -830,12 +753,6 @@ impl CalibratedPlan {
         // `logical_rows`.
         let mut assembled = Vec::with_capacity(self.full.steps.len());
 
-        // Pre-index scored steps of each half by `(scored_ordinal, logical_row)` -> row slices.
-        // Note: a `Prefill` batch scores one prefill step per row, so its scored steps map by
-        // `logical_row` across the prefill phase and by follow-up ordinal `d` across follow-ups.
-        let mut half_scored_rows: Vec<Vec<(usize, Vec<f32>, u32)>> =
-            vec![Vec::new(); self.full.steps.len()];
-
         // Collect all scored rows from each half, grouped into:
         // - per-row captured prefill logits (for `Prefill` rows)
         // - batched captured decode + `D = 4` follow-up decode logits (by decode step ordinal).
@@ -879,7 +796,7 @@ impl CalibratedPlan {
         }
 
         let mut decode_ordinal = 0_usize;
-        for (full_step_idx, step) in self.full.steps.iter().enumerate() {
+        for step in &self.full.steps {
             if !step.scored {
                 assembled.push(StepOutputs::default());
                 continue;
@@ -907,7 +824,6 @@ impl CalibratedPlan {
                     logits.extend_from_slice(&row_logits);
                     chosen.push(tok);
                 }
-                half_scored_rows[full_step_idx].clear();
                 assembled.push(StepOutputs {
                     rows: step.logical_rows.len(),
                     chosen,

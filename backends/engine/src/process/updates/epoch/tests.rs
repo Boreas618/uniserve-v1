@@ -1323,7 +1323,6 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     use crate::executor::peers::{Liveness, Remote, accept, register};
     use crate::executor::tests::GROUP;
     use crate::process::updates::binding::{Target, WeightBinding};
-    use crate::process::updates::operations::reclaim::SwitchHostState;
     use crate::storage::client::StorageClient;
     use crate::storage::pool::info::DualReclaimInfo;
     use testkit::serving::{DEPLOYMENT, StorageServer};
@@ -1477,17 +1476,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
 
     // 2. `expand_arena(RwToRo)` while pool is below `max_dual` must defer via
     //    `CancelExpand { donor_pinned: true }` without touching `kv_rw`.
-    let switch_host = Mutex::new(SwitchHostState::default());
-    super::expand_arena(
-        &tx,
-        &head,
-        &binding,
-        &switch_host,
-        ro_num,
-        rw_num,
-        SEGMENT_UNITS,
-    )
-    .unwrap();
+    super::expand_arena(&tx, &head, &binding, false, ro_num, rw_num, SEGMENT_UNITS).unwrap();
     let mut cancelled = None;
     while let Ok(msg) = rx.try_recv() {
         if let Message::CancelExpand {

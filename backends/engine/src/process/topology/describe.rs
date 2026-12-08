@@ -46,6 +46,7 @@ use crate::storage::storage_key;
 /// GPU (nothing to permute), the host's Storage Server or a GPU's identity cannot be read, or the
 /// costs cannot be computed.
 pub fn describe(describing: &Describing) -> Result<Description> {
+    let _source_scope = ops::SourceScope::new().enter();
     let began = Instant::now();
     std::thread::scope(|scope| {
         let reading = scope.spawn(|| read_retained(describing));
@@ -153,7 +154,7 @@ fn release<T: Send + 'static>(working: T) {
 /// The target's ranks on this host as a description needs them: each rank's GPU in rank order,
 /// and each rank's weights as copy-manifest storages, whose fields name each tensor by its
 /// fingerprint.
-struct Plan {
+struct DescribePlan {
     devices: Vec<u32>,
     ranks: Vec<Vec<Storage>>,
 }
@@ -162,7 +163,7 @@ struct Plan {
 /// does before it loads (no GPU memory, no share of a quota, no claim), and states each rank's
 /// weights as the copy manifest's storages, the ranks on threads of their own: each rank's load
 /// is planned apart from the others'.
-fn plan(describing: &Describing) -> Result<(Plan, Phases)> {
+fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
     let launch = &describing.launch;
     let mut phases = Phases::new();
     // The model's opening keys its packages' kernels by the sources the launch records, as a
@@ -205,7 +206,7 @@ fn plan(describing: &Describing) -> Result<(Plan, Phases)> {
             .collect::<Result<Vec<_>>>()
     })?;
     phases.ended("ranks");
-    Ok((Plan { devices, ranks }, phases))
+    Ok((DescribePlan { devices, ranks }, phases))
 }
 
 /// The weights of `runner`'s rank as a load of them on its device asks for them, each once, as
