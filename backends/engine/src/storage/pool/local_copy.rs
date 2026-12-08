@@ -8,7 +8,7 @@
 //! IPC handle export/import and zero Transfer Server round-trips.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -158,7 +158,7 @@ impl DeviceBufferRegistry {
     pub(crate) fn resolve_spans(&self, spans: &[Span]) -> Option<ResolvedCopyPlan> {
         let mut ops = Vec::with_capacity(spans.len());
         let mut keepalives: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
-        let mut seen_keepalives: HashMap<usize, ()> = HashMap::new();
+        let mut seen_tokens: HashSet<u64> = HashSet::new();
         let mut total_bytes = 0u64;
 
         let entries = lock(&self.entries);
@@ -177,16 +177,25 @@ impl DeviceBufferRegistry {
                 return None;
             };
 
-            let src = entries
+            let (&src_token, src) = entries
                 .get(&(*src_key, *src_gpu))
-                .and_then(|map| map.values().next_back())?;
-            let dst = entries
-                .get(&(*dst_key, *dst_gpu))
-                .and_then(|map| map.values().next_back())?;
+                .and_then(|map| map.iter().next_back())?;
+            // Prefer the newest registration that exposes an explicit writable alias
+            // (`write_ptr.is_some()`) over a newer read-only registration (`write_ptr: None`) for
+            // the same `(key, gpu)` so a co-resident RO mapping cannot shadow a `DualReadOnly`
+            // segment's writable alias and trigger an RO-VA DMA page fault. Plain RW buffers
+            // (`write_ptr: None` on every entry) fall back to the newest registration.
+            let (&dst_token, dst) = entries.get(&(*dst_key, *dst_gpu)).and_then(|map| {
+                map.iter()
+                    .rev()
+                    .find(|(_, buf)| buf.write_ptr.is_some())
+                    .or_else(|| map.iter().next_back())
+            })?;
 
-            for buf in [src, dst] {
-                let id = Arc::as_ptr(&buf.keepalive).cast::<()>() as usize;
-                if seen_keepalives.insert(id, ()).is_none() {
+            // Deduplicate keepalives by each registration's unique monotonic `token` rather than
+            // casting fat `Arc<dyn Any>` pointers to `usize`.
+            for (token, buf) in [(src_token, src), (dst_token, dst)] {
+                if seen_tokens.insert(token) {
                     keepalives.push(Arc::clone(&buf.keepalive));
                 }
             }
@@ -447,5 +456,106 @@ mod tests {
 
         drop(r2);
         assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn resolve_spans_prefers_writable_alias_destination_and_retains_distinct_keepalives() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let reg = Arc::new(DeviceBufferRegistry::new());
+        let gpu0 = [0x11; 16];
+        let gpu1 = [0x22; 16];
+        let k_src = Key([3; 32]);
+        let k_dst = Key([4; 32]);
+
+        let src_dropped = Arc::new(AtomicBool::new(false));
+        let dst_rw_dropped = Arc::new(AtomicBool::new(false));
+        let dst_ro_dropped = Arc::new(AtomicBool::new(false));
+
+        let r_src = reg.register(
+            k_src,
+            LiveDeviceBuffer::new(
+                DeviceId(0),
+                gpu0,
+                0x1000_0000,
+                None,
+                4096,
+                Arc::new(DropFlag(Arc::clone(&src_dropped))),
+            ),
+        );
+        // Earlier epoch registers the DualReadOnly destination with its writable alias `0x3000_0000`.
+        let r_dst_rw = reg.register(
+            k_dst,
+            LiveDeviceBuffer::new(
+                DeviceId(1),
+                gpu1,
+                0x2000_0000,
+                Some(0x3000_0000),
+                4096,
+                Arc::new(DropFlag(Arc::clone(&dst_rw_dropped))),
+            ),
+        );
+        // Newer sibling registration maps the same `(key, gpu)` read-only (`write_ptr: None`).
+        let r_dst_ro = reg.register(
+            k_dst,
+            LiveDeviceBuffer::new(
+                DeviceId(1),
+                gpu1,
+                0x2000_0000,
+                None,
+                4096,
+                Arc::new(DropFlag(Arc::clone(&dst_ro_dropped))),
+            ),
+        );
+
+        let span = Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 64,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 128,
+            bytes: 256,
+            rows: 0,
+            source_pitch: 0,
+            destination_pitch: 0,
+        };
+        let plan = reg
+            .resolve_spans(&[span])
+            .expect("writable destination alias must remain selected");
+        assert_eq!(
+            plan.ops,
+            vec![CopyOp::linear(
+                DeviceId(0),
+                0x1000_0000 + 64,
+                DeviceId(1),
+                0x3000_0000 + 128,
+                256,
+            )]
+        );
+
+        // Unregister all entries; the plan must keep both source and writable-destination
+        // keepalives pinned until `plan` drops, while the unselected RO registration drops at once.
+        drop(r_src);
+        drop(r_dst_rw);
+        drop(r_dst_ro);
+        assert!(dst_ro_dropped.load(Ordering::Acquire));
+        assert!(!src_dropped.load(Ordering::Acquire));
+        assert!(!dst_rw_dropped.load(Ordering::Acquire));
+
+        drop(plan);
+        assert!(src_dropped.load(Ordering::Acquire));
+        assert!(dst_rw_dropped.load(Ordering::Acquire));
     }
 }

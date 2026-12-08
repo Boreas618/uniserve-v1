@@ -147,13 +147,13 @@ impl Drop for PendingCommunicator {
 /// # A captured graph outlives no communicator
 ///
 /// A graph that captured a collective must be destroyed before its
-/// communicator's [`Communicator::destroy`] runs:
+/// communicator's [`Communicator::try_destroy`] runs:
 /// `ncclCommDestroy` waits for the communicator's work and does not return while
 /// such a graph still references it. The owner's order is therefore: destroy
 /// or rebind a captured graph, drain its stream, then destroy the
 /// communicator.
 ///
-/// Release is explicit because it is collective: [`Communicator::destroy`]
+/// Release is explicit because it is collective: [`Communicator::try_destroy`]
 /// checks preconditions (symmetric buffer leases idle, context entry) before
 /// calling `ncclCommDestroy`, and [`Communicator::abort`] tears
 /// the communicator down locally after a failure. Dropping a communicator that
@@ -608,12 +608,6 @@ impl Communicator {
             let _ = window.settle_observed();
         }
         res
-    }
-
-    /// Destroys the communicator, consuming `self`. See [`Self::try_destroy`] when the caller
-    /// needs to retain ownership to retry after [`Error::Leased`].
-    pub fn destroy(mut self) -> Result<()> {
-        self.try_destroy()
     }
 
     /// Aborts the communicator locally without waiting on peers (used when another rank hit OOM
