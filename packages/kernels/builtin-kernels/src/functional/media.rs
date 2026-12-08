@@ -129,7 +129,7 @@ fn is_channels_last(shape: &[usize], strides: &[usize]) -> bool {
 }
 
 /// Builds the `[extent, 3]` i32 axis lookup table (`tile, pos_in_tile, seam`) for `_tile_stitch_kernel`.
-pub(crate) fn axis_stitch_table(ranges: &[(usize, usize)], total: usize) -> Vec<i32> {
+fn axis_stitch_table(ranges: &[(usize, usize)], total: usize) -> Vec<i32> {
     let mut table = vec![0i32; total * 3];
     for (tile_idx, &(start, end)) in ranges.iter().enumerate() {
         let prev_end = if tile_idx > 0 {
@@ -881,7 +881,7 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
             };
             let pixels = height * width;
             let channels_per_group = channels / a.groups;
-            let has_affine = a.weight.handle() != 0 && a.bias.handle() != 0;
+            let has_affine = a.weight.is_bound() && a.bias.is_bound();
             // The kernel's `Normalization` (`frame/norm_pad/norm_pad.h`): 0 fused, 1 centered, 2 a
             // single pixel.
             let normalization = if pixels == 1 {

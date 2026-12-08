@@ -1,14 +1,15 @@
-"""Indexed RMS modulation: the Triton source of the ``modulated_rms_norm`` operator.
+"""Indexed RMS modulation: Triton source of ``modulated_rms_norm``.
 
-One program normalizes one contiguous activation row with FP32 statistics and rounds every
-intermediate to the activation dtype, as the eager expression does. The kernel compiles in the row
-width, the lane block (the width rounded up to a power of two), the epsilon, and whether the block
-folds a gated update in, writes an E4M3 output with a per-row scale, and retains the normalized
-source; the row count comes from the grid. The three modulation row strides are launch arguments,
-because one parameter table serves many activation rows and its layout is the model's.
+One program normalizes one contiguous activation row with FP32 statistics and
+rounds every intermediate to the activation dtype, as the eager expression does.
+The kernel compiles in the lane block (the width rounded up to a power of two)
+and whether the block folds a gated update in, writes an E4M3 output with a
+per-row scale, and retains the normalized source; the row count comes from the
+grid. The width, epsilon, and three modulation row strides are runtime launch
+arguments.
 
-The kernel body imports nothing but Triton: the operand checks and the constants stay with its Rust
-kernel.
+The kernel body imports nothing but Triton: the operand checks and the constants
+stay with its Rust kernel.
 """
 
 import triton
@@ -20,6 +21,8 @@ import triton.language as tl
         "gate_row_stride",
         "shift_row_stride",
         "scale_row_stride",
+        "width",
+        "eps",
     ]
 )
 def _modulated_rms_kernel(
@@ -36,32 +39,31 @@ def _modulated_rms_kernel(
     gate_row_stride,
     shift_row_stride,
     scale_row_stride,
-    WIDTH: tl.constexpr,  # noqa: N803
+    width,
+    eps,
     BLOCK: tl.constexpr,  # noqa: N803
-    EPS: tl.constexpr,  # noqa: N803
     HAS_UPDATE: tl.constexpr,  # noqa: N803
     FP8_OUTPUT: tl.constexpr,  # noqa: N803
     RETAIN: tl.constexpr,  # noqa: N803
 ):
     """Normalize, modulate and store one activation row per program.
 
-    ``BLOCK`` is ``WIDTH`` rounded up to a power of two, and masked lanes load zeros so they add
-    nothing to the mean square. ``modulation_row`` selects this row's shift, scale and gate from
-    rows ``*_row_stride`` elements apart. Every pointer is an operand of the launch; the ones whose
-    flag is off are never dereferenced.
+    ``BLOCK`` is ``width`` rounded up to a power of two, and masked lanes load
+    zeros so they add nothing to the mean square. ``modulation_row`` selects
+    this row's shift, scale and gate from rows ``*_row_stride`` elements apart.
+    Every pointer is an operand of the launch; the ones whose flag is off are
+    never dereferenced.
     """
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.arange(0, BLOCK)
-    mask = columns < WIDTH
-    offsets = row * WIDTH + columns
+    mask = columns < width
+    offsets = row * width + columns
     modulation_row = tl.load(row_indices_ptr + row)
     # The activation dtype, which every intermediate rounds to.
     activation = hidden_ptr.dtype.element_ty
 
-    # value: one [WIDTH] activation row, accumulated in FP32.
-    value = tl.load(hidden_ptr + offsets, mask=mask, other=0.0).to(
-        tl.float32
-    )
+    # value: one [width] activation row, accumulated in FP32.
+    value = tl.load(hidden_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     if HAS_UPDATE:
         update = tl.load(update_ptr + offsets, mask=mask, other=0.0).to(
             tl.float32
@@ -82,10 +84,8 @@ def _modulated_rms_kernel(
         # for the caller in the same pass that reads it.
         tl.store(retain_ptr + offsets, value, mask=mask)
 
-    mean_square = tl.sum(value * value, axis=0) / WIDTH
-    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(
-        tl.float32
-    )
+    mean_square = tl.sum(value * value, axis=0) / width
+    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
     shift = tl.load(
         shift_ptr + modulation_row * shift_row_stride + columns,
         mask=mask,
@@ -98,7 +98,7 @@ def _modulated_rms_kernel(
     ).to(tl.float32)
     # Eager order: the weighted normalization rounds once, then
     # ``1 + scale``, its product and the shifted sum each round.
-    normalized = value * tl.rsqrt(mean_square + EPS) * weight
+    normalized = value * tl.rsqrt(mean_square + eps) * weight
     normalized = normalized.to(activation).to(tl.float32)
     factor = (1.0 + scale).to(activation).to(tl.float32)
     output = (normalized * factor).to(activation).to(tl.float32)
@@ -112,9 +112,7 @@ def _modulated_rms_kernel(
         output_scale = (
             tl.maximum(tl.max(tl.abs(output), axis=0), 1.0e-12) / 448.0
         )
-        output = tl.minimum(
-            tl.maximum(output / output_scale, -448.0), 448.0
-        )
+        output = tl.minimum(tl.maximum(output / output_scale, -448.0), 448.0)
         tl.store(output_scale_ptr + row, output_scale)
 
     tl.store(output_ptr + offsets, output, mask=mask)

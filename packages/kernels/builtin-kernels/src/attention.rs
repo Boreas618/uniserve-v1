@@ -44,8 +44,8 @@ use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{
     ActAndMulArgs, DEFAULT_SPAN, GatedScatter, GatedScatterArgs, INDEX_KEYS, IndexScores,
     IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs,
-    PagedAttention, PagedAttentionArgs, QkNormRopeArgs, RopeKvStage, RopeKvStageArgs, RopeKvWrite,
-    RopeKvWriteArgs, StagedAttention, StagedAttentionArgs, VALUES, activation,
+    PagedAttention, PagedAttentionArgs, RopeKvStage, RopeKvStageArgs, RopeKvWrite, RopeKvWriteArgs,
+    StagedAttention, StagedAttentionArgs, VALUES, activation,
 };
 
 use crate::triton::{
@@ -290,7 +290,8 @@ fn vector_strides(operator: &str, name: &str, tensor: &Tensor) -> Result<()> {
     let traversed = &strides[..strides.len().saturating_sub(1)];
     if let Some(stride) = traversed.iter().find(|stride| !stride.is_multiple_of(unit)) {
         return Err(Error::new(format!(
-            "{operator}: the {name} steps {stride} elements along an axis, not a whole number of              {unit}-element ({VECTOR_BYTES}-byte) units"
+            "{operator}: the {name} steps {stride} elements along an axis, not a whole number of \
+             {unit}-element ({VECTOR_BYTES}-byte) units"
         )));
     }
     Ok(())
@@ -486,7 +487,7 @@ fn block_stride(operator: &str, name: &str, blocks: &Tensor) -> Result<usize> {
 /// would multiply values its write never divided.
 fn scale_of<'p>(operator: &str, name: &str, pages: &'p Pages) -> Result<Option<&'p Tensor>> {
     let blocks = pages.blocks.shape().first().copied().unwrap_or(0);
-    let bound = pages.scales.handle() != 0;
+    let bound = pages.scales.is_bound();
     match (pages.blocks.dtype() == DType::Fp8, bound) {
         (true, true) => {
             let entries: usize = pages.scales.shape().iter().product();
@@ -516,7 +517,7 @@ fn scale_of<'p>(operator: &str, name: &str, pages: &'p Pages) -> Result<Option<&
 fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
     let blocks = pages.blocks.shape().first().copied().unwrap_or(0);
     let entries: usize = pages.written.shape().iter().product();
-    if pages.written.handle() == 0 || pages.written.dtype() != DType::U8 || entries != blocks {
+    if !pages.written.is_bound() || pages.written.dtype() != DType::U8 || entries != blocks {
         return Err(Error::new(format!(
             "{operator}: the {name}' written flags are {:?} {:?}, one u8 per block of {blocks} \
              expected",
@@ -849,6 +850,11 @@ fn write_scaled_pair(
     if tokens == 0 {
         return Ok(());
     }
+    if !crate::triton::capability_at_least(9, 0)? {
+        return Err(Error::new(format!(
+            "{operator}: scaled E4M3 KV cache writes require compute capability >= 9.0"
+        )));
+    }
     let page = keys.page;
     let key_stride = block_stride(operator, "keys", &keys.blocks)?;
     let value_stride = block_stride(operator, "values", &values.blocks)?;
@@ -1076,8 +1082,8 @@ fn attend(
     let extents = extents(operator, query, out, (keys, values), coords)?;
     // The planes' element type decides whether they are read through scales, so a mismatch in
     // either direction is refused before any tactic reads them.
-    scale_of(operator, "keys", keys)?;
-    scale_of(operator, "values", values)?;
+    let key_scaled = scale_of(operator, "keys", keys)?.is_some();
+    let value_scale = scale_of(operator, "values", values)?;
 
     let (capability, _) = compute::properties()?.capability;
     let types = (query.dtype(), keys.blocks.dtype(), out.dtype());
@@ -1106,10 +1112,7 @@ fn attend(
             _ => launch_trtllm(query, (keys, values), coords, extents, scale, out),
         };
     }
-    let scales = (
-        scale_of(operator, "keys", keys)?,
-        scale_of(operator, "values", values)?,
-    );
+    let scales = (key_scaled.then_some(&keys.scales), value_scale);
     launch_triton(query, (keys, values), coords, scales, extents, scale, out)
 }
 
@@ -1135,6 +1138,7 @@ fn stage(
         && span > 1
         && source.strides().last() == Some(&1)
         && target.strides().last() == Some(&1)
+        && crate::triton::capability_at_least(9, 0)?
     {
         let (kernel_name, grid) = if slots >= 128 && width >= 1024 {
             (
@@ -1783,6 +1787,81 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
     }
 }
 
+/// Selects the `fused_attention.cu` `head_dim=128` `rope_kv_stage` kernel symbol from its
+/// `(owned, weight_f32, unit_fp8, query_fp8, tier)` coordinates.
+fn rope_kv_stage_128_kernel(
+    owned: bool,
+    weight_f32: bool,
+    unit_fp8: bool,
+    query_fp8: bool,
+    tier: u8,
+) -> &'static str {
+    macro_rules! tiers {
+        ($prefix:expr) => {
+            [
+                $prefix,
+                concat!($prefix, "_w4"),
+                concat!($prefix, "_v16_w4"),
+            ]
+        };
+    }
+    macro_rules! weights {
+        ($owned:literal) => {
+            [
+                [
+                    tiers!(concat!("hlse_rope_kv_stage_128", $owned, "_bf16w_bf16kv")),
+                    tiers!(concat!("hlse_rope_kv_stage_128", $owned, "_bf16w_fp8kv")),
+                    tiers!(concat!(
+                        "hlse_rope_kv_stage_128",
+                        $owned,
+                        "_bf16w_fp8kv_fp8q"
+                    )),
+                ],
+                [
+                    tiers!(concat!("hlse_rope_kv_stage_128", $owned, "_f32w_bf16kv")),
+                    tiers!(concat!("hlse_rope_kv_stage_128", $owned, "_f32w_fp8kv")),
+                    tiers!(concat!(
+                        "hlse_rope_kv_stage_128",
+                        $owned,
+                        "_f32w_fp8kv_fp8q"
+                    )),
+                ],
+            ]
+        };
+    }
+    const TABLE: [[[[&str; 3]; 3]; 2]; 2] = [weights!(""), weights!("_owned")];
+    let cache = match (unit_fp8, query_fp8) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    };
+    TABLE[usize::from(owned)][usize::from(weight_f32)][cache][usize::from(tier.min(2))]
+}
+
+/// Selects the `fused_attention.cu` `head_dim=128` multi-layer `rope_kv_write` kernel symbol.
+fn rope_kv_write_multi_128_kernel(weight_f32: bool, unit_fp8: bool, tier: u8) -> &'static str {
+    macro_rules! tiers {
+        ($prefix:literal) => {
+            [
+                $prefix,
+                concat!($prefix, "_w4"),
+                concat!($prefix, "_v16_w4"),
+            ]
+        };
+    }
+    const TABLE: [[[&str; 3]; 2]; 2] = [
+        [
+            tiers!("hlse_rope_kv_write_multi_128_bf16w_bf16kv"),
+            tiers!("hlse_rope_kv_write_multi_128_bf16w_fp8kv"),
+        ],
+        [
+            tiers!("hlse_rope_kv_write_multi_128_f32w_bf16kv"),
+            tiers!("hlse_rope_kv_write_multi_128_f32w_fp8kv"),
+        ],
+    ];
+    TABLE[usize::from(weight_f32)][usize::from(unit_fp8)][usize::from(tier.min(2))]
+}
+
 /// Fuses Q/K per-head RMSNorm + optional RoPE (split-half or adjacent-pair) + paged KV cache write
 /// + verification query staging into a single PDL CUDA kernel, with an exact fallback.
 struct BuiltinRopeKvStage {
@@ -1967,7 +2046,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 && q_stride.is_multiple_of(4));
 
         let num_pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
-        let fast_128 = head_dim == 128
+        let fast_128 = capability >= 9
+            && head_dim == 128
             && query_ok_128
             && a.key.dtype() == DType::Bf16
             && a.value.dtype() == DType::Bf16
@@ -2027,48 +2107,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 0
             };
-            let kernel_name = match (check_slots, weight_f32, unit_fp8, query_fp8, tier) {
-                (false, true, true, true, 2) => "hlse_rope_kv_stage_128_f32w_fp8kv_fp8q_v16_w4",
-                (false, true, true, true, 1) => "hlse_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
-                (false, true, true, true, _) => "hlse_rope_kv_stage_128_f32w_fp8kv_fp8q",
-                (false, true, true, false, 2) => "hlse_rope_kv_stage_128_f32w_fp8kv_v16_w4",
-                (false, true, true, false, 1) => "hlse_rope_kv_stage_128_f32w_fp8kv_w4",
-                (false, true, true, false, _) => "hlse_rope_kv_stage_128_f32w_fp8kv",
-                (false, true, false, _, 2) => "hlse_rope_kv_stage_128_f32w_bf16kv_v16_w4",
-                (false, true, false, _, 1) => "hlse_rope_kv_stage_128_f32w_bf16kv_w4",
-                (false, true, false, _, _) => "hlse_rope_kv_stage_128_f32w_bf16kv",
-                (false, false, true, true, 2) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4",
-                (false, false, true, true, 1) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
-                (false, false, true, true, _) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q",
-                (false, false, true, false, 2) => "hlse_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
-                (false, false, true, false, 1) => "hlse_rope_kv_stage_128_bf16w_fp8kv_w4",
-                (false, false, true, false, _) => "hlse_rope_kv_stage_128_bf16w_fp8kv",
-                (false, false, false, _, 2) => "hlse_rope_kv_stage_128_bf16w_bf16kv_v16_w4",
-                (false, false, false, _, 1) => "hlse_rope_kv_stage_128_bf16w_bf16kv_w4",
-                (false, false, false, _, _) => "hlse_rope_kv_stage_128_bf16w_bf16kv",
-                (true, true, true, true, 2) => {
-                    "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_v16_w4"
-                }
-                (true, true, true, true, 1) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_w4",
-                (true, true, true, true, _) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q",
-                (true, true, true, false, 2) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_v16_w4",
-                (true, true, true, false, 1) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_w4",
-                (true, true, true, false, _) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv",
-                (true, true, false, _, 2) => "hlse_rope_kv_stage_128_owned_f32w_bf16kv_v16_w4",
-                (true, true, false, _, 1) => "hlse_rope_kv_stage_128_owned_f32w_bf16kv_w4",
-                (true, true, false, _, _) => "hlse_rope_kv_stage_128_owned_f32w_bf16kv",
-                (true, false, true, true, 2) => {
-                    "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_v16_w4"
-                }
-                (true, false, true, true, 1) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_w4",
-                (true, false, true, true, _) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q",
-                (true, false, true, false, 2) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_v16_w4",
-                (true, false, true, false, 1) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_w4",
-                (true, false, true, false, _) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv",
-                (true, false, false, _, 2) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_v16_w4",
-                (true, false, false, _, 1) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_w4",
-                (true, false, false, _, _) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv",
-            };
+            let kernel_name =
+                rope_kv_stage_128_kernel(check_slots, weight_f32, unit_fp8, query_fp8, tier);
             let grid = match tier {
                 2 => Grid::new([tokens.div_ceil(8), q_heads + kv_heads, 1]),
                 1 => Grid::new([tokens.div_ceil(4), q_heads + kv_heads, 1]),
@@ -2189,7 +2229,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
 
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
 
-        let fast_bf16 = has_query
+        let fast_bf16 = capability >= 9
+            && has_query
             && has_rope
             && !a.interleaved
             && a.query.dtype() == DType::Bf16
@@ -2271,11 +2312,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 queries: ref value_queries,
                 ..
             } = values;
-            let queries_col = if a.queries.is_bound() {
-                a.queries
-            } else {
-                value_queries
-            };
+            let queries_col = stated(a.queries, value_queries);
             slot_column(NAME, "slots", &slots, tokens)?;
             compute::launch(
                 &module,
@@ -2327,17 +2364,14 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         };
         let mut k_tmp = Tensor::temporary(&[tokens, kv_heads, head_dim], a.key.dtype());
         copy(a.key, &mut k_tmp)?;
-        crate::core::BuiltinQkNormRope.launch(QkNormRopeArgs {
-            query: q_tmp.as_mut(),
-            key: &mut k_tmp,
-            query_weight: a.query_weight,
-            key_weight: a.key_weight,
-            cos: a.cos,
-            sin: a.sin,
-            eps: a.eps,
-            centred: a.centred,
-            interleaved: a.interleaved,
-        })?;
+        crate::core::launch_qk_norm_rope(
+            NAME,
+            (q_tmp.as_mut(), &mut k_tmp),
+            Some((a.query_weight, a.key_weight)),
+            (a.cos, a.sin),
+            a.eps,
+            (a.centred, a.interleaved, true),
+        )?;
         let ahead = a.offsets.is_bound();
         write(
             NAME,
@@ -2353,11 +2387,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 Error::new(format!("{NAME}: missing query output for bound query"))
             })?;
             if stage_span > 1 {
-                let queries_col = if a.queries.is_bound() {
-                    a.queries
-                } else {
-                    &values.queries
-                };
+                let queries_col = stated(a.queries, &values.queries);
                 if out_slot.is_bound() {
                     stage(
                         &q_tmp,
@@ -2441,7 +2471,8 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
                 && (a.interleaved || pairs.is_multiple_of(4)));
         let kv_stride = a.kv.strides()[0];
         let (capability, _) = compute::properties()?.capability;
-        let common_fast_128 = head_dim == 128
+        let common_fast_128 = capability >= 9
+            && head_dim == 128
             && a.kv.dtype() == DType::Bf16
             && matches!(a.key_weights.dtype(), DType::F32 | DType::Bf16)
             && rope_ok_128
@@ -2569,20 +2600,7 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
             } else {
                 0
             };
-            let kernel_name = match (weight_f32, unit_fp8, tier) {
-                (true, true, 2) => "hlse_rope_kv_write_multi_128_f32w_fp8kv_v16_w4",
-                (true, true, 1) => "hlse_rope_kv_write_multi_128_f32w_fp8kv_w4",
-                (true, true, _) => "hlse_rope_kv_write_multi_128_f32w_fp8kv",
-                (true, false, 2) => "hlse_rope_kv_write_multi_128_f32w_bf16kv_v16_w4",
-                (true, false, 1) => "hlse_rope_kv_write_multi_128_f32w_bf16kv_w4",
-                (true, false, _) => "hlse_rope_kv_write_multi_128_f32w_bf16kv",
-                (false, true, 2) => "hlse_rope_kv_write_multi_128_bf16w_fp8kv_v16_w4",
-                (false, true, 1) => "hlse_rope_kv_write_multi_128_bf16w_fp8kv_w4",
-                (false, true, _) => "hlse_rope_kv_write_multi_128_bf16w_fp8kv",
-                (false, false, 2) => "hlse_rope_kv_write_multi_128_bf16w_bf16kv_v16_w4",
-                (false, false, 1) => "hlse_rope_kv_write_multi_128_bf16w_bf16kv_w4",
-                (false, false, _) => "hlse_rope_kv_write_multi_128_bf16w_bf16kv",
-            };
+            let kernel_name = rope_kv_write_multi_128_kernel(weight_f32, unit_fp8, tier);
             let grid = match tier {
                 2 => Grid::new([tokens.div_ceil(8), chunk_len * a.kv_heads, 1]),
                 1 => Grid::new([tokens.div_ceil(4), chunk_len * a.kv_heads, 1]),
@@ -2677,7 +2695,9 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
 }
 
 /// Fuses verification output un-staging with sigmoid head gating (`attended * sigmoid(gate)`).
-struct BuiltinGatedScatter;
+struct BuiltinGatedScatter {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<GatedScatter> for BuiltinGatedScatter {
     fn launch(&self, a: GatedScatterArgs<'_>) -> Result<()> {
@@ -2685,6 +2705,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
 
         let (tokens, q_heads, head_dim) = heads_of(NAME, "attended", a.attended)?;
         let width = q_heads * head_dim;
+        let out_dtype = a.attended.dtype();
         if a.gate.shape() != [tokens, width] || a.gate.strides().last() != Some(&1) {
             return Err(Error::new(format!(
                 "{NAME}: gate {:?} strides {:?}, [{tokens}, {width}] unit-last expected",
@@ -2692,9 +2713,16 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
                 a.gate.strides()
             )));
         }
+        if a.out.is_bound() && (a.out.shape() != [tokens, width] || a.out.dtype() != out_dtype) {
+            return Err(Error::new(format!(
+                "{NAME}: out is {:?} of {:?}, [{tokens}, {width}] {out_dtype:?} expected",
+                a.out.shape(),
+                a.out.dtype()
+            )));
+        }
         if tokens == 0 {
             if !a.out.is_bound() {
-                *a.out = Tensor::temporary(&[0, width], a.attended.dtype());
+                *a.out = Tensor::temporary(&[0, width], out_dtype);
             }
             return Ok(());
         }
@@ -2705,16 +2733,13 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
         } else {
             a.span
         };
-        let queries_col = if a.queries.is_bound() {
-            a.queries
-        } else {
-            &keys.queries
-        };
+        let queries_col = stated(a.queries, &keys.queries);
         let (capability, _) = compute::properties()?.capability;
         let stage_span = if effective_span > 1
+            && self.tactic == AttentionTactic::Trtllm
             && trtllm_matches(
                 capability,
-                (a.attended.dtype(), keys.blocks.dtype(), a.attended.dtype()),
+                (out_dtype, keys.blocks.dtype(), out_dtype),
                 head_dim,
                 keys.page,
                 Phase::Decode,
@@ -2726,25 +2751,14 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
 
         let attended_contig =
             a.attended.strides() == contiguous_strides(&[tokens, q_heads, head_dim]);
-        if a.attended.dtype() == DType::Bf16 && a.gate.dtype() == DType::Bf16 && attended_contig {
-            let mut allocated = if a.out.is_bound() {
-                None
-            } else {
-                Some(Tensor::temporary(&[tokens, width], DType::Bf16))
-            };
-            let out = match allocated.as_mut() {
-                Some(tmp) => tmp,
-                None => {
-                    if a.out.shape() != [tokens, width] || a.out.dtype() != DType::Bf16 {
-                        return Err(Error::new(format!(
-                            "{NAME}: out is {:?} of {:?}, [{tokens}, {width}] bf16 expected",
-                            a.out.shape(),
-                            a.out.dtype()
-                        )));
-                    }
-                    &mut *a.out
-                }
-            };
+        if capability >= 9
+            && out_dtype == DType::Bf16
+            && a.gate.dtype() == DType::Bf16
+            && attended_contig
+        {
+            let mut allocated =
+                (!a.out.is_bound()).then(|| Tensor::temporary(&[tokens, width], DType::Bf16));
+            let out = allocated.as_mut().unwrap_or(&mut *a.out);
             let (kernel_name, grid) = if tokens >= 128 && width >= 1024 {
                 (
                     "hlse_gated_scatter_w4_bf16",
@@ -2781,36 +2795,34 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
         }
 
         // Exact fallback for non-BF16 or strided inputs.
-        if stage_span > 1 {
-            let mut unstaged = Tensor::temporary(&[tokens, q_heads, head_dim], a.attended.dtype());
+        let unstaged;
+        let flat = if stage_span > 1 {
+            let mut tmp = Tensor::temporary(&[tokens, q_heads, head_dim], out_dtype);
             stage(
                 a.attended,
-                &mut unstaged,
+                &mut tmp,
                 queries_col,
                 (stage_span, width),
                 false,
             )?;
-            let flat = unstaged.reshape(&[tokens, width])?;
-            let mut gated_tmp = Tensor::unbound();
-            crate::core::BuiltinActAndMul.launch(ActAndMulArgs {
-                gate: a.gate,
-                value: &flat,
-                activation: activation::SIGMOID,
-                stepwise: 0,
-                out: &mut gated_tmp,
-            })?;
+            unstaged = tmp;
+            unstaged.reshape(&[tokens, width])?
+        } else {
+            a.attended.reshape(&[tokens, width])?
+        };
+        let mut gated_tmp = Tensor::unbound();
+        crate::core::BuiltinActAndMul.launch(ActAndMulArgs {
+            gate: a.gate,
+            value: &flat,
+            activation: activation::SIGMOID,
+            stepwise: 0,
+            out: &mut gated_tmp,
+        })?;
+        if a.out.is_bound() {
             copy(&gated_tmp, a.out)
         } else {
-            let flat = a.attended.reshape(&[tokens, width])?;
-            let mut gated_tmp = Tensor::unbound();
-            crate::core::BuiltinActAndMul.launch(ActAndMulArgs {
-                gate: a.gate,
-                value: &flat,
-                activation: activation::SIGMOID,
-                stepwise: 0,
-                out: &mut gated_tmp,
-            })?;
-            copy(&gated_tmp, a.out)
+            *a.out = gated_tmp;
+            Ok(())
         }
     }
 }
@@ -3000,6 +3012,10 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 
         let dtype = a.query.dtype();
         let mut out = Tensor::temporary(&[tokens, heads, head_dim], dtype);
+        if tokens == 0 {
+            *a.out = out;
+            return Ok(());
+        }
         let dim_pad = padded(head_dim);
         if !scaled {
             let module = compute::module(
@@ -3101,18 +3117,239 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 
 pub(crate) fn register() {
     register_paged_attention(AttentionTactic::default());
-    register::kernel::<GatedScatter>("", BuiltinGatedScatter);
     register::kernel::<IndexScores>("", BuiltinIndexScores);
     register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
 }
 
-/// Registers the built-in `kv_write`, `paged_attention`, `staged_attention` and `rope_kv_stage`
-/// computing with the programs `tactic` selects, for every call of the operators. A deployment's
-/// `main` calls it to choose the tactic: its module's registration covers the built-in one.
+/// Registers the built-in `kv_write`, `paged_attention`, `staged_attention`, `rope_kv_stage`,
+/// `rope_kv_write` and `gated_scatter` computing with the programs `tactic` selects, for every
+/// call of the operators. A deployment's `main` calls it to choose the tactic: its module's
+/// registration covers the built-in one.
 pub fn register_paged_attention(tactic: AttentionTactic) {
     register::kernel::<KvWrite>("", BuiltinKvWrite { tactic });
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
     register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });
     register::kernel::<RopeKvWrite>("", BuiltinRopeKvWrite { tactic });
+    register::kernel::<GatedScatter>("", BuiltinGatedScatter { tactic });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use hlse::abi::{self, Argument};
+    use hlse::base::test_objects::{self, Dispatcher};
+    use hlse::compute::Properties;
+    use hlse::interface::{Interface, output};
+    use hlse::objects::{Device, Module, Tensor as TensorApi};
+    use hlse::tensor::{DType, Tensor};
+
+    use super::*;
+
+    struct MockScatter {
+        next_handle: u32,
+        tensors: BTreeMap<u32, (Vec<u64>, Vec<u64>, DType)>,
+        pages_handles: Vec<u32>,
+        pages_numbers: Vec<u64>,
+        launches: Rc<RefCell<Vec<Vec<Argument>>>>,
+    }
+
+    impl MockScatter {
+        fn new(
+            cache_dtype: DType,
+            page: usize,
+            span: usize,
+        ) -> (Self, Rc<RefCell<Vec<Vec<Argument>>>>) {
+            let launches = Rc::new(RefCell::new(Vec::new()));
+            let mut mock = Self {
+                next_handle: 10,
+                tensors: BTreeMap::new(),
+                pages_handles: Vec::new(),
+                pages_numbers: vec![page as u64, span as u64],
+                launches: Rc::clone(&launches),
+            };
+            let blocks = mock.insert_raw(&[4, page, 2, 128], cache_dtype);
+            let scales = mock.insert_raw(&[4], DType::F32);
+            let written = mock.insert_raw(&[4], DType::U8);
+            let tables = mock.insert_raw(&[2, 2], DType::U32);
+            let writable = mock.insert_raw(&[2, 2], DType::U32);
+            let lengths = mock.insert_raw(&[2], DType::U32);
+            let offsets = mock.insert_raw(&[3], DType::U32);
+            let queries = mock.insert_raw(&[2], DType::U32);
+            let slots = mock.insert_raw(&[8], DType::I64);
+            let workspace = mock.insert_raw(&[1024], DType::U8);
+            let entries = 0;
+            mock.pages_handles = vec![
+                blocks, scales, written, tables, writable, lengths, offsets, queries, slots,
+                workspace, entries,
+            ];
+            (mock, launches)
+        }
+
+        fn insert_raw(&mut self, shape: &[usize], dtype: DType) -> u32 {
+            let id = self.next_handle;
+            self.next_handle += 1;
+            let strides: Vec<u64> = contiguous_strides(shape)
+                .into_iter()
+                .map(|s| s as u64)
+                .collect();
+            let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+            self.tensors.insert(id, (shape_u64, strides, dtype));
+            id
+        }
+
+        fn insert(&mut self, shape: &[usize], dtype: DType) -> Tensor {
+            Tensor::from_handle_raw(self.insert_raw(shape, dtype))
+        }
+    }
+
+    impl Dispatcher for MockScatter {
+        fn call(
+            &mut self,
+            handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> Result<Vec<u8>> {
+            let idx = method as usize;
+            match interface {
+                "Tensor" => match <dyn TensorApi as Interface>::METHODS.get(idx).copied() {
+                    Some("shape") => output(&self.tensors[&handle].0),
+                    Some("strides") => output(&self.tensors[&handle].1),
+                    Some("dtype") => output(&abi::dtype_code(self.tensors[&handle].2)),
+                    Some("context_pages") => {
+                        output(&(self.pages_handles.clone(), self.pages_numbers.clone()))
+                    }
+                    Some("reshape") => {
+                        let new_shape: Vec<u64> = abi::decode(input)?;
+                        let dtype = self.tensors[&handle].2;
+                        let usize_shape: Vec<usize> =
+                            new_shape.iter().map(|&d| d as usize).collect();
+                        let id = self.insert_raw(&usize_shape, dtype);
+                        output(&id)
+                    }
+                    Some("release") => output(&()),
+                    other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
+                },
+                "Device" => match <dyn Device as Interface>::METHODS.get(idx).copied() {
+                    Some("properties") => output(&Properties {
+                        capability: (10, 0),
+                        multiprocessors: 148,
+                    }),
+                    Some("tensor_temporary") => {
+                        let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
+                        let dtype = abi::dtype_of(dtype_code)
+                            .ok_or_else(|| Error::new("invalid dtype code"))?;
+                        let usize_shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+                        let id = self.insert_raw(&usize_shape, dtype);
+                        output(&id)
+                    }
+                    Some("compile_module") => output(&100_u32),
+                    other => Err(Error::new(format!("unexpected Device method {other:?}"))),
+                },
+                "Module" => match <dyn Module as Interface>::METHODS.get(idx).copied() {
+                    Some("launch") => {
+                        let (_grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
+                        self.launches.borrow_mut().push(args);
+                        output(&())
+                    }
+                    other => Err(Error::new(format!("unexpected Module method {other:?}"))),
+                },
+                other => Err(Error::new(format!("unexpected interface {other}"))),
+            }
+        }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            match interface {
+                "Device" => Ok(1),
+                other => Err(Error::new(format!("unexpected startup {other}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn gated_scatter_respects_attention_tactic_for_staging() {
+        for (tactic, expected_span) in [
+            (AttentionTactic::Triton, 0_i128),
+            (AttentionTactic::Trtllm, 4_i128),
+        ] {
+            let (mut mock, launches) = MockScatter::new(DType::Bf16, 64, 4);
+            let attended = mock.insert(&[8, 4, 128], DType::Bf16);
+            let gate = mock.insert(&[8, 512], DType::Bf16);
+            let past = mock.insert(&[1], DType::U8);
+            let mut present = mock.insert(&[1], DType::U8);
+            let unbound = Tensor::unbound();
+            let mut out = Tensor::unbound();
+            test_objects::scope(Box::new(mock), || {
+                BuiltinGatedScatter { tactic }
+                    .launch(GatedScatterArgs {
+                        attended: &attended,
+                        gate: &gate,
+                        past: &past,
+                        present: &mut present,
+                        layer: 0,
+                        queries: &unbound,
+                        span: DEFAULT_SPAN,
+                        out: &mut out,
+                    })
+                    .expect("gated_scatter launch succeeds");
+                assert!(out.is_bound());
+                assert_eq!(out.shape(), vec![8, 512]);
+            });
+            let launches = launches.borrow();
+            assert_eq!(launches.len(), 1);
+            // Argument index 6 is `stage_span`.
+            assert_eq!(launches[0][6], Argument::Integer(expected_span));
+        }
+    }
+
+    #[test]
+    fn gated_scatter_fallback_binds_unbound_out_and_validates_bound_out() {
+        let (mut mock, _) = MockScatter::new(DType::F32, 64, 4);
+        let attended = mock.insert(&[8, 4, 128], DType::F32);
+        let gate = mock.insert(&[8, 512], DType::F32);
+        let past = mock.insert(&[1], DType::U8);
+        let mut present = mock.insert(&[1], DType::U8);
+        let bad_out = mock.insert(&[8, 256], DType::F32);
+        let unbound = Tensor::unbound();
+        let mut out = Tensor::unbound();
+        test_objects::scope(Box::new(mock), || {
+            BuiltinGatedScatter {
+                tactic: AttentionTactic::Triton,
+            }
+            .launch(GatedScatterArgs {
+                attended: &attended,
+                gate: &gate,
+                past: &past,
+                present: &mut present,
+                layer: 0,
+                queries: &unbound,
+                span: DEFAULT_SPAN,
+                out: &mut out,
+            })
+            .expect("fallback binds unbound out");
+            assert!(out.is_bound());
+            assert_eq!(out.shape(), vec![8, 512]);
+
+            let mut mismatched = bad_out;
+            let err = BuiltinGatedScatter {
+                tactic: AttentionTactic::Triton,
+            }
+            .launch(GatedScatterArgs {
+                attended: &attended,
+                gate: &gate,
+                past: &past,
+                present: &mut present,
+                layer: 0,
+                queries: &unbound,
+                span: DEFAULT_SPAN,
+                out: &mut mismatched,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("out is"));
+        });
+    }
 }

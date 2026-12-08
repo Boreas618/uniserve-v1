@@ -1,5 +1,4 @@
-"""Tile preparation of segment-wise video sparse attention: the Triton source of
-the ``vsa_prepare_tiles`` operator.
+"""Tile preparation of segment-wise video sparse attention.
 
 One program prepares one tile of one head: with ``NORM`` it normalizes and
 rotates the valid rows of Q and K exactly as ``qk_norm_rope`` evaluates
@@ -43,6 +42,7 @@ def _unpacked(words, dtype: tl.constexpr):
             pack=1,
         )
 
+
 @triton.jit
 def _packed(low, high, dtype: tl.constexpr):
     """Round FP32 ``low`` and ``high`` to ``dtype`` halves of uint32 words.
@@ -63,6 +63,7 @@ def _packed(low, high, dtype: tl.constexpr):
         pack=1,
     )
 
+
 @triton.jit
 def _paired(a, b, OP: tl.constexpr, dtype: tl.constexpr):  # noqa: N803
     """Return ``a OP b`` for each ``dtype`` half of uint32 words.
@@ -81,6 +82,7 @@ def _paired(a, b, OP: tl.constexpr, dtype: tl.constexpr):  # noqa: N803
     return tl.inline_asm_elementwise(
         OP + suffix, "=r,r,r", [a, b], dtype=tl.uint32, is_pure=True, pack=1
     )
+
 
 @triton.jit
 def _load_pairs(vector, pairs, mask):
@@ -107,11 +109,9 @@ def _load_pairs(vector, pairs, mask):
         )
         return (
             words.to(tl.uint16).to(entry, bitcast=True).to(tl.float32),
-            (words >> 16)
-            .to(tl.uint16)
-            .to(entry, bitcast=True)
-            .to(tl.float32),
+            (words >> 16).to(tl.uint16).to(entry, bitcast=True).to(tl.float32),
         )
+
 
 @triton.jit
 def _inverse_rms(
@@ -119,7 +119,7 @@ def _inverse_rms(
     columns,
     START: tl.constexpr,  # noqa: N803
     END: tl.constexpr,  # noqa: N803
-    EPS: tl.constexpr,  # noqa: N803
+    eps,
 ):
     """Return each row's inverse RMS over features ``[START, END)``.
 
@@ -130,7 +130,7 @@ def _inverse_rms(
     """
     in_domain = (columns >= START) & (columns < END)
     squares = tl.where(in_domain[None, :], values * values, 0.0)
-    return tl.rsqrt(tl.sum(squares, axis=1) / (END - START) + EPS)
+    return tl.rsqrt(tl.sum(squares, axis=1) / (END - START) + eps)
 
 
 @triton.jit
@@ -142,13 +142,15 @@ def _norm_rope_halves(
     output,
     first_row,
     row_count,
+    source_row_stride,
+    source_head_stride,
+    output_row_stride,
+    output_head_stride,
+    factor_stride,
+    eps,
     HEADS: tl.constexpr,  # noqa: N803
-    SOURCE_STRIDES: tl.constexpr,  # noqa: N803
-    OUTPUT_STRIDES: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
     ROTATED: tl.constexpr,  # noqa: N803
-    FACTOR_STRIDE: tl.constexpr,  # noqa: N803
-    EPS: tl.constexpr,  # noqa: N803
     ROWS: tl.constexpr,  # noqa: N803
 ):
     """Stepwise-normalize and rotate ``ROWS`` 16-bit rows.
@@ -157,7 +159,7 @@ def _norm_rope_halves(
     head of ``DIM`` 16-bit features with one RMS domain, scaled by the
     ``weights`` vector, and one rotary axis whose leading ``ROTATED``
     features rotate split-half with the ``[tokens, ROTATED / 2]``
-    tables ``cosine`` and ``sine`` (token stride ``FACTOR_STRIDE``),
+    tables ``cosine`` and ``sine`` (token stride ``factor_stride``),
     and it stores the same bits. Source and output share a dtype, rows
     start on 16-byte boundaries and ``ROTATED`` is a multiple of four.
     Kernels that call it compile without FP32 fusion, and their RMS
@@ -179,13 +181,13 @@ def _norm_rope_halves(
     # The row path's RMS tile, reduced by the row path's code: a row's
     # sum associates as its per-row layout dictates.
     columns = tl.arange(0, DIM)
-    source_rows = tokens * SOURCE_STRIDES[0] + heads * SOURCE_STRIDES[1]
+    source_rows = tokens * source_row_stride + heads * source_head_stride
     values = tl.load(
         source + source_rows[:, None] + columns[None, :],
         mask=valid[:, None] & (columns[None, :] < DIM),
         other=0.0,
     ).to(tl.float32)
-    inverse = _inverse_rms(values, columns, 0, DIM, EPS)[:, None, None]
+    inverse = _inverse_rms(values, columns, 0, DIM, eps)[:, None, None]
 
     # Word w = 2 * g + e of the [ROWS, DIM / 8, 2] word tiles holds
     # features 2w and 2w + 1 in ``first`` and their rotation partners,
@@ -201,7 +203,7 @@ def _norm_rope_halves(
     valid = valid[:, None, None]
     source_words = source.to(tl.pointer_type(tl.uint32), bitcast=True)
     source_rows = (
-        tokens * (SOURCE_STRIDES[0] // 2) + heads * (SOURCE_STRIDES[1] // 2)
+        tokens * (source_row_stride // 2) + heads * (source_head_stride // 2)
     )[:, None, None]
     # These loads reread rows the RMS tile just loaded.
     leading = tl.load(source_words + source_rows + first, mask=valid)
@@ -215,7 +217,7 @@ def _norm_rope_halves(
     # factors.
     leading_weights = _load_pairs(weights, first, None)
     trailing_weights = _load_pairs(weights, second, None)
-    factors = tokens[:, None, None] * (FACTOR_STRIDE // 2) + words
+    factors = tokens[:, None, None] * (factor_stride // 2) + words
     cosines = _load_pairs(cosine, factors, valid & turned)
     sines = _load_pairs(sine, factors, valid & turned)
 
@@ -249,7 +251,7 @@ def _norm_rope_halves(
 
     output_words = output.to(tl.pointer_type(tl.uint32), bitcast=True)
     output_rows = (
-        tokens * (OUTPUT_STRIDES[0] // 2) + heads * (OUTPUT_STRIDES[1] // 2)
+        tokens * (output_row_stride // 2) + heads * (output_head_stride // 2)
     )[:, None, None]
     tl.store(
         output_words + output_rows + first,
@@ -290,6 +292,7 @@ def _phase_sum(
         fourth = fourth + tl.load(base + 12 * row_stride).to(tl.float32)
     return ((first + second) + third) + fourth
 
+
 @triton.jit
 def _tile_mean(
     rows,
@@ -315,7 +318,19 @@ def _tile_mean(
     total = (first + third) + (second + fourth)
     return tl.math.div_rn(total, divisor)
 
-@triton.jit
+
+@triton.jit(
+    do_not_specialize=[
+        "q_row_stride",
+        "q_head_stride",
+        "k_row_stride",
+        "k_head_stride",
+        "v_row_stride",
+        "v_head_stride",
+        "factor_stride",
+        "eps",
+    ]
+)
 def _prepare_tiles_kernel(
     query,
     key,
@@ -328,41 +343,40 @@ def _prepare_tiles_kernel(
     pooled_query,
     pooled_key,
     pooled_value,
-    QUERY_STRIDES: tl.constexpr,  # noqa: N803
-    KEY_STRIDES: tl.constexpr,  # noqa: N803
-    VALUE_STRIDES: tl.constexpr,  # noqa: N803
-    QUERY_ROWS: tl.constexpr,  # noqa: N803
-    KEY_ROWS: tl.constexpr,  # noqa: N803
-    FACTOR_STRIDE: tl.constexpr,  # noqa: N803
+    q_row_stride,
+    q_head_stride,
+    k_row_stride,
+    k_head_stride,
+    v_row_stride,
+    v_head_stride,
+    factor_stride,
+    eps,
     HEADS: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
     ROTATED: tl.constexpr,  # noqa: N803
-    EPS: tl.constexpr,  # noqa: N803
     TILE: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
     NORM: tl.constexpr,  # noqa: N803
 ):
     """Prepare one tile of one head: rotate Q/K, zero padding, pool.
 
-    ``*_STRIDES`` are the (row, head) strides of Q, K and V; ``QUERY_ROWS``
-    and ``KEY_ROWS`` restate the row strides as the (token, head) strides
-    of a single-head row sequence, the form :func:`_norm_rope_halves`
-    reads. With ``NORM``, each ``BLOCK``-row block's valid rows of Q and
-    K are normalized and rotated in place by that routine on the blocks
-    and warps of ``qk_norm_rope``'s stepwise launch, which stores its
-    bits. The rows past the tile's valid size of Q, K and V then hold
-    zeros, and once every store of the program is visible the tile's
-    means of the stored rows are written to the contiguous ``[tiles,
-    HEADS, DIM]`` pooled outputs.
+    ``*_row_stride`` and ``*_head_stride`` are the runtime row and head strides
+    of Q, K and V. With ``NORM``, each ``BLOCK``-row block's valid rows of Q and
+    K are normalized and rotated in place by :func:`_norm_rope_halves` on the
+    blocks and warps of ``qk_norm_rope``'s stepwise launch, which stores its
+    bits. The rows past the tile's valid size of Q, K and V then hold zeros,
+    and once every store of the program is visible the tile's means of the
+    stored rows are written to the contiguous ``[tiles, HEADS, DIM]`` pooled
+    outputs.
     """
     tile = tl.program_id(0)
     head = tl.program_id(1)
     valid = tl.load(variable_block_sizes + tile)
     columns = tl.arange(0, DIM)
     first = tile.to(tl.int64) * TILE
-    query_tile = query + first * QUERY_STRIDES[0] + head * QUERY_STRIDES[1]
-    key_tile = key + first * KEY_STRIDES[0] + head * KEY_STRIDES[1]
-    value_tile = value + first * VALUE_STRIDES[0] + head * VALUE_STRIDES[1]
+    query_tile = query + first * q_row_stride + head * q_head_stride
+    key_tile = key + first * k_row_stride + head * k_head_stride
+    value_tile = value + first * v_row_stride + head * v_head_stride
 
     for block in tl.static_range(TILE // BLOCK):
         offset = block * BLOCK
@@ -370,9 +384,9 @@ def _prepare_tiles_kernel(
             # Only the block's valid rows are normalized and stored, so
             # the padding stores below touch disjoint rows.
             count = tl.minimum(tl.maximum(valid - offset, 0), BLOCK)
-            factors = (first + offset) * FACTOR_STRIDE
-            block_query = query_tile + offset * QUERY_STRIDES[0]
-            block_key = key_tile + offset * KEY_STRIDES[0]
+            factors = (first + offset) * factor_stride
+            block_query = query_tile + offset * q_row_stride
+            block_key = key_tile + offset * k_row_stride
             _norm_rope_halves(
                 block_query,
                 query_weight,
@@ -381,13 +395,15 @@ def _prepare_tiles_kernel(
                 block_query,
                 0,
                 count,
+                q_row_stride,
+                0,
+                q_row_stride,
+                0,
+                factor_stride,
+                eps,
                 1,
-                QUERY_ROWS,
-                QUERY_ROWS,
                 DIM,
                 ROTATED,
-                FACTOR_STRIDE,
-                EPS,
                 BLOCK,
             )
             _norm_rope_halves(
@@ -398,13 +414,15 @@ def _prepare_tiles_kernel(
                 block_key,
                 0,
                 count,
+                k_row_stride,
+                0,
+                k_row_stride,
+                0,
+                factor_stride,
+                eps,
                 1,
-                KEY_ROWS,
-                KEY_ROWS,
                 DIM,
                 ROTATED,
-                FACTOR_STRIDE,
-                EPS,
                 BLOCK,
             )
 
@@ -412,21 +430,17 @@ def _prepare_tiles_kernel(
         padding = (local >= valid)[:, None]
         zeros = tl.zeros((BLOCK, DIM), dtype=query.dtype.element_ty)
         tl.store(
-            query_tile
-            + local[:, None] * QUERY_STRIDES[0]
-            + columns[None, :],
+            query_tile + local[:, None] * q_row_stride + columns[None, :],
             zeros,
             mask=padding,
         )
         tl.store(
-            key_tile + local[:, None] * KEY_STRIDES[0] + columns[None, :],
+            key_tile + local[:, None] * k_row_stride + columns[None, :],
             zeros,
             mask=padding,
         )
         tl.store(
-            value_tile
-            + local[:, None] * VALUE_STRIDES[0]
-            + columns[None, :],
+            value_tile + local[:, None] * v_row_stride + columns[None, :],
             zeros,
             mask=padding,
         )
@@ -437,40 +451,13 @@ def _prepare_tiles_kernel(
     pooled = (tile.to(tl.int64) * HEADS + head) * DIM + columns
     tl.store(
         pooled_query + pooled,
-        _tile_mean(
-            query_tile, QUERY_STRIDES[0], columns, divisor, DIM, TILE
-        ),
+        _tile_mean(query_tile, q_row_stride, columns, divisor, DIM, TILE),
     )
     tl.store(
         pooled_key + pooled,
-        _tile_mean(key_tile, KEY_STRIDES[0], columns, divisor, DIM, TILE),
+        _tile_mean(key_tile, k_row_stride, columns, divisor, DIM, TILE),
     )
     tl.store(
         pooled_value + pooled,
-        _tile_mean(
-            value_tile, VALUE_STRIDES[0], columns, divisor, DIM, TILE
-        ),
+        _tile_mean(value_tile, v_row_stride, columns, divisor, DIM, TILE),
     )
-
-
-def derive(fields, parameters, target):
-    """The stride pairs :func:`_prepare_tiles_kernel` takes as tuples.
-
-    ``*_strides`` are the (row, head) strides of Q, K and V. The stepwise
-    routine reads a block's rows as one head's consecutive tokens, so
-    ``query_rows`` and ``key_rows`` are the row stride alone, as a (token,
-    head) pair whose head stride is zero.
-    """
-    return {
-        "query_strides": (
-            fields["query_row_stride"],
-            fields["query_head_stride"],
-        ),
-        "key_strides": (fields["key_row_stride"], fields["key_head_stride"]),
-        "value_strides": (
-            fields["value_row_stride"],
-            fields["value_head_stride"],
-        ),
-        "query_rows": (fields["query_row_stride"], 0),
-        "key_rows": (fields["key_row_stride"], 0),
-    }

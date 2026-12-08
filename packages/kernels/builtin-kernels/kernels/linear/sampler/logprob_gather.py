@@ -1,5 +1,4 @@
-"""The log-probability and the rank of one chosen token per row: the Triton
-source of the ``logprob_gather`` operator.
+"""Log-probability and rank of one chosen token per row (``logprob_gather``).
 
 One program reads one row of log-probabilities and stores the selected token's
 entry and its one-based competition rank in the row: one plus the number of
@@ -17,7 +16,7 @@ import triton.language as tl
 from hlse_kernels import dependent_launch
 
 
-@triton.jit(do_not_specialize=["rows", "columns"])
+@triton.jit(do_not_specialize=["rows", "columns", "requested_stride"])
 def _logprob_gather_kernel(
     logprobabilities_ptr,
     tokens_ptr,
@@ -25,14 +24,14 @@ def _logprob_gather_kernel(
     ranks_ptr,
     rows,
     columns,
-    STEP: tl.constexpr,
+    STEP: tl.constexpr,  # noqa: N803
     requested_ptr,
+    requested_stride,
     SELECTED: tl.constexpr,  # noqa: N803
-    REQUESTED_STRIDE: tl.constexpr,  # noqa: N803
     LEAST: tl.constexpr,  # noqa: N803
     PDL: tl.constexpr,  # noqa: N803
 ):
-    """Store the selected token's log-probability and rank of one row per program.
+    """Store the selected token's log-probability and rank for one row.
 
     ``logprobabilities`` is ``[rows, columns]`` FP32, ``tokens`` the per-row
     selected token as an i32 id, ``out`` ``[rows]`` FP32 and
@@ -42,10 +41,10 @@ def _logprob_gather_kernel(
 
     row = tl.program_id(0).to(tl.int64)
 
-    # A row whose request asks for less than this kernel computes stores nothing: its outputs
-    # are read for no request.
+    # A row whose request asks for less than this kernel computes stores
+    # nothing: its outputs are read for no request.
     if SELECTED:
-        asked = tl.load(requested_ptr + row * REQUESTED_STRIDE)
+        asked = tl.load(requested_ptr + row * requested_stride)
         if asked < LEAST:
             return
     base = row * columns
@@ -53,8 +52,8 @@ def _logprob_gather_kernel(
     inside = (token >= 0) & (token < columns)
     value = tl.load(logprobabilities_ptr + base + token, mask=inside, other=0.0)
 
-    # The rank counts the entries strictly above the token's, so a NaN entry, which compares
-    # false, counts nothing.
+    # The rank counts entries strictly above the token's, so NaN entries
+    # (which compare false) count nothing.
     above = tl.zeros((), dtype=tl.int32)
     for start in range(0, columns, STEP):
         offsets = start + tl.arange(0, STEP)
@@ -67,4 +66,3 @@ def _logprob_gather_kernel(
 
     tl.store(out_ptr + row, tl.where(inside, value, 0.0))
     tl.store(ranks_ptr + row, tl.where(inside, above + 1, 0))
-
