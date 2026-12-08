@@ -30,7 +30,7 @@
 //! its predecessor passes on over the channel at that descriptor.
 
 use std::future::Future;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
@@ -41,6 +41,7 @@ use daemon::package::revision::{Record, Status};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{LogLevels, ServeArgs};
+use crate::rpc;
 use service::logging;
 
 /// Runs the `serve` command with `args`, logging under `log`.
@@ -80,7 +81,7 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     // in the daemon rather than once in the CLI and again in the daemon.
     if let Some((name, directory)) = Package::peek_local_name(&address) {
         let socket = daemon::connections::command::socket(&name)?;
-        if let Ok(stream) = UnixStream::connect(&socket) {
+        if let Some(stream) = rpc::connect_optional(&socket)? {
             updates(&name)?;
             return update(stream, &name, &directory.to_string_lossy(), None);
         }
@@ -90,7 +91,7 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     }
     let package = Package::read(&address)?;
     let socket = daemon::connections::command::socket(&package.name)?;
-    if let Ok(stream) = UnixStream::connect(&socket) {
+    if let Some(stream) = rpc::connect_optional(&socket)? {
         updates(&package.name)?;
         return update(
             stream,
@@ -183,46 +184,44 @@ fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -
 /// Sends `submit` on `stream` and prints each report until the change ended: its record, or
 /// `None` when it was refused before a revision was written.
 fn exchange(mut stream: UnixStream, submit: &Submit) -> Result<Option<Record>> {
-    let mut line = serde_json::to_vec(submit).context("encoding the submission")?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
-        .context("submitting the package to the daemon")?;
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let line = line.context("reading the daemon's report")?;
-        let report: Report = serde_json::from_str(&line)
-            .with_context(|| format!("reading the daemon's report {line}"))?;
-        match report {
-            Report::Phase { phase } => println!("hlse: {phase}"),
-            Report::Metrics { line } => println!("hlse: probes: {line}"),
-            Report::Comparison { lines } => {
-                println!("hlse: before and after the switch:");
-                for line in lines {
-                    println!("hlse:   {line}");
-                }
-            }
-            Report::Series { lines } => {
-                for line in lines {
-                    println!("hlse: {line}");
-                }
-            }
-            Report::Ended {
-                refused: Some(refused),
-                ..
-            } => {
-                eprintln!("hlse: refused: {refused}");
-                return Ok(None);
-            }
-            Report::Ended { record, .. } => {
-                if let Some(record) = &record {
-                    print_record(record);
-                }
-                return Ok(record.map(|record| *record));
-            }
+    rpc::send_submit(&mut stream, submit, "submitting the package to the daemon")?;
+    let ended = rpc::read_reports(stream, |report| match report {
+        Report::Phase { phase } => {
+            println!("hlse: {phase}");
+            Ok(ControlFlow::Continue(()))
         }
-    }
-    anyhow::bail!("the daemon ended before it reported how the change ended")
+        Report::Metrics { line } => {
+            println!("hlse: probes: {line}");
+            Ok(ControlFlow::Continue(()))
+        }
+        Report::Comparison { lines } => {
+            println!("hlse: before and after the switch:");
+            for line in lines {
+                println!("hlse:   {line}");
+            }
+            Ok(ControlFlow::Continue(()))
+        }
+        Report::Series { lines } => {
+            for line in lines {
+                println!("hlse: {line}");
+            }
+            Ok(ControlFlow::Continue(()))
+        }
+        Report::Ended {
+            refused: Some(refused),
+            ..
+        } => {
+            eprintln!("hlse: refused: {refused}");
+            Ok(ControlFlow::Break(None))
+        }
+        Report::Ended { record, .. } => {
+            if let Some(record) = &record {
+                print_record(record);
+            }
+            Ok(ControlFlow::Break(record.map(|record| *record)))
+        }
+    })?;
+    ended.context("the daemon ended before it reported how the change ended")
 }
 
 /// Prints a revision's record: its number, result, effect and changed options.

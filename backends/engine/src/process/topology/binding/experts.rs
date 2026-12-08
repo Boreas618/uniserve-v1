@@ -1,5 +1,7 @@
 //! Expert redistribution and LoRA adapter binding for [`WeightBinding`].
 
+use std::collections::BTreeSet;
+
 use super::*;
 use weights::WeightLoader as _;
 
@@ -168,7 +170,7 @@ impl WeightBinding {
             other => Err(other),
         });
         if let Err(error) = &there {
-            lock(&self.poisoned).get_or_insert_with(|| error.to_string());
+            lock(&self.models.poisoned).get_or_insert_with(|| error.to_string());
         }
         let (mut reports, peers) = both(here, there)?;
         reports.extend(peers.into_iter().flatten());
@@ -183,9 +185,9 @@ impl WeightBinding {
 
         // What a runner derives from its weights is computed in its graph pool, which a suspended
         // rank has unmapped: the restore recomputes it.
-        let suspended = self.suspended.load(Ordering::Acquire);
+        let suspended = self.graphs.suspended.load(Ordering::Acquire);
         if suspended {
-            self.derived_stale.store(true, Ordering::Release);
+            self.graphs.derived_stale.store(true, Ordering::Release);
         }
 
         let moved = self.each("putting the new weights in place", |index, rank| {
@@ -215,7 +217,7 @@ impl WeightBinding {
         let moved = match moved {
             Ok(moved) => moved,
             Err(error) => {
-                *lock(&self.poisoned) = Some(error.to_string());
+                *lock(&self.models.poisoned) = Some(error.to_string());
                 return Err(error);
             }
         };
@@ -234,7 +236,7 @@ impl WeightBinding {
             });
         }
 
-        *lock(&self.target) = target;
+        *lock(&self.models.target) = target;
         Ok(reports)
     }
 
@@ -249,7 +251,7 @@ impl WeightBinding {
         &self,
         orders: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<ExpertAllocation>> {
-        let mut experts = lock(&self.experts);
+        let mut experts = lock(&self.models.experts);
         if experts.is_some() {
             return Err(Error::State("an expert redistribution is already prepared"));
         }
@@ -307,7 +309,7 @@ impl WeightBinding {
     /// routing did not change.
     pub(crate) fn start_experts(&self) -> Result<()> {
         let replacement = {
-            let mut experts = lock(&self.experts);
+            let mut experts = lock(&self.models.experts);
             match experts.take() {
                 Some(Experts::Paired(replacement)) => {
                     *experts = Some(Experts::Copying { aborted: false });
@@ -322,7 +324,7 @@ impl WeightBinding {
 
         let copied = self.load_here(replacement);
 
-        let mut experts = lock(&self.experts);
+        let mut experts = lock(&self.models.experts);
         let aborted = matches!(*experts, Some(Experts::Copying { aborted: true }));
         let started = match copied {
             Ok(replacement) if aborted => {
@@ -340,7 +342,7 @@ impl WeightBinding {
             }
         };
         drop(experts);
-        self.experts_copied.notify_all();
+        self.models.experts_copied.notify_all();
         started
     }
 
@@ -352,7 +354,7 @@ impl WeightBinding {
     ///
     /// When the copies' thread panicked while it held the redistribution's state.
     pub(crate) fn abort_experts(&self) -> Result<()> {
-        let mut experts = lock(&self.experts);
+        let mut experts = lock(&self.models.experts);
         match experts.take() {
             Some(Experts::Paired(replacement) | Experts::Ready(replacement)) => {
                 drop(experts);
@@ -361,6 +363,7 @@ impl WeightBinding {
             Some(Experts::Copying { .. }) => {
                 *experts = Some(Experts::Copying { aborted: true });
                 let _ended = self
+                    .models
                     .experts_copied
                     .wait_while(experts, |experts| {
                         matches!(experts, Some(Experts::Copying { .. }))
@@ -402,11 +405,11 @@ impl WeightBinding {
         &self,
         order: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<WeightsUpdated>> {
-        let state = lock(&self.experts).take();
+        let state = lock(&self.models.experts).take();
         let replacement = match state {
             Some(Experts::Ready(replacement)) => replacement,
             other => {
-                *lock(&self.experts) = other;
+                *lock(&self.models.experts) = other;
                 return Err(Error::State("the expert copies have not completed"));
             }
         };
@@ -480,7 +483,7 @@ impl WeightBinding {
             tensors = names.len(),
             "loaded an adapter's tensors"
         );
-        if let Some(replaced) = lock(&self.adapters).insert(slot, adapters) {
+        if let Some(replaced) = lock(&self.models.adapters).insert(slot, adapters) {
             Self::unload(slot, replaced);
         }
         Ok(responses)
@@ -564,7 +567,7 @@ impl WeightBinding {
     pub(crate) fn unload_adapter(&self, slot: u32) -> Vec<AdapterReport> {
         // A slot with no adapter is a load that failed part of the way, which the daemon cleans
         // up after: nothing is held, and nothing is owed.
-        let adapters = lock(&self.adapters).remove(&slot);
+        let adapters = lock(&self.models.adapters).remove(&slot);
         if let Some(adapters) = adapters {
             Self::unload(slot, adapters);
         }

@@ -124,35 +124,76 @@ impl ControlHandle {
 }
 
 /// Persistent worker lanes and completion channel owned by [`MainProcess`].
+///
+/// Dropping the queue closes every pool channel and joins all persistent worker threads so
+/// retiring one `EpochSlot` inside a multi-slot `EngineHost` leaves zero leaked OS threads.
 pub(crate) struct JobQueue {
     completed: (Sender<Done>, Receiver<Done>),
-    operations: Sender<Task>,
-    work_pool: Sender<Task>,
-    admin_pool: Sender<Task>,
-    query_pool: Sender<Task>,
+    operations: Option<Sender<Task>>,
+    work_pool: Option<Sender<Task>>,
+    admin_pool: Option<Sender<Task>>,
+    query_pool: Option<Sender<Task>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    detach_on_drop: bool,
     context: SlotContext,
+}
+
+impl Drop for JobQueue {
+    fn drop(&mut self) {
+        // Close every pool channel first so idle workers wake and exit immediately.
+        drop(self.operations.take());
+        drop(self.work_pool.take());
+        drop(self.admin_pool.take());
+        drop(self.query_pool.take());
+
+        if self.detach_on_drop {
+            self.handles.clear();
+            return;
+        }
+        let current = std::thread::current().id();
+        for handle in self.handles.drain(..) {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl JobQueue {
     /// Starts the serialized operations thread and persistent worker pools bound to `context`.
     pub(crate) fn with_context(context: SlotContext) -> Result<Self> {
         let completed = crossbeam_channel::unbounded::<Done>();
-        let operations = spawn_pool("operations", 1, &completed.0, &context)
+        let mut handles = Vec::with_capacity(2 + WORK_POOL_THREADS + QUERY_POOL_THREADS);
+        let (operations, op_handles) = spawn_pool("operations", 1, &completed.0, &context)
             .context("starting the operations thread")?;
-        let work_pool = spawn_pool("work-pool", WORK_POOL_THREADS, &completed.0, &context)
-            .context("starting the engine work pool")?;
-        let admin_pool = spawn_pool("admin-pool", 1, &completed.0, &context)
+        handles.extend(op_handles);
+        let (work_pool, work_handles) =
+            spawn_pool("work-pool", WORK_POOL_THREADS, &completed.0, &context)
+                .context("starting the engine work pool")?;
+        handles.extend(work_handles);
+        let (admin_pool, admin_handles) = spawn_pool("admin-pool", 1, &completed.0, &context)
             .context("starting the engine admin pool")?;
-        let query_pool = spawn_pool("query-pool", QUERY_POOL_THREADS, &completed.0, &context)
-            .context("starting the engine query pool")?;
+        handles.extend(admin_handles);
+        let (query_pool, query_handles) =
+            spawn_pool("query-pool", QUERY_POOL_THREADS, &completed.0, &context)
+                .context("starting the engine query pool")?;
+        handles.extend(query_handles);
         Ok(Self {
             completed,
-            operations,
-            work_pool,
-            admin_pool,
-            query_pool,
+            operations: Some(operations),
+            work_pool: Some(work_pool),
+            admin_pool: Some(admin_pool),
+            query_pool: Some(query_pool),
+            handles,
+            detach_on_drop: false,
             context,
         })
+    }
+
+    /// Marks the pool threads as detached on drop so an abnormal/sticky-fault exit never deadlocks
+    /// waiting on a wedged GPU operation thread before immediate process termination.
+    pub(in crate::process) fn detach(&mut self) {
+        self.detach_on_drop = true;
     }
 
     /// Receiver of finished job completions watched by the control thread's `Select` loop.
@@ -178,30 +219,70 @@ impl JobQueue {
         job: J,
     ) -> std::result::Result<(), (proto::process::FaultKind, String)> {
         match job.lane() {
-            Lane::Serial => self.operations.send(Box::new(QueuedJob(job))).map_err(|_| {
-                (
-                    proto::process::FaultKind::Operations,
-                    "the operations thread ended".to_owned(),
-                )
-            }),
-            Lane::WorkPool => self.work_pool.send(Box::new(QueuedJob(job))).map_err(|_| {
-                (
-                    proto::process::FaultKind::Work,
-                    "the engine work pool ended".to_owned(),
-                )
-            }),
-            Lane::AdminPool => self.admin_pool.send(Box::new(QueuedJob(job))).map_err(|_| {
-                (
-                    proto::process::FaultKind::Work,
-                    "the engine admin pool ended".to_owned(),
-                )
-            }),
-            Lane::QueryPool => self.query_pool.send(Box::new(QueuedJob(job))).map_err(|_| {
-                (
-                    proto::process::FaultKind::Work,
-                    "the engine query pool ended".to_owned(),
-                )
-            }),
+            Lane::Serial => self
+                .operations
+                .as_ref()
+                .ok_or_else(|| {
+                    (
+                        proto::process::FaultKind::Operations,
+                        "the operations thread ended".to_owned(),
+                    )
+                })?
+                .send(Box::new(QueuedJob(job)))
+                .map_err(|_| {
+                    (
+                        proto::process::FaultKind::Operations,
+                        "the operations thread ended".to_owned(),
+                    )
+                }),
+            Lane::WorkPool => self
+                .work_pool
+                .as_ref()
+                .ok_or_else(|| {
+                    (
+                        proto::process::FaultKind::Work,
+                        "the engine work pool ended".to_owned(),
+                    )
+                })?
+                .send(Box::new(QueuedJob(job)))
+                .map_err(|_| {
+                    (
+                        proto::process::FaultKind::Work,
+                        "the engine work pool ended".to_owned(),
+                    )
+                }),
+            Lane::AdminPool => self
+                .admin_pool
+                .as_ref()
+                .ok_or_else(|| {
+                    (
+                        proto::process::FaultKind::Work,
+                        "the engine admin pool ended".to_owned(),
+                    )
+                })?
+                .send(Box::new(QueuedJob(job)))
+                .map_err(|_| {
+                    (
+                        proto::process::FaultKind::Work,
+                        "the engine admin pool ended".to_owned(),
+                    )
+                }),
+            Lane::QueryPool => self
+                .query_pool
+                .as_ref()
+                .ok_or_else(|| {
+                    (
+                        proto::process::FaultKind::Work,
+                        "the engine query pool ended".to_owned(),
+                    )
+                })?
+                .send(Box::new(QueuedJob(job)))
+                .map_err(|_| {
+                    (
+                        proto::process::FaultKind::Work,
+                        "the engine query pool ended".to_owned(),
+                    )
+                }),
             Lane::Detached(name) => {
                 let done = self.completed.0.clone();
                 let context = self.context.clone();
@@ -233,8 +314,9 @@ fn spawn_pool(
     count: usize,
     done: &Sender<Done>,
     context: &SlotContext,
-) -> Result<Sender<Task>> {
+) -> Result<(Sender<Task>, Vec<std::thread::JoinHandle<()>>)> {
     let (tx, rx) = crossbeam_channel::unbounded::<Task>();
+    let mut handles = Vec::with_capacity(count);
     for idx in 0..count {
         let rx = rx.clone();
         let done = done.clone();
@@ -244,7 +326,7 @@ fn spawn_pool(
         } else {
             format!("{name}-{idx}")
         };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
                 let _slot_ctx = context.enter();
@@ -256,8 +338,9 @@ fn spawn_pool(
                     }
                 }
             })?;
+        handles.push(handle);
     }
-    Ok(tx)
+    Ok((tx, handles))
 }
 
 /// Job that computes an `Operated` reply off the control thread and answers `(front, id)` via
@@ -422,5 +505,20 @@ mod tests {
                 .expect("completion arrives");
         }
         assert_eq!(*ran.lock().unwrap(), vec![42]);
+    }
+
+    #[test]
+    fn dropping_job_queue_joins_all_pool_threads() {
+        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let sentinel = Arc::new(());
+        let carried = Arc::clone(&sentinel);
+        queue
+            .submit(SilentJob::serial(move || {
+                let _hold = carried;
+            }))
+            .expect("serial job submits");
+        drop(queue);
+        // Once `JobQueue::drop` returns, every pool thread has finished its queued work and exited.
+        assert_eq!(Arc::strong_count(&sentinel), 1);
     }
 }

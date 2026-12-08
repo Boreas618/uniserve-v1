@@ -182,6 +182,9 @@ pub(crate) fn capabilities(
     modules: &Modules,
     config: &proto::config::EngineConfig,
 ) -> Vec<u8> {
+    if !serves(config) {
+        return daemon;
+    }
     let Ok(Value::Object(mut stated)) = serde_json::from_slice::<Value>(&daemon) else {
         return daemon;
     };
@@ -429,43 +432,90 @@ fn reference_of(
     Ok((kind, Source::Inline(bytes)))
 }
 
-/// The text fields of a `multipart/form-data` body, as the JSON schema names them: each part a
-/// field, a number where its text is one, and `input_references` and `extra_params` JSON.
+/// Finds the index of the first occurrence of `needle` in `haystack`.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Parses a `multipart/form-data` body at the byte level (RFC 7578) so binary media parts can
+/// coexist alongside UTF-8 text/JSON form fields without failing UTF-8 validation on the whole
+/// payload. Binary file parts named `input_reference` are converted into base64
+/// `data:` URLs for downstream reference parsing.
 fn form_fields(content_type: &str, body: &[u8]) -> Result<Map<String, Value>, String> {
     let boundary = content_type
         .split(';')
         .filter_map(|parameter| parameter.trim().strip_prefix("boundary="))
         .next()
         .map(|boundary| boundary.trim_matches('"'))
+        .filter(|boundary| !boundary.is_empty())
         .ok_or("the form states no boundary")?;
-    let text = std::str::from_utf8(body).map_err(|_| "the form is not text parts")?;
     let delimiter = format!("--{boundary}");
+    let delim_bytes = delimiter.as_bytes();
 
     let mut fields = Map::new();
-    for part in text.split(delimiter.as_str()).skip(1) {
-        if part.starts_with("--") {
+    let Some(mut cursor) = find_subslice(body, delim_bytes) else {
+        return Ok(fields);
+    };
+    cursor += delim_bytes.len();
+
+    while cursor < body.len() {
+        if body[cursor..].starts_with(b"--") {
             break;
         }
-        let part = part.strip_prefix("\r\n").unwrap_or(part);
-        let (head, value) = part
-            .split_once("\r\n\r\n")
-            .ok_or("a form part has no head")?;
-        let value = value.strip_suffix("\r\n").unwrap_or(value);
+        let next = find_subslice(&body[cursor..], delim_bytes)
+            .map_or(body.len(), |offset| cursor + offset);
+        let mut part = &body[cursor..next];
+        if let Some(rest) = part.strip_prefix(b"\r\n") {
+            part = rest;
+        }
+        let header_end = find_subslice(part, b"\r\n\r\n").ok_or("a form part has no head")?;
+        let head = std::str::from_utf8(&part[..header_end])
+            .map_err(|_| "a form part's headers are not UTF-8")?;
+        let raw_value = &part[header_end + 4..];
+        let raw_value = raw_value.strip_suffix(b"\r\n").unwrap_or(raw_value);
         let name = head
             .split(';')
             .filter_map(|parameter| parameter.trim().strip_prefix("name="))
             .next()
             .map(|name| name.lines().next().unwrap_or(name).trim_matches('"'))
             .ok_or("a form part names no field")?;
-        let parsed = match name {
-            "input_references" | "extra_params" => serde_json::from_str(value)
-                .map_err(|error| format!("form field {name} is not JSON: {error}"))?,
-            "prompt" | "negative_prompt" | "size" | "model" | "seconds" => {
-                Value::String(value.to_owned())
+
+        let parsed = match std::str::from_utf8(raw_value) {
+            Ok(value) => match name {
+                "input_references" | "extra_params" => serde_json::from_str(value)
+                    .map_err(|error| format!("form field {name} is not JSON: {error}"))?,
+                "prompt" | "negative_prompt" | "size" | "model" | "seconds" => {
+                    Value::String(value.to_owned())
+                }
+                _ => {
+                    serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
+                }
+            },
+            Err(_) => {
+                // Binary part (e.g. raw image/video upload): encode as a RFC 2397 `data:` URL
+                // carrying the part's declared `Content-Type` so text fields in the same form
+                // still parse cleanly.
+                let mime = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-type")
+                            .then(|| v.trim())
+                    })
+                    .unwrap_or("application/octet-stream");
+                let encoded =
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw_value);
+                Value::String(format!("data:{mime};base64,{encoded}"))
             }
-            _ => serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned())),
         };
         fields.insert(name.to_owned(), parsed);
+        cursor = next.saturating_add(delim_bytes.len());
     }
     Ok(fields)
 }
@@ -787,5 +837,27 @@ mod tests {
         assert_eq!(served.text_capacities, [1024, 4096]);
         assert_eq!(served.max_seconds, Some(5.0));
         assert_eq!(served.blocks, ["text_encoder", "transformer_ref"]);
+    }
+
+    #[test]
+    fn multipart_parses_non_utf8_binary_reference_part() {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"--bnd\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n",
+        );
+        body.extend_from_slice(
+            b"--bnd\r\nContent-Disposition: form-data; name=\"input_reference\"; filename=\"frame.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        // Raw PNG signature bytes (invalid UTF-8: 0x89).
+        body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        body.extend_from_slice(b"\r\n--bnd--\r\n");
+
+        let fields = form_fields("multipart/form-data; boundary=bnd", &body)
+            .expect("binary multipart parses");
+        assert_eq!(fields["prompt"], serde_json::json!("hello"));
+        let data_url = fields["input_reference"]
+            .as_str()
+            .expect("binary part encoded as data URL");
+        assert!(data_url.starts_with("data:image/png;base64,"), "{data_url}");
     }
 }

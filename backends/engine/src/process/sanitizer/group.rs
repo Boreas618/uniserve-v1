@@ -103,7 +103,10 @@ struct Link {
 
 /// A member's link to the leader.
 pub(super) struct Member {
-    writer: Mutex<TcpStream>,
+    /// Shared write half so `Peers::agree` (`Up::Report`), `Member::failed` (`Up::Failed`), and
+    /// the reader thread's `Down::Diagnose` replies (`Up::Diagnosis`) strictly serialize writes
+    /// onto the single TCP byte stream without interleaving length-prefixed frames.
+    writer: Arc<Mutex<TcpStream>>,
     /// The leader's decisions, in the order it took them.
     decisions: Mutex<Receiver<Vec<u8>>>,
 }
@@ -233,7 +236,7 @@ impl Link {
         let (answered, diagnoses) = std::sync::mpsc::channel();
         let (named, lost) = (host.clone(), Arc::clone(lost));
         std::thread::Builder::new()
-            .name(format!("shadow-member-{first_rank}"))
+            .name(format!("sanitizer-member-{first_rank}"))
             .spawn(move || {
                 let reason = loop {
                     match read_frame::<Up>(&mut reader) {
@@ -326,9 +329,8 @@ impl Member {
         let mut reader = stream
             .try_clone()
             .context("sharing the link to the sandbox's leader with its reader")?;
-        let mut answering = stream
-            .try_clone()
-            .context("sharing the link to the sandbox's leader with its reader")?;
+        let writer = Arc::new(Mutex::new(stream));
+        let answering = Arc::clone(&writer);
         let (requested, requests): (Sender<SanitizerRequest>, _) = std::sync::mpsc::channel();
         let (decided, decisions) = std::sync::mpsc::channel();
         let (progress, lost) = (Arc::clone(progress), Arc::clone(lost));
@@ -349,10 +351,11 @@ impl Member {
                         }
                         Ok(Down::Diagnose) => {
                             let answer = Up::Diagnosis(progress.report());
-                            if let Err(error) = write_frame(&mut answering, &answer) {
+                            let mut stream = service::lock(&answering);
+                            if let Err(error) = write_frame(&mut *stream, &answer) {
                                 break format!("answering the leader's diagnosis: {error:#}");
                             }
-                            let _ = answering.flush();
+                            let _ = stream.flush();
                         }
                         Err(error) => break format!("the sandbox's leader ended: {error:#}"),
                     }
@@ -362,7 +365,7 @@ impl Member {
             .context("starting the reader of the link to the sandbox's leader")?;
         Ok((
             Self {
-                writer: Mutex::new(stream),
+                writer,
                 decisions: Mutex::new(decisions),
             },
             requests,
@@ -447,5 +450,101 @@ impl Peers {
                 service::msgpack::decode(&decision).map_err(|error| broken(error.into()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// Concurrent `Leader::diagnose` (causing the member reader thread to write
+    /// `Up::Diagnosis`) and `Peers::agree` (writing large `Up::Report` frames from the member's
+    /// main thread) serialize cleanly on `Member::writer` without corrupting TCP frame boundaries.
+    #[test]
+    fn concurrent_diagnose_and_agree_preserve_tcp_framing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let lost_flag = Arc::new(AtomicBool::new(false));
+        let lost_flag_leader = Arc::clone(&lost_flag);
+        let lost_leader: Lost = Arc::new(move |_| {
+            lost_flag_leader.store(true, Ordering::SeqCst);
+        });
+        let lost_flag_member = Arc::clone(&lost_flag);
+        let lost_member: Lost = Arc::new(move |_| {
+            lost_flag_member.store(true, Ordering::SeqCst);
+        });
+
+        let progress = Arc::new(Progress::default());
+        let watch = progress.watch(1);
+        watch.phase("running concurrent framing test");
+
+        let accept_thread = std::thread::spawn(move || {
+            Leader::accept(&listener, (1, 42), deadline, &lost_leader).unwrap()
+        });
+        let (member, _requests) = Member::connect(
+            &endpoint,
+            (42, 1, "member-host"),
+            deadline,
+            &progress,
+            &lost_member,
+        )
+        .unwrap();
+        let leader = Arc::new(accept_thread.join().unwrap());
+
+        let leader_peers = Peers::Leader(Arc::clone(&leader));
+        let member_peers = Peers::Member(member);
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Continuously fire `Leader::diagnose()` while both sides run 64 large `Peers::agree()`
+        // rounds (~32 KiB payload each) so `Up::Diagnosis` and `Up::Report` race heavily on the
+        // member's TCP socket.
+        let rounds = 64_usize;
+        let payload = vec![0xA5_u8; 32 * 1024];
+        std::thread::scope(|scope| {
+            let diag_leader = Arc::clone(&leader);
+            let diag_done = Arc::clone(&done);
+            let diag = scope.spawn(move || {
+                let mut diagnosed = 0_usize;
+                while !diag_done.load(Ordering::Relaxed) {
+                    let (standings, silent) = diag_leader.diagnose();
+                    assert!(silent.is_empty(), "member went silent during framing test");
+                    assert_eq!(standings.len(), 1);
+                    diagnosed += 1;
+                }
+                diagnosed
+            });
+
+            let member_payload = payload.clone();
+            let member_task = scope.spawn(move || {
+                for round in 0..rounds {
+                    let sum: usize = member_peers
+                        .agree((round, member_payload.clone()), |_| unreachable!())
+                        .expect("member agree must not fail from framing corruption");
+                    assert_eq!(sum, round * 2 + member_payload.len());
+                }
+            });
+
+            for round in 0..rounds {
+                let sum = leader_peers
+                    .agree((round, payload.clone()), |parts| {
+                        assert_eq!(parts.len(), 2);
+                        assert_eq!(parts[1].1.len(), payload.len());
+                        parts[0].0 + parts[1].0 + parts[1].1.len()
+                    })
+                    .expect("leader agree must not fail from framing corruption");
+                assert_eq!(sum, round * 2 + payload.len());
+            }
+            member_task.join().unwrap();
+            done.store(true, Ordering::Relaxed);
+            let diagnosed = diag.join().unwrap();
+            assert!(diagnosed > 0, "expected at least one concurrent diagnosis");
+        });
+        assert!(
+            !lost_flag.load(Ordering::SeqCst),
+            "no link should be lost during normal concurrent framing"
+        );
     }
 }

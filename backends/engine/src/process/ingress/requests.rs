@@ -523,15 +523,26 @@ impl MainProcess {
     /// request's consumer its step's events together.
     pub(in crate::process) fn events(&mut self, events: Vec<(RequestId, Event)>) {
         // Each request's events of the output, the requests in the order their first event came.
+        // Avoid allocating a `HashMap` on the common small-batch path.
         let mut units: Vec<(RequestId, Vec<Event>)> = Vec::new();
-        let mut index: std::collections::HashMap<RequestId, usize> =
-            std::collections::HashMap::new();
-        for (id, event) in events {
-            match index.get(&id) {
-                Some(&at) => units[at].1.push(event),
-                None => {
-                    index.insert(id, units.len());
+        if events.len() <= 8 {
+            for (id, event) in events {
+                if let Some((_, list)) = units.iter_mut().find(|(existing, _)| *existing == id) {
+                    list.push(event);
+                } else {
                     units.push((id, vec![event]));
+                }
+            }
+        } else {
+            let mut index: std::collections::HashMap<RequestId, usize> =
+                std::collections::HashMap::with_capacity(events.len());
+            for (id, event) in events {
+                match index.get(&id) {
+                    Some(&at) => units[at].1.push(event),
+                    None => {
+                        index.insert(id, units.len());
+                        units.push((id, vec![event]));
+                    }
                 }
             }
         }

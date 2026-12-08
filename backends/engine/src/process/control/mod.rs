@@ -39,6 +39,7 @@ pub(in crate::process) mod daemon;
 pub(crate) mod host;
 pub(crate) mod jobs;
 pub(in crate::process) mod lifecycle;
+pub(in crate::process) mod program;
 pub(in crate::process) mod reports;
 
 pub use host::run_host;
@@ -55,7 +56,7 @@ use crossbeam_channel::{Receiver, Select, Sender};
 use proto::config::{EngineArgs, Tuning};
 use proto::request::wire::{self, engine_command, from_engine};
 use proto::request::{ArtifactMedia, RequestId};
-use service::{Connection, lock};
+use service::Connection;
 
 use crate::batch::Numerics;
 use crate::executor::messages::RankOperation;
@@ -69,7 +70,7 @@ use lifecycle::{Lifecycle, Update};
 use reports::{starting, weight_reports};
 
 use super::ingress::requests::RequestStream;
-use super::ingress::{Answer, HandlerPool, chat, egress, router};
+use super::ingress::{HandlerPool, IngressAnswer, chat, egress, router};
 use super::sanitizer;
 use super::topology::ranks;
 use super::topology::start::{self, Engine};
@@ -444,6 +445,9 @@ pub(crate) struct MainProcess {
     /// Keeps this epoch slot's egress relay registered in the process-wide egress multiplexer
     /// until the slot shuts down.
     pub(in crate::process) _egress_registration: egress::EgressRegistration,
+    /// Reader threads owned by this process (request fronts and process links), joined on clean
+    /// exit after their sockets are shut down.
+    pub(in crate::process) readers: Vec<std::thread::JoinHandle<()>>,
     pub(in crate::process) launch: EngineArgs,
     pub(in crate::process) lifecycle: Lifecycle,
     pub(in crate::process) update: Update,
@@ -550,7 +554,8 @@ pub(crate) struct MainProcess {
         clippy::type_complexity,
         reason = "each waiting handler's front and the channel its answer arrives on, by command id"
     )]
-    pub(in crate::process) fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<Answer>)>>>,
+    pub(in crate::process) fetches:
+        Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<IngressAnswer>)>>>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
     /// `hlse-builtins` and the deployment's module when `TuneControllers` arrives.
     pub(in crate::process) controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
@@ -632,11 +637,14 @@ impl MainProcess {
         let writer = process
             .writer()
             .context("a write half of the process interface")?;
-        let writer: egress::ProcessLink = Arc::new(std::sync::Mutex::new(Some(writer)));
-        let relay = Arc::new(egress::Relay::new(Arc::clone(&writer), agreed));
+        let writer = egress::ProcessLink::new(writer)
+            .context("starting the process interface writer thread")?;
+        let relay = Arc::new(egress::Relay::new(writer.clone(), agreed));
         let egress_registration = egress::register(Arc::clone(&relay));
-        daemon::read_requests(0, requests, inbox.0.clone())?;
-        daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?;
+        let readers = vec![
+            daemon::read_requests(0, requests, inbox.0.clone())?,
+            daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?,
+        ];
 
         let mut job_ctx = host::SlotContext::current();
         job_ctx.egress = Some(Arc::clone(&relay));
@@ -669,6 +677,7 @@ impl MainProcess {
             process_link: 0,
             egress_relay: relay,
             _egress_registration: egress_registration,
+            readers,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,
             lifecycle: Lifecycle::Starting,
@@ -788,22 +797,27 @@ impl MainProcess {
             self.command(command);
         }
 
+        // Clone static channel handles and pre-allocate select/watchdog buffers once outside the
+        // control loop so steady-state event handling performs zero heap allocations per turn.
+        let inbox = self.inbox.1.clone();
+        let completed = self.jobs.completions();
+        let mut outputs: Vec<Receiver<Output>> = Vec::new();
+        let mut in_flight: Vec<Option<(Instant, Option<crate::batch::BatchId>)>> = Vec::new();
+
         loop {
             self.retune();
             if let Some(ending) = self.ending.take() {
                 return self.end(ending);
             }
 
-            // The wait ends at the watchdog's deadline while a job is in flight, at the periodic
             // Sleep until the earliest stall deadline or the metrics second.
+            self.fill_in_flight(&mut in_flight);
             let deadline = self
                 .watchdog
-                .deadline(&self.in_flight())
+                .deadline(&in_flight)
                 .unwrap_or(self.next_metrics)
                 .min(self.next_metrics);
-            let inbox = self.inbox.1.clone();
-            let completed = self.jobs.completions();
-            let outputs = self.outputs();
+            self.fill_outputs(&mut outputs);
             let mut select = Select::new();
             select.recv(&inbox);
             select.recv(&completed);
@@ -839,7 +853,7 @@ impl MainProcess {
                     }
                 }
             }
-            self.watch(Instant::now());
+            self.watch(Instant::now(), &mut in_flight);
         }
     }
 
@@ -892,7 +906,7 @@ impl MainProcess {
             Input::Command(link, None) => {
                 if link == self.process_link {
                     tracing::warn!("the daemon closed this engine's process interface");
-                    *lock(&self.process) = None;
+                    self.process.close();
                     self.end_when_unserved();
                 } else {
                     tracing::info!(
@@ -968,7 +982,7 @@ impl MainProcess {
     /// and every front closed. A hot restart closes the launching daemon's interfaces and leaves
     /// the attached front serving.
     fn end_when_unserved(&mut self) {
-        if lock(&self.process).is_none() && self.fronts.iter().all(Option::is_none) {
+        if !self.process.is_connected() && self.fronts.iter().all(Option::is_none) {
             self.ending.get_or_insert(Ok(()));
         }
     }
@@ -1056,19 +1070,24 @@ impl MainProcess {
         }
     }
 
-    /// Each scheduler's channel out, in the order of the session's schedulers; none while
-    /// starting.
-    fn outputs(&self) -> Vec<Receiver<Output>> {
-        self.engine
-            .iter()
-            .flat_map(|engine| &engine.schedulers)
-            .map(|scheduler| scheduler.outputs.clone())
-            .collect()
+    /// Populates `buf` with each scheduler's output receiver in order, reusing `buf`'s allocation.
+    fn fill_outputs(&self, buf: &mut Vec<Receiver<Output>>) {
+        buf.clear();
+        if let Some(engine) = self.engine.as_ref() {
+            buf.extend(
+                engine
+                    .schedulers
+                    .iter()
+                    .map(|scheduler| scheduler.outputs.clone()),
+            );
+        }
     }
 
     /// Applies every output the schedulers have sent, before what arrived after them.
     pub(in crate::process) fn outputs_sent(&mut self) {
-        for (index, outputs) in self.outputs().into_iter().enumerate() {
+        let mut outputs = Vec::new();
+        self.fill_outputs(&mut outputs);
+        for (index, outputs) in outputs.into_iter().enumerate() {
             for output in outputs.try_iter() {
                 self.output(index, output);
             }
@@ -1144,7 +1163,12 @@ impl MainProcess {
         // Stop the head reclaim watcher before closing the engine so it releases its weak ref
         // and socket fd cleanly before `Engine::close` tears down the session.
         drop(self.reclaim_watch.take());
-        if let Some(engine) = self.engine.as_ref()
+        // Only detach temporary switch-time host regions on orderly shutdown: on a failure or
+        // sticky device fault, schedulers or workers may be wedged on a GPU/collective, so a
+        // blocking pause+detach sequence would deadlock fast exit.
+        if ending.is_ok()
+            && !self.sticky_fault
+            && let Some(engine) = self.engine.as_ref()
             && let Some(head) = engine.head.as_ref()
         {
             let _ = operations::reclaim::detach_switch_host(
@@ -1170,6 +1194,9 @@ impl MainProcess {
             member.close();
         }
         if let Err(error) = ending {
+            // Avoid blocking on a potentially wedged operations thread when unwinding a fault.
+            self.jobs.detach();
+            self.process.shutdown();
             return Err(Failed {
                 error,
                 engine: self.engine.take().map(Box::new),
@@ -1194,14 +1221,14 @@ impl MainProcess {
             })
         });
         self.announce(false);
-        closed?;
-
         for connection in self.fronts.iter().flatten() {
             connection.shutdown();
         }
-        if let Some(process) = lock(&self.process).as_ref() {
-            process.shutdown();
+        self.process.shutdown();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
         }
+        closed?;
         Ok(())
     }
 
@@ -1595,5 +1622,57 @@ mod tests {
         ));
         assert!(!cold_capture_allowed(Lifecycle::Failed, true));
         assert!(!cold_capture_allowed(Lifecycle::Stopped, true));
+    }
+
+    #[test]
+    fn end_cleanly_joins_readers_and_shuts_down_links() {
+        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let main = MainProcess::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            testkit::serving::launch(),
+        )
+        .unwrap();
+        assert_eq!(main.readers.len(), 2);
+        assert!(main.end(Ok(())).is_ok(), "clean end succeeds");
+
+        let mut daemon = Connection::new(daemon_requests).unwrap();
+        let frame = daemon
+            .recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+            .unwrap()
+            .expect("Stopped state announced before closing");
+        assert!(matches!(
+            frame.kind,
+            Some(from_engine::Kind::State(state))
+                if state.state == wire::EngineState::Stopped as i32
+        ));
+    }
+
+    #[test]
+    fn end_on_sticky_fault_returns_failed_without_blocking() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut main = MainProcess::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            testkit::serving::launch(),
+        )
+        .unwrap();
+        main.sticky_fault = true;
+        let failed = main
+            .end(Err(anyhow::anyhow!("simulated sticky device fault")))
+            .expect_err("fault end returns Err(Failed)");
+        assert!(failed.sticky_fault);
+        assert!(
+            failed
+                .error
+                .to_string()
+                .contains("simulated sticky device fault")
+        );
     }
 }

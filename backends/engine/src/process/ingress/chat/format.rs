@@ -96,6 +96,10 @@ pub(crate) struct ChatFormatSession {
     emitted_reasoning_len: usize,
     emitted_content_len: usize,
     emitted_tools: Vec<(String, usize)>,
+    /// Number of leading tokens already incrementally decoded and trimmed from `tokens` during
+    /// streaming so `tokens` stays O(1) instead of growing with generation length.
+    #[serde(default)]
+    trimmed_tokens: usize,
     /// Number of leading tokens in `tokens` already incrementally decoded during streaming.
     #[serde(default)]
     decoded_prefix_tokens: usize,
@@ -201,6 +205,7 @@ impl ChatFormatSession {
             emitted_reasoning_len: 0,
             emitted_content_len: 0,
             emitted_tools: Vec::new(),
+            trimmed_tokens: 0,
             decoded_prefix_tokens: 0,
             decoded_text: String::new(),
             message: lowered.message,
@@ -240,6 +245,12 @@ impl ChatFormatSession {
         for other in &mut self.others {
             other.bind_modules(target, incompatible_predecessor);
         }
+    }
+
+    /// Total number of tokens generated so far, including any leading prefix trimmed after
+    /// incremental streaming decode.
+    fn total_tokens(&self) -> usize {
+        self.trimmed_tokens.saturating_add(self.tokens.len())
     }
 }
 
@@ -401,7 +412,9 @@ impl ChatEngine {
             return self.diff_streaming_outputs(session, fallback, &safe, finished);
         }
 
-        let prev_len = session.decoded_prefix_tokens;
+        let prev_len = session
+            .decoded_prefix_tokens
+            .saturating_sub(session.trimmed_tokens);
         let total_len = session.tokens.len();
         if total_len > prev_len {
             let read_start = prev_len.saturating_sub(CONTEXT_TOKENS);
@@ -450,27 +463,48 @@ impl ChatEngine {
             }
 
             if target_len > prev_len {
-                let Some(delta) = full_ctx.strip_prefix(&prev_ctx) else {
-                    // Tokenizer rewrote characters across the context boundary: fall back to full
-                    // decode and resync the prefix cursor.
-                    let safe = self.safe_streaming_text(session, finished);
-                    if session.message {
-                        session.decoded_text = safe.clone();
-                        session.decoded_prefix_tokens = total_len;
+                let delta = match full_ctx.strip_prefix(&prev_ctx) {
+                    Some(delta) => delta.to_owned(),
+                    None if session.trimmed_tokens == 0 => {
+                        // Tokenizer rewrote characters across the context boundary before any
+                        // prefix trimming: fall back to full decode and resync the prefix cursor.
+                        let safe = self.safe_streaming_text(session, finished);
+                        if session.message {
+                            session.decoded_text = safe.clone();
+                            session.decoded_prefix_tokens = total_len;
+                        }
+                        return self.diff_streaming_outputs(session, fallback, &safe, finished);
                     }
-                    return self.diff_streaming_outputs(session, fallback, &safe, finished);
+                    None => {
+                        // Prefix tokens older than the rolling window were already emitted;
+                        // decode the newly ready slice directly as fallback.
+                        self.decode_tokens(
+                            &session.tokens[prev_len..target_len],
+                            session.skip_special_tokens,
+                            &session.delimiters,
+                        )
+                    }
                 };
-                session.decoded_prefix_tokens = target_len;
+                session.decoded_prefix_tokens = session.trimmed_tokens.saturating_add(target_len);
+                // Compact already-decoded streaming tokens down to the rolling BPE context window
+                // so `session.tokens` stays O(1) across arbitrarily long streams.
+                if session.streamed {
+                    let drop_count = target_len.saturating_sub(CONTEXT_TOKENS);
+                    if drop_count > 0 {
+                        session.tokens.drain(..drop_count);
+                        session.trimmed_tokens = session.trimmed_tokens.saturating_add(drop_count);
+                    }
+                }
                 if !session.message {
                     session.emitted_content_len += delta.len();
                     let out = if delta.is_empty() {
                         Vec::new()
                     } else {
-                        vec![Output::Text(delta.to_owned())]
+                        vec![Output::Text(delta)]
                     };
                     return Ok((out, false));
                 }
-                session.decoded_text.push_str(delta);
+                session.decoded_text.push_str(&delta);
             } else if !session.message {
                 return Ok((Vec::new(), false));
             }
@@ -596,19 +630,17 @@ impl ChatEngine {
         let mut others = std::mem::take(&mut session.others);
         let several = !others.is_empty();
 
-        let mut start = 0;
-        while start < events.len() && !batch.finished {
-            // The run of events of one choice.
-            let choice = events[start].0;
-            let length = events[start..]
-                .iter()
-                .take_while(|(of, ..)| *of == choice)
-                .count();
-            let run: Vec<(u64, Event)> = events[start..start + length]
-                .iter()
-                .map(|(_, at_ns, event)| (*at_ns, event.clone()))
-                .collect();
-            start += length;
+        let mut remaining = events.into_iter().peekable();
+        while !batch.finished
+            && let Some((choice, at_ns, first)) = remaining.next()
+        {
+            // Move the run of consecutive events of `choice` by ownership without cloning.
+            let mut run = vec![(at_ns, first)];
+            while remaining.peek().is_some_and(|(of, ..)| *of == choice) {
+                if let Some((_, at_ns, event)) = remaining.next() {
+                    run.push((at_ns, event));
+                }
+            }
 
             // The run's tokens decoded and parsed into the choice's outputs.
             let detokenize = span::request(Stage::Detokenize, session.trace);
@@ -797,7 +829,7 @@ impl ChatEngine {
                     // scheduler's next statistics.
                     if !run_tokens.is_empty() {
                         let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
-                        let generated = u32::try_from(session.tokens.len()).unwrap_or(u32::MAX);
+                        let generated = u32::try_from(session.total_tokens()).unwrap_or(u32::MAX);
                         crate::process::ingress::handlers::close_respond_span_async(
                             crate::process::ingress::handlers::RespondSpan {
                                 request_id: session.probe_request_id,
@@ -865,17 +897,19 @@ impl ChatEngine {
                     };
 
                     let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
-                    let end_samples = close_respond_span(
-                        session.probe_request_id,
-                        session.priority,
-                        session.arrived_at,
-                        admitted_at,
-                        session.emitted_at,
-                        at_ns,
-                        u32::try_from(ended.prompt_tokens).unwrap_or(u32::MAX),
-                        u32::try_from(ended.completion_tokens).unwrap_or(u32::MAX),
-                        0,
-                        Vec::new(),
+                    let end_samples = crate::process::ingress::handlers::close_respond_span_sync(
+                        crate::process::ingress::handlers::RespondSpan {
+                            request_id: session.probe_request_id,
+                            priority: session.priority,
+                            arrived_at: session.arrived_at,
+                            admitted_at,
+                            emitted_at: session.emitted_at,
+                            end_ns: at_ns,
+                            prompt: u32::try_from(ended.prompt_tokens).unwrap_or(u32::MAX),
+                            generated: u32::try_from(ended.completion_tokens).unwrap_or(u32::MAX),
+                            pending: 0,
+                            tokens: Vec::new(),
+                        },
                     );
                     batch.samples.extend(end_samples);
 
@@ -949,6 +983,9 @@ impl ChatEngine {
                 })
                 .collect()
         });
+        // Streaming never re-reads already-emitted logprobs: drop them immediately so
+        // `ChatFormatSession` does not grow quadratically across IPC.
+        session.token_logprobs.clear();
         // A listed position names its sampled token first.
         let offset = session.listed_chars;
         if let Some(rows) = &token_logprobs {
@@ -1081,36 +1118,6 @@ fn request_usage(first: &ChatFormatSession, others: &[ChatFormatSession]) -> Opt
         usage.completion_tokens = usage.completion_tokens.saturating_add(generated);
     }
     Some(usage)
-}
-
-/// Closes one `Handler::respond` probe span synchronously via [`crate::process::handlers`].
-#[expect(clippy::too_many_arguments, reason = "Handler::respond span fields")]
-fn close_respond_span(
-    request_id: u64,
-    priority: i32,
-    arrived_at: u64,
-    admitted_at: u64,
-    emitted_at: u64,
-    end_ns: u64,
-    prompt: u32,
-    generated: u32,
-    pending: u32,
-    tokens: Vec<u32>,
-) -> Vec<wire::ProbeSample> {
-    crate::process::ingress::handlers::close_respond_span_sync(
-        crate::process::ingress::handlers::RespondSpan {
-            request_id,
-            priority,
-            arrived_at,
-            admitted_at,
-            emitted_at,
-            end_ns,
-            prompt,
-            generated,
-            pending,
-            tokens,
-        },
-    )
 }
 
 /// The message a processor parsed a completion into (`hlse::processor::Processor::parse`):

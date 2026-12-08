@@ -178,7 +178,6 @@ impl ChatEngine {
             model.base.as_deref().map(Path::new),
             crate::process::ingress::video::serves(config),
             model.max_model_len,
-            &model.eos,
             &config.chat,
         )
     }
@@ -198,7 +197,6 @@ impl ChatEngine {
         base: Option<&Path>,
         video: bool,
         configured_max_model_len: u32,
-        _configured_eos: &[u32],
         chat: &hlse::processor::ChatOptions,
     ) -> Self {
         let config_text = read_optional(checkpoint_dir, CONFIG);
