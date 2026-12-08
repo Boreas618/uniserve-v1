@@ -1188,3 +1188,63 @@ fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
     );
     assert!(failure_of(&submission).contains("refuses"));
 }
+
+/// Regression for P0-3 (`Thread::stamp` batched lend settle): stamping a single `Request::Lend`
+/// settles that specific slot (`Some(slot)`), whereas stamping a full-concurrency cutover wave of
+/// multiple `Request::Lend`s settles all slots in ONE launch (`None`) + ONE wait instead of `N`
+/// sequential launches.
+#[test]
+fn stamped_lends_batch_settle_slot_into_one_all_slots_launch() {
+    let log = Log::default();
+    let (route, _, _) = group(ranks(1, &log), Vec::new());
+
+    // Attach three owners to slots 1, 2, 3.
+    for (owner, slot) in [(OwnerId(10), 1u32), (OwnerId(11), 2), (OwnerId(12), 3)] {
+        map(
+            &route,
+            slot,
+            owner.0,
+            Request::Attach {
+                owner,
+                group: GROUP,
+            },
+            Completion::Attached { slot },
+        );
+    }
+
+    // 1. Single lend settles its specific slot once.
+    let single = Request::Lend {
+        owner: OwnerId(10),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    let (_, stamped_one) = returned_by(&route.stamp(GROUP, vec![single]).unwrap());
+    assert_eq!(stamped_one.len(), 1);
+    let settles_one: Vec<String> = entries(&log)
+        .into_iter()
+        .filter(|e| e.contains("settle "))
+        .collect();
+    assert_eq!(settles_one, vec!["rank-0: settle Some(1)"]);
+
+    // 2. Multi-request lend wave settles all active slots in ONE `None` call (not 2 separate calls).
+    lock(&log).clear();
+    let multi = vec![
+        Request::Lend {
+            owner: OwnerId(11),
+            lease: 1_000,
+            after: Vec::new(),
+        },
+        Request::Lend {
+            owner: OwnerId(12),
+            lease: 1_000,
+            after: Vec::new(),
+        },
+    ];
+    let (_, stamped_multi) = returned_by(&route.stamp(GROUP, multi).unwrap());
+    assert_eq!(stamped_multi.len(), 2);
+    let settles_multi: Vec<String> = entries(&log)
+        .into_iter()
+        .filter(|e| e.contains("settle "))
+        .collect();
+    assert_eq!(settles_multi, vec!["rank-0: settle None"]);
+}

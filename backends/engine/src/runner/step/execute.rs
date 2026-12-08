@@ -1324,7 +1324,7 @@ impl Runner for ModelRunner {
         pending
     }
 
-    fn settle_slot(&mut self, slot: u32) -> Result<Event<platform::Pending>> {
+    fn settle_slot(&mut self, slot: Option<u32>) -> Result<Event<platform::Pending>> {
         if self
             .state
             .as_ref()
@@ -1332,7 +1332,7 @@ impl Runner for ModelRunner {
         {
             return Ok(Event::empty());
         }
-        self.settle(Some(slot))?;
+        self.settle(slot)?;
         self.graphs.behind()
     }
 }

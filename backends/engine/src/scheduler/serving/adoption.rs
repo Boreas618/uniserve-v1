@@ -56,6 +56,44 @@ impl Scheduler {
             .is_none_or(|endpoint| Some(endpoint) == self.config.storage.as_ref())
     }
 
+    /// Whether a cross-session lend (`lend.session != self.session`) is provably unable to adopt
+    /// any block in place via `Request::Take`: `BufferPool::group_reads_in_place` requires every
+    /// context class's immutable (or single) region to be shared between both sessions, so once
+    /// the Storage Server explicitly reports `RegionSessions <= 1` for any context class's
+    /// in-place region on the continuation's home group, no foreign session shares that region
+    /// and every `Request::Take` would return zero blocks.
+    fn skips_in_place_take(&self, owner: OwnerId, lend: &proto::request::Lend) -> bool {
+        if lend.session == self.session {
+            return false;
+        }
+        let Some(home) = self
+            .request_of(owner)
+            .and_then(|id| self.homes.get(&id).copied())
+        else {
+            return false;
+        };
+        let Some(group) = self.groups.get(home) else {
+            return false;
+        };
+        for &class in &self.contexts {
+            for &region in group.regions(class) {
+                let Some(&num) = self.region_numbers.get(usize::from(region)) else {
+                    continue;
+                };
+                let arena = u32::from(num);
+                let in_place_arena = self.dual_pair(arena).map_or(arena, |(_, ro)| ro);
+                if self
+                    .region_sessions
+                    .get(&in_place_arena)
+                    .is_some_and(|&sessions| sessions <= 1)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Starts the adoption of `import`'s lent blocks, whose request's owner is `owner`: for each
     /// appended class, sends one `Request::Take` covering the whole blocks below the import's top,
     /// and for each overwritten class sends one `Request::Take` covering its committed checkpoint.
@@ -66,8 +104,25 @@ impl Scheduler {
         lend: &proto::request::Lend,
         import: Import,
     ) {
-        let (base, top) = import.positions();
         let request = import.request();
+        if self.skips_in_place_take(owner, lend) {
+            tracing::info!(
+                request,
+                session = lend.session,
+                lent = lend.owner,
+                named = 0u64,
+                taken = 0usize,
+                skipped = true,
+                realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+                "a lent request's committed blocks are taken in place"
+            );
+            self.adoptions_done.insert(owner);
+            self.adopted.entry(owner).or_default();
+            self.import(import);
+            return;
+        }
+
+        let (base, top) = import.positions();
         let block = self.block_size.max(1);
         let first = u32::try_from(base / block).unwrap_or(u32::MAX);
         // Only whole blocks below `top` are committed: the block `top` ends in, when it ends

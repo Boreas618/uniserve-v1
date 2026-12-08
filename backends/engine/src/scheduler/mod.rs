@@ -6067,4 +6067,89 @@ mod drain_tests {
             "stalled tight-memory catch-22 must emit Resize(0) after LENT_GIVE_BACK_GRACE: {stalled:?}"
         );
     }
+
+    /// Regression for P0-3 (`adopt_in_place` cross-layout `Request::Take` skip): when the Storage
+    /// Server reports `RegionSessions(kv_ro, 1)` for a foreign-session lend (`lend.session !=
+    /// self.session`), no other session shares `kv_ro` so `adopt_in_place` skips `Request::Take`
+    /// and submits `Request::Import` immediately. When `RegionSessions(kv_ro, 2)` is active
+    /// (same-layout shared `kv_ro`), `adopt_in_place` still submits `Request::Take` first.
+    #[test]
+    fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
+        let make_lent_request = |req_id: u64, lent_owner: u64| proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(req_id),
+            trace: 0,
+            prompt_token_ids: vec![1; 3 * 16],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: lent_owner,
+                tokens: 40,
+                stored: 0,
+                root: None,
+            }),
+        };
+
+        // (a) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`): skips `Request::Take` and
+        //     submits `Request::Import` directly.
+        let (mut sched_cross, mut pool_cross, _outputs_cross) = make_dual_scheduler(8, 8);
+        sched_cross
+            .transports
+            .push(storage::runtime::TransportCode(1));
+        sched_cross.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched_cross.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched_cross, &mut pool_cross, Vec::new());
+        sched_cross.apply(Message::RegionSessions(0, 1));
+        sched_cross.apply(Message::RegionSessions(1, 1));
+        sched_cross.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_lent_request(101, 501))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched_cross.step();
+        let reqs_cross = drain_requests(&mut pool_cross);
+        assert!(
+            reqs_cross
+                .iter()
+                .all(|(_, r)| !matches!(r, Request::Take { .. })),
+            "unshared cross-layout kv_ro must skip Request::Take: {reqs_cross:?}"
+        );
+        assert!(
+            reqs_cross
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Import { .. })),
+            "unshared cross-layout kv_ro must proceed directly to Request::Import: {reqs_cross:?}"
+        );
+
+        // (b) Shared same-layout `kv_ro` (`RegionSessions(1, 2)`): still submits `Request::Take`.
+        let (mut sched_same, mut pool_same, _outputs_same) = make_dual_scheduler(8, 8);
+        sched_same
+            .transports
+            .push(storage::runtime::TransportCode(1));
+        sched_same.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched_same.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched_same, &mut pool_same, Vec::new());
+        sched_same.apply(Message::RegionSessions(0, 1));
+        sched_same.apply(Message::RegionSessions(1, 2));
+        sched_same.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_lent_request(102, 502))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched_same.step();
+        let reqs_same = drain_requests(&mut pool_same);
+        assert!(
+            reqs_same
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Take { .. })),
+            "shared same-layout kv_ro must keep in-place Request::Take: {reqs_same:?}"
+        );
+    }
 }
