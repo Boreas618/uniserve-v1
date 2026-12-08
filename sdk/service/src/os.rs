@@ -634,10 +634,13 @@ mod tests {
         assert!(try_lock_exclusive(dup.as_fd()).expect("same description re-locks"));
 
         drop(first);
-        // Lock stays held through `dup` until `dup` drops.
+        // Lock stays held through `dup` until `dup` unlocks and drops. Explicitly unlock the
+        // shared open file description so a concurrent test calling `fork()` before `exec()`
+        // cannot transiently hold the lock across `drop(dup)`.
         assert!(!try_lock_exclusive(second.as_fd()).expect("still locked via dup"));
+        flock(&dup, FlockOperation::Unlock).expect("unlock via dup");
         drop(dup);
-        assert!(try_lock_exclusive(second.as_fd()).expect("lock released after dup drops"));
+        assert!(try_lock_exclusive(second.as_fd()).expect("lock released after dup unlocks"));
     }
 
     #[test]
