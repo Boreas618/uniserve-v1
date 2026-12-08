@@ -80,10 +80,9 @@ impl Drop for TransferSessionGuard {
         let client = Arc::clone(&self.client);
         let session = self.session;
         crate::reaper::run(move || {
-            if let Err(error) = client.close_transfer_session(
-                "closing the weight migration transfer session",
-                session,
-            ) {
+            if let Err(error) = client
+                .close_transfer_session("closing the weight migration transfer session", session)
+            {
                 tracing::debug!(
                     session,
                     error = %crate::error::report(&error),
