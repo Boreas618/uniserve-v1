@@ -27,10 +27,11 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use service::{lock, wait};
 
 /// Syscall-free spin window before an early rank parks on the barrier's condition variable.
 ///
@@ -150,7 +151,7 @@ impl LaunchBarrier {
         }
 
         let epoch = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = lock(&self.state);
             if state.closed {
                 return Err(Error::State(
                     "collective launch barrier closed by a peer worker",
@@ -210,7 +211,7 @@ impl LaunchBarrier {
             }
 
             if epoch.sleeping.load(Ordering::SeqCst) {
-                let _guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let _guard = lock(&self.state);
                 self.wake.notify_all();
             }
             return Ok(LaunchPermit { epoch: Some(epoch) });
@@ -242,7 +243,7 @@ impl LaunchBarrier {
         // Tier 2: park cleanly on the condition variable without launching a partial collective
         // and without holding `driver_gate`, so any active driver-syncing op drains and the
         // lagging peer can finish preparing and arrive.
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock(&self.state);
         epoch.sleeping.store(true, Ordering::SeqCst);
         loop {
             match epoch.status.load(Ordering::SeqCst) {
@@ -259,10 +260,7 @@ impl LaunchBarrier {
                     "collective launch barrier closed by a peer worker",
                 ));
             }
-            state = self
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = wait(&self.wake, state);
         }
     }
 
@@ -274,7 +272,7 @@ impl LaunchBarrier {
         if self.parties <= 1 {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock(&self.state);
         if let Some(existing) = state.epochs.iter().find(|epoch| epoch.step == step) {
             let _ = existing.status.compare_exchange(
                 GATHERING,
@@ -299,7 +297,7 @@ impl LaunchBarrier {
         if self.parties <= 1 {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock(&self.state);
         state.closed = true;
         for epoch in &state.epochs {
             let _ = epoch.status.compare_exchange(

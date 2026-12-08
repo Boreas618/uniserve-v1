@@ -75,11 +75,13 @@ mod captures;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hlse::model::Decoding;
 use hlse::processor::{Decoded, Muxing};
 use hlse::request::Media;
+use ops::allocator::ALIGNMENT;
 use platform::{Completed, Event, Pending, Point, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
@@ -87,8 +89,8 @@ use proto::request::RequestId;
 use service::lock;
 use tensor::Tensor;
 
-use captures::{BLOCK, bytes, live_pages, meta_pages, model_plan, upload};
 pub(crate) use captures::{Captures, Measured, media_bucket};
+use captures::{bytes, live_pages, meta_pages, model_plan, upload};
 
 use super::buckets::Bucket;
 use super::graphs::{FirstUses, Graphs};
@@ -314,20 +316,25 @@ type Started = (MediaRow, Arc<Landed>, Vec<(String, u32, u32)>);
 /// wait's outcome.
 type Landed = Mutex<Option<std::result::Result<Event<Completed>, String>>>;
 
-/// A started call to land: the event behind its last copy, where its outcome goes, and what wakes
-/// the worker once it is there.
+/// A started call to land: the event behind its last copy, the batch's block copies observed on
+/// this lander thread, where its outcome goes, and what wakes the worker once it is there.
 struct Landing {
     /// The point behind the call's work on the runner's stream.
     point: Point,
+    /// Pending work of the block copies that started with this batch, awaited off the worker
+    /// thread so the worker's settling turn does not stall on DMA copies.
+    copies: Option<Event<Pending>>,
     landed: Arc<Landed>,
     resume: crate::error::Waker,
 }
 
 impl Landing {
     fn land(self) {
-        let outcome = Event::pending((), Vec::new(), vec![self.point])
-            .wait()
-            .map_err(|error| error.to_string());
+        let mut pending = Event::pending((), Vec::new(), vec![self.point]);
+        if let Some(copies) = self.copies {
+            pending.join(copies);
+        }
+        let outcome = pending.wait().map_err(|error| error.to_string());
         *lock(&self.landed) = Some(outcome);
         (self.resume)();
     }
@@ -342,17 +349,32 @@ type Unit = (u32, u32, std::thread::JoinHandle<hlse::Result<Vec<u8>>>);
 type Track = (Vec<u8>, std::thread::JoinHandle<hlse::Result<Vec<u8>>>);
 
 /// The video units and the soundtrack of one request encoding beside its calls
-/// ([`MediaRunner::encode_finished`]).
+/// ([`MediaRunner::encode_finished`]). Dropping an unconsumed [`Encoding`] signals cancellation
+/// and joins every spawned encode thread so evicted or failed requests never leave orphan threads.
 struct Encoding {
     request: RequestId,
     /// How the container is written, as the model's processor stated it.
     muxing: Muxing,
+    /// Cooperative cancel token observed before an encode thread enters the media codec.
+    cancelled: Arc<AtomicBool>,
     /// Each unit's first frame, its frames and its encoding.
     units: Vec<Unit>,
     /// The soundtrack as the request's buffer held it when its first frames were finished, and
     /// its encoding; `None` for a request without one. The container takes it when its samples
     /// are still the buffer's at the mux, and encodes the buffer's then otherwise.
     track: Option<Track>,
+}
+
+impl Drop for Encoding {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        for (.., handle) in self.units.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some((_, handle)) = self.track.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl MediaRunner {
@@ -1088,7 +1110,12 @@ impl MediaRunner {
     /// the request's last call on the rank that writes its container, the muxed container. A
     /// call another rank computes, or one this rank computed ahead of its turn, is passed: its
     /// output joins the computing rank's (`crate::worker::completion`).
-    fn call(&mut self, function: &str, row: &MediaRow) -> Result<crate::batch::CallOutput> {
+    fn call(
+        &mut self,
+        batch_id: Option<u64>,
+        function: &str,
+        row: &MediaRow,
+    ) -> Result<crate::batch::CallOutput> {
         let Some((media, computing)) = self.turn(function, row)? else {
             return Ok(passed());
         };
@@ -1106,7 +1133,7 @@ impl MediaRunner {
             return Ok(passed());
         }
 
-        self.compute(function, row, &media, &computing)?;
+        self.compute(batch_id, function, row, &media, &computing)?;
         self.ended(row, &computing)
     }
 
@@ -1115,6 +1142,7 @@ impl MediaRunner {
     /// eagerly, and to its end on the device; the frames it finishes start encoding.
     fn compute(
         &mut self,
+        batch_id: Option<u64>,
         function: &str,
         row: &MediaRow,
         media: &Arc<Media>,
@@ -1133,14 +1161,28 @@ impl MediaRunner {
         let bucket = media_bucket(function, media);
         let replayed = captured && self.replays(&bucket, (media, row.call))?;
         let finished = if replayed {
-            self.graphs.clear_launch_barrier();
-            self.replay(&bucket, (&pages, held), media)?;
+            // Preserve the collective launch barrier whenever a multi-rank model-parallel call
+            // replays synchronously through `compute()`; clear it only for single-rank calls.
+            let barrier = (computing.len() > 1)
+                .then(|| self.launch_barriers.get(function).cloned())
+                .flatten();
+            if let (Some(step_id), Some(barrier)) = (batch_id, barrier) {
+                self.graphs.set_launch_barrier(barrier);
+                self.graphs.set_align_step(step_id);
+            } else {
+                self.graphs.clear_launch_barrier();
+            }
+            if let Err(error) = self.replay(&bucket, (&pages, held), media) {
+                if batch_id.is_some() {
+                    self.graphs.abort_pending_launch(batch_id);
+                }
+                return Err(error);
+            }
             self.finishing.take()
         } else {
             let call = lent(&self.contexts, &pages, held, media, (function, row.call));
             // Each call starts the region's allocator empty and stages its host values through
-            // the graphs' page-locked staging buffer, which the stream passed once the call
-            // returns.
+            // the graphs' page-locked staging buffer; `synchronize` below awaits completion once.
             self.graphs
                 .run_eager(self.model.packages(), self.staging, || {
                     self.model.call_media(&call)
@@ -1222,7 +1264,7 @@ impl MediaRunner {
                 ..row.clone()
             };
             let computing = [self.position];
-            self.compute(&named, &ahead, media, &computing)?;
+            self.compute(None, &named, &ahead, media, &computing)?;
             if let Some(progress) = self.progress.get_mut(&row.slot) {
                 progress.ahead.insert(call);
             }
@@ -1278,6 +1320,7 @@ impl MediaRunner {
         &mut self,
         (batch, function): (crate::batch::BatchId, &str),
         row: &MediaRow,
+        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         // A call of a block of units runs on one rank of the block, computed to its end there.
@@ -1295,7 +1338,7 @@ impl MediaRunner {
             return Ok(false);
         };
         let barrier = self.launch_barriers.get(function).cloned();
-        let outcome = self.start_captured((batch, function), row, &media, barrier, resume);
+        let outcome = self.start_captured((batch, function), row, &media, barrier, copies, resume);
         if outcome.is_err() {
             self.graphs.abort_pending_launch(Some(batch.0));
         }
@@ -1310,6 +1353,7 @@ impl MediaRunner {
         row: &MediaRow,
         media: &Arc<Media>,
         barrier: Option<Arc<super::graphs::LaunchBarrier>>,
+        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         let bucket = media_bucket(function, media);
@@ -1360,15 +1404,17 @@ impl MediaRunner {
         let landed = Arc::new(Landed::default());
         let landing = Landing {
             point,
+            copies: copies.take(),
             landed: Arc::clone(&landed),
             resume,
         };
-        let sent = self
-            .lander
-            .as_ref()
-            .is_some_and(|lander| lander.submit(landing).is_ok());
-        if !sent {
-            // A call that is not landed leaves nothing running: it is waited for here.
+        let submitted = match &self.lander {
+            Some(lander) => lander.submit(landing),
+            None => Err(Box::new(landing)),
+        };
+        if let Err(mut landing) = submitted {
+            // Restore the batch's copies to the worker and wait for the stream before failing.
+            *copies = landing.copies.take();
             self.synchronize()?;
             return Err(Error::State("the media runner's lander has stopped"));
         }
@@ -1601,12 +1647,12 @@ impl MediaRunner {
         let encoded = self.encoding.remove(&row.slot).filter(|encoding| {
             encoding.request == row.request && covers(&encoding.units, decoded.frames)
         });
-        let container = match encoded {
+        let (container, content_type) = match encoded {
             // Every frame encoded as its call finished it: the container joins the units.
-            Some(encoding) => {
+            Some(mut encoding) => {
                 let units = encoding
                     .units
-                    .into_iter()
+                    .drain(..)
                     .map(|(.., unit)| {
                         unit.join().unwrap_or_else(|_| {
                             Err(hlse::Error::new("an encoding thread panicked"))
@@ -1616,27 +1662,33 @@ impl MediaRunner {
                     .map_err(|error| Error::Invalid(format!("muxing the video: {error}")))?;
                 // The soundtrack encoded early holds the samples the buffer holds now, or it is
                 // encoded again from them.
-                let track = match encoding.track {
+                let track = match encoding.track.take() {
                     Some((samples, thread)) if samples == pcm => {
                         Some(thread.join().unwrap_or_else(|_| {
                             Err(hlse::Error::new("an encoding thread panicked"))
                         }))
                     }
-                    _ => None,
+                    Some((_, thread)) => {
+                        encoding.cancelled.store(true, Ordering::Release);
+                        let _ = thread.join();
+                        None
+                    }
+                    None => None,
                 };
-                mux_units(&encoding.muxing, units, (&pcm, track))?
+                let container = mux_units(&encoding.muxing, units, (&pcm, track))?;
+                (container, encoding.muxing.content_type.clone())
             }
             None => {
                 let muxing = self.muxing(&decoded)?;
-                mp4(&decoded, &muxing, &self.read(rgb)?, &pcm)?
+                let container = mp4(&decoded, &muxing, &self.read(rgb)?, &pcm)?;
+                (container, muxing.content_type)
             }
         };
-        let muxing = self.muxing(&decoded)?;
         let medium = MappedMedia::copy(&container)
             .map_err(|error| Error::Invalid(format!("the muxed video is not kept: {error}")))?;
         Ok(Some(MediaOutput {
             media: Arc::new(medium),
-            content_type: muxing.content_type,
+            content_type,
         }))
     }
 
@@ -1707,6 +1759,7 @@ impl MediaRunner {
             .is_none_or(|encoding| encoding.request != row.request)
         {
             let muxing = self.muxing(&decoded)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
             // The soundtrack encodes from the request's first finished frames on, beside the
             // video's later calls, rather than after its last: the samples are read now and
             // compared with the buffer at the mux.
@@ -1715,9 +1768,13 @@ impl MediaRunner {
                     let samples = self.read(&pcm)?;
                     let input = samples.clone();
                     let sample_rate = muxing.sample_rate;
+                    let cancelled = Arc::clone(&cancelled);
                     let thread = std::thread::Builder::new()
                         .name("media-encode-audio".to_owned())
                         .spawn(move || {
+                            if cancelled.load(Ordering::Acquire) {
+                                return Err(hlse::Error::new("media encoding cancelled"));
+                            }
                             use hlse::objects::Media as _;
                             crate::package::media::HostMedia.encode_audio(&input, sample_rate)
                         })
@@ -1733,6 +1790,7 @@ impl MediaRunner {
                 Encoding {
                     request: row.request,
                     muxing,
+                    cancelled,
                     units: Vec::new(),
                     track,
                 },
@@ -1750,9 +1808,13 @@ impl MediaRunner {
             };
             let frame_rate = encoding.muxing.frame_rate;
             let (width, height) = (width as u32, height as u32);
+            let cancelled = Arc::clone(&encoding.cancelled);
             let unit = std::thread::Builder::new()
                 .name("media-encode".to_owned())
                 .spawn(move || {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(hlse::Error::new("media encoding cancelled"));
+                    }
                     use hlse::objects::Media as _;
                     crate::package::media::HostMedia
                         .encode_video(&pixels, width, height, count, frame_rate)
@@ -1918,7 +1980,7 @@ impl Held {
             .iter()
             .map(|(_, tensor)| tensor)
             .chain([&self.ids, &self.offsets])
-            .map(|tensor| bytes(tensor).max(1).next_multiple_of(BLOCK))
+            .map(|tensor| bytes(tensor).max(1).next_multiple_of(ALIGNMENT))
             .sum()
     }
 }
@@ -2100,7 +2162,7 @@ impl Runner for MediaRunner {
 
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
         Err(Error::Unsupported(format!(
-            "batch {} is a media call, which replays no graph",
+            "batch {} is a media call, which prepares inputs through MediaRunner::replays",
             batch.id.0
         )))
     }
@@ -2110,7 +2172,7 @@ impl Runner for MediaRunner {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         _tables: &PageTable,
-        _copies: &mut Option<Event<Pending>>,
+        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         let [row] = batch.media.as_slice() else {
@@ -2119,7 +2181,7 @@ impl Runner for MediaRunner {
         if !batch.shape.is_media() {
             return Ok(false);
         }
-        self.start_call((batch.id, &batch.function), row, resume)
+        self.start_call((batch.id, &batch.function), row, copies, resume)
             .inspect_err(|error| {
                 tracing::warn!(
                     request = row.request.0,
@@ -2172,11 +2234,12 @@ impl Runner for MediaRunner {
             )));
         }
         let function = batch.function.clone();
+        let batch_id = (batch.media.len() == 1).then_some(batch.id.0);
         let calls = batch
             .media
             .iter()
             .map(|row| {
-                self.call(&function, row).or_else(|error| {
+                self.call(batch_id, &function, row).or_else(|error| {
                     // Logged where it fails: the request's other ranks may wait on this one's
                     // collectives until the stall bound ends the epoch, before the call's joined
                     // output reports it.
@@ -2220,5 +2283,76 @@ impl Runner for MediaRunner {
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
     ) -> Result<Option<Event<Pending>>> {
         lock(&self.cache).move_pages(moves, self.stream.as_ref())
+    }
+
+    fn maps(&mut self, region: u8) -> bool {
+        lock(&self.cache).holds(region)
+    }
+
+    fn copy(&mut self, copies: &[crate::storage::pool::BlockCopy]) -> Event<Pending, Result<()>> {
+        let mut copied = Event::empty();
+        let issued = (|| -> Result<()> {
+            if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
+                return Err(Error::Unsupported(format!(
+                    "the copies of request {} read a block of another encoding, which the arena \
+                     does not convert",
+                    copy.request.0
+                )));
+            }
+            let pages: Vec<(storage::runtime::Page, storage::runtime::Page)> = copies
+                .iter()
+                .flat_map(|copy| copy.pages.iter().copied())
+                .collect();
+            for issued in lock(&self.cache).copy(&pages, self.stream.as_ref())? {
+                copied.join(issued);
+            }
+            Ok(())
+        })();
+        let mut pending = Event::pending(issued, Vec::new(), Vec::new());
+        pending.join(copied);
+        pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_encoding_cancels_and_joins_encode_threads() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+
+        let thread_cancelled = Arc::clone(&cancelled);
+        let thread_exited = Arc::clone(&exited);
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            while !thread_cancelled.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            thread_exited.store(true, Ordering::Release);
+            Ok(Vec::new())
+        });
+        started_rx.recv().unwrap();
+
+        let encoding = Encoding {
+            request: RequestId(1),
+            muxing: Muxing {
+                content_type: "video/mp4".to_owned(),
+                frame_rate: 24,
+                sample_rate: 0,
+            },
+            cancelled: Arc::clone(&cancelled),
+            units: vec![(0, 1, handle)],
+            track: None,
+        };
+        drop(encoding);
+
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(
+            exited.load(Ordering::Acquire),
+            "dropping Encoding must join all spawned encode threads before returning"
+        );
     }
 }

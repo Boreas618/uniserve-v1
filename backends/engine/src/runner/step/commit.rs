@@ -78,7 +78,7 @@ impl ModelRunner {
         (rows, tokens): (usize, usize),
         pages: &[Blocks],
     ) -> Result<Tensor> {
-        let width = self.slots.future().dim(1)?;
+        let width = self.active.slots.future().dim(1)?;
         if let Some(proposed) = step.proposal {
             let expected = [rows, width.saturating_sub(1)];
             let (tokens, parents) = (&proposed.tokens, &proposed.parents);
@@ -94,7 +94,7 @@ impl ModelRunner {
         // The distributions a proposal's tokens were drawn from go into the slots that keep
         // them, and into none where the slots keep none (a deployment whose verification reads
         // none). Slots that keep them take every proposal's: the next verification reads them.
-        let distributions = self.slots.distributions();
+        let distributions = self.active.slots.distributions();
         if distributions.is_some()
             && step
                 .proposal
@@ -129,20 +129,20 @@ impl ModelRunner {
             drawn: ops::operand(drawn)?,
             parents: ops::operand(parents)?,
             ids: ops::operand(step.ids)?,
-            lengths: ops::operand(self.slots.lengths())?,
-            future: ops::operand(self.slots.future())?,
-            future_parents: ops::operand(self.slots.parents())?,
+            lengths: ops::operand(self.active.slots.lengths())?,
+            future: ops::operand(self.active.slots.future())?,
+            future_parents: ops::operand(self.active.slots.parents())?,
             distributions: lent(distributions)?,
-            logical: ops::operand(self.slots.logical())?,
-            sampling: ops::operand(self.slots.sampling())?,
-            penalties: ops::operand(self.slots.counts())?,
-            history: lent(self.slots.context())?,
+            logical: ops::operand(self.active.slots.logical())?,
+            sampling: ops::operand(self.active.slots.sampling())?,
+            penalties: ops::operand(self.active.slots.counts())?,
+            history: lent(self.active.slots.context())?,
             committed: ops::operand(&committed)?,
-            rotation: ops::operand(self.slots.rotation())?,
+            rotation: ops::operand(self.active.slots.rotation())?,
             cache_from: ops::operand(&cache_from)?,
             cache_into: ops::operand(&cache_into)?,
-            vocabulary: u64::from(self.model.vocabulary()),
-            ring: self.state.as_ref().map_or(1, State::ring) as u64,
+            vocabulary: u64::from(self.active.model.vocabulary()),
+            ring: self.active.state.as_ref().map_or(1, State::ring) as u64,
         })?;
 
         // A row of one token stands as its prefix or not at all, and a staged row stands whole:
@@ -238,12 +238,13 @@ pub(crate) mod readback {
     //! runner ever in flight at once, which the scheduler's queue depth bounds, and none is allocated
     //! on the step path once the runner has served its largest outputs.
 
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use ops::allocator::ALIGNMENT;
     use platform::{
-        Completed, CopyBatch, CudaEvent, DeviceId, Event, EventFlags, PinnedBuffer, Stream, Watch,
+        Completed, CopyBatch, CudaEvent, DeviceId, Event, EventFlags, PinnedBuffer, Stream,
     };
+    use service::lock;
     use tensor::{DType, Tensor};
 
     use crate::error::{Error, Result};
@@ -266,12 +267,10 @@ pub(crate) mod readback {
         last_step_end: Option<CudaEvent>,
     }
 
-    /// One turn: its memory, sized for the largest outputs it has held, and the copy into it behind
-    /// the point recorded after it, which holds the turn's memory and the outputs until the read
-    /// observed it.
+    /// One turn: its pinned memory, sized for the largest outputs it has held, and whether a step
+    /// currently owns it until [`Pending::read_with`] finishes reading and returns it.
     struct Turn {
         memory: Option<Arc<PinnedBuffer>>,
-        copies: Option<Event<platform::Pending>>,
         /// Whether a step's outputs are in flight to this turn or not yet read from it.
         taken: bool,
     }
@@ -306,11 +305,63 @@ pub(crate) mod readback {
         }
     }
 
-    /// One step's outputs in flight to the host: the turn that receives them, and the element type,
-    /// dimensions, offset and bytes of each output, in the step's order.
+    /// One step's outputs in flight to the host: the turn index to release when done, its cloned
+    /// pinned buffer handle, the pending D2H copy event, and the element type, dimensions, offset
+    /// and bytes of each output in the step's order.
+    ///
+    /// Carrying the pinned buffer handle and pending event directly lets the lander thread await
+    /// device completion and decode all host outputs completely lock-free, acquiring the
+    /// [`Readback`] mutex only for nanoseconds to return the turn slot when done.
     pub(crate) struct Pending {
         turn: usize,
+        memory: Option<Arc<PinnedBuffer>>,
+        copies: Event<platform::Pending>,
         outputs: Vec<(DType, Vec<usize>, usize, usize)>,
+    }
+
+    impl Pending {
+        /// Waits for this step's D2H copy and passes zero-copy borrowed slices over the turn's
+        /// 256-byte-aligned page-locked memory to `consume` **without holding `readback`'s mutex**,
+        /// releasing the turn slot back to `readback` on every exit path (normal, error, or panic).
+        pub(crate) fn read_with<R>(
+            self,
+            readback: &Mutex<Readback>,
+            consume: impl FnOnce(&[HostSlice<'_>]) -> Result<R>,
+        ) -> Result<Event<Completed, (std::time::Instant, R)>> {
+            struct Release<'a>(&'a Mutex<Readback>, usize);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    lock(self.0).release(self.1);
+                }
+            }
+            let _release = Release(readback, self.turn);
+
+            // The copy's leases return once its point was observed — completely lock-free.
+            let observed = self.copies.wait()?;
+            let landed = std::time::Instant::now();
+
+            let base = self
+                .memory
+                .as_ref()
+                .map_or(std::ptr::null(), |memory| memory.as_ptr());
+            let mut slices = Vec::with_capacity(self.outputs.len());
+            for (dtype, _, offset, size) in &self.outputs {
+                let bytes: &[u8] = if *size == 0 {
+                    &[]
+                } else {
+                    // SAFETY: the range lies inside the turn's page-locked memory (`Readback::issue`),
+                    // aligned to `ALIGNMENT`, the point recorded behind the D2H copy was passed
+                    // above, and `self.turn` stays marked `taken = true` until `_release` drops.
+                    unsafe { std::slice::from_raw_parts(base.add(*offset), *size) }
+                };
+                slices.push(HostSlice {
+                    dtype: *dtype,
+                    bytes,
+                });
+            }
+            let result = consume(&slices)?;
+            Ok(observed.map(|()| (landed, result)))
+        }
     }
 
     impl Readback {
@@ -433,75 +484,23 @@ pub(crate) mod readback {
                     }
                 }
             }
-            self.turns[turn].copies = Some(copies.submit(stream)?.record()?);
+            let copies = copies.submit(stream)?.record()?;
+            let memory = self.turns[turn].memory.clone();
 
             self.turns[turn].taken = true;
             Ok(Pending {
                 turn,
+                memory,
+                copies,
                 outputs: layout,
             })
         }
 
-        /// A watch of the point recorded behind the copy of `pending`: passed once the step and the
-        /// copy of its outputs have completed on the device.
-        ///
-        /// # Errors
-        ///
-        /// [`Error::State`] once the turn's read observed the point.
-        pub(crate) fn event(&self, pending: &Pending) -> Result<Watch> {
-            self.turns[pending.turn]
-                .copies
-                .as_ref()
-                .and_then(Event::watch)
-                .ok_or(Error::State("the step's outputs were already read"))
-        }
-
-        /// Waits for the copy of `pending` and passes zero-copy borrowed slices over the turn's
-        /// 256-byte-aligned page-locked memory to `consume`, returning the observed end of the step
-        /// with the completion instant and `consume`'s result: the copy was issued behind everything
-        /// the step's stream held, so its point is the step's end there. The turn is always released
-        /// before returning.
-        pub(crate) fn read_with<R>(
-            &mut self,
-            pending: Pending,
-            consume: impl FnOnce(&[HostSlice<'_>]) -> Result<R>,
-        ) -> Result<Event<Completed, (std::time::Instant, R)>> {
-            let turn = &mut self.turns[pending.turn];
-            // The copy's leases return once its point was observed.
-            let copied = turn.copies.take().unwrap_or_else(Event::empty);
-            let waited = copied.wait();
-            let landed = std::time::Instant::now();
-            let observed = match waited {
-                Ok(observed) => observed,
-                Err(error) => {
-                    turn.taken = false;
-                    return Err(error.into());
-                }
-            };
-
-            let base = turn
-                .memory
-                .as_ref()
-                .map_or(std::ptr::null(), |memory| memory.as_ptr());
-            let mut slices = Vec::with_capacity(pending.outputs.len());
-            for (dtype, _, offset, size) in &pending.outputs {
-                let bytes: &[u8] = if *size == 0 {
-                    &[]
-                } else {
-                    // SAFETY: the range lies inside the turn's page-locked memory (`Readback::issue`),
-                    // aligned to `ALIGNMENT`, and the point recorded behind the D2H copy was passed
-                    // above; `turn.taken` stays true until `consume` returns.
-                    unsafe { std::slice::from_raw_parts(base.add(*offset), *size) }
-                };
-                slices.push(HostSlice {
-                    dtype: *dtype,
-                    bytes,
-                });
+        /// Returns `turn` to the free pool once its lander finished reading its pinned memory.
+        fn release(&mut self, turn: usize) {
+            if let Some(slot) = self.turns.get_mut(turn) {
+                slot.taken = false;
             }
-            let result = consume(&slices);
-            turn.taken = false;
-            let result = result?;
-            Ok(observed.map(|()| (landed, result)))
         }
 
         /// A turn no step holds, with at least `bytes` of memory: the first free one, its memory grown
@@ -512,7 +511,6 @@ pub(crate) mod readback {
                 None => {
                     self.turns.push(Turn {
                         memory: None,
-                        copies: None,
                         taken: false,
                     });
                     self.turns.len() - 1

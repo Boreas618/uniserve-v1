@@ -212,9 +212,9 @@ impl Profiles {
     }
 
     /// Exact device activation region bytes needed for `inputs` and `buckets` (matching
-    /// [`Graphs::peak`], zero headroom).
+    /// [`Graphs::peak`] and [`Profiles::region_bytes`], zero headroom).
     pub fn region_bytes_for(&self, inputs: u64, buckets: &[Bucket]) -> u64 {
-        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + self.peak_for(buckets)
+        inputs.next_multiple_of(ALIGNMENT) + self.peak_for(buckets)
     }
 
     /// Exact peak offline per-operator diagnostic scratch bytes recorded for any profiled bucket
@@ -402,9 +402,10 @@ pub struct Graphs {
     /// shutdown close/wake every peer barrier even when no single barrier is currently active.
     extra_launch_barriers: RefCell<Vec<Arc<LaunchBarrier>>>,
     /// The page-locked buffer eager forwards stage their host values through
-    /// ([`Graphs::run_eager`]): allocated by the first eager run and kept for the
-    /// later ones, so serving allocates no page-locked memory a call.
-    eager_staging: RefCell<Option<Arc<platform::PinnedBuffer>>>,
+    /// ([`Graphs::run_eager`]) paired with the stream-ordered [`Event<Pending>`] of the last
+    /// eager run that read from it: allocated by the first eager run and awaited only when reused,
+    /// so [`Graphs::run_eager`] never blocks the worker thread with a synchronous stream wait.
+    eager_staging: RefCell<Option<(Arc<platform::PinnedBuffer>, Event<Pending>)>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
     /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
     arena: RefCell<Option<crate::storage::pool::Extent>>,
@@ -895,7 +896,7 @@ impl Graphs {
             // Graphs of a shape stage through a buffer of their own, made when they first
             // stage, rather than the serving graphs' buffer a serving call may be using.
             eager_staging: RefCell::new(None),
-            arena: RefCell::new(None),
+            arena: RefCell::new(self.arena.borrow().clone()),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -1358,9 +1359,11 @@ impl Graphs {
             Some(cuda) => {
                 let (_, allocator) = split_region(&cuda.region, self.inputs)?;
                 // A meta context's addresses are values no launch reads, so the measure counts
-                // from the region's first byte without its bound.
+                // from the region's first byte without an upper bound (capped below `u64::MAX` to
+                // avoid overflow when adding tensor offsets).
+                const UNBOUNDED_META_SPAN: u64 = u64::MAX / 4;
                 let start = allocator.address();
-                Context::meta(Some(start..start + u64::MAX / 4))
+                Context::meta(Some(start..start.saturating_add(UNBOUNDED_META_SPAN)))
             }
             None => Context::meta(None),
         };
@@ -1428,6 +1431,8 @@ impl Graphs {
         bytes: u64,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
+        // Clear any previously prepared step first so a failure never leaves stale prepared state.
+        self.state.borrow_mut().prepared = None;
         let bytes = bytes.min(self.inputs);
         let slot = self.fill_slot_sized(bytes, fill)?;
 
@@ -1473,6 +1478,7 @@ impl Graphs {
     ///
     /// What the forward refuses.
     pub(crate) fn prepare_matching(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<bool> {
+        self.state.borrow_mut().prepared = None;
         let chosen = {
             let state = self.state.borrow();
             state
@@ -1567,9 +1573,10 @@ impl Graphs {
     /// modules of the model the runner computes with, entered ([`computing`]). Every eager run is
     /// lent the graphs' page-locked staging buffer, of at least `staging_bytes` and at least
     /// [`EAGER_STAGING`] bytes, through which the closure's host values (a constant tensor, an
-    /// index range) reach the device, and the stream is synchronized before this returns, so the
-    /// next run reuses the buffer whole. A closure that stages more than [`EAGER_STAGING`] states
-    /// its peak in `staging_bytes`.
+    /// index range) reach the device. The staging buffer is protected by a stream-ordered event so
+    /// this call returns asynchronously without synchronizing the stream; the next eager run waits
+    /// on that event only when reusing the same buffer. A closure that stages more than
+    /// [`EAGER_STAGING`] states its peak in `staging_bytes`.
     pub fn run_eager<T, E>(
         &self,
         packages: Arc<dyn ops::Packages>,
@@ -1582,27 +1589,24 @@ impl Graphs {
         let Ok(cuda) = self.cuda() else {
             return computing(None, packages, f).map_err(Error::from);
         };
-        // The staging buffer outlives the forward: a page-locked allocation of a call's
-        // staging peak costs far more than the call's copies (a second for gigabytes), so it is
-        // made once, at the first eager run, and grown only for a larger peak. The stream is
-        // synchronized before this returns, so the next run reuses it whole.
+        // Reuse the page-locked staging buffer across eager runs once the prior eager run's copies
+        // have passed on `cuda.stream`, avoiding both per-call pinned allocation and unconditional
+        // stream synchronization on return.
         let staging_bytes = staging_bytes.max(EAGER_STAGING);
-        let mut staging = self.eager_staging.borrow_mut();
-        let buf = match staging.as_ref() {
-            Some(held) if held.len() >= staging_bytes => Arc::clone(held),
-            _ => {
-                *staging = None;
-                let made = Arc::new(platform::PinnedBuffer::new(
-                    cuda.stream.device(),
-                    staging_bytes,
-                )?);
-                *staging = Some(Arc::clone(&made));
-                made
+        let buf = match self.eager_staging.borrow_mut().take() {
+            Some((held, prev)) if held.len() >= staging_bytes => {
+                prev.wait()?;
+                held
             }
+            // Drop any undersized buffer together with its `Event<Pending>` lease so it is
+            // reclaimed only after `cuda.stream` passes its prior copies.
+            _ => Arc::new(platform::PinnedBuffer::new(
+                cuda.stream.device(),
+                staging_bytes,
+            )?),
         };
-        // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
-        // synchronizes below and the buffer pointer is cleared; the copies from it hold its
-        // lease.
+        // SAFETY: `buf` stays alive and exclusively owned by this context until withdrawn below;
+        // every async copy from it holds its lease, and `pending` guards reuse on the next call.
         unsafe {
             cuda.launching
                 .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
@@ -1611,15 +1615,24 @@ impl Graphs {
         let held = self.launch_leases(cuda)?;
         let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
         drop(held);
-        // The forward is stated before the synchronize below, which observes it.
-        cuda.traced_forward()?;
-        let synced = cuda.stream.synchronize();
-        // SAFETY: null withdraws the staging buffer once all copies completed.
-        unsafe {
+        // SAFETY: null withdraws the staging buffer pointer from the launching context; any async
+        // copies already queued on `cuda.stream` hold `buf.lease()` inside `pending`.
+        let cleared = unsafe {
             cuda.launching
                 .set_input_buffer(std::ptr::null_mut(), 0, None)
-        }?;
-        synced?;
+        };
+        let point = platform::Point::record(&cuda.stream);
+        if let Ok(point) = point {
+            let pending = Event::pending((), vec![buf.lease()], vec![point]);
+            *self.eager_staging.borrow_mut() = Some((buf, pending));
+        } else {
+            // If recording the point failed, synchronize before dropping `buf` so no in-flight copy
+            // reads freed host memory.
+            let _ = cuda.stream.synchronize();
+            point?;
+        }
+        cleared?;
+        cuda.traced_forward()?;
         cuda.done.record(&cuda.stream)?;
         out
     }
@@ -2008,26 +2021,15 @@ impl Graphs {
         })
     }
 
-    /// Runs `bucket` eagerly once under `kernels`, over the inputs `fill` writes, in the
-    /// resident shadow sandbox (`process::shadow`): `run` issues the step's forward under the
-    /// launching context, on the runner's stream, with every kernel issued back to back as a
-    /// replay issues them, and reads what it needs of the outputs. The stream is synchronized
-    /// once behind it and the device's sticky error checked, so a kernel that faulted fails the
-    /// run instead of a later one. `watch` is the forward's profiler, which follows the modules
-    /// it enters and the calls it launches for the sandbox's diagnosis of a rank that stalls.
-    /// The context's kernels are the serving generation's again afterwards, and it holds no
-    /// profiler.
-    ///
-    /// # Errors
-    ///
-    /// Graphs that hold no device, what `fill` or `run` fails with, or the device's fault.
-    pub(crate) fn run_shadow_eager<T>(
+    /// Shared staging, context save/restore, synchronization, and sticky-error check used by both
+    /// [`Graphs::run_shadow_eager`] and [`Graphs::run_shadow_diagnostic`].
+    fn run_shadow_step<T>(
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
-        (kernels, watch): (Arc<Generation>, Arc<dyn ops::Profiler>),
+        kernels: Arc<Generation>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
-        run: impl FnOnce(&Stream) -> Result<T>,
+        run: impl FnOnce(&Cuda) -> Result<T>,
     ) -> Result<T> {
         self.prepare_inputs(runner, bucket, fill)?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
@@ -2051,11 +2053,7 @@ impl Graphs {
         cuda.launching.set_expert_load(None);
         cuda.launching.set_kernels(kernels);
         cuda.launching.reset();
-        cuda.launching.set_profiler(Some(watch));
-        let result = computing(Some(&cuda.launching), runner.packages(), || {
-            run(&cuda.stream)
-        });
-        cuda.launching.set_profiler(None);
+        let result = run(cuda);
         cuda.launching.set_kernels(serving);
         cuda.launching.set_expert_load(load);
 
@@ -2069,6 +2067,37 @@ impl Graphs {
         synced?;
         check_sticky(&cuda.stream)?;
         Ok(value)
+    }
+
+    /// Runs `bucket` eagerly once under `kernels`, over the inputs `fill` writes, in the
+    /// resident shadow sandbox (`process::shadow`): `run` issues the step's forward under the
+    /// launching context, on the runner's stream, with every kernel issued back to back as a
+    /// replay issues them, and reads what it needs of the outputs. The stream is synchronized
+    /// once behind it and the device's sticky error checked, so a kernel that faulted fails the
+    /// run instead of a later one. `watch` is the forward's profiler, which follows the modules
+    /// it enters and the calls it launches for the sandbox's diagnosis of a rank that stalls.
+    /// The context's kernels are the serving generation's again afterwards, and it holds no
+    /// profiler.
+    ///
+    /// # Errors
+    ///
+    /// Graphs that hold no device, what `fill` or `run` fails with, or the device's fault.
+    pub(crate) fn run_shadow_eager<T>(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        (kernels, watch): (Arc<Generation>, Arc<dyn ops::Profiler>),
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        run: impl FnOnce(&Stream) -> Result<T>,
+    ) -> Result<T> {
+        self.run_shadow_step(runner, bucket, kernels, fill, |cuda| {
+            cuda.launching.set_profiler(Some(watch));
+            let result = computing(Some(&cuda.launching), runner.packages(), || {
+                run(&cuda.stream)
+            });
+            cuda.launching.set_profiler(None);
+            result
+        })
     }
 
     /// Runs `bucket` once over the inputs `fill` writes with every call of a function at a path
@@ -2097,49 +2126,15 @@ impl Graphs {
         comparison: &Arc<std::sync::Mutex<ops::Comparison>>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<ops::Compared> {
-        self.prepare_inputs(runner, bucket, fill)?;
-        let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
-        let cuda = self.cuda()?;
-        let held = Arc::clone(&self.state.borrow().serving);
-
         ops::comparison::lock(comparison).begin(changed.to_vec(), serving, judge);
-        // The copies hold the slot and the input tensors until the device passed them.
-        let _copied = self.with_buffer(|buffer| {
-            buffer.issue(
-                slot,
-                &cuda.stream,
-                self.inputs_at().as_ref(),
-                copy_bytes,
-                &[],
-            )
-        })?;
-        self.lend_values(&cuda.launching, slot)?;
-
-        let load = cuda.launching.expert_load();
-        cuda.launching.set_expert_load(None);
-        cuda.launching.set_kernels(candidate);
-        cuda.launching.set_comparison(Some(Arc::clone(comparison)));
-        cuda.launching.reset();
-        let outputs = computing(Some(&cuda.launching), runner.packages(), || {
-            runner.forward(bucket)
-        });
-        cuda.launching.set_comparison(None);
-        cuda.launching.set_kernels(held);
-        cuda.launching.set_expert_load(load);
-
-        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
-        cuda.traced_forward()?;
-        let recorded = cuda.done.record(&cuda.stream);
-        // The comparison reads every compared call's differences once, behind the forward.
-        let compared =
-            outputs.and_then(|_| Ok(ops::comparison::lock(comparison).finish(&cuda.stream)?));
-        let synced = cuda.stream.synchronize();
-        let compared = compared?;
-        released?;
-        recorded?;
-        synced?;
-        check_sticky(&cuda.stream)?;
-        Ok(compared)
+        self.run_shadow_step(runner, bucket, candidate, fill, |cuda| {
+            cuda.launching.set_comparison(Some(Arc::clone(comparison)));
+            let outputs = computing(Some(&cuda.launching), runner.packages(), || {
+                runner.forward(bucket)
+            });
+            cuda.launching.set_comparison(None);
+            outputs.and_then(|_| Ok(ops::comparison::lock(comparison).finish(&cuda.stream)?))
+        })
     }
 
     // ---- What the public operations share ----
@@ -2154,10 +2149,14 @@ impl Graphs {
     /// Waits for the device to pass everything issued on these graphs' stream (forwards, device
     /// table writes, and counter reads), before graphs or backing memory are released.
     fn settle(&self) -> Result<()> {
-        match &self.device {
-            Some(cuda) => Ok(cuda.stream.synchronize()?),
-            None => Ok(()),
+        if let Some(cuda) = &self.device {
+            cuda.stream.synchronize()?;
         }
+        // Drain observed stream items in `GraphLifecycle` so `stream_queue` stays bounded and
+        // every dropped launched graph transitions to observed.
+        let mut state = self.state.borrow_mut();
+        while state.lifecycle.pass_stream().is_ok() {}
+        Ok(())
     }
 
     /// Runs `bucket`'s forward under the meta context `context` from an empty allocator, and

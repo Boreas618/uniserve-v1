@@ -37,6 +37,15 @@ type CaptureExtras = (
     bool,
 );
 
+/// Result of preparing one runner for a generation: buckets to capture, retarget plans, optional
+/// capture/planning instances, and `(hot_captures, hot_retargets)` foreground counts.
+type PreparedRunner = (
+    Vec<capture::Handed>,
+    Retargets,
+    Option<capture::Pair>,
+    (usize, usize),
+);
+
 /// The worker thread's state: the runners and the tables nothing else touches, and what the
 /// thread keeps between two jobs.
 pub(super) struct Thread {
@@ -52,7 +61,8 @@ pub(super) struct Thread {
     /// ([`Graphs::generation`](crate::runner::graphs::Graphs::generation)).
     kernels: BTreeMap<u64, Arc<Generation>>,
     /// The capture thread, which the worker hands warm-up's and each generation's buckets.
-    capturer: Capturer,
+    /// `None` only after [`Thread::retire`] has taken ownership for orderly teardown.
+    capturer: Option<Capturer>,
     /// What the capture thread made ready, as the worker installs it (wrapping the verified
     /// `CaptureCoordinator`).
     readiness: Arc<Readiness>,
@@ -137,7 +147,7 @@ impl Thread {
             groups,
             queue,
             kernels,
-            capturer,
+            capturer: Some(capturer),
             readiness,
             counters,
             sticky: None,
@@ -195,23 +205,6 @@ impl Thread {
         // The driver calls this thread waits in are counted while it serves: waiting for its own
         // device's work is its design, so the figure is a record and not a fault.
         let _watched = self.device.map(|_| Watched::enter());
-
-        // Close every shared collective launch barrier if this worker exits or unwinds so peer
-        // ranks waiting at a pre-launch rendezvous fail promptly instead of hanging.
-        struct CloseBarriers(Vec<Arc<crate::runner::graphs::LaunchBarrier>>);
-        impl Drop for CloseBarriers {
-            fn drop(&mut self) {
-                for barrier in &self.0 {
-                    barrier.close();
-                }
-            }
-        }
-        let _close_barriers = CloseBarriers(
-            self.runners
-                .iter()
-                .flat_map(|runner| runner.graphs().all_launch_barriers())
-                .collect(),
-        );
 
         // The spans of this thread and of its device's kernels name the worker.
         let label = service::span::Label::Worker {
@@ -333,16 +326,16 @@ impl Thread {
     /// error, or whose observation fails, never states that its work ended: the runners, the
     /// capture thread, the transports and the communicators are quarantined for the process's
     /// life instead, so nothing a use may still address is released.
-    fn retire(self) {
-        let Self {
-            device,
-            mut runners,
-            groups,
-            capturer,
-            readiness,
-            mut sticky,
-            ..
-        } = self;
+    fn retire(&mut self) {
+        // Close every current collective launch barrier (including any attached dynamically via
+        // shape/model updates) before tearing down runners and communicators.
+        self.close_launch_barriers();
+        let device = self.device;
+        let mut runners = std::mem::take(&mut self.runners);
+        let groups = std::mem::take(&mut self.groups);
+        let capturer = self.capturer.take();
+        let readiness = Arc::clone(&self.readiness);
+        let mut sticky = self.sticky.take();
 
         // The members outlive their runners: a transport's group and the package's link to it
         // are the member's, and the release follows the graphs that captured exchanges over it.
@@ -609,7 +602,13 @@ impl Thread {
                 Ok(done)
             }
             Job::CaptureCold => {
-                self.capture_cold()?;
+                self.capture_cold().inspect_err(|error| {
+                    tracing::warn!(
+                        device = ?self.device,
+                        %error,
+                        "background cold bucket capture failed to start"
+                    );
+                })?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
@@ -1252,8 +1251,16 @@ impl Thread {
     /// Every bucket was planned by the rank's load, before any worker of the process started, so
     /// the capture thread captures them without a planning walk.
     /// Synchronously captures any uncaptured cold bucket(s) required to replay `batch` on
-    /// runner `index` by checking the capture stash or issuing a high-priority `CaptureNow`
-    /// request to this rank's capture thread.
+    /// Returns the active capture thread handle, or [`Error::State`] after retirement.
+    fn capturer(&self) -> Result<&Capturer> {
+        self.capturer
+            .as_ref()
+            .ok_or(Error::State("the worker's capture thread has stopped"))
+    }
+
+    /// Ensures every bucket needed to replay `batch` on runner `index` is installed before `start`/
+    /// `execute`. If a cold bucket has not yet been captured by background warm-up, captures it on
+    /// demand via `Capturer::capture_now`.
     fn ensure_captured(&mut self, index: usize, batch: &ScheduleOutput) -> Result<()> {
         let missing = self.runners[index].missing_buckets(batch);
         if missing.is_empty() {
@@ -1273,7 +1280,7 @@ impl Thread {
                 .cloned();
             let key = (index, bucket.clone());
             let graph =
-                self.capturer
+                self.capturer()?
                     .capture_now(target_gen, kernels, serving, key.clone(), false)?;
             self.runners[index]
                 .graphs()
@@ -1384,7 +1391,7 @@ impl Thread {
             "queuing remaining cold buckets for non-blocking background capture"
         );
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.capturer.submit(Work {
+        self.capturer()?.submit(Work {
             kernels,
             serving: None,
             buckets,
@@ -1418,7 +1425,7 @@ impl Thread {
         // Cancel any still-running background cold capture of an older serving generation through
         // `CaptureCoordinator` so it stops before this generation's preparation starts and cannot
         // install stale graphs later.
-        self.capturer.cancel_background_older_than(number);
+        self.capturer()?.cancel_background_older_than(number);
         let serving = self.serving()?;
 
         let (reshape, mut replacement) = match change {
@@ -1446,23 +1453,11 @@ impl Thread {
                 (&replacement.model, profiled)
             });
             let prepared = self.prepare_runner(index, next, reshape.as_deref(), remodel, recapture);
-            let (mut sent, runner_retargets, shaped, runner_hot_sent, runner_hot_retargets) =
+            let (mut sent, runner_retargets, shaped, (runner_hot_sent, runner_hot_retargets)) =
                 match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        for earlier in &mut self.runners[..=index] {
-                            earlier.rollback_model(number);
-                            let given_back = earlier
-                                .rollback_shape(number)
-                                .and_then(|_| earlier.graphs().rollback(number));
-                            if let Err(error) = given_back {
-                                tracing::debug!(
-                                    %error,
-                                    generation = number,
-                                    "a refused preparation left nothing to end"
-                                );
-                            }
-                        }
+                        self.rollback_prepared_runners(index + 1, number);
                         return Err(error);
                     }
                 };
@@ -1476,20 +1471,6 @@ impl Thread {
                 instances.insert(index, shaped);
             }
         }
-
-        // The batches of the functions the shapes serve reach the worker from the switch on, beside
-        // those of the shapes that serve until then.
-        let mut functions = self.queue.functions();
-        for runner in &self.runners {
-            for function in runner.reshaped_functions() {
-                if !functions.contains(function) {
-                    functions.push(function.clone());
-                }
-            }
-        }
-        self.queue.set_functions(functions);
-
-        self.kernels.insert(number, Arc::clone(next));
 
         // Keep all foreground hot buckets ahead of background cold buckets; within each tier,
         // buckets with no serving graph come first.
@@ -1518,14 +1499,49 @@ impl Thread {
             instances = instances.len(),
             "a generation's buckets were passed to the capture thread"
         );
-        self.hand_with_retargets(
+        if let Err(error) = self.hand_with_retargets(
             Arc::clone(next),
             Some(serving),
             buckets,
             retargets,
             (instances, BTreeMap::new(), recapture),
             (foreground, force_replan, true),
-        )
+        ) {
+            self.readiness.forget(number);
+            self.rollback_prepared_runners(self.runners.len(), number);
+            return Err(error);
+        }
+
+        // Publish the expanded function list and generation record only after capture hand-off
+        // succeeds, so a failed preparation leaves zero stale worker metadata.
+        let mut functions = self.queue.functions();
+        for runner in &self.runners {
+            for function in runner.reshaped_functions() {
+                if !functions.contains(function) {
+                    functions.push(function.clone());
+                }
+            }
+        }
+        self.queue.set_functions(functions);
+        self.kernels.insert(number, Arc::clone(next));
+        Ok(())
+    }
+
+    /// Rolls back preparation state on runners `0..count` after a preparation error.
+    fn rollback_prepared_runners(&mut self, count: usize, number: u64) {
+        for earlier in &mut self.runners[..count] {
+            earlier.rollback_model(number);
+            let given_back = earlier
+                .rollback_shape(number)
+                .and_then(|_| earlier.graphs().rollback(number));
+            if let Err(error) = given_back {
+                tracing::debug!(
+                    %error,
+                    generation = number,
+                    "a refused preparation left nothing to end"
+                );
+            }
+        }
     }
 
     /// Begins `next`, the serving model with other kernel sources ([`Change::Sources`]), on
@@ -1628,8 +1644,6 @@ impl Thread {
             }));
         }
 
-        self.kernels.insert(number, Arc::clone(next));
-
         tracing::info!(
             device = ?self.device,
             generation = number,
@@ -1638,20 +1652,33 @@ impl Thread {
             foreground,
             "a generation of other kernel sources queued background graph retargets"
         );
-        self.hand_with_retargets(
+        if let Err(error) = self.hand_with_retargets(
             Arc::clone(next),
             Some(serving),
             buckets,
             retargets,
             (capture::Instances::new(), BTreeMap::new(), false),
             (foreground, false, true),
-        )
+        ) {
+            self.readiness.forget(number);
+            for runner in &self.runners {
+                if let Err(rollback_err) = runner.graphs().rollback(number) {
+                    tracing::debug!(
+                        %rollback_err,
+                        generation = number,
+                        "a refused source preparation left nothing to end"
+                    );
+                }
+            }
+            return Err(error);
+        }
+        self.kernels.insert(number, Arc::clone(next));
+        Ok(())
     }
 
     /// Begins `next` on runner `index` ([`Thread::prepare`]): returns the buckets to capture,
     /// any ABI-compatible `Graph::with_functions` retarget plans, optional shaped/model forward
     /// instances for the capture thread, and `(hot_captures, hot_retargets)` foreground counts.
-    #[expect(clippy::type_complexity)]
     fn prepare_runner(
         &mut self,
         index: usize,
@@ -1659,13 +1686,7 @@ impl Thread {
         reshape: Option<&Reshape>,
         remodel: Option<(&crate::runner::model::Model, Option<Profiled>)>,
         recapture: bool,
-    ) -> Result<(
-        Vec<capture::Handed>,
-        Retargets,
-        Option<capture::Pair>,
-        usize,
-        usize,
-    )> {
+    ) -> Result<PreparedRunner> {
         let number = next.number();
         let rank = self.rank;
         let ranks = self.watermark.ranks();
@@ -1742,8 +1763,7 @@ impl Thread {
                 sent,
                 retargets,
                 Some(profiled.instances),
-                hot_sent,
-                hot_retargets,
+                (hot_sent, hot_retargets),
             ));
         }
 
@@ -1792,7 +1812,7 @@ impl Thread {
                     ((index, bucket), launches, false)
                 })
                 .collect();
-            return Ok((sent, Vec::new(), None, hot_sent, 0));
+            return Ok((sent, Vec::new(), None, (hot_sent, 0)));
         }
 
         // The serving graphs hold the generation beside their own until the switch to the shape;
@@ -1821,7 +1841,7 @@ impl Thread {
             .into_iter()
             .map(|bucket| ((index, bucket), None, examined))
             .collect();
-        Ok((sent, Vec::new(), Some((capture, planning)), hot_count, 0))
+        Ok((sent, Vec::new(), Some((capture, planning)), (hot_count, 0)))
     }
 
     fn hand_with_retargets(
@@ -1867,7 +1887,7 @@ impl Thread {
             })
             .collect();
 
-        self.capturer.submit(Work {
+        self.capturer()?.submit(Work {
             kernels,
             serving,
             buckets,
@@ -1936,17 +1956,41 @@ impl Thread {
     }
 
     /// Switches the buckets of `keys` to the prepared generation `number` ahead of the others,
-    /// each on its runner.
+    /// each on its runner, validating every runner before mutating any so a failure never leaves
+    /// a partial cross-runner switch.
     fn switch_buckets(&mut self, number: u64, keys: &[Key]) -> Result<()> {
+        let mut per_runner: Vec<(usize, Vec<Bucket>)> = Vec::new();
         for (index, runner) in self.runners.iter().enumerate() {
             let buckets: Vec<Bucket> = keys
                 .iter()
                 .filter(|(of, _)| *of == index)
                 .map(|(_, bucket)| bucket.clone())
                 .collect();
-            if !buckets.is_empty() {
-                runner.graphs().switch_buckets(number, &buckets)?;
+            if buckets.is_empty() {
+                continue;
             }
+            let graphs = runner.graphs();
+            if !graphs.is_rollbackable(number) {
+                return Err(Error::Invariant(format!(
+                    "generation {number} is neither being prepared nor on trial on runner \
+                     {index}: generation {} serves",
+                    graphs.generation()
+                )));
+            }
+            let pending = graphs.pending();
+            if let Some(bucket) = buckets.iter().find(|bucket| pending.contains(bucket)) {
+                return Err(Error::Invariant(format!(
+                    "bucket {bucket} of runner {index} switches to generation {number} before its \
+                     capture was installed"
+                )));
+            }
+            per_runner.push((index, buckets));
+        }
+
+        for (index, buckets) in per_runner {
+            self.runners[index]
+                .graphs()
+                .switch_buckets(number, &buckets)?;
         }
         Ok(())
     }
@@ -1956,6 +2000,9 @@ impl Thread {
     /// the kept generation serves them until they switch ([`Thread::switch_buckets`]), their
     /// captures going on. A runner that computes the generation with another model serves it from
     /// here on.
+    ///
+    /// If any runner fails mid-switch, trial write-protection and runner switches already applied
+    /// are compensated in reverse order so the worker never remains in a split generation state.
     fn switch(&mut self, number: u64) -> Result<()> {
         // A shape switches whole: every bucket of it is captured before the switch, which the
         // engine waits for, so the shape's graphs serve every batch from here on.
@@ -1973,41 +2020,102 @@ impl Thread {
         }
 
         // Arm KV-cache trial write-protection BEFORE switching runners so the first trial batch
-        // cannot overwrite committed KV/state (`"always"` blocks trial publication; `"trial"`
-        // evacuates active tail + live delta state and freezes main arena RO).
-        for runner in &mut self.runners {
-            runner.begin_trial_protection(number)?;
-            if runner
-                .reshaped()
-                .is_some_and(|(shaped, _)| shaped == number)
-            {
-                runner.switch_shape(number)?;
-            } else {
-                runner.graphs().switch(number)?;
-                runner.switch_model(number)?;
+        // cannot overwrite committed KV/state (`"always"` blocks trial publication). Track every
+        // side effect per runner so any mid-loop failure cleanly compensates prior runners.
+        let mut applied: Vec<(usize, bool, bool, bool)> = Vec::with_capacity(self.runners.len());
+        for index in 0..self.runners.len() {
+            let runner = &mut self.runners[index];
+            let step = (|| -> Result<(bool, bool, bool)> {
+                runner.begin_trial_protection(number)?;
+                let reshaped = runner
+                    .reshaped()
+                    .is_some_and(|(shaped, _)| shaped == number);
+                if reshaped {
+                    if let Err(error) = runner.switch_shape(number) {
+                        let _ = runner.rollback_trial_protection(number);
+                        return Err(error);
+                    }
+                    Ok((true, false, false))
+                } else {
+                    if let Err(error) = runner.graphs().switch(number) {
+                        let _ = runner.rollback_trial_protection(number);
+                        return Err(error);
+                    }
+                    if let Err(error) = runner.switch_model(number) {
+                        let _ = runner.graphs().rollback(number);
+                        let _ = runner.rollback_trial_protection(number);
+                        return Err(error);
+                    }
+                    Ok((false, true, true))
+                }
+            })();
+            match step {
+                Ok((reshaped, switched_graphs, switched_model)) => {
+                    applied.push((index, reshaped, switched_graphs, switched_model));
+                }
+                Err(error) => {
+                    for (prev, reshaped, switched_graphs, switched_model) in
+                        applied.into_iter().rev()
+                    {
+                        let earlier = &mut self.runners[prev];
+                        if switched_model {
+                            earlier.rollback_model(number);
+                        }
+                        if reshaped {
+                            let _ = earlier.rollback_shape(number);
+                        } else if switched_graphs {
+                            let _ = earlier.graphs().rollback(number);
+                        }
+                        let _ = earlier.rollback_trial_protection(number);
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(())
     }
 
-    /// Commits the trial of generation `number` on every runner, and drops the generations it
-    /// replaced.
+    /// Commits the trial of generation `number` on every runner, converges worker metadata, and
+    /// renews capture-thread instances for any runner whose shape or model changed.
     fn commit(&mut self, number: u64) -> Result<()> {
-        // A runner that switched to a shape releases the one it kept, and the capture thread
-        // captures over instances of the shape that serves from here on.
         let mut committed = Ok(());
+        let mut renew = Vec::new();
         for index in 0..self.runners.len() {
-            let result = self.commit_runner(index, number);
-            if committed.is_ok() {
-                committed = result;
+            match self.commit_runner(index, number) {
+                Ok(true) => renew.push(index),
+                Ok(false) => {}
+                Err(error) => {
+                    if committed.is_ok() {
+                        committed = Err(error);
+                    }
+                }
             }
         }
 
+        // Converge worker metadata as soon as runners committed their graphs/shapes so a later
+        // capture-thread renewal failure can never leak superseded generations or readiness entries.
         if committed.is_ok() {
             self.kernels.retain(|held, _| *held >= number);
             self.readiness.forget(number);
         }
         self.queue.set_functions(self.served_functions());
+
+        for index in renew {
+            let renewed = (|| -> Result<()> {
+                let runner = self.runners.get(index).ok_or_else(|| {
+                    Error::Invariant(format!("the worker holds no runner {index}"))
+                })?;
+                let graphs = runner.graphs();
+                let instances = (
+                    runner.capturer(graphs.beside()?)?,
+                    runner.capturer(super::planning(runner.as_ref())?)?,
+                );
+                self.capturer()?.renew(index, number, instances)
+            })();
+            if committed.is_ok() {
+                committed = renewed;
+            }
+        }
         committed
     }
 
@@ -2019,33 +2127,22 @@ impl Thread {
             .collect()
     }
 
-    /// Commits generation `number` on runner `index` ([`Thread::commit`]).
-    fn commit_runner(&mut self, index: usize, number: u64) -> Result<()> {
+    /// Commits generation `number` on runner `index` ([`Thread::commit`]), returning whether the
+    /// capture thread must renew its forward instances for this runner.
+    fn commit_runner(&mut self, index: usize, number: u64) -> Result<bool> {
         let runner = self
             .runners
             .get_mut(index)
             .ok_or_else(|| Error::Invariant(format!("the worker holds no runner {index}")))?;
-        // A runner whose graphs committed and kept a model releases it, and the capture thread
-        // captures later generations over instances of the model that serves.
+        // Complete fallible trial write-protection commit before irreversibly dropping the kept
+        // shape/generation so a refusal leaves the kept generation intact for rollback.
+        runner.commit_trial_protection(number)?;
         let reshaped = runner.commit_shape(number)?;
-        if !reshaped {
-            runner.graphs().commit(number)?;
-            let switched_model = runner.commit_model(number);
-            runner.commit_trial_protection(number)?;
-            if !switched_model {
-                return Ok(());
-            }
-        } else {
-            runner.commit_trial_protection(number)?;
+        if reshaped {
+            return Ok(true);
         }
-
-        let graphs = runner.graphs();
-        let instances = (
-            runner.capturer(graphs.beside()?)?,
-            runner.capturer(super::planning(runner.as_ref())?)?,
-        );
-        self.capturer.renew(index, number, instances)?;
-        Ok(())
+        runner.graphs().commit(number)?;
+        Ok(runner.commit_model(number))
     }
 
     /// Rolls generation `number` back on every runner: the capture thread examines no further
@@ -2065,30 +2162,42 @@ impl Thread {
                 .is_some_and(|(shaped, _)| shaped == number)
                 || runner.graphs().is_rollbackable(number)
         });
+        let mut rolled_back = Ok(());
         if rollbackable {
             // Cancel, retire, and drain any background work and stashed graphs of `number` on the
             // capture thread through `CaptureCoordinator` so all region leases held by rolled-back
-            // `Work::instances` drop before `WeightBinding::release_regions(number)`.
-            let _ = self.capturer.cancel_and_drain(number);
+            // `Work::instances` drop before `WeightBinding::release_regions(number)`. Never ignore
+            // a drain failure: surface it so callers do not release regions prematurely.
+            if let Err(error) = self
+                .capturer()
+                .and_then(|capturer| capturer.cancel_and_drain(number))
+            {
+                tracing::error!(
+                    device = ?self.device,
+                    generation = number,
+                    %error,
+                    "failed to drain capture thread during generation rollback"
+                );
+                rolled_back = Err(error);
+            }
             self.readiness
                 .fail(number, format!("generation {number} was rolled back"));
         }
 
         // A runner that switched to the generation's shape serves the kept one again; one that
         // prepared a shape gives it back, and its serving graphs end the generation beside them.
-        let mut rolled_back = Ok(());
+        // Always release trial write-protection even if shape/graph rollback failed.
         for runner in &mut self.runners {
-            // The model that served before the generation serves again with its graphs.
             runner.rollback_model(number);
-            let result = runner
+            let graphs_rolled = runner
                 .rollback_shape(number)
                 .and_then(|served| match served {
                     true => Ok(()),
                     false => runner.graphs().rollback(number),
-                })
-                .and_then(|()| runner.rollback_trial_protection(number));
+                });
+            let protection_rolled = runner.rollback_trial_protection(number);
             if rolled_back.is_ok() {
-                rolled_back = result;
+                rolled_back = graphs_rolled.and(protection_rolled);
             }
         }
 
@@ -2107,10 +2216,22 @@ impl Thread {
     }
 
     /// The generation the runners serve whole; a worker of no runner serves the one it started
-    /// with.
+    /// with. Refuses with [`Error::Invariant`] if runners disagree on their serving generation.
     fn serving(&self) -> Result<Arc<Generation>> {
         let number = match self.runners.first() {
-            Some(runner) => runner.graphs().generation(),
+            Some(first) => {
+                let expected = first.graphs().generation();
+                for (index, runner) in self.runners.iter().enumerate().skip(1) {
+                    let actual = runner.graphs().generation();
+                    if actual != expected {
+                        return Err(Error::Invariant(format!(
+                            "worker runners are split across generations: runner 0 serves \
+                             {expected}, runner {index} serves {actual}"
+                        )));
+                    }
+                }
+                expected
+            }
             None => self
                 .kernels
                 .keys()
@@ -2154,22 +2275,30 @@ impl Thread {
             return;
         };
 
-        let sticky =
-            platform::PrimaryContext::retain(device).and_then(|context| context.sticky_error());
-        if let Ok(Some(sticky)) = sticky {
-            tracing::error!(
-                device = device.0,
-                %sticky,
-                "the device's context has a sticky error; no further job is issued"
-            );
-            let subscribers = self
-                .fault
-                .settle(Status::Failed(Arc::new(sticky.clone())))
-                .unwrap_or_default();
-            self.sticky = Some(sticky);
-            self.close_launch_barriers();
-            for wake in subscribers {
-                wake();
+        match platform::PrimaryContext::retain(device).and_then(|context| context.sticky_error()) {
+            Ok(Some(sticky)) => {
+                tracing::error!(
+                    device = device.0,
+                    %sticky,
+                    "the device's context has a sticky error; no further job is issued"
+                );
+                let subscribers = self
+                    .fault
+                    .settle(Status::Failed(Arc::new(sticky.clone())))
+                    .unwrap_or_default();
+                self.sticky = Some(sticky);
+                self.close_launch_barriers();
+                for wake in subscribers {
+                    wake();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    device = device.0,
+                    %error,
+                    "failed to query device context for sticky error"
+                );
             }
         }
     }
@@ -2201,5 +2330,13 @@ impl Thread {
                     "no runner of this worker serves function {function:?}"
                 ))
             })
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // Dynamically closes every current runner's collective launch barriers on panic/unwind so
+        // peer ranks waiting on barriers added after startup (e.g. reshape/remodel) wake promptly.
+        self.close_launch_barriers();
     }
 }

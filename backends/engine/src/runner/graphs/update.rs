@@ -397,7 +397,15 @@ impl Graph {
         let Some(executable) = self.executable.as_mut() else {
             return Ok(());
         };
-        self.costs.bytes = bytes;
+        if let Some(known) = bytes {
+            let first = executable.renewed().is_none();
+            let began = std::time::Instant::now();
+            if executable.refresh()? && first {
+                self.costs.instantiate = began.elapsed();
+                self.costs.bytes = Some(known);
+            }
+            return Ok(());
+        }
         executable.refresh_costs(device, &mut self.costs)
     }
 
@@ -740,7 +748,8 @@ impl Graphs {
     /// the current step stamp, or `None` when a valid graph is already installed.
     pub(crate) fn needs_capture(&self, bucket: &Bucket) -> Option<u64> {
         let state = self.state.borrow();
-        let bid = state.lookup_bucket(bucket).unwrap_or(u64::MAX);
+        // Dense interned bucket ids start at 0, so `BucketId::MAX` is guaranteed un-interned.
+        let bid = state.lookup_bucket(bucket).unwrap_or(BucketId::MAX);
         state.lifecycle.needs_capture(bid, state.stamp)
     }
 
@@ -1358,8 +1367,9 @@ impl Graphs {
             .graphs
             .keys()
             .filter(|(bucket, _)| holds(bucket) && state.chosen(bucket, state.stamp).is_some())
-            .map(|(bucket, _)| bucket.clone())
+            .map(|(bucket, _)| bucket)
             .min()
+            .cloned()
     }
 
     /// The captured buckets the serving generation serves from, in ascending order.
@@ -1392,36 +1402,80 @@ impl Graphs {
         let generation = generation.ok_or_else(|| {
             Error::Invariant(format!("bucket {bucket} has no captured graph to replay"))
         })?;
+        let key = (bucket.clone(), generation);
+
+        // Validate graph/executable presence and extract step/alignment metadata before releasing
+        // `self.state`, so neither lazy instantiation nor the collective launch barrier ever holds
+        // a `RefCell` borrow across blocking driver or peer waits.
+        let (needs_refresh, step, align) = {
+            let mut state = self.state.borrow_mut();
+            let graph = state.graphs.get(&key).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "bucket {bucket} has no graph of generation {generation} to replay"
+                ))
+            })?;
+            let (Some(executable), true) = (graph.executable.as_ref(), state.buffer.is_some())
+            else {
+                return Err(Error::State("the graph holds no executable to replay"));
+            };
+            (
+                executable.needs_refresh(),
+                state.step.take(),
+                state.align_step.take(),
+            )
+        };
+
+        // A graph instantiated at first replay (or renewed after CUPTI/storage changes) acquires
+        // the serving-priority background lane BEFORE entering the collective launch barrier so
+        // `cuGraphInstantiateWithFlags` cannot collide with another rank's live collective launch.
+        if needs_refresh {
+            let _bg = platform::driver_gate::enter_background("replay_refresh_costs");
+            let mut state = self.state.borrow_mut();
+            let graph = state.graphs.get_mut(&key).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "bucket {bucket} has no graph of generation {generation} to replay"
+                ))
+            })?;
+            let executable = graph
+                .executable
+                .as_mut()
+                .ok_or(Error::State("the graph holds no executable to replay"))?;
+            executable.refresh_costs(cuda.stream.device(), &mut graph.costs)?;
+        }
+
+        // Resolve the backend and enter the collective launch barrier BEFORE issuing H2D input
+        // copies onto `cuda.stream`, so a peer abort leaves zero stale writes on the stream.
+        let backend = backend(&cuda.stream)?;
+        let barrier = self
+            .launch_barrier
+            .borrow()
+            .as_ref()
+            .map(|(barrier, _)| Arc::clone(barrier));
+        let _launch_permit = match (align, barrier) {
+            (Some(align), Some(barrier)) => Some(barrier.enter(align)?),
+            _ => None,
+        };
 
         let mut state = self.state.borrow_mut();
+        let bid = state.lookup_bucket(bucket);
         let State {
+            lifecycle,
             graphs,
             buffer,
-            step,
-            align_step,
             launches,
             replays,
             uses,
             pending,
             ..
         } = &mut *state;
-        let graph = graphs
-            .get_mut(&(bucket.clone(), generation))
-            .ok_or_else(|| {
-                Error::Invariant(format!(
-                    "bucket {bucket} has no graph of generation {generation} to replay"
-                ))
-            })?;
+        let graph = graphs.get_mut(&key).ok_or_else(|| {
+            Error::Invariant(format!(
+                "bucket {bucket} has no graph of generation {generation} to replay"
+            ))
+        })?;
         let (Some(executable), Some(buffer)) = (graph.executable.as_mut(), buffer.as_mut()) else {
             return Err(Error::State("the graph holds no executable to replay"));
         };
-        // A graph is instantiated at its first replay, and an executable the process declared
-        // stale since its instantiation (a remapping of the storage it addresses, a change of
-        // how CUPTI traces graphs) again before this launch, and no other bucket's with it. The
-        // first instantiation states the costs: its host time, and the device memory a graph
-        // takes beside its region, what two generations' graphs of a bucket hold together until
-        // the commit.
-        executable.refresh_costs(cuda.stream.device(), &mut graph.costs)?;
 
         // The copies and the launch return their leases behind one point, after the launch.
         let mut held = self.launch_leases(cuda)?;
@@ -1434,19 +1488,6 @@ impl Graphs {
         )?)?;
         buffer.release(slot, &cuda.stream)?;
 
-        // Resolve the backend before entering the collective launch barrier so nothing fallible
-        // runs between acquiring the collective submission gate and calling `cuGraphLaunch`.
-        let step = step.take();
-        let backend = backend(&cuda.stream)?;
-
-        // Align all local ranks of a TP group or expert union right before `cuGraphLaunch` and
-        // exclude driver-syncing CUDA calls (`cuGraphInstantiateWithFlags`, `cuMemUnmap`, deferred
-        // frees) across the collective submission window.
-        let _launch_permit = match (align_step.take(), self.launch_barrier.borrow().as_ref()) {
-            (Some(align), Some((barrier, _))) => Some(barrier.enter(align)?),
-            _ => None,
-        };
-
         // The backend launches the recording on the stream of the context installed here.
         let _guard = cuda.launching.enter();
         if let Some(step_id) = step {
@@ -1458,12 +1499,18 @@ impl Graphs {
         launched??;
         cuda.traced_forward()?;
         cuda.done.record(&cuda.stream)?;
+        // Record the first launch of this graph handle in `GraphLifecycle` so `evict_unused` sees
+        // accurate `rec.launched` state without growing `stream_queue` per step.
+        if let Some(bid) = bid
+            && let Some(&gid) = lifecycle.active.get(&(bid, generation))
+            && lifecycle.graphs.get(&gid).is_some_and(|rec| !rec.launched)
+        {
+            let _ = lifecycle.launch_graph(gid);
+        }
         *launches += executable.kernel_nodes();
         *replays += 1;
         *uses.entry(bucket.clone()).or_default() += 1;
-        *pending
-            .entry((bucket.clone(), Some(generation)))
-            .or_default() += 1;
+        *pending.entry((key.0, Some(key.1))).or_default() += 1;
 
         Ok(graph.outputs.clone())
     }
@@ -1757,7 +1804,7 @@ impl State {
     /// The generation a step of `bucket` stamped with kernel generation `stamp` computes at:
     /// delegates directly to [`GraphLifecycle::computes_at`].
     pub(super) fn computes_at(&self, bucket: &Bucket, stamp: Option<u64>) -> u64 {
-        let bid = self.lookup_bucket(bucket).unwrap_or(u64::MAX);
+        let bid = self.lookup_bucket(bucket).unwrap_or(BucketId::MAX);
         self.lifecycle.computes_at(bid, stamp)
     }
 }
