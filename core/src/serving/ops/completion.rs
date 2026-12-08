@@ -362,7 +362,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Finished { launch, rows, outcomes } = finished;
+        let launch = finished.launch;
+        let rows = finished.rows;
+        let outcomes = finished.outcomes;
         let group = launch.group();
         let step = launch.step();
         if !self.scheduler.finishes_oldest(step, group) {

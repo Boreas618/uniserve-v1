@@ -139,7 +139,7 @@
 //! }
 //! ```
 //!
-//! The machine assumes three facts of its backend: H1 (chain digests do not
+//! The machine assumes four facts of its backend: H1 (chain digests do not
 //! collide), E1 (the executor applies the buffer pool's placement of a step's positions before
 //! the step's `Launch` runs), E2 (`Launch::finished` is reported only after every rank of the
 //! group ended the batch), and E3 (`Launch::lost` is reported only once no rank of the group
@@ -1447,6 +1447,12 @@ pub(crate) enum PendingWork {
         group: GroupId,
         blocks: Vec<(usize, Key)>,
         next: usize,
+    },
+    /// Bulk `Input::Loaded` (`blocks` popped from the back; admits `request` once empty).
+    LoadBlocks {
+        group: GroupId,
+        request: Option<RequestId>,
+        blocks: Vec<(usize, Key)>,
     },
 }
 

@@ -210,20 +210,18 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Arrival {
-            request,
-            prompt,
-            seed,
-            stop,
-            home,
-            inputs,
-            salt,
-            skip_reading_prefix_cache,
-            no_write,
-            continues,
-            import,
-            chain,
-        } = arrival;
+        let request = arrival.request;
+        let prompt = arrival.prompt;
+        let seed = arrival.seed;
+        let stop = arrival.stop;
+        let home = arrival.home;
+        let inputs = arrival.inputs;
+        let salt = arrival.salt;
+        let skip_reading_prefix_cache = arrival.skip_reading_prefix_cache;
+        let no_write = arrival.no_write;
+        let continues = arrival.continues;
+        let import = arrival.import;
+        let chain = arrival.chain;
         // An import names positions of the prompt.
         let imports_within = match import {
             Some(through) => through <= prompt.len(),
@@ -355,7 +353,6 @@ impl Serving {
             self.requests.take(ReqInput::Mapped { request, prefix });
             self.drain_requests(End::Refused);
         }
-        let ghost recorded = *self;
         proof {
             assert(!before.requests.records_spec().dom().contains(request));
             let r = self.requests.records_spec()[request];
@@ -385,13 +382,11 @@ impl Serving {
         }
 
         // The slot's entry, and the request's number.
-        let ghost unextended = *self;
         self.extend_entries(slot);
         let import_top = match import {
             Some(through) => through,
             None => 0,
         };
-        let ghost extended = *self;
         self.put_entry(slot, Some(Entry {
             id: request,
             group: home,
@@ -428,14 +423,11 @@ impl Serving {
             None => self.ask_next(slot),
         }
     }
-}
 
-impl Serving {
     /// The arrival of `request`, registered waiting in `Contexts` slot `slot` (free before the
-    /// arrival `pre`), whose start the host tier's blocks `digests` would deepen: `Requests`
-    /// admits its record, which is not mounted and reaches no position, the backend learns it is
-    /// admitted ([`Admit`]), and the pool is asked to load the blocks
-    /// ([`Load`]). It is admitted in `Contexts` once they are loaded ([`Load::loaded`]).
+    /// arrival `pre`): `Requests` admits its record, which is not mounted and reaches no
+    /// position, the backend learns it is admitted ([`Admit`]), and the pool is asked for
+    /// `asked` ([`List`] or [`Load`]). It is admitted in `Contexts` once that answer arrives.
     pub(super) fn arrive_waiting(
         &mut self,
         request: RequestId,
@@ -482,7 +474,6 @@ impl Serving {
         }
 
         // The slot's entry, and the request's number.
-        let ghost unextended = *self;
         self.extend_entries(slot);
         self.put_entry(slot, Some(Entry {
             id: request,

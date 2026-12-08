@@ -378,7 +378,7 @@ impl Serving {
 
     /// Once a lending drain's deadline passed, holds and lends running requests: in rolling-wave
     /// mode (`fallback.is_some() && !fallback_passed()`), holds and lends only requests selected
-    /// in `self.wave_active` (at most `1` for Wave 1, `2` thereafter) while all other running
+    /// in `self.wave.active` (at most `spec_wave_limit()`) while all other running
     /// requests keep decoding; once `fallback_passed()` (or `fallback.is_none()`), holds and lends
     /// every remaining running request at once.
     pub(super) fn lend_due(&mut self)

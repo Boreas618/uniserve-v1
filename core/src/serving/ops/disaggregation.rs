@@ -110,7 +110,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Lent { request, slot, taken } = lent;
+        let request = lent.request;
+        let slot = lent.slot;
+        let taken = lent.taken;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             self.refuse();
             proof {
@@ -161,7 +163,6 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
@@ -245,7 +246,10 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Imported { request, slot, top, tokens } = imported;
+        let request = imported.request;
+        let slot = imported.slot;
+        let top = imported.top;
+        let tokens = imported.tokens;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             self.refuse();
             proof {
