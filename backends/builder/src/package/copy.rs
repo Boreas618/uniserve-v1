@@ -75,6 +75,9 @@ impl Store {
     /// The tree of the source of digest `digest`, verified; `None` when the host holds none, or
     /// one that does not verify. The caller holds the tree ([`seal::hold_tree`]).
     fn tree(&self, digest: &str) -> anyhow::Result<Option<Tree>> {
+        if digest.is_empty() {
+            return Ok(None);
+        }
         let path = self.tree_path(digest);
         let bytes = match seal::read_file(&path, &seal::source_copy(digest)) {
             Ok(bytes) => bytes,
@@ -345,6 +348,9 @@ fn placement<'tree>(
 /// The cache directory is not stated, `directory` is not an absolute path, or the tree cannot be
 /// read.
 pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
+    if digest.is_empty() {
+        return Ok(false);
+    }
     let store = Store::host()?;
     let key = (digest.to_owned(), directory.to_owned());
     let verified = VERIFIED.get_or_init(Default::default);
@@ -415,6 +421,9 @@ pub fn read(digest: &str, directory: &Path) -> anyhow::Result<BTreeMap<String, V
 ///
 /// The cache directory is not stated, or the tree cannot be read.
 pub fn tree(digest: &str) -> anyhow::Result<Option<Tree>> {
+    if digest.is_empty() {
+        return Ok(None);
+    }
     let store = Store::host()?;
     let _held = seal::hold_tree(&store.tree_path(digest), false)
         .with_context(|| format!("holding the tree of {digest}"))?;
