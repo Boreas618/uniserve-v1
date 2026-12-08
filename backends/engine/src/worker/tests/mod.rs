@@ -1563,46 +1563,18 @@ fn profiled_skips_uncaptured_cold_buckets_for_model_updates() {
     // buckets. `profiled()` must still profile all 5 buckets for `fits`, but emit ONLY the 2
     // held buckets into `changed` so `Change::Model` never blasts uncaptured cold buckets.
     let mut held = std::collections::BTreeMap::new();
-    let capture_inst = Box::new(LoggingRunner {
-        name: "cap",
-        functions: runner.functions.clone(),
-        buckets: runner.buckets.clone(),
-        graphs: Graphs::meta(Arc::clone(&kernels), INPUTS),
-        table: runner.table.clone(),
-        gain: runner.gain.clone(),
-        log: Arc::clone(&log),
-        held: None,
-        regions: runner.regions.clone(),
-        in_flight: None,
-        launched: Vec::new(),
-        writes: None,
-        meets: None,
-        page_work: None,
-        on_drop: None,
-    });
-    let plan_inst = Box::new(LoggingRunner {
-        name: "plan",
-        functions: runner.functions.clone(),
-        buckets: runner.buckets.clone(),
-        graphs: Graphs::meta(Arc::clone(&kernels), INPUTS),
-        table: runner.table.clone(),
-        gain: runner.gain.clone(),
-        log: Arc::clone(&log),
-        held: None,
-        regions: runner.regions.clone(),
-        in_flight: None,
-        launched: Vec::new(),
-        writes: None,
-        meets: None,
-        page_work: None,
-        on_drop: None,
-    });
+    let capture_inst = runner
+        .capturer(Graphs::meta(Arc::clone(&kernels), INPUTS))
+        .unwrap();
+    let plan_inst = runner
+        .capturer(Graphs::meta(Arc::clone(&kernels), INPUTS))
+        .unwrap();
     let (l16, _) = capture_inst
-        .graphs
+        .graphs()
         .forward_launches(&*capture_inst, &Bucket::decode(16, true), &kernels)
         .unwrap();
     let (l8, _) = capture_inst
-        .graphs
+        .graphs()
         .forward_launches(&*capture_inst, &Bucket::decode(8, true), &kernels)
         .unwrap();
     held.insert(Bucket::decode(16, true), l16);
@@ -1623,6 +1595,49 @@ fn profiled_skips_uncaptured_cold_buckets_for_model_updates() {
         changed_buckets,
         vec![Bucket::decode(16, true), Bucket::decode(8, true)]
     );
+}
+
+#[test]
+fn failed_switch_rolls_back_earlier_runners_without_splitting_generation() {
+    let log = Log::default();
+    let (worker, kernels) = worker(&["a", "b"], &log);
+    let gen2 = replacing(&kernels, 2, "elementwise_binary");
+
+    output_of(&worker.prepare(Arc::clone(&gen2), Change::Kernels).unwrap());
+    output_of(&worker.ready(2, None));
+
+    // Roll back generation 2 on runner 1 alone so runner 0 is ready while runner 1 cannot switch.
+    output_of(
+        &worker
+            .control(
+                "rollback-runner-1",
+                Box::new(|runners| runners[1].graphs().rollback(2)),
+            )
+            .unwrap(),
+    );
+
+    // Pre-validation in `switch_buckets`: runner 1's missing generation fails before mutating
+    // runner 0's valid bucket.
+    let bad_switch = worker
+        .switch_buckets(
+            2,
+            vec![(0, Bucket::decode(8, true)), (1, Bucket::decode(8, true))],
+        )
+        .unwrap();
+    assert!(matches!(bad_switch.wait(), Status::Failed(_)));
+
+    // Compensating rollback in `switch`: runner 0 switches to gen 2, runner 1 fails, and runner 0
+    // is rolled back to gen 1 so no split generation remains across runners.
+    let failed_switch = worker.switch(2).unwrap();
+    assert!(matches!(failed_switch.wait(), Status::Failed(_)));
+
+    // Both runners must unanimously serve gen 1 again, accepting batches and a fresh generation 3.
+    output_of(&worker.submit(1, batch(1, "decode", 2)).unwrap());
+    let gen3 = replacing(&kernels, 3, "elementwise_binary");
+    output_of(&worker.prepare(Arc::clone(&gen3), Change::Kernels).unwrap());
+    output_of(&worker.ready(3, None));
+    output_of(&worker.switch(3).unwrap());
+    output_of(&worker.commit(3).unwrap());
 }
 
 mod group;

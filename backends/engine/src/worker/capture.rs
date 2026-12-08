@@ -256,8 +256,17 @@ impl Capturer {
                 // The device's context stays current on the thread, as on its worker's: a native
                 // module reads the device from the runtime.
                 let context = device.map(platform::PrimaryContext::retain);
+                if let Some(Err(error)) = &context {
+                    tracing::error!(?device, %error, "capture thread could not retain device context");
+                }
                 let _current = match &context {
-                    Some(Ok(context)) => context.enter().ok(),
+                    Some(Ok(context)) => match context.enter() {
+                        Ok(guard) => Some(guard),
+                        Err(error) => {
+                            tracing::error!(?device, %error, "capture thread could not enter device context");
+                            None
+                        }
+                    },
                     _ => None,
                 };
                 // The driver's host memory of what the thread captures and instantiates lies in
@@ -274,18 +283,15 @@ impl Capturer {
                 let mut deferred_work: VecDeque<Work> = VecDeque::new();
 
                 loop {
-                    while let Ok(pjob) = priority_rx.try_recv() {
-                        handle_priority(
-                            pjob,
-                            device,
-                            (&mut instances, &mut trial_instances),
-                            None,
-                            (&work_rx, &mut deferred_work),
-                            &readiness_thread,
-                            (&mut used, &mut planned),
-                            &mut pending_drains,
-                        );
-                    }
+                    drain_priority(
+                        device,
+                        (&mut instances, &mut trial_instances),
+                        None,
+                        (&priority_rx, &work_rx, &mut deferred_work),
+                        &readiness_thread,
+                        (&mut used, &mut planned),
+                        &mut pending_drains,
+                    );
                     flush_drains(
                         &work_rx,
                         &mut deferred_work,
@@ -320,10 +326,22 @@ impl Capturer {
                             && !work.cancelled.load(Ordering::Acquire)
                             && !readiness_thread.is_bg_cancelled(generation)
                         {
-                            // A high-priority `Renew` was enqueued in the window before its
-                            // channel message arrived: yield and service `priority_rx` first.
+                            // A high-priority `Renew` was registered before its channel message
+                            // arrived; block on `priority_rx` instead of spinning.
                             deferred_work.push_front(work);
-                            std::thread::yield_now();
+                            let Ok(pjob) = priority_rx.recv() else {
+                                break;
+                            };
+                            handle_priority(
+                                pjob,
+                                device,
+                                (&mut instances, &mut trial_instances),
+                                None,
+                                (&work_rx, &mut deferred_work),
+                                &readiness_thread,
+                                (&mut used, &mut planned),
+                                &mut pending_drains,
+                            );
                         } else {
                             drop(work);
                         }
@@ -409,8 +427,9 @@ impl Capturer {
             pair,
             done,
         })?;
-        let _ = completed.recv();
-        Ok(())
+        completed.recv().map_err(|_| {
+            Error::State("the worker's capture thread stopped during instance renewal")
+        })
     }
 
     /// Synchronously obtains a captured graph for `(generation, key)`: returns immediately if the
@@ -449,8 +468,9 @@ impl Capturer {
         self.idle.notify();
         let (done, completed) = std::sync::mpsc::sync_channel(1);
         self.send_priority(PriorityJob::DrainGeneration { generation, done })?;
-        let _ = completed.recv();
-        Ok(())
+        completed.recv().map_err(|_| {
+            Error::State("the worker's capture thread stopped while draining a generation")
+        })
     }
 
     fn send_priority(&self, job: PriorityJob) -> Result<()> {
@@ -498,6 +518,34 @@ pub(super) fn deliver_captured(
         return true;
     }
     failed
+}
+
+/// Services every pending high-priority command currently queued on `priority_rx`.
+fn drain_priority(
+    device: Option<DeviceId>,
+    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
+    current_work: Option<&Work>,
+    (priority_rx, work_rx, deferred_work): (
+        &Receiver<PriorityJob>,
+        &Receiver<Work>,
+        &mut VecDeque<Work>,
+    ),
+    readiness: &Readiness,
+    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
+    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
+) {
+    while let Ok(pjob) = priority_rx.try_recv() {
+        handle_priority(
+            pjob,
+            device,
+            (instances, trial_instances),
+            current_work,
+            (work_rx, deferred_work),
+            readiness,
+            (used, planned),
+            pending_drains,
+        );
+    }
 }
 
 /// Handles one priority request on the capture thread. `DrainGeneration` requests whose target
@@ -706,18 +754,15 @@ fn capture(
         let mut total_nodes = 0_usize;
 
         for (key, plan) in retargets {
-            while let Ok(pjob) = priority_rx.try_recv() {
-                handle_priority(
-                    pjob,
-                    device,
-                    (instances, trial_instances),
-                    Some(&work),
-                    (work_rx, deferred_work),
-                    readiness,
-                    (used, planned),
-                    pending_drains,
-                );
-            }
+            drain_priority(
+                device,
+                (instances, trial_instances),
+                Some(&work),
+                (priority_rx, work_rx, deferred_work),
+                readiness,
+                (used, planned),
+                pending_drains,
+            );
             if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 break;
             }
@@ -732,18 +777,15 @@ fn capture(
             // and `cuGraphInstantiateWithFlags` so live serving collectives can interleave cleanly.
             let built = match templated {
                 Ok((mut graph, nodes, Some(inst_device))) => {
-                    while let Ok(pjob) = priority_rx.try_recv() {
-                        handle_priority(
-                            pjob,
-                            device,
-                            (instances, trial_instances),
-                            Some(&work),
-                            (work_rx, deferred_work),
-                            readiness,
-                            (used, planned),
-                            pending_drains,
-                        );
-                    }
+                    drain_priority(
+                        device,
+                        (instances, trial_instances),
+                        Some(&work),
+                        (priority_rx, work_rx, deferred_work),
+                        readiness,
+                        (used, planned),
+                        pending_drains,
+                    );
                     if work.cancelled.load(Ordering::Acquire)
                         || readiness.is_bg_cancelled(generation)
                     {
@@ -813,18 +855,15 @@ fn capture(
         };
 
         for index in order {
-            while let Ok(pjob) = priority_rx.try_recv() {
-                handle_priority(
-                    pjob,
-                    device,
-                    (instances, trial_instances),
-                    Some(&work),
-                    (work_rx, deferred_work),
-                    readiness,
-                    (used, planned),
-                    pending_drains,
-                );
-            }
+            drain_priority(
+                device,
+                (instances, trial_instances),
+                Some(&work),
+                (priority_rx, work_rx, deferred_work),
+                readiness,
+                (used, planned),
+                pending_drains,
+            );
             if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 break;
             }
@@ -887,7 +926,7 @@ fn capture(
                 }
             }
 
-            let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
+            let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
                 Some((capture, planning)) => capture_bucket(
                     device,
                     (&**capture, &**planning),
@@ -900,6 +939,12 @@ fn capture(
                     instances.len()
                 ))),
             };
+            let result = match outcome {
+                Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
+                Ok(CaptureOutcome::Kept) => Ok(None),
+                Ok(CaptureOutcome::Cancelled) => break,
+                Err(error) => Err(error),
+            };
             if deliver_captured(readiness, queue, generation, key, result) {
                 break;
             }
@@ -911,18 +956,15 @@ fn capture(
         let mut deferred: BTreeMap<usize, Vec<Bucket>> = BTreeMap::new();
         let mut stopped = false;
         for index in 0..work.buckets.len() {
-            while let Ok(pjob) = priority_rx.try_recv() {
-                handle_priority(
-                    pjob,
-                    device,
-                    (instances, trial_instances),
-                    Some(&work),
-                    (work_rx, deferred_work),
-                    readiness,
-                    (used, planned),
-                    pending_drains,
-                );
-            }
+            drain_priority(
+                device,
+                (instances, trial_instances),
+                Some(&work),
+                (priority_rx, work_rx, deferred_work),
+                readiness,
+                (used, planned),
+                pending_drains,
+            );
             if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 stopped = true;
                 break;
@@ -956,13 +998,22 @@ fn capture(
                     }
                 };
             if !*examined || held.is_some() || needs_planning {
-                let result = capture_bucket(
+                let outcome = capture_bucket(
                     device,
                     (&**primary, &**planning),
                     (*runner, bucket),
                     (held.as_ref(), *examined),
                     (&work, used, planned),
                 );
+                let result = match outcome {
+                    Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
+                    Ok(CaptureOutcome::Kept) => Ok(None),
+                    Ok(CaptureOutcome::Cancelled) => {
+                        stopped = true;
+                        break;
+                    }
+                    Err(error) => Err(error),
+                };
                 if deliver_captured(readiness, queue, generation, key, result) {
                     stopped = true;
                     break;
@@ -1017,48 +1068,47 @@ fn capture(
 
                 std::thread::scope(|scope| {
                     for (slot, extra) in extras.into_iter().enumerate() {
-                        let next_ref = &next;
-                        let failed_ref = &failed;
-                        let buckets_ref = &buckets;
+                        let run_worker = &run_worker;
                         let name = match device {
                             Some(d) => format!("capture-s{slot_id}-d{}-w{}", d.0, slot + 1),
                             None => format!("capture-s{slot_id}-host-w{}", slot + 1),
                         };
-                        let _ =
-                            std::thread::Builder::new()
-                                .name(name)
-                                .spawn_scoped(scope, move || {
-                                    let ctx = device.map(platform::PrimaryContext::retain);
-                                    let _entered = match &ctx {
-                                        Some(Ok(c)) => c.enter().ok(),
-                                        _ => None,
-                                    };
-                                    crate::heap::bind();
-                                    while !cancelled.load(Ordering::Acquire)
-                                        && !failed_ref.load(Ordering::Acquire)
-                                    {
-                                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                        let Some(bucket) = buckets_ref.get(idx) else {
-                                            break;
-                                        };
-                                        let result = capture_bucket_recorded(
-                                            device,
-                                            &*extra,
-                                            (runner, bucket),
-                                            kernels,
-                                        );
-                                        if deliver_captured(
-                                            readiness,
-                                            queue,
-                                            generation,
-                                            (runner, bucket.clone()),
-                                            result,
-                                        ) {
-                                            failed_ref.store(true, Ordering::Release);
-                                            break;
+                        if let Err(error) = std::thread::Builder::new()
+                            .name(name)
+                            .spawn_scoped(scope, move || {
+                                let ctx = device.map(platform::PrimaryContext::retain);
+                                if let Some(Err(error)) = &ctx {
+                                    tracing::error!(
+                                        ?device,
+                                        %error,
+                                        "parallel capture worker could not retain device context"
+                                    );
+                                }
+                                let _entered = match &ctx {
+                                    Some(Ok(c)) => match c.enter() {
+                                        Ok(guard) => Some(guard),
+                                        Err(error) => {
+                                            tracing::error!(
+                                                ?device,
+                                                %error,
+                                                "parallel capture worker could not enter device context"
+                                            );
+                                            None
                                         }
-                                    }
-                                });
+                                    },
+                                    _ => None,
+                                };
+                                crate::heap::bind();
+                                run_worker(&*extra);
+                            })
+                        {
+                            tracing::warn!(
+                                ?device,
+                                slot,
+                                %error,
+                                "failed to spawn parallel capture worker; primary thread will drain remaining buckets"
+                            );
+                        }
                     }
                     run_worker(&**primary);
                 });
@@ -1113,22 +1163,30 @@ fn capture_bucket_recorded(
     Ok(Some(graph))
 }
 
-/// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
-/// graph it serves from. A bucket the generation `examined` already (every bucket of a warm-up,
-/// whose launches the start's profile pass states, and one a generation of another model
+/// Outcome of examining and capturing one background bucket, distinguishing an unchanged kept
+/// graph from a background cancellation so cancelled work is never installed as "kept".
+enum CaptureOutcome {
+    Captured(Box<Graph>),
+    Kept,
+    Cancelled,
+}
+
+/// The result of one bucket: its graph under `work`'s generation, [`CaptureOutcome::Kept`] when
+/// it keeps the graph it serves from, or [`CaptureOutcome::Cancelled`] when background work was
+/// cancelled before completing. A bucket the generation `examined` already (every bucket of a
+/// warm-up, whose launches the start's profile pass states, and one a generation of another model
 /// profiled) is captured without another examination. A bucket is planned first when it
 /// launches a native kernel whose first use was not planned on the device (`used`), when it is
 /// captured over the generation's own instances, or when it was never planned on the device
 /// (`planned`): its planning builds the plans native modules make for its shapes, which a
-/// capture does not build. The kernels and the bucket it planned are recorded there. A warm-up
-/// bucket that needs planning fails instead: the rank's load planned every one.
+/// capture does not build. The kernels and the bucket it planned are recorded there.
 fn capture_bucket(
     device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): (usize, &Bucket),
     (held, examined): (Option<&Launches>, bool),
     (work, used, planned): (&Work, &mut FirstUses, &mut BTreeSet<Key>),
-) -> Result<Option<Graph>> {
+) -> Result<CaptureOutcome> {
     let generation = work.kernels.number();
     let began = Instant::now();
 
@@ -1137,7 +1195,7 @@ fn capture_bucket(
     let captured = examined || graphs.examine(capture, bucket, held, serving, &work.kernels)?;
     let examined = began.elapsed();
     if !captured && !work.recapture {
-        return Ok(None);
+        return Ok(CaptureOutcome::Kept);
     }
 
     let began = Instant::now();
@@ -1152,7 +1210,7 @@ fn capture_bucket(
         let Some(_bg) =
             platform::driver_gate::try_enter_background("capture_plan", &work.cancelled)
         else {
-            return Ok(None);
+            return Ok(CaptureOutcome::Cancelled);
         };
         planning.graphs().plan(planning, bucket, &work.kernels)?;
         drop(_bg);
@@ -1172,7 +1230,7 @@ fn capture_bucket(
         let Some(_bg) =
             platform::driver_gate::try_enter_background("capture_record", &work.cancelled)
         else {
-            return Ok(None);
+            return Ok(CaptureOutcome::Cancelled);
         };
         registry::take_crossings();
         let captured = capture.graphs().capture(capture, bucket, &work.kernels)?;
@@ -1187,18 +1245,18 @@ fn capture_bucket(
     // serving, so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor
     // a driver call that waits for the driver's resource lock runs on the serving thread at the
     // switch. The device bytes it takes are those its serving graph's instantiation took, stated
-    // with no driver call; they lie in the rank's standing update room. A warm-up's graphs are
+    // with no NVML query; they lie in the rank's standing update room. A warm-up's graphs are
     // instantiated by the worker once every one is installed (`Worker::instantiate`).
     let began = Instant::now();
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
-        (true, Some(device), Some(_)) => {
+        (true, Some(device), Some(bytes)) => {
             let Some(_bg) =
                 platform::driver_gate::try_enter_background("capture_instantiate", &work.cancelled)
             else {
-                return Ok(None);
+                return Ok(CaptureOutcome::Cancelled);
             };
-            graph.instantiate(device, None)?;
+            graph.instantiate(device, Some(bytes))?;
             drop(_bg);
             true
         }
@@ -1222,7 +1280,7 @@ fn capture_bucket(
         instantiate_ms,
         "a bucket was captured beside the serving graphs"
     );
-    Ok(Some(graph))
+    Ok(CaptureOutcome::Captured(Box::new(graph)))
 }
 
 /// Shared coordinator shell over the verified [`CaptureCoordinator`] state machine: tracks
@@ -1777,5 +1835,25 @@ mod tests {
 
         drop(cap_a);
         drop(cap_b);
+    }
+
+    #[test]
+    fn stopped_capturer_surfaces_state_error_on_cancel_and_drain() {
+        let (work_tx, work_rx) = crossbeam_channel::unbounded();
+        let (priority_tx, priority_rx) = crossbeam_channel::unbounded();
+        drop(work_rx);
+        drop(priority_rx);
+        let (idle, _idle_rx) = IdleSignal::new();
+        let readiness = Arc::new(Readiness::default());
+        readiness.begin(7, vec![(0, Bucket::decode(4, true))], 1, 1);
+
+        let capturer = Capturer {
+            work: Some(work_tx),
+            priority: Some(priority_tx),
+            readiness,
+            idle,
+            thread: None,
+        };
+        assert!(matches!(capturer.cancel_and_drain(7), Err(Error::State(_))));
     }
 }

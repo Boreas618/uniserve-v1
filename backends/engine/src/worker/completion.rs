@@ -84,10 +84,27 @@ impl Submission {
     }
 
     /// Waits until the submission completed and returns its status.
+    ///
+    /// Short-circuits immediately if this submission or any earlier peer fails or is cancelled,
+    /// avoiding blocking indefinitely on a faulted peer rank.
     pub(crate) fn wait(&self) -> Status<(BatchOutput, Vec<Request>), Fault> {
         let own = self.state.completion.wait();
-        let peers = self.peers.iter().map(Self::wait).collect();
-        joined_status(own, peers)
+        let Status::Success((mut output, mut requests)) = own else {
+            return own;
+        };
+        for peer in &self.peers {
+            match peer.wait() {
+                Status::Success((theirs, returned)) => {
+                    if let Err(error) = join_requests(&mut requests, returned)
+                        .and_then(|()| join_output(&mut output, theirs))
+                    {
+                        return Status::Failed(Arc::new(error));
+                    }
+                }
+                failed => return failed,
+            }
+        }
+        Status::Success((output, requests))
     }
 
     /// Waits at most `timeout` for the submission's completion.
@@ -100,22 +117,45 @@ impl Submission {
             .state
             .completion
             .wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        let Status::Success((mut output, mut requests)) = own else {
+            return Some(own);
+        };
 
-        let mut peers = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
-            peers.push(peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?);
+            let status = peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            match status {
+                Status::Success((theirs, returned)) => {
+                    if let Err(error) = join_requests(&mut requests, returned)
+                        .and_then(|()| join_output(&mut output, theirs))
+                    {
+                        return Some(Status::Failed(Arc::new(error)));
+                    }
+                }
+                failed => return Some(failed),
+            }
         }
-        Some(joined_status(own, peers))
+        Some(Status::Success((output, requests)))
     }
 
-    /// The submission's status, once every part completed.
+    /// The submission's status, once every part completed (or once a part failed/cancelled).
     pub(crate) fn status(&self) -> Option<Status<(BatchOutput, Vec<Request>), Fault>> {
         let own = self.state.completion.status()?;
-        let mut peers = Vec::with_capacity(self.peers.len());
+        let Status::Success((mut output, mut requests)) = own else {
+            return Some(own);
+        };
         for peer in &self.peers {
-            peers.push(peer.status()?);
+            match peer.status()? {
+                Status::Success((theirs, returned)) => {
+                    if let Err(error) = join_requests(&mut requests, returned)
+                        .and_then(|()| join_output(&mut output, theirs))
+                    {
+                        return Some(Status::Failed(Arc::new(error)));
+                    }
+                }
+                failed => return Some(failed),
+            }
         }
-        Some(joined_status(own, peers))
+        Some(Status::Success((output, requests)))
     }
 }
 
@@ -129,31 +169,6 @@ impl SubmissionState {
     }
 }
 
-/// The status of a job on every rank of its group, from this rank's (`own`) and the peers'
-/// ([`Submission::joined`]).
-fn joined_status(
-    own: Status<(BatchOutput, Vec<Request>), Fault>,
-    peers: Vec<Status<(BatchOutput, Vec<Request>), Fault>>,
-) -> Status<(BatchOutput, Vec<Request>), Fault> {
-    let Status::Success((mut output, mut requests)) = own else {
-        return own;
-    };
-
-    for peer in peers {
-        match peer {
-            Status::Success((theirs, returned)) => {
-                if let Err(error) = join_requests(&mut requests, returned) {
-                    let fault: Arc<Fault> = Arc::new(error);
-                    return Status::Failed(fault);
-                }
-                join_output(&mut output, theirs);
-            }
-            failed => return failed,
-        }
-    }
-    Status::Success((output, requests))
-}
-
 /// Joins `other`, another rank's output of the same batch, into `output`: each call `other`
 /// responded as failed where `output` responded to it as performed takes `other`'s response, and
 /// a call `other` responded to with an artifact where `output` holds none takes the artifact. A
@@ -163,7 +178,11 @@ fn joined_status(
 /// distinct tokens or layers (pipeline stages, sequence members, a tensor group's first rank),
 /// so the group's count of a layer is the sum of its ranks'. The rest of a rank's counters are
 /// its own and stay with it.
-fn join_output(output: &mut BatchOutput, other: BatchOutput) {
+///
+/// # Errors
+///
+/// [`Error::Invariant`] when both ranks returned non-empty call lists of different lengths.
+fn join_output(output: &mut BatchOutput, other: BatchOutput) -> Result<()> {
     if let Some(experts) = other
         .forward_stats
         .as_ref()
@@ -175,8 +194,19 @@ fn join_output(output: &mut BatchOutput, other: BatchOutput) {
             .get_or_insert_with(Default::default)
             .add_expert_tokens(experts);
     }
+    if other.calls.is_empty() {
+        return Ok(());
+    }
+    if output.calls.is_empty() {
+        output.calls = other.calls;
+        return Ok(());
+    }
     if other.calls.len() != output.calls.len() {
-        return;
+        return Err(Error::Invariant(format!(
+            "the ranks of a group returned {} and {} call outputs for one batch",
+            output.calls.len(),
+            other.calls.len()
+        )));
     }
 
     for (call, theirs) in output.calls.iter_mut().zip(other.calls) {
@@ -188,11 +218,12 @@ fn join_output(output: &mut BatchOutput, other: BatchOutput) {
             call.media_output = theirs.media_output;
         }
     }
+    Ok(())
 }
 
 /// Joins `other`, the requests another rank of the group returned for the same job, into
 /// `requests`: the same requests in the same order, of which a stamp is the largest either states
-/// for its group, and a copy's `Finish` failed when either failed.
+/// for its group, and a copy's `Finish` or move's `Moved` failed when either failed.
 fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
     if requests.len() != other.len() {
         return Err(Error::Invariant(format!(
@@ -209,10 +240,12 @@ fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
             )));
         }
 
-        if let (Request::Finish { ok, .. }, Request::Finish { ok: theirs, .. }) =
-            (&mut *request, &other)
-        {
-            *ok &= *theirs;
+        match (&mut *request, &other) {
+            (Request::Finish { ok, .. }, Request::Finish { ok: theirs, .. })
+            | (Request::Moved { ok, .. }, Request::Moved { ok: theirs, .. }) => {
+                *ok &= *theirs;
+            }
+            _ => {}
         }
         for &(group, sequence) in stamps(&other).into_iter().flatten() {
             add_stamp(request, group, sequence);
@@ -222,35 +255,39 @@ fn join_requests(requests: &mut [Request], other: Vec<Request>) -> Result<()> {
 }
 
 /// Whether `lhs` and `rhs` name the same buffer-pool request, ignoring their stamps and (for
-/// `Finish`) their `ok` flag — avoiding per-request cloning on the hot completion path.
+/// `Finish` and `Moved`) their `ok` flag — avoiding per-request cloning on the hot completion path.
+///
+/// Exhaustive over all [`Request`] variants so any future stamped variant must be handled here.
 fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
-    match (lhs, rhs) {
-        (Request::Detach { owner: a, .. }, Request::Detach { owner: b, .. }) => a == b,
-        (
-            Request::Release {
-                owner: a_o,
-                class: a_c,
-                at: a_at,
-                count: a_n,
-                ..
-            },
+    match lhs {
+        Request::Detach { owner: a, .. } => {
+            matches!(rhs, Request::Detach { owner: b, .. } if a == b)
+        }
+        Request::Release {
+            owner: a_o,
+            class: a_c,
+            at: a_at,
+            count: a_n,
+            ..
+        } => matches!(
+            rhs,
             Request::Release {
                 owner: b_o,
                 class: b_c,
                 at: b_at,
                 count: b_n,
                 ..
-            },
-        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_n == b_n,
-        (
-            Request::Commit {
-                owner: a_o,
-                class: a_c,
-                at: a_at,
-                key: a_k,
-                tokens: a_t,
-                ..
-            },
+            } if a_o == b_o && a_c == b_c && a_at == b_at && a_n == b_n
+        ),
+        Request::Commit {
+            owner: a_o,
+            class: a_c,
+            at: a_at,
+            key: a_k,
+            tokens: a_t,
+            ..
+        } => matches!(
+            rhs,
             Request::Commit {
                 owner: b_o,
                 class: b_c,
@@ -258,29 +295,29 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
                 key: b_k,
                 tokens: b_t,
                 ..
-            },
-        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_k == b_k && a_t == b_t,
-        (
-            Request::Lend {
-                owner: a_o,
-                lease: a_l,
-                ..
-            },
+            } if a_o == b_o && a_c == b_c && a_at == b_at && a_k == b_k && a_t == b_t
+        ),
+        Request::Lend {
+            owner: a_o,
+            lease: a_l,
+            ..
+        } => matches!(
+            rhs,
             Request::Lend {
                 owner: b_o,
                 lease: b_l,
                 ..
-            },
-        ) => a_o == b_o && a_l == b_l,
-        (
-            Request::Replicate {
-                owner: a_o,
-                class: a_c,
-                at: a_at,
-                from: a_f,
-                group: a_g,
-                ..
-            },
+            } if a_o == b_o && a_l == b_l
+        ),
+        Request::Replicate {
+            owner: a_o,
+            class: a_c,
+            at: a_at,
+            from: a_f,
+            group: a_g,
+            ..
+        } => matches!(
+            rhs,
             Request::Replicate {
                 owner: b_o,
                 class: b_c,
@@ -288,10 +325,32 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
                 from: b_f,
                 group: b_g,
                 ..
-            },
-        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_f == b_f && a_g == b_g,
-        (Request::Finish { copy: a, .. }, Request::Finish { copy: b, .. }) => a == b,
-        _ => lhs == rhs,
+            } if a_o == b_o && a_c == b_c && a_at == b_at && a_f == b_f && a_g == b_g
+        ),
+        Request::Moved { id: a_id, .. } => {
+            matches!(rhs, Request::Moved { id: b_id, .. } if a_id == b_id)
+        }
+        Request::Finish { copy: a, .. } => {
+            matches!(rhs, Request::Finish { copy: b, .. } if a == b)
+        }
+        Request::Attach { .. }
+        | Request::Pin { .. }
+        | Request::Clone { .. }
+        | Request::Evict { .. }
+        | Request::Load { .. }
+        | Request::Store { .. }
+        | Request::Save { .. }
+        | Request::Restore { .. }
+        | Request::Prefetch { .. }
+        | Request::List
+        | Request::Resize { .. }
+        | Request::Import { .. }
+        | Request::Grow { .. }
+        | Request::Reply { .. }
+        | Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::Take { .. } => lhs == rhs,
     }
 }
 
@@ -365,9 +424,11 @@ impl std::fmt::Debug for SubmissionState {
 /// register pair watching the group.
 pub struct Watermark {
     group: GroupId,
-    /// The group's verified [`Word`] paired with the shared-memory registers it writes into,
-    /// serialized under one lock so every value is published monotonically in order.
-    registers: Mutex<(Word, Vec<(QueuePair, usize)>)>,
+    /// The group's verified [`Word`], kept separate from the register doorbell lock so `completed()`
+    /// readers and non-advancing reports never wait behind `notify_registers()` syscalls.
+    word: Mutex<Word>,
+    /// Shared-memory registers published monotonically (`fetch_max`) once the floor advances.
+    registers: Mutex<Vec<(QueuePair, usize)>>,
     /// How many ranks report here (local workers plus peer links).
     ranks: usize,
     /// The memory trace's instance number for this watermark's ranks.
@@ -389,7 +450,8 @@ impl Watermark {
         );
         Arc::new(Self {
             group,
-            registers: Mutex::new((Word::new(ranks), registers)),
+            word: Mutex::new(Word::new(ranks)),
+            registers: Mutex::new(registers),
             ranks,
             traced: platform::trace::instance(),
         })
@@ -416,7 +478,7 @@ impl Watermark {
 
     /// The group's `completed` watermark: the smallest ended sequence over its ranks.
     pub fn completed(&self) -> u64 {
-        lock(&self.registers).0.word()
+        lock(&self.word).word()
     }
 
     /// Advances `rank`, a rank of this process, to the sequence carried by an observed
@@ -441,18 +503,26 @@ impl Watermark {
     }
 
     fn raise(&self, rank: usize, sequence: u64) {
-        let mut registers = lock(&self.registers);
-        let (rose, word) = registers.0.report(rank, sequence);
-        if rose {
-            // The memory trace states the report before the word it may raise is stored.
-            platform::trace::report(self.trace_rank(rank), sequence);
-        }
+        let word = {
+            let mut word = lock(&self.word);
+            let (rose, completed) = word.report(rank, sequence);
+            if rose {
+                // The memory trace states the report before any thread can store the word it
+                // raised into shared memory.
+                platform::trace::report(self.trace_rank(rank), sequence);
+            }
+            completed
+        };
 
         let Some(completed) = word else {
             return;
         };
-        for (pair, index) in &registers.1 {
-            pair.register(*index).store(completed, Ordering::Release);
+        let registers = lock(&self.registers);
+        for (pair, index) in &*registers {
+            // `fetch_max` keeps register publication strictly monotonic even if two floor-raising
+            // threads enter the notification lock out of order after releasing `self.word`.
+            pair.register(*index)
+                .fetch_max(completed, Ordering::Release);
             // A buffer pool asleep with requests waiting for this stamp wakes.
             pair.notify_registers();
         }
@@ -509,5 +579,96 @@ mod tests {
         // Ranks that return other requests for one job leave the group's response unknown.
         let diverged = completed(vec![release(5)]).joined(vec![completed(vec![])]);
         assert!(matches!(diverged.status(), Some(Status::Failed(_))));
+    }
+
+    #[test]
+    fn a_group_s_moved_requests_merge_stamps_and_combine_ok() {
+        let moved = |id, ok, stamp| Request::Moved {
+            id,
+            ok,
+            after: vec![(GroupId(3), stamp)],
+        };
+
+        let joined = completed(vec![moved(7, true, 5)]).joined(vec![
+            completed(vec![moved(7, false, 9)]),
+            completed(vec![moved(7, true, 6)]),
+        ]);
+        let Some(Status::Success((_, requests))) = joined.status() else {
+            panic!("joined Moved requests with different stamps must succeed");
+        };
+        assert_eq!(requests, [moved(7, false, 9)]);
+
+        // Distinct move IDs are a protocol divergence and must fail.
+        let diverged =
+            completed(vec![moved(7, true, 5)]).joined(vec![completed(vec![moved(8, true, 5)])]);
+        assert!(matches!(diverged.status(), Some(Status::Failed(_))));
+    }
+
+    #[test]
+    fn a_failed_submission_returns_immediately_without_waiting_on_pending_peers() {
+        let (own, own_state) = Submission::pending(SubmissionId(1));
+        let (peer_never_finishes, _peer_state) = Submission::pending(SubmissionId(2));
+        own_state.finish(Status::Failed(Arc::new(Error::State("rank 0 failed"))));
+
+        let joined = own.joined(vec![peer_never_finishes]);
+        assert!(matches!(joined.status(), Some(Status::Failed(_))));
+        assert!(matches!(
+            joined.wait_timeout(Duration::from_millis(50)),
+            Some(Status::Failed(_))
+        ));
+        assert!(matches!(joined.wait(), Status::Failed(_)));
+
+        // When rank 0 succeeds and peer 0 fails, peer 1 (still pending) must not block wait.
+        let (peer0, peer0_state) = Submission::pending(SubmissionId(3));
+        let (peer1_never_finishes, _peer1_state) = Submission::pending(SubmissionId(4));
+        peer0_state.finish(Status::Cancelled);
+        let joined_peer_cancel = completed(Vec::new()).joined(vec![peer0, peer1_never_finishes]);
+        assert!(matches!(
+            joined_peer_cancel.status(),
+            Some(Status::Cancelled)
+        ));
+        assert!(matches!(joined_peer_cancel.wait(), Status::Cancelled));
+    }
+
+    #[test]
+    fn join_output_rejects_mismatched_non_empty_call_counts_while_allowing_passing_rank() {
+        let call = |status| crate::batch::CallOutput {
+            status,
+            error_code: None,
+            error_message: None,
+            tokens: Vec::new(),
+            committed: 0,
+            token_logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
+            media_output: None,
+        };
+        let with_calls = |n| {
+            let (submission, state) = Submission::pending(SubmissionId(0));
+            state.finish(Status::Success((
+                BatchOutput {
+                    calls: (0..n).map(|_| call(CallStatus::Ok)).collect(),
+                    ..BatchOutput::default()
+                },
+                Vec::new(),
+            )));
+            submission
+        };
+
+        // Mismatched non-empty call counts fail instead of silently dropping peer errors.
+        let mismatched = with_calls(2).joined(vec![with_calls(1)]);
+        assert!(matches!(mismatched.status(), Some(Status::Failed(_))));
+
+        // Passing ranks (0 calls) still merge cleanly in either direction.
+        let adopted = with_calls(0).joined(vec![with_calls(2)]);
+        let Some(Status::Success((output, _))) = adopted.status() else {
+            panic!("passing rank must adopt computing peer's calls");
+        };
+        assert_eq!(output.calls.len(), 2);
+
+        let kept = with_calls(2).joined(vec![with_calls(0)]);
+        let Some(Status::Success((output, _))) = kept.status() else {
+            panic!("computing rank must keep calls when peer passes");
+        };
+        assert_eq!(output.calls.len(), 2);
     }
 }
