@@ -1,18 +1,17 @@
 //! The request records state machine of one scheduler's serving machine
 //! ([`crate::serving::Serving`]), which the engine's scheduler of a data-parallel rank runs. The
 //! durable record a request keeps across engines and epochs is the leader daemon's
-//! (`RequestEvents`, `backends/daemon/src/leader/migration.rs`), from which a replacement engine
-//! admits it again.
+//! (`RequestEvents`, `backends/daemon/src/leader/wal.rs`), from which a replacement engine admits
+//! it again.
 //!
 //! Aligned 1:1 with `tools/verification/requests/model/Requests.tla` and verified in place with
 //! Verus (zero `assume`, `admit`, `external_body`, or `unsafe`).
 //!
 //! Holds every request's immutable prompt tokens, RNG seed and stop facts, its append-only
-//! committed generated tokens, its committed context position, its durable block watermark, and
-//! named per-request model outputs (such as logprobs or reward values). The machine lives and ends
-//! with the engine process that holds it: a request whose steps were lost with the group computing
-//! them ([`Input::Lose`]) or whose contexts were preempted ([`Input::Preempt`]) is mounted again
-//! from its record within the same machine.
+//! committed generated tokens, its committed context position, and its durable block watermark.
+//! The machine lives and ends with the engine process that holds it: a request whose steps were
+//! lost with the group computing them ([`Input::Lose`]) or whose contexts were preempted
+//! ([`Input::Preempt`]) is mounted again from its record within the same machine.
 //!
 //! The stop facts ([`Stop`]) are values the protocol package stated for the request when it
 //! rendered it: the most and fewest tokens it generates, its end-of-sequence tokens, and whether
@@ -34,14 +33,11 @@
 //!   token that meets a stop fact, an ended record never runs again, and only an ended record is
 //!   forgotten.
 
-// Verus models checked subtraction directly via explicit branch guards rather than `saturating_sub`.
-#![allow(clippy::implicit_saturating_sub)]
-
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{FifoQueue, copy_vec};
 use crate::fault::RequestId;
 use crate::machine::Machine;
 
@@ -126,10 +122,18 @@ pub enum RecordState {
     Done,
 }
 
-/// Verified sorted, duplicate-free set of tensor-parallel rank IDs backed by `Vec<RankId>`.
+/// Inline capacity of [`RankSet`]: covers typical TP sizes (1..=8) with zero heap allocation.
+const INLINE_RANKS: usize = 8;
+
+/// Verified sorted, duplicate-free set of tensor-parallel rank IDs.
+///
+/// Stores up to [`INLINE_RANKS`] ranks inline so per-token provenance cloning avoids heap
+/// allocation in all common TP configurations, spilling to `overflow` when larger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankSet {
-    items: Vec<RankId>,
+    inline: [RankId; INLINE_RANKS],
+    inline_len: usize,
+    overflow: Vec<RankId>,
 }
 
 impl Default for RankSet {
@@ -220,21 +224,95 @@ proof fn lemma_sorted_unique_eq_iff_set_eq(a: Seq<RankId>, b: Seq<RankId>)
     }
 }
 
+proof fn lemma_sorted_insert_set(old_seq: Seq<RankId>, new_seq: Seq<RankId>, pos: int, rank: RankId)
+    requires
+        forall|i: int, j: int| 0 <= i < j < old_seq.len() ==> old_seq[i] < old_seq[j],
+        0 <= pos <= old_seq.len(),
+        forall|k: int| 0 <= k < pos ==> old_seq[k] < rank,
+        pos < old_seq.len() ==> rank < old_seq[pos],
+        new_seq.len() == old_seq.len() + 1,
+        forall|k: int| 0 <= k < pos ==> new_seq[k] == old_seq[k],
+        new_seq[pos] == rank,
+        forall|k: int| pos < k < new_seq.len() ==> new_seq[k] == old_seq[k - 1],
+    ensures
+        !old_seq.to_set().contains(rank),
+        forall|a: int, b: int| 0 <= a < b < new_seq.len() ==> new_seq[a] < new_seq[b],
+        new_seq.to_set() =~= old_seq.to_set().insert(rank),
+{
+    assert(!old_seq.to_set().contains(rank)) by {
+        if old_seq.to_set().contains(rank) {
+            let k = choose|k: int| 0 <= k < old_seq.len() && old_seq[k] == rank;
+            if k < pos {
+                assert(old_seq[k] < rank);
+            } else if k == pos {
+                assert(rank < old_seq[k]);
+            } else {
+                assert(old_seq[pos] < old_seq[k]);
+            }
+        }
+    };
+    assert forall|a: int, b: int| 0 <= a < b < new_seq.len() implies new_seq[a] < new_seq[b] by {
+        if a == pos {
+            if b == pos + 1 {
+                assert(new_seq[b] == old_seq[pos]);
+            } else {
+                assert(old_seq[pos] < old_seq[b - 1]);
+            }
+        } else if b == pos {
+            assert(a < pos);
+        } else if b < pos {
+            assert(new_seq[a] == old_seq[a]);
+            assert(new_seq[b] == old_seq[b]);
+        } else if a > pos {
+            assert(new_seq[a] == old_seq[a - 1]);
+            assert(new_seq[b] == old_seq[b - 1]);
+        } else {
+            assert(new_seq[a] == old_seq[a]);
+            assert(new_seq[b] == old_seq[b - 1]);
+        }
+    };
+    assert forall|x: RankId| new_seq.to_set().contains(x) <==> old_seq.to_set().insert(rank).contains(x) by {
+        if new_seq.to_set().contains(x) {
+            let k = choose|k: int| 0 <= k < new_seq.len() && new_seq[k] == x;
+            if k == pos {
+                assert(x == rank);
+            } else {
+                let ok = if k < pos { k } else { k - 1 };
+                assert(old_seq[ok] == x);
+            }
+        }
+        if x == rank {
+            assert(new_seq[pos] == rank);
+        } else if old_seq.to_set().contains(x) {
+            let ok = choose|ok: int| 0 <= ok < old_seq.len() && old_seq[ok] == x;
+            let nk = if ok < pos { ok } else { ok + 1 };
+            assert(new_seq[nk] == x);
+        }
+    };
+}
+
 impl RankSet {
-    /// Strictly increasing order (implies pairwise distinctness and canonical representation).
+    /// Backing sorted sequence.
+    pub closed spec fn seq_view(&self) -> Seq<RankId> {
+        if self.overflow@.len() > 0 {
+            self.overflow@
+        } else {
+            self.inline@.subrange(0, self.inline_len as int)
+        }
+    }
+
+    /// Strictly increasing order and canonical inline/overflow representation.
     pub closed spec fn wf(&self) -> bool {
-        forall|i: int, j: int|
-            0 <= i < j < self.items@.len() ==> self.items@[i] < self.items@[j]
+        &&& self.inline_len <= INLINE_RANKS
+        &&& (self.overflow@.len() > 0 ==> self.inline_len == 0 && self.overflow@.len() > INLINE_RANKS)
+        &&& (forall|k: int| self.inline_len <= k < INLINE_RANKS ==> self.inline@[k] == 0)
+        &&& (forall|i: int, j: int|
+            0 <= i < j < self.seq_view().len() ==> self.seq_view()[i] < self.seq_view()[j])
     }
 
     /// Abstract mathematical set of ranks.
     pub closed spec fn set_view(&self) -> Set<RankId> {
-        self.items@.to_set()
-    }
-
-    /// Backing sorted sequence.
-    pub closed spec fn seq_view(&self) -> Seq<RankId> {
-        self.items@
+        self.seq_view().to_set()
     }
 
     /// Creates an empty rank set.
@@ -244,8 +322,13 @@ impl RankSet {
             res.set_view() =~= Set::empty(),
             res.seq_view().len() == 0,
     {
-        let res = Self { items: Vec::new() };
+        let res = Self {
+            inline: [0, 0, 0, 0, 0, 0, 0, 0],
+            inline_len: 0,
+            overflow: Vec::new(),
+        };
         proof {
+            assert(res.seq_view() =~= Seq::empty());
             assert(res.set_view() =~= Set::empty());
         }
         res
@@ -253,10 +336,31 @@ impl RankSet {
 
     /// Number of ranks in the set.
     pub fn len(&self) -> (res: usize)
+        requires
+            self.wf(),
         ensures
             res as nat == self.seq_view().len(),
     {
-        self.items.len()
+        if self.overflow.is_empty() {
+            self.inline_len
+        } else {
+            self.overflow.len()
+        }
+    }
+
+    /// Element at sorted index `i`.
+    fn at(&self, i: usize) -> (res: RankId)
+        requires
+            self.wf(),
+            (i as int) < self.seq_view().len(),
+        ensures
+            res == self.seq_view()[i as int],
+    {
+        if self.overflow.is_empty() {
+            self.inline[i]
+        } else {
+            self.overflow[i]
+        }
     }
 
     /// Whether the rank set is empty.
@@ -267,12 +371,13 @@ impl RankSet {
             res <==> self.set_view().is_empty(),
             res <==> self.seq_view().len() == 0,
     {
-        let res = self.items.is_empty();
+        let res = self.inline_len == 0 && self.overflow.is_empty();
         proof {
             if !res {
-                assert(self.items@.len() > 0);
-                assert(self.set_view().contains(self.items@[0]));
+                assert(self.seq_view().len() > 0);
+                assert(self.set_view().contains(self.seq_view()[0]));
             } else {
+                assert(self.seq_view() =~= Seq::empty());
                 assert(self.set_view() =~= Set::empty());
             }
         }
@@ -286,17 +391,20 @@ impl RankSet {
         ensures
             res <==> self.set_view().contains(rank),
     {
-        let n = self.items.len();
+        let n = self.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.wf(),
                 0 <= i <= n,
-                n == self.items@.len(),
-                forall|k: int| 0 <= k < i ==> self.items@[k] != rank,
+                n == self.seq_view().len(),
+                forall|k: int| 0 <= k < i ==> self.seq_view()[k] != rank,
             decreases n - i,
         {
-            if self.items[i] == rank {
+            if self.at(i) == rank {
+                proof {
+                    assert(self.seq_view()[i as int] == rank);
+                }
                 return true;
             }
             i += 1;
@@ -314,81 +422,110 @@ impl RankSet {
             final(self).set_view() =~= old(self).set_view().insert(rank),
             !res ==> final(self).seq_view() =~= old(self).seq_view(),
     {
-        let n = self.items.len();
+        let n = self.len();
         let mut pos: usize = 0;
-        while pos < n && self.items[pos] < rank
+        while pos < n && self.at(pos) < rank
             invariant
                 self.wf(),
                 0 <= pos <= n,
-                n == self.items@.len(),
-                forall|k: int| 0 <= k < pos ==> self.items@[k] < rank,
+                n == self.seq_view().len(),
+                forall|k: int| 0 <= k < pos ==> self.seq_view()[k] < rank,
             decreases n - pos,
         {
             pos += 1;
         }
-        if pos < n && self.items[pos] == rank {
+        if pos < n && self.at(pos) == rank {
             proof {
                 assert(old(self).set_view().contains(rank));
                 assert(final(self).set_view() =~= old(self).set_view().insert(rank));
             }
             return false;
         }
-        self.items.insert(pos, rank);
+        if !self.overflow.is_empty() {
+            self.overflow.insert(pos, rank);
+            proof {
+                lemma_sorted_insert_set(old(self).seq_view(), self.seq_view(), pos as int, rank);
+            }
+            return true;
+        }
+        if self.inline_len < INLINE_RANKS {
+            let mut next: [RankId; INLINE_RANKS] = [0, 0, 0, 0, 0, 0, 0, 0];
+            let mut i: usize = 0;
+            while i < pos
+                invariant
+                    self.wf(),
+                    self.overflow@.len() == 0,
+                    self.inline_len < INLINE_RANKS,
+                    0 <= i <= pos <= self.inline_len,
+                    forall|k: int| 0 <= k < i ==> next@[k] == self.inline@[k],
+                    forall|k: int| i <= k < INLINE_RANKS ==> next@[k] == 0,
+                decreases pos - i,
+            {
+                next[i] = self.inline[i];
+                i += 1;
+            }
+            next[pos] = rank;
+            let mut j: usize = pos;
+            while j < self.inline_len
+                invariant
+                    self.wf(),
+                    self.overflow@.len() == 0,
+                    self.inline_len < INLINE_RANKS,
+                    pos <= j <= self.inline_len,
+                    forall|k: int| 0 <= k < pos ==> next@[k] == self.inline@[k],
+                    next@[pos as int] == rank,
+                    forall|k: int| pos < k <= j ==> next@[k] == self.inline@[k - 1],
+                    forall|k: int| j + 1 <= k < INLINE_RANKS ==> next@[k] == 0,
+                decreases self.inline_len - j,
+            {
+                next[j + 1] = self.inline[j];
+                j += 1;
+            }
+            self.inline = next;
+            self.inline_len = self.inline_len + 1;
+            proof {
+                lemma_sorted_insert_set(old(self).seq_view(), self.seq_view(), pos as int, rank);
+            }
+            return true;
+        }
+        let mut out: Vec<RankId> = Vec::with_capacity(INLINE_RANKS + 1);
+        let mut i: usize = 0;
+        while i < pos
+            invariant
+                self.wf(),
+                self.overflow@.len() == 0,
+                self.inline_len == INLINE_RANKS,
+                0 <= i <= pos <= INLINE_RANKS,
+                out@.len() == i,
+                forall|k: int| 0 <= k < i ==> out@[k] == self.inline@[k],
+            decreases pos - i,
+        {
+            out.push(self.inline[i]);
+            i += 1;
+        }
+        out.push(rank);
+        let mut j: usize = pos;
+        while j < INLINE_RANKS
+            invariant
+                self.wf(),
+                self.overflow@.len() == 0,
+                self.inline_len == INLINE_RANKS,
+                pos <= j <= INLINE_RANKS,
+                out@.len() == j + 1,
+                forall|k: int| 0 <= k < pos ==> out@[k] == self.inline@[k],
+                out@[pos as int] == rank,
+                forall|k: int| pos < k <= j ==> out@[k] == self.inline@[k - 1],
+            decreases INLINE_RANKS - j,
+        {
+            out.push(self.inline[j]);
+            j += 1;
+        }
+        self.inline = [0, 0, 0, 0, 0, 0, 0, 0];
+        self.inline_len = 0;
+        self.overflow = out;
         proof {
-            assert(!old(self).set_view().contains(rank)) by {
-                if old(self).set_view().contains(rank) {
-                    let k = choose|k: int| 0 <= k < old(self).items@.len() && old(self).items@[k] == rank;
-                    if k < pos as int {
-                        assert(old(self).items@[k] < rank);
-                    } else if k == pos as int {
-                        assert(old(self).items@[k] != rank);
-                    } else {
-                        assert(old(self).items@[pos as int] < old(self).items@[k]);
-                    }
-                }
-            };
-            assert forall|a: int, b: int| 0 <= a < b < self.items@.len() implies
-                self.items@[a] < self.items@[b]
-            by {
-                if a == pos as int {
-                    if b == pos as int + 1 {
-                        assert(self.items@[b] == old(self).items@[pos as int]);
-                    } else {
-                        assert(old(self).items@[pos as int] < old(self).items@[b - 1]);
-                    }
-                } else if b == pos as int {
-                    assert(a < pos as int);
-                } else if b < pos as int {
-                    assert(self.items@[a] == old(self).items@[a]);
-                    assert(self.items@[b] == old(self).items@[b]);
-                } else if a > pos as int {
-                    assert(self.items@[a] == old(self).items@[a - 1]);
-                    assert(self.items@[b] == old(self).items@[b - 1]);
-                } else {
-                    assert(self.items@[a] == old(self).items@[a]);
-                    assert(self.items@[b] == old(self).items@[b - 1]);
-                }
-            };
-            assert forall|x: RankId|
-                self.set_view().contains(x) <==> old(self).set_view().insert(rank).contains(x)
-            by {
-                if self.set_view().contains(x) {
-                    let k = choose|k: int| 0 <= k < self.items@.len() && self.items@[k] == x;
-                    if k == pos as int {
-                        assert(x == rank);
-                    } else {
-                        let ok = if k < pos as int { k } else { k - 1 };
-                        assert(old(self).items@[ok] == x);
-                    }
-                }
-                if x == rank {
-                    assert(self.items@[pos as int] == rank);
-                } else if old(self).set_view().contains(x) {
-                    let ok = choose|ok: int| 0 <= ok < old(self).items@.len() && old(self).items@[ok] == x;
-                    let nk = if ok < pos as int { ok } else { ok + 1 };
-                    assert(self.items@[nk] == x);
-                }
-            };
+            lemma_sorted_insert_set(old(self).seq_view(), self.seq_view(), pos as int, rank);
+            assert(self.wf());
         }
         true
     }
@@ -401,39 +538,39 @@ impl RankSet {
         ensures
             res <==> (self.set_view() =~= other.set_view()),
     {
-        if self.items.len() != other.items.len() {
+        let n = self.len();
+        if n != other.len() {
             proof {
-                lemma_sorted_unique_eq_iff_set_eq(self.items@, other.items@);
+                lemma_sorted_unique_eq_iff_set_eq(self.seq_view(), other.seq_view());
             }
             return false;
         }
-        let n = self.items.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.wf(),
                 other.wf(),
                 0 <= i <= n,
-                n == self.items@.len() && n == other.items@.len(),
-                forall|k: int| 0 <= k < i ==> self.items@[k] == other.items@[k],
+                n == self.seq_view().len() && n == other.seq_view().len(),
+                forall|k: int| 0 <= k < i ==> self.seq_view()[k] == other.seq_view()[k],
             decreases n - i,
         {
-            if self.items[i] != other.items[i] {
+            if self.at(i) != other.at(i) {
                 proof {
-                    lemma_sorted_unique_eq_iff_set_eq(self.items@, other.items@);
+                    lemma_sorted_unique_eq_iff_set_eq(self.seq_view(), other.seq_view());
                 }
                 return false;
             }
             i += 1;
         }
         proof {
-            assert(self.items@ =~= other.items@);
-            lemma_sorted_unique_eq_iff_set_eq(self.items@, other.items@);
+            assert(self.seq_view() =~= other.seq_view());
+            lemma_sorted_unique_eq_iff_set_eq(self.seq_view(), other.seq_view());
         }
         true
     }
 
-    /// Deep copy preserving `wf()` and `set_view()`.
+    /// Copy preserving `wf()` and `set_view()`, zero heap allocation when `len <= INLINE_RANKS`.
     pub fn clone_set(&self) -> (res: Self)
         requires
             self.wf(),
@@ -442,149 +579,27 @@ impl RankSet {
             res.seq_view() =~= self.seq_view(),
             res.set_view() =~= self.set_view(),
     {
-        let n = self.items.len();
-        let mut out: Vec<RankId> = Vec::with_capacity(n);
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.wf(),
-                0 <= i <= n,
-                n == self.items@.len(),
-                out@.len() == i,
-                forall|k: int| 0 <= k < i ==> out@[k] == self.items@[k],
-            decreases n - i,
-        {
-            out.push(self.items[i]);
-            i += 1;
-        }
-        let res = Self { items: out };
-        proof {
-            assert(res.items@ =~= self.items@);
-        }
-        res
-    }
-}
-
-/// Verified `Vec`-backed map of named per-request model outputs (`String -> Vec<u8>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamedOutputs {
-    entries: Vec<(String, Vec<u8>)>,
-}
-
-impl Default for NamedOutputs {
-    fn default() -> (res: Self)
-        ensures
-            res.wf(),
-    {
-        Self::new()
-    }
-}
-
-impl NamedOutputs {
-    /// Backing sequence of `(name, bytes)` entries.
-    pub closed spec fn entries_spec(&self) -> Seq<(String, Vec<u8>)> {
-        self.entries@
-    }
-
-    /// Pairwise distinct keys.
-    pub closed spec fn wf(&self) -> bool {
-        forall|i: int, j: int|
-            0 <= i < self.entries@.len() && 0 <= j < self.entries@.len() && i != j ==>
-                !(self.entries@[i].0@ =~= self.entries@[j].0@)
-    }
-
-    /// Creates an empty named-outputs map.
-    pub fn new() -> (res: Self)
-        ensures
-            res.wf(),
-    {
-        Self { entries: Vec::new() }
-    }
-
-    /// Looks up a named output by key.
-    pub fn get(&self, key: &str) -> (res: Option<&Vec<u8>>)
-        requires
-            self.wf(),
-        ensures
-            match res {
-                Some(v) => exists|i: int|
-                    0 <= i < self.entries_spec().len()
-                    && self.entries_spec()[i].0@ =~= key@
-                    && *v == self.entries_spec()[i].1,
-                None => forall|i: int|
-                    0 <= i < self.entries_spec().len() ==> !(self.entries_spec()[i].0@ =~= key@),
-            },
-    {
-        let n = self.entries.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.wf(),
-                0 <= i <= n,
-                n == self.entries@.len(),
-                forall|k: int| 0 <= k < i ==> !(self.entries@[k].0@ =~= key@),
-            decreases n - i,
-        {
-            if self.entries[i].0.as_str() == key {
-                proof {
-                    assert(self.entries_spec()[i as int].0@ =~= key@);
-                }
-                return Some(&self.entries[i].1);
+        if self.overflow.is_empty() {
+            let res = Self {
+                inline: self.inline,
+                inline_len: self.inline_len,
+                overflow: Vec::new(),
+            };
+            proof {
+                assert(res.seq_view() =~= self.seq_view());
             }
-            i += 1;
-        }
-        None
-    }
-
-    /// Inserts or replaces `(key, value)`.
-    pub fn insert(&mut self, key: String, value: Vec<u8>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        let n = self.entries.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.wf(),
-                0 <= i <= n,
-                n == self.entries@.len(),
-                forall|k: int| 0 <= k < i ==> !(self.entries@[k].0@ =~= key@),
-            decreases n - i,
-        {
-            if self.entries[i].0.as_str() == key.as_str() {
-                self.entries[i].1 = value;
-                return;
+            res
+        } else {
+            let out = copy_vec(&self.overflow);
+            let res = Self {
+                inline: [0; INLINE_RANKS],
+                inline_len: 0,
+                overflow: out,
+            };
+            proof {
+                assert(res.seq_view() =~= self.seq_view());
             }
-            i += 1;
-        }
-        self.entries.push((key, value));
-    }
-
-    /// Extends `self` with every entry of a caller-supplied `BTreeMap<String, Vec<u8>>`.
-    pub fn extend_from_btree(&mut self, extra: &BTreeMap<String, Vec<u8>>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        let limit = extra.len();
-        let mut it = extra.iter();
-        let mut count: usize = 0;
-        while count < limit
-            invariant
-                self.wf(),
-                0 <= count <= limit,
-            decreases limit - count,
-        {
-            match it.next() {
-                Some((k, v)) => {
-                    self.insert(k.clone(), v.clone());
-                    count += 1;
-                }
-                None => break,
-            }
+            res
         }
     }
 }
@@ -778,8 +793,6 @@ pub struct RequestRecord {
     pub durable_pos: usize,
     /// Provenance of each token in `generated`.
     pub origins: Vec<TokenOrigin>,
-    /// Named per-request outputs emitted by models (logprobs, values, embeddings).
-    pub named_outputs: NamedOutputs,
     /// Volatile: whether the engine mounted this request.
     pub mounted: bool,
     /// Volatile: committed position in the engine's context.
@@ -1028,55 +1041,43 @@ impl RecordMap {
             !res.1 ==> !self.map_view().dom().contains(request)
                 && ((res.0 as int) < self.entries@.len() ==> request < self.entries@[res.0 as int].0),
     {
-        proof {
-            self.lemma_map_view_spec();
-        }
-        let n = self.entries.len();
-        let mut i: usize = 0;
-        while i < n
+        let mut lo: usize = 0;
+        let mut hi: usize = self.entries.len();
+        while lo < hi
             invariant
                 self.wf(),
-                0 <= i <= n,
-                n == self.entries@.len(),
-                forall|k: int| 0 <= k < i ==> self.entries@[k].0 < request,
-            decreases n - i,
+                0 <= lo <= hi <= self.entries@.len(),
+                forall|k: int| 0 <= k < lo ==> self.entries@[k].0 < request,
+                forall|k: int| hi <= k < self.entries@.len() ==> request < self.entries@[k].0,
+            decreases hi - lo,
         {
-            if self.entries[i].0 < request {
-                i += 1;
-            } else if self.entries[i].0 == request {
+            let mid = lo + (hi - lo) / 2;
+            let key = self.entries[mid].0;
+            if key < request {
+                lo = mid + 1;
+            } else if key == request {
                 proof {
                     self.lemma_map_view_spec();
                 }
-                return (i, true);
+                return (mid, true);
             } else {
-                proof {
-                    self.lemma_map_view_spec();
-                    assert(!self.map_view().dom().contains(request)) by {
-                        if self.map_view().dom().contains(request) {
-                            let k = choose|k: int| 0 <= k < n && self.entries@[k].0 == request;
-                            if k < i as int {
-                                assert(self.entries@[k].0 < request);
-                            } else if k == i as int {
-                                assert(request < self.entries@[k].0);
-                            } else {
-                                assert(self.entries@[i as int].0 < self.entries@[k].0);
-                            }
-                        }
-                    };
-                }
-                return (i, false);
+                hi = mid;
             }
         }
         proof {
             self.lemma_map_view_spec();
             assert(!self.map_view().dom().contains(request)) by {
                 if self.map_view().dom().contains(request) {
-                    let k = choose|k: int| 0 <= k < n && self.entries@[k].0 == request;
-                    assert(self.entries@[k].0 < request);
+                    let k = choose|k: int| 0 <= k < self.entries@.len() && self.entries@[k].0 == request;
+                    if k < lo as int {
+                        assert(self.entries@[k].0 < request);
+                    } else {
+                        assert(request < self.entries@[k].0);
+                    }
                 }
             };
         }
-        (i, false)
+        (lo, false)
     }
 
     /// Whether `request` has a record in this map.
@@ -1149,7 +1150,8 @@ impl RecordMap {
         };
     }
 
-    #[verifier::rlimit(25)]
+    /// Inserting a fresh `(request, record)` at sorted position `pos` inserts exactly that entry
+    /// into the map view. Hides `wf` and `map_view` to keep the query at default rlimit.
     proof fn lemma_insert_at_map(
         pre: &RecordMap,
         post: &RecordMap,
@@ -1166,35 +1168,15 @@ impl RecordMap {
         ensures
             post.map_view() =~= pre.map_view().insert(request, record),
     {
+        hide(RecordMap::wf);
+        hide(RecordMap::map_view);
         pre.lemma_map_view_spec();
         post.lemma_map_view_spec();
         let old_m = pre.map_view();
         let new_m = post.map_view();
-        assert forall|id: RequestId|
-            new_m.dom().contains(id) <==> old_m.insert(request, record).dom().contains(id)
-        by {
-            if new_m.dom().contains(id) {
-                let k = choose|k: int| 0 <= k < post.entries@.len() && post.entries@[k].0 == id;
-                if k == pos {
-                    assert(id == request);
-                } else {
-                    let ok = if k < pos { k } else { k - 1 };
-                    assert(pre.entries@[ok].0 == id);
-                    assert(old_m.dom().contains(id));
-                }
-            }
-            if id == request {
-                assert(post.entries@[pos].0 == request);
-                assert(new_m.dom().contains(id));
-            } else if old_m.dom().contains(id) {
-                let ok = choose|ok: int| 0 <= ok < pre.entries@.len() && pre.entries@[ok].0 == id;
-                let nk = if ok < pos { ok } else { ok + 1 };
-                assert(post.entries@[nk] == pre.entries@[ok]);
-                assert(new_m.dom().contains(id));
-            }
-        };
+        let target = old_m.insert(request, record);
         assert forall|id: RequestId| new_m.dom().contains(id) implies
-            new_m[id] == old_m.insert(request, record)[id]
+            target.dom().contains(id) && new_m[id] == target[id]
         by {
             let k = choose|k: int| 0 <= k < post.entries@.len() && post.entries@[k].0 == id;
             if k == pos {
@@ -1203,11 +1185,21 @@ impl RecordMap {
             } else {
                 let ok = if k < pos { k } else { k - 1 };
                 assert(post.entries@[k] == pre.entries@[ok]);
+                assert(old_m.dom().contains(id));
                 assert(id != request);
                 assert(new_m[id] == old_m[id]);
             }
         };
-        assert(new_m =~= old_m.insert(request, record));
+        assert forall|id: RequestId| target.dom().contains(id) implies new_m.dom().contains(id) by {
+            if id == request {
+                assert(post.entries@[pos].0 == request);
+            } else {
+                let ok = choose|ok: int| 0 <= ok < pre.entries@.len() && pre.entries@[ok].0 == id;
+                let nk = if ok < pos { ok } else { ok + 1 };
+                assert(post.entries@[nk] == pre.entries@[ok]);
+            }
+        };
+        assert(new_m =~= target);
     }
 
     /// Inserts a fresh `(request, record)` at sorted position `pos`.
@@ -1346,8 +1338,9 @@ impl RecordMap {
 
 /// Every input reaching [`Requests`].
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 pub enum Input {
-    /// Admit a new request with immutable `prompt` (non-empty), `seed` and stop facts.
+    /// Admit a new request with immutable `prompt` (non-empty), `seed` and stop facts (`max_tokens >= 1`).
     Admit {
         request: RequestId,
         prompt: Vec<Token>,
@@ -1366,15 +1359,15 @@ pub enum Input {
     /// Engine commits `committed` (`1..=bound`) positions for `request`'s earliest uncommitted step
     /// to its context and daemon durable blocks.
     ContextCommit { request: RequestId, committed: usize },
-    /// Daemon consumes the head committed step, advancing `rec_pos` by `s.committed` and appending
+    /// Serving consumes the head committed step, advancing `rec_pos` by `s.committed` and appending
     /// `tokens` (empty when `new_rec_pos < total_len`, or `new_rec_pos - total_len + 1` tokens
-    /// when `new_rec_pos >= total_len`) plus any named model outputs produced by this step.
+    /// when `new_rec_pos >= total_len`).
     RecordCommitTokens {
         request: RequestId,
         tokens: Vec<Token>,
         named_outputs: BTreeMap<String, Vec<u8>>,
     },
-    /// Daemon records completion of `request`'s final committed step.
+    /// Serving records completion of `request`'s final committed step.
     RecordFinish {
         request: RequestId,
         named_outputs: BTreeMap<String, Vec<u8>>,
@@ -1395,7 +1388,7 @@ pub enum Input {
 }
 
 /// Every action emitted by [`Requests`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     Admitted {
         request: RequestId,
@@ -1497,7 +1490,6 @@ impl Requests {
         &&& self.outputs.wf()
         &&& forall|i: int| 0 <= i < self.records.entries_spec().len() ==> {
             let rec = (#[trigger] self.records.entries_spec()[i]).1;
-            &&& rec.named_outputs.wf()
             &&& forall|k: int| 0 <= k < rec.origins@.len() ==> rec.origins@[k].ranks.wf()
             &&& forall|k: int| 0 <= k < rec.steps@.len() ==> rec.steps@[k].ranks_done.wf()
         }
@@ -1568,126 +1560,6 @@ impl Requests {
 
 } // verus!
 
-impl Clone for Input {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Admit {
-                request,
-                prompt,
-                seed,
-                stop,
-            } => Self::Admit {
-                request: *request,
-                prompt: prompt.clone(),
-                seed: *seed,
-                stop: stop.clone(),
-            },
-            Self::Mount { request } => Self::Mount { request: *request },
-            Self::Mapped { request, prefix } => Self::Mapped {
-                request: *request,
-                prefix: *prefix,
-            },
-            Self::Launch { request, bound } => Self::Launch {
-                request: *request,
-                bound: *bound,
-            },
-            Self::RankFinish { request, rank } => Self::RankFinish {
-                request: *request,
-                rank: *rank,
-            },
-            Self::ContextCommit { request, committed } => Self::ContextCommit {
-                request: *request,
-                committed: *committed,
-            },
-            Self::RecordCommitTokens {
-                request,
-                tokens,
-                named_outputs,
-            } => Self::RecordCommitTokens {
-                request: *request,
-                tokens: tokens.clone(),
-                named_outputs: named_outputs.clone(),
-            },
-            Self::RecordFinish {
-                request,
-                named_outputs,
-            } => Self::RecordFinish {
-                request: *request,
-                named_outputs: named_outputs.clone(),
-            },
-            Self::Discard { request } => Self::Discard { request: *request },
-            Self::Preempt { request } => Self::Preempt { request: *request },
-            Self::Lose { request } => Self::Lose { request: *request },
-            Self::Forget { request } => Self::Forget { request: *request },
-        }
-    }
-}
-
-impl Clone for Output {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Admitted { request, pending } => Self::Admitted {
-                request: *request,
-                pending: *pending,
-            },
-            Self::Mounted {
-                request,
-                resume_pos,
-            } => Self::Mounted {
-                request: *request,
-                resume_pos: *resume_pos,
-            },
-            Self::Launched { request, bound } => Self::Launched {
-                request: *request,
-                bound: *bound,
-            },
-            Self::ContextCommitted { request, pos } => Self::ContextCommitted {
-                request: *request,
-                pos: *pos,
-            },
-            Self::PosCommitted { request, pos } => Self::PosCommitted {
-                request: *request,
-                pos: *pos,
-            },
-            Self::TokensCommitted {
-                request,
-                tokens,
-                pos,
-            } => Self::TokensCommitted {
-                request: *request,
-                tokens: tokens.clone(),
-                pos: *pos,
-            },
-            Self::Finished { request, pos } => Self::Finished {
-                request: *request,
-                pos: *pos,
-            },
-            Self::Discarded { request, pos } => Self::Discarded {
-                request: *request,
-                pos: *pos,
-            },
-            Self::Preempted { request, pos } => Self::Preempted {
-                request: *request,
-                pos: *pos,
-            },
-            Self::Lost { request, pos } => Self::Lost {
-                request: *request,
-                pos: *pos,
-            },
-            Self::Mapped { request, pos } => Self::Mapped {
-                request: *request,
-                pos: *pos,
-            },
-            Self::Stopped { request, pos } => Self::Stopped {
-                request: *request,
-                pos: *pos,
-            },
-            Self::Forgotten { request } => Self::Forgotten { request: *request },
-            Self::Rejected { reason } => Self::Rejected { reason },
-        }
-    }
-}
-
 impl PartialOrd for RecordState {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -1707,7 +1579,11 @@ impl Ord for RecordState {
 impl RankSet {
     /// Iterates over stored ranks in ascending order.
     pub fn iter(&self) -> core::slice::Iter<'_, RankId> {
-        self.items.iter()
+        if self.overflow.is_empty() {
+            self.inline[..self.inline_len].iter()
+        } else {
+            self.overflow.iter()
+        }
     }
 }
 
@@ -1758,6 +1634,9 @@ impl Requests {
             if rec.prompt.is_empty() {
                 return Err(format!("request {id} has empty prompt (Q2)"));
             }
+            if rec.stop.max_tokens == 0 {
+                return Err(format!("request {id} has max_tokens == 0 (Q5)"));
+            }
             if rec.generated.len() != rec.origins.len() {
                 return Err(format!("request {id} token/origin count mismatch (Q1)"));
             }
@@ -1769,13 +1648,8 @@ impl Requests {
                 }
             }
             if rec.state == RecordState::Running
-                && let Some(i) = (0..rec.generated.len()).find(|&i| {
-                    let count = i + 1;
-                    count >= rec.stop.max_tokens as usize
-                        || (!rec.stop.ignore_eos
-                            && rec.stop.eos.contains(&rec.generated[i])
-                            && count >= rec.stop.min_tokens as usize)
-                })
+                && let Some(i) =
+                    (0..rec.generated.len()).find(|&i| stops_at(&rec.stop, i + 1, rec.generated[i]))
             {
                 return Err(format!(
                     "running request {id} holds token {i} that meets a stop fact (Q5)"
