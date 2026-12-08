@@ -2,7 +2,6 @@
 //! `consumed`).
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use hlse_core::serving::{End, Input, RowOutcome};
 use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
@@ -222,7 +221,7 @@ impl Scheduler {
             }
             entry.sent = entry.sent.saturating_add(1);
         }
-        entry.emitted = Instant::now();
+        entry.emitted = self.clock.now();
         events
     }
 

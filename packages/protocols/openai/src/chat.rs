@@ -24,17 +24,13 @@ use serde_json::Value;
 use crate::error::{failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request,
-    json_response, now_nanos, parse_post_json, resolve_response_id, sse_failure, sse_json,
-    stated_response_id, stop_reason,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, json_response, now_nanos,
+    parse_post_json, resolve_response_id, sse_failure, sse_json, stated_response_id, stop_reason,
 };
 use crate::stop::{self, GenerationFields, StopCriteria, merge_generation_defaults};
 
 /// The chat completion endpoint.
 pub struct ChatCompletions;
-
-/// The extra field of a request that holds its [`Fields`].
-const FIELDS: &str = "openai.chat";
 
 /// What a response states of its request, read once when the request is accepted.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -106,7 +102,6 @@ impl Fields {
 }
 
 impl GenerationFields for Fields {
-    const EXTRA: &'static str = FIELDS;
     const PRESERVE_CHOICE: bool = false;
 
     fn stream(&self) -> bool {
@@ -186,7 +181,7 @@ impl ChatCompletions {
         let fields = Fields::of(&body, id, now_ns, stream, stop);
 
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
-        build_generate_request(generate, FIELDS, &fields, incremental)
+        stop::accept_generate(generate, &fields, incremental)
     }
 }
 
@@ -859,8 +854,9 @@ mod tests {
             )
             .expect("accept with blank x-request-id");
         let assigned = |req: &Request, id: u64| {
-            Request::new(hlse::request::RequestId(id), None)
-                .with_extra(FIELDS, req.extra(FIELDS).unwrap())
+            let mut assigned = Request::new(hlse::request::RequestId(id), None);
+            assigned.keep(req.state().to_vec());
+            assigned
         };
         let req1 = assigned(&req1, 1);
         let req2 = assigned(&req2, 2);
@@ -1176,22 +1172,40 @@ mod tests {
         let response = step(&mut req, &[Output::Text("hello".to_owned())]);
         assert!(response.finished);
         let text = String::from_utf8(response.bytes).expect("UTF-8 response");
-        assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
+        assert!(text.contains("server_error"), "{text}");
         assert!(text.contains("protocol state"), "{text}");
     }
 
     #[test]
     fn response_fields_that_do_not_decode_fail_the_response() {
-        let request = Request::generate(hlse::request::Generate::new(
+        let mut request = Request::generate(hlse::request::Generate::new(
             Vec::new(),
             hlse::request::SamplingParams::default(),
-        ))
-        .with_extra(FIELDS, "not the fields");
+        ));
+        request.keep(b"not the fields".to_vec());
 
         let response = ChatCompletions.respond(&request, &[Output::Text("hello".to_owned())]);
         assert!(response.finished);
         let text = String::from_utf8(response.bytes).expect("UTF-8 response");
         assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
-        assert!(text.contains("response fields"), "{text}");
+        assert!(text.contains("protocol state"), "{text}");
+    }
+
+    #[test]
+    fn accepted_chat_request_leaves_extras_empty() {
+        let served = vec!["qwen3-test".to_owned()];
+        let req = ChatCompletions
+            .accept_http_with(
+                &chat_http_request(Vec::new(), true),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept");
+        assert!(
+            req.extras().is_empty(),
+            "built-in OpenAI handler must keep internal fields in Request::state, not extras: {:?}",
+            req.extras()
+        );
+        assert!(!req.state().is_empty());
     }
 }

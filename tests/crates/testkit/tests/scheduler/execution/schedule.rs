@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, RejectionKind, RequestId};
@@ -269,10 +269,12 @@ fn a_request_every_answer_passes_over_is_served_by_the_covered_schedule_past_the
     excess.priority = EXCESS;
     let id = harness.submit(excess);
 
-    let started = Instant::now();
-    while harness.terminal(id).is_none() && started.elapsed() < Duration::from_secs(10) {
+    for _ in 0..100 {
+        if harness.terminal(id).is_some() {
+            break;
+        }
+        harness.advance(Duration::from_millis(10));
         harness.step();
-        std::thread::sleep(Duration::from_millis(5));
     }
 
     assert_eq!(harness.tokens(id).len(), 3, "{}", harness.summary());
@@ -366,4 +368,161 @@ fn a_prompt_named_behind_pipelined_decodes_is_computed_between_them() {
     assert_eq!(harness.tokens(decoding).len(), 40);
     assert_eq!(harness.tokens(prompt).len(), 2);
     assert_eq!(harness.failure(), None);
+}
+
+/// Opaque handler-defined `GenerationRequest::extras` flow unmodified into `Schedule::reject`,
+/// `Schedule::pick`, and `Model::next`, and a single speculating deployment serves concurrent
+/// requests with distinct `(function, positions)` step widths (`1` on `decode`, `2` and `4` on
+/// `verify`) without over-launching past `max_und_tokens`.
+#[test]
+fn opaque_request_extras_reach_schedule_and_model_next_with_variable_step_widths() {
+    // 1. `Schedule::reject` and `Schedule::pick` read opaque extras across groups.
+    //    On a 2-group deployment (`A`, `B`), a lone request defaults to group `A`; adding opaque
+    //    `route_group = "1"` causes `Ranked::pick` to route the lone request to group `B` instead.
+    let mut default_group = Deployment::tokens().copies(2).schedule(ranked()).build();
+    let mut dropped = token(1, 6, 3);
+    dropped
+        .extras
+        .insert("reject_tag".to_owned(), "drop".to_owned());
+    let group_zero = token(2, 6, 3);
+
+    let dropped_id = default_group.submit(dropped);
+    let group_zero_id = default_group.submit(group_zero);
+    default_group.settle(200);
+
+    assert!(
+        matches!(
+            default_group.events(dropped_id).as_slice(),
+            [Event::Rejected {
+                kind: RejectionKind::Rejected,
+                ..
+            }]
+        ),
+        "request carrying reject_tag=drop must be rejected by Schedule::reject: {:?}",
+        default_group.events(dropped_id)
+    );
+    assert!(default_group.finished_with(group_zero_id, FinishReason::MaxTokens));
+    assert!(
+        default_group
+            .batches_of(group_zero_id)
+            .iter()
+            .all(|batch| batch.group == crate::harness::A),
+        "lone request without route_group extra must run on group A: {:?}",
+        default_group
+            .batches_of(group_zero_id)
+            .iter()
+            .map(|batch| batch.group)
+            .collect::<Vec<_>>()
+    );
+
+    let mut routed_group = Deployment::tokens().copies(2).schedule(ranked()).build();
+    let mut group_one = token(3, 6, 3);
+    group_one
+        .extras
+        .insert("route_group".to_owned(), "1".to_owned());
+    let group_one_id = routed_group.submit(group_one);
+    routed_group.settle(200);
+
+    assert!(routed_group.finished_with(group_one_id, FinishReason::MaxTokens));
+    assert!(
+        routed_group
+            .batches_of(group_one_id)
+            .iter()
+            .any(|batch| batch.group == crate::harness::B)
+            && routed_group
+                .batches_of(group_one_id)
+                .last()
+                .is_some_and(|batch| batch.group == crate::harness::B),
+        "route_group=1 extra must route request to group B via Schedule::pick: {:?}",
+        routed_group
+            .batches_of(group_one_id)
+            .iter()
+            .map(|batch| batch.group)
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Single speculating deployment (`draft_tokens = 3`, serving `prefill`, `decode`, `verify`)
+    //    serves concurrent requests choosing width 1 (`decode`), width 2 (`verify`), and width 4
+    //    (`verify`) via `Model::next` reading `request.extra("step_width")`.
+    let mut adaptive = Deployment::tokens()
+        .speculative(3)
+        .slots(4)
+        .queue_depth(2)
+        .schedule(ranked())
+        .adaptive_model()
+        .build();
+
+    let mut width_one = token(10, 8, 2);
+    width_one
+        .extras
+        .insert("step_width".to_owned(), "1".to_owned());
+    let mut width_two = token(11, 8, 6);
+    width_two
+        .extras
+        .insert("step_width".to_owned(), "2".to_owned());
+    let mut width_four = token(12, 8, 8);
+    width_four
+        .extras
+        .insert("step_width".to_owned(), "4".to_owned());
+
+    let id1 = adaptive.submit(width_one);
+    let id2 = adaptive.submit(width_two);
+    let id4 = adaptive.submit(width_four);
+    adaptive.settle(300);
+
+    assert!(
+        adaptive.finished_with(id1, FinishReason::MaxTokens),
+        "width-1 request failed: {}",
+        adaptive.summary()
+    );
+    assert!(
+        adaptive.finished_with(id2, FinishReason::MaxTokens),
+        "width-2 request failed: {}",
+        adaptive.summary()
+    );
+    assert!(
+        adaptive.finished_with(id4, FinishReason::MaxTokens),
+        "width-4 request failed: {}",
+        adaptive.summary()
+    );
+    assert_eq!(adaptive.tokens(id1).len(), 2);
+    assert_eq!(adaptive.tokens(id2).len(), 6);
+    assert_eq!(adaptive.tokens(id4).len(), 8);
+
+    // Width-1 request runs on `decode` (0 `verify` batches) and never over-launches past budget 2.
+    assert!(
+        adaptive.batches_of_function(id1, "verify").is_empty(),
+        "width-1 request must dispatch to decode rather than verify"
+    );
+    let decode_batches = adaptive.batches_of_function(id1, "decode");
+    assert_eq!(
+        decode_batches.len(),
+        1,
+        "1 prompt-ending prefill + 1 decode step meets max_und_tokens=2 without over-launching"
+    );
+
+    // Width-2 request runs `verify` batches with row span == 2 (< 1 + draft_tokens = 4).
+    let verify2 = adaptive.batches_of_function(id2, "verify");
+    assert!(!verify2.is_empty(), "width-2 request must run verify steps");
+    for batch in &verify2 {
+        let span = crate::harness::row_span(batch, id2).expect("row span for width-2 verify");
+        assert_eq!(
+            span.len(),
+            2,
+            "width-2 request verify row must hold 2 positions, got {span:?}"
+        );
+    }
+
+    // Width-4 request runs `verify` batches with row span == 4 on the exact same deployment.
+    let verify4 = adaptive.batches_of_function(id4, "verify");
+    assert!(!verify4.is_empty(), "width-4 request must run verify steps");
+    for batch in &verify4 {
+        let span = crate::harness::row_span(batch, id4).expect("row span for width-4 verify");
+        assert_eq!(
+            span.len(),
+            4,
+            "width-4 request verify row must hold 4 positions, got {span:?}"
+        );
+    }
+    assert_eq!(adaptive.failure(), None);
 }

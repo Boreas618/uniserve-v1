@@ -81,7 +81,7 @@ fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
     let (cached, running) = cached_and_running(&mut harness, 30);
 
     // At its deadline the running request leaves once its call in flight returned.
-    let replied = harness.drain_to(Instant::now(), true);
+    let replied = harness.drain_to(harness.now(), true);
     let responded_at = responded_after(&mut harness, &replied);
     assert!(drained(harness.events(running).last()));
 
@@ -154,7 +154,7 @@ fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
 fn a_request_running_through_a_shrinking_drain_steps_on_to_its_end() {
     let mut harness = Deployment::tokens().build();
     let (_, running) = cached_and_running(&mut harness, 30);
-    let replied = harness.drain_to(Instant::now() + Duration::from_secs(60), true);
+    let replied = harness.drain_to(harness.now() + Duration::from_secs(60), true);
     responded_after(&mut harness, &replied);
 
     let Some(Event::Finished {
@@ -177,7 +177,7 @@ fn a_shrink_keeps_room_for_every_page_of_the_blocks_a_running_request_may_take()
     let mut harness = Deployment::tokens().pages(4).kv_units(1024).build();
     let running = harness.submit(token(1, 6, 60));
     harness.run_until(20, |harness| !harness.tokens(running).is_empty());
-    let replied = harness.drain_to(Instant::now() + Duration::from_secs(60), true);
+    let replied = harness.drain_to(harness.now() + Duration::from_secs(60), true);
     responded_after(&mut harness, &replied);
 
     let Some(Event::Finished {
@@ -211,7 +211,7 @@ fn a_shrinking_drain_gives_memory_back_while_a_request_runs_and_keeps_what_it_ta
     let running = harness.submit(token(4, 6, 40));
     harness.run_until(20, |harness| !harness.tokens(running).is_empty());
 
-    let replied = harness.drain_to(Instant::now() + Duration::from_secs(60), true);
+    let replied = harness.drain_to(harness.now() + Duration::from_secs(60), true);
     harness.run_until(50, |harness| {
         shrunk(harness).iter().any(|(region, _)| *region == kv)
     });
@@ -396,7 +396,7 @@ fn a_shrinking_drain_gives_back_the_blocks_kept_while_a_leaving_request_held_the
     // the deadline with a batch on the device, whose completion its release waits for.
     harness.fake.hold();
     harness.step_slow();
-    let replied = harness.drain_to(Instant::now(), true);
+    let replied = harness.drain_to(harness.now(), true);
     let mut responded = false;
     for _ in 0..200 {
         harness.step_slow();
@@ -437,7 +437,7 @@ fn a_shrinking_drain_waits_for_retiring_pages_of_an_uncached_request_before_repl
     // request's `Detach` retires its pages behind an unreached stamp when `Resize(0)` arrives.
     harness.fake.hold_completed();
     harness.step();
-    let replied = harness.drain_to(Instant::now(), true);
+    let replied = harness.drain_to(harness.now(), true);
     for _ in 0..8 {
         harness.step();
     }
@@ -478,7 +478,7 @@ fn a_shrinking_drain_waits_for_final_shrink_to_reach_zero_behind_a_held_batch() 
     // `Evict` and any premature `Resize(0)` hit the pool while the stamp is still unreached.
     harness.fake.hold_completed();
     harness.step();
-    let replied = harness.drain_to(Instant::now(), true);
+    let replied = harness.drain_to(harness.now(), true);
     for _ in 0..20 {
         harness.step();
     }
@@ -534,7 +534,8 @@ fn lent(harness: &mut Harness, deadline: Instant) -> (Lend, crossbeam_channel::R
 fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
     // A lease longer than the case: only the importer's return ends the lend.
     let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
-    let (lend, replied) = lent(&mut harness, Instant::now());
+    let deadline = harness.now();
+    let (lend, replied) = lent(&mut harness, deadline);
     assert!(
         !replied_within(&mut harness, &replied, 20),
         "the drain was responded to while its lend stood"
@@ -551,7 +552,8 @@ fn a_drain_s_reply_comes_once_the_lease_of_its_unreturned_lend_passed() {
     let lease = Duration::from_millis(300);
     let mut harness = Deployment::tokens().lease(lease).build();
     let drained_at = Instant::now();
-    let (_, replied) = lent(&mut harness, drained_at);
+    let deadline = harness.now();
+    let (_, replied) = lent(&mut harness, deadline);
 
     while replied.try_recv().is_err() {
         assert!(
@@ -584,7 +586,7 @@ fn a_lending_drain_s_running_requests_run_to_their_ends_before_its_deadline() {
     });
     let owners: Vec<Option<OwnerId>> = ids.iter().map(|id| harness.owner(*id, A)).collect();
 
-    let replied = harness.drain_lending(Instant::now() + Duration::from_secs(60));
+    let replied = harness.drain_lending(harness.now() + Duration::from_secs(60));
     harness.run_until(400, |harness| {
         ids.iter().all(|id| harness.terminal(*id).is_some())
     });
@@ -648,7 +650,7 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
     harness.run_until(20, |harness| harness.tokens(crossing).len() >= 2);
 
     let before_drain = harness.taken().len();
-    let replied = harness.drain_lending(Instant::now());
+    let replied = harness.drain_lending(harness.now());
     harness.run_until(50, |harness| harness.terminal(crossing).is_some());
     let Some(Event::Migratable {
         cause: MigrationCause::Drain,
@@ -672,25 +674,30 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
     );
     // While lent owners are still within `LENT_GIVE_BACK_GRACE`, `give_back` defers tail shrink
     // so active cutover imports do not stall on `BufferPool::evict_past`; once the grace elapses
-    // without `Completion::Returned` progress, the stall-breaker shrinks unheld tail to lent reach.
-    let wait_start = Instant::now();
-    while !harness.taken()[before_drain..]
-        .iter()
-        .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0))
-    {
-        assert!(
-            wait_start.elapsed() < Duration::from_secs(2),
-            "a shrinking lending drain must shrink unheld tail to lent reach after cutover grace \
-             so the successor can grow and import: {:?}",
-            &harness.taken()[before_drain..]
-        );
+    // on the driven clock without `Completion::Returned` progress, the stall-breaker shrinks
+    // unheld tail to lent reach.
+    for _ in 0..50 {
+        if harness.taken()[before_drain..]
+            .iter()
+            .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0))
+        {
+            break;
+        }
         assert!(
             replied.try_recv().is_err(),
             "the drain replied while its lend stood"
         );
+        harness.advance(Duration::from_millis(50));
         harness.step();
-        std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(
+        harness.taken()[before_drain..]
+            .iter()
+            .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0)),
+        "a shrinking lending drain must shrink unheld tail to lent reach after cutover grace \
+         so the successor can grow and import: {:?}",
+        &harness.taken()[before_drain..]
+    );
     assert!(
         !harness.taken()[before_drain..]
             .iter()
@@ -727,7 +734,7 @@ fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_le
     harness.run_until(50, |harness| harness.tokens(r3).len() >= 2);
     let ids = [r1, r2, r3];
 
-    let replied = harness.drain_lending(Instant::now());
+    let replied = harness.drain_lending(harness.now());
 
     // Wave 1 (seed, W = 1): wait for the first request to lend, then return it to unlock Wave 2.
     harness.run_until(60, |harness| {
@@ -774,37 +781,42 @@ fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_le
             .min()
             .unwrap_or(u32::MAX)
     };
-    let wait_initial = Instant::now();
-    while min_kv_shrink(&harness) == u32::MAX {
-        assert!(
-            wait_initial.elapsed() < Duration::from_secs(2),
-            "initial tail shrink while both Wave 2 lends stand did not arrive after grace"
-        );
+    for _ in 0..50 {
+        if min_kv_shrink(&harness) != u32::MAX {
+            break;
+        }
         assert!(replied.try_recv().is_err());
+        harness.advance(Duration::from_millis(50));
         harness.step();
-        std::thread::sleep(Duration::from_millis(2));
     }
+    assert_ne!(
+        min_kv_shrink(&harness),
+        u32::MAX,
+        "initial tail shrink while both Wave 2 lends stand did not arrive after grace"
+    );
     let before_return = min_kv_shrink(&harness);
 
     // Returning the higher-offset (tail) lend refreshes `lent_progress_at`; once grace elapses
-    // again while `lend_lo` stands, it must evict its newly-unheld published blocks and shrink
-    // the arena strictly below `before_return`.
+    // again on the driven clock while `lend_lo` stands, it must evict its newly-unheld published
+    // blocks and shrink the arena strictly below `before_return`.
     assert!(
         harness
             .pool
             .give_back(lend_hi.session, OwnerId(lend_hi.owner))
     );
-    let wait_after = Instant::now();
-    while min_kv_shrink(&harness) >= before_return {
-        assert!(
-            wait_after.elapsed() < Duration::from_secs(2),
-            "returning the tail lend must shrink arena strictly below {before_return}, got {}",
-            min_kv_shrink(&harness)
-        );
+    for _ in 0..50 {
+        if min_kv_shrink(&harness) < before_return {
+            break;
+        }
         assert!(replied.try_recv().is_err());
+        harness.advance(Duration::from_millis(50));
         harness.step();
-        std::thread::sleep(Duration::from_millis(2));
     }
+    assert!(
+        min_kv_shrink(&harness) < before_return,
+        "returning the tail lend must shrink arena strictly below {before_return}, got {}",
+        min_kv_shrink(&harness)
+    );
 
     assert!(
         harness
@@ -837,7 +849,7 @@ fn a_single_wave_lending_drain_hands_off_all_requests_and_shrinks_on_return() {
     });
 
     let before_responses = harness.responses().len();
-    let replied = harness.drain_lending(Instant::now());
+    let replied = harness.drain_lending(harness.now());
 
     // All 4 running requests lend together in a single full-concurrency wave.
     harness.run_until(60, |harness| {

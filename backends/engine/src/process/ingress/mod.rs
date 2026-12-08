@@ -1016,14 +1016,16 @@ impl MainProcess {
                         // this path routes, submits and formats alike. The daemon's engine
                         // client names each request as it submits it.
                         let lowered = match request.action() {
-                            Some(hlse::request::Action::Generate(generate)) => chat.lower(
-                                &modules,
-                                generate,
-                                RequestId(0),
-                                trace,
-                                limits.as_ref(),
-                                fallback_max_logprobs,
-                            ),
+                            Some(hlse::request::Action::Generate(generate)) => chat
+                                .lower_with_extras(
+                                    &modules,
+                                    generate,
+                                    request.extras(),
+                                    RequestId(0),
+                                    trace,
+                                    limits.as_ref(),
+                                    fallback_max_logprobs,
+                                ),
                             _ => Err(hlse::handler::Failure {
                                 status: 501,
                                 code: "unsupported_action".to_owned(),

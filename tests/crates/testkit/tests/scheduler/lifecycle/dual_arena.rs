@@ -1,6 +1,6 @@
 //! Dual-arena publish, lookahead expansion, and switch-time host tier offload lifecycle tests.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use engine::scheduler::{Bounded, Message, Output};
@@ -303,11 +303,8 @@ fn a_bound_after_demote_unheld_reaches_bound_without_kept_retries_or_refused_mov
     );
 
     let responses_before = harness.responses().len();
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     harness.run_until(80, |_| !replied.is_empty());
     match replied.try_recv() {
         Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
@@ -380,11 +377,8 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
         "switch 1 must offload at least one tail block"
     );
 
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     harness.run_until(80, |_| !replied.is_empty());
     match replied.try_recv() {
         Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
@@ -610,7 +604,7 @@ fn dual_arena_drain_suppresses_expand_arena() {
     // Begin draining with shrink while `free_pool = 48` units remain unmapped: active decode steps
     // and publish moves must emit strictly zero `Output::ExpandArena`.
     let drain_start = harness.outputs().len();
-    let drain_done = harness.drain_to(Instant::now() + Duration::from_secs(10), true);
+    let drain_done = harness.drain_to(harness.now() + Duration::from_secs(10), true);
     harness.run_until(400, |_| !drain_done.is_empty());
     assert!(
         drain_done.try_recv().is_ok(),
@@ -783,7 +777,7 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
     harness.apply(Message::Bound(
         ro,
         kept_units,
-        Instant::now() + Duration::from_secs(600),
+        harness.now() + Duration::from_secs(600),
         false,
         bound_tx,
     ));
@@ -1008,7 +1002,7 @@ fn dual_arena_host_hits_beyond_device_cache_finish_without_starvation() {
             harness.apply(Message::Bound(
                 donor,
                 target_bound,
-                Instant::now() + Duration::from_secs(60),
+                harness.now() + Duration::from_secs(60),
                 false,
                 bound_tx,
             ));
@@ -1358,7 +1352,7 @@ fn dual_arena_import_shortage_expands_rw_from_free_ro_and_lands() {
                 dst.apply(Message::Bound(
                     ro,
                     new_ro,
-                    Instant::now() + Duration::from_secs(60),
+                    dst.now() + Duration::from_secs(60),
                     false,
                     btx,
                 ));

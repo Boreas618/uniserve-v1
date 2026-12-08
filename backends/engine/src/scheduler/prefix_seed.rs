@@ -2045,6 +2045,7 @@ mod tests {
                 adapter: 0,
                 transfer: false,
                 lend: None,
+                extras: Default::default(),
             };
             gen_req.cache.isolation_key = Some(42);
             pred.apply(Message::AddRequest(
@@ -2541,6 +2542,7 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         gen_req.cache.isolation_key = isolation_key;
         sched.apply(Message::AddRequest(
@@ -3032,6 +3034,7 @@ mod tests {
                 adapter: 0,
                 transfer: false,
                 lend: None,
+                extras: Default::default(),
             };
             pred.apply(Message::AddRequest(
                 Request::Generation(Box::new(gen_req)),

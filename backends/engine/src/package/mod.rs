@@ -229,13 +229,15 @@ impl Next {
         }))
     }
 
-    /// What the request `waiting` states computes next: the function and the tokens that wait
-    /// for it; `None` when the model ends the request.
+    /// What the request `waiting` states computes next, with opaque request `extras` served to
+    /// `Request::extra`: the function and the tokens that wait for it; `None` when the model ends
+    /// the request.
     pub(crate) fn next(
         &mut self,
         waiting: Waiting,
+        extras: &BTreeMap<String, String>,
     ) -> weights::Result<Option<hlse::model::Forward>> {
-        lock(&self.host).begin_next(waiting);
+        lock(&self.host).begin_next(waiting, extras);
         let raw = self
             .registry
             .invoke(MODEL, &self.architecture, NEXT, &self.next_input);
@@ -1026,8 +1028,11 @@ impl PackageModel {
         function: &str,
         over: Over<'_>,
         sampling: Option<&Sampling>,
+        request_extras: &[BTreeMap<String, String>],
     ) -> weights::Result<StepOutput> {
-        self.guarded(|model, loaded| model.attempt(loaded, function, over, sampling))
+        self.guarded(|model, loaded| {
+            model.attempt(loaded, function, over, sampling, request_extras)
+        })
     }
 
     /// `attempt` in the serving registry; when a deployment model traps, unregisters it so a
@@ -1194,9 +1199,25 @@ impl PackageModel {
     ///
     /// The model's refusal or a failure of what it launched.
     pub fn call_media(&self, call: &MediaCall) -> weights::Result<Vec<(String, u32, u32)>> {
+        self.call_media_with_extras(call, &BTreeMap::new())
+    }
+
+    /// Like [`Self::call_media`], also exposing `extras` through `Request::extra` inside
+    /// `Model::forward`.
+    pub fn call_media_with_extras(
+        &self,
+        call: &MediaCall,
+        extras: &BTreeMap<String, String>,
+    ) -> weights::Result<Vec<(String, u32, u32)>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
+            let extra = if extras.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                extras.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
             let record = host::Record {
+                extra,
                 media: call.media.clone(),
                 computed: u64::from(call.index),
                 ..host::Record::default()
@@ -1376,9 +1397,10 @@ impl PackageModel {
         function: &str,
         (batch, (ids, logits, parameters), (pages, exchange), state): Over<'_>,
         record: Option<&Sampling>,
+        request_extras: &[BTreeMap<String, String>],
     ) -> weights::Result<StepOutput> {
         let model = loaded.model;
-        let (inputs, contexts) = {
+        let (inputs, contexts, requests) = {
             let mut host = lock(&loaded.host);
             let handles = loaded
                 .registry
@@ -1526,9 +1548,26 @@ impl PackageModel {
                 host.lend_step(batch, (appended, exchange), (state, overwritten), record);
             }
             host.lend_rows(kept);
-            (inputs, contexts)
+            let requests = if request_extras.is_empty() {
+                Vec::new()
+            } else {
+                let records = request_extras
+                    .iter()
+                    .map(|extras| host::Record {
+                        extra: extras.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                        ..host::Record::default()
+                    })
+                    .collect();
+                host.begin_requests(records)
+            };
+            (inputs, contexts, requests)
         };
 
+        let lent_requests: &[Request] = if requests.is_empty() {
+            NO_REQUESTS
+        } else {
+            &requests[..]
+        };
         let computed: Result<Outputs, _> = loaded.registry.call(
             MODEL,
             &self.architecture,
@@ -1539,7 +1578,7 @@ impl PackageModel {
                 0u32,
                 inputs,
                 contexts,
-                NO_REQUESTS,
+                lent_requests,
                 NO_WORKSPACE,
             ),
         );
@@ -1642,6 +1681,26 @@ impl PackageModel {
             function,
             (batch, inputs, (pages, exchange), state),
             sampling,
+            &[],
+        )
+    }
+
+    /// Like [`Self::step`], also lending per-row request extras so eager/non-captured callers can
+    /// read `Request::extra` inside `Model::forward` without perturbing bucketed CUDA graphs.
+    pub fn step_with_extras(
+        &self,
+        function: &str,
+        batch: &ForwardBatch,
+        inputs: (&Tensor, &Tensor, &Tensor),
+        (pages, state, exchange): (&[Blocks], Option<&View>, Option<&ExpertExchange>),
+        sampling: Option<&Sampling>,
+        request_extras: &[BTreeMap<String, String>],
+    ) -> weights::Result<StepOutput> {
+        self.call(
+            function,
+            (batch, inputs, (pages, exchange), state),
+            sampling,
+            request_extras,
         )
     }
 
@@ -1768,5 +1827,73 @@ mod tests {
         let third = open_checkpoint(dir.path(), None, None).unwrap();
         assert_ne!(third.fingerprint(), first.fingerprint());
         assert_eq!(third.read("w").unwrap(), vec![9, 8, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn tensor_host_exposes_opaque_request_extras_to_model_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures":["TestkitAdaptiveToken"]}"#,
+        )
+        .unwrap();
+        let deployment_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/crates/testkit/tests/deployment");
+        let deployment = crate::package::module(&proto::config::Package {
+            directory: deployment_dir.to_string_lossy().into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        })
+        .expect("build testkit-deployment wasm module");
+        let builtins = registry::tree_builtins().expect("build builtins");
+
+        let files = super::host::Files::at(dir.path().to_path_buf());
+        let host = super::host::TensorHost::new(files);
+        let (objects, host) = super::host::tensor_objects(host);
+        let mut reg = registry::Registry::with_builtins(
+            builtins,
+            Some(&deployment),
+            objects,
+            registry::Budget::MODEL,
+        )
+        .expect("instantiate registry");
+        let checkpoint = super::lend_checkpoint(&mut reg, "TestkitAdaptiveToken").unwrap();
+        let model: u64 = reg
+            .call(
+                super::MODEL,
+                "TestkitAdaptiveToken",
+                super::OPEN,
+                &(checkpoint, super::WHOLE),
+            )
+            .expect("open TestkitAdaptiveToken");
+
+        let record = super::host::Record {
+            extra: std::collections::HashMap::from([(
+                "forward_tag".to_owned(),
+                "gold-42".to_owned(),
+            )]),
+            ..super::host::Record::default()
+        };
+        let requests = service::lock(&host).begin_requests(vec![record]);
+        let result: Result<hlse::model::Outputs, _> = reg.call(
+            super::MODEL,
+            "TestkitAdaptiveToken",
+            super::FORWARD,
+            &(
+                model,
+                "forward",
+                0u32,
+                hlse::model::BatchHandles::default(),
+                Vec::<(String, u32, u32)>::new(),
+                &requests[..],
+                super::NO_WORKSPACE,
+            ),
+        );
+        service::lock(&host).end_lending(reg.objects_mut().handles_mut());
+        let err = result.expect_err("TestkitAdaptiveToken::forward reports observed extra");
+        assert!(
+            err.to_string().contains("forward_tag=gold-42"),
+            "Model::forward must observe Request::extra via TensorHost, got: {err}"
+        );
     }
 }

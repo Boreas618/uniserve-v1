@@ -535,6 +535,7 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         request.multimodal_inputs.images = at
             .iter()

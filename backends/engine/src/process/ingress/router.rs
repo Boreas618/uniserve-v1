@@ -31,7 +31,7 @@
 //! repeated prompts to the replica whose prefix cache holds them.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -100,6 +100,7 @@ struct Fields {
 #[derive(Debug, Default)]
 struct Inputs {
     fields: HashMap<u64, Fields>,
+    extras: BTreeMap<String, String>,
     options: Vec<u8>,
     hits: Vec<u32>,
     request: u64,
@@ -153,12 +154,17 @@ impl hlse::objects::Scheduler for Host {
     }
 
     fn request_extra(&self, request: u64, name: &str) -> Option<String> {
-        if name != crate::scheduler::ISOLATION_KEY {
-            return None;
-        }
         let inputs = lock(&self.inputs);
-        let key = inputs.fields.get(&request)?.isolation_key?;
-        Some(key.to_string())
+        if inputs.request == request
+            && let Some(value) = inputs.extras.get(name)
+        {
+            return Some(value.clone());
+        }
+        if name == crate::scheduler::ISOLATION_KEY {
+            let key = inputs.fields.get(&request)?.isolation_key?;
+            return Some(key.to_string());
+        }
+        None
     }
 }
 
@@ -436,7 +442,16 @@ impl RouterCore {
         };
 
         let first = loop {
-            match Self::decided(&mut served, config, slots, &hits, id, fields, None) {
+            match Self::decided(
+                &mut served,
+                config,
+                slots,
+                &hits,
+                id,
+                fields,
+                &request.extras,
+                None,
+            ) {
                 Ok(Some(group)) => break group,
                 Ok(None) => {}
                 Err(fault) => {
@@ -479,7 +494,16 @@ impl RouterCore {
                 pending: 1,
                 ..fields
             };
-            match Self::decided(&mut served, config, slots, &hits, id, running, Some(first)) {
+            match Self::decided(
+                &mut served,
+                config,
+                slots,
+                &hits,
+                id,
+                running,
+                &request.extras,
+                Some(first),
+            ) {
                 Ok(group) => group.unwrap_or(first),
                 Err(fault) => {
                     keep_served &= self.faulted(&fault);
@@ -587,6 +611,7 @@ impl RouterCore {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decided(
         served: &mut Served,
         config: &EngineConfig,
@@ -594,11 +619,12 @@ impl RouterCore {
         hits: &[u32],
         id: u64,
         fields: Fields,
+        extras: &BTreeMap<String, String>,
         held: Option<usize>,
     ) -> Result<Option<usize>, Fault> {
         loop {
             let before = served.registry.taken_down().len();
-            let fault = match Self::ask(served, config, slots, hits, id, fields, held) {
+            let fault = match Self::ask(served, config, slots, hits, id, fields, extras, held) {
                 Ok(group) => return Ok(group),
                 Err(fault) => fault,
             };
@@ -611,6 +637,7 @@ impl RouterCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ask(
         served: &mut Served,
         config: &EngineConfig,
@@ -618,10 +645,12 @@ impl RouterCore {
         hits: &[u32],
         id: u64,
         fields: Fields,
+        extras: &BTreeMap<String, String>,
         held: Option<usize>,
     ) -> Result<Option<usize>, Fault> {
         let unprepared = |reason: String| Fault::Package(registry::Error::Load(reason));
         let mut inputs = Inputs {
+            extras: extras.clone(),
             options: hlse::abi::encode(&options(config))
                 .map_err(|error| unprepared(format!("encoding schedule options: {error}")))?,
             hits: hits.to_vec(),
@@ -835,6 +864,7 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: BTreeMap::new(),
         }
     }
 
@@ -1105,6 +1135,63 @@ mod tests {
             router
                 .route(&config, packages, &waiting, &roomy, Some(1))
                 .is_some()
+        );
+    }
+
+    /// Opaque handler-defined `GenerationRequest::extras` flow into the router's `Schedule::pick`
+    /// via `Request::extra`, while `isolation_key` remains readable as a fallback.
+    #[test]
+    fn router_exposes_opaque_request_extras_to_schedule_pick() {
+        let config = testkit::serving::launch().engine_config;
+        let (builtins, deployment) = (config.builtins.clone(), ranked());
+        let packages = (&builtins, Some(&deployment));
+        let mut router = Router::default();
+        let two = slots(&[0, 0]);
+
+        let default_req = request(1, 16);
+        assert_eq!(
+            router.route(&config, packages, &default_req, &two, Some(1)),
+            Some((0, 0)),
+            "Ranked defaults to slot 0 without route_group extra"
+        );
+
+        let mut tagged = request(2, 16);
+        tagged
+            .extras
+            .insert("route_group".to_owned(), "1".to_owned());
+        assert_eq!(
+            router.route(&config, packages, &tagged, &two, Some(2)),
+            Some((1, 1)),
+            "Ranked must read route_group=1 from Request::extra during prefill and decode routing"
+        );
+
+        // Host fallback still serves `isolation_key` when not overridden by an explicit extra.
+        let host = Host::default();
+        let mut inputs = Inputs {
+            request: 7,
+            extras: BTreeMap::from([("tenant_tier".to_owned(), "gold".to_owned())]),
+            ..Inputs::default()
+        };
+        inputs.fields.insert(
+            7,
+            Fields {
+                isolation_key: Some(99),
+                ..Fields::default()
+            },
+        );
+        host.set_inputs(inputs);
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&host, 7, "tenant_tier").as_deref(),
+            Some("gold")
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&host, 7, crate::scheduler::ISOLATION_KEY)
+                .as_deref(),
+            Some("99")
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&host, 7, "absent"),
+            None
         );
     }
 }

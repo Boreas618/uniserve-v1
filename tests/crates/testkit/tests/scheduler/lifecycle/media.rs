@@ -8,8 +8,6 @@
 //! The suite's media model (`crate::harness::MEDIA_ARCHITECTURE`) plans `encode`, one `denoise`
 //! a step and `decode_video`; the fake answers the last call with the request's artifact.
 
-use std::time::Instant;
-
 use engine::scheduler::Message;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use storage::runtime::Request;
@@ -93,7 +91,7 @@ fn a_drained_media_request_keeps_no_tail_and_its_continuation_runs_from_its_firs
             .any(|function| function == "denoise")
     });
 
-    let replied = harness.drain(Instant::now());
+    let replied = harness.drain(harness.now());
     let mut drained = false;
     harness.run_until(50, |_| {
         drained = replied.try_recv().is_ok();
@@ -188,7 +186,7 @@ fn a_lending_drain_refuses_lend_for_running_media_request_and_evicts_immediately
         let (reply, replied) = crossbeam_channel::bounded(1);
         harness.apply(Message::Drain(
             MigrationCause::Drain,
-            Some(Instant::now()),
+            Some(harness.now()),
             shrink,
             true,
             reply,

@@ -226,8 +226,8 @@ impl MtpChain {
         Ok((commit, committed))
     }
 
-    /// Runs the entry pass over the step's hidden rows followed by `drafts - 1` chained passes,
-    /// returning the `[rows, drafts]` [`Proposal`].
+    /// Runs the entry pass over the step's hidden rows followed by `self.drafts - 1` chained
+    /// passes, returning the `[rows, self.drafts]` [`Proposal`].
     ///
     /// The entry at a position embeds the token after it: `step.following[t]` where the step
     /// states it, else the step's own choice after token `t` (`step.chosen[t]` in a verification
@@ -239,6 +239,28 @@ impl MtpChain {
         step: &DraftStep<'_>,
         contexts: &mut C,
     ) -> Result<Proposal> {
+        self.propose_steps(drafter, step, contexts, self.drafts)
+    }
+
+    /// Runs the entry pass over the step's hidden rows followed by `steps.saturating_sub(1)`
+    /// chained passes, returning a `[rows, steps]` [`Proposal`] for any `steps <= self.drafts`.
+    ///
+    /// Passing `steps == 0` still runs the entry pass so the drafter's KV cache stays synchronized
+    /// with standing target positions, then returns an empty `[rows, 0]` proposal.
+    pub fn propose_steps<C: ?Sized>(
+        &self,
+        drafter: &impl MtpStep<C>,
+        step: &DraftStep<'_>,
+        contexts: &mut C,
+        steps: usize,
+    ) -> Result<Proposal> {
+        if steps > self.drafts {
+            return Err(Error::new(format!(
+                "MtpChain::propose_steps asked for {steps} draft steps, exceeding configured \
+                 capacity {}",
+                self.drafts
+            )));
+        }
         let DraftStep {
             following,
             logits,
@@ -273,7 +295,7 @@ impl MtpChain {
         };
         let max_pages = tables.shape().get(1).copied().unwrap_or(1);
         let vocab_cap = self.vocab_size.saturating_sub(1);
-        let chain_steps = self.drafts.saturating_sub(1);
+        let chain_steps = steps.saturating_sub(1);
 
         // 1. The entry pass's inputs, each row's last standing token, and every chained pass's
         //    coordinates, in one PDL launch.
@@ -327,7 +349,7 @@ impl MtpChain {
                 Arg::from(vocab_cap),
                 Arg::from(page),
                 Arg::from(pos_axes),
-                Arg::from(self.drafts),
+                Arg::from(steps),
                 Arg::from(usize::from(is_verify)),
                 Arg::from(logits.len()),
             ],
@@ -353,6 +375,21 @@ impl MtpChain {
         )?;
         drop((next_ids, entry_slots));
 
+        if steps == 0 {
+            drop((
+                entry_hidden,
+                last_idx,
+                chain_pos,
+                chain_lens,
+                chain_slots,
+                chain_offsets,
+                chain_queries,
+            ));
+            let prop_tokens = Tensor::temporary(&[rows, 0], DType::U32);
+            let prop_parents = Tensor::temporary(&[rows, 0], DType::I32);
+            return Ok(Proposal::new(prop_tokens, prop_parents));
+        }
+
         let mut current_hidden =
             Tensor::temporary(&[rows, entry_hidden.width()], entry_hidden.dtype());
         call::<IndexSelect>(IndexSelectArgs {
@@ -362,7 +399,7 @@ impl MtpChain {
         })?;
         drop(entry_hidden);
 
-        let mut draft_cols: Vec<Tensor> = Vec::with_capacity(self.drafts);
+        let mut draft_cols: Vec<Tensor> = Vec::with_capacity(steps);
         draft_cols.push(drafter.greedy(&current_hidden)?);
 
         // 3. The chained passes `1..drafts`, one token a row (`span = 1`). The rotation of every
@@ -420,17 +457,17 @@ impl MtpChain {
             chain_offsets,
         ));
 
-        // 4. The draft columns packed into `Proposal { tokens: [R, D] U32, parents: [R, D] I32 }`,
-        //    up to 4 columns a PDL launch (one launch for `drafts <= 4`).
-        let mut prop_tokens = Tensor::temporary(&[rows, self.drafts], DType::U32);
-        let mut prop_parents = Tensor::temporary(&[rows, self.drafts], DType::I32);
+        // 4. The draft columns packed into `Proposal { tokens: [R, S] U32, parents: [R, S] I32 }`,
+        //    up to 4 columns a PDL launch (one launch for `steps <= 4`).
+        let mut prop_tokens = Tensor::temporary(&[rows, steps], DType::U32);
+        let mut prop_parents = Tensor::temporary(&[rows, steps], DType::I32);
         let pack_module = compute::module(
             MTP_STEP_CUDA,
             &[("KERNEL", Value::Text("hlse_mtp_pack_proposal"))],
         )?;
         let pack_grid = Grid::linear(rows.div_ceil(64).max(1));
-        for step_base in (0..self.drafts).step_by(4) {
-            let batch_count = (self.drafts - step_base).min(4);
+        for step_base in (0..steps).step_by(4) {
+            let batch_count = (steps - step_base).min(4);
             let d0 = &draft_cols[step_base];
             let d1 = draft_cols.get(step_base + 1).unwrap_or(d0);
             let d2 = draft_cols.get(step_base + 2).unwrap_or(d0);
@@ -447,7 +484,7 @@ impl MtpChain {
                     Arg::Write(&mut prop_tokens),
                     Arg::Write(&mut prop_parents),
                     Arg::from(rows),
-                    Arg::from(self.drafts),
+                    Arg::from(steps),
                     Arg::from(step_base),
                     Arg::from(batch_count),
                     Arg::from(vocab_cap),
@@ -457,5 +494,65 @@ impl MtpChain {
         drop((draft_cols, chain_queries));
 
         Ok(Proposal::new(prop_tokens, prop_parents))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    struct NoopDrafter;
+
+    impl MtpStep<Context> for NoopDrafter {
+        fn cache<'c>(&self, contexts: &'c mut Context) -> &'c mut Context {
+            contexts
+        }
+
+        fn step(
+            &self,
+            _ids: &Tensor,
+            _hidden: &Tensor,
+            _pass: Pass<'_>,
+            _contexts: &mut Context,
+        ) -> Result<Tensor> {
+            unreachable!("step must not run when requested draft count exceeds capacity")
+        }
+
+        fn greedy(&self, _hidden: &Tensor) -> Result<Tensor> {
+            unreachable!("greedy must not run when requested draft count exceeds capacity")
+        }
+
+        fn rope(&self, _positions: &Tensor) -> Result<(Tensor, Tensor)> {
+            unreachable!("rope must not run when requested draft count exceeds capacity")
+        }
+    }
+
+    #[test]
+    fn propose_steps_rejects_count_exceeding_configured_draft_capacity() {
+        let chain = MtpChain {
+            drafts: 3,
+            vocab_size: 128,
+            rates: Tensor::unbound(),
+            rule: Rule::Standard,
+        };
+        let unbound = Tensor::unbound();
+        let step = DraftStep {
+            following: &unbound,
+            logits: &unbound,
+            positions: &unbound,
+            entry_rope: (&unbound, &unbound),
+            offsets: &unbound,
+            hidden: &unbound,
+            chosen: &unbound,
+            commit: None,
+        };
+        let mut ctx = draft_cache(Context::append(1, &[("k", DType::Bf16, &[1, 1])]), 3);
+        let err = chain
+            .propose_steps(&NoopDrafter, &step, &mut ctx, 4)
+            .expect_err("steps > self.drafts must be rejected");
+        assert!(
+            err.to_string().contains("exceeding configured capacity 3"),
+            "{err}"
+        );
     }
 }

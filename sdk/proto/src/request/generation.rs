@@ -12,9 +12,38 @@
 //! [`GenerationRequest::validate_resources`] and
 //! [`GenerationRequest::max_cache_tokens`] against the loaded limits.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{ImageEncoder, RequestId, SamplingParams, SamplingParamsError};
+
+/// Maximum number of opaque string entries carried by [`GenerationRequest::extras`].
+pub const MAX_REQUEST_EXTRAS: usize = 32;
+
+/// Maximum combined UTF-8 byte length across all keys and values in [`GenerationRequest::extras`].
+pub const MAX_REQUEST_EXTRAS_BYTES: usize = 4096;
+
+/// Validates opaque request metadata against [`MAX_REQUEST_EXTRAS`] and
+/// [`MAX_REQUEST_EXTRAS_BYTES`].
+pub fn validate_extras(extras: &BTreeMap<String, String>) -> Result<(), GenerationRequestError> {
+    if extras.len() > MAX_REQUEST_EXTRAS {
+        return Err(GenerationRequestError::TooManyExtras {
+            count: extras.len(),
+            max: MAX_REQUEST_EXTRAS,
+        });
+    }
+    let bytes = extras.iter().fold(0usize, |acc, (key, value)| {
+        acc.saturating_add(key.len()).saturating_add(value.len())
+    });
+    if bytes > MAX_REQUEST_EXTRAS_BYTES {
+        return Err(GenerationRequestError::ExtrasTooLarge {
+            bytes,
+            max_bytes: MAX_REQUEST_EXTRAS_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Positioned media consumed alongside the already-tokenized positive prompt.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -485,6 +514,11 @@ pub struct GenerationRequest {
     /// the request's pages, and computes what the import does not bring.
     #[serde(default)]
     pub lend: Option<super::Lend>,
+    /// Opaque handler-defined string metadata propagated end-to-end across routing, scheduling,
+    /// allocation, and model execution, and preserved across migrations and handoffs. Bounded by
+    /// [`MAX_REQUEST_EXTRAS`] entries and [`MAX_REQUEST_EXTRAS_BYTES`] total bytes.
+    #[serde(default)]
+    pub extras: BTreeMap<String, String>,
 }
 
 impl GenerationRequest {
@@ -533,6 +567,7 @@ impl GenerationRequest {
                 max_und_tokens: self.max_und_tokens,
             });
         }
+        validate_extras(&self.extras)?;
         if self.is_migrated() {
             // Its prompt's log-probabilities were reported where it began.
             if self.sampling.return_prompt_logprobs {
@@ -672,6 +707,22 @@ pub enum GenerationRequestError {
         /// Maximum generated understanding tokens.
         max_und_tokens: usize,
     },
+    /// Request extras exceed the maximum entry count.
+    #[error("request extras have {count} entries, exceeding maximum of {max}")]
+    TooManyExtras {
+        /// Number of extra entries present on the request.
+        count: usize,
+        /// Maximum allowed entry count ([`MAX_REQUEST_EXTRAS`]).
+        max: usize,
+    },
+    /// Request extras exceed the maximum combined key/value byte budget.
+    #[error("request extras total {bytes} bytes, exceeding maximum of {max_bytes} bytes")]
+    ExtrasTooLarge {
+        /// Total UTF-8 bytes across all extra keys and values.
+        bytes: usize,
+        /// Maximum allowed total bytes ([`MAX_REQUEST_EXTRAS_BYTES`]).
+        max_bytes: usize,
+    },
 }
 
 #[cfg(test)]
@@ -736,6 +787,7 @@ mod tests {
             adapter: 4,
             transfer: false,
             lend: None,
+            extras: BTreeMap::new(),
         }
     }
 
@@ -959,6 +1011,40 @@ mod tests {
             Err(GenerationRequestError::MigratedPastLimit {
                 generated: 16,
                 max_und_tokens: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn request_validation_enforces_extras_entry_and_byte_bounds() {
+        let mut request = complete_request();
+        for i in 0..MAX_REQUEST_EXTRAS {
+            request.extras.insert(format!("k{i:02}"), "v".to_owned());
+        }
+        assert_eq!(request.validate(), Ok(()));
+
+        request.extras.insert("overflow".to_owned(), "v".to_owned());
+        assert_eq!(
+            request.validate(),
+            Err(GenerationRequestError::TooManyExtras {
+                count: MAX_REQUEST_EXTRAS + 1,
+                max: MAX_REQUEST_EXTRAS,
+            })
+        );
+
+        let mut at_limit = complete_request();
+        at_limit.extras.insert(
+            "payload".to_owned(),
+            "x".repeat(MAX_REQUEST_EXTRAS_BYTES - "payload".len()),
+        );
+        assert_eq!(at_limit.validate(), Ok(()));
+
+        at_limit.extras.get_mut("payload").unwrap().push('x');
+        assert_eq!(
+            at_limit.validate(),
+            Err(GenerationRequestError::ExtrasTooLarge {
+                bytes: MAX_REQUEST_EXTRAS_BYTES + 1,
+                max_bytes: MAX_REQUEST_EXTRAS_BYTES,
             })
         );
     }
