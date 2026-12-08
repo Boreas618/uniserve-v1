@@ -531,13 +531,12 @@ pub(crate) fn fused(
     };
 
     let mut values = vec![0_f32; elements];
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(runs.len().max(1));
+    let threads = service::FORK_JOIN_THREADS.min(runs.len().max(1));
     let per_thread = elements.div_ceil(threads.max(1)).max(1);
     // Runs are given out in order until a worker holds its share, so each worker writes one
-    // contiguous slice of the result.
-    let mut batches: Vec<(&[Run], &mut [f32])> = Vec::with_capacity(threads);
+    // contiguous slice of the result. Wrapping each slice in a `Mutex` lets `service::fork_join`
+    // pass `&T` with zero contention (each batch index is claimed by a single worker).
+    let mut batches: Vec<(&[Run], std::sync::Mutex<&mut [f32]>)> = Vec::with_capacity(threads);
     let mut rest_runs: &[Run] = &runs;
     let mut rest_values: &mut [f32] = &mut values;
     while !rest_runs.is_empty() {
@@ -549,7 +548,7 @@ pub(crate) fn fused(
         }
         let (runs_now, runs_later) = rest_runs.split_at(count);
         let (values_now, values_later) = std::mem::take(&mut rest_values).split_at_mut(taken);
-        batches.push((runs_now, values_now));
+        batches.push((runs_now, std::sync::Mutex::new(values_now)));
         rest_runs = runs_later;
         rest_values = values_later;
     }
@@ -590,18 +589,12 @@ pub(crate) fn fused(
         }
         Ok(())
     };
-    std::thread::scope(|scope| -> Result<()> {
-        let workers = batches
-            .into_iter()
-            .map(|(runs, out)| scope.spawn(move || compute(runs, out)))
-            .collect::<Vec<_>>();
-        for worker in workers {
-            worker
-                .join()
-                .map_err(|_| Error::weight(&base.tensor, "a fusion worker panicked"))??;
-        }
-        Ok(())
-    })?;
+    for outcome in service::fork_join(&batches, |(runs, out)| {
+        let mut out = service::lock(out);
+        compute(runs, &mut out)
+    }) {
+        outcome?;
+    }
     Ok(ops::values::encode(dtype, &values)?)
 }
 

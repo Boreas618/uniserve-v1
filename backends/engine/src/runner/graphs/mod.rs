@@ -115,7 +115,6 @@ use std::time::{Duration, Instant};
 
 use ops::Generation;
 use ops::allocator::ALIGNMENT;
-use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
 use platform::{Completed, CudaEvent, Event, EventFlags, Lease, Pending, Recording, Stream};
 use tensor::{DType, Device, Shape, Tensor};
@@ -1667,14 +1666,12 @@ impl Graphs {
         Ok(())
     }
 
-    /// Counts an eager forward's non-break profiled launches into `state`.
+    /// Counts an eager forward's profiled launches into `state`.
     fn record_eager_forward(state: &mut State, bucket: &Bucket) {
-        let launched = state.profiles.get(bucket).map_or(0, |table| {
-            table
-                .iter()
-                .filter(|(operator, _, _)| *operator != BREAK)
-                .count() as u64
-        });
+        let launched = state
+            .profiles
+            .get(bucket)
+            .map_or(0, |table| table.len() as u64);
         state.launches += launched;
         state.eager += 1;
         *state.pending.entry((bucket.clone(), None)).or_default() += 1;
@@ -1811,7 +1808,7 @@ impl Graphs {
         for (operator, key, _) in profiled {
             let launched =
                 self.device.is_some() || serving.is_some_and(|serving| serving.contains(key));
-            if operator.as_ref() != BREAK && launched && !next.contains(key) {
+            if launched && !next.contains(key) {
                 return Err(Error::Interface(format!(
                     "generation {} holds no kernel of `{operator}` for `{key}`, which bucket \
                      {bucket} launches",

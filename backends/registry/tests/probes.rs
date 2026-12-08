@@ -158,7 +158,8 @@ mod latency {
         let samples = close_probe(
             &mut KernelTime,
             Closed::new(registry::kernel_function("gemm"), 1_000, 1_000 + 250_000, 9),
-        );
+        )
+        .expect("probe closes");
         assert_eq!(
             samples,
             [Sample {
@@ -198,9 +199,11 @@ mod agreement {
             vec![5, 6, 9, 4],
             vec![vec![5], vec![6], vec![9, 7], vec![4, 8]],
         )));
-        let mut samples = close_probe(&mut Agreement, candidate);
+        let mut samples = close_probe(&mut Agreement, candidate).expect("probe closes");
         // A call no other side computed is not judged.
-        samples.extend(close_probe(&mut Agreement, forward(vec![1, 2], Vec::new())));
+        samples.extend(
+            close_probe(&mut Agreement, forward(vec![1, 2], Vec::new())).expect("probe closes"),
+        );
 
         assert_eq!(
             samples,
@@ -216,7 +219,7 @@ mod agreement {
     fn a_differing_choice_of_no_stated_candidates_departs() {
         let mut candidate = forward(vec![3], Vec::new());
         candidate.reference = Some(Box::new(forward(vec![4], Vec::new())));
-        let samples = close_probe(&mut Agreement, candidate);
+        let samples = close_probe(&mut Agreement, candidate).expect("probe closes");
 
         assert_eq!(
             samples,
