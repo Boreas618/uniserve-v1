@@ -5,7 +5,7 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed block-scaled second matrix (`Gemm2::Runner` with
 MXFP8 activations, MXFP4 weights and a BF16 output) with the options
 :func:`mxfp4_options.down` selects, via
-`hlse_compile.trtllm.build_routed_gemm`. The constants are the block's
+`routed_gemm_build.build_routed_gemm`. The constants are the block's
 extents (`hidden`, `intermediate`, `experts`, `top`) and the MMA `tile` and
 `cluster` (`quantized_moe.rs`).
 """
@@ -13,7 +13,7 @@ extents (`hidden`, `intermediate`, `experts`, `top`) and the MMA `tile` and
 import json
 
 import mxfp4_options
-from hlse_compile import trtllm
+import routed_gemm_build
 
 
 def write_metadata(request):
@@ -57,5 +57,7 @@ def write_metadata(request):
 def compile(request):
     """Compile the MXFP4 second product's module with its selected cubins."""
     tile, _ = request.field("tile")
-    trtllm.build_routed_gemm(request, "mxfp4_down.cu", mxfp4_options.down(tile))
+    routed_gemm_build.build_routed_gemm(
+        request, "mxfp4_down.cu", mxfp4_options.down(tile)
+    )
     write_metadata(request)

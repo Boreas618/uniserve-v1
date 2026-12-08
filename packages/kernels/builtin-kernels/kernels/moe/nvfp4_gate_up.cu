@@ -38,8 +38,8 @@ struct FirstMatrixNvfp4 {
   using Call = hlse_gather_gemm_nvfp4_call;
   static constexpr int64_t kOutput = HLSE_DTYPE_U8;
 
-  static Runner& runner() {
-    static Runner one(
+  static std::unique_ptr<Runner> make_runner() {
+    return std::make_unique<Runner>(
         /*dtypeAct=*/routed::btg::Dtype::E2m1,
         /*dtypeWeights=*/routed::btg::Dtype::E2m1,
         /*dtypeOutput=*/routed::btg::Dtype::E2m1,
@@ -54,7 +54,6 @@ struct FirstMatrixNvfp4 {
         /*biasType=*/batchedGemm::gemm::BiasType::None,
         /*usePerTokenScaling=*/false,
         /*usePerChannelScaling=*/false);
-    return one;
   }
 
   static int32_t rows(Call const* call) { return static_cast<int32_t>(call->tokens); }
@@ -99,3 +98,5 @@ extern "C" int hlse_launch(hlse_gather_gemm_nvfp4_call* call, void* stream) {
 extern "C" int hlse_plan(hlse_gather_gemm_nvfp4_call* call, struct hlse_plan* plan, void* stream) {
   return routed::plan_entry<FirstMatrixNvfp4>(call, plan, stream);
 }
+
+extern "C" void hlse_unload() { routed::unload<FirstMatrixNvfp4>(); }

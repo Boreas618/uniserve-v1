@@ -32,6 +32,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -688,45 +689,110 @@ def write_rows(planes, scales, slots, rows):
 
 
 @functools.cache
-def scaled_write():
-    """The runtime's quantizing cache write, the built-in package's program."""
-    path = (
+def _scaled_write_cubin() -> bytes:
+    """Compiles the built-in quantizing cache write once for this GPU arch."""
+    source = (
         ROOT
         / "packages"
         / "kernels"
         / "builtin-kernels"
         / "kernels"
         / "attention"
-        / "kv_write_scaled.py"
+        / "kv_write_scaled_cuda.cu"
     )
-    spec = importlib.util.spec_from_file_location("kv_write_scaled", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    major, minor = torch.cuda.get_device_capability()
+    nvcc = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")) / "bin" / "nvcc"
+    arch = f"sm_{major}{minor}" + ("a" if major >= 9 else "")
+    with tempfile.TemporaryDirectory(prefix="hlse-kv-write-") as directory:
+        cubin = Path(directory) / "kv_write_scaled.cubin"
+        subprocess.run(
+            [
+                nvcc,
+                "-std=c++17",
+                f"-arch={arch}",
+                "-cubin",
+                "-o",
+                cubin,
+                source,
+            ],
+            check=True,
+        )
+        return cubin.read_bytes()
 
 
-def runtime_write(plane, scales, written, slots, rows):
-    """An E4M3 plane's write as the runtime's `kv_write` launches it.
+@functools.cache
+def scaled_write(device: int):
+    """The quantizing CUDA cache write loaded into ``device``'s CUDA context."""
+    from cuda.bindings import driver
 
-    One program a token; each block's scale grows by the rows it receives.
-    """
-    tokens = rows.shape[0]
-    scaled_write()._kv_write_scaled_kernel[(tokens, 1, 1)](
-        rows.contiguous(),
-        slots,
-        scales,
-        plane,
-        written,
-        tokens,
-        HEAD,
-        PAGE,
-        plane.shape[0],
-        plane.stride(0),
-        1,
-        HEAD,
-        BLOCK=128,
-        PDL=False,
-        SCAN=1024,
+    torch.cuda.set_device(device)
+    torch.zeros(1, device=f"cuda:{device}")
+    cubin = _scaled_write_cubin()
+    module = _checked(driver.cuModuleLoadData(cubin))
+    func = _checked(
+        driver.cuModuleGetFunction(module, b"hlse_kv_write_scaled_bf16")
+    )
+    return driver, module, func
+
+
+def runtime_write(
+    keys,
+    values,
+    key_scales,
+    value_scales,
+    key_written,
+    value_written,
+    slots,
+    key_rows,
+    value_rows,
+):
+    """Quantize and write both E4M3 planes as the runtime's `kv_write` does."""
+    key_rows = key_rows.contiguous()
+    value_rows = value_rows.contiguous()
+    tokens = key_rows.shape[0]
+    driver, _module, func = scaled_write(torch.cuda.current_device())
+    params = (
+        (key_rows.data_ptr(), ctypes.c_void_p),
+        (value_rows.data_ptr(), ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (slots.data_ptr(), ctypes.c_void_p),
+        (key_scales.data_ptr(), ctypes.c_void_p),
+        (value_scales.data_ptr(), ctypes.c_void_p),
+        (keys.data_ptr(), ctypes.c_void_p),
+        (values.data_ptr(), ctypes.c_void_p),
+        (key_written.data_ptr(), ctypes.c_void_p),
+        (value_written.data_ptr(), ctypes.c_void_p),
+        (tokens, ctypes.c_int64),
+        (key_rows.stride(0), ctypes.c_int64),
+        (value_rows.stride(0), ctypes.c_int64),
+        (PAGE, ctypes.c_int32),
+        (keys.shape[0], ctypes.c_int64),
+        (values.shape[0], ctypes.c_int64),
+        (keys.stride(0), ctypes.c_int64),
+        (values.stride(0), ctypes.c_int64),
+        (HEAD, ctypes.c_int32),
+        (1, ctypes.c_int32),
+        (0, ctypes.c_int32),
+    )
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(
+            func,
+            tokens,
+            2,
+            1,
+            256,
+            1,
+            1,
+            0,
+            stream,
+            (
+                tuple(value for value, _ in params),
+                tuple(kind for _, kind in params),
+            ),
+            0,
+        )
     )
 
 
@@ -1475,13 +1541,14 @@ def run(
         # stream after the prepare stage; a BF16 cache from the stage itself.
         if step.kv != "bf16":
             runtime_write(
-                b.keys, b.key_scales, b.key_written, c["slots"], key[:tokens]
-            )
-            runtime_write(
+                b.keys,
                 b.values,
+                b.key_scales,
                 b.value_scales,
+                b.key_written,
                 b.value_written,
                 c["slots"],
+                key[:tokens],
                 value[:tokens],
             )
         columns = b.tables.shape[1] * PAGE // COMPRESS

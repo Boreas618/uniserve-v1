@@ -42,7 +42,8 @@ int32_t launch(const HlseNvfp4GemmCall* call, void* stream) {
     return cute_dsl_refuse(call, "nvfp4_gemm takes between 1 and 2^31 - 1 rows");
   }
   cute_dsl_nvfp4_product_wrapper(
-      &cute_dsl_module<nvfp4_product_Kernel_Module_t, nvfp4_product_Kernel_Module_Load>(),
+      &cute_dsl_module<nvfp4_product_Kernel_Module_t, nvfp4_product_Kernel_Module_Load,
+                       nvfp4_product_Kernel_Module_Unload>(),
       const_cast<void*>(call->x_values), const_cast<void*>(call->values),
       const_cast<void*>(call->x_scales), const_cast<void*>(call->scales),
       const_cast<float*>(call->x_scale), const_cast<float*>(call->scale),
@@ -62,5 +63,11 @@ extern "C" int32_t hlse_plan(const HlseNvfp4GemmCall* call, struct hlse_plan* pl
   (void)call;
   (void)plan;
   (void)stream;
-  return cute_dsl_plan<nvfp4_product_Kernel_Module_t, nvfp4_product_Kernel_Module_Load>();
+  return cute_dsl_plan<nvfp4_product_Kernel_Module_t, nvfp4_product_Kernel_Module_Load,
+                       nvfp4_product_Kernel_Module_Unload>();
+}
+
+extern "C" void hlse_unload() {
+  cute_dsl_unload<nvfp4_product_Kernel_Module_t, nvfp4_product_Kernel_Module_Load,
+                  nvfp4_product_Kernel_Module_Unload>();
 }

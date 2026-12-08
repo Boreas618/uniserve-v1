@@ -32,7 +32,8 @@
 // any capture; a launch sets it only on a device no plan or earlier launch has set it on.
 
 #include <block_sparse_kernel_blackwell.cuh>
-#include <hlse_planning.h>
+#include <hlse_device.h>
+#include <hlse_plan.h>
 #include "sparse_attention.h"
 
 #include <cmath>
@@ -120,8 +121,8 @@ auto attention_kernel() {
 
 // The devices the kernel's shared memory limit is raised on. The limit is one value for every
 // call (`shared_bytes`), so a device needs it set once.
-hlse::DeviceSet<int>& raised() {
-  static hlse::DeviceSet<int> set;
+hlse::OncePerDevice& raised() {
+  static hlse::OncePerDevice set;
   return set;
 }
 
@@ -132,14 +133,14 @@ cudaError_t raise_shared_limit() {
   if (const cudaError_t current = cudaGetDevice(&device); current != cudaSuccess) {
     return current;
   }
-  if (raised().contains(device, 0)) {
+  if (raised().is_set(device)) {
     return cudaSuccess;
   }
   const cudaError_t limited = cudaFuncSetAttribute(
       attention_kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize,
       static_cast<int>(shared_bytes()));
   if (limited == cudaSuccess) {
-    raised().insert(device, 0);
+    raised().mark_set(device);
   }
   return limited;
 }
@@ -341,3 +342,5 @@ extern "C" int32_t hlse_plan(const hlse_sparse_attention_call* call, struct hlse
   }
   return 0;
 }
+
+extern "C" void hlse_unload() { raised().clear(); }

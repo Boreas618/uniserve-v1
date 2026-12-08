@@ -74,6 +74,14 @@ def kernels(request):
 
 def spec(request):
     """The compilation of the module the request's constants name."""
+    if (
+        not request.target.tensor_memory
+        or not request.target.tensor_memory_columns
+    ):
+        raise SystemExit(
+            f"{request.key}: nvfp4_gemm requires a target with tcgen05 tensor "
+            f"memory, not {request.target.name}"
+        )
     n = request.field("n")
     k = request.field("k")
     # The CTA computes whole output tiles over whole contraction steps; the

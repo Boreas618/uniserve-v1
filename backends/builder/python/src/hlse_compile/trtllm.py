@@ -28,11 +28,9 @@ This module is the one statement of what those packages share:
 - the libraries' tables read into typed kernels (:func:`fmha_table`,
   :func:`bmm_table`, with the vendor's enumerations, :func:`enumerations`),
   the one selection of a package's kernels by the options they were built
-  with (:func:`select`), and the publication of their cubins
-  (:func:`publish`);
-- the whole build of the routed NVFP4 products (`gather_gemm_nvfp4`'s first
-  matrix and `route_gemm_nvfp4`'s second), which differ only in their entry
-  and in the options their manifests select.
+  with (:func:`select`), table filtering (:func:`filtered_header`,
+  :func:`artifact_includes`), and the publication of their cubins
+  (:func:`publish`).
 """
 
 from __future__ import annotations
@@ -735,103 +733,3 @@ def artifact_includes(artifact: pathlib.Path) -> list[pathlib.Path]:
             target_is_directory=True,
         )
     return [artifact / "filtered/include", artifact, artifact / "include"]
-
-
-def shape_definitions(fields: dict[str, Any]) -> dict[str, cuda.Definition]:
-    """The module's constants, as the entry's compile-time definitions."""
-    rows, columns = fields["tile"]
-    cluster_m, cluster_n = fields["cluster"]
-    return {
-        "HLSE_HIDDEN": fields["hidden"],
-        "HLSE_INTERMEDIATE": fields["intermediate"],
-        "HLSE_EXPERTS": fields["experts"],
-        "HLSE_TOP": fields["top"],
-        "HLSE_TILE_TOKENS": rows,
-        "HLSE_TILE_COLUMNS": columns,
-        "HLSE_CLUSTER_ROWS": cluster_m,
-        "HLSE_CLUSTER_COLUMNS": cluster_n,
-    }
-
-
-def build_routed_gemm(
-    request: Request,
-    unit: str,
-    selected: Mapping[str, Any],
-    entry_definitions: Mapping[str, cuda.Definition] | None = None,
-) -> None:
-    """Compiles one module of a routed NVFP4 batched-GEMM package.
-
-    This is the package's whole compilation: it writes ``module.so`` with its
-    cubins into the request's output directory.
-
-    Steps:
-
-    1. stage the `trtllm-gen-bmm` library's headers (:func:`headers`: its
-       table and export headers), each verified against the pin;
-    2. select the kernels (:func:`select`) by the options ``selected``
-       states and the constants' MMA tile and
-       cluster, on the target's architecture families;
-    3. publish the selected cubins under :data:`CUBINS` (:func:`publish`) and
-       write a filtered table into the compile's include path, so the
-       runner's configuration list is exactly this module's tactics: a
-       cubin that is not published cannot be selected;
-    4. compile the entry unit and :data:`ROUTED_GEMM` and link ``module.so``
-       (:func:`build`).
-
-    ``entry_definitions`` are the preprocessor definitions only one
-    package's entry unit reads. The entry writes the padded route count with
-    `cuMemsetD32Async`, a driver call of its own.
-    """
-    library = ROUTED_GEMM.library
-    with cuda.scratch(request) as scratch:
-        published = headers(request, library)
-        stage(request, library, scratch, published)
-        header = (scratch / BMM_TABLE).read_text()
-        declarations = "\n".join(
-            (scratch / name).read_text()
-            for name in published
-            if name != BMM_TABLE
-        )
-        enums = enumerations([declarations])
-        options = {
-            name: resolve(value, enums) for name, value in selected.items()
-        }
-        # The MMA tile and the cluster are the module's constants. Under
-        # `mTransposeMmaOutput = 1` (used by every `PermuteGemm1` and `Gemm2`
-        # runner), `mTileM` is the weight output-row tile (`columns`) and
-        # `mTileN` is the token tile (`rows`).
-        rows, columns = request.field("tile")
-        cluster_m, cluster_n = request.field("cluster")
-        options.update(
-            mTileM=columns,
-            mTileN=rows,
-            mClusterDimX=cluster_m,
-            mClusterDimY=cluster_n,
-        )
-        kernels = select(
-            bmm_table(header, declarations, enums), options, request.target
-        )
-        publish(request, library, kernels, scratch)
-
-        # The compile reads a table of this module's tactics and nothing
-        # else. The staged files are links into the cache of pins, which every
-        # other build shares and which is content-addressed by the library's
-        # own hash, so a write through them would corrupt it. The filtered
-        # table therefore gets a file and an include directory of its own,
-        # searched first.
-        filtered = scratch / "filtered/include"
-        filtered.mkdir(parents=True, exist_ok=True)
-        (filtered / "flashinferMetaInfo.h").write_text(
-            filtered_header(header, kernels)
-        )
-
-        build(
-            request,
-            ROUTED_GEMM,
-            unit,
-            includes=artifact_includes(scratch),
-            entry_definitions={
-                **shape_definitions(request.fields),
-                **(entry_definitions or {}),
-            },
-        )

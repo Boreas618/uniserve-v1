@@ -1074,6 +1074,7 @@ extern "C" int32_t hlse_selections(const hlse_selection_table* table, void* stre
 extern "C" void hlse_unload() {
   matmuls().clear();
   handles().clear();
+  loaded().clear();
   selection_table.store(nullptr, std::memory_order_release);
 }
 

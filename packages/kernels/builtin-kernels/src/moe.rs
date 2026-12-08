@@ -207,6 +207,7 @@ const SORT: Source = Source::Cuda {
 const GATE_UP: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/gate_up_build.py"),
+        hlse::kernel_file!("routed_gemm_build.py", "moe/routed_gemm_build.py"),
         hlse::kernel_file!("gate_up.cu", "moe/gate_up.cu"),
         hlse::kernel_file!("gate_up.h", "moe/gate_up.h"),
         hlse::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
@@ -217,6 +218,7 @@ const GATE_UP: Source = Source::Cuda {
 const DOWN: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/down_build.py"),
+        hlse::kernel_file!("routed_gemm_build.py", "moe/routed_gemm_build.py"),
         hlse::kernel_file!("down.cu", "moe/down.cu"),
         hlse::kernel_file!("down.h", "moe/down.h"),
         hlse::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),

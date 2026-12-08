@@ -1278,6 +1278,12 @@ def _declared(source: str) -> dict[str, list[tuple[int, int]]]:
     return declared
 
 
+def clear_caches() -> None:
+    """Release cached PTX and preprocessed source indices after unit checks."""
+    _openings.cache_clear()
+    _declared.cache_clear()
+
+
 def _parameters(text: str) -> list[str]:
     """A parameter list's declarations, split at the commas outside
     brackets, parentheses and template argument lists.

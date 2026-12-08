@@ -47,6 +47,11 @@ class DeviceSet {
     keys_.insert(std::make_pair(device, key));
   }
 
+  void clear() {
+    std::lock_guard<std::mutex> held(mutex_);
+    keys_.clear();
+  }
+
  private:
   std::mutex mutex_;
   std::set<std::pair<int, Key>> keys_;

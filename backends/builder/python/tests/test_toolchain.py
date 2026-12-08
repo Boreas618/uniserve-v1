@@ -332,3 +332,26 @@ def test_per_kind_driver_and_kernel_digests_are_scoped() -> None:
     kernels = description["kernels"]["available"]
     assert re.fullmatch(r"[0-9a-f]{64}", kernels["python_digest"])
     assert kernels["python_digest"] != kernels["digest"]
+
+
+def test_cudnn_resolves_distribution_from_cuda_runtime_major(
+    monkeypatch,
+) -> None:
+    """The cuDNN distribution follows the locked CUDA runtime major release."""
+    import importlib.metadata
+
+    from hlse_compile import toolchain
+
+    queried: list[str] = []
+
+    def fake_version(name: str) -> str:
+        queried.append(name)
+        if name == toolchain.CUDA_RUNTIME:
+            return "14.2.0"
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
+    result = toolchain.cudnn(toolchain.missing("no compiler"))
+    assert "missing" in result
+    assert "nvidia-cudnn-cu14" in result["missing"]
+    assert "nvidia-cudnn-cu14" in queried
