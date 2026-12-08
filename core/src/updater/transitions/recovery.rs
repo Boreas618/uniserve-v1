@@ -6,7 +6,7 @@ use super::*;
 
 verus! {
 
-impl Phases {
+impl Updater {
     /// Starts a recovery ([`UpdateForm::Recovery`]): its epoch is recorded preparing and every
     /// replica's engine is started at it, each start an effect whose end is an input
     /// ([`Restart::started`], [`Restart::failed`]). With no replica to start, the epoch is released
@@ -17,7 +17,7 @@ impl Phases {
             old(self).active.is_none(),
             spec.form is Recovery,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             match spec.form {
                 UpdateForm::Recovery { epoch, .. } => spec_updater_start_recovery(
                     old(self).spec_view(),
@@ -52,7 +52,7 @@ impl Phases {
             generation: None,
             build: None,
         });
-        let starts = clone_replicas(replicas.as_slice());
+        let starts = clone_unserved(replicas.as_slice());
         self.active = Some(ActiveUpdate {
             number,
             digest: spec.digest,
@@ -102,7 +102,7 @@ impl Phases {
         while i < starts.len()
             invariant
                 0 <= i <= starts@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.continuation.is_none(),
                 self.spec_view() == started_view,
                 self.spec_recovering(),
@@ -144,13 +144,13 @@ impl Phases {
             old(self).wf(),
             old(self).spec_recovering(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_recovery_done(old(self).spec_view(), final(self).spec_view()),
     {
         let ghost pre = self.spec_view();
         proof { self.lemma_wf_implies_spec_inv(); }
         let rest = match &self.continuation {
-            Some(Continuation::Restarts { pending }) => Self::restarts_but(pending.as_slice(), ticket),
+            Some(Continuation::Restarts { pending }) => filter_ticket_pairs(pending.as_slice(), ticket),
             _ => return,
         };
         let (rest, found) = rest;
@@ -222,7 +222,7 @@ impl Phases {
             old(self).spec_recovering(),
             old(self).active.unwrap().stage == Stage::Preparing,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             ({
                 let u = old(self).spec_view().active.unwrap();
                 let post = final(self).spec_view();
@@ -326,7 +326,7 @@ impl Phases {
         while h < hosts.len()
             invariant
                 0 <= h <= hosts@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.continuation.is_none(),
                 self.spec_view() == committed_view,
                 self.spec_recovering(),
@@ -360,12 +360,12 @@ impl Phases {
             old(self).wf(),
             old(self).spec_recovering(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_recovery_done(old(self).spec_view(), final(self).spec_view()),
     {
         proof { self.lemma_wf_implies_spec_inv(); }
         let (rest, found) = match &self.continuation {
-            Some(Continuation::Publications { pending }) => Self::tickets_without(pending.as_slice(), ticket),
+            Some(Continuation::Publications { pending }) => filter_u64(pending.as_slice(), ticket),
             _ => return,
         };
         if !found {
@@ -391,72 +391,11 @@ impl Phases {
         self.finish_if_ended(now_ns);
     }
 
-    /// The restarts `pending` but `ticket`'s, and whether `ticket` was among them.
-    pub(super) fn restarts_but(pending: &[(Ticket, u64)], ticket: Ticket) -> (res: (Vec<(Ticket, u64)>, bool))
-        ensures
-            res.0@.len() <= pending@.len(),
-            !res.1 ==> res.0@.len() == pending@.len(),
-    {
-        let mut rest: Vec<(Ticket, u64)> = Vec::new();
-        let mut found = false;
-        let mut i: usize = 0;
-        while i < pending.len()
-            invariant
-                0 <= i <= pending@.len(),
-                rest@.len() <= i,
-                !found ==> rest@.len() == i,
-            decreases pending@.len() - i,
-        {
-            if pending[i].0 == ticket {
-                found = true;
-            } else {
-                rest.push(pending[i]);
-            }
-            i = i + 1;
-        }
-        (rest, found)
-    }
-
-    /// The tickets `pending` but `ticket`, and whether `ticket` was among them.
-    pub(super) fn tickets_without(pending: &[Ticket], ticket: Ticket) -> (res: (Vec<Ticket>, bool))
-        ensures
-            res.0@.len() <= pending@.len(),
-    {
-        let mut rest: Vec<Ticket> = Vec::new();
-        let mut found = false;
-        let mut i: usize = 0;
-        while i < pending.len()
-            invariant
-                0 <= i <= pending@.len(),
-                rest@.len() <= i,
-            decreases pending@.len() - i,
-        {
-            if pending[i] == ticket {
-                found = true;
-            } else {
-                rest.push(pending[i]);
-            }
-            i = i + 1;
-        }
-        (rest, found)
-    }
-
     /// Whether `ticket` is a publication of the committed recovery in flight.
     pub(super) fn publishes(&self, ticket: Ticket) -> bool {
         match &self.continuation {
             Some(Continuation::Publications { pending }) => {
-                let mut i: usize = 0;
-                while i < pending.len()
-                    invariant
-                        0 <= i <= pending@.len(),
-                    decreases pending@.len() - i,
-                {
-                    if pending[i] == ticket {
-                        return true;
-                    }
-                    i = i + 1;
-                }
-                false
+                u64_vec_contains(pending.as_slice(), ticket)
             }
             _ => false,
         }
@@ -476,22 +415,6 @@ impl Phases {
             i = i + 1;
         }
         String::new()
-    }
-
-    pub(super) fn prepared(u: &ActiveUpdate) -> (res: bool)
-        ensures
-            res ==> match &u.form {
-                ActiveForm::Generation => true,
-                ActiveForm::Epoch(t) => t.targets@.len() > 0,
-                ActiveForm::Recovery(_) => false,
-            },
-    {
-        match &u.form {
-            ActiveForm::Generation => u.acknowledged.len() == u.nodes.len(),
-            ActiveForm::Epoch(t) => !t.targets.is_empty() && t.parked.len() == t.targets.len(),
-            // A recovery does not prepare: its replicas start directly at its epoch.
-            ActiveForm::Recovery(_) => false,
-        }
     }
 }
 

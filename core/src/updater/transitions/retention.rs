@@ -6,7 +6,7 @@ use super::*;
 
 verus! {
 
-impl Phases {
+impl Updater {
     /// Whether `ticket` is a stop or a retention of the retention in flight.
     pub(super) fn retains(&self, ticket: Ticket) -> bool {
         let mut found = false;
@@ -35,40 +35,6 @@ impl Phases {
             }
         }
         found
-    }
-
-    /// The stops `stopping` but `ticket`'s.
-    pub(super) fn stops_but(stopping: &[(Ticket, u64)], ticket: Ticket) -> Vec<(Ticket, u64)> {
-        let mut rest: Vec<(Ticket, u64)> = Vec::new();
-        let mut i: usize = 0;
-        while i < stopping.len()
-            invariant
-                0 <= i <= stopping@.len(),
-            decreases stopping@.len() - i,
-        {
-            if stopping[i].0 != ticket {
-                rest.push(stopping[i]);
-            }
-            i = i + 1;
-        }
-        rest
-    }
-
-    /// The retentions `keeping` but `ticket`'s.
-    pub(super) fn tickets_but(keeping: &[Ticket], ticket: Ticket) -> Vec<Ticket> {
-        let mut rest: Vec<Ticket> = Vec::new();
-        let mut i: usize = 0;
-        while i < keeping.len()
-            invariant
-                0 <= i <= keeping@.len(),
-            decreases keeping@.len() - i,
-        {
-            if keeping[i] != ticket {
-                rest.push(keeping[i]);
-            }
-            i = i + 1;
-        }
-        rest
     }
 
     /// Every host of `hosts` with every epoch of `epochs`.
@@ -101,7 +67,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         if self.retention.is_some() {
@@ -119,7 +85,7 @@ impl Phases {
         while i < engines.len()
             invariant
                 0 <= i <= engines@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.spec_view() == old(self).spec_view(),
             decreases engines@.len() - i,
         {
@@ -154,7 +120,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let mut retention = match self.retention.take() {
@@ -180,7 +146,7 @@ impl Phases {
             while i < pairs.len()
                 invariant
                     0 <= i <= pairs@.len(),
-                    self.wf(),
+                    Self::step_wf(*old(self), *self),
                     self.spec_view() == old(self).spec_view(),
                 decreases pairs@.len() - i,
             {
@@ -214,7 +180,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let proven = match &outcome {
@@ -223,7 +189,8 @@ impl Phases {
         };
         let reason = outcome_reason(outcome);
         if let Some(mut retention) = self.retention.take() {
-            retention.stopping = Self::stops_but(retention.stopping.as_slice(), ticket);
+            let (rest, _) = filter_ticket_pairs(retention.stopping.as_slice(), ticket);
+            retention.stopping = rest;
             if !proven {
                 retention.unproven.push(fmt_stop_unproven(launch, reason.as_str()));
             }
@@ -232,21 +199,24 @@ impl Phases {
         self.retention_progress();
     }
 
-    /// The retention `ticket` on `host` ended as `outcome` states.
+    /// The retention `ticket` on `host` ended as `outcome` states. A `Kept` reply carrying a
+    /// non-empty `refused` reason is recorded as a failure rather than silently discarded.
     pub(super) fn retention_kept(&mut self, ticket: Ticket, host: String, outcome: Outcome)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let failed = match &outcome {
-            Outcome::Kept { .. } | Outcome::Done => false,
+            Outcome::Done => false,
+            Outcome::Kept { refused, .. } => !refused.as_str().is_empty(),
             _ => true,
         };
         let reason = outcome_reason(outcome);
         if let Some(mut retention) = self.retention.take() {
-            retention.keeping = Self::tickets_but(retention.keeping.as_slice(), ticket);
+            let (rest, _) = filter_u64(retention.keeping.as_slice(), ticket);
+            retention.keeping = rest;
             if failed {
                 retention.failed.push(fmt_host_msg(host.as_str(), reason.as_str()));
             }

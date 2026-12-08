@@ -6,12 +6,33 @@ use super::*;
 
 verus! {
 
-impl Phases {
+impl Updater {
+    /// Whether every engine of the active update `u` has completed preparation so it may switch.
+    pub(super) fn prepared(u: &ActiveUpdate) -> (res: bool)
+        ensures
+            res ==> match &u.form {
+                ActiveForm::Generation => u.acknowledged@.len() == u.nodes@.len(),
+                ActiveForm::Recovery(_) => false,
+                ActiveForm::Epoch(t) => t.targets@.len() > 0,
+            },
+    {
+        match &u.form {
+            ActiveForm::Generation => u.acknowledged.len() == u.nodes.len(),
+            ActiveForm::Recovery(_) => false,
+            ActiveForm::Epoch(t) => {
+                t.claimed
+                    && t.targets.len() == t.plan.launches.len()
+                    && t.targets.len() > 0
+                    && t.parked.len() == t.targets.len()
+            }
+        }
+    }
+
     pub(super) fn progress(&mut self, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         if self.continuation.is_some() {
@@ -37,7 +58,8 @@ impl Phases {
                 let is_epoch = match &self.active {
                     Some(u) => match &u.form {
                         ActiveForm::Epoch(_) => true,
-                        ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+                        ActiveForm::Generation => false,
+                        ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
                     },
                     None => false,
                 };
@@ -58,42 +80,49 @@ impl Phases {
             old(self).active.unwrap().stage == Stage::Preparing,
             !old(self).active.unwrap().back,
             match &old(self).active.unwrap().form {
-                ActiveForm::Generation => true,
+                ActiveForm::Generation =>
+                    old(self).active.unwrap().acknowledged@.len() == old(self).active.unwrap().nodes@.len(),
                 ActiveForm::Recovery(_) => false,
                 ActiveForm::Epoch(t) => t.targets@.len() > 0,
             },
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_switch(old(self).spec_view(), final(self).spec_view()),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
-        if let Some(mut u) = self.active.take() {
-            u.switch_began_ns = Some(now_ns);
-            self.active = Some(u);
-        }
-        self.set_stage_and_emit(Stage::Switching);
-        let mut cmds: Vec<(String, u64, EngineCommand)> = Vec::new();
+        let mut switch_cmds: Vec<(String, u64, u64, u64)> = Vec::new();
+        let mut promote_cmds: Vec<(String, u64, bool, bool)> = Vec::new();
         if let Some(u) = &self.active {
             match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => {
+                ActiveForm::Generation => {
+                    proof {
+                        lemma_idx_set_full(u.acknowledged@, u.nodes@.len());
+                        assert forall|k: int| 0 <= k < u.nodes@.len()
+                            implies u.nodes@[k].generation.is_some() by {
+                            assert(u.acknowledged@[k] == k);
+                        };
+                    }
                     let mut i: usize = 0;
                     while i < u.nodes.len()
                         invariant
                             0 <= i <= u.nodes@.len(),
+                            forall|k: int| 0 <= k < u.nodes@.len() ==> u.nodes@[k].generation.is_some(),
                         decreases u.nodes@.len() - i,
                     {
                         let generation = match u.nodes[i].generation {
                             Some(g) => g,
-                            None => 0,
+                            None => vstd::pervasive::unreached(),
                         };
-                        cmds.push((
+                        switch_cmds.push((
                             clone_string(&u.nodes[i].host),
                             u.nodes[i].launch,
-                            EngineCommand::Switch { generation, update: u.number },
+                            generation,
+                            u.number,
                         ));
                         i = i + 1;
                     }
                 }
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
                 ActiveForm::Epoch(t) => {
                     let mut i: usize = 0;
                     while i < t.targets.len()
@@ -102,60 +131,73 @@ impl Phases {
                         decreases t.targets@.len() - i,
                     {
                         let grow = grows_across(&t.targets[i], t.targets.as_slice(), u.nodes.as_slice());
-                        cmds.push((
+                        promote_cmds.push((
                             clone_string(&t.targets[i].host),
                             t.targets[i].launch,
-                            EngineCommand::Promote {
-                                recompute: t.plan.recompute,
-                                grow,
-                            },
+                            t.plan.recompute,
+                            grow,
                         ));
                         i = i + 1;
                     }
                 }
             }
         }
-        let mut ci: usize = 0;
-        while ci < cmds.len()
+        if let Some(mut u) = self.active.take() {
+            u.switch_began_ns = Some(now_ns);
+            self.active = Some(u);
+        }
+        self.set_stage_and_emit(Stage::Switching);
+        let mut si: usize = 0;
+        while si < switch_cmds.len()
             invariant
-                0 <= ci <= cmds@.len(),
-                self.wf(),
+                0 <= si <= switch_cmds@.len(),
+                Self::step_wf(*old(self), *self),
                 self.active.is_some(),
                 self.active.unwrap().number == old(self).active.unwrap().number,
                 self.active.unwrap().stage == Stage::Switching,
                 self.active.unwrap().switch_began_ns.is_some(),
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Generation, ActiveForm::Generation) => true,
-                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                     _ => false,
                 },
                 !self.active.unwrap().back,
                 self.ended@ == old(self).ended@,
-            decreases cmds@.len() - ci,
+            decreases switch_cmds@.len() - si,
         {
-            let (host, launch, command) = match &cmds[ci] {
-                (h, l, EngineCommand::Switch { generation, update }) => (
-                    clone_string(h),
-                    *l,
-                    EngineCommand::Switch { generation: *generation, update: *update },
-                ),
-                (h, l, EngineCommand::Promote { recompute, grow }) => (
-                    clone_string(h),
-                    *l,
-                    EngineCommand::Promote {
-                        recompute: *recompute,
-                        grow: *grow,
-                    },
-                ),
-                (h, l, _) => (clone_string(h), *l, EngineCommand::Grow { update: 0 }),
-            };
+            let (ref host, launch, generation, update) = switch_cmds[si];
             self.emit(Output::Command(Command {
-                host,
+                host: clone_string(host),
                 launch,
-                command,
+                command: EngineCommand::Switch { generation, update },
             }));
-            ci = ci + 1;
+            si = si + 1;
+        }
+        let mut pi: usize = 0;
+        while pi < promote_cmds.len()
+            invariant
+                0 <= pi <= promote_cmds@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                self.active.unwrap().switch_began_ns.is_some(),
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                !self.active.unwrap().back,
+                self.ended@ == old(self).ended@,
+            decreases promote_cmds@.len() - pi,
+        {
+            let (ref host, launch, recompute, grow) = promote_cmds[pi];
+            self.emit(Output::Command(Command {
+                host: clone_string(host),
+                launch,
+                command: EngineCommand::Promote { recompute, grow },
+            }));
+            pi = pi + 1;
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
@@ -168,7 +210,7 @@ impl Phases {
             old(self).active.unwrap().stage == Stage::Switching,
             !old(self).active.unwrap().back,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_switch(old(self).spec_view(), final(self).spec_view()),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
@@ -215,44 +257,14 @@ impl Phases {
                     };
                     u.form = ActiveForm::Epoch(t);
                 }
-                ActiveForm::Generation | ActiveForm::Recovery(_) => {
+                ActiveForm::Generation => {
                     done = u.acknowledged.len() == u.nodes.len();
                 }
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
             }
             self.active = Some(u);
         }
-        let mut di: usize = 0;
-        while di < drain_cmds.len()
-            invariant
-                0 <= di <= drain_cmds@.len(),
-                self.wf(),
-                self.continuation.is_none(),
-                self.active.is_some(),
-                self.active.unwrap().number == old(self).active.unwrap().number,
-                self.active.unwrap().stage == Stage::Switching,
-                !self.active.unwrap().back,
-                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
-                    (ActiveForm::Generation, ActiveForm::Generation) => true,
-                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
-                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                    _ => false,
-                },
-                self.ended@ == old(self).ended@,
-            decreases drain_cmds@.len() - di,
-        {
-            let (ref host, launch, epoch, shrink, lend, complete) = drain_cmds[di];
-            self.emit(Output::Command(Command {
-                host: clone_string(host),
-                launch,
-                command: EngineCommand::Drain {
-                    epoch,
-                    shrink,
-                    lend,
-                    complete,
-                },
-            }));
-            di = di + 1;
-        }
+        self.emit_drain_commands(drain_cmds.as_slice());
         if !done {
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
@@ -263,7 +275,7 @@ impl Phases {
             None => Vec::new(),
         };
         let mut target_trial_record: Option<(u64, Option<u64>, Option<String>)> = None;
-        let mut switched_epochs: Vec<(u64, String)> = Vec::new();
+        let mut switched_target_modules: Option<String> = None;
         let mut rollback_asked: Option<Failure> = None;
         let mut commit_asked = false;
 
@@ -274,17 +286,10 @@ impl Phases {
             };
             u.trial_began_ns = Some(now_ns);
             match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => {
-                    let mut ri: usize = 0;
-                    while ri < prev_recs.len()
-                        invariant
-                            0 <= ri <= prev_recs@.len(),
-                        decreases prev_recs@.len() - ri,
-                    {
-                        switched_epochs.push((prev_recs[ri], clone_string(&u.target_modules)));
-                        ri = ri + 1;
-                    }
+                ActiveForm::Generation => {
+                    switched_target_modules = Some(clone_string(&u.target_modules));
                 }
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
                 ActiveForm::Epoch(t) => {
                     // The previous epoch stays parked through the trial, drained or serving its
                     // part of the new requests: a rollback promotes it at the targets' next step
@@ -300,41 +305,8 @@ impl Phases {
             self.active = Some(u);
         }
 
-        let mut si: usize = 0;
-        while si < switched_epochs.len()
-            invariant
-                0 <= si <= switched_epochs@.len(),
-                self.wf(),
-                self.continuation.is_none(),
-                self.active.is_some(),
-                self.active.unwrap().number == old(self).active.unwrap().number,
-                self.active.unwrap().stage == Stage::Switching,
-                !self.active.unwrap().back,
-                self.active.unwrap().switch_began_ns.is_some(),
-                self.active.unwrap().trial_began_ns.is_some(),
-                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
-                    (ActiveForm::Generation, ActiveForm::Generation) => true,
-                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
-                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                    _ => false,
-                },
-                self.ended@ == old(self).ended@,
-            decreases switched_epochs@.len() - si,
-        {
-            let epoch = switched_epochs[si].0;
-            let target_mods = clone_string(&switched_epochs[si].1);
-            if let Some(ridx) = records_find(&self.records, epoch) {
-                let mut rec = clone_epoch_record(&self.records[ridx].1);
-                let old_mods = rec.modules;
-                rec.modules = target_mods;
-                rec.previous = Some(old_mods);
-                if epoch_status_eq(rec.status, EpochStatus::Serving) {
-                    rec.status = EpochStatus::Trial;
-                }
-                records_insert(&mut self.records, epoch, rec);
-            }
-            self.emit(Output::EpochSwitched { epoch });
-            si = si + 1;
+        if let Some(target_mods) = switched_target_modules {
+            self.record_epochs_switched(prev_recs.as_slice(), &target_mods);
         }
         if let Some((epoch, generation, build)) = target_trial_record {
             if let Some(ridx) = records_find(&self.records, epoch) {
@@ -375,13 +347,14 @@ impl Phases {
             old(self).active.unwrap().stage == Stage::Trial,
             !old(self).active.unwrap().back,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             Self::trial_moved(old(self), final(self)),
     {
         let is_epoch = match &self.active {
             Some(u) => match &u.form {
                 ActiveForm::Epoch(_) => true,
-                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+                ActiveForm::Generation => false,
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
             },
             None => false,
         };
@@ -446,7 +419,7 @@ impl Phases {
             !old(self).active.unwrap().back,
             match &old(self).active.unwrap().form { ActiveForm::Epoch(_) => true, _ => false },
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             Self::trial_moved(old(self), final(self)),
     {
         let mut drain_cmds: Vec<(String, u64, u64, bool, bool, bool)> = Vec::new();
@@ -490,38 +463,7 @@ impl Phases {
             }
             self.active = Some(u);
         }
-        let mut di: usize = 0;
-        while di < drain_cmds.len()
-            invariant
-                0 <= di <= drain_cmds@.len(),
-                self.wf(),
-                self.continuation.is_none(),
-                self.active.is_some(),
-                self.active.unwrap().number == old(self).active.unwrap().number,
-                self.active.unwrap().stage == Stage::Trial,
-                !self.active.unwrap().back,
-                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
-                    (ActiveForm::Generation, ActiveForm::Generation) => true,
-                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
-                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                    _ => false,
-                },
-                self.ended@ == old(self).ended@,
-            decreases drain_cmds@.len() - di,
-        {
-            let (ref host, launch, epoch, shrink, lend, complete) = drain_cmds[di];
-            self.emit(Output::Command(Command {
-                host: clone_string(host),
-                launch,
-                command: EngineCommand::Drain {
-                    epoch,
-                    shrink,
-                    lend,
-                    complete,
-                },
-            }));
-            di = di + 1;
-        }
+        self.emit_drain_commands(drain_cmds.as_slice());
         if commit {
             self.committed(now_ns);
         }
@@ -535,7 +477,7 @@ impl Phases {
             old(self).active.unwrap().stage == Stage::Trial,
             !old(self).active.unwrap().back,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             match &old(self).active {
                 Some(u) => {
                     ||| (final(self).active.is_some()
@@ -563,36 +505,14 @@ impl Phases {
         };
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
+                ActiveForm::Generation => true,
                 ActiveForm::Epoch(_) => false,
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
             },
             None => return,
         };
         if is_gen {
-            let mut ri: usize = 0;
-            while ri < prev_recs.len()
-                invariant
-                    0 <= ri <= prev_recs@.len(),
-                    self.wf(),
-                    self.continuation.is_none(),
-                    self.active.is_some(),
-                    self.active.unwrap().number == old(self).active.unwrap().number,
-                    self.active.unwrap().stage == Stage::Trial,
-                    !self.active.unwrap().back,
-                    match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
-                    self.ended@ == old(self).ended@,
-                decreases prev_recs@.len() - ri,
-            {
-                let epoch = prev_recs[ri];
-                if let Some(ridx) = records_find(&self.records, epoch) {
-                    let mut rec = clone_epoch_record(&self.records[ridx].1);
-                    rec.previous = None;
-                    rec.status = EpochStatus::Serving;
-                    records_insert(&mut self.records, epoch, rec);
-                }
-                self.emit(Output::EpochCommitted { epoch });
-                ri = ri + 1;
-            }
+            self.record_epochs_committed(prev_recs.as_slice());
             self.set_stage_and_emit(Stage::Committed);
             let nodes = match &self.active {
                 Some(u) => clone_nodes(u.nodes.as_slice()),
@@ -606,17 +526,15 @@ impl Phases {
             while ni < nodes.len()
                 invariant
                     0 <= ni <= nodes@.len(),
-                    self.queue_wf(),
-                    records_wf(self.records@),
-                    unavail_wf(self.unavailable@),
+                    self.wf_core(),
+                    self.ghost_step_prefix == old(self).ghost_step_prefix,
+                    self.refused == old(self).refused,
                     self.ended@ == old(self).ended@,
-                    forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended(),
                     self.continuation.is_none(),
                     self.active.is_some(),
                     self.active.unwrap().number == old(self).active.unwrap().number,
                     self.active.unwrap().stage == Stage::Committed,
                     !self.active.unwrap().back,
-                    idx_set_wf(self.active.unwrap().acknowledged@, self.active.unwrap().nodes@.len()),
                     match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
                 decreases nodes@.len() - ni,
             {
@@ -720,7 +638,7 @@ impl Phases {
                         steps,
                     )
                 }
-                ActiveForm::Generation | ActiveForm::Recovery(_) => return,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
             },
             None => return,
         };
@@ -740,7 +658,7 @@ impl Phases {
         while ri < retired.len()
             invariant
                 0 <= ri <= retired@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.continuation.is_none(),
                 self.active.is_some(),
                 self.active.unwrap().number == old(self).active.unwrap().number,
@@ -778,8 +696,9 @@ impl Phases {
                 self.claim_ready_wf(&ClaimFinish::Commit {
                     released_hosts,
                     targets,
-                    now_ns,
                 }),
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
                 self.active.unwrap().number == old(self).active.unwrap().number,
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
@@ -803,8 +722,9 @@ impl Phases {
                 self.claim_ready_wf(&ClaimFinish::Commit {
                     released_hosts,
                     targets,
-                    now_ns,
                 }),
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
                 self.active.unwrap().number == old(self).active.unwrap().number,
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
@@ -827,9 +747,9 @@ impl Phases {
             ClaimFinish::Commit {
                 released_hosts,
                 targets,
-                now_ns,
             },
             stop_nodes,
+            now_ns,
         );
     }
 
@@ -841,7 +761,7 @@ impl Phases {
             old(self).active.unwrap().stage == Stage::Switching,
             old(self).active.unwrap().back,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             match &old(self).active {
                 Some(u) => {
                     ||| (final(self).active.is_some()
@@ -871,8 +791,9 @@ impl Phases {
         }
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
+                ActiveForm::Generation => true,
                 ActiveForm::Epoch(_) => false,
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
             },
             None => return,
         };
@@ -886,32 +807,7 @@ impl Phases {
                     Some(u) => self.previous_records(u),
                     None => Vec::new(),
                 };
-                let mut ri: usize = 0;
-                while ri < prev_recs.len()
-                    invariant
-                        0 <= ri <= prev_recs@.len(),
-                        self.wf(),
-                        self.continuation.is_none(),
-                        self.active.is_some(),
-                        self.active.unwrap().number == old(self).active.unwrap().number,
-                        self.active.unwrap().stage == Stage::Switching,
-                        self.active.unwrap().back,
-                        match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
-                        self.ended@ == old(self).ended@,
-                    decreases prev_recs@.len() - ri,
-                {
-                    let epoch = prev_recs[ri];
-                    if let Some(ridx) = records_find(&self.records, epoch) {
-                        let mut rec = clone_epoch_record(&self.records[ridx].1);
-                        if let Some(prev) = rec.previous.take() {
-                            rec.modules = prev;
-                        }
-                        rec.status = EpochStatus::Serving;
-                        records_insert(&mut self.records, epoch, rec);
-                    }
-                    self.emit(Output::EpochRolledBack { epoch });
-                    ri = ri + 1;
-                }
+                self.record_epochs_rolled_back(prev_recs.as_slice());
             }
             self.set_stage_and_emit(Stage::RolledBack);
             self.finish_if_ended(now_ns);
@@ -977,36 +873,7 @@ impl Phases {
             }
             self.active = Some(u);
         }
-        let mut dti: usize = 0;
-        while dti < drain_targets.len()
-            invariant
-                0 <= dti <= drain_targets@.len(),
-                self.wf(),
-                self.continuation.is_none(),
-                self.active.is_some(),
-                self.active.unwrap().number == old(self).active.unwrap().number,
-                self.active.unwrap().stage == Stage::Switching,
-                self.active.unwrap().back,
-                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
-                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                    _ => false,
-                },
-                self.ended@ == old(self).ended@,
-            decreases drain_targets@.len() - dti,
-        {
-            let (ref host, launch, epoch, shrink, lend, complete) = drain_targets[dti];
-            self.emit(Output::Command(Command {
-                host: clone_string(host),
-                launch,
-                command: EngineCommand::Drain {
-                    epoch,
-                    shrink,
-                    lend,
-                    complete,
-                },
-            }));
-            dti = dti + 1;
-        }
+        self.emit_drain_commands(drain_targets.as_slice());
         if !all_left {
             return;
         }
@@ -1066,7 +933,7 @@ impl Phases {
         while sli < stop_launches.len()
             invariant
                 0 <= sli <= stop_launches@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.continuation.is_none(),
                 self.active.is_some(),
                 self.active.unwrap().number == old(self).active.unwrap().number,
@@ -1094,9 +961,9 @@ impl Phases {
             steps,
             ClaimFinish::Rollback {
                 released_hosts,
-                now_ns,
             },
             stop_launches,
+            now_ns,
         );
     }
 }
