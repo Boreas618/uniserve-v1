@@ -18,8 +18,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, OwnerId, Page, Request, RequestId};
 
-use crate::process::topology::ranks::ProbeBlock;
 use crate::storage::pool::{CacheLayout, PageTable};
+
+/// One block of the sanitizer's active slots: its slot, its class, its position in the slot's
+/// table of the class, and its pages in the sanitizer's `PoisonPool` arena, in the order a
+/// placement states them.
+pub(crate) type ProbeBlock = (u32, u8, u32, Vec<storage::runtime::Page>);
 
 /// Canonical IEEE-754 quiet NaN 32-bit word (`0x7FC0_0000`) written to every unallocated and
 /// bystander block of `PoisonPool` before every replay. Never zero-fill.

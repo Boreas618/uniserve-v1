@@ -341,9 +341,9 @@ impl ModelRunner {
     ) -> Result<(u32, (u32, u32))> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
-        let unreserved = unreserved(client, device, share)?;
+        let (_, alone) = unreserved(client, device, share)?;
 
-        self.divide_unreserved(unreserved, granularity, host, model, layout, regions)
+        self.divide_unreserved(alone, granularity, host, model, layout, regions)
     }
 
     /// The units of `unit` bytes the deployment's stated arena holds
@@ -365,7 +365,7 @@ impl ModelRunner {
     /// As [`Self::divide`], but for the measurements.
     pub(crate) fn divide_unreserved(
         &self,
-        (_now, alone): (u64, u64),
+        alone: u64,
         granularity: u64,
         host: &HostGroup,
         model: &crate::package::PackageModel,

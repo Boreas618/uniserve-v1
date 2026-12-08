@@ -134,7 +134,7 @@ pub struct Engine {
     pub(crate) upstream: Option<Upstream>,
     /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
     /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
-    pub(crate) peer_modules: Option<Arc<epoch::PeerModules>>,
+    pub(crate) peer_modules: Option<Arc<super::super::updates::generation::PeerModules>>,
     /// On a peer, its member of the scheduler node's sanitizer, which ends with the engine
     /// (`crate::process::sanitizer::SanitizerMember`).
     pub(crate) sanitizer_member: Option<Arc<SanitizerMember>>,
@@ -191,7 +191,6 @@ impl EarlySanitizer {
             launch,
             storage,
             golden,
-            true,
             None,
             hlse_core::updater::sanitizer::StartKind::EpochTarget {
                 early_eligible: true,
@@ -1281,7 +1280,7 @@ fn start_peer(
         })
         .context("responding to the scheduler node's session")?;
 
-    let peer_modules = Arc::new(epoch::PeerModules::default());
+    let peer_modules = Arc::new(super::super::updates::generation::PeerModules::default());
     // A peer runs no scheduler: its step values are the launch's until the scheduler node relays
     // a revision's, which its control thread takes (its watchdog's bound, its report period, its
     // NVTX ranges).
@@ -1304,6 +1303,7 @@ fn start_peer(
             hosts.clone(),
         ),
         Arc::clone(&tuning),
+        launch.engine_config.builder.timeout,
     );
     let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
 

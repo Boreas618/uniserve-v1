@@ -71,32 +71,16 @@ pub struct Args {
 /// shared memory file (`service::shm`), where the main process states the NCCL files
 /// its communicators keep. The error the process ends with is stated as its exit reason, which
 /// its daemon's exit report carries: much of the start (the launch, the families) fails before
-/// the process dials its daemon or starts its log.
+/// the process dials its daemon or starts its log. Supervising spawners set `CUDA_MODULE_LOADING`
+/// (`EAGER` via [`proto::ENGINE_RUNTIME_ENV`] for serving engines, `LAZY` for colocated sanitizers)
+/// before exec so this binary never mutates process environment variables at runtime.
 ///
 /// # Errors
 ///
-/// When the launch cannot be read or the epoch fails ([`crate::run`]).
-/// Default `CUDA_MODULE_LOADING` policy for `hlse engine` processes.
-///
-/// Serving engines force `EAGER` so CUDA graph capture never triggers lazy cubin loads inside
-/// `cuStreamBeginCapture` and module footprints settle at load time. Pure-eager `--sanitizer`
-/// workers use `LAZY` so `cublasLtCreate` does not upload hundreds of megabytes of unused
-/// Blackwell GEMM fatbins across colocated live serving GPUs.
-fn default_cuda_module_loading(is_sanitizer: bool) -> &'static str {
-    if is_sanitizer { "LAZY" } else { "EAGER" }
-}
-
+/// When the launch cannot be read, the lifeline watch fails to start, or the epoch fails
+/// ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     platform::set_slow_op_sink(service::warn_slow_op);
-    if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
-        // SAFETY: `command::run` is the first call in the process, before any threads are spawned.
-        unsafe {
-            std::env::set_var(
-                "CUDA_MODULE_LOADING",
-                default_cuda_module_loading(args.sanitizer.is_some()),
-            );
-        }
-    }
     // A sanitizer is the engine's child, not its daemon's: the exit reason is the engine's to
     // state, and the sanitizer states its NCCL files in the section of the engine's shared memory
     // file the engine lent it.
@@ -126,7 +110,7 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
         .context("an engine is started with the descriptor of its launch (--launch)")?;
     let launch = read_launch(descriptor)?;
 
-    follow_lifeline(lifeline);
+    follow_lifeline(lifeline)?;
     // A rank receives and creates a descriptor per part of its KV region's segments.
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Engine", levels, logging::Output::Stdout);
@@ -134,7 +118,36 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     exit_reason::report_panics();
     // Once the log is up, to report a failure: it starts the C allocator's threads.
     crate::heap::start();
-    crate::run_host(launch, host_control)
+    match crate::process::control::host::run_host_session(launch, host_control) {
+        Ok(()) => {
+            tracing::info!("EngineHost ends cleanly after last epoch slot retired");
+            flush_stdio();
+            // SAFETY: every slot, worker, communicator, and device context has already been
+            // closed and reset cleanly; `_exit(0)` skips multi-second C++/CUDA `atexit` teardown.
+            unsafe { libc::_exit(0) };
+        }
+        Err((reason, true, wedged_engine)) => {
+            tracing::error!(
+                error = %reason,
+                "EngineHost terminates immediately after sticky device/slot fault"
+            );
+            exit_reason::state(&reason);
+            crate::process::control::state_shared_memory();
+            flush_stdio();
+            // Keep `wedged_engine` alive on the stack across `_exit(1)` so wedged worker
+            // threads are never joined before immediate process termination.
+            let _keep_wedged = wedged_engine;
+            // SAFETY: immediate termination avoids blocking on wedged CUDA/NCCL teardown.
+            unsafe { libc::_exit(1) };
+        }
+        Err((reason, false, _)) => Err(anyhow::anyhow!(reason)),
+    }
+}
+
+/// Flushes standard output and standard error before immediate `_exit` termination.
+fn flush_stdio() {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
 }
 
 /// The description of an epoch update's target on this host (`crate::describe`): its input read
@@ -169,7 +182,7 @@ fn sanitizer(
     levels: &logging::Levels,
 ) -> Result<()> {
     let lifeline = lifeline.map(take_lifeline).transpose()?;
-    follow_lifeline(lifeline);
+    follow_lifeline(lifeline)?;
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Sanitizer", levels, logging::Output::Stderr);
     exit_reason::report_panics();
@@ -216,22 +229,12 @@ fn take_host_control(descriptor: i32) -> Result<service::Connection> {
 /// Ends this process once its supervisor is gone: the end of the lifeline's pipe
 /// arrives once the daemon, and every successor a hot restart passed its processes to, ended,
 /// however they ended; for a sanitizer, once its engine ended.
-fn follow_lifeline(lifeline: Option<std::os::fd::OwnedFd>) {
+///
+/// Fails fast when the watch thread cannot start so an orphaned GPU engine can never outlive its
+/// daemon.
+fn follow_lifeline(lifeline: Option<std::os::fd::OwnedFd>) -> Result<()> {
     let Some(lifeline) = lifeline else {
-        return;
+        return Ok(());
     };
-    if let Err(error) = service::follow_lifeline(lifeline) {
-        eprintln!("the lifeline's watch did not start: {error}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::default_cuda_module_loading;
-
-    #[test]
-    fn default_cuda_module_loading_uses_lazy_for_sanitizer_and_eager_for_engine() {
-        assert_eq!(default_cuda_module_loading(true), "LAZY");
-        assert_eq!(default_cuda_module_loading(false), "EAGER");
-    }
+    service::follow_lifeline(lifeline).context("starting the lifeline watch")
 }

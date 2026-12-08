@@ -678,6 +678,7 @@ impl MainProcess {
                             &head,
                             &binding,
                             &switch_host,
+                            false,
                         )
                     {
                         tracing::warn!(
@@ -723,7 +724,6 @@ impl MainProcess {
                         self.launch.clone(),
                         storage,
                         self.options.clone(),
-                        self.serving_idle(),
                         members,
                         hlse_core::updater::sanitizer::StartKind::EpochTarget {
                             early_eligible: false,
@@ -738,7 +738,6 @@ impl MainProcess {
                         self.launch.clone(),
                         storage,
                         self.options.clone(),
-                        self.serving_idle(),
                         members,
                     )
                 };
@@ -905,13 +904,19 @@ impl MainProcess {
                     peer_modules.finish_early(generation, Err(reason.clone()));
                 }
                 lifecycle::prepare_ended(&mut self.update, generation);
-                return self.report(lifecycle::prepare_failed(reason));
+                return self.report(lifecycle::tagged(
+                    lifecycle::prepare_failed(reason),
+                    updating,
+                ));
             }
         };
         let Some(engine) = self.engine.as_ref() else {
             lifecycle::prepare_ended(&mut self.update, generation);
             let reason = "the engine has not started".to_owned();
-            return self.report(lifecycle::prepare_failed(reason));
+            return self.report(lifecycle::tagged(
+                lifecycle::prepare_failed(reason),
+                updating,
+            ));
         };
         // The schedulers serve the modules of the generation's packages: the ones its graph
         // options state, or the serving ones.
@@ -953,8 +958,15 @@ impl MainProcess {
             match service::msgpack::decode(&prepare.replay_batches) {
                 Ok(batches) => batches,
                 Err(error) => {
-                    tracing::warn!(%error, "could not decode Prepare.replay_batches");
-                    Vec::new()
+                    let reason = format!("decoding Prepare.replay_batches failed: {error}");
+                    if let Some(peer_modules) = peer_modules.as_ref() {
+                        peer_modules.finish_early(generation, Err(reason.clone()));
+                    }
+                    lifecycle::prepare_ended(&mut self.update, generation);
+                    return self.report(lifecycle::tagged(
+                        lifecycle::prepare_failed(reason),
+                        updating,
+                    ));
                 }
             }
         };
@@ -1090,24 +1102,19 @@ impl MainProcess {
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
-        self.dispatch(OperatedJob::new(
-            Lane::Detached("work"),
-            front,
-            id,
-            move || {
-                let mut guard = service::lock(&slot);
-                let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
-                let target_lost = match host.target_lost() {
-                    hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
-                    hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
-                };
-                Ok(Some(wire::operated::Reports::TargetLostStated(
-                    wire::TargetLostStated {
-                        target_lost: target_lost as i32,
-                    },
-                )))
-            },
-        ));
+        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+            let mut guard = service::lock(&slot);
+            let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
+            let target_lost = match host.target_lost() {
+                hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
+                hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
+            };
+            Ok(Some(wire::operated::Reports::TargetLostStated(
+                wire::TargetLostStated {
+                    target_lost: target_lost as i32,
+                },
+            )))
+        }));
     }
 
     /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,
@@ -1122,76 +1129,71 @@ impl MainProcess {
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
-        self.dispatch(OperatedJob::new(
-            Lane::Detached("work"),
-            front,
-            id,
-            move || {
-                let options: hlse::options::Options = hlse::abi::decode(&req.options)
-                    .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
-                let trial: Option<hlse::controller::Trial> = req
-                    .trial
-                    .as_deref()
-                    .map(hlse::abi::decode)
+        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+            let options: hlse::options::Options = hlse::abi::decode(&req.options)
+                .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
+            let trial: Option<hlse::controller::Trial> = req
+                .trial
+                .as_deref()
+                .map(hlse::abi::decode)
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("decoding controller trial: {error}"))?;
+            let events = req
+                .events
+                .into_iter()
+                .map(|event| hlse::controller::Event {
+                    at: hlse::time::Instant::from_nanos(event.at_ns),
+                    source: event.source,
+                    kind: event.kind,
+                    labels: event.labels.into_iter().collect(),
+                })
+                .collect();
+            // A trial's readings reach the controllers as the deployment's series, which the
+            // leader daemon publishes and hands every engine (`EngineCommand::series`).
+            let ctx = controllers::ControllerContext {
+                trial,
+                now_ns: req.now_ns,
+                events,
+                ..controllers::ControllerContext::default()
+            };
+            let mut guard = service::lock(&slot);
+            let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
+            // A daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
+            // call and reads the first options one returned.
+            let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
+            let asked = controllers::Asked::of(&ctx, answering);
+            let tuned = host.tune(&options, ctx, asked);
+            let mut answers = Vec::with_capacity(tuned.answers.len());
+            for answer in tuned.answers {
+                let proposed = answer
+                    .proposed
+                    .map(|options| hlse::abi::encode(&options))
                     .transpose()
-                    .map_err(|error| anyhow::anyhow!("decoding controller trial: {error}"))?;
-                let events = req
-                    .events
-                    .into_iter()
-                    .map(|event| hlse::controller::Event {
-                        at: hlse::time::Instant::from_nanos(event.at_ns),
-                        source: event.source,
-                        kind: event.kind,
-                        labels: event.labels.into_iter().collect(),
-                    })
-                    .collect();
-                // A trial's readings reach the controllers as the deployment's series, which the
-                // leader daemon publishes and hands every engine (`EngineCommand::series`).
-                let ctx = controllers::ControllerContext {
-                    trial,
-                    now_ns: req.now_ns,
-                    series: BTreeMap::new(),
-                    events,
-                };
-                let mut guard = service::lock(&slot);
-                let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
-                // A daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
-                // call and reads the first options one returned.
-                let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
-                let asked = controllers::Asked::of(&ctx, answering);
-                let tuned = host.tune(&options, ctx, asked);
-                let mut answers = Vec::with_capacity(tuned.answers.len());
-                for answer in tuned.answers {
-                    let proposed = answer
-                        .proposed
-                        .map(|options| hlse::abi::encode(&options))
-                        .transpose()
-                        .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
-                    answers.push(wire::ControllerAnswer {
-                        controller: answer.controller,
-                        proposed,
-                    });
+                    .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
+                answers.push(wire::ControllerAnswer {
+                    controller: answer.controller,
+                    proposed,
+                });
+            }
+            let decision = if answering {
+                wire::ControllerDecision {
+                    answers,
+                    next_ns: tuned.next_ns,
+                    ..Default::default()
                 }
-                let decision = if answering {
-                    wire::ControllerDecision {
-                        answers,
-                        next_ns: tuned.next_ns,
-                        ..Default::default()
-                    }
-                } else {
-                    let first = answers.into_iter().find(|answer| answer.proposed.is_some());
-                    wire::ControllerDecision {
-                        controller: first
-                            .as_ref()
-                            .map(|answer| answer.controller.clone())
-                            .unwrap_or_default(),
-                        proposed: first.and_then(|answer| answer.proposed),
-                        ..Default::default()
-                    }
-                };
-                Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
-            },
-        ));
+            } else {
+                let first = answers.into_iter().find(|answer| answer.proposed.is_some());
+                wire::ControllerDecision {
+                    controller: first
+                        .as_ref()
+                        .map(|answer| answer.controller.clone())
+                        .unwrap_or_default(),
+                    proposed: first.and_then(|answer| answer.proposed),
+                    ..Default::default()
+                }
+            };
+            Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
+        }));
     }
 
     fn prepared(
@@ -1529,9 +1531,16 @@ impl MainProcess {
         let binding = Arc::clone(&engine.binding);
         let switch_host = Arc::clone(&self.switch_host);
         self.dispatch(SilentJob::serial(move || {
-            if let Err(error) =
-                epoch::expand_arena(&inbox, &head, &binding, &switch_host, target, donor, units)
-            {
+            let reclaim_active = lock(&switch_host).has_active_reclaim();
+            if let Err(error) = epoch::expand_arena(
+                &inbox,
+                &head,
+                &binding,
+                reclaim_active,
+                target,
+                donor,
+                units,
+            ) {
                 tracing::warn!(
                     scheduler,
                     target,
@@ -1829,7 +1838,7 @@ impl MainProcess {
         if devices.values().any(|&bytes| bytes > 0)
             && let Ok((schedulers, head, binding)) = self.segment_parts()
         {
-            let wait = self.launch.engine_config.sanitizer.timeout;
+            let wait = self.launch.engine_config.worker.join_timeout;
             self.dispatch(ExpertsRoomJob {
                 front,
                 id,
@@ -2006,7 +2015,7 @@ struct PrepareJob {
     sandbox: Verifier,
     route: Option<Arc<crate::executor::Route>>,
     binding: Arc<binding::WeightBinding>,
-    peer_modules: Option<Arc<epoch::PeerModules>>,
+    peer_modules: Option<Arc<generation::PeerModules>>,
     control: ControlHandle,
     alone: bool,
     bound: Duration,
@@ -2723,6 +2732,7 @@ impl Job for GrowRoundJob {
                         &self.head,
                         &self.binding,
                         &self.switch_host,
+                        false,
                     )
                 {
                     tracing::warn!(
@@ -3127,7 +3137,7 @@ fn judge(
         }),
         now_ns,
         series,
-        events: Vec::new(),
+        ..controllers::ControllerContext::default()
     };
     // Any controller that answers the kept side's options abandons the generation.
     let tuned = host.tune(&target, context, controllers::Asked::Every);
