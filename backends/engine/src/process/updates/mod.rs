@@ -566,7 +566,6 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let head = engine.head.clone();
         let binding = Arc::clone(&engine.binding);
-        let shares_regions = engine.shares_regions;
         // A start readied before it parked is promoted once with what readying did; any later
         // promotion (a rollback's, of the engine a drain parked) does all of it again.
         let readied = self.readied.take().is_some();
@@ -576,9 +575,6 @@ impl MainProcess {
             schedulers,
             head,
             binding,
-            shares_regions,
-            switch_host: Arc::clone(&self.switch_host),
-            config: self.launch.engine_config.clone(),
             readied,
             promoted,
         });
@@ -629,46 +625,64 @@ impl MainProcess {
         // on the daemon's side, which the next update's line counts.
         self.state_ledger(format!("the start of engine {}", self.launch.engine));
         self.release();
+        // Probe for any incremental switch-host growth after admission is open (outside the
+        // admission-pause critical section). Already-adopted regions that did not grow skip both
+        // `attach_host` and `Relist`.
+        if self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.shares_regions)
+            == Some(true)
+            && let Ok((schedulers, head, binding)) = self.segment_parts()
+        {
+            let switch_host = Arc::clone(&self.switch_host);
+            let config = self.launch.engine_config.clone();
+            self.dispatch(SilentJob::serial(move || {
+                if let Err(error) = operations::reclaim::adopt_existing_switch_host(
+                    &schedulers,
+                    &head,
+                    &binding,
+                    &switch_host,
+                    &config,
+                ) {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "adopting predecessor temporary switch host regions after promotion failed"
+                    );
+                }
+            }));
+        }
         self.grow_kept();
         // When the predecessor lived on another host or already exited before promotion (so no
-        // local Storage Server `Grow` notification will fire for its retirement), start deferred
-        // background cold bucket captures right away.
+        // local Storage Server `Grow` notification will fire for its retirement), settle exact
+        // solo process storage and start deferred background cold bucket captures right away.
         if lock(&self.relist_predecessor).is_some()
             && let Ok((schedulers, head, binding)) = self.segment_parts()
         {
             let relist = Arc::clone(&self.relist_predecessor);
             let switch_host = Arc::clone(&self.switch_host);
             self.dispatch(SilentJob::serial(move || {
-                let Some(predecessor) = *lock(&relist) else {
-                    return;
-                };
-                if matches!(binding.holds_storage_of(predecessor), Ok(false)) {
-                    *lock(&relist) = None;
-                    for scheduler in &schedulers {
-                        let _ = scheduler.send(crate::scheduler::Message::Relist);
+                if settle_retired_predecessor(&schedulers, &binding, &relist)
+                    && lock(&switch_host).ready_to_detach()
+                {
+                    if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "growing KV cache after predecessor retirement failed"
+                        );
                     }
-                    binding.warm_up_cold();
-                    if lock(&switch_host).ready_to_detach() {
-                        if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "growing KV cache after predecessor retirement failed"
-                            );
-                        }
-                        if lock(&switch_host).ready_to_detach()
-                            && let Err(error) = operations::reclaim::detach_switch_host(
-                                &schedulers,
-                                &head,
-                                &binding,
-                                &switch_host,
-                            )
-                        {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "detaching adopted switch host regions after predecessor exit \
-                                 failed"
-                            );
-                        }
+                    if lock(&switch_host).ready_to_detach()
+                        && let Err(error) = operations::reclaim::detach_switch_host(
+                            &schedulers,
+                            &head,
+                            &binding,
+                            &switch_host,
+                        )
+                    {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "detaching adopted switch host regions after predecessor exit failed"
+                        );
                     }
                 }
             }));
@@ -1929,9 +1943,6 @@ struct OpenAdmissionJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
     head: Option<Arc<std::sync::Mutex<crate::storage::client::StorageClient>>>,
     binding: Arc<binding::WeightBinding>,
-    shares_regions: Option<bool>,
-    switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
-    config: proto::config::EngineConfig,
     readied: bool,
     promoted: Instant,
 }
@@ -1946,21 +1957,6 @@ impl Job for OpenAdmissionJob {
     fn run(self) -> Self::Output {
         // The operations thread takes the opening after the jobs queued before it.
         let queued_ms = self.promoted.elapsed().as_secs_f64() * 1e3;
-        if self.shares_regions == Some(true)
-            && let Some(head) = self.head.as_ref()
-            && let Err(error) = operations::reclaim::adopt_existing_switch_host(
-                &self.schedulers,
-                head,
-                &self.binding,
-                &self.switch_host,
-                &self.config,
-            )
-        {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "adopting predecessor temporary switch host regions before promotion failed"
-            );
-        }
         let opened = epoch::promote(
             &self.schedulers,
             self.head.as_deref(),
@@ -2576,6 +2572,53 @@ impl Job for DrainFinishJob {
     }
 }
 
+/// Checks whether the co-resident predecessor epoch's device storage has retired; once gone,
+/// clears `relist`, refreshes every scheduler's catalogue (`Message::Relist`), re-settles this
+/// epoch's exact solo `Item::Process` reservation across local and peer ranks (releasing any
+/// co-resident same-PID over-charge before KV growth), refreshes the unaccounted-memory baseline,
+/// and releases deferred background cold bucket captures.
+pub(in crate::process) fn settle_retired_predecessor(
+    schedulers: &[Sender<crate::scheduler::Message>],
+    binding: &binding::WeightBinding,
+    relist: &std::sync::Mutex<Option<u64>>,
+) -> bool {
+    let Some(predecessor) = *lock(relist) else {
+        return false;
+    };
+    match binding.holds_storage_of(predecessor) {
+        Ok(false) => {
+            *lock(relist) = None;
+            for scheduler in schedulers {
+                let _ = scheduler.send(crate::scheduler::Message::Relist);
+            }
+            if let Err(error) = binding.settle_process_all() {
+                tracing::warn!(
+                    predecessor,
+                    error = %format!("{error:#}"),
+                    "settling exact process storage after predecessor retirement failed"
+                );
+            }
+            binding.refresh_ledger_baseline(&format!(
+                "the retirement of predecessor epoch {predecessor}"
+            ));
+            // Predecessor storage has retired and this epoch now owns the GPUs exclusively;
+            // release any deferred background cold bucket captures.
+            binding.warm_up_cold();
+            true
+        }
+        Ok(true) => false,
+        Err(error) => {
+            tracing::warn!(
+                predecessor,
+                error = %format!("{error:#}"),
+                "checking whether the predecessor's storage retired failed; will retry on the \
+                 next grow"
+            );
+            false
+        }
+    }
+}
+
 /// Incremental self-requeueing cache grow job on `Lane::Serial`: runs ONE grow round (at most
 /// `round` segments per region, prioritizing live `kv_rw` demand before `kv_ro`) and yields back
 /// to the serial operations queue between rounds so `ExpandArena`, `Reclaim`, `ReleaseShrunk`,
@@ -2606,27 +2649,7 @@ impl Job for GrowRoundJob {
 
     fn run(mut self) -> Self::Output {
         if self.first_round {
-            let predecessor = *lock(&self.relist);
-            if let Some(predecessor) = predecessor {
-                match self.binding.holds_storage_of(predecessor) {
-                    Ok(false) => {
-                        *lock(&self.relist) = None;
-                        for scheduler in &self.schedulers {
-                            let _ = scheduler.send(crate::scheduler::Message::Relist);
-                        }
-                        // Predecessor storage has retired and this epoch now owns the GPUs
-                        // exclusively; release any deferred background cold bucket captures.
-                        self.binding.warm_up_cold();
-                    }
-                    Ok(true) => {}
-                    Err(error) => tracing::warn!(
-                        predecessor,
-                        error = %format!("{error:#}"),
-                        "checking whether the predecessor's storage retired failed; will retry on \
-                         the next grow"
-                    ),
-                }
-            }
+            settle_retired_predecessor(&self.schedulers, &self.binding, &self.relist);
             if let Some(ref transfers) = self.transfers {
                 let held = *lock(transfers);
                 if let Some(held) = held {

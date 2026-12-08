@@ -146,6 +146,10 @@ pub(super) struct Deployment {
     /// once the pool states it retired, or forgotten once a session names it again
     /// ([`Pools::retire_region`]).
     retiring: BTreeSet<String>,
+    /// Live unit count of each active host-tier region by name, updated on `open` / `attach_host`
+    /// and cleared once the host region retires so `Request::Segments` reports the region's live
+    /// active units without requiring a redundant `AttachHost` RPC.
+    host_units: BTreeMap<String, u32>,
     /// The epoch whose head granted each entry of the pool's tables, by the region it was granted
     /// through and the entry's segment. A segment's name is the epoch that numbered it, which
     /// need not be the epoch that granted it: an epoch grants again, under its predecessor's
@@ -498,6 +502,7 @@ impl Deployment {
             refused: 0,
             ledger: Ledger::new(),
             retiring: BTreeSet::new(),
+            host_units: BTreeMap::new(),
             granted: BTreeMap::new(),
             seen: BTreeSet::new(),
         }
@@ -1397,7 +1402,17 @@ impl Deployment {
             .pool
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        Ok(self.pool.region_peer_state(caller, caller_epoch, number))
+        let (segments, peer_mapped_units, sessions) =
+            self.pool.region_peer_state(caller, caller_epoch, number);
+        // Host regions carry no device segment table; surface their live active unit count via
+        // the second tuple slot so callers can detect host-region growth before invoking
+        // `attach_host`.
+        let reported_units = if segments.is_empty() && peer_mapped_units.is_none() {
+            self.host_units.get(region).copied()
+        } else {
+            peer_mapped_units
+        };
+        Ok((segments, reported_units, sessions))
     }
 
     /// Reads the authoritative arena reach, pinned running reach, and unheld cached keys strictly
@@ -1578,8 +1593,11 @@ impl Deployment {
         }
         self.queues.extend(queues);
         // A region the session names is no longer retiring: the pool reopened it.
-        for region in &open.regions {
+        for (region, &(_, units)) in open.regions.iter().zip(&regions) {
             self.retiring.remove(&region.name);
+            if region.tier == ::storage::runtime::Medium::Host {
+                self.host_units.insert(region.name.clone(), units);
+            }
         }
         let segments: Vec<::storage::runtime::Segments> = regions
             .iter()
@@ -1683,6 +1701,8 @@ impl Deployment {
         self.watch
             .acted(deployment, || Input::AttachHost(client, attach.clone()));
         self.retiring.remove(&attach.region.name);
+        self.host_units
+            .insert(attach.region.name.clone(), attached.1);
         self.deliver(deployment);
         tracing::info!(
             deployment,
@@ -1713,6 +1733,7 @@ impl Deployment {
         if unnamed {
             if retired {
                 self.retiring.remove(region);
+                self.host_units.remove(region);
             } else {
                 self.retiring.insert(region.to_owned());
             }
@@ -1744,6 +1765,7 @@ impl Deployment {
         done.into_iter()
             .map(|region| {
                 self.retiring.remove(&region);
+                self.host_units.remove(&region);
                 Notice::HostRegionRetired {
                     deployment: deployment.to_owned(),
                     region,

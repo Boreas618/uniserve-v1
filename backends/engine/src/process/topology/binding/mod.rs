@@ -1165,12 +1165,13 @@ impl WeightBinding {
     /// Settles this process's `Item::Process` on each device of its ranks to its exact measured
     /// NVML usage (entering each device's exclusive measurement window, flushing deferred
     /// releases, and settling via `WindowEnd`) after a generation boundary released superseded
-    /// graphs and trimmed CUDA graph memory.
+    /// graphs and trimmed CUDA graph memory or after a co-resident same-PID predecessor retired.
     pub(crate) fn settle_process(&self) -> Result<()> {
         let mut reserved = lock(&self.reserved);
         if reserved.is_empty() {
             return Ok(());
         }
+        let _ = platform::reclaim::flush();
         let nvml = Nvml::init()?;
         let devices = self.device_pools();
         for (device, index) in self.first_ranks() {
@@ -1187,14 +1188,35 @@ impl WeightBinding {
                 )?;
                 let measured = measure(&nvml, device, &pools)?;
                 window.settle_total(measured)?;
+                if measured != reservation.process {
+                    tracing::info!(
+                        device = device.0,
+                        before = reservation.process,
+                        after = measured,
+                        "settled exact process device storage"
+                    );
+                }
                 reservation.process = measured;
+                reservation.warm = reservation.warm.min(measured);
             } else {
                 let measured = measure(&nvml, device, &pools)?;
                 if measured < reservation.process {
                     self.reserve(&lock(&self.ranks[index]), measured)?;
                     reservation.process = measured;
+                    reservation.warm = reservation.warm.min(measured);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Re-settles exact `Item::Process` bytes on both local ranks and any remote peers after a
+    /// co-resident predecessor epoch retires.
+    pub(crate) fn settle_process_all(&self) -> Result<()> {
+        self.settle_process()?;
+        if !self.remotes.is_empty() {
+            let responses = self.ask_peers(None, || DataOperation::SettleProcess)?;
+            expect_unit(responses)?;
         }
         Ok(())
     }
@@ -1204,13 +1226,27 @@ impl WeightBinding {
     /// ([`StorageClient::gpu_ledger`]), the bytes the driver states in use (`cuMemGetInfo`), and
     /// the bytes in use the ledger does not count. Every device allocation of every process on
     /// the GPU is to be charged to its ledger, so the difference is a fixed cost of the device
-    /// (the driver's own), and an update after which it grew left device memory no one
-    /// accounts for: that update is named with a warning.
+    /// (the driver's own), and an update after which unaccounted memory (`max(0, used - ledger)`)
+    /// grew left device memory no one accounts for: that update is named with a warning.
+    ///
+    /// Negative differences (`ledger > used`, for example while two same-PID epochs briefly
+    /// overlap) mean zero unaccounted device memory; shrinking a negative over-count toward zero
+    /// is never reported as unaccounted growth.
     ///
     /// The two figures are read one after the other while the device serves, so an allocation
     /// charged between them shows as a passing difference that the next update's line
     /// corrects; a leak stays.
     pub(crate) fn state_ledger(&self, ended: &str) {
+        self.record_ledger(ended, true);
+    }
+
+    /// Refreshes the per-device unaccounted-memory baseline after post-retirement process
+    /// settlement (`ended`) without warning on the co-resident to solo baseline transition.
+    pub(crate) fn refresh_ledger_baseline(&self, ended: &str) {
+        self.record_ledger(ended, false);
+    }
+
+    fn record_ledger(&self, ended: &str, warn_on_growth: bool) {
         let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
         for rank in &self.ranks {
             let rank = lock(rank);
@@ -1237,25 +1273,27 @@ impl WeightBinding {
                     continue;
                 }
             };
-            let difference = used as i64 - ledger as i64;
-            let grown = unaccounted
-                .insert(device, difference)
-                .map(|before| difference - before);
+            let previous = unaccounted.get(&device).copied();
+            let (difference, unaccounted_now, grown) =
+                ledger_unaccounted_step(used, ledger, previous);
+            unaccounted.insert(device, unaccounted_now);
             tracing::info!(
                 device = device.0,
                 ended,
                 ledger,
                 used,
                 difference,
+                unaccounted = unaccounted_now,
                 grown,
                 "the GPU's ledger beside the driver's use at an update's end"
             );
-            if let Some(grown) = grown.filter(|grown| *grown > 0) {
+            if warn_on_growth && let Some(grown) = grown.filter(|grown| *grown > 0) {
                 tracing::warn!(
                     device = device.0,
                     ended,
                     grown,
                     difference,
+                    unaccounted = unaccounted_now,
                     "the device memory the GPU's ledger does not count grew over this update"
                 );
             }
@@ -1741,6 +1779,10 @@ impl WeightBinding {
             Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),
             Op::RestoreGraphs => service::msgpack::encode(&self.restore_graphs()?),
             Op::ReserveServing => service::msgpack::encode(&self.reserve_serving()?),
+            Op::SettleProcess => {
+                self.settle_process()?;
+                service::msgpack::encode(&())
+            }
             Op::WarmUpCold => {
                 self.start_local_warm_up_cold();
                 service::msgpack::encode(&())
@@ -1786,6 +1828,22 @@ impl crate::process::sanitizer::MemberHosts for WeightBinding {
             tracing::warn!(instance, %error, "a peer did not end its sanitizer member");
         }
     }
+}
+
+/// Computes the signed `used - ledger` difference, true unaccounted device memory
+/// (`max(0, used - ledger)`), and growth in unaccounted memory since `previous_unaccounted`.
+///
+/// Negative differences (`ledger > used`) mean zero unaccounted device memory, so narrowing a
+/// transient over-count toward zero is never reported as unaccounted growth.
+fn ledger_unaccounted_step(
+    used: u64,
+    ledger: u64,
+    previous_unaccounted: Option<i64>,
+) -> (i64, i64, Option<i64>) {
+    let difference = used as i64 - ledger as i64;
+    let unaccounted = difference.max(0);
+    let grown = previous_unaccounted.map(|before| unaccounted - before);
+    (difference, unaccounted, grown)
 }
 
 #[cfg(test)]

@@ -311,6 +311,9 @@ pub enum DataOperation {
     RestoreGraphs,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
+    /// Re-settles exact `Item::Process` bytes on each device of the peer's ranks after a
+    /// co-resident predecessor epoch retires.
+    SettleProcess,
     /// Queues deferred background cold bucket captures on the peer's workers once the predecessor's
     /// device storage has retired.
     WarmUpCold,
@@ -1012,6 +1015,7 @@ mod link_tests {
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
             DataOperation::ReserveServing,
+            DataOperation::SettleProcess,
             DataOperation::WarmUpCold,
             DataOperation::ServingIdle { idle: false },
             DataOperation::InstantiateGraphs,

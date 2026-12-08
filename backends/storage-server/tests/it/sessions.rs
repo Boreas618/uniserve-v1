@@ -1942,6 +1942,10 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
     // Attach to session 1, materialize host part via `Request::HostPart`.
     let (reg1, units1) = head1.attach_host(attachment.clone()).unwrap();
     assert_eq!(units1, 4);
+    // `Request::Segments` reports the live host unit count before session 2 calls `attach_host`.
+    let (host_segs, host_units, _) = head2.region_state(switch_name.clone()).unwrap();
+    assert!(host_segs.is_empty());
+    assert_eq!(host_units, Some(4));
     let (part_units, _fd) = worker1
         .host_part(switch_name.clone(), 0, 4096, None)
         .unwrap();
@@ -1950,12 +1954,18 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
     // Attach same switch region to session 2: gets the exact same region number.
     let (reg2, units2) = head2.attach_host(attachment).unwrap();
     assert_eq!((reg2, units2), (reg1, 4));
+    assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(4));
 
     // Detaching session 1 keeps the region alive while session 2 still names it.
     assert!(!head1.detach_host(switch_name.clone()).unwrap());
+    assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(4));
 
     // Detaching session 2 retires the region immediately and frees its host part.
     assert!(head2.detach_host(switch_name.clone()).unwrap());
+    assert!(matches!(
+        head2.region_state(switch_name.clone()),
+        Err(_) | Ok((_, None, _))
+    ));
     assert_eq!(
         server_error(worker1.host_part(switch_name, 0, 4096, None)),
         ErrorKind::Invalid

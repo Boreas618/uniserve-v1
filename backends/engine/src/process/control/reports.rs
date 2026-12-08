@@ -880,8 +880,14 @@ impl MainProcess {
                 }));
             }
             Ok(wire::CacheChange::Grow) => {
+                let relist = Arc::clone(&self.relist_predecessor);
                 let switch_host = Arc::clone(&self.switch_host);
                 self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
+                    super::super::updates::settle_retired_predecessor(
+                        &schedulers,
+                        &binding,
+                        &relist,
+                    );
                     let grown = epoch::grow(&schedulers, &head, &binding);
                     if lock(&switch_host).ready_to_detach()
                         && let Err(error) = operations::reclaim::detach_switch_host(
