@@ -116,20 +116,46 @@ pub(super) fn effective_inter_step_pause(extra: Duration) -> Duration {
     COLOCATED_INTER_STEP_PAUSE.max(extra)
 }
 
-/// Resolves the closed-loop intra-step GPU pacing applied by [`Watch`] during colocated eager
-/// replay: sleeps `(8 * dt).clamp(min_yield, 200ms)` after draining each bounded 1-layer chunk on
-/// the rank's least-priority stream.
-pub(super) fn effective_intra_step_pace(extra: Duration) -> IntraStepPace {
+/// Resolves the intra-step GPU pacing applied by [`Watch`] during colocated eager replay.
+///
+/// - On a single host (`multi_host == false`), `RankBarrier` aligns every rank in the collective
+///   group before and after each yield, so closed-loop `(8 * dt).clamp(min_yield, 200ms)` reflects
+///   pure local GPU work with `<= 11.1%` sanitizer duty cycle.
+/// - Across multiple hosts (`multi_host == true`, `world_size > local_ranks`), `RankBarrier` only
+///   aligns local ranks per host; feeding cross-host NCCL/MNNVL wait time into `8 * dt` creates a
+///   positive-feedback anti-phase ping-pong that locks both hosts at `200ms` per collective
+///   (`~90 * 200ms = 18s/step`). Instead, every host sleeps the exact same deterministic
+///   `min_yield` (`8ms`, escalating up to `32ms` under `SanitizerPacer`) right after each
+///   globally-synchronized collective completes, preserving the live serving breathing window with
+///   zero cross-host feedback amplification.
+pub(super) fn effective_intra_step_pace_for(extra: Duration, multi_host: bool) -> IntraStepPace {
     let min_yield = COLOCATED_INTRA_STEP_MIN_YIELD
         .saturating_add(extra / 8)
         .min(COLOCATED_INTRA_STEP_ESCALATED_MIN_CAP);
-    IntraStepPace {
-        collective_min_launches: COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES,
-        launch_stride: COLOCATED_INTRA_STEP_LAUNCH_STRIDE,
-        duty_multiplier: COLOCATED_DUTY_MULTIPLIER,
-        min_yield,
-        max_yield: COLOCATED_INTRA_STEP_MAX_YIELD,
+    if multi_host {
+        IntraStepPace {
+            collective_min_launches: COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES,
+            launch_stride: COLOCATED_INTRA_STEP_LAUNCH_STRIDE,
+            duty_multiplier: 0,
+            min_yield,
+            max_yield: min_yield,
+        }
+    } else {
+        IntraStepPace {
+            collective_min_launches: COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES,
+            launch_stride: COLOCATED_INTRA_STEP_LAUNCH_STRIDE,
+            duty_multiplier: COLOCATED_DUTY_MULTIPLIER,
+            min_yield,
+            max_yield: COLOCATED_INTRA_STEP_MAX_YIELD,
+        }
     }
+}
+
+/// Resolves the closed-loop single-host intra-step GPU pacing applied by [`Watch`] during
+/// colocated eager replay: sleeps `(8 * dt).clamp(min_yield, 200ms)` after draining each bounded
+/// 1-layer chunk on the rank's least-priority stream.
+pub(super) fn effective_intra_step_pace(extra: Duration) -> IntraStepPace {
+    effective_intra_step_pace_for(extra, false)
 }
 
 type CublasLtCreateFn = unsafe extern "C" fn(*mut *mut std::ffi::c_void) -> i32;
@@ -3982,6 +4008,9 @@ fn run_replay_suites_with_forced(
     verify_poison: bool,
 ) -> Result<Vec<RankSuiteResult>> {
     let barrier = (ranks.len() > 1).then(|| RankBarrier::new(ranks.len()));
+    let multi_host = ranks
+        .iter()
+        .any(|rank| rank.model_runner.world_size() > ranks.len());
     std::thread::scope(|scope| {
         let handles: Vec<_> = match candidates {
             Some(candidates) => ranks
@@ -4015,7 +4044,7 @@ fn run_replay_suites_with_forced(
                                 (kernels, &rank.watch, barrier),
                                 plan,
                                 forced.as_ref(),
-                                (index, phase, pause, verify_poison),
+                                (index, phase, pause, verify_poison, multi_host),
                             ),
                         )
                     })
@@ -4044,7 +4073,7 @@ fn run_replay_suites_with_forced(
                                 (kernels, &rank.watch, barrier),
                                 plan,
                                 forced.as_ref(),
-                                (index, phase, pause, verify_poison),
+                                (index, phase, pause, verify_poison, multi_host),
                             ),
                         )
                     })
@@ -4091,9 +4120,15 @@ fn run_replay_suite(
     (kernels, watch, barrier): (Arc<ops::Generation>, &Arc<Watch>, Option<Arc<RankBarrier>>),
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
-    (rank_index, phase, pause, verify_poison): (usize, &'static str, Duration, bool),
+    (rank_index, phase, pause, verify_poison, multi_host): (
+        usize,
+        &'static str,
+        Duration,
+        bool,
+        bool,
+    ),
 ) -> Result<RankSuiteResult> {
-    let intra_pace = effective_intra_step_pace(pause);
+    let intra_pace = effective_intra_step_pace_for(pause, multi_host);
     let mut pace_guard = watch.pace_guard(Some(intra_pace), barrier);
     let mut side = RankSide {
         runner,
@@ -4925,5 +4960,35 @@ mod staggered_load_tests {
         for pair in schedule.windows(2) {
             assert_ne!(pair[0].0, pair[1].0);
         }
+    }
+
+    #[test]
+    fn multi_host_intra_step_pace_uses_symmetric_yield_without_feedback_amplification() {
+        let single_host = effective_intra_step_pace_for(Duration::ZERO, false);
+        assert_eq!(single_host.duty_multiplier, COLOCATED_DUTY_MULTIPLIER);
+        assert_eq!(
+            single_host.yield_for(Duration::from_millis(25)),
+            COLOCATED_INTRA_STEP_MAX_YIELD
+        );
+
+        // Multi-host pacing returns the exact same deterministic yield on both hosts regardless of
+        // whether one host waited inside a cross-host collective, preventing anti-phase ping-pong.
+        let multi_host = effective_intra_step_pace_for(Duration::ZERO, true);
+        assert_eq!(multi_host.duty_multiplier, 0);
+        assert_eq!(
+            multi_host.yield_for(Duration::from_micros(500)),
+            COLOCATED_INTRA_STEP_MIN_YIELD
+        );
+        assert_eq!(
+            multi_host.yield_for(Duration::from_millis(180)),
+            COLOCATED_INTRA_STEP_MIN_YIELD
+        );
+
+        // SanitizerPacer escalation still raises the symmetric multi-host yield cleanly up to cap.
+        let escalated = effective_intra_step_pace_for(Duration::from_millis(64), true);
+        assert_eq!(
+            escalated.yield_for(Duration::from_millis(180)),
+            Duration::from_millis(16)
+        );
     }
 }
