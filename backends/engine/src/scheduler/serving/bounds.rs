@@ -176,9 +176,9 @@ impl Scheduler {
         }
         for group in 0..self.groups.len() {
             for (digest, shared) in contexts.shared_blocks(group) {
-                if shared.id.is_none() {
+                let Some(block) = shared.id else {
                     continue;
-                }
+                };
                 let Some(&class) = self.contexts.get(shared.ctx) else {
                     continue;
                 };
@@ -192,6 +192,8 @@ impl Scheduler {
                 }
                 if unheld_set.contains(&key)
                     && !hosted_set.contains(&key)
+                    && !self.blocks.is_superseded(block)
+                    && !self.blocks.is_tail(block)
                     && self
                         .adopted_holders
                         .effective_holder_count(contexts, group, &key)

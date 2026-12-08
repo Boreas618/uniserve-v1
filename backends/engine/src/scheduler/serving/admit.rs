@@ -127,7 +127,13 @@ impl Scheduler {
     /// count drops on the next block, or holds through the last full block) so eviction order
     /// protects catalogue-learned and reloaded shared branch snapshots as well as newly published
     /// ones.
-    fn anchor_shared_prefix_snapshots(
+    ///
+    /// When `checkpoint_interval` or chunked prefill placed the actual resident (device or host)
+    /// snapshot shallower than the exact branch boundary (`boundary_idx + 1`), walks downward to
+    /// anchor the deepest actually-resident snapshot at `k <= boundary_idx + 1` to the shared
+    /// appended block at `k - 1` so non-boundary shared checkpoints (e.g. `126,912` below a
+    /// `126,976` branch) remain protected across epoch handoffs.
+    pub(super) fn anchor_shared_prefix_snapshots(
         &mut self,
         home: usize,
         chain: &hlse_core::contexts::Chained,
@@ -144,18 +150,30 @@ impl Scheduler {
         if app_digests.is_empty() {
             return;
         }
-        let overwritten_ctxs: Vec<usize> = self
+        let overwritten_ctxs: Vec<(usize, u8)> = self
             .contexts
             .iter()
             .enumerate()
-            .filter_map(|(ctx, class)| self.overwritten.contains(class).then_some(ctx))
+            .filter_map(|(ctx, &class)| self.overwritten.contains(&class).then_some((ctx, class)))
             .collect();
         if overwritten_ctxs.is_empty() {
             return;
         }
         let contexts = self.serving.contexts();
         let ver = contexts.version();
-        let mut anchors: Vec<(storage::Key, storage::Key)> = Vec::new();
+        let mut tier_keys: HashSet<storage::Key> = HashSet::new();
+        let mut tier_overwritten_ctxs: HashSet<usize> = HashSet::new();
+        for (digest, shared) in contexts.tier_blocks() {
+            tier_keys.insert(storage::Key(digest.0));
+            if self
+                .contexts
+                .get(shared.ctx)
+                .is_some_and(|class| self.overwritten.contains(class))
+            {
+                tier_overwritten_ctxs.insert(shared.ctx);
+            }
+        }
+        let mut boundaries: Vec<usize> = Vec::new();
         let len = app_digests.len();
         let mut prev_holders = 0usize;
         for (idx, digest) in app_digests.iter().enumerate() {
@@ -165,13 +183,7 @@ impl Scheduler {
                 &storage::Key(digest.0),
             );
             if prev_holders >= 1 && h < prev_holders {
-                let boundary_idx = idx - 1;
-                let app_key = storage::Key(app_digests[boundary_idx].0);
-                for &ctx in &overwritten_ctxs {
-                    if let Some(snap) = chain.snapshot_digest(ver, ctx, boundary_idx + 1) {
-                        anchors.push((storage::Key(snap.0), app_key));
-                    }
-                }
+                boundaries.push(idx - 1);
             }
             prev_holders = h;
             if h == 0 {
@@ -179,26 +191,137 @@ impl Scheduler {
             }
         }
         if prev_holders >= 1 {
-            let boundary_idx = len - 1;
-            let app_key = storage::Key(app_digests[boundary_idx].0);
-            for &ctx in &overwritten_ctxs {
-                if let Some(snap) = chain.snapshot_digest(ver, ctx, boundary_idx + 1) {
-                    anchors.push((storage::Key(snap.0), app_key));
+            boundaries.push(len - 1);
+        }
+
+        let mut anchors: Vec<(storage::Key, storage::Key)> = Vec::new();
+        for boundary_idx in boundaries {
+            let exact_app_key = storage::Key(app_digests[boundary_idx].0);
+            for &(ctx, class) in &overwritten_ctxs {
+                let exact_k = boundary_idx + 1;
+                if let Some(snap) = chain.snapshot_digest(ver, ctx, exact_k) {
+                    let exact_snap_key = storage::Key(snap.0);
+                    anchors.push((exact_snap_key, exact_app_key));
+                    if self.blocks.id_of(&exact_snap_key).is_some()
+                        || tier_keys.contains(&exact_snap_key)
+                    {
+                        continue;
+                    }
+                }
+                if self.blocks.class_count(class) == 0 && !tier_overwritten_ctxs.contains(&ctx) {
+                    continue;
+                }
+                // Walk downward from `boundary_idx` to locate the deepest actually-resident
+                // (device or host-tier) snapshot strictly inside the shared prefix.
+                for k in (1..=boundary_idx).rev() {
+                    let Some(snap) = chain.snapshot_digest(ver, ctx, k) else {
+                        continue;
+                    };
+                    let snap_key = storage::Key(snap.0);
+                    if self.blocks.id_of(&snap_key).is_some() || tier_keys.contains(&snap_key) {
+                        anchors.push((snap_key, storage::Key(app_digests[k - 1].0)));
+                        break;
+                    }
                 }
             }
         }
         for (snap_key, app_key) in anchors {
             self.blocks.anchor_snapshot(snap_key, app_key);
         }
-        let tier_keys: HashSet<storage::Key> = self
-            .serving
-            .contexts()
-            .tier_blocks()
-            .into_iter()
-            .map(|(digest, _)| storage::Key(digest.0))
-            .collect();
         self.blocks
             .prune_snapshot_anchors(|key| tier_keys.contains(key));
+    }
+
+    /// Synchronizes shared-prefix overwritten snapshot anchors across active running requests
+    /// when `shared_snapshot_anchors_dirty` is set (for example right after same-layout in-place
+    /// continuation imports before any brand-new request arrives, after a catalogue refresh, or
+    /// after a fast arrival whose background chain hash was not ready yet).
+    ///
+    /// Deduplicates running requests by their deepest shared appended-block leaf (`holders >= 2`)
+    /// via binary search so `N` lanes sharing a common prefix hash at most one representative.
+    pub(super) fn ensure_shared_prefix_snapshots_anchored(&mut self) {
+        if !std::mem::take(&mut self.shared_snapshot_anchors_dirty) {
+            return;
+        }
+        if self.overwritten.is_empty() || self.block_size == 0 {
+            return;
+        }
+        let Some(first_appended) = self.first_appended() else {
+            return;
+        };
+        let mut seen_leaves: HashSet<(usize, storage::Key)> = HashSet::new();
+        let mut reps: Vec<(usize, RequestId)> = Vec::new();
+        {
+            let contexts = self.serving.contexts();
+            for (&id, &home) in &self.homes {
+                let Some(entry) = self.cache.get(&id) else {
+                    continue;
+                };
+                if entry.ended {
+                    continue;
+                }
+                let prompt_blocks = entry.prompt.len() / self.block_size;
+                if prompt_blocks == 0 {
+                    continue;
+                }
+                let Some(&block0) = entry.shared.get(&(first_appended, 0)) else {
+                    continue;
+                };
+                if self
+                    .adopted_holders
+                    .effective_holder_count(contexts, home, &block0)
+                    < 2
+                {
+                    continue;
+                }
+                let mut lo = 0usize;
+                let mut hi = prompt_blocks;
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let shared = entry.shared.get(&(first_appended, mid)).is_some_and(|key| {
+                        self.adopted_holders
+                            .effective_holder_count(contexts, home, key)
+                            >= 2
+                    });
+                    if shared {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if let Some(&leaf_key) = entry.shared.get(&(first_appended, lo))
+                    && seen_leaves.insert((home, leaf_key))
+                {
+                    reps.push((home, id));
+                }
+            }
+        }
+        if reps.is_empty() {
+            return;
+        }
+        let ver = self.serving.contexts().version();
+        let decls: Vec<ContextDecl> = self.serving.contexts().decls().to_vec();
+        for (home, id) in reps {
+            let inputs = self.image_inputs(id, home);
+            let Some((salt_bytes, prompt)) = self.cache.get(&id).map(|entry| {
+                (
+                    salt(&self.key_root(home), &entry.input),
+                    entry.prompt.clone(),
+                )
+            }) else {
+                continue;
+            };
+            if let Some(chained) = hlse_core::contexts::Chained::new(
+                salt_bytes,
+                prompt,
+                inputs,
+                self.block_size,
+                ver,
+                &decls,
+            ) {
+                self.anchor_shared_prefix_snapshots(home, &chained);
+            }
+        }
     }
 
     /// Serves `request`, a warm-up request of the engine, like a request from the daemon under an
@@ -533,6 +656,8 @@ impl Scheduler {
         let chain = self.chains.take(id);
         if let Some(ref chained) = chain {
             self.anchor_shared_prefix_snapshots(home, chained);
+        } else if !self.overwritten.is_empty() {
+            self.shared_snapshot_anchors_dirty = true;
         }
         let skip_reading_prefix_cache = !cache_read
             || !(caching || is_migrated)

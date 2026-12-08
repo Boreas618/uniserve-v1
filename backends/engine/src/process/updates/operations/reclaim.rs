@@ -1217,7 +1217,7 @@ fn offload_tail_unheld(
     let has_hosted_blocks = tail.hosted_by_class.iter().any(|&blocks| blocks > 0);
     if tail.reach <= kept
         || (tail.past_unowned == 0 && unheld_keys.is_empty())
-        || (!has_unhosted_tail && !has_hosted_blocks)
+        || (!has_unhosted_tail && !has_hosted_blocks && unheld_keys.is_empty())
     {
         return Ok(());
     }
@@ -1235,9 +1235,10 @@ fn offload_tail_unheld(
         )?;
     }
 
-    // Submit the full unheld key list in one `Message::DemoteUnheld`: the scheduler's
-    // `flush_stores` already waves `Request::Store` strictly within `copy_budget` on the
-    // low-priority CUDA copy stream without blind wall-clock sleeps.
+    // Submit the full unheld key list in one `Message::DemoteUnheld`: the scheduler reclaims
+    // superseded decode checkpoints and tails directly in place and waves remaining host
+    // `Request::Store` copies strictly within `copy_budget` on the low-priority CUDA copy stream
+    // without blind wall-clock sleeps.
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
         Message::DemoteUnheld(region, unheld_keys.to_vec(), reply)
@@ -1247,22 +1248,24 @@ fn offload_tail_unheld(
     .unwrap_or_default();
     let total_blocks = demoted.blocks;
     let total_bytes = demoted.bytes;
-    let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
-    let lower_bound_ms = host_link_bps
-        .filter(|&bps| bps > 0)
-        .map(|bps| total_bytes as f64 / bps as f64 * 1e3);
-    tracing::info!(
-        phase = "offload",
-        gpu = %platform::DeviceUuid(gpu),
-        region,
-        kept,
-        past_unowned = tail.past_unowned,
-        blocks = total_blocks,
-        bytes = total_bytes,
-        offload_ms,
-        lower_bound_ms,
-        "offloaded unheld cached KV blocks to host tier for switch reclaim"
-    );
+    if total_blocks > 0 || has_unhosted_tail {
+        let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
+        let lower_bound_ms = host_link_bps
+            .filter(|&bps| bps > 0)
+            .map(|bps| total_bytes as f64 / bps as f64 * 1e3);
+        tracing::info!(
+            phase = "offload",
+            gpu = %platform::DeviceUuid(gpu),
+            region,
+            kept,
+            past_unowned = tail.past_unowned,
+            blocks = total_blocks,
+            bytes = total_bytes,
+            offload_ms,
+            lower_bound_ms,
+            "offloaded unheld cached KV blocks to host tier for switch reclaim"
+        );
+    }
     Ok(())
 }
 

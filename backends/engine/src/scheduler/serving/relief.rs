@@ -610,7 +610,6 @@ impl Scheduler {
         let mut classes: Vec<u8> = self.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
-        let contexts = self.serving.contexts();
         let mut blocks: Vec<(usize, Block)> = Vec::new();
         let mut block_pages: HashMap<usize, Places> = HashMap::new();
         for class in classes {
@@ -663,6 +662,10 @@ impl Scheduler {
             if self.groups.len() <= 1 {
                 window = window.min(unheld_for_class);
             }
+            if self.overwritten.contains(&class) {
+                self.ensure_shared_prefix_snapshots_anchored();
+            }
+            let contexts = self.serving.contexts();
             let adopted_holders = &self.adopted_holders;
             let eviction_demotes = &self.eviction_demotes;
             let storing = &self.storing;
@@ -1085,7 +1088,6 @@ impl Scheduler {
         let mut classes: Vec<u8> = self.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
-        let contexts = self.serving.contexts();
         let mut unheld: Vec<usize> = Vec::new();
         for class in classes {
             // In dual-arena mode (`[rw, ro]`), published blocks live in `ro`, not `rw`: evicting
@@ -1120,6 +1122,10 @@ impl Scheduler {
             } else {
                 usize::MAX
             };
+            if self.overwritten.contains(&class) {
+                self.ensure_shared_prefix_snapshots_anchored();
+            }
+            let contexts = self.serving.contexts();
             let adopted_holders = &self.adopted_holders;
             let eviction_demotes = &self.eviction_demotes;
             let storing = &self.storing;
