@@ -31,10 +31,6 @@ pub mod allocator {
     pub use crate::base::{ALIGNMENT, Allocator};
 }
 
-pub mod breaks {
-    pub use crate::base::BREAK;
-}
-
 pub mod compute {
     pub(crate) use crate::dispatch::module_named;
     pub use crate::dispatch::{
