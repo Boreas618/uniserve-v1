@@ -1,13 +1,11 @@
-use crate::backend::BackendStorage;
-use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
+use crate::backend::{BackendDevice, BackendStorage};
+use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D};
+use crate::cpu_backend::NdArray;
 use crate::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use crate::scalar::Scalar;
-use std::sync::Arc;
-
-use crate::backend::BackendDevice;
-use crate::cpu_backend::{CpuDevice, NdArray};
 use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape, WithDType};
-use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::RwLockReadGuard;
+use std::sync::Arc;
 
 /// The elements of a tensor: host memory of the built-in CPU backend, or the storage of a
 /// device backend implemented outside this crate.
@@ -20,7 +18,6 @@ pub enum Storage {
 }
 
 pub type StorageRef<'a> = RwLockReadGuard<'a, Storage>;
-pub type StorageMutRef<'a> = RwLockWriteGuard<'a, Storage>;
 
 impl Storage {
     pub fn try_clone(&self, layout: &Layout) -> Result<Self> {
@@ -86,20 +83,6 @@ impl Storage {
         }
     }
 
-    pub(crate) fn powf(&self, layout: &Layout, exponent: f64) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.powf(layout, exponent)?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.powf(layout, exponent)?)),
-        }
-    }
-
-    pub(crate) fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.elu(layout, alpha)?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.elu(layout, alpha)?)),
-        }
-    }
-
     pub(crate) fn cmp(
         &self,
         op: CmpOp,
@@ -151,6 +134,13 @@ impl Storage {
         match self {
             Self::Cpu(storage) => Ok(Self::Cpu(storage.view(dtype)?)),
             Self::Backend(storage) => Ok(Self::Backend(storage.view(dtype)?)),
+        }
+    }
+
+    pub(crate) fn view_aliases(&self) -> bool {
+        match self {
+            Self::Cpu(_) => false,
+            Self::Backend(storage) => storage.view_aliases(),
         }
     }
 
@@ -250,26 +240,6 @@ impl Storage {
         }
     }
 
-    pub(crate) fn conv_transpose2d(
-        &self,
-        l: &Layout,
-        kernel: &Self,
-        kernel_l: &Layout,
-        params: &ParamsConvTranspose2D,
-    ) -> Result<Self> {
-        self.same_device(kernel, "conv_transpose2d")?;
-        self.same_dtype(kernel, "conv_transpose2d")?;
-        match (self, kernel) {
-            (Self::Cpu(inp), Self::Cpu(kernel)) => Ok(Self::Cpu(
-                inp.conv_transpose2d(l, kernel, kernel_l, params)?,
-            )),
-            (Self::Backend(inp), Self::Backend(kernel)) => Ok(Self::Backend(
-                inp.conv_transpose2d(l, kernel.as_ref(), kernel_l, params)?,
-            )),
-            (lhs, rhs) => Err(lhs.device_mismatch(rhs, "conv_transpose2d")),
-        }
-    }
-
     pub(crate) fn avg_pool2d(
         &self,
         layout: &Layout,
@@ -310,46 +280,10 @@ impl Storage {
         }
     }
 
-    pub(crate) fn upsample_nearest1d(&self, layout: &Layout, sz: usize) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.upsample_nearest1d(layout, sz)?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.upsample_nearest1d(layout, sz)?)),
-        }
-    }
-
     pub(crate) fn upsample_nearest2d(&self, layout: &Layout, h: usize, w: usize) -> Result<Self> {
         match self {
             Self::Cpu(storage) => Ok(Self::Cpu(storage.upsample_nearest2d(layout, h, w)?)),
             Self::Backend(storage) => Ok(Self::Backend(storage.upsample_nearest2d(layout, h, w)?)),
-        }
-    }
-
-    pub(crate) fn upsample_bilinear2d(
-        &self,
-        layout: &Layout,
-        h: usize,
-        w: usize,
-        align_corners: bool,
-        scale_h: Option<f64>,
-        scale_w: Option<f64>,
-    ) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.upsample_bilinear2d(
-                layout,
-                h,
-                w,
-                align_corners,
-                scale_h,
-                scale_w,
-            )?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.upsample_bilinear2d(
-                layout,
-                h,
-                w,
-                align_corners,
-                scale_h,
-                scale_w,
-            )?)),
         }
     }
 
@@ -394,50 +328,6 @@ impl Storage {
                 d,
             )?)),
             (lhs, rhs) => Err(lhs.device_mismatch(rhs, "gather")),
-        }
-    }
-
-    pub(crate) fn scatter_set(
-        &mut self,
-        l: &Layout,
-        indexes: &Self,
-        indexes_l: &Layout,
-        source: &Self,
-        source_l: &Layout,
-        d: usize,
-    ) -> Result<()> {
-        self.same_device(indexes, "scatter-set")?;
-        self.same_device(source, "scatter-set")?;
-        match (self, indexes, source) {
-            (Self::Cpu(s), Self::Cpu(indexes), Self::Cpu(source)) => {
-                s.scatter_set(l, indexes, indexes_l, source, source_l, d)
-            }
-            (Self::Backend(s), Self::Backend(indexes), Self::Backend(source)) => {
-                s.scatter_set(l, indexes.as_ref(), indexes_l, source.as_ref(), source_l, d)
-            }
-            (lhs, rhs, _) => Err(lhs.device_mismatch(rhs, "scatter-set")),
-        }
-    }
-
-    pub(crate) fn scatter_add_set(
-        &mut self,
-        l: &Layout,
-        indexes: &Self,
-        indexes_l: &Layout,
-        source: &Self,
-        source_l: &Layout,
-        d: usize,
-    ) -> Result<()> {
-        self.same_device(indexes, "scatter-add")?;
-        self.same_device(source, "scatter-add")?;
-        match (self, indexes, source) {
-            (Self::Cpu(s), Self::Cpu(indexes), Self::Cpu(source)) => {
-                s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)
-            }
-            (Self::Backend(s), Self::Backend(indexes), Self::Backend(source)) => {
-                s.scatter_add_set(l, indexes.as_ref(), indexes_l, source.as_ref(), source_l, d)
-            }
-            (lhs, rhs, _) => Err(lhs.device_mismatch(rhs, "scatter-add")),
         }
     }
 
@@ -575,29 +465,18 @@ impl Device {
         }
     }
 
-    pub fn is_cpu(&self) -> bool {
-        matches!(self, Self::Cpu)
-    }
-
     pub(crate) fn zeros(&self, shape: &Shape, dtype: DType) -> Result<Storage> {
         match self {
-            Self::Cpu => Ok(Storage::Cpu(CpuDevice.zeros(shape, dtype)?)),
+            Self::Cpu => Ok(Storage::Cpu(CpuStorage::zeros(shape, dtype)?)),
             Self::Backend(device) => Ok(Storage::Backend(device.zeros(shape, dtype)?)),
         }
     }
 
-    /// A storage of `shape.elem_count()` elements of `dtype` whose content is unspecified.
-    ///
-    /// # Safety
-    ///
-    /// The caller writes every element before it reads one.
-    pub(crate) unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Storage> {
-        // SAFETY: the caller writes every element before it reads one, as this function requires.
-        unsafe {
-            match self {
-                Self::Cpu => Ok(Storage::Cpu(CpuDevice.alloc_uninit(shape, dtype)?)),
-                Self::Backend(device) => Ok(Storage::Backend(device.alloc_uninit(shape, dtype)?)),
-            }
+    /// A storage of `shape.elem_count()` elements of `dtype`.
+    pub(crate) fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Storage> {
+        match self {
+            Self::Cpu => Ok(Storage::Cpu(CpuStorage::zeros(shape, dtype)?)),
+            Self::Backend(device) => Ok(Storage::Backend(device.alloc_uninit(shape, dtype)?)),
         }
     }
 

@@ -1,5 +1,4 @@
 //! Types for elements that can be stored and manipulated using tensors.
-#![allow(clippy::redundant_closure_call)]
 
 /// The different types of elements allowed in tensors.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -7,9 +6,8 @@
 pub enum DType {
     // Unsigned 8 bits integer.
     U8,
-    /// Signed 8-bit integer. A checkpoint states packed values in it (DeepSeek-V4.1's FP4 expert
-    /// weights, two E2M1 values to a byte, as `quantization_config.expert_dtype` declares); the
-    /// CPU backend holds its bytes and computes nothing on it.
+    /// Signed 8-bit integer storage for checkpoints that pack quantized payloads in signed bytes;
+    /// the CPU backend holds its bytes and computes nothing on it.
     I8,
     // Unsigned 32 bits integer.
     U32,
@@ -158,6 +156,3 @@ pub enum DeviceLocation {
     Cpu,
     Backend { kind: &'static str, ordinal: usize },
 }
-
-/// Crate-internal sealing trait for [`crate::layout::Context`].
-pub(crate) trait Sealed {}

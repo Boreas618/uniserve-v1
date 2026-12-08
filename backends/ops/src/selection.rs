@@ -30,14 +30,14 @@
 //! **Lifetime.** The table lives as long as the process, and its files as long as the cache: a
 //! module unloaded and loaded again finds what it chose before. Nothing in the table is removed.
 //!
-//! **The module's side.** A native module that selects exports [`SELECTION_ENTRY`], which the
-//! loader calls once per load with the [`Table`] of the module's key ([`bind`]); the module keeps
+//! **The module's side.** A native module that selects exports `hlse_selection`, which the
+//! loader calls once per load with the [`Table`] of the module's key; the module keeps
 //! the pointer, which stays valid for the life of the process. Both functions are host work and
 //! may be called while the module's stream is capturing. A choice is opaque bytes to the table:
 //! the module states what it means and checks that a choice it reads still fits its problem.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,7 +50,7 @@ use crate::{Error, Result};
 /// The C entry a native module that selects exports:
 /// `int32_t hlse_selections(const hlse_selection_table* table, void* stream)`, called once
 /// per load with the table of the module's key and no stream.
-pub const SELECTION_ENTRY: &str = "hlse_selections";
+pub(crate) const SELECTION_ENTRY: &str = "hlse_selections";
 
 /// The table of a module's choices, as the module sees it, declared to the modules as
 /// `hlse_selection_table`.
@@ -107,13 +107,25 @@ static ROOTS: OnceLock<Roots> = OnceLock::new();
 /// Choices by module key and problem bytes.
 type Chosen = HashMap<(String, Vec<u8>), Vec<u8>>;
 
-/// The choices this process read or recorded. Its lock also orders this process's records of one
-/// problem, so two of its threads never both publish.
+/// The choices this process read or recorded. Never held across disk I/O so concurrent callers
+/// never serialize behind filesystem reads or `sync_all`.
 static CHOSEN: Mutex<Option<Chosen>> = Mutex::new(None);
+
+/// Heap-pinned key and [`Table`] owned for the process's life by [`TABLES`] without `Box::leak`.
+struct OwnedTable {
+    _key: CString,
+    table: Box<Table>,
+}
+
+// SAFETY: entries inserted into `TABLES` are never removed or mutated, so both the pinned key
+// string and the `Table` remain valid and immutable for the lifetime of the process.
+unsafe impl Send for OwnedTable {}
+// SAFETY: as above.
+unsafe impl Sync for OwnedTable {}
 
 /// The table handed to the modules of each key: made once per key and kept for the process's
 /// life, so a module may hold the pointer across every load of its library.
-static TABLES: Mutex<Option<HashMap<String, &'static Table>>> = Mutex::new(None);
+static TABLES: Mutex<Option<HashMap<String, OwnedTable>>> = Mutex::new(None);
 
 /// Sets the roots choices are read from and recorded in, `builder::Cache::selection_roots`: the
 /// engine's start sets them before it loads a module. A process sets them once; a later call
@@ -123,6 +135,9 @@ static TABLES: Mutex<Option<HashMap<String, &'static Table>>> = Mutex::new(None)
 ///
 /// [`Error::Metadata`] when the writable root cannot be created.
 pub fn set_roots((read_only, writable): (Vec<PathBuf>, PathBuf)) -> Result<()> {
+    if ROOTS.get().is_some() {
+        return Ok(());
+    }
     std::fs::create_dir_all(&writable).map_err(|error| io(&writable, &error))?;
     let _ = ROOTS.set(Roots {
         read_only,
@@ -145,11 +160,18 @@ pub fn roots() -> Option<(&'static [PathBuf], &'static Path)> {
 ///
 /// # Errors
 ///
-/// [`Error::Metadata`] when a record exists and cannot be read.
+/// [`Error::Metadata`] when `module` is not a valid single path component, or when a record exists
+/// and cannot be read.
 pub fn find(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let chosen = chosen.get_or_insert_with(HashMap::new);
-    recorded(chosen, module, problem)
+    validate_module(module)?;
+    let key = (module.to_owned(), problem.to_vec());
+    if let Some(choice) = cached(&key) {
+        return Ok(Some(choice));
+    }
+    let Some(found) = read_from_roots(module, problem)? else {
+        return Ok(None);
+    };
+    Ok(Some(insert_or_get(key, found)))
 }
 
 /// Proposes `proposal` for `problem` of the module `module` and returns the choice: the first
@@ -157,20 +179,23 @@ pub fn find(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
 ///
 /// # Errors
 ///
-/// [`Error::Metadata`] when the choice cannot be recorded or read.
+/// [`Error::Metadata`] when `module` is not a valid single path component, or when the choice
+/// cannot be recorded or read.
 pub fn agree(module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
-    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let chosen = chosen.get_or_insert_with(HashMap::new);
-    if let Some(choice) = recorded(chosen, module, problem)? {
+    validate_module(module)?;
+    let key = (module.to_owned(), problem.to_vec());
+    if let Some(choice) = cached(&key) {
         return Ok(choice);
+    }
+    if let Some(found) = read_from_roots(module, problem)? {
+        return Ok(insert_or_get(key, found));
     }
 
     let choice = match ROOTS.get() {
         Some(roots) => publish(&roots.writable, module, problem, proposal)?,
         None => proposal.to_vec(),
     };
-    chosen.insert((module.to_owned(), problem.to_vec()), choice.clone());
-    Ok(choice)
+    Ok(insert_or_get(key, choice))
 }
 
 /// Hands `image`, the native module published in `directory`, the table of its key (the
@@ -192,15 +217,11 @@ pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::Metadata(format!("{} is named by no key", directory.display())))?;
-    let table = table(module);
-    // SAFETY: `table` lives for the process and has the layout the header declares; the entry
-    // records the pointer, issues no device work and takes no stream.
-    let status = unsafe {
-        entry(
-            std::ptr::from_ref(table).cast::<c_void>(),
-            std::ptr::null_mut(),
-        )
-    };
+    validate_module(module)?;
+    let table = table(module)?;
+    // SAFETY: `table` lives in `TABLES` for the process and has the layout the header declares;
+    // the entry records the pointer, issues no device work and takes no stream.
+    let status = unsafe { entry(table.cast::<c_void>(), std::ptr::null_mut()) };
     match status {
         0 => Ok(()),
         status => Err(Error::Native {
@@ -211,31 +232,42 @@ pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
     }
 }
 
-/// The table of the module key `module`, made at its first load.
-fn table(module: &str) -> &'static Table {
+/// The table of the module key `module`, made at its first load and owned for the process's life.
+fn table(module: &str) -> Result<*const Table> {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     let tables = tables.get_or_insert_with(HashMap::new);
-    if let Some(table) = tables.get(module) {
-        return table;
+    if let Some(entry) = tables.get(module) {
+        return Ok(std::ptr::from_ref(entry.table.as_ref()));
     }
-    // The key and its table are leaked: a module holds the pointer for as long as its library is
-    // loaded, which may be the whole process, and there is one per module key the process loads.
-    let key: &'static String = Box::leak(Box::new(module.to_owned()));
-    let table: &'static Table = Box::leak(Box::new(Table {
-        handle: std::ptr::from_ref(key).cast::<c_void>(),
+    let key = CString::new(module)
+        .map_err(|_| Error::Metadata(format!("invalid kernel selection module name `{module}`")))?;
+    let key_ptr = key.as_ptr().cast::<c_void>();
+    let table = Box::new(Table {
+        handle: key_ptr,
         find: find_entry,
         agree: agree_entry,
-    }));
-    tables.insert(module.to_owned(), table);
-    table
+    });
+    let table_ptr = std::ptr::from_ref(table.as_ref());
+    tables.insert(module.to_owned(), OwnedTable { _key: key, table });
+    Ok(table_ptr)
 }
 
-/// The choice of `problem` this process holds, or the one a root records, which it then holds.
-fn recorded(chosen: &mut Chosen, module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
-    let key = (module.to_owned(), problem.to_vec());
-    if let Some(choice) = chosen.get(&key) {
-        return Ok(Some(choice.clone()));
-    }
+/// Looks up `key` in the in-memory selection cache without performing disk I/O.
+fn cached(key: &(String, Vec<u8>)) -> Option<Vec<u8>> {
+    let chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    chosen.as_ref().and_then(|map| map.get(key).cloned())
+}
+
+/// Inserts `value` for `key` if absent and returns the winning entry.
+fn insert_or_get(key: (String, Vec<u8>), value: Vec<u8>) -> Vec<u8> {
+    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let chosen = chosen.get_or_insert_with(HashMap::new);
+    chosen.entry(key).or_insert(value).clone()
+}
+
+/// Reads the first recorded choice for `(module, problem)` from the configured roots without
+/// holding [`CHOSEN`].
+fn read_from_roots(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(roots) = ROOTS.get() else {
         return Ok(None);
     };
@@ -246,10 +278,7 @@ fn recorded(chosen: &mut Chosen, module: &str, problem: &[u8]) -> Result<Option<
     {
         let path = place(root, module, problem);
         match std::fs::read(&path) {
-            Ok(choice) => {
-                chosen.insert(key, choice.clone());
-                return Ok(Some(choice));
-            }
+            Ok(choice) => return Ok(Some(choice)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io(&path, &error)),
         }
@@ -257,12 +286,38 @@ fn recorded(chosen: &mut Chosen, module: &str, problem: &[u8]) -> Result<Option<
     Ok(None)
 }
 
+/// Ensures `module` is a single safe directory component (no path separators or traversal).
+fn validate_module(module: &str) -> Result<()> {
+    if module.is_empty()
+        || module == "."
+        || module == ".."
+        || module.contains('/')
+        || module.contains('\\')
+        || module.contains('\0')
+    {
+        return Err(Error::Metadata(format!(
+            "invalid kernel selection module name `{module}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Maximum raw problem length hex-encoded verbatim; longer problems are hashed to avoid
+/// `ENAMETOOLONG` (POSIX `NAME_MAX = 255`).
+const MAX_VERBATIM_PROBLEM_BYTES: usize = 64;
+
 /// The file of `problem` of the module `module` under `root`.
 fn place(root: &Path, module: &str, problem: &[u8]) -> PathBuf {
-    let mut name = String::with_capacity(problem.len() * 2);
-    for byte in problem {
-        name.push_str(&format!("{byte:02x}"));
-    }
+    let name = if problem.len() <= MAX_VERBATIM_PROBLEM_BYTES {
+        let mut hex = String::with_capacity(problem.len() * 2);
+        for byte in problem {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    } else {
+        format!("h-{:032x}", xxhash_rust::xxh3::xxh3_128(problem))
+    };
     root.join(module).join(name)
 }
 
@@ -334,12 +389,11 @@ unsafe fn arguments<'a>(
     if handle.is_null() || problem.is_null() {
         return None;
     }
-    // SAFETY: `handle` points at a leaked `String` (caller), `problem` at `bytes` bytes.
+    // SAFETY: `handle` points at a process-lifetime `CString` owned by `TABLES`, and `problem` at
+    // `bytes` bytes.
     unsafe {
-        Some((
-            (*handle.cast::<String>()).as_str(),
-            std::slice::from_raw_parts(problem, bytes),
-        ))
+        let module = CStr::from_ptr(handle.cast::<c_char>()).to_str().ok()?;
+        Some((module, std::slice::from_raw_parts(problem, bytes)))
     }
 }
 
@@ -469,5 +523,29 @@ mod tests {
                 .collect()
         });
         assert!(chosen.iter().all(|choice| *choice == chosen[0]));
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_hashes_long_problems() {
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
+            assert!(find(bad, b"p").is_err(), "expected `{bad}` to be rejected");
+            assert!(
+                agree(bad, b"p", b"c").is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+        let long_problem = vec![0xab_u8; 256];
+        let path = place(Path::new("/tmp/root"), "mod_key", &long_problem);
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.starts_with("h-"), "{file_name}");
+        assert!(file_name.len() <= 64, "{file_name}");
+        assert_eq!(
+            agree("mod_long_problem", &long_problem, b"best").unwrap(),
+            b"best"
+        );
+        assert_eq!(
+            find("mod_long_problem", &long_problem).unwrap(),
+            Some(b"best".to_vec())
+        );
     }
 }

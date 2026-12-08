@@ -50,7 +50,7 @@
 use std::any::Any;
 use std::ffi::{c_char, c_void};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use platform::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use platform::{DeviceId, Lender, Stream};
@@ -217,9 +217,10 @@ pub struct OwnedHostGroup {
     _backing: Box<dyn Any + Send + Sync>,
 }
 
-// SAFETY: `abi` is heap-pinned and moved with the `Transport` that exclusively drives it on its
-// device thread; `_backing` is `Send + Sync`.
+// SAFETY: `abi` is heap-pinned and immutable after construction, and `_backing` is `Send + Sync`.
 unsafe impl Send for OwnedHostGroup {}
+// SAFETY: as above; `OwnedHostGroup` exposes no interior mutability on `&self`.
+unsafe impl Sync for OwnedHostGroup {}
 
 impl OwnedHostGroup {
     /// Bundles a C-ABI [`HostGroup`] with the `backing` owner that keeps `abi.handle` valid.
@@ -459,7 +460,7 @@ pub struct Transport {
     _kernel: Arc<Image>,
     /// Keeps the heap-pinned [`HostGroup`] and its backing state alive while the transport or any
     /// lease over its views exists.
-    _group: Arc<Mutex<OwnedHostGroup>>,
+    _group: Arc<OwnedHostGroup>,
     call: Lifecycle,
     step: LifecycleEntry,
     info: InfoEntry,
@@ -479,10 +480,64 @@ pub struct Transport {
     /// Ledger reservation covering `alltoall`'s locally created VMM window; dropped in
     /// [`Self::release`] after `hlse_expert_exchange_release` returns.
     _reservation: Option<PrivateReservation>,
+    /// Whether `hlse_expert_exchange_release` has already run.
+    released: bool,
 }
 
 // SAFETY: a transport is created and driven on its device's thread, and moves there with its runner.
 unsafe impl Send for Transport {}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        tracing::warn!(
+            rank = self.shape.rank,
+            device = self.shape.device,
+            "expert transport dropped without calling Transport::release; running fallback cleanup"
+        );
+        if let Err(error) = self.lender.require_idle("an expert transport") {
+            tracing::error!(
+                %error,
+                "cannot release dropped expert transport while view leases remain held; \
+                 retaining NVML ledger reservation"
+            );
+            if let Some(res) = self._reservation.take() {
+                let _ = std::mem::ManuallyDrop::new(res);
+            }
+            return;
+        }
+        let handle = self.stream.raw() as *mut std::ffi::c_void;
+        let (release, call) = (self.release, &mut self.call);
+        match self.stream.with_context(|| {
+            // SAFETY: lender is idle so no launch can still reference this transport.
+            unsafe { release(call, handle) }
+        }) {
+            Ok(0) => {
+                drop(self._reservation.take());
+                drop(self._private.take());
+            }
+            Ok(status) => {
+                tracing::error!(
+                    status,
+                    message = abi::message(&call.error).unwrap_or(""),
+                    "fallback expert transport release failed"
+                );
+                if let Some(res) = self._reservation.take() {
+                    let _ = std::mem::ManuallyDrop::new(res);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "fallback expert transport context switch failed");
+                if let Some(res) = self._reservation.take() {
+                    let _ = std::mem::ManuallyDrop::new(res);
+                }
+            }
+        }
+    }
+}
 
 impl Transport {
     /// Calls the module's `create` entry, collectively over the group.
@@ -510,7 +565,7 @@ impl Transport {
         let device = DeviceId(shape.device);
         let footprint = Self::footprint(&kernel, &shape)?;
         let group_ptr = group.as_ptr();
-        let retained_group = Arc::new(Mutex::new(group));
+        let retained_group = Arc::new(group);
         let mut call = shape.lifecycle(group_ptr)?;
 
         let (private_alloc, reservation) = match shape.kind() {
@@ -563,6 +618,7 @@ impl Transport {
             lender,
             _private: private_alloc,
             _reservation: reservation,
+            released: false,
         })
     }
 
@@ -590,6 +646,7 @@ impl Transport {
     /// is then left to the process's exit.
     pub fn release(mut self) -> Result<()> {
         self.lender.require_idle("an expert transport")?;
+        self.released = true;
         let handle = self.stream.raw() as *mut std::ffi::c_void;
         // The entry frees on the device the calling thread holds current, as `create` allocates.
         let (release, call) = (self.release, &mut self.call);
@@ -604,8 +661,12 @@ impl Transport {
         let checked = check(status, "release", &call.error);
         // Drop `_reservation` and `_private` only after the native `release` entry finishes
         // unmapping/releasing physical memory.
-        drop(self._reservation.take());
-        drop(self._private.take());
+        if checked.is_ok() {
+            drop(self._reservation.take());
+            drop(self._private.take());
+        } else if let Some(res) = self._reservation.take() {
+            let _ = std::mem::ManuallyDrop::new(res);
+        }
         checked
     }
 
@@ -664,8 +725,18 @@ impl Transport {
         let status = unsafe { (self.info)(&mut info, std::ptr::null_mut()) };
         check(status, "info", &info.error)?;
         let [states, ids, weights, combined, live] = self.shape.regions();
-        let view = |pointer: *mut c_void, (dtype, dims): (DType, Vec<u64>)| -> Result<Operand> {
+        let view = |name: &str,
+                    pointer: *mut c_void,
+                    (dtype, dims): (DType, Vec<u64>)|
+         -> Result<Operand> {
             let elements: u64 = dims.iter().product();
+            if elements > 0 && pointer.is_null() {
+                return Err(Error::Native {
+                    entry: "hlse_expert_exchange_info".to_owned(),
+                    status: 0,
+                    message: Some(format!("null device pointer for transport region `{name}`")),
+                });
+            }
             let bytes = abi::bytes(dtype)
                 .map(|size| elements * size)
                 .unwrap_or_else(|| elements.div_ceil(2));
@@ -678,11 +749,11 @@ impl Transport {
         };
         Ok(TransportViews {
             transport: self.handle(),
-            states: view(info.states, states)?,
-            ids: view(info.ids, ids)?,
-            weights: view(info.weights, weights)?,
-            combined: view(info.combined, combined)?,
-            live: view(info.live, live)?,
+            states: view("states", info.states, states)?,
+            ids: view("ids", info.ids, ids)?,
+            weights: view("weights", info.weights, weights)?,
+            combined: view("combined", info.combined, combined)?,
+            live: view("live", info.live, live)?,
         })
     }
 
@@ -881,6 +952,22 @@ fn address<T>(operand: &Operand) -> *const T {
 pub(crate) fn launch(args: &ExchangeArgs) -> Result<()> {
     refused(args)?;
 
+    // Enforce lease retention on every device operand passed into the native exchange struct so
+    // captured graphs can never bake an unleased address.
+    match args.mode {
+        Mode::Dispatch => {
+            crate::kernel::hold_operand(&args.state)?;
+            crate::kernel::hold_operand(&args.ids)?;
+            crate::kernel::hold_operand(&args.weights)?;
+        }
+        Mode::Combine => {
+            crate::kernel::hold_operand(&args.out)?;
+        }
+    }
+    if let Some(live) = &args.live {
+        crate::kernel::hold_operand(live)?;
+    }
+
     // The transport is the group's launch resource, like the stream: a profile run computes the
     // call before any transport exists.
     let transport = match args
@@ -1016,11 +1103,8 @@ mod tests {
         let pinned_addr = owned.as_ptr() as usize;
         assert_eq!(Arc::strong_count(&backing), 2);
 
-        let wrapped = Arc::new(Mutex::new(owned));
-        let moved_addr = wrapped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ptr() as usize;
+        let wrapped = Arc::new(owned);
+        let moved_addr = wrapped.as_ptr() as usize;
         assert_eq!(pinned_addr, moved_addr);
 
         drop(wrapped);

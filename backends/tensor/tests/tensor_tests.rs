@@ -8,7 +8,7 @@ use tensor::{DType, Device, IndexOp, Result, Tensor};
 
 fn zeros(device: &Device) -> Result<()> {
     let tensor = Tensor::zeros((5, 2), DType::F32, device)?;
-    let (dim1, dim2) = tensor.dims2()?;
+    let (dim1, dim2) = tensor.shape().dims2()?;
     assert_eq!(dim1, 5);
     assert_eq!(dim2, 2);
     Ok(())
@@ -118,39 +118,15 @@ fn arange(device: &Device) -> Result<()> {
         [0, 1, 2, 3, 4],
     );
     assert_eq!(
-        Tensor::arange_step(0u8, 5u8, 2, device)?.to_vec1::<u8>()?,
-        [0, 2, 4],
+        Tensor::arange(0i64, 4i64, device)?.to_vec1::<i64>()?,
+        [0, 1, 2, 3],
     );
-    assert_eq!(
-        Tensor::arange_step(0u8, 5u8, 3, device)?.to_vec1::<u8>()?,
-        [0, 3],
-    );
-    assert_eq!(
-        Tensor::arange_step(5i64, 0i64, -1, device)?.to_vec1::<i64>()?,
-        [5, 4, 3, 2, 1],
-    );
-
-    assert_eq!(
-        Tensor::arange_step(
-            F8E4M3::from_f32(0.),
-            F8E4M3::from_f32(5.),
-            F8E4M3::from_f32(2.),
-            device
-        )?
-        .to_vec1::<F8E4M3>()?,
-        [
-            F8E4M3::from_f32(0.),
-            F8E4M3::from_f32(2.),
-            F8E4M3::from_f32(4.),
-        ],
-    );
-
     Ok(())
 }
 
 fn add_mul(device: &Device) -> Result<()> {
     let tensor = Tensor::new(&[3f32, 1., 4.], device)?;
-    let dim1 = tensor.dims1()?;
+    let dim1 = tensor.shape().dims1()?;
     assert_eq!(dim1, 3);
     let content: Vec<f32> = tensor.to_vec1()?;
     assert_eq!(content, [3., 1., 4.]);
@@ -166,7 +142,7 @@ fn add_mul(device: &Device) -> Result<()> {
 fn tensor_2d(device: &Device) -> Result<()> {
     let data = &[[3f32, 1., 4., 1., 5.], [2., 1., 7., 8., 2.]];
     let tensor = Tensor::new(data, device)?;
-    let dims = tensor.dims2()?;
+    let dims = tensor.shape().dims2()?;
     assert_eq!(dims, (2, 5));
     let content: Vec<Vec<f32>> = tensor.to_vec2()?;
     assert_eq!(content, data);
@@ -184,70 +160,6 @@ fn clamp(device: &Device) -> Result<()> {
     Ok(())
 }
 
-// Sorting is a custom operator with a CPU forward only, so its tests run on the CPU device.
-#[test]
-fn asort() -> Result<()> {
-    let device = &Device::Cpu;
-    let data = &[[3f32, 1., 4., 1.1, 5.], [2.1, 1., 7., 8., 2.]];
-    let tensor = Tensor::new(data, device)?;
-    let indexes = tensor.arg_sort_last_dim(true)?;
-    assert_eq!(
-        indexes.to_vec2::<u32>()?,
-        [[1, 3, 0, 2, 4], [1, 4, 0, 2, 3]],
-    );
-    let indexes = tensor.arg_sort_last_dim(false)?;
-    assert_eq!(
-        indexes.to_vec2::<u32>()?,
-        [[4, 2, 0, 3, 1], [3, 2, 0, 4, 1]],
-    );
-    let (sorted, indexes) = tensor.sort_last_dim(true)?;
-    assert_eq!(
-        indexes.to_vec2::<u32>()?,
-        [[1, 3, 0, 2, 4], [1, 4, 0, 2, 3]],
-    );
-    assert_eq!(
-        sorted.to_vec2::<f32>()?,
-        [[1.0, 1.1, 3.0, 4.0, 5.0], [1.0, 2.0, 2.1, 7.0, 8.0]]
-    );
-    let (sorted, indexes) = tensor.sort_last_dim(false)?;
-    assert_eq!(
-        indexes.to_vec2::<u32>()?,
-        [[4, 2, 0, 3, 1], [3, 2, 0, 4, 1]],
-    );
-    assert_eq!(
-        sorted.to_vec2::<f32>()?,
-        [[5.0, 4.0, 3.0, 1.1, 1.0], [8.0, 7.0, 2.1, 2.0, 1.0]]
-    );
-
-    let offset_view = Tensor::new(&[[1f32, 2., 3.], [30., 10., 20.]], device)?.narrow(0, 1, 1)?;
-    let (sorted, indexes) = offset_view.sort_last_dim(true)?;
-    assert_eq!(indexes.to_vec2::<u32>()?, [[1, 2, 0]]);
-    assert_eq!(sorted.to_vec2::<f32>()?, [[10., 20., 30.]]);
-
-    let (sorted, indexes) = offset_view.sort_last_dim(false)?;
-    assert_eq!(indexes.to_vec2::<u32>()?, [[0, 2, 1]]);
-    assert_eq!(sorted.to_vec2::<f32>()?, [[30., 20., 10.]]);
-    Ok(())
-}
-
-/// Test sorting a large tensor that exceeds 1024 elements.
-#[test]
-fn asort_big() -> Result<()> {
-    let device = &Device::Cpu;
-    const SIZE: usize = 2000;
-    let data: Vec<f32> = (0..SIZE).map(|x| (SIZE - x) as f32).collect();
-    let tensor = Tensor::new(data.as_slice(), device)?;
-
-    let indexes = tensor.arg_sort_last_dim(true)?;
-    let expected_indexes: Vec<u32> = (0..SIZE).rev().map(|x| x as u32).collect();
-    assert_eq!(indexes.to_vec1::<u32>()?, expected_indexes);
-
-    let indexes = tensor.arg_sort_last_dim(false)?;
-    let expected_indexes: Vec<u32> = (0..SIZE).map(|x| x as u32).collect();
-    assert_eq!(indexes.to_vec1::<u32>()?, expected_indexes);
-    Ok(())
-}
-
 fn unary_op(device: &Device) -> Result<()> {
     let data = &[[-3f32, 1., 4., -0.1, 0.5], [2.7, -1.8, -0.28, 1.8, 2.8]];
     let tensor = Tensor::new(data, device)?;
@@ -260,7 +172,7 @@ fn unary_op(device: &Device) -> Result<()> {
     );
     let t_f16 = tensor.to_dtype(DType::F16)?.gelu()?.to_dtype(DType::F32)?;
     let max_diff = (tensor.gelu()? - t_f16)?.flatten_all()?.max(0)?;
-    assert!(max_diff.to_vec0::<f32>()? < 5e-3);
+    assert!(max_diff.to_scalar::<f32>()? < 5e-3);
     assert_eq!(
         common::to_vec2_round(&tensor.gelu_erf()?, 4)?,
         [
@@ -294,15 +206,6 @@ fn unary_op(device: &Device) -> Result<()> {
         common::to_vec2_round(&tensor.round()?, 4)?,
         [[-3.0, 1.0, 4.0, -0.0, 1.0], [3.0, -2.0, -0.0, 2.0, 3.0]]
     );
-    let tensor = Tensor::new(&[2997.9246, 314.15926f32], device)?;
-    assert_eq!(
-        common::to_vec1_round(&tensor.round_to(2)?, 4)?,
-        [2997.92, 314.16]
-    );
-    assert_eq!(
-        common::to_vec1_round(&tensor.round_to(-2)?, 4)?,
-        [3000.0, 300.]
-    );
     let tensor = Tensor::new(
         &[-1.01f32, -0.9, -0.1, 0.0, -0.0, 0.1, 0.9, 1.0, 1.1],
         device,
@@ -310,18 +213,6 @@ fn unary_op(device: &Device) -> Result<()> {
     assert_eq!(
         tensor.sign()?.to_vec1::<f32>()?,
         [-1., -1., -1., 0., 0., 1., 1., 1., 1.]
-    );
-    let tensor = Tensor::new(&[-1.0f32, 0., -2., 3.], device)?;
-    let y = tensor.elu(2.)?;
-    assert_eq!(
-        common::to_vec1_round(&y, 4)?,
-        [-1.2642, 0.0000, -1.7293, 3.0000]
-    );
-    // The same on a strided input.
-    let y = tensor.reshape((2, 2))?.t()?.elu(2.)?.flatten_all()?;
-    assert_eq!(
-        common::to_vec1_round(&y, 4)?,
-        [-1.2642, -1.7293, 0.0000, 3.0000]
     );
     Ok(())
 }
@@ -332,7 +223,7 @@ fn binary_op(device: &Device) -> Result<()> {
     let data2 = &[[5f32, 5., 5., 5., 5.], [2., 1., 7., 8., 2.]];
     let tensor2 = Tensor::new(data2, device)?;
     let tensor = (&tensor1 + (&tensor1 * &tensor1)? / (&tensor1 + &tensor2))?;
-    let dims = tensor.dims2()?;
+    let dims = tensor.shape().dims2()?;
     assert_eq!(dims, (2, 5));
     let content: Vec<Vec<f32>> = tensor.to_vec2()?;
     assert_eq!(content[0], [4.125, 1.1666666, 5.7777777, 1.1666666, 7.5]);
@@ -460,7 +351,7 @@ fn ternary_op(device: &Device) -> Result<()> {
 fn transpose(device: &Device) -> Result<()> {
     let data = &[[3f32, 1., 4., 1., 5.], [2., 1., 7., 8., 2.]];
     let tensor = Tensor::new(data, device)?.t()?;
-    let dims = tensor.dims2()?;
+    let dims = tensor.shape().dims2()?;
     assert_eq!(dims, (5, 2));
     assert_eq!(
         tensor.to_vec2::<f32>()?,
@@ -469,22 +360,6 @@ fn transpose(device: &Device) -> Result<()> {
     assert_eq!(tensor.t()?.to_vec2::<f32>()?, data);
     assert_eq!(tensor.contiguous()?.t()?.to_vec2::<f32>()?, data);
     assert_eq!(((tensor + 1.)?.t()? - 1.)?.to_vec2::<f32>()?, data);
-    Ok(())
-}
-
-fn var(device: &Device) -> Result<()> {
-    // Values taken from https://pytorch.org/docs/stable/generated/torch.var.html
-    let data = &[
-        [0.2035f32, 1.2959, 1.8101, -0.4644],
-        [1.5027, -0.3270, 0.5905, 0.6538],
-        [-1.5745, 1.3330, -0.5596, -0.6548],
-        [0.1264, -0.5080, 1.6420, 0.1992],
-    ];
-    let tensor = Tensor::new(data, device)?;
-    assert_eq!(
-        common::to_vec2_round(&tensor.var_keepdim(1)?, 4)?,
-        &[[1.0631], [0.559], [1.4893], [0.8258]]
-    );
     Ok(())
 }
 
@@ -910,7 +785,7 @@ fn broadcast(device: &Device) -> Result<()> {
     let data = &[3f32, 1., 4.];
     let tensor = Tensor::new(data, device)?;
     assert_eq!(
-        tensor.broadcast_left((3, 1))?.to_vec3::<f32>()?,
+        tensor.broadcast_as((3, 1, 3))?.to_vec3::<f32>()?,
         &[[[3.0, 1.0, 4.0]], [[3.0, 1.0, 4.0]], [[3.0, 1.0, 4.0]]]
     );
     Ok(())
@@ -922,20 +797,24 @@ fn slice_set(device: &Device) -> Result<()> {
     let tensor = common::sample(0, (b, h, 4, d), device)?;
     cache.slice_set(&tensor, 2, 0)?;
     let cache_t = cache.narrow(2, 0, 4)?;
-    let diff = (cache_t - &tensor)?.abs()?.sum_all()?.to_vec0::<f32>()?;
+    let diff = (cache_t - &tensor)?.abs()?.sum_all()?.to_scalar::<f32>()?;
     assert_eq!(diff, 0.);
     cache.slice_set(&tensor, 2, 1)?;
     let cache_t = cache.narrow(2, 1, 4)?;
-    let diff = (cache_t - &tensor)?.abs()?.sum_all()?.to_vec0::<f32>()?;
+    let diff = (cache_t - &tensor)?.abs()?.sum_all()?.to_scalar::<f32>()?;
     assert_eq!(diff, 0.);
     let ones = Tensor::ones((b, h, 1, d), DType::F32, device)?;
     cache.slice_set(&ones, 2, 6)?;
-    let diff = cache.narrow(2, 5, 1)?.abs()?.sum_all()?.to_vec0::<f32>()?;
+    let diff = cache
+        .narrow(2, 5, 1)?
+        .abs()?
+        .sum_all()?
+        .to_scalar::<f32>()?;
     assert_eq!(diff, 0.);
     let diff = (cache.narrow(2, 6, 1)? - 1.)?
         .abs()?
         .sum_all()?
-        .to_vec0::<f32>()?;
+        .to_scalar::<f32>()?;
     assert_eq!(diff, 0.);
     // Setting a slice of a tensor from that same tensor is an error, not a deadlock.
     assert!(cache.slice_set(&cache, 0, 0).is_err());
@@ -1008,17 +887,17 @@ fn cat(device: &Device) -> Result<()> {
     let t_cat2 = Tensor::cat(&[&t1, &t2, &t3], 1)?;
 
     let diff = t_cat.eq(&t_cat2)?.to_dtype(DType::F32)?.sum_all()?;
-    assert_eq!(diff.to_vec0::<f32>()?, 104.0);
-    assert_eq!(t_cat.i((0, 0, 0))?.to_vec0::<i64>()?, 0);
-    assert_eq!(t_cat.i((0, 4, 0))?.to_vec0::<i64>()?, 16);
-    assert_eq!(t_cat.i((0, 5, 0))?.to_vec0::<i64>()?, 20);
-    assert_eq!(t_cat.i((1, 5, 0))?.to_vec0::<i64>()?, 44);
-    assert_eq!(t_cat.i((0, 6, 0))?.to_vec0::<i64>()?, 100);
-    assert_eq!(t_cat.i((1, 6, 0))?.to_vec0::<i64>()?, 112);
-    assert_eq!(t_cat.i((0, 6, 1))?.to_vec0::<i64>()?, 101);
-    assert_eq!(t_cat.i((0, 7, 1))?.to_vec0::<i64>()?, 105);
-    assert_eq!(t_cat.i((0, 12, 1))?.to_vec0::<i64>()?, 10013);
-    assert_eq!(t_cat.i((1, 12, 3))?.to_vec0::<i64>()?, 10031);
+    assert_eq!(diff.to_scalar::<f32>()?, 104.0);
+    assert_eq!(t_cat.i((0, 0, 0))?.to_scalar::<i64>()?, 0);
+    assert_eq!(t_cat.i((0, 4, 0))?.to_scalar::<i64>()?, 16);
+    assert_eq!(t_cat.i((0, 5, 0))?.to_scalar::<i64>()?, 20);
+    assert_eq!(t_cat.i((1, 5, 0))?.to_scalar::<i64>()?, 44);
+    assert_eq!(t_cat.i((0, 6, 0))?.to_scalar::<i64>()?, 100);
+    assert_eq!(t_cat.i((1, 6, 0))?.to_scalar::<i64>()?, 112);
+    assert_eq!(t_cat.i((0, 6, 1))?.to_scalar::<i64>()?, 101);
+    assert_eq!(t_cat.i((0, 7, 1))?.to_scalar::<i64>()?, 105);
+    assert_eq!(t_cat.i((0, 12, 1))?.to_scalar::<i64>()?, 10013);
+    assert_eq!(t_cat.i((1, 12, 3))?.to_scalar::<i64>()?, 10031);
 
     // compare contiguous to uniform blocks
     let (b, s, h, pad) = (3usize, 4, 5, 2);
@@ -1039,8 +918,6 @@ fn cat(device: &Device) -> Result<()> {
 fn embeddings(device: &Device) -> Result<()> {
     let ids = Tensor::new(&[0u32, 2u32, 1u32], device)?;
     let t = Tensor::new(&[[0f32, 1f32], [2f32, 3f32], [4f32, 5f32]], device)?;
-    let hs = t.embedding(&ids)?;
-    assert_eq!(hs.to_vec2::<f32>()?, &[[0.0, 1.0], [4.0, 5.0], [2.0, 3.0]]);
     let hs = t.index_select(&ids, 0)?;
     assert_eq!(hs.to_vec2::<f32>()?, &[[0.0, 1.0], [4.0, 5.0], [2.0, 3.0]]);
     let hs = t.index_select(&ids.to_dtype(DType::I64)?, 0)?;
@@ -1083,4 +960,3 @@ test_device!(binary_op);
 test_device!(ternary_op);
 test_device!(embeddings);
 test_device!(clamp);
-test_device!(var);

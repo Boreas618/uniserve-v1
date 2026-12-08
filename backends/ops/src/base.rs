@@ -6,14 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use platform::nccl::Communicator;
 use platform::{
-    Capture, CaptureMode, CaptureNode, CaptureStatus, CudaEvent, EventFlags, Graph, Keeper, Lease,
-    Stream,
+    Capture, CaptureNode, CaptureStatus, CudaEvent, EventFlags, Graph, Keeper, Lease, Stream,
 };
 use tensor::{DType, DeviceLocation, Tensor};
 
@@ -498,7 +497,7 @@ impl Allocator {
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] when the unused end of the region does not hold the block.
-    pub fn allocate_unused(&self, bytes: u64) -> Result<(u64, u64)> {
+    pub(crate) fn allocate_unused(&self, bytes: u64) -> Result<(u64, u64)> {
         let needed = rounded(bytes);
         let mut blocks = self.lock();
 
@@ -533,14 +532,16 @@ impl Allocator {
     /// A block of an earlier reset is no longer part of the region's state: the forward that
     /// follows a reset starts from an empty region whatever its predecessor's tensors do. While a
     /// cut step's parts compute, a block goes back to the part it was given to when that part is
-    /// computing, and is held until the parts end otherwise ([`Allocator::begin_parts`]).
+    /// computing, and is held until the parts end otherwise (`Allocator::begin_parts`).
     pub fn free(&self, address: u64, bytes: u64, reset: u64) {
         let mut blocks = self.lock();
         if reset != blocks.resets {
             return;
         }
 
-        let offset = address - self.base;
+        let Some(offset) = address.checked_sub(self.base) else {
+            return;
+        };
         let size = rounded(bytes);
         match blocks.parts.as_mut() {
             Some(parts) => match parts.owners.remove(&offset) {
@@ -569,6 +570,10 @@ impl Allocator {
     /// takes the blocks allocated meanwhile.
     pub(crate) fn begin_parts(&self, parts: usize) {
         let mut blocks = self.lock();
+        if parts == 0 {
+            blocks.parts = None;
+            return;
+        }
         blocks.parts = Some(Parts {
             current: 0,
             free: std::iter::repeat_with(FreeList::default)
@@ -952,6 +957,18 @@ mod allocator_tests {
         let (b, _) = allocator.allocate(0).unwrap();
         assert_ne!(a, b);
     }
+
+    #[test]
+    fn begin_parts_zero_and_underflow_free_do_not_panic() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        allocator.begin_parts(0);
+        let (addr, reset) = allocator.allocate(256).unwrap();
+        assert_eq!(addr, BASE);
+        // Freeing an address below `base` must be ignored rather than underflow.
+        allocator.free(BASE - 256, 256, reset);
+        allocator.free(addr, 256, reset);
+        assert_eq!(allocator.used(), 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -964,11 +981,6 @@ pub type Meet = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 /// The operator name a graph break has in a launch table.
 pub const BREAK: &str = "graph_break";
-
-/// The host work of one graph break. It is called on the thread that issues the forward, once
-/// per eager forward and once per replay of a graph captured from it.
-pub type HostWork =
-    Arc<dyn Fn() -> std::result::Result<(), Box<dyn StdError + Send + Sync>> + Send + Sync>;
 
 /// What execution implements to time a model's modules on the device.
 ///
@@ -1116,21 +1128,18 @@ thread_local! {
     static SESSION: RefCell<Option<CaptureSession>> = const { RefCell::new(None) };
 }
 
-/// One capture in progress on the current thread: the segment being captured, the segments already
-/// ended at graph breaks, and the leases of every memory range the captured work addresses.
+/// One capture in progress on the current thread: the active segment and the leases of every
+/// memory range the captured work addresses.
 pub(crate) struct CaptureSession {
-    stream: Stream,
     /// The driver's capture of the current segment; `None` once a failure ended it.
     capture: Option<Capture>,
-    /// The segments a graph break ended, each with the break's host work.
-    ended: Vec<(Graph, HostWork)>,
     /// The leases held ([`hold`]), one per owner, which the recording keeps.
     leases: Vec<Lease>,
     owners: std::collections::HashSet<usize>,
 }
 
-/// Completed segments and retained leases returned by [`CaptureSession::finish`].
-pub(crate) type FinishedCapture = (Graph, Vec<(Graph, HostWork)>, Vec<Lease>);
+/// Completed graph and retained leases returned by [`CaptureSession::finish`].
+pub(crate) type FinishedCapture = (Graph, Vec<Lease>);
 
 impl CaptureSession {
     /// Records `lease` once per owner so the resulting recording keeps its memory mapped.
@@ -1142,16 +1151,14 @@ impl CaptureSession {
 
     /// Installs a new capture session on the current thread, returning `false` if one is already
     /// active.
-    pub(crate) fn install(stream: Stream, capture: Capture, region: Option<&Lease>) -> bool {
+    pub(crate) fn install(capture: Capture, region: Option<&Lease>) -> bool {
         SESSION.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_some() {
                 return false;
             }
             let mut session = Self {
-                stream,
                 capture: Some(capture),
-                ended: Vec::new(),
                 leases: Vec::new(),
                 owners: std::collections::HashSet::new(),
             };
@@ -1168,35 +1175,14 @@ impl CaptureSession {
         SESSION.with(|slot| slot.borrow_mut().take())
     }
 
-    /// Ends the final captured segment and returns `(last_graph, earlier_segments, held_leases)`.
+    /// Ends the captured segment and returns `(graph, held_leases)`.
     pub(crate) fn finish(mut self) -> Result<FinishedCapture> {
         let last = self
             .capture
             .take()
             .ok_or_else(|| Error::Break("the capture ended before its forward did".into()))?
             .end()?;
-        Ok((last, self.ended, self.leases))
-    }
-
-    /// Ends the current segment at a graph break stating `work`, and begins the next segment on
-    /// the same stream.
-    pub(crate) fn break_active(work: HostWork) -> Result<()> {
-        SESSION.with(|slot| match slot.borrow_mut().as_mut() {
-            Some(session) => session.broken(work).map_err(Error::Platform),
-            None => Err(Error::Break(
-                "a graph break was stated on a thread that captures nothing".into(),
-            )),
-        })
-    }
-
-    fn broken(&mut self, work: HostWork) -> platform::Result<()> {
-        let Some(capture) = self.capture.take() else {
-            return Ok(());
-        };
-
-        self.ended.push((capture.end()?, work));
-        self.capture = Some(Capture::begin(&self.stream, CaptureMode::Relaxed)?);
-        Ok(())
+        Ok((last, self.leases))
     }
 }
 
@@ -1204,14 +1190,24 @@ impl CaptureSession {
 /// makes keeps it until its last replay ended (`CudaRecording`). Outside a capture it does
 /// nothing. Every device operand a forward makes passes its lease here (`CudaStorage::operand`),
 /// and every launch its operands' (`kernel::hold_operand`).
-pub(crate) fn hold(lease: &Lease) {
-    SESSION.with(|session| {
-        if let Ok(mut session) = session.try_borrow_mut()
-            && let Some(session) = session.as_mut()
-        {
-            session.hold(lease);
+///
+/// # Errors
+///
+/// [`Error::Platform`] if this thread's capture session is re-entrantly borrowed (refuses rather
+/// than silently dropping a lease required to keep captured device memory mapped).
+pub(crate) fn hold(lease: &Lease) -> Result<()> {
+    SESSION.with(|session| match session.try_borrow_mut() {
+        Ok(mut session) => {
+            if let Some(session) = session.as_mut() {
+                session.hold(lease);
+            }
+            Ok(())
         }
-    });
+        Err(_) => Err(platform::Error::InvalidArgument(
+            "cannot retain a lease while this thread's capture session is already borrowed".into(),
+        )
+        .into()),
+    })
 }
 
 /// The keeper of the capture in progress on this thread: what a copy or fill recorded into its
@@ -1282,8 +1278,9 @@ const ENDS: usize = 16;
 /// Lock-free intra-process pre-launch step barrier aligning local TP ranks right before
 /// `cuGraphLaunch` to eliminate host-dispatch stagger at the first collective of each step.
 ///
-/// Packs monotonic `(step + 1)` in the upper 56 bits and the arrived rank count in the lower 8
-/// bits, with a bounded 2 ms spin timeout so a diverging rank can never deadlock peers.
+/// Packs monotonic `(step + 1)` in the upper 32 bits and the arrived rank count (saturating
+/// `u32`, never carrying into the step tag) in the lower 32 bits, with a bounded 2 ms spin
+/// timeout so a diverging rank can never deadlock peers.
 pub struct StepBarrier {
     ranks: u32,
     state: AtomicU64,
@@ -1294,7 +1291,7 @@ impl StepBarrier {
     #[must_use]
     pub fn new(ranks: usize) -> Self {
         Self {
-            ranks: u32::try_from(ranks.min(255)).unwrap_or(1),
+            ranks: u32::try_from(ranks).unwrap_or(u32::MAX),
             state: AtomicU64::new(0),
         }
     }
@@ -1304,15 +1301,16 @@ impl StepBarrier {
         if self.ranks <= 1 {
             return;
         }
-        let target = u64::from(self.ranks);
-        let tag_step = step.wrapping_add(1) & 0x00FF_FFFF_FFFF_FFFF;
-        let tag = tag_step << 8;
+        let target = self.ranks;
+        let tag_step = (step.wrapping_add(1) as u32) as u64;
+        let tag = tag_step << 32;
 
         loop {
             let cur = self.state.load(Ordering::Acquire);
-            let cur_step = cur >> 8;
+            let cur_step = cur >> 32;
             let next = if cur_step == tag_step {
-                cur.saturating_add(1)
+                let count = (cur as u32).saturating_add(1);
+                tag | u64::from(count)
             } else if cur_step < tag_step {
                 tag | 1
             } else {
@@ -1323,21 +1321,23 @@ impl StepBarrier {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                if (next & 0xFF) >= target {
+                if (next as u32) >= target {
                     return;
                 }
                 break;
             }
         }
 
-        // Spin tightly for up to 2 ms; normal TP4 host stagger is 50-500 us.
+        // Spin tightly for up to 2 ms; throttle clock reads so the spin loop stays light.
         let deadline = Instant::now() + Duration::from_millis(2);
+        let mut spins: u32 = 0;
         loop {
             let cur = self.state.load(Ordering::Acquire);
-            if (cur >> 8) != tag_step || (cur & 0xFF) >= target {
+            if (cur >> 32) != tag_step || (cur as u32) >= target {
                 return;
             }
-            if Instant::now() >= deadline {
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) && Instant::now() >= deadline {
                 return;
             }
             std::hint::spin_loop();
@@ -1365,11 +1365,9 @@ pub struct Group {
     fork: CudaEvent,
     /// The end of each started collective, which a forward's stream waits for.
     ends: Vec<CudaEvent>,
-    /// The end event the next started collective takes, modulo [`ENDS`].
-    next: AtomicUsize,
-    /// For each end event under a capture, the nodes its started collective ended the side
-    /// stream with, which the wait for it joins the forward's stream to ([`platform::join`]).
-    end_nodes: Mutex<Vec<Vec<CaptureNode>>>,
+    /// Per-slot in-use state and capture frontier nodes (`None` while free, `Some(nodes)` while
+    /// a started collective owns the slot).
+    end_nodes: Mutex<Vec<Option<Vec<CaptureNode>>>>,
     /// How the group's members on this host meet before each collective launch outside a
     /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
     meet: Option<Meet>,
@@ -1393,8 +1391,7 @@ impl Group {
             ends: (0..ENDS)
                 .map(|_| CudaEvent::new(EventFlags::default()))
                 .collect(),
-            next: AtomicUsize::new(0),
-            end_nodes: Mutex::new(vec![Vec::new(); ENDS]),
+            end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
             step_barrier: None,
         })
@@ -1461,8 +1458,7 @@ impl Group {
             ends: (0..ENDS)
                 .map(|_| CudaEvent::new(EventFlags::default()))
                 .collect(),
-            next: AtomicUsize::new(0),
-            end_nodes: Mutex::new(vec![Vec::new(); ENDS]),
+            end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
             step_barrier: None,
         })
@@ -1519,19 +1515,53 @@ impl Group {
 
     /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and
     /// returns the index of the event that marks its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Collective`] when all [`ENDS`] started-collective slots are already occupied, so
+    /// an unfinished collective's capture frontier nodes are never silently overwritten.
     pub(crate) fn start(
         &self,
         stream: &Stream,
         issue: impl FnOnce(&Stream) -> Result<()>,
     ) -> Result<usize> {
+        let end = {
+            let mut slots = self.end_nodes();
+            let slot = slots
+                .iter()
+                .position(Option::is_none)
+                .ok_or_else(|| Error::Collective {
+                    collective: "start",
+                    problem: format!("{ENDS} started collectives are already outstanding"),
+                })?;
+            slots[slot] = Some(Vec::new());
+            slot
+        };
+
+        struct SlotGuard<'a> {
+            group: &'a Group,
+            slot: Option<usize>,
+        }
+        impl Drop for SlotGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(slot) = self.slot.take() {
+                    self.group.end_nodes()[slot] = None;
+                }
+            }
+        }
+        let mut guard = SlotGuard {
+            group: self,
+            slot: Some(end),
+        };
+
         self.fork.record(stream)?;
         self.side.wait_event(&self.fork)?;
-
         issue(&self.side)?;
-
-        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
         self.ends[end].record(&self.side)?;
-        self.end_nodes()[end] = platform::frontier(&self.side)?;
+        let nodes = platform::frontier(&self.side)?;
+
+        self.end_nodes()[end] = Some(nodes);
+        guard.slot = None;
         Ok(end)
     }
 
@@ -1542,13 +1572,15 @@ impl Group {
             collective: "finish",
             problem: format!("{started} names no started collective"),
         })?;
-        let nodes = std::mem::take(&mut self.end_nodes()[started]);
+        let Some(nodes) = self.end_nodes()[started].take() else {
+            return Ok(());
+        };
 
         stream.wait_event(end)?;
         Ok(platform::join(stream, &nodes)?)
     }
 
-    fn end_nodes(&self) -> MutexGuard<'_, Vec<Vec<CaptureNode>>> {
+    fn end_nodes(&self) -> MutexGuard<'_, Vec<Option<Vec<CaptureNode>>>> {
         self.end_nodes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1690,9 +1722,26 @@ impl Branch {
         stream.wait_event(event)?;
         Ok(platform::join(stream, &nodes)?)
     }
+}
 
-    /// Whether a started launch is not finished yet.
-    pub(crate) fn outstanding(&self) -> bool {
-        self.held().ends.iter().any(Option::is_some)
+#[cfg(test)]
+mod barrier_tests {
+    use super::StepBarrier;
+    use std::sync::atomic::Ordering;
+
+    /// Repeated arrivals on the same step saturate the low 32-bit arrival count and never carry
+    /// into the upper 32-bit monotonic step tag.
+    #[test]
+    fn step_barrier_over_255_arrivals_never_corrupts_step_tag() {
+        let barrier = StepBarrier::new(2);
+        // Simulate 300 arrivals on step 1: after reaching target 2 each returns immediately, and
+        // the step tag stays pinned at (1 + 1) == 2.
+        barrier.state.store((2_u64 << 32) | 2, Ordering::Release);
+        for _ in 0..300 {
+            barrier.arrive(1);
+        }
+        let packed = barrier.state.load(Ordering::Acquire);
+        assert_eq!(packed >> 32, 2);
+        assert_eq!(packed as u32, 302);
     }
 }

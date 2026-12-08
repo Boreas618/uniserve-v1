@@ -4,7 +4,7 @@ use crate::Layout;
 
 /// The most axes a strided operation of the library takes.
 ///
-/// The CPU backend's [`NdIter`] holds its folded axes inline in arrays of this many, and a device
+/// The CPU backend's `NdIter` holds its folded axes inline in arrays of this many, and a device
 /// backend's kernel operand carries no more, so a tensor computes over the same ranks on the CPU
 /// and on a device: the CPU formula of an operation is the reference its device kernel is checked
 /// against, and a reference that took a rank the device refuses would check nothing.
@@ -32,10 +32,10 @@ pub const MAX_DIMS: usize = 8;
 ///
 /// Note: `inner_strides[n]` can be 1 contiguous, but also 0 (broadcast/scalar) or > 1 (non-contiguous),
 /// so callers must not assume contiguous element access within a slice.
-pub struct NdIter<const N: usize> {
-    pub inner_size: usize,
+pub(crate) struct NdIter<const N: usize> {
+    pub(crate) inner_size: usize,
     /// Per-layout element stride within each inner slice: `element_offset = base + i * stride`.
-    pub inner_strides: [usize; N],
+    pub(crate) inner_strides: [usize; N],
 
     outer_dims: [usize; MAX_DIMS],
     outer_strides: [[usize; MAX_DIMS]; N],
@@ -48,9 +48,9 @@ pub struct NdIter<const N: usize> {
 }
 
 impl<const N: usize> NdIter<N> {
-    pub fn new(layouts: [&Layout; N]) -> NdIter<N> {
+    pub(crate) fn new(layouts: [&Layout; N]) -> NdIter<N> {
         let dims = layouts[0].dims();
-        debug_assert!(
+        assert!(
             dims.len() <= MAX_DIMS,
             "rank {} exceeds MAX_DIMS={}",
             dims.len(),
@@ -62,7 +62,7 @@ impl<const N: usize> NdIter<N> {
         }
 
         let (merged, merged_strides) = merge_axes(dims, layouts.map(|layout| layout.stride()));
-        debug_assert!(merged.len() <= MAX_DIMS, "rank exceeds MAX_DIMS={MAX_DIMS}");
+        assert!(merged.len() <= MAX_DIMS, "rank exceeds MAX_DIMS={MAX_DIMS}");
 
         let out_len = merged.len();
         let mut out_dims = [0usize; MAX_DIMS];
@@ -125,7 +125,7 @@ impl<const N: usize> NdIter<N> {
 /// back as one axis of one element with a zero stride, so the result has at least one axis.
 ///
 /// This is the one statement of axis folding: the CPU backend iterates over the folded axes
-/// ([`NdIter`]), and a device backend states the folded rank of a strided kernel's operands in its
+/// (`NdIter`), and a device backend states the folded rank of a strided kernel's operands in its
 /// key and passes the folded extents and strides as launch words. A device key depends on the
 /// strides this returns for a run of one element, so the rule for it is part of the result.
 ///
@@ -257,7 +257,7 @@ impl<const N: usize> FusedIterator for NdIter<N> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shape::Shape;
+    use crate::Shape;
 
     fn layout(dims: &[usize], strides: &[usize]) -> Layout {
         Layout::new(Shape::from(dims.to_vec()), strides.to_vec(), 0)
